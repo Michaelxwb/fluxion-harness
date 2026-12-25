@@ -508,8 +508,12 @@ class SkillDraftService:
         owner_user_id: uuid.UUID,
         agent_id: uuid.UUID,
         draft_id: uuid.UUID,
+        *,
+        expected_revision: int,
     ) -> dict[str, Any]:
         draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
+        if draft.revision != expected_revision:
+            raise AppError(ErrorCode.DRAFT_REVISION_CONFLICT)
         self._ensure_not_occupied(draft, await self._db_now())
         self._store.remove_draft(draft)
         deleted = await self._drafts.soft_delete(tenant_id, owner_user_id, agent_id, draft_id)

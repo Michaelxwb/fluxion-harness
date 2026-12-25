@@ -54,8 +54,27 @@ WORKSPACE_QUOTA_REJECTED_METRIC: Final = "workspace_quota_rejected_total"
 SKILL_CATALOG_TRUNCATED_METRIC: Final = "skill_catalog_truncated_total"
 #: 对话直接调用的默认入口契约守卫结局（status=PASSED/FAILED/SKIPPED，code=原因码）。
 SKILL_INVOCATION_GUARD_METRIC: Final = "skill_invocation_guard_total"
+#: Skill READY 缓存准备预编译结局（status=PRECOMPILED/DEGRADED/SKIPPED）。
+SKILL_PRECOMPILE_METRIC: Final = "skill_precompile_total"
+#: FEAT-19 进程级批量控制：tick 结局 / 处理条目数 / 存储操作次数（mode/status/kind 均封闭）。
+RUN_BATCH_TICK_METRIC: Final = "run_batch_tick_total"
+RUN_BATCH_ENTRIES_METRIC: Final = "run_batch_entries_total"
+RUN_BATCH_OPS_METRIC: Final = "run_batch_ops_total"
+#: FEAT-15 本地长执行 Sync Skill 等待 state 与退出原因（两者都是封闭低基数枚举）。
+LOCAL_SKILL_WAIT_METRIC: Final = "local_skill_wait_total"
+LOCAL_SKILL_SUPERVISOR_METRIC: Final = "local_skill_supervisor_total"
 EGRESS_CALLS_METRIC: Final = "egress_calls_total"
 ARTIFACT_BYTES_METRIC: Final = "artifact_bytes_total"
+OUTPUT_REGISTRATION_LATENCY_SECONDS: Final = "output_registration_latency_seconds"
+# I01 输出登记分段：stage=collect/trust/precheck/stage/publish/commit，status=ok/cache_hit/hit/miss/failed。
+OUTPUT_REGISTRATION_METRIC: Final = "output_registration_total"
+OUTPUT_REGISTRATION_BYTES_METRIC: Final = "output_registration_bytes_total"
+OUTPUT_HASH_BYTES_METRIC: Final = "output_hash_bytes_total"
+OUTPUT_LOGICAL_READ_BYTES_METRIC: Final = "output_logical_read_bytes_total"
+#: 文档解析结果/排队/耗时/在飞并发（A09 共享抽取器 observer）。
+DOCUMENT_PARSE_METRIC: Final = "document_parse_total"
+DOCUMENT_PARSE_SECONDS: Final = "document_parse_seconds"
+DOCUMENT_PARSE_INFLIGHT_METRIC: Final = "document_parse_inflight"
 RUN_RECLAIM_METRIC: Final = "run_reclaim_total"
 MEMORY_WRITE_METRIC: Final = "memory_write_total"
 MEMORY_INJECT_METRIC: Final = "memory_inject_total"
@@ -303,6 +322,16 @@ _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
         MODEL_CALL_SECONDS,
         ("stage",),
         "Model call split by stage (candidates/reserve/credentials/upstream/total)",
+    ),
+    (
+        OUTPUT_REGISTRATION_LATENCY_SECONDS,
+        ("stage",),
+        "Output registration latency split by stage",
+    ),
+    (
+        DOCUMENT_PARSE_SECONDS,
+        ("stage",),
+        "Document extraction queue and parse duration split by stage",
     ),
 )
 
@@ -670,6 +699,79 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         ("kind",),
         "Webchat retention rows/bytes removed by object kind",
     ),
+    (
+        OUTPUT_REGISTRATION_METRIC,
+        COUNTER,
+        ("stage", "status"),
+        "Output registration stages by bounded stage and outcome",
+    ),
+    (
+        OUTPUT_REGISTRATION_BYTES_METRIC,
+        COUNTER,
+        ("stage",),
+        "Output registration bytes counted by stage (collect/stage/publish)",
+    ),
+    (
+        OUTPUT_HASH_BYTES_METRIC,
+        COUNTER,
+        ("stage",),
+        "Actual bytes hashed during output registration by stage",
+    ),
+    (
+        OUTPUT_LOGICAL_READ_BYTES_METRIC,
+        COUNTER,
+        ("stage",),
+        "Logical bytes read during output registration by stage",
+    ),
+    (
+        SKILL_PRECOMPILE_METRIC,
+        COUNTER,
+        ("status",),
+        "Skill cache precompile outcomes by closed status (PRECOMPILED/DEGRADED/SKIPPED)",
+    ),
+    (
+        RUN_BATCH_TICK_METRIC,
+        COUNTER,
+        ("mode", "status"),
+        "Process tick batcher outcomes by closed mode and status",
+    ),
+    (
+        RUN_BATCH_ENTRIES_METRIC,
+        COUNTER,
+        ("mode",),
+        "Entries processed by process tick batcher mode",
+    ),
+    (
+        RUN_BATCH_OPS_METRIC,
+        COUNTER,
+        ("mode", "kind"),
+        "Storage operations issued by process tick batcher mode and backend",
+    ),
+    (
+        LOCAL_SKILL_WAIT_METRIC,
+        COUNTER,
+        ("state", "reason"),
+        "Local long-running Sync Skill waits by closed state and exit reason",
+    ),
+    (
+        LOCAL_SKILL_SUPERVISOR_METRIC,
+        COUNTER,
+        ("kind", "status"),
+        "Local long-running Sync Skill supervisor probe/renew outcomes by closed kind and status",
+    ),
+    (
+        DOCUMENT_PARSE_METRIC,
+        COUNTER,
+        ("status",),
+        "Document extraction outcomes by closed status (SUCCESS/FAILED/CANCELLED)",
+    ),
+    ("document_parse_stuck", GAUGE, (), "Outstanding abandoned parser threads"),
+    (
+        DOCUMENT_PARSE_INFLIGHT_METRIC,
+        GAUGE,
+        (),
+        "Document extractions currently queued or running",
+    ),
 ) + _LATENCY_CATALOG
 
 
@@ -723,6 +825,36 @@ def record_reason(name: str, reason: str, labels: Mapping[str, str] | None = Non
     inc_counter(name, 1, {**(labels or {}), "reason": reason})
 
 
+def record_local_skill_wait(state: str, reason: str) -> None:
+    """FEAT-15 wait state/exit reason: closed low-cardinality labels only."""
+    record_counter(LOCAL_SKILL_WAIT_METRIC, 1, {"state": state, "reason": reason})
+
+
+_document_parse_inflight = 0
+
+
+def record_document_parse(event: str, duration_ms: float, queue_ms: float) -> None:
+    """A09 shared extractor observer: bounded doc-parse queue/run/outcome metrics."""
+    global _document_parse_inflight
+    if event == "READ":
+        record_latency("document_parse_seconds", duration_ms / 1000, {"stage": "read"})
+        return
+    if event == "STUCK":
+        set_gauge("document_parse_stuck", duration_ms)
+        return
+    if event == "STARTED":
+        _document_parse_inflight += 1
+        set_gauge(DOCUMENT_PARSE_INFLIGHT_METRIC, _document_parse_inflight)
+        return
+    _document_parse_inflight = max(0, _document_parse_inflight - 1)
+    set_gauge(DOCUMENT_PARSE_INFLIGHT_METRIC, _document_parse_inflight)
+    status = event if event in {"SUCCESS", "FAILED", "CANCELLED"} else "FAILED"
+    record_outcome(DOCUMENT_PARSE_METRIC, status)
+    if status == "SUCCESS":
+        record_latency(DOCUMENT_PARSE_SECONDS, max(0.0, queue_ms) / 1000.0, {"stage": "queue"})
+        record_latency(DOCUMENT_PARSE_SECONDS, max(0.0, duration_ms) / 1000.0, {"stage": "run"})
+
+
 def record_gauge(name: str, amount: float, labels: Mapping[str, str] | None = None) -> None:
     """发布一个瞬时值（如配置的执行槽数）：无流量时目录仍由 `declare_metric` 声明。"""
     set_gauge(name, amount, labels)
@@ -731,6 +863,27 @@ def record_gauge(name: str, amount: float, labels: Mapping[str, str] | None = No
 def record_workspace_quota_rejected() -> None:
     """记一次 workspace 配额拒绝；拒绝必须可见，不能静默截断。"""
     inc_counter(WORKSPACE_QUOTA_REJECTED_METRIC, 1)
+
+
+def record_output_registration(
+    stage: str,
+    status: str,
+    *,
+    amount: float = 0.0,
+    duration_seconds: float | None = None,
+    hash_bytes: float = 0.0,
+    logical_read_bytes: float = 0.0,
+) -> None:
+    """输出登记分段计数/字节/耗时；stage/status 只取封闭小写词表，不含路径/ID。"""
+    inc_counter(OUTPUT_REGISTRATION_METRIC, 1, {"stage": stage, "status": status})
+    if amount:
+        record_counter(OUTPUT_REGISTRATION_BYTES_METRIC, amount, {"stage": stage})
+    if hash_bytes:
+        record_counter(OUTPUT_HASH_BYTES_METRIC, hash_bytes, {"stage": stage})
+    if logical_read_bytes:
+        record_counter(OUTPUT_LOGICAL_READ_BYTES_METRIC, logical_read_bytes, {"stage": stage})
+    if duration_seconds is not None:
+        record_latency(OUTPUT_REGISTRATION_LATENCY_SECONDS, duration_seconds, {"stage": stage})
 
 
 def install_runtime_metrics(app: FastAPI) -> None:

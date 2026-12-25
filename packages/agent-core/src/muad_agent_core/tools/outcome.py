@@ -687,18 +687,18 @@ def _last_json_object(text: str) -> dict[str, Any] | None:
 
 def _failure_envelope(stderr: str) -> tuple[str | None, str, bool | None]:
     envelope = _last_json_object(stderr)
-    if envelope is None:
-        return None, "", None
-    if envelope.get("ok") is not False and "error" not in envelope and "code" not in envelope:
+    if envelope is None or envelope.get("ok") is not False:
         return None, "", None
     nested = envelope.get("error")
-    source: Mapping[str, Any] = nested if isinstance(nested, Mapping) else envelope
-    raw_code = source.get("code")
-    code = raw_code if isinstance(raw_code, str) and raw_code else None
-    message = source.get("message")
-    retryable = source.get("retryable")
+    if not isinstance(nested, Mapping):
+        return None, "", None
+    raw_code = nested.get("code")
+    if not isinstance(raw_code, str) or not raw_code.strip():
+        return None, "", None
+    message = nested.get("message")
+    retryable = nested.get("retryable")
     return (
-        code,
+        raw_code.strip(),
         message if isinstance(message, str) else "",
         retryable if isinstance(retryable, bool) else None,
     )

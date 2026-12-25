@@ -24,6 +24,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import sqlalchemy as sa
+from muad_agent_tools.shared.archive_reader import (
+    MAX_ARCHIVE_COMPRESSION_RATIO,
+    MAX_ARCHIVE_MEMBER_BYTES,
+    MAX_ARCHIVE_MEMBERS,
+    MAX_ARCHIVE_TOTAL_BYTES,
+)
+from muad_agent_tools.shared.member_paths import (
+    MemberPathError,
+    normalize_member_path,
+    safe_member_display,
+)
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import is_archive_media_type
@@ -31,13 +42,6 @@ from muad_skill_sdk.skill_package import SKILL_FILE_NAME, wrapped_package_root
 
 from ..infrastructure.models.runtime import Artifact, Conversation, RunRecord
 from ..infrastructure.workspace_store import SessionFactoryProvider
-from .attachments.archive_reader import (
-    MAX_ARCHIVE_COMPRESSION_RATIO,
-    MAX_ARCHIVE_MEMBER_BYTES,
-    MAX_ARCHIVE_MEMBERS,
-    MAX_ARCHIVE_TOTAL_BYTES,
-)
-from .attachments.member_paths import MemberPathError, normalize_member_path
 
 #: 与 `read_attachment` 的附件读取上限同量级：压缩包本身也要先整体读进内存。
 MAX_PACKAGE_BYTES = 50 * 1024 * 1024
@@ -121,13 +125,14 @@ def _member_path(info: zipfile.ZipInfo) -> str:
     """成员路径：符号链接与非法名一律拒绝，返回规范化后的相对路径。"""
     if (info.external_attr >> 16) & 0o170000 == _SYMLINK_MODE:
         raise PackageImportError(
-            ErrorCode.DRAFT_PATH_INVALID.value, f"压缩包内不允许符号链接：{info.filename}"
+            ErrorCode.DRAFT_PATH_INVALID.value,
+            f"压缩包内不允许符号链接：{safe_member_display(info.filename)}",
         )
     try:
         return normalize_member_path(info.filename)
     except MemberPathError as exc:
         raise PackageImportError(
-            ErrorCode.DRAFT_PATH_INVALID.value, f"{info.filename}：{exc}"
+            ErrorCode.DRAFT_PATH_INVALID.value, f"{safe_member_display(info.filename)}：{exc}"
         ) from exc
 
 
@@ -140,13 +145,13 @@ def _read_member(
     if info.file_size > MAX_ARCHIVE_MEMBER_BYTES:
         raise PackageImportError(
             PACKAGE_TOO_LARGE,
-            f"成员 {info.filename} 解压后超过单成员上限 {MAX_ARCHIVE_MEMBER_BYTES} 字节",
+            f"成员 {safe_member_display(info.filename)} 解压后超过单成员上限 {MAX_ARCHIVE_MEMBER_BYTES} 字节",
         )
     ratio = info.file_size / max(info.compress_size, 1)
     if ratio > MAX_ARCHIVE_COMPRESSION_RATIO:
         raise PackageImportError(
             PACKAGE_TOO_LARGE,
-            f"成员 {info.filename} 压缩比 {ratio:.0f}:1 超过上限 "
+            f"成员 {safe_member_display(info.filename)} 压缩比 {ratio:.0f}:1 超过上限 "
             f"{MAX_ARCHIVE_COMPRESSION_RATIO}:1",
         )
     chunks: list[bytes] = []
@@ -168,7 +173,7 @@ def _read_member(
         raise
     except RuntimeError as exc:  # 加密成员在 open/read 时才暴露
         raise PackageImportError(
-            PACKAGE_EXTRACT_FAILED, f"成员 {info.filename} 无法读取: {exc}"
+            PACKAGE_EXTRACT_FAILED, f"成员 {safe_member_display(info.filename)} 无法读取: {exc}"
         ) from exc
     except zipfile.BadZipFile as exc:
         raise PackageImportError(PACKAGE_EXTRACT_FAILED, "压缩包内容损坏") from exc

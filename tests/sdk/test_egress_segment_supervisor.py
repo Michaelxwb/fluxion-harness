@@ -247,3 +247,41 @@ async def test_business_failure_is_preserved_and_supervisor_cannot_restart(envir
     assert closed == ["closed"]
     with pytest.raises(IdentityUnavailable, match="single-use"):
         await supervisor.run(work)
+
+
+async def test_keep_alive_detaches_supervision_and_closes_only_after_release(environment):
+    supervisor, authority, _, closed = environment
+    keep_alive = asyncio.Event()
+
+    async def work():
+        return "yielded"
+
+    assert await supervisor.run(work, keep_alive=keep_alive) == "yielded"
+    assert closed == []
+    calls = authority.calls
+    await asyncio.sleep(.13)
+    assert authority.calls > calls, "detached source supervision must keep renewing"
+    assert closed == []
+    keep_alive.set()
+    for _ in range(100):
+        if closed:
+            break
+        await asyncio.sleep(.01)
+    assert closed == ["closed"]
+
+
+async def test_detached_supervision_stops_and_closes_on_source_loss(environment):
+    supervisor, authority, _, closed = environment
+    keep_alive = asyncio.Event()
+
+    async def work():
+        return "yielded"
+
+    assert await supervisor.run(work, keep_alive=keep_alive) == "yielded"
+    authority.lost = True
+    for _ in range(100):
+        if closed:
+            break
+        await asyncio.sleep(.01)
+    assert closed == ["closed"]
+    keep_alive.set()

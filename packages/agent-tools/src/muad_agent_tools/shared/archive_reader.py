@@ -19,7 +19,7 @@ from typing import Literal
 
 from muad_contracts import SUPPORTED_UPLOAD_FORMATS, is_archive_media_type, is_text_media_type
 
-from .member_paths import MemberPathError, normalize_member_path
+from .member_paths import MemberPathError, normalize_member_path, safe_member_display
 
 #: 一次读取最多列出的成员数（目录项不计）。
 MAX_ARCHIVE_MEMBERS = 200
@@ -116,7 +116,10 @@ def _read_member(
     """读一个成员：不合规/非文本只登记原因，文本成员才真正解压并计入累计上限。"""
     path = _display_path(info.filename)
     if path is None:
-        return _Member(info.filename, info.file_size, None, _PATH_LABEL), total
+        return (
+            _Member(safe_member_display(info.filename), info.file_size, None, _PATH_LABEL),
+            total,
+        )
     if info.flag_bits & 0x1:
         raise ArchiveReadError("INVALID", "压缩包已加密，无法读取")
     media_type = _member_media_type(path)
@@ -139,13 +142,16 @@ def _assert_bounded(info: zipfile.ZipInfo) -> None:
     """读取之前的廉价判定：单成员字节与压缩比。"""
     if info.file_size > MAX_ARCHIVE_MEMBER_BYTES:
         raise ArchiveReadError(
-            "TOO_LARGE", f"成员 {info.filename} 解压后超过单成员上限 {MAX_ARCHIVE_MEMBER_BYTES} 字节"
+            "TOO_LARGE",
+            f"成员 {safe_member_display(info.filename)} 解压后超过单成员上限 "
+            f"{MAX_ARCHIVE_MEMBER_BYTES} 字节",
         )
     ratio = info.file_size / max(info.compress_size, 1)
     if ratio > MAX_ARCHIVE_COMPRESSION_RATIO:
         raise ArchiveReadError(
             "TOO_LARGE",
-            f"成员 {info.filename} 压缩比 {ratio:.0f}:1 超过上限 {MAX_ARCHIVE_COMPRESSION_RATIO}:1",
+            f"成员 {safe_member_display(info.filename)} 压缩比 {ratio:.0f}:1 超过上限 "
+            f"{MAX_ARCHIVE_COMPRESSION_RATIO}:1",
         )
 
 
@@ -168,7 +174,9 @@ def _read_bounded(
                     )
                 chunks.append(chunk)
     except RuntimeError as exc:  # 加密成员在 open/read 时才暴露
-        raise ArchiveReadError("INVALID", f"成员 {info.filename} 无法读取: {exc}") from exc
+        raise ArchiveReadError(
+            "INVALID", f"成员 {safe_member_display(info.filename)} 无法读取: {exc}"
+        ) from exc
     except zipfile.BadZipFile as exc:
         raise ArchiveReadError("INVALID", f"压缩包内容损坏: {exc}") from exc
     return b"".join(chunks), total

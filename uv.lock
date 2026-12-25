@@ -1336,11 +1336,7 @@ dependencies = [
     { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "muad-skill-sdk" },
-    { name = "openpyxl" },
     { name = "pillow" },
-    { name = "pypdf" },
-    { name = "python-docx" },
-    { name = "python-pptx" },
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
@@ -1360,11 +1356,7 @@ requires-dist = [
     { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "muad-skill-sdk", editable = "packages/skill-sdk" },
-    { name = "openpyxl", specifier = ">=3.1,<4" },
     { name = "pillow", specifier = ">=12,<13" },
-    { name = "pypdf", specifier = ">=5,<7" },
-    { name = "python-docx", specifier = ">=1.1,<2" },
-    { name = "python-pptx", specifier = ">=1.0,<2" },
     { name = "redis", specifier = ">=5,<7" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1378,6 +1370,10 @@ dependencies = [
     { name = "muad-agent-core" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
+    { name = "openpyxl" },
+    { name = "pypdf" },
+    { name = "python-docx" },
+    { name = "python-pptx" },
 ]
 
 [package.metadata]
@@ -1385,6 +1381,10 @@ requires-dist = [
     { name = "muad-agent-core", editable = "packages/agent-core" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "openpyxl", specifier = ">=3.1,<4" },
+    { name = "pypdf", specifier = ">=5,<7" },
+    { name = "python-docx", specifier = ">=1.1,<2" },
+    { name = "python-pptx", specifier = ">=1.0,<2" },
 ]
 
 [[package]]

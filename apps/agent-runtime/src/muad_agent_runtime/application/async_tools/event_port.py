@@ -62,4 +62,8 @@ class DurableRuntimeEventPort:
             record_latency(RUN_CHECKPOINT_SECONDS, time.monotonic() - started)
 
     async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> WaitDecision:
-        return await try_wait(self._factory, self._identity, checkpoint, assistant_text=assistant_text)
+        started = time.monotonic()
+        try:
+            return await try_wait(self._factory, self._identity, checkpoint, assistant_text=assistant_text)
+        finally:
+            record_latency(RUN_CHECKPOINT_SECONDS, time.monotonic() - started)

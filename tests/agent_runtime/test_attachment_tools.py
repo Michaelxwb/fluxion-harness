@@ -21,7 +21,6 @@ from muad_agent_runtime.application.attachments.tools import (
     AGENT_OUTPUT_ARTIFACT_TYPE,
     APPEND_ARTIFACT_TOOL,
     ATTACHMENT_DIRECTION_INVALID,
-    ATTACHMENT_EXTRACT_FAILED,
     ATTACHMENT_LIMIT_INVALID,
     ATTACHMENT_NOT_FOUND,
     ATTACHMENT_OFFSET_INVALID,
@@ -32,16 +31,13 @@ from muad_agent_runtime.application.attachments.tools import (
     LIST_ATTACHMENTS_TOOL,
     MAX_READ_BYTES,
     MAX_TEXT_CHARS,
-    READ_ATTACHMENT_TOOL,
     READ_WORKSPACE_FILE_TOOL,
     SEARCH_ATTACHMENT_TOOL,
-    VIEW_IMAGE_TOOL,
     WRITE_ARTIFACT_RESULT_PREFIX,
     WRITE_ARTIFACT_TOOL,
     AttachmentToolError,
     AttachmentToolSet,
     list_window,
-    slice_text,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.gateway_delivery_client import (
@@ -52,6 +48,12 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     Conversation,
     RunRecord,
+)
+from muad_agent_tools.shared.attachments import (
+    ATTACHMENT_EXTRACT_FAILED,
+    READ_ATTACHMENT_TOOL,
+    VIEW_IMAGE_TOOL,
+    slice_text,
 )
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import DeliveryPart, DeliveryResponse, DeliveryRouteInput, ToolRetrySafety
@@ -274,10 +276,36 @@ async def test_view_image_rejects_non_image(tenant: TenantContext, artifact_root
         media_type="text/plain", filename="a.txt",
     )
 
-    with pytest.raises(AttachmentToolError):
+    with pytest.raises(AttachmentToolError) as rejected:
         await _call(
             _tool_set(tenant, artifact_root), VIEW_IMAGE_TOOL, {"artifact_id": str(artifact_id)}
         )
+    assert rejected.value.code == "ATTACHMENT_TYPE_UNSUPPORTED"
+
+
+async def test_read_attachment_missing_file_and_anonymous_name_are_consistent(
+    tenant: TenantContext, artifact_root
+) -> None:
+    artifact_id = await _seed_artifact(
+        tenant, artifact_root, data=b"text", kind="DOCUMENT",
+        media_type="text/plain", filename="",
+    )
+    result = await _call(
+        _tool_set(tenant, artifact_root), READ_ATTACHMENT_TOOL, {"artifact_id": str(artifact_id)}
+    )
+    assert "(未命名)" in result
+    assert "(未命名)：" not in result
+
+    async with get_session_factory()() as session:
+        row = await session.get(Artifact, artifact_id)
+        assert row is not None
+        key = row.storage_key
+    (artifact_root / key).unlink()
+    with pytest.raises(AttachmentToolError) as missing:
+        await _call(
+            _tool_set(tenant, artifact_root), READ_ATTACHMENT_TOOL, {"artifact_id": str(artifact_id)}
+        )
+    assert missing.value.code == ATTACHMENT_NOT_FOUND
 
 
 async def test_view_image_follow_up_carries_the_image_part(
@@ -1684,7 +1712,7 @@ async def test_zip_limits_are_explicit_and_abort(
     tenant: TenantContext, artifact_root, monkeypatch
 ) -> None:
     """E-03：成员数、单成员、累计解压、压缩比四条上限都返回 `ATTACHMENT_TOO_LARGE`。"""
-    from muad_agent_runtime.application.attachments import archive_reader
+    from muad_agent_tools.shared import archive_reader
 
     tool_set = _tool_set(tenant, artifact_root)
 
@@ -1709,3 +1737,95 @@ async def test_zip_limits_are_explicit_and_abort(
     with monkeypatch.context() as patch:
         patch.setattr(archive_reader, "MAX_ARCHIVE_COMPRESSION_RATIO", 2)
         assert (await _read({"zeros.txt": b"0" * 4096})).code == ATTACHMENT_TOO_LARGE
+
+
+async def test_search_attachment_reads_off_loop_and_reuses_extracted_cache(
+    tenant: TenantContext, artifact_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    artifact_id = await _seed_artifact(
+        tenant,
+        artifact_root,
+        data=("alpha beta alpha " * 200).encode(),
+        kind="DOCUMENT",
+        media_type="text/plain",
+        filename="notes.txt",
+    )
+    tool_set = _tool_set(tenant, artifact_root)
+    reads: list[uuid.UUID] = []
+    threads: list[int] = []
+    original = tool_set._read_bytes
+
+    def counting(row):
+        reads.append(row.id)
+        threads.append(threading.get_ident())
+        return original(row)
+
+    monkeypatch.setattr(tool_set, "_read_bytes", counting)
+    loop_thread = threading.get_ident()
+    first = await _call(
+        tool_set,
+        SEARCH_ATTACHMENT_TOOL,
+        {"artifact_id": str(artifact_id), "query": "alpha", "limit": 2},
+    )
+    second = await _call(
+        tool_set,
+        SEARCH_ATTACHMENT_TOOL,
+        {"artifact_id": str(artifact_id), "query": "alpha", "limit": 2},
+    )
+    assert "命中" in first and second.splitlines()[0] == first.splitlines()[0]
+    assert len(reads) == 1, "cache hit must not re-read or reparse the document"
+    assert threads and all(thread != loop_thread for thread in threads)
+
+
+async def test_search_attachment_reports_single_filename_prefix_on_extract_failure(
+    tenant: TenantContext, artifact_root
+) -> None:
+    artifact_id = await _seed_artifact(
+        tenant,
+        artifact_root,
+        data=b"searchable body",
+        kind="DOCUMENT",
+        media_type="text/plain",
+        filename="notes.txt",
+    )
+    row_key = await _row_key(str(artifact_id))
+    (artifact_root / row_key).unlink()
+    with pytest.raises(AttachmentToolError) as missing:
+        await _call(
+            _tool_set(tenant, artifact_root),
+            SEARCH_ATTACHMENT_TOOL,
+            {"artifact_id": str(artifact_id), "query": "searchable"},
+        )
+    assert missing.value.code == ATTACHMENT_NOT_FOUND
+    assert missing.value.message.count("notes.txt") == 1
+
+
+async def test_append_maps_missing_and_symlinked_storage_to_not_found(
+    tenant: TenantContext, artifact_root
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    tool_set = _writer_tool_set(tenant, artifact_root, run_id, conversation_id)
+    store = NfsArtifactStore(artifact_root)
+    written = await _call(
+        tool_set, WRITE_ARTIFACT_TOOL, {"content": "base", "filename": "doc.md"}
+    )
+    artifact_id = _artifact_id_of(written)
+    key = await _row_key(artifact_id)
+    stored = store.resolve(key)
+    stored.unlink()
+    with pytest.raises(AttachmentToolError) as missing:
+        await _call(
+            tool_set, APPEND_ARTIFACT_TOOL, {"artifact_id": artifact_id, "content": "more"}
+        )
+    assert missing.value.code == ATTACHMENT_NOT_FOUND
+
+    outside = artifact_root.parent / "outside-doc.md"
+    outside.write_text("outside", encoding="utf-8")
+    stored.symlink_to(outside)
+    with pytest.raises(AttachmentToolError) as linked:
+        await _call(
+            tool_set, APPEND_ARTIFACT_TOOL, {"artifact_id": artifact_id, "content": "more"}
+        )
+    assert linked.value.code == ATTACHMENT_NOT_FOUND

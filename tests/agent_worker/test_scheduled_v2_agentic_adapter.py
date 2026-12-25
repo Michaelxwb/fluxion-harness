@@ -56,6 +56,7 @@ from muad_agent_worker.worker.execution_outcomes import (
     OutcomeKind,
     interpret_execution,
 )
+from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_agent_worker.worker.service import WorkerLoop
 from muad_api import AppError, ErrorCode
 from muad_contracts import (
@@ -168,7 +169,20 @@ def agentic_snapshot(
                 source="ADMIN",
                 risk_level="normal",
                 execution_mode="ASYNC",
-                frontmatter={"key": "deliver", "name": "投递报告", "description": "异步投递"},
+                frontmatter={
+                    "key": "deliver",
+                    "name": "投递报告",
+                    "description": "异步投递",
+                    "invocation_contract": {
+                        "version": 1,
+                        "invocation": "stdin",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                    },
+                },
             )
         ],
         tools=[
@@ -1441,6 +1455,83 @@ async def test_round_artifact_selection_and_rollback(tenant: TenantContext) -> N
         (ToolResult(content="z" * 200, call_id="call-3", externalizable=False),)
     )
     assert inline[0].content == "z" * 200, "externalizable=False 的正文不得再次外置"
+
+
+async def test_agentic_skill_tool_guards_invocation_contract_before_work(
+    tenant: TenantContext,
+) -> None:
+    from muad_agent_worker.application.agentic.suspension import AgenticSuspension
+
+    task = await insert_task(tenant)
+    contract = {
+        "version": 1,
+        "invocation": "argv",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "company-id": {"type": "string", "pattern": "^[0-9]+$"},
+                "no-wecom-push": {"type": "boolean"},
+            },
+            "required": ["company-id"],
+            "additionalProperties": False,
+        },
+    }
+    skill = SnapshotSkill(
+        skill_id=SKILL_ID,
+        key="deliver",
+        artifact_id=ARTIFACT_ID,
+        version="1.0.0",
+        checksum=CHECKSUM,
+        storage_key="skills/deliver.zip",
+        source="ADMIN",
+        execution_mode="SYNC",
+        frontmatter={"invocation_contract": contract},
+    )
+    tools = AgenticSkillTools(
+        task=task,
+        resolver=StubResolver(),  # type: ignore[arg-type]
+        executor=object(),  # type: ignore[arg-type]
+        settings=tenant.settings,
+        sessions=tenant.session_factory,
+        suspension=AgenticSuspension(execution_id=task.id),
+        operations=None,
+        workspace_store=None,
+        create_async_child=False,
+        skills={},
+    )
+    with pytest.raises(TaskExecutionError) as invalid:
+        await tools.call(
+            skill,
+            f"skill::{SKILL_ID}::deliver_report",
+            {},
+            ("--company-id", "not-digits"),
+            call_id="bad-argument",
+        )
+    assert invalid.value.code == "SKILL_INVOCATION_INVALID"
+    assert invalid.value.retryable is True
+    assert invalid.value.detail and invalid.value.detail["reason"] == "INVALID_VALUE"
+
+    missing = skill.model_copy(update={"frontmatter": {}})
+    with pytest.raises(TaskExecutionError) as no_contract:
+        await tools.call(
+            missing,
+            f"skill::{SKILL_ID}::deliver_report",
+            {},
+            (),
+            call_id="missing-contract",
+        )
+    assert no_contract.value.code == "SKILL_INVOCATION_INVALID"
+    assert no_contract.value.retryable is False
+    from muad_agent_worker.application.agentic.tools import _skill_error
+
+    assert _skill_error(no_contract.value).outcome().evidence.diagnostic == {
+        "detail": {"reason": "CONTRACT_MISSING", "repair": "REIMPORT_SKILL"},
+        "action_owner": "ADMIN",
+    }
+    assert _skill_error(TaskExecutionError(
+        "SKILL_INVOCATION_INVALID", "error", detail={"reason": "CONTRACT_MISSING"}
+    )).outcome().evidence.diagnostic is None
+    assert no_contract.value.detail and no_contract.value.detail["reason"] == "CONTRACT_MISSING"
 
 
 async def test_degraded_memory_block_is_empty_and_non_blocking(

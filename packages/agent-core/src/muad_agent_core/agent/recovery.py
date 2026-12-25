@@ -390,12 +390,12 @@ def history_messages(fold: RecoveryFold, *, async_tools: Collection[str] = ()) -
                 )
             )
             if call.completed is not None:
-                follow_ups.extend(_follow_up_messages(call.completed.follow_ups))
+                follow_ups.extend(follow_up_messages(call.completed.follow_ups))
         messages.extend(follow_ups)
     return tuple(messages)
 
 
-def _follow_up_messages(
+def follow_up_messages(
     follow_ups: Sequence[Mapping[str, Any]],
 ) -> tuple[ModelMessage, ...]:
     """Follow-up 只恢复引用，不伪造图片字节；artifact ID 必须保留。"""

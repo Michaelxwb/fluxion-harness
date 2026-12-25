@@ -124,7 +124,10 @@ async def test_s08_business_secret_config_import_and_new_version_preserve_bytes(
     assert second.status_code == 200, second.text
     second_artifact = second.json()["data"]
     assert second_artifact["version"] == "1.1.0"
-    for artifact, package in ((first_data["current_artifact"], first_package), (second_artifact, second_package)):
+    for artifact, package in (
+        (first_data["current_artifact"], first_package),
+        (second_artifact, second_package),
+    ):
         stored = Path(SharedSettings().artifact_root) / artifact["storage_key"]
         assert stored.read_bytes() == package
 
@@ -381,6 +384,36 @@ async def test_import_persists_invocation_contract(
         },
         "command_field": None,
     }
+
+
+async def test_template_package_imports_with_argv_contract_and_fails_without_contract(
+    client: AsyncClient,
+    skill_env: SkillContext,
+) -> None:
+    template_root = Path(__file__).resolve().parents[2] / "skills/_templates/business-skill-python"
+    files = {
+        path.relative_to(template_root).as_posix(): path.read_bytes()
+        for path in sorted(template_root.rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+    package = zip_bytes(files)
+    response = await import_skill(client, skill_env, package)
+    assert response.status_code == 200, response.text
+    contract = response.json()["data"]["current_artifact"]["frontmatter"]["invocation_contract"]
+    assert contract["invocation"] == "argv"
+    assert contract["schema"]["required"] == ["company-id"]
+    assert contract["schema"]["properties"]["no-wecom-push"]["type"] == "boolean"
+
+    missing_contract = {
+        "SKILL.md": "---\nname: no-contract\ndescription: missing contract\n---\n",
+        "scripts/run.py": "print('run')\n",
+    }
+    rejected = await import_skill(client, skill_env, zip_bytes(missing_contract))
+    assert rejected.status_code == 400
+    body = rejected.json()
+    assert body["code"] == "SKILL_PACKAGE_INVALID"
+    assert body["data"]["reason"] == "MANIFEST_INVALID"
+    assert "invocation_contract" in body["data"]["detail"]
 
 
 async def test_import_derives_key_from_inner_directory(

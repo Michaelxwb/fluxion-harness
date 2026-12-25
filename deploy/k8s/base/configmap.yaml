@@ -69,6 +69,8 @@ data:
   # 且每个键都有真实消费点（用例机检）。分池 connections/slots 在各 Deployment（TASK-100/101）。
   # SSE 心跳：Gateway/Runtime 的事件心跳与入口代理的空闲超时都按它算（≥3× 心跳）。
   RUN_EVENT_HEARTBEAT_SEC: "15"
+  # 长执行 Sync Skill inline grace（毫秒）：窗口内保持现行 inline；超过转持久等待并释槽。
+  LOCAL_SKILL_INLINE_GRACE_MS: "2000"
   # Gateway 公开流订阅上限（进程级缓冲账本按它拒绝超额订阅；受 FD/内存总预算约束）。
   GATEWAY_MAX_SSE_SUBSCRIBERS: "1100"
   # SSE 单帧/单订阅/进程总缓冲：超限显式关闭慢订阅，客户端按持久游标恢复，不丢正文。

@@ -1,5 +1,6 @@
 """Unit checks of trusted sandbox compilation and stop scheduling, not E-02."""
 import asyncio
+import hashlib
 import signal
 import sys
 from pathlib import Path
@@ -255,3 +256,56 @@ async def test_offline_output_rejects_symlinked_destination(tmp_path, monkeypatc
         ))
     assert not (root / "job").exists()
     assert not runner.spec.workspace_dir.exists()
+
+
+async def test_publish_offline_streams_into_trusted_destination_and_rejects_source_symlink(
+    tmp_path: Path,
+) -> None:
+    from muad_agent_core.skill.contracts import OutputFile, SkillExecutionResult
+    from muad_agent_core.skill.sandboxed import _publish_offline
+
+    root = tmp_path / "package"
+    (root / "outputs").mkdir(parents=True)
+    source = root / "outputs" / "report.txt"
+    source.write_bytes(b"offline-report")
+    output = OutputFile(
+        relative_path="report.txt",
+        size=13,
+        checksum="sha256:" + hashlib.sha256(b"offline-report").hexdigest(),
+        path=source,
+        workspace_root=root,
+    )
+    result = SkillExecutionResult(
+        status="SUCCEEDED",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        duration_ms=1.0,
+        outputs=(output,),
+    )
+    destination = tmp_path / "isolated"
+    published = _publish_offline(result, root, destination)
+    assert published.outputs[0].workspace_root == destination.resolve()
+    assert published.outputs[0].path.read_bytes() == b"offline-report"
+
+    linked = root / "outputs" / "linked.txt"
+    linked.symlink_to(source)
+    bad = SkillExecutionResult(
+        status="SUCCEEDED",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        duration_ms=1.0,
+        outputs=(
+            OutputFile(
+                relative_path="linked.txt",
+                size=14,
+                checksum="sha256:" + hashlib.sha256(b"offline-report").hexdigest(),
+                path=linked,
+                workspace_root=root,
+            ),
+        ),
+    )
+    with pytest.raises(SkillExecutionError, match="publication failed"):
+        _publish_offline(bad, root, tmp_path / "isolated-2")
+    assert not (tmp_path / "isolated-2" / "linked.txt").exists()

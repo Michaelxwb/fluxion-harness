@@ -1,6 +1,6 @@
 ---
 name: self-skill-creator
-description: 指导用户写一个符合本平台格式的自建 Skill。用户说“帮我写一个 skill / 创建一个 skill / 怎么写 skill”时调用。草稿写在平台草稿目录（`skill_draft` 工具），等用户明确说“上传”后再走 self-skill-upload。
+description: 指导用户写一个符合本平台格式的自建 Skill。用户说“帮我写一个 skill / 创建一个 skill / 怎么写 skill”时调用。收到创建 Skill 请求时先只加载本 Skill，问清缺失信息再动手；不要同时加载或读取其他业务 Skill。草稿写在平台草稿目录（`skill_draft` 工具），等用户明确说“上传”后再走 self-skill-upload。
 ---
 
 # 自建 Skill 创作
@@ -21,18 +21,38 @@ description: 指导用户写一个符合本平台格式的自建 Skill。用户�
 | 工具 | 用途 |
 |---|---|
 | `skill_draft`（action=`create`） | 按 `key` 创建（或复用）当前用户的草稿，返回 `draft_id` 与 `revision` |
-| `skill_draft`（action=`write`） | 写一个文件；必须带当前 `expected_revision`（revision CAS） |
-| `skill_draft`（action=`import`） | 把用户上传的代码包或当前 Run 生效 Skill 的原始包整个导入草稿：字节级复制，含二进制成员，不经模型转写 |
+| `skill_draft`（action=`write`） | 写一个文件；`draft_id` 寻址必须带当前 `expected_revision`（revision CAS），`key` 寻址可省略由工具解析当前 revision |
+| `skill_draft`（action=`import`） | 把用户上传的代码包或当前 Run 生效 Skill 的原始包整个导入草稿：字节级复制，含二进制成员，不经模型转写；`draft_id` 寻址必须带 `expected_revision`，`key` 寻址可省略 |
 | `skill_draft`（action=`read`） | 读文件或列目录 |
-| `skill_draft`（action=`delete`） | 删文件；不带 `path` 时删整个草稿 |
+| `skill_draft`（action=`delete`） | 删文件；不带 `path` 时删整个草稿；`draft_id` 寻址必须带当前 `expected_revision`，`key` 寻址可省略 |
 | `skill_draft`（action=`review`） | 只读确定性校验，返回 pass/warn/error 明细 |
 | `execute`（`target="draft"`） | 在当前草稿的沙箱副本里执行一条命令（验证脚本） |
 | `skill_draft`（action=`status`） | 查看最近一次提交的 artifact 与审批状态 |
-| `skill_draft`（action=`submit`） | 打包并提交，生成 PENDING artifact 等管理员审批 |
+| `skill_draft`（action=`submit`） | 打包并提交，生成 PENDING artifact 等管理员审批；`draft_id` 寻址必须带当前 `expected_revision`，`key` 寻址可省略 |
 
 草稿文件是 UTF-8 文本；二进制文件不要通过 `skill_draft`（action=`write`） 写。
 
 用户已经上传了整个代码包时，**不要逐个文件转写**：用 `skill_draft`（action=`import`）把包原样导入草稿，再只改需要改的文件。导入只在用户明确要求「基于这个包写/改 skill」时做；图片、PDF、数据文件这类普通附件不属于草稿，照常用 `read_attachment` 阅读，不要导入。
+
+## 开始前门禁（先问清，再动手）
+
+创建草稿前先确认会影响实现的必要信息：作者署名、skill 名、是否对接业务平台、数据来源/业务规则、输出文件、默认入口通道。**任何一项缺失或不清楚，先用 `ask_user` 一次问完，不要一边猜一边调研。**
+
+如果当前会话没有提供 `ask_user` 工具（例如定时任务等非交互 Run），不要猜测、不要读取其他业务 Skill 或探测平台：直接列出缺失项并停止/返回阻塞原因，说明需要补充哪些信息后再创建。
+
+用户没有明确要求时，默认禁止：
+
+- 不得先 `load_skill`、`read_skill_resource`、`search_skill_resource` 其他业务 Skill，也不得把同类业务 Skill 的源码、配置或脚本当作默认模板；
+- 不得为了“先看看别人怎么做”执行 `execute(target="workspace")` 探测 `session-manager`、平台登录态、目录或接口；
+- 不得在没有用户数据来源说明时假设要对真实平台取数；本地/样例 Skill 直接按用户给出的规则或固定样例实现。
+
+**唯一例外**：用户明确要求“基于某个现有 Skill 修改/复制”或“对接某平台/复用某 Skill 的取数方式”时：
+
+- 先按 Step 2c 用 `skill_draft`（action=`import`, `skill_key=<原 Skill>`）整包复制，再只改需要的文件；不要用 `read_skill_resource` 逐个读文件重建；
+- 只查看与该明确请求直接相关的参考/说明，不扩大调研范围；仍缺作者/输出/入口等信息先 `ask_user`。
+
+❌ 反例：用户只说“写一个返回事件总数和二级类型的 skill”，模型就去加载 `daily-duty-report-mssp-local` 或其他同类业务 Skill、读取多份源码/配置，并执行 `session-manager` 探测。
+✅ 正例：先用 `ask_user` 问清作者、数据来源、输出和入口，得到明确回答后直接建草稿、写入、自检、审查；用户明确要求基于现有 Skill 时才走 `skill_draft import`。
 
 ## 格式硬约束
 
@@ -52,15 +72,16 @@ description: 指导用户写一个符合本平台格式的自建 Skill。用户�
 1. **作者署名**：必填，写姓名/工号/用户名，用于后续追溯。
 2. **skill 名**：小写字母、数字、`-` 或 `_`，必须以字母开头，长度 ≤ 63。建议与平台名**显式区分**（见 [`references/naming-pitfalls.md`](references/naming-pitfalls.md)）。
 3. **是否要对接业务平台**：要的话问平台名（Console 里配置的自由字符串）；可能对接多个平台，每个平台在状态文件里各取各的 section。
-4. **是否有输出文件**：要写报告/临时文件的话，确认文件名与格式。
-5. **是否长耗时**：脚本预计 >10s 或分多个阶段时，在 `SKILL.md` frontmatter 声明 `execution: ASYNC`（后台任务）；同步执行用默认值。
-6. **默认入口怎么收参数**：看生成的脚本入口——用 `argparse`/`sys.argv` 就是 `argv`，读 `sys.stdin`/`json.load(sys.stdin)` 就是 `stdin`。两者都有或不确定时问作者，不要猜。
+4. **数据来源/业务规则**：本地样例/固定数据、用户给出的规则，还是要复用某个现有 Skill 或真实平台接口（复用/对接会触发前面的条件分支）。
+5. **是否有输出文件**：要写报告/临时文件的话，确认文件名与格式。
+6. **是否长耗时**：脚本预计 >10s 或分多个阶段时，在 `SKILL.md` frontmatter 声明 `execution: ASYNC`（后台任务）；同步执行用默认值。
+7. **默认入口怎么收参数**：看生成的脚本入口——用 `argparse`/`sys.argv` 就是 `argv`，读 `sys.stdin`/`json.load(sys.stdin)` 就是 `stdin`。两者都有或不确定时问作者，不要猜。
 
 默认优先 Python，不需要询问；离线渲染可直接选用 JS，先确认平台支持的类型（`.html/.css/.js/.mjs/.cjs`）和网络调用边界后再实现。
 
 ### Step 2：创建草稿
 
-调用 `skill_draft`（action=`create`），`key` 用 skill 名（小写、可复用）。记住返回的 `draft_id` 和 `revision`——后续每次写入都要带这个 revision。
+调用 `skill_draft`（action=`create`），`key` 用 skill 名（小写、可复用）。记住返回的 `draft_id` 和 `revision`——用 `draft_id` 寻址时，后续每次 write/delete/import/submit 都要带当前 `expected_revision`；改用 `key` 寻址时工具会解析当前 revision，可省略 `expected_revision`。
 
 ```
 skill_draft {"action": "create", "key": "<skill名>"}
@@ -77,6 +98,7 @@ skill_draft {"action": "import", "key": "<skill名>", "artifact_id": "<附件id>
 - 包内文件原样进草稿（含二进制成员），同名文件被覆盖，草稿里其它文件保留；
 - 非压缩包附件会被拒绝——那不是「基于代码写 skill」的场景；
 - 导入后从 `muad.skill.json` / `SKILL.md` 起按下面的步骤修改，不要重写整个包。
+- 上面示例用 `key` 寻址，`expected_revision` 可省略；若用 `draft_id` 寻址，write/delete/import/submit 都必须显式传当前 `expected_revision`。
 
 ### Step 2c：基于当前 Run 已生效的平台 Skill 加功能
 
@@ -148,7 +170,11 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 
 1. **登录态与业务请求拆分**：先调用 `session-manager get-state --skill-name <skill>`（`<skill>` 硬编码且等于 manifest `name`；单平台/多平台都用这一种），从返回的 `sessionStateFile` 读取平台 `cookies` 与 `requestProfile`（`baseUrl` / `hostHeader` / `staticHeaders`），再用 `requests` 发请求。平台名按字面量写，必须与 `muad.skill.json` 的 `platforms` 一致（不是 skill 名）。`--platform` 是 agent 工作区/排查工具的单平台入口，不用于 Skill 脚本。不要用 `subprocess` 调 `curl`/`wget` 发业务请求。
 2. **状态与交付物分开**：Python 入口的跨调用状态、缓存、原始响应、过程 JSON 写 `SKILL_DATA_DIR/<skill-name>/`；本次最终交付物写 `SKILL_OUTPUT_DIR`；临时文件只写 `/tmp`。不要覆盖这两个变量，也不要把过程文件写进输出目录。同一 Agent 的正式 Skill 共享 `SKILL_DATA_DIR` 业务数据；自身缓存放独立子目录，更新共享文件用同目录临时文件 + `os.replace` 原子写，并发读改写按业务需要做版本检查/互斥；共享目录中的业务密钥对同 Agent 正式 Skill 可见，平台 Owner 凭据不得写入共享目录。
-3. **真实执行失败写 stderr 并 exit 非 0**（fail loud）。成功 stdout 只保留一个机器可读结果。接入 `customer-devices` 契约时，有效空结果和需要选择使用对应的结构化业务结果并正常退出。
+3. **失败信封与 CLI 解析失败统一**：真实执行失败必须 exit 非 0，且 **stderr 最后一条 JSON** 为 `{"ok":false,"error":{"code":"非空稳定码","message":"安全可读文案","retryable":true|false}}`（`message` 不含密码/令牌/Cookie/内部地址；仅有 `{"ok":false}` 或纯文本不算合规）。参数/鉴权/业务异常各自给稳定 `code`，异常路径不把错误写到 stdout、也不 `exit(0)`。
+   - **调用参数**：按 Step 1 选择 `argv` 长选项或 `stdin` JSON，只声明一条通道。必填/可选与 `invocation_contract.required` 一致；boolean 是存在型开关（true 传裸 `--flag`，false 省略，不写 `--flag=true`）。CLI 解析失败（缺必填、非法值、未知参数、位置参数、布尔带值）也要输出上述失败信封并非零退出，不要只用 argparse 默认 usage 退出。
+   - **结果边界**：成功 stdout 只保留一个有界机器可读 JSON；大结果输出有界摘要（说明完整内容见附件）并把完整结果写进 `SKILL_OUTPUT_DIR` 作为附件。必要交付物写入失败时必须按失败信封退出，**不得报成功或已交付**；直接写最终文件，不要先在别处生成再复制。
+   - **共享状态**：更新共享业务文件先用同目录临时文件 + `os.replace` 原子替换；并发读改写按需做版本检查/CAS/互斥，示例见 [`references/skill-output-dir.md`](references/skill-output-dir.md)。
+   - 接入 `customer-devices` 契约时，有效空结果和需要选择使用对应的结构化业务结果并正常退出；业务配置/密钥可随包或 `SKILL_DATA_DIR` 独立子目录提供，不因业务凭据被平台拒绝，但平台 Owner 凭据不得进入包、日志或共享目录。
 
 每个文件都用 `skill_draft`（action=`write`） 写；每次 write 成功后 revision 会递增，下一次写入必须用新 revision。
 
@@ -161,7 +187,11 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - [ ] 脚本用 `requests` 发业务请求；没有手工拼装平台凭据/内部 URL；业务密钥放独立配置或 `SKILL_DATA_DIR` 子目录
 - [ ] JS 入口不依赖跨次状态；Python 入口的持久状态写 `SKILL_DATA_DIR`，运行结果写 `SKILL_OUTPUT_DIR`，不写 Skill 根目录或覆盖平台目录变量
 - [ ] 跑完后逐个确认 `SKILL_OUTPUT_DIR` 里每个文件都是用户要拿到的最终结果；状态、缓存、原始响应、调试日志、临时文件无论名字都移到 `SKILL_DATA_DIR` 或 `/tmp`
-- [ ] 失败路径写 stderr 且 exit 非 0；成功 stdout 只有一个机器可读结果
+- [ ] 真实失败 exit 非 0，stderr 最后一条 JSON 为 `{"ok":false,"error":{"code":非空,"message":安全,"retryable":布尔}}`（不以 `{"ok":false}` 或纯文本代替）；参数/鉴权/业务异常各有可区分 code
+- [ ] CLI 解析失败（缺必填、非法值、未知参数、位置参数、布尔带值）也输出失败信封并非零退出
+- [ ] 成功 stdout 只有一个机器可读结果；大结果只输出有界摘要并把完整结果作为 `SKILL_OUTPUT_DIR` 附件；必要交付失败不得报已交付
+- [ ] 共享状态用同目录临时文件 + `os.replace` 原子替换；并发读改写有版本检查/CAS/互斥
+- [ ] 业务配置/密钥随包或 `SKILL_DATA_DIR` 独立子目录提供，不按平台凭据被拒；平台 Owner 凭据不在包、日志或共享目录
 - [ ] `SKILL.md` frontmatter 至少 `name`/`description`；默认可执行 Skill 必须有 `invocation_contract`（缺失会被导入拒绝），且只描述默认入口
 - [ ] 契约 `invocation` 与实际入口一致：`argparse` → `argv`，读 stdin → `stdin`
 - [ ] 契约 `required` 与脚本必填参数一致；未知参数会被拒绝；`additionalProperties: false`
@@ -186,6 +216,8 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 
 ## 不要做的事
 
+- **不要**在用户未明确要求基于现有 Skill/对接平台时，读取或搜索其他业务 Skill 的源码、配置、脚本，或用 workspace/`session-manager` 探测平台；缺信息先 `ask_user`。
+- **不要**把同类业务 Skill 当作默认模板；用户明确要求基于现有 Skill 时，走 `skill_draft`（action=`import`）整包复制，不要手工逐个读文件重建。
 - **不要**直接编辑平台托管的 Skill 包（只读）。
 - **不要**在草稿阶段就调用 `self-skill-upload`——那是用户明确说“上传”后才走的流程。
 - **不要**写 README.md / INSTALLATION_GUIDE.md / CHANGELOG.md 等辅助文档，草稿只放 AI 干活必需的文件。
@@ -194,6 +226,8 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - **不要**省略 `invocation_contract`：本流程默认生成可执行 Python Skill，导入/激活会强制校验；只有明确的纯指令 / MCP-only Skill 才不写。
 - **不要**用 `--help` 反推契约；契约要按真实入口写。
 - **不要**给辅助脚本写主入口契约，也不要把两条通道（argv + stdin）都写进同一契约。
+- **不要**用 `{"ok":false}` 或纯文本作为失败信封；必须带 `error.code` / `error.message` / 布尔 `error.retryable`。
+- **不要**在必要交付物写入失败后仍打印成功结果或声称已交付；不要把大结果全文直接打印到 stdout。
 
 ## 参考
 

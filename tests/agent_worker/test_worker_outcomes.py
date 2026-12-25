@@ -251,7 +251,9 @@ async def test_retry_budget_is_exhausted_exactly_once(tenant: TenantContext) -> 
     """重试到上限即 FAILED，不会多跑一次。"""
     task = await persist_task(tenant, max_attempts=2, execution_snapshot_json=retry_safe_snapshot())
     # TASK-008：缺少失败信封＝确定性失败；显式 retryable 才消耗重试预算。
-    envelope = json.dumps({"ok": False, "code": "UPSTREAM_5XX", "message": "boom", "retryable": True})
+    envelope = json.dumps(
+        {"ok": False, "error": {"code": "UPSTREAM_5XX", "message": "boom", "retryable": True}}
+    )
     executor = _ScriptedExecutor({"status": "FAILED", "result": None, "stderr": envelope})
     worker = WorkerLoop(tenant.session_factory, tenant.settings, executor=executor, instance_id="w1")
 

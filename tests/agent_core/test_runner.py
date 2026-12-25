@@ -2754,3 +2754,64 @@ async def test_repeated_successful_calls_with_changing_results_do_not_stop() -> 
 
     assert result.status is AgentRunStatus.COMPLETED
     assert len(seen) == 5
+
+
+async def test_tool_suspension_decision_continue_and_finish_are_honored() -> None:
+    from uuid import uuid4
+
+    from muad_agent_core.agent.continuation import WaitDecision
+    from muad_agent_core.agent.suspension import SuspensionRequest
+
+    class _DecisionPort:
+        def __init__(self, decision: WaitDecision) -> None:
+            self.decision = decision
+            self.request: SuspensionRequest | None = None
+            self.suspended = 0
+
+        @property
+        def suspend_request(self) -> SuspensionRequest | None:
+            return self.request
+
+        async def suspend(self, progress: object) -> WaitDecision:
+            self.suspended += 1
+            return self.decision
+
+    async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        return ToolResult('{"waiting_for_user":true}')
+
+    port_continue = _DecisionPort(WaitDecision.CONTINUE)
+
+    async def ask_then_stage(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        port_continue.request = SuspensionRequest(uuid4(), "HUMAN_INPUT", "ask?")
+        return await handler(arguments, call=call)
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("ask", "ask", {"type": "object"}, ToolEffect.READ, ask_then_stage)
+    )
+    provider = ScriptedModelProvider([_tool_call("c1", "ask"), _text("continued after resume")])
+    result = await AgentRunner(
+        provider=provider, registry=registry, tool_suspension=port_continue
+    ).run(_request())
+    assert result.status is AgentRunStatus.COMPLETED
+    assert result.final_text == "continued after resume"
+    assert port_continue.suspended == 1
+    assert len(provider.requests) == 2
+
+    port_finish = _DecisionPort(WaitDecision.FINISH)
+    async def stage_finish(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        port_finish.request = SuspensionRequest(uuid4(), "HUMAN_INPUT", "ask?")
+        return ToolResult('{"waiting_for_user":true}')
+
+    registry_finish = ToolRegistry()
+    registry_finish.register(
+        ToolDefinition("ask", "ask", {"type": "object"}, ToolEffect.READ, stage_finish)
+    )
+    provider_finish = ScriptedModelProvider([_tool_call("c1", "ask"), _text("must not run")])
+    with pytest.raises(Exception) as cancelled:
+        await AgentRunner(
+            provider=provider_finish, registry=registry_finish, tool_suspension=port_finish
+        ).run(_request())
+    assert "finished before suspension" in str(cancelled.value)
+    assert port_finish.suspended == 1
+    assert len(provider_finish.requests) == 1

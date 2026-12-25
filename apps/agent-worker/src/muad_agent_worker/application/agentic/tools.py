@@ -41,6 +41,7 @@ from muad_agent_core.adjudication import (
     normalize_risk,
 )
 from muad_agent_core.calendar import WorkdayCalendar
+from muad_agent_core.skill import SkillContractError
 from muad_agent_core.time_tools import TimeToolSet
 from muad_agent_core.tools import (
     ArtifactRef,
@@ -65,7 +66,7 @@ from muad_contracts import (
 )
 from muad_contracts.skill_invocation import validate_skill_argv
 from muad_logging import get_logger
-from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES, RESOURCE_PAGE_LINES
+from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES
 
 from .mcp import (
     McpToolBox,
@@ -871,14 +872,7 @@ def _register_execute(
         except ToolError:
             raise
         except Exception as exc:
-            code = getattr(exc, "code", None)
-            if not isinstance(code, str) or not code:
-                raise
-            raise ToolError(
-                code,
-                str(exc),
-                retryable=bool(getattr(exc, "retryable", False)),
-            ) from exc
+            raise _skill_error(exc) from exc
         return content if isinstance(content, ToolResult) else ToolResult(content)
 
     def write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
@@ -914,7 +908,7 @@ def _register_execute(
             if not isinstance(key, str) or not key or not isinstance(path, str) or not path:
                 raise ToolError("COMMON_VALIDATION_ERROR", "skill_key and path are required")
             offset_line = arguments.get("offset_line", 0)
-            limit_lines = arguments.get("limit_lines", RESOURCE_PAGE_LINES)
+            limit_lines = arguments.get("limit_lines", MAX_RESOURCE_PAGE_LINES)
             if type(offset_line) is not int or offset_line < 0:
                 raise ToolError("COMMON_VALIDATION_ERROR", "offset_line must be non-negative")
             if type(limit_lines) is not int or not 1 <= limit_lines <= MAX_RESOURCE_PAGE_LINES:
@@ -1053,17 +1047,24 @@ def _skill_handler(runner: SkillToolRunner, skill: SnapshotSkill, tool_name: str
         except ToolError:
             raise
         except Exception as exc:
-            code = getattr(exc, "code", None)
-            if not isinstance(code, str) or not code:
-                raise
-            raise ToolError(
-                code,
-                str(exc),
-                retryable=bool(getattr(exc, "retryable", False)),
-            ) from exc
+            raise _skill_error(exc) from exc
         return content if isinstance(content, ToolResult) else ToolResult(content)
 
     return call
+
+
+def _skill_error(exc: Exception) -> ToolError:
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str) or not code:
+        raise exc
+    cause = exc.__cause__
+    return ToolError(
+        code,
+        str(exc),
+        detail=getattr(exc, "detail", None),
+        retryable=bool(getattr(exc, "retryable", False)),
+        diagnostic=cause.diagnostic if isinstance(cause, SkillContractError) else None,
+    )
 
 
 def skill_tool_name(skill_id: UUID, tool_name: str) -> str:

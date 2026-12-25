@@ -543,6 +543,24 @@ messages:
   failure.TOOL_RETRY_UNSAFE.default.next:
     zh-CN: "重试已受保护；请先查看上一次调用的结果。"
     en-US: "The retry is guarded; review the previous result first."
+  failure.SKILL_INVOCATION_INVALID.CONTRACT_MISSING.title:
+    zh-CN: "技能缺少调用契约。"
+    en-US: "The skill lacks an invocation contract."
+  failure.SKILL_INVOCATION_INVALID.CONTRACT_INVALID.title:
+    zh-CN: "技能的调用契约无效。"
+    en-US: "The skill invocation contract is invalid."
+  failure.SKILL_INVOCATION_INVALID.REIMPORT.next:
+    zh-CN: "这是平台/技能包配置问题。管理员重新导入技能后可再试。"
+    en-US: "An administrator can reimport the skill, after which you can try again."
+  failure.SKILL_INVOCATION_INVALID.UNDETERMINED.next:
+    zh-CN: "这是平台/技能包配置问题；具体修复动作尚未确定。"
+    en-US: "This is a platform or skill package issue; the repair action is undetermined."
+  failure.SKILL_INVOCATION_INVALID.default.title:
+    zh-CN: "技能调用无效。"
+    en-US: "The skill invocation is invalid."
+  failure.SKILL_INVOCATION_INVALID.default.next:
+    zh-CN: "请根据错误详情修正调用参数，或联系管理员核对技能契约。"
+    en-US: "Fix the invocation arguments from the error detail, or ask an administrator to check the skill contract."
   failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.CONTRACT_MISSING.title:
     zh-CN: "技能缺少定时执行配置。"
     en-US: "The skill lacks scheduling configuration."

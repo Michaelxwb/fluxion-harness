@@ -392,3 +392,28 @@ async def test_cancel_intent_survives_a_racing_claim(
     state = await _row(tenant, task.id)
     assert state["status"] == "RUNNING"
     assert state["cancel_requested"] is True, "库里必须留下取消标记"
+
+
+async def test_worker_redis_hint_many_uses_cluster_safe_mget_nonatomic() -> None:
+    from muad_agent_worker.infrastructure.cancel_hint import RedisCancelHintStore
+
+    class _ClusterStyleRedis:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def mget_nonatomic(self, keys: list[str]) -> list[object]:
+            self.calls.append(keys)
+            return [b"1" if key.endswith(str(gone)) else None for key in keys]
+
+        async def mget(self, keys: list[str]) -> list[object]:
+            raise AssertionError("cluster client must use mget_nonatomic")
+
+        async def aclose(self) -> None:
+            return None
+
+    gone, live = uuid.uuid4(), uuid.uuid4()
+    client = _ClusterStyleRedis()
+    store = RedisCancelHintStore(client)  # type: ignore[arg-type]
+    hits = await store.is_marked_many([gone, live, gone])
+    assert hits == {gone}
+    assert len(client.calls) == 1 and len(client.calls[0]) == 2

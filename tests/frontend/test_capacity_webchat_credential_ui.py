@@ -273,8 +273,18 @@ const replaceInput = service.buildCredentialUpdateInput(credential, { ...formVal
 observations.updateReplaceInput = replaceInput;
 observations.updateReplaceResult = await service.updateCredential(CREDENTIAL_ID, replaceInput);
 observations.updateReplaceRequest = observed();
+observations.updateSameInput = service.buildCredentialUpdateInput(
+  credential,
+  { ...formValues, api_key: CANARY },
+  CANARY
+);
 
-// 5) 删除
+// 5) ADMIN 编辑读取：仅此受控接口带 include_secret 回显当前 Key
+payload = { ...credential, api_key: CANARY };
+observations.editResult = await service.getCredentialForEdit(CREDENTIAL_ID);
+observations.editRequest = observed();
+
+// 6) 删除
 payload = { id: CREDENTIAL_ID, deleted: true };
 await service.deleteCredential(CREDENTIAL_ID);
 observations.deleteRequest = observed();
@@ -460,12 +470,19 @@ def test_real_service_maps_the_admin_credential_routes(credential_service: dict[
 
 
 def test_real_service_keeps_the_key_write_only(credential_service: dict[str, Any]) -> None:
-    """空白 Key 保留、替换显式提交；明文只在写入体出现，读取面不回显。"""
+    """编辑读取按需回显当前 Key；未修改不提交；明文只出现在写入体与编辑读取响应。"""
     assert credential_service["createRequest"]["body"]["api_key"] == CANARY
     assert credential_service["updateReplaceRequest"]["body"]["api_key"] == CANARY
 
+    edit = credential_service["editRequest"]
+    assert edit["method"] == "GET"
+    assert edit["url"] == f"/model-credentials/{CREDENTIAL_ID}"
+    assert edit["params"] == {"include_secret": True}
+    assert edit["body"] is None
+    assert credential_service["editResult"]["api_key"] == CANARY
+
     keep_body = credential_service["updateKeepRequest"]["body"]
-    assert "api_key" not in keep_body, "留空表示保留原值：更新体连 api_key 键都不发"
+    assert "api_key" not in keep_body, "未修改 Key 时更新体连 api_key 键都不发"
     assert "api_key" not in credential_service["updateKeepInput"]
 
     assert credential_service["canaryInUrl"] == [], "明文不得进入 URL 或查询参数"
@@ -476,6 +493,24 @@ def test_real_service_keeps_the_key_write_only(credential_service: dict[str, Any
     assert credential_service["listResult"]["items"][0].get("api_key") is None
     assert credential_service["createResult"]["configured"] is True
     assert credential_service["updateKeepResult"]["configured"] is True
+    assert "api_key" not in credential_service["updateSameInput"], (
+        "编辑回显的当前 Key 未改动时不得重新提交"
+    )
+
+
+def test_panel_prefills_the_key_from_the_admin_edit_read_only() -> None:
+    source = _read(PANEL_TSX)
+    service = _read(SERVICE_TS)
+    assert "getCredentialForEdit" in source
+    assert "originalApiKey" in source
+    assert "originalApiKey.current = ''" in source
+    assert re.search(
+        r"if \(!props\.visible\) \{[\s\S]{0,400}formApi\.current\?\.reset\(\)",
+        source,
+    ), "关闭弹窗时必须 reset 表单"
+    assert "setValue('api_key'" in source
+    assert "getCredentialForEdit" in service
+    assert "params: { include_secret: true }" in service
 
 
 def test_real_service_probes_only_the_named_member(credential_service: dict[str, Any]) -> None:
@@ -532,9 +567,15 @@ def test_panel_is_admin_gated_and_never_renders_key_material() -> None:
     for leaked in ("credential.api_key", "record.api_key", "item.api_key", "api_key_configured"):
         assert leaked not in source, f"面板不得读取密钥字段：{leaked}"
     assert "CredentialFields" in source, "字段面必须复用共享组件（资源池与新增向导同源）"
-    assert "model.credential.form.apiKeyKeep" in fields, "编辑时留空保留原值必须有说明"
-    assert "model.credential.form.apiKeyNotice" in fields, "必须说明密钥不回显"
-    assert "api_key: ''" in source, "编辑表单的密钥输入必须从空值开始"
+    assert "model.credential.form.apiKeyKeep" in fields, "编辑时保持当前值必须有说明"
+    assert "model.credential.form.apiKeyNotice" in fields, "必须说明密钥仅在管理员编辑弹窗回显"
+    assert "getCredentialForEdit" in source, "编辑必须走按需 ADMIN 编辑读取回显当前 Key"
+    assert "setValue('api_key'" in source, "回显后预填当前 Key，未修改时不提交 api_key"
+    assert "loadingEditRef" in source and "savingRef" in source, (
+        "编辑读取/保存必须有同步 ref 守卫，避免加载中回填覆盖或双击重复提交"
+    )
+    assert "disabled={loadingEdit || saving}" in source
+    assert "okButtonProps={{ disabled: saving || loadingEdit }}" in source
 
 
 def test_panel_probe_shows_single_member_results_only() -> None:

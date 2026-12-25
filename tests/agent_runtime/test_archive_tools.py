@@ -417,7 +417,7 @@ async def test_receipt_is_not_externalized_by_the_tool_result_wrapper(
 
 
 def test_member_path_rules_are_shared_by_packing_and_reading() -> None:
-    from muad_agent_runtime.application.attachments.member_paths import (
+    from muad_agent_tools.shared.member_paths import (
         MemberPathError,
         normalize_member_path,
     )
@@ -435,7 +435,7 @@ def test_member_path_rules_are_shared_by_packing_and_reading() -> None:
 
 def test_packed_archive_reads_back_with_the_same_member_names() -> None:
     """打包 → 读取闭环：写进包里的名字就是清单里出现的名字（同一套规范化）。"""
-    from muad_agent_runtime.application.attachments.archive_reader import render_archive_text
+    from muad_agent_tools.shared.archive_reader import render_archive_text
 
     files = archive_files(
         [
@@ -449,3 +449,16 @@ def test_packed_archive_reads_back_with_the_same_member_names() -> None:
     assert "- docs/说明.md · " in rendered
     assert "--- docs/说明.md ---" in rendered and "内容一" in rendered
     assert "scripts/notes.txt" in rendered
+
+
+def test_archive_listing_escapes_illegal_member_control_characters() -> None:
+    from muad_agent_tools.shared.archive_reader import render_archive_text
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ok.md", "hello")
+        archive.writestr("bad\nline\u202e.md", "hidden")
+    rendered = render_archive_text(buffer.getvalue())
+    assert "ok.md" in rendered
+    assert "bad\\u000aline\\u202e.md" in rendered
+    assert "bad\nline\u202e.md" not in rendered

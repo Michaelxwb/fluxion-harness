@@ -23,7 +23,10 @@ from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.egress_ipc_protocol import WINDOW_LIMIT_EXIT, WINDOW_LIMIT_MARKER
 from muad_platform_sdk.skill_bridge import PlatformSessionEnvironment, skill_platform_environment
 from muad_platform_sdk.skill_egress import ScriptEgressEnvironment, skill_egress_environment
-from muad_skill_sdk.path_safety import UnsafePathError, open_dir_no_follow, write_bytes_at
+from muad_skill_sdk.path_safety import (
+    UnsafePathError,
+    copy_file_into_dir_no_follow,
+)
 from muad_skill_sdk.skill_package import (
     SkillPackage,
     SkillPackageError,
@@ -623,12 +626,14 @@ def _publish_offline(
         outputs: list[OutputFile] = []
         for output in result.outputs:
             relative = output.path.relative_to(root)
-            directory = open_dir_no_follow(destination, relative.parent.parts, create=True)
-            try:
-                write_bytes_at(directory, relative.name, output.path.read_bytes())
-            finally:
-                os.close(directory)
-            outputs.append(replace(output, path=destination / relative))
+            copy_file_into_dir_no_follow(destination, relative.parts, output.path)
+            outputs.append(
+                replace(
+                    output,
+                    path=destination / relative,
+                    workspace_root=destination,
+                )
+            )
     except (UnsafePathError, OSError) as exc:
         raise SkillExecutionError(
             "offline output publication failed", code=SKILL_OUTPUT_PATH_INVALID,

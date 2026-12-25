@@ -396,7 +396,13 @@ class ConsoleSkillDraftClient:
         )
 
     async def delete(
-        self, draft_id: str, *, tenant_id: str, owner_user_id: str, agent_id: str
+        self,
+        draft_id: str,
+        *,
+        tenant_id: str,
+        owner_user_id: str,
+        agent_id: str,
+        expected_revision: int,
     ) -> dict[str, Any]:
         return await self._call(
             "DELETE",
@@ -405,6 +411,7 @@ class ConsoleSkillDraftClient:
                 "tenant_id": tenant_id,
                 "owner_user_id": owner_user_id,
                 "agent_id": agent_id,
+                "expected_revision": expected_revision,
             },
         )
 

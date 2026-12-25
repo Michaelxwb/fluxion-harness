@@ -59,7 +59,9 @@ def failure_hint(
 
     resolved = normalize_locale(locale) or "zh-CN"
     normalized = (code or "").strip().upper()
-    special = _schedule_or_gate(normalized, detail or {})
+    special = _invocation_hint(normalized, detail or {}) or _schedule_or_gate(
+        normalized, detail or {}
+    )
     if special is not None:
         return _localize(special, resolved)
     if normalized == "WORKSPACE_QUOTA_EXCEEDED" and (detail or {}).get("reason"):
@@ -108,7 +110,12 @@ def _localize(hint: _Hint, locale: str) -> FailureHint:
 
 
 def _common_hint(code: str, tool: str | None = None) -> _Hint | None:
-    if code in {"COMMON_VALIDATION_ERROR", "COMMON_BAD_REQUEST", "SCHEMA_INVALID"}:
+    if code in {
+        "COMMON_VALIDATION_ERROR",
+        "COMMON_BAD_REQUEST",
+        "SCHEMA_INVALID",
+        "INVALID_ARGUMENTS",
+    }:
         return _Hint("failure.COMMON_VALIDATION_ERROR", action_owner="USER")
     if code == "SKILL_RESOURCE_NOT_FOUND":
         return _Hint("failure.SKILL_RESOURCE_NOT_FOUND")
@@ -156,6 +163,8 @@ def _execution_hint(code: str, tool: str | None) -> _Hint | None:
         return _Hint("failure.SKILL_OUTPUT_PATH_INVALID")
     if code in {"MODEL_IMAGE_INVALID", "MODEL_IMAGE_LIMIT", "MODEL_IMAGE_UNSUPPORTED"}:
         return _Hint(f"failure.{code}", action_owner="USER")
+    if code == "SKILL_OUTPUT_CONTRACT_VIOLATION":
+        return _Hint("failure.SKILL_OUTPUT_CONTRACT_VIOLATION", action_owner="ADMIN")
     if code.startswith("MODEL_"):
         return _Hint("failure.MODEL")
     if code.startswith("SANDBOX_") or code.startswith("WORKSPACE_"):
@@ -226,6 +235,23 @@ _SCHEDULE_HINT_OWNERS: dict[str, str | None] = {
     "SCHEDULE_DELIVERY_UNSUPPORTED": "USER",
     "SCHEDULE_TOOL_WILDCARD_UNSUPPORTED": "USER",
 }
+
+
+def _invocation_hint(code: str, detail: Mapping[str, object]) -> _Hint | None:
+    """Skill invocation contract/input failures: separate package vs self-service causes."""
+    if code != "SKILL_INVOCATION_INVALID":
+        return None
+    reason = detail.get("reason")
+    prefix = "failure.SKILL_INVOCATION_INVALID"
+    if reason in {"CONTRACT_MISSING", "CONTRACT_INVALID"}:
+        suffix = "REIMPORT" if detail.get("repair") == "REIMPORT_SKILL" else "UNDETERMINED"
+        kind = "CONTRACT_MISSING" if reason == "CONTRACT_MISSING" else "CONTRACT_INVALID"
+        return _Hint(
+            f"{prefix}.{kind}",
+            next_key=f"{prefix}.{suffix}",
+            action_owner="ADMIN",
+        )
+    return _Hint(f"{prefix}.default")
 
 
 def _schedule_or_gate(code: str, detail: Mapping[str, object]) -> _Hint | None:

@@ -26,7 +26,6 @@ from muad_agent_tools.ports import DraftArchive, PortError, SkillCatalogPort
 from muad_skill_sdk.skill_resources import (
     MAX_RESOURCE_PAGE_LINES,
     RESOURCE_PAGE_BYTES,
-    RESOURCE_PAGE_LINES,
     line_page_text,
 )
 
@@ -54,10 +53,14 @@ DRAFT_TOOL_DESCRIPTION = (
     "Address a draft by draft_id (UUID) or by key (the skill name); create(key) is "
     "idempotent and returns draft_id/revision, and key works on every other action too. "
     "Actions: create(key), get(draft_id|key), read(draft_id|key, path[, offset_line, limit_lines]), "
-    "write(draft_id|key, path, content[, expected_revision]), delete(draft_id|key[, path]), "
+    "write(draft_id|key, path, content, expected_revision), "
+    "delete(draft_id|key, expected_revision[, path]), "
     "review(draft_id|key), status(draft_id|key), "
-    "import(draft_id|key, artifact_id|skill_key[, expected_revision]), "
-    "submit(draft_id|key[, expected_revision, version, default_script]). "
+    "import(draft_id|key, artifact_id|skill_key, expected_revision), "
+    "submit(draft_id|key, expected_revision[, version, default_script]). "
+    "write/delete/import/submit use revision CAS: expected_revision is required when "
+    "addressing a draft by draft_id (get/status/read return the current revision); when "
+    "addressing by key it may be omitted and resolves to the current revision. "
     "All paths are relative to the draft root (the directory that holds SKILL.md); "
     'read with path="" (or no path) lists the draft root. UTF-8 text files are returned '
     "in line pages; continue with the returned next_offset_line until truncated=false. "
@@ -72,7 +75,8 @@ DRAFT_TOOL_DESCRIPTION = (
     "file) — those are read with read_attachment and do not belong in a draft; non-archive "
     "attachments are rejected. import adds or overwrites the package's files and leaves other "
     "draft files untouched. "
-    "expected_revision defaults to the current revision when the draft is addressed by key. "
+    "expected_revision is required for draft_id addressing and defaults to the resolved "
+    "current revision only when the draft is addressed by key. "
     "Self-test the draft only with execute target=draft (`python -m py_compile {entry}`, then "
     "`python {entry}`); never run draft code or write files under skill-drafts/ with "
     "execute target=workspace — that is the live draft, writes bypass revision CAS and junk such as "
@@ -124,6 +128,26 @@ def _optional_int(arguments: Mapping[str, Any], key: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise DraftShellError("COMMON_VALIDATION_ERROR", f"{key} must be a positive integer")
     return int(value)
+
+
+def _resolve_expected_revision(
+    arguments: Mapping[str, Any], resolved: int | None, *, action: str
+) -> int:
+    """区分缺失与非法，保留 CAS：key 可解析当前 revision，draft_id 必须显式携带。"""
+    if arguments.get("expected_revision") is None:
+        if resolved is not None:
+            return resolved
+        raise DraftShellError(
+            "COMMON_VALIDATION_ERROR",
+            f"{action}: missing expected_revision; read the draft for its current revision "
+            "and pass expected_revision, or address the draft by key",
+        )
+    revision = _optional_int(arguments, "expected_revision")
+    if revision is None:
+        raise DraftShellError(
+            "COMMON_VALIDATION_ERROR", f"{action}: expected_revision must be a positive integer"
+        )
+    return revision
 
 
 def _error_result(
@@ -200,7 +224,13 @@ class SkillDraftTools:
                         "content": _STRING,
                         "artifact_id": _STRING,
                         "skill_key": _STRING,
-                        "expected_revision": _INT,
+                        "expected_revision": {
+                            **_INT,
+                            "description": (
+                                "Required for write/delete/import/submit with draft_id; "
+                                "optional with key (resolved current revision)."
+                            ),
+                        },
                         "version": _STRING,
                         "default_script": _STRING,
                     },
@@ -304,7 +334,7 @@ class SkillDraftTools:
     async def read(self, arguments: Mapping[str, Any], *, call_id: str) -> str:
         try:
             offset_line = arguments.get("offset_line", 0)
-            limit_lines = arguments.get("limit_lines", RESOURCE_PAGE_LINES)
+            limit_lines = arguments.get("limit_lines", MAX_RESOURCE_PAGE_LINES)
             if type(offset_line) is not int or offset_line < 0:
                 raise DraftShellError(
                     "COMMON_VALIDATION_ERROR", "offset_line must be a non-negative integer"
@@ -354,11 +384,7 @@ class SkillDraftTools:
         try:
             tenant_id, owner_user_id = self._identity
             draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _optional_int(arguments, "expected_revision") or resolved
-            if revision is None:
-                raise DraftShellError(
-                    "COMMON_VALIDATION_ERROR", "expected_revision must be a positive integer"
-                )
+            revision = _resolve_expected_revision(arguments, resolved, action="write")
             data = await self._client.write(
                 draft_id,
                 tenant_id=tenant_id,
@@ -383,6 +409,9 @@ class SkillDraftTools:
                     tenant_id=tenant_id,
                     owner_user_id=owner_user_id,
                     agent_id=str(self._context.agent_id),
+                    expected_revision=_resolve_expected_revision(
+                        arguments, resolved, action="delete"
+                    ),
                 )
             else:
                 data = await self._client.delete_file(
@@ -391,7 +420,9 @@ class SkillDraftTools:
                     owner_user_id=owner_user_id,
                     agent_id=str(self._context.agent_id),
                     path=path,
-                    expected_revision=_optional_int(arguments, "expected_revision") or resolved,
+                    expected_revision=_resolve_expected_revision(
+                        arguments, resolved, action="delete"
+                    ),
                 )
         except DraftShellError as exc:
             return _error_result(exc.code, exc.message, getattr(exc, "data", None))
@@ -429,11 +460,7 @@ class SkillDraftTools:
         try:
             tenant_id, owner_user_id = self._identity
             draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _optional_int(arguments, "expected_revision") or resolved
-            if revision is None:
-                raise DraftShellError(
-                    "COMMON_VALIDATION_ERROR", "expected_revision must be a positive integer"
-                )
+            revision = _resolve_expected_revision(arguments, resolved, action="submit")
             data = await self._client.submit(
                 draft_id,
                 tenant_id=tenant_id,
@@ -492,11 +519,7 @@ class SkillDraftTools:
                 )
             members = extract_package_members(raw)
             draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _optional_int(arguments, "expected_revision") or resolved
-            if revision is None:
-                revision = await self._current_revision(
-                    draft_id, tenant_id, owner_user_id, str(self._context.agent_id)
-                )
+            revision = _resolve_expected_revision(arguments, resolved, action="import")
             source = (
                 {"skill_key": skill_key, "version": package_version}
                 if skill_key
@@ -535,22 +558,6 @@ class SkillDraftTools:
             },
             ensure_ascii=False,
         )
-
-    async def _current_revision(
-        self, draft_id: str, tenant_id: str, owner_user_id: str, agent_id: str
-    ) -> int:
-        """模型没给 expected_revision 时取当前值；真正的并发保护仍是 apply 的 CAS。"""
-        data = await self._client.metadata(
-            draft_id,
-            tenant_id=tenant_id,
-            owner_user_id=owner_user_id,
-            agent_id=agent_id,
-        )
-        revision = data.get("revision")
-        if not isinstance(revision, int) or revision < 1:
-            raise DraftShellError("COMMON_INTERNAL_ERROR", "draft revision is missing")
-        return revision
-
 
 def _with_draft_id(data: dict[str, Any]) -> dict[str, Any]:
     """Console 的 draft_view 用 `id`；工具返回同时给 `draft_id`，模型不必猜键名。"""

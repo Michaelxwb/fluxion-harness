@@ -1296,7 +1296,7 @@ class _HeartbeatSubject:
         self.renew = renew
         self.calls = 0
 
-    async def _renew_lease(self, run: Any) -> bool:
+    async def _renew_lease(self, run: Any, *, deadline: float | None = None) -> bool:
         self.calls += 1
         return await self.renew(run)
 

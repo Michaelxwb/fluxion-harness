@@ -61,9 +61,11 @@ def test_failed_skill_uses_the_failure_envelope() -> None:
     envelope = json.dumps(
         {
             "ok": False,
-            "code": "PLATFORM_AUTH_REJECTED",
-            "message": "mssw session rejected: HTTP 401",
-            "retryable": False,
+            "error": {
+                "code": "PLATFORM_AUTH_REJECTED",
+                "message": "mssw session rejected: HTTP 401",
+                "retryable": False,
+            },
         }
     )
     outcome = interpret_execution(
@@ -89,7 +91,7 @@ def test_failed_skill_without_envelope_is_deterministic() -> None:
 
 
 def test_failed_skill_with_retryable_envelope_keeps_retryable() -> None:
-    envelope = json.dumps({"ok": False, "code": "UPSTREAM_5XX", "retryable": True})
+    envelope = json.dumps({"ok": False, "error": {"code": "UPSTREAM_5XX", "retryable": True}})
     outcome = interpret_execution(_execution("FAILED", stderr=envelope), now=_now())
 
     assert outcome.retryable is True
@@ -114,7 +116,7 @@ def test_cancelled_is_not_a_failure() -> None:
 
 def test_deterministic_business_failure_does_not_retry() -> None:
     envelope = json.dumps(
-        {"ok": False, "code": "PLATFORM_AUTH_REJECTED", "message": "401", "retryable": False}
+        {"ok": False, "error": {"code": "PLATFORM_AUTH_REJECTED", "message": "401", "retryable": False}}
     )
     outcome = interpret_execution(_execution("FAILED", stderr=envelope), now=_now())
 
@@ -130,7 +132,7 @@ def test_deterministic_business_failure_does_not_retry() -> None:
 
 
 def test_retryable_business_failure_follows_retry_safety() -> None:
-    envelope = json.dumps({"ok": False, "code": "UPSTREAM_5XX", "retryable": True})
+    envelope = json.dumps({"ok": False, "error": {"code": "UPSTREAM_5XX", "retryable": True}})
     outcome = interpret_execution(_execution("FAILED", stderr=envelope), now=_now())
 
     retry = classify_failure(

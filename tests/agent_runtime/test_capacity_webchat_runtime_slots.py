@@ -1098,12 +1098,12 @@ async def test_b232_heartbeat_stop_cancels_local_execution_and_releases_slot(
                 update={"run_heartbeat_sec": 0.02}
             )
             if mode == "exhausted":
-                async def _failing(_run: RunRecord) -> bool:
+                async def _failing(_run: RunRecord, *, deadline: float | None = None) -> bool:
                     await started.wait()
                     raise OperationalError("UPDATE", {}, Exception("db down"))
                 service._renew_lease = _failing  # type: ignore[method-assign]
             else:
-                async def _denied(_run: RunRecord) -> bool:
+                async def _denied(_run: RunRecord, *, deadline: float | None = None) -> bool:
                     await started.wait()
                     return False
                 service._renew_lease = _denied  # type: ignore[method-assign]
@@ -1172,8 +1172,8 @@ async def test_continuation_heartbeat_covers_preparation(
     renewed = asyncio.Event()
     events: list[str] = []
 
-    async def recording_renew(self: RunService, run: RunRecord) -> bool:
-        result = await original_renew(self, run)
+    async def recording_renew(self: RunService, run: RunRecord, *, deadline: float | None = None) -> bool:
+        result = await original_renew(self, run, deadline=deadline)
         events.append("renew")
         renewed.set()
         return result
@@ -1430,7 +1430,7 @@ async def _start_capacity_run(
         if not immediate:
             from sqlalchemy.exc import OperationalError
 
-            async def _failing(_run: RunRecord) -> bool:
+            async def _failing(_run: RunRecord, *, deadline: float | None = None) -> bool:
                 await failure_event.wait()
                 raise OperationalError("UPDATE", {}, Exception("db down"))
 

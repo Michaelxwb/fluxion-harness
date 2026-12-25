@@ -197,6 +197,12 @@ from .export_ports import (
     RuntimeSkillCatalogPort,
 )
 from .human_question import HumanQuestion
+from .local_skill_supervisor import (
+    LocalSkillSuspension,
+    LocalSkillWaitConfig,
+    RuntimeToolSuspension,
+    local_skill_supervisor,
+)
 from .mcp_runtime_adapter import (
     McpRuntimeAdapter,
     McpServerDefinition,
@@ -312,6 +318,7 @@ class ExecutorRunContext:
     entry_id: uuid.UUID | None = None
     submission_id: uuid.UUID | None = None
     memory_resume_ref: MemoryResumeRef | None = None
+    task_family: str | None = None
 
 
 def _with_current_turn(history: tuple[ModelMessage, ...], current: ModelMessage) -> tuple[ModelMessage, ...]:
@@ -420,6 +427,7 @@ class ExecutorRequest:
     #: 冻结的 Run 内并行上限（`policy_json.async_tools.parallel_limit`，QUALITY-03 默认 4）。
     parallel_limit: int = DEFAULT_PARALLEL_LIMIT
     context_cursor: int | None = None
+    inline_calls: set[str] = field(default_factory=set)
     execution_identity: ExecutionIdentity | None = None
     #: 本次 Run 冻结的模型池执行策略（`policy_json` 的 `model_pool` + `capacity` 段）。
     #: None = 旧行/直构路径：不启用资源池链路，也不补新默认（TASK-024 的读回口径）。
@@ -671,6 +679,9 @@ class _ExecutorEventEmitter:
                 },
             )
         data = _completed_event(completed).model_dump(mode="json")
+        if completed.tool_call_id in self._request.inline_calls:
+            data["inline_only"] = True
+            self._request.inline_calls.discard(completed.tool_call_id)
         first_artifact = next(
             (item for item in completed.artifacts if item.role == ArtifactRole.RESULT),
             None,
@@ -2434,6 +2445,7 @@ class ToolCallRecorder:
         audit_writer: RuntimeAuditWriter | None,
         artifact_writer: ArtifactResultWriter | None,
         settings: ToolResultBudget | None = None,
+        inline_calls: set[str] | None = None,
         credential_canaries: tuple[str, ...] = (),
     ) -> None:
         self._context = context
@@ -2441,8 +2453,11 @@ class ToolCallRecorder:
         self._artifacts = artifact_writer
         self._settings = settings or derive_tool_result_budget()
         self._round: dict[str, _RoundCall] = {}
+        self._inline_calls = inline_calls
+        self._deferred = False
         self._credential_canaries = credential_canaries
         self._previews: dict[str, dict[str, JsonValue]] = {}
+        self._prepared_meta: dict[str, dict[str, JsonValue]] = {}
 
     async def _safe_record_audit(self, **kwargs: Any) -> None:
         """审计写失败只告警，不能反过来影响工具执行结果。
@@ -2469,6 +2484,34 @@ class ToolCallRecorder:
             status="PREPARED",
             canaries=self._credential_canaries,
         )
+        self._prepared_meta[call.call_id] = {
+            "tool_name": call.tool_name,
+            "prepared_args_hash": call.args_hash,
+            "started_at": datetime.now(UTC).isoformat(),
+        }
+
+    def prepare_adjudication(self, call_id: str, audit: Mapping[str, JsonValue]) -> None:
+        # Local handoff snapshots the call before the handler returns DEFERRED.
+        meta = self._prepared_meta.get(call_id)
+        if meta is not None:
+            meta["adjudication"] = dict(audit)
+
+    def deferred_audit_snapshot(self, call_id: str) -> dict[str, Any] | None:
+        """Metadata for a deferred (local Skill) call; final audit is written at result commit."""
+        preview = self._previews.get(call_id)
+        meta = self._prepared_meta.get(call_id)
+        if preview is None or meta is None:
+            return None
+        return {
+            **meta,
+            "tool_kind": _tool_kind(str(meta["tool_name"])),
+            "args_preview_json": dict(preview),
+        }
+
+    def mark_deferred_handed_off(self, call_id: str) -> None:
+        self._deferred = True
+        self._previews.pop(call_id, None)
+        self._prepared_meta.pop(call_id, None)
 
     async def __call__(
         self,
@@ -2489,6 +2532,10 @@ class ToolCallRecorder:
 
     async def record(self, event: ToolExecutionAudit) -> None:
         call = event.prepared
+        if event.status == "DEFERRED":
+            self._previews.pop(call.call_id, None)
+            self._prepared_meta.pop(call.call_id, None)
+            return
         status = (
             "OK"
             if event.status == "SUCCEEDED"
@@ -2500,7 +2547,20 @@ class ToolCallRecorder:
         )
         previous = self._round.get(call.call_id)
         # A transport retry reuses the prepared call and publishes one final ToolResult.
-        preview = previous.args_preview if previous is not None else self._previews.pop(call.call_id)
+        preview = (
+            previous.args_preview
+            if previous is not None
+            else self._previews.pop(call.call_id, None)
+        )
+        if preview is None:
+            preview = _preview_args(
+                call.arguments,
+                tool_name=call.tool_name,
+                args_hash=call.args_hash,
+                status="PREPARED",
+                canaries=self._credential_canaries,
+            )
+        self._prepared_meta.pop(call.call_id, None)
         if call.tool_name == "remember":
             preview["status"] = status
         record_outcome(
@@ -2566,6 +2626,15 @@ class ToolCallRecorder:
             return tuple(results)
         call_ids = [result.call_id for result in results]
         contents = [result.content for result in results]
+        if self._deferred:
+            if self._inline_calls is not None:
+                self._inline_calls.update(
+                    key for key, record in self._round.items()
+                    if not record.definition.externalizable_result
+                )
+            await self._flush_audit(call_ids, {})
+            self._deferred = False
+            return tuple(results)
         selected = self._select(call_ids, contents)
         references, audit_written = await self._persist(call_ids, contents, selected)
         if not audit_written:
@@ -3084,6 +3153,7 @@ def build_registry(
     recorder: ToolCallRecorder | None = None,
     memory: RunMemory | None = None,
     egress: HostEgressExecution | None = None,
+    local_wait: LocalSkillWaitConfig | None = None,
 ) -> ToolRegistry:
     workspace, registrar = _skill_execution_scope(request)
     bindings = _registry_workspace(request)
@@ -3107,6 +3177,7 @@ def build_registry(
         egress=egress,
         trace_observer=run_trace_observer(request),
         load_platform_base_urls=run_platform_trace_loader(request),
+        local_wait=local_wait,
     )
     artifacts = _register_run_artifacts(registry, request, delivery_client)
     if artifacts is not None:
@@ -3140,7 +3211,11 @@ def skill_family_from_tool_calls(tool_calls: Sequence[ModelToolCall]) -> str | N
 
 
 def _memory_runtime_for(
-    request: ExecutorRequest, *, suspension_slot: SuspensionSlot | None = None
+    request: ExecutorRequest,
+    *,
+    suspension_slot: SuspensionSlot | None = None,
+    reserve_human: Callable[[str], bool] | None = None,
+    release_human: Callable[[str], None] | None = None,
 ) -> RunMemory | None:
     context = request.run_context
     if context is None:
@@ -3168,10 +3243,14 @@ def _memory_runtime_for(
         preference_items=learning.preference_items,
         preference_bytes=learning.preference_bytes,
         learning_enabled=learning.enabled,
-        initial_task_family=f"agent:{request.agent.id}",
+        initial_task_family=(
+            request.run_context.task_family or f"agent:{request.agent.id}"
+        ),
         timezone=defaults.timezone,
         recent_user_texts=_recent_user_texts(request.history),
         suspension_slot=suspension_slot,
+        reserve_human=reserve_human,
+        release_human=release_human,
         locale=defaults.locale or "zh-CN",
     )
 
@@ -3337,6 +3416,7 @@ def _recorder_for(
     if request.run_context is None:
         return None
     return ToolCallRecorder(
+        inline_calls=request.inline_calls,
         context=request.run_context,
         audit_writer=audit,
         artifact_writer=artifact_writer,
@@ -3375,6 +3455,7 @@ class _RunScopeAdjudicationPolicy:
     tenant_id: str | None = None
     backend_unavailable: bool = False
     resolver: RiskDomainResolver = field(default_factory=RiskDomainResolver)
+    recorder: ToolCallRecorder | None = None
 
     def _is_skill_call(self, call: PreparedToolCall) -> bool:
         return call.tool_name == "execute" and call.arguments.get("target") == "skill"
@@ -3472,7 +3553,10 @@ class _RunScopeAdjudicationPolicy:
             intent_unknown=decision.intent_unknown,
             unattended=self.unattended,
         )
-        return await policy(call)
+        result = await policy(call)
+        if result.allowed and result.audit and self.recorder is not None:
+            self.recorder.prepare_adjudication(call.call_id, result.audit)
+        return result
 
 
 def _adjudication_active(settings: AdjudicationSettings) -> bool:
@@ -3486,6 +3570,7 @@ def _adjudication_policy(
     mcp_adapter: McpRuntimeAdapter | None,
     *,
     workspace_sessions: bool = False,
+    recorder: ToolCallRecorder | None = None,
 ) -> ToolPolicy:
     """按配置的后端枚举**单一装配**审核后端（so / builtin / mcp 互斥，只装一种）。
 
@@ -3538,6 +3623,7 @@ def _adjudication_policy(
             run_id=request.run_context.run_id if request.run_context else None,
             tenant_id=request.run_context.tenant_id if request.run_context else None,
             backend_unavailable=backend_unavailable,
+            recorder=recorder,
         )
 
     # 单一装配：按 kind 恰好选择一种后端，互斥、不回落。
@@ -3583,6 +3669,8 @@ def _agent_runner(
     mcp_adapter: McpRuntimeAdapter | None = None,
     suspension_slot: SuspensionSlot | None = None,
     runtime_events: _FlushableEventPort | None = None,
+    local_suspension: LocalSkillSuspension | None = None,
+    local_wait: LocalSkillWaitConfig | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
@@ -3597,8 +3685,32 @@ def _agent_runner(
             flush_pending=runtime_events.flush_pending if runtime_events is not None else None,
             suspension_slot=suspension_slot,
             locale=execution_defaults_for(request).locale or "zh-CN",
+            reserve_human=(
+                (lambda owner: local_suspension.try_reserve_human(owner))
+                if local_suspension is not None
+                else None
+            ),
+            release_human=(
+                (lambda owner: local_suspension.release_human(owner))
+                if local_suspension is not None
+                else None
+            ),
         )
         registry.register(question.definition())
+    human_suspension = question or memory_confirmation
+    tool_suspension: Any = human_suspension
+    if local_suspension is not None:
+        tool_suspension = RuntimeToolSuspension(
+            local=local_suspension, human=human_suspension
+        )
+    if local_wait is not None:
+        local_wait.human_pending = (
+            lambda: local_suspension.human_reserved
+            or (
+                human_suspension is not None
+                and human_suspension.suspend_request is not None
+            )
+        )
     workspace_sessions = bool(context and process_settings().internal_service_token) and any(
         ToolCapability.WORKSPACE in tool.capabilities for tool in registry.list()
     )
@@ -3611,6 +3723,7 @@ def _agent_runner(
             audit=recorder,
             policy=_adjudication_policy(
                 request, registry, mcp_adapter, workspace_sessions=workspace_sessions,
+                recorder=recorder if local_wait is not None else None,
             ),
             hooks=hooks,
         ),
@@ -3623,11 +3736,38 @@ def _agent_runner(
         tool_round_results=recorder,
         runtime_events=request.runtime_events if runtime_events is None else runtime_events,
         context_loader=memory.loader if memory is not None else None,
-        tool_suspension=question or memory_confirmation,
+        tool_suspension=tool_suspension,
         event_batch_size=request.event_batch_size,
         parallel_limit=request.parallel_limit,
         window_limit_reply=_window_limit_reply,
     )
+
+
+def _local_skill_wait_config(
+    request: ExecutorRequest,
+    *,
+    flush_pending: Callable[[], Awaitable[None]] | None,
+) -> tuple[LocalSkillSuspension | None, LocalSkillWaitConfig | None]:
+    context, identity = request.run_context, request.execution_identity
+    if context is None or identity is None:
+        return None, None
+    settings = process_settings()
+    suspension = LocalSkillSuspension(
+        get_session_factory(), identity, flush_pending=flush_pending
+    )
+    config = LocalSkillWaitConfig(
+        identity=identity,
+        actor_user_id=context.user_id,
+        conversation_id=context.conversation_id,
+        user_id=context.user_id,
+        grace_sec=settings.local_skill_inline_grace_ms / 1000.0,
+        lease_sec=float(settings.run_lease_sec),
+        suspension=suspension,
+        supervisor=local_skill_supervisor(),
+        result_budget=tool_result_budget(request),
+        artifact_root=settings.artifact_root,
+    )
+    return suspension, config
 
 
 async def default_executor_factory(
@@ -3670,7 +3810,32 @@ async def default_executor_factory(
         task, delivery = _control_clients(request, inputs, stack)
         recorder = _recorder_for(request, models.audit, artifact_writer)
         suspension_slot = SuspensionSlot()
-        memory = _memory_runtime_for(request, suspension_slot=suspension_slot)
+        event_port = (
+            flushable_event_port(request.runtime_events)
+            if request.runtime_events is not None
+            else None
+        )
+        local_suspension, local_wait = _local_skill_wait_config(
+            request,
+            flush_pending=event_port.flush_pending if event_port is not None else None,
+        )
+        if local_wait is not None and recorder is not None:
+            local_wait.deferred_audit_snapshot = recorder.deferred_audit_snapshot
+            local_wait.mark_deferred_handed_off = recorder.mark_deferred_handed_off
+        memory = _memory_runtime_for(
+            request,
+            suspension_slot=suspension_slot,
+            reserve_human=(
+                (lambda owner: local_suspension.try_reserve_human(owner))
+                if local_suspension is not None
+                else None
+            ),
+            release_human=(
+                (lambda owner: local_suspension.release_human(owner))
+                if local_suspension is not None
+                else None
+            ),
+        )
         registry = build_registry(
             request=request,
             cache=skill_cache or build_default_skill_cache(),
@@ -3684,11 +3849,7 @@ async def default_executor_factory(
             recorder=recorder,
             memory=memory,
             egress=egress,
-        )
-        event_port = (
-            flushable_event_port(request.runtime_events)
-            if request.runtime_events is not None
-            else None
+            local_wait=local_wait,
         )
         return AgentRunnerExecutor(
             runner=_agent_runner(
@@ -3700,6 +3861,8 @@ async def default_executor_factory(
                 mcp_adapter=mcp,
                 suspension_slot=suspension_slot,
                 runtime_events=event_port,
+                local_suspension=local_suspension,
+                local_wait=local_wait,
             ),
             request=request,
             close=stack.aclose,

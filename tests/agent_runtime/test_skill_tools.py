@@ -446,6 +446,26 @@ async def test_search_skill_resource_rejects_context_lines_over_max(
     assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
 
 
+async def test_read_skill_resource_default_page_fits_small_file(tmp_path: Path) -> None:
+    """281 行小文件按默认分页应一次返回，不因旧的 200 行默认产生续页。"""
+    env = _env_for(
+        tmp_path,
+        {
+            "SKILL.md": SKILL_MD,
+            "references/small.txt": "".join(f"line-{index}\n" for index in range(281)),
+        },
+    )
+    payload = await _call(
+        env.registry,
+        READ_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": "references/small.txt"},
+    )
+    assert payload["total_lines"] == 281
+    assert payload["truncated"] is False
+    assert payload["next_offset_line"] == 281
+    assert payload["content"].count("\n") == 281
+
+
 async def test_read_skill_resource_caps_page_by_bytes(skill_env: SkillEnv) -> None:
     """单页同时受行数与字节上限约束：长行走不满 200 行也必须截断。"""
     payload = await _call(
@@ -1302,9 +1322,11 @@ async def test_failed_skill_with_envelope_projects_the_business_error(
         stderr=json.dumps(
             {
                 "ok": False,
-                "code": "MSSW_HTTP_401",
-                "message": "客户查询接口返回 HTTP 401",
-                "retryable": False,
+                "error": {
+                    "code": "MSSW_HTTP_401",
+                    "message": "客户查询接口返回 HTTP 401",
+                    "retryable": False,
+                },
             },
             ensure_ascii=False,
         ),
@@ -1392,3 +1414,43 @@ async def test_sync_review_binds_authorized_draft_revision_to_real_findings(
     assert all(f"directory name '{draft_key}'" in item["message"] for item in identity_findings)
     assert payload["result"]["reviewed_draft"]["draft_id"] == draft_id
     assert payload["result"]["reviewed_draft"]["revision"] == 9
+
+
+async def test_missing_contract_pipeline_audit_and_finalization(tmp_path: Path) -> None:
+    from muad_agent_core.agent.termination import FailureState, TerminationSnapshot
+    from muad_agent_core.tools.pipeline import ToolExecutionPipeline
+    from muad_agent_runtime.application.executor import _audit_diagnostic
+    from muad_agent_runtime.application.finalization import (
+        ToolCallRecord,
+        build_finalization_facts,
+        render_finalization,
+    )
+
+    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD})
+    pipeline = ToolExecutionPipeline(registry=env.registry)
+    result = await pipeline.execute(pipeline.prepare(
+        call_id="bad", tool_name="execute",
+        arguments={"target": "skill", "skill_key": SKILL_KEY, "input": {"token": "private"}},
+    ))
+    outcome = result.result.outcome
+    diagnostic = _audit_diagnostic(outcome)
+    assert diagnostic == {
+        "detail": {"reason": "CONTRACT_MISSING", "repair": "REIMPORT_SKILL"},
+        "action_owner": "ADMIN",
+    }
+    assert outcome.retryable is False
+    facts = build_finalization_facts(
+        error_code="RUN_NO_PROGRESS",
+        snapshot=TerminationSnapshot(
+            status="NO_PROGRESS", failure_state=FailureState(
+                no_progress=True, no_progress_trigger_call_id="bad", no_progress_source_call_id="bad",
+            ),
+        ),
+        tool_calls=[ToolCallRecord(
+            tool_name="execute", tool_call_id="bad", status="ERROR", business_status="FAILED",
+            failure_layer="TOOL", error_code=outcome.error_code, diagnostic=diagnostic,
+        )],
+    )
+    for locale, expected in (("zh-CN", "技能缺少调用契约"), ("en-US", "lacks an invocation contract")):
+        body = render_finalization(facts, locale=locale, include_technical=False)
+        assert expected in body and "private" not in body

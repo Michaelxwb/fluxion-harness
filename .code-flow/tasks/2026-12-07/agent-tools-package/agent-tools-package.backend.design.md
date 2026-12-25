@@ -4,11 +4,11 @@ design_template: full
 
 # Agent Tools 统一包 · 后端设计
 
-> v0.2 · 2026-12-12 · 范围调整，待评审
+> v0.3 · 2026-12-23 · 范围调整，待评审
 >
 > 后台人工交互与企微异常问答已移出本期。其余设计仍待结合[复核报告](agent-tools-package.review.md)评审。
 >
-> 范围承接（2026-12-23）：`read_attachment`/`view_image` 共享实现已移交 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md)；落点仍为本文 §2 的 `packages/agent-tools/src/muad_agent_tools/shared/attachments.py`，由 A09 实施，不在本需求排期。
+> 范围承接（2026-12-23）：`read_attachment`/`view_image` 共享实现及文档抽取/归档 helper 已移交 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md)；落点仍为本文 §2 的 `packages/agent-tools/src/muad_agent_tools/shared/attachments.py` 及共享归档/路径 helper，由 A09 实施，不在本需求排期。依赖边界例外：该共享附件/归档模块可函数内延迟 import 文档解析库（`pypdf`/`python-docx`/`openpyxl`/`python-pptx`，依赖只在 `packages/agent-tools/pyproject.toml` 声明），不得顶层 import，仍不得 import app/DB/HTTP 模块；其余工具边界不变。
 >
 > 需求：[PRD](agent-tools-package.prd.md)
 >
@@ -71,7 +71,7 @@ agent-worker  ─┘
 约束：
 
 - 不 import `muad_agent_runtime` / `muad_agent_worker` / `muad_console_platform`；
-- 不 import SQLAlchemy/FastAPI/Redis/httpx/抽取库；
+- 不 import SQLAlchemy/FastAPI/Redis/httpx；A09 移入的共享附件/归档抽取模块是唯一例外：仅在解析函数内延迟 import `pypdf`/`python-docx`/`openpyxl`/`python-pptx`（依赖只在 `packages/agent-tools/pyproject.toml` 声明一次），禁止模块顶层 import；
 - 不在模块级持有租户/用户/Run 缓存；
 - port 只委托，不新开 session、不改事务边界；
 - package 只返回定义；注册、授权、allowlist 仍由宿主负责。

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -79,15 +80,33 @@ class OpenAICompatibleProvider:
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._api_key = api_key.value if isinstance(api_key, SecretValue) else api_key
+        self._timeout_sec = timeout_sec
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=timeout_sec, transport=transport)
 
+    def _total_timeout_sec(self, request: ModelRequest) -> float:
+        requested = request.timeout_sec if request.timeout_sec is not None else self._timeout_sec
+        return min(requested, MAX_MODEL_REQUEST_MS / 1000.0)
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
-        response = await self._post(request)
-        return self._parse(response)
+        try:
+            async with asyncio.timeout(self._total_timeout_sec(request)):
+                response = await self._post(request)
+                return self._parse(response)
+        except TimeoutError as exc:
+            raise ModelUnavailableError("model request timed out") from exc
 
     async def stream(self, request: ModelRequest, on_delta: DeltaCallback) -> ModelResponse:
         """SSE 流式调用：逐块回调文本增量，最终返回组装后的完整响应。"""
+        try:
+            async with asyncio.timeout(self._total_timeout_sec(request)):
+                return await self._stream_once(request, on_delta)
+        except TimeoutError as exc:
+            raise ModelUnavailableError("model request timed out") from exc
+
+    async def _stream_once(
+        self, request: ModelRequest, on_delta: DeltaCallback
+    ) -> ModelResponse:
         payload = self._payload(request)
         payload["stream"] = True
         try:

@@ -260,6 +260,16 @@ async def test_workspace_metadata_registration_reads_shared_output(
         lease_epoch=0,
     )
 
+    from muad_agent_runtime.application.attachments import task_artifacts
+
+    metric_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    original = task_artifacts.record_output_registration
+
+    def spy(*args: Any, **kwargs: Any) -> None:
+        metric_calls.append((args, kwargs))
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(task_artifacts, "record_output_registration", spy)
     response = await client.post(
         "/internal/artifacts/workspace",
         json=body.model_dump(mode="json"),
@@ -273,6 +283,16 @@ async def test_workspace_metadata_registration_reads_shared_output(
     assert rows[0].storage_key.startswith("tasks/")
     assert (artifact_root / rows[0].storage_key).read_bytes() == content
     assert data["checksum"] == body.checksum
+    stages = {
+        args[0]
+        for args, _kwargs in metric_calls
+        if len(args) >= 2 and args[1] in {"ok", "hit", "miss"}
+    }
+    assert {"collect", "trust", "precheck", "stage", "publish", "commit"} <= stages
+    assert any(
+        kwargs.get("hash_bytes") and kwargs.get("logical_read_bytes")
+        for _args, kwargs in metric_calls
+    )
 
 
 async def test_skill_origin_registration_reads_output_root(

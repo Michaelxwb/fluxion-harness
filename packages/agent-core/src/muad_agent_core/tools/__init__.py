@@ -1,4 +1,3 @@
-from .attachments import AttachmentReadTools, ResolvedAttachment
 from .capabilities import ToolAssembly, ToolCapabilityMissing
 from .identity import AssistantTurn, PreparedCall, ToolCall
 from .outcome import (
@@ -70,7 +69,6 @@ __all__ = [
     "MCP_TOOL_NAMESPACE",
     "MAX_PARALLEL_LIMIT",
     "ArtifactRef",
-    "AttachmentReadTools",
     "ArtifactRole",
     "AgentDisposition",
     "AssistantTurn",
@@ -88,7 +86,6 @@ __all__ = [
     "PreparedCall",
     "PreparedToolCall",
     "REFERENCE_READ_HINT",
-    "ResolvedAttachment",
     "ReviewRequired",
     "RunnableToolCall",
     "ToolAlreadyRegisteredError",

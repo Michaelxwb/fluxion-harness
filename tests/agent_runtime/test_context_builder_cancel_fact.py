@@ -86,10 +86,17 @@ async def test_cancelled_incomplete_tool_call_gets_unknown_synthetic_fact(
             "text": "",
             "tool_calls": [
                 {"id": "call-done", "name": "execute", "registry_name": "execute"},
+                {"id": "call-review", "name": "execute", "registry_name": "execute"},
                 {"id": "call-pending", "name": "execute", "registry_name": "execute"},
             ],
         },
     )
+    for call_id in ("call-done", "call-review"):
+        await _append(
+            tenant, conversation_id, run_id, "TOOL_CALL",
+            {"state": "COMPLETED", "tool_call_id": call_id, "preview": "awaiting-review",
+             "outcome": {"error_code": "COMMAND_REVIEW_PENDING"}},
+        )
     await _append(
         tenant, conversation_id, run_id, "TOOL_CALL",
         {"state": "COMPLETED", "tool_call_id": "call-done", "preview": "done-result"},
@@ -102,7 +109,8 @@ async def test_cancelled_incomplete_tool_call_gets_unknown_synthetic_fact(
 
     loaded = await _load(tenant, conversation_id)
     assistant_calls, tools = _tool_pairs(loaded.messages)
-    assert assistant_calls == {"call-done", "call-pending"}
+    assert assistant_calls == {"call-done", "call-review", "call-pending"}
+    assert tools["call-review"] == "awaiting-review"
     assert set(tools) == assistant_calls, "assistant tool_calls and TOOL messages stay paired"
     assert tools["call-done"] == "done-result"
     synthetic = tools["call-pending"]

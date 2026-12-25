@@ -14,6 +14,7 @@ from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import AgenticSuspension
 from muad_agent_worker.application.agentic.tools import build_registry
 from muad_agent_worker.worker.agentic_skills import AgenticSkillTools
+from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_contracts import (
     CompletionMode,
     OperationStatus,
@@ -37,7 +38,7 @@ from agent_worker.test_scheduled_v2_agentic_adapter import (
 pytestmark = pytest.mark.integration
 
 
-def _skill(*, execution_mode: str = "SYNC") -> SnapshotSkill:
+def _skill(channel: str, *, execution_mode: str = "SYNC") -> SnapshotSkill:
     return SnapshotSkill(
         skill_id=SKILL_ID,
         key="report",
@@ -48,7 +49,19 @@ def _skill(*, execution_mode: str = "SYNC") -> SnapshotSkill:
         source="ADMIN",
         risk_level="normal",
         execution_mode=execution_mode,
-        frontmatter={"key": "report", "name": "报告", "description": "生成报告"},
+        frontmatter={
+            "key": "report", "name": "报告", "description": "生成报告",
+            "invocation_contract": {
+                "version": 1,
+                "invocation": channel,
+                "schema": {
+                    "type": "object",
+                    "properties": {"date": {"type": "string"}},
+                    "required": ["date"],
+                    "additionalProperties": False,
+                },
+            },
+        },
     )
 
 
@@ -178,7 +191,15 @@ class _Resolver:
         return self.root
 
 
+_CHANNELS = pytest.mark.parametrize(
+    ("channel", "payload", "argv"),
+    [("stdin", {"date": "2026-03-07"}, ()), ("argv", {}, ("--date", "2026-03-07"))],
+)
+
+
+@_CHANNELS
 async def test_sync_skill_request_passes_input_and_argv_separately(
+    channel: str, payload: dict[str, str], argv: tuple[str, ...],
     tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from muad_agent_worker.worker import agentic_skills
@@ -204,17 +225,19 @@ async def test_sync_skill_request_passes_input_and_argv_separately(
     (tmp_path / "scripts").mkdir()
     selected = tmp_path / "scripts/report.mjs"
     selected.touch()
-    skill = _skill()
+    skill = _skill(channel)
     skill.frontmatter["entrypoint"] = "scripts/report.mjs"
-    result = await tools.call(
-        skill, "run", {"company_id": "22921947"}, ("--date", "2026-03-07"), call_id="call-1"
-    )
+    with pytest.raises(TaskExecutionError) as mixed:
+        await tools.call(skill, "run", {"company_id": "22921947"}, ("--date", "2026-03-07"), call_id="bad")
+    assert mixed.value.detail and mixed.value.detail["reason"] == "CHANNEL_MISMATCH"
+    assert executor.request is None
+    result = await tools.call(skill, "run", payload, argv, call_id="call-1")
 
     assert result == "ok"
     assert executor.request is not None
     assert executor.request.script == selected
-    assert executor.request.input == {"company_id": "22921947"}
-    assert executor.request.argv == ("--date", "2026-03-07")
+    assert executor.request.input == payload
+    assert executor.request.argv == argv
     assert "argv" not in executor.request.input
 
 
@@ -256,7 +279,9 @@ class _RecordingOperations:
         )
 
 
+@_CHANNELS
 async def test_async_child_task_keeps_input_in_stdin_and_argv_in_snapshot(
+    channel: str, payload: dict[str, str], argv: tuple[str, ...],
     tenant: TenantContext, tmp_path: Path
 ) -> None:
     from muad_agent_worker.infrastructure.models.task import TaskExecution
@@ -264,7 +289,7 @@ async def test_async_child_task_keeps_input_in_stdin_and_argv_in_snapshot(
 
     task = await insert_task(tenant, agentic_snapshot())
     operations = _RecordingOperations()
-    skill = _skill(execution_mode="ASYNC")
+    skill = _skill(channel, execution_mode="ASYNC")
     tools = AgenticSkillTools(
         task=task,
         resolver=_Resolver(tmp_path),  # type: ignore[arg-type]
@@ -281,14 +306,14 @@ async def test_async_child_task_keeps_input_in_stdin_and_argv_in_snapshot(
     await tools.call(
         skill,
         f"skill::{skill.skill_id}::run",
-        {"company_id": "22921947"},
-        ("--date", "2026-03-07"),
+        payload,
+        argv,
         call_id="call-1",
     )
 
     assert operations.submits[0]["arguments"] == {
-        "input": {"company_id": "22921947"},
-        "argv": ["--date", "2026-03-07"],
+        "input": payload,
+        "argv": list(argv),
     }
     async with tenant.session_factory() as session:
         child = await session.scalar(
@@ -298,5 +323,5 @@ async def test_async_child_task_keeps_input_in_stdin_and_argv_in_snapshot(
         )
     assert child is not None
     assert child.task_type == "SKILL"
-    assert child.input_json == {"company_id": "22921947"}
-    assert child.execution_snapshot_json["argv"] == ["--date", "2026-03-07"]
+    assert child.input_json == payload
+    assert child.execution_snapshot_json["argv"] == list(argv)

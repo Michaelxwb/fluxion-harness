@@ -146,3 +146,62 @@ def test_cleanup_staged_removes_only_expired_files(tmp_path: Path) -> None:
     assert store.cleanup_staged(older_than_sec=3600) == 1
     assert not old.exists()
     assert fresh.exists()
+
+
+def test_stage_append_key_streams_merged_bytes_and_hashes(tmp_path: Path) -> None:
+    store = NfsArtifactStore(tmp_path)
+    store.write("docs/a.txt", b"first-")
+    staged, size, checksum = store.stage_append_key("docs/a.txt", b"second", max_bytes=64)
+    try:
+        assert staged.read_bytes() == b"first-second"
+        assert size == 12
+        assert checksum == "sha256:" + hashlib.sha256(b"first-second").hexdigest()
+        assert staged.parent == tmp_path / ".staging"
+    finally:
+        store.discard_staged(staged)
+
+
+@pytest.mark.parametrize("component", ["file", "dir"])
+def test_stage_append_key_rejects_symlink_components(tmp_path: Path, component: str) -> None:
+    store = NfsArtifactStore(tmp_path)
+    outside = tmp_path.parent / f"outside-{tmp_path.name}"
+    outside.mkdir(exist_ok=True)
+    (outside / "secret.txt").write_bytes(b"secret")
+    if component == "file":
+        (tmp_path / "link.txt").symlink_to(outside / "secret.txt")
+        key = "link.txt"
+    else:
+        (tmp_path / "linked").symlink_to(outside, target_is_directory=True)
+        key = "linked/secret.txt"
+    with pytest.raises(ValueError, match="invalid storage_key"):
+        store.stage_append_key(key, b"+more", max_bytes=1024)
+    staging = tmp_path / ".staging"
+    assert not staging.exists() or not list(staging.iterdir())
+
+
+def test_stage_append_fd_closes_descriptor_on_limit_error(tmp_path: Path) -> None:
+    store = NfsArtifactStore(tmp_path)
+    source = tmp_path / "existing.bin"
+    source.write_bytes(b"12345")
+    fd = os.open(source, os.O_RDONLY)
+    with pytest.raises(ValueError, match="append exceeds max_bytes"):
+        store._stage_append_fd(fd, b"x", max_bytes=5)  # noqa: SLF001
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("component", ["file", "dir"])
+def test_stage_append_path_rejects_symlink_components(tmp_path: Path, component: str) -> None:
+    store = NfsArtifactStore(tmp_path)
+    outside = tmp_path.parent / f"outside-path-{tmp_path.name}"
+    outside.mkdir(exist_ok=True)
+    (outside / "secret.txt").write_bytes(b"secret")
+    if component == "file":
+        link = tmp_path / "link.txt"
+        link.symlink_to(outside / "secret.txt")
+        existing = link
+    else:
+        (tmp_path / "linked").symlink_to(outside, target_is_directory=True)
+        existing = tmp_path / "linked" / "secret.txt"
+    with pytest.raises(ValueError, match="invalid storage_key"):
+        store.stage_append(existing, b"+more", max_bytes=1024)

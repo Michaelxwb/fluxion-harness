@@ -162,7 +162,54 @@ async def configured_host_egress(
         or config.stop_margin_seconds < minimum_stop_margin_seconds + settings.egress_cleanup_sec
     ):
         raise MeteringUnavailable("host storage and sufficient shutdown margin required")
-    async with _active_host(
-        settings, config, budget, session_factory(), claim(), reader, public_policy, audit_identity
-    ) as root:
+    sessions = session_factory()
+    source = claim()
+    redis = create_redis_client(
+        settings.redis_url,
+        mode=settings.redis_mode,
+        seeds=[item.strip() for item in settings.redis_cluster_seeds.split(",") if item.strip()],
+        max_connections=settings.redis_max_connections,
+    )
+    root: HostEgressExecution | None = None
+    try:
+        meter = SharedRedisMeter(redis, domain=config.domain, epoch=config.epoch)
+        await _publish_policy(meter, sessions, source.tenant_id, public_policy)
+        root = await HostEgressExecution.create(
+            settings=config,
+            budget=budget,
+            sessions=sessions,
+            redis=redis,
+            claim=source,
+            reader=reader,
+            resolve=_resolver(meter),
+            observe=DatabaseAttemptObserver(
+                sessions, audit_identity, timeout_seconds=config.lifetime.cleanup_seconds
+            )
+            if audit_identity is not None
+            else None,
+        )
+    except BaseException:
+        await redis.aclose()
+        raise
+    failed = False
+    try:
         yield root
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if root is None:
+            await redis.aclose()
+        else:
+            async def close_resources() -> None:
+                try:
+                    await _close_host(
+                        root, config.stop_margin_seconds, already_failed=failed
+                    )
+                finally:
+                    await redis.aclose()
+
+            if root.has_active_ownership():
+                root.schedule_resource_closer(close_resources)
+            else:
+                await close_resources()

@@ -7,8 +7,8 @@ import json
 import uuid
 
 import pytest
-from muad_agent_core.tools.result_budget import derive_tool_result_budget
 from muad_agent_core.tools import reference_payload as shared_reference_payload
+from muad_agent_core.tools.result_budget import derive_tool_result_budget
 from muad_agent_runtime.application.attachments.tool_results import (
     ArtifactResultWriter,
     reference_payload,

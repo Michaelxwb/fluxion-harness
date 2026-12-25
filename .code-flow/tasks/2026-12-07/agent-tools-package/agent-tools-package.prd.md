@@ -1,8 +1,8 @@
 # Agent Tools 统一包重构 PRD
 
-2026-12-12 · v0.2 · 范围调整，待评审
+2026-12-23 · v0.3 · 范围调整，待评审
 
-> **范围承接说明（2026-12-23）**：附件读取工具（`read_attachment`、`view_image`，含图片误读引导）的统一已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接，实现落点为 `packages/agent-tools/src/muad_agent_tools/shared/attachments.py`；本文其余工具迁移、同名契约统一与定时任务增强范围不变，实施与任务拆解时不再重复纳入附件读取工具。
+> **范围承接说明（2026-12-23）**：附件读取工具（`read_attachment`、`view_image`，含图片误读引导）及共享抽取实现（文档抽取、归档/成员路径 helper、常量与按实例缓存）的统一已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接，实现落点为 `packages/agent-tools/src/muad_agent_tools/shared/attachments.py` 及同目录迁入的归档/路径 helper。**依赖边界例外**：A09 迁入的共享附件/归档模块可在解析函数内延迟 import 文档解析库（`pypdf`/`python-docx`/`openpyxl`/`python-pptx`，依赖只在 `packages/agent-tools/pyproject.toml` 声明一次），仍不得 import SQLAlchemy/FastAPI/Redis/httpx 或任何 app 模块，也不得在模块顶层 import 解析库；其余工具仍只依赖 workspace 基础包。本文其余工具迁移、同名契约统一与定时任务增强范围不变，实施与任务拆解时不再重复纳入附件读取工具。
 
 ## 第一原则
 
@@ -57,7 +57,7 @@ Runtime 和 Worker 分别实现了执行、Skill 读取、附件和任务查询�
 
 - 不新增工具能力、不改模型可见行为（纯搬迁阶段）；
 - 不把 MCP 动态目录变成内置工具；
-- 不新增部署单元、第三方依赖、数据表或迁移；
+- 不新增部署单元、数据表或迁移；除 A09 移入的共享附件/归档抽取模块所需的文档解析库（在共享包 `pyproject.toml` 显式声明、函数内延迟 import）外，不新增第三方依赖；
 - 不做兼容层、双写、旧路径 re-export；
 - 不在本次做运行时工具动态插件加载；
 - 不在本次改 Skill 本身的内容或授权模型；
@@ -131,7 +131,7 @@ Runtime 和 Worker 分别实现了执行、Skill 读取、附件和任务查询�
 
 - 纯搬迁不能引入新的每请求 I/O、DB 查询、网络调用或动态发现；
 - port 只做委托，不新开 session、不复制缓存、不改变事务边界；
-- package 只依赖 workspace 基础包（`muad-agent-core` / `muad-contracts` / `muad-logging` 等），不 import SQLAlchemy、FastAPI、Redis、httpx 或 app 模块；
+- package 只依赖 workspace 基础包（`muad-agent-core` / `muad-contracts` / `muad-logging` 等），不 import SQLAlchemy、FastAPI、Redis、httpx 或 app 模块；唯一例外是 A09 迁入的共享附件/归档抽取模块，可函数内延迟导入文档解析库（`pypdf`/`python-docx`/`openpyxl`/`python-pptx`），依赖只在共享包声明一次，禁止顶层 import；
 - 性能基线至少覆盖：服务启动/import、`build_registry`、handler P50/P95、RSS、镜像大小、测试耗时；
 - 用相同环境、数据和负载交替重复测量变更前后版本，逐项检查两端及受影响的用户流程。出现变慢或资源消耗增长时定位并复测，无法区分波动与回归时不判通过。
 

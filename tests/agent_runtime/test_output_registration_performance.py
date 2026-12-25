@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from muad_agent_core.skill import OutputFile, checksum_file
+from muad_agent_core.skill import OutputFile
 from muad_agent_runtime.application.attachments.output_service import (
     OutputArtifactWriter,
     OutputScope,

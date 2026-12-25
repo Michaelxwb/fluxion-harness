@@ -168,27 +168,50 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         for task in background:
             with suppress(asyncio.CancelledError):
                 await task
+        errors: list[Exception] = []
+
+        async def attempt(label: str, operation) -> None:
+            try:
+                await operation()
+            except Exception as exc:  # noqa: BLE001 - finish every shutdown resource
+                logger.warning(
+                    "worker_shutdown_resource_close_failed",
+                    extra={"resource": label, "error_type": type(exc).__name__},
+                )
+                errors.append(exc)
+
         if supervisor is not None:
-            await supervisor.aclose()
-        await wakeup_notifier.aclose()
-        await wakeup_listener.aclose()
-        await leader.aclose()
-        await cancel_hints.aclose()
-        await settings_client.aclose()
+            try:
+                await supervisor.aclose()
+            except Exception as exc:  # noqa: BLE001 - finish every shutdown resource
+                logger.warning(
+                    "worker_shutdown_resource_close_failed",
+                    extra={"resource": "supervisor", "error_type": type(exc).__name__},
+                )
+                errors.append(exc)
+        await attempt("wakeup_notifier", wakeup_notifier.aclose)
+        await attempt("wakeup_listener", wakeup_listener.aclose)
+        await attempt("leader", leader.aclose)
+        await attempt("cancel_hints", cancel_hints.aclose)
+        await attempt("settings_client", settings_client.aclose)
         # 退出后不留真实 Setting 源：同进程再次进入（测试/多次 lifespan）回落到空对象，
         # 否则一个已切断的 Console 会被后续请求当成"当前设置源"。
         app.state.platform_settings_client = NullPlatformSettingsClient()
         app.state.channel_targets_client = NullChannelTargetsClient()
         app.state.agentic_mcp = None
-        await agentic_mcp.aclose()
-        await pools.aclose()
+        await attempt("agentic_mcp", agentic_mcp.aclose)
+        await attempt("pools", pools.aclose)
         app.state.http_pools = None
-    if fallback_engine is not None:
-        await fallback_engine.dispose()
-    app.state.maintenance_fallback_engine = None
-    await dispose_engine()
-    # 测试/同进程重入不继承上一轮启动快照；生产退出后进程即结束。
-    app.state.settings = None
+        try:
+            if fallback_engine is not None:
+                await attempt("fallback_engine", fallback_engine.dispose)
+            app.state.maintenance_fallback_engine = None
+        finally:
+            await dispose_engine()
+            # 测试/同进程重入不继承上一轮启动快照；生产退出后进程即结束。
+            app.state.settings = None
+        if errors:
+            raise errors[0]
 
 
 async def _db_counters_loop() -> None:

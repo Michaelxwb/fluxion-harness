@@ -34,7 +34,8 @@ from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
 from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_artifact_store import NfsArtifactStore
-from muad_common import process_settings
+from muad_common.tick_batcher import RenewalBatch, drain_renewals
+from muad_common import TickBatcher, TickEntry, process_settings
 from muad_common.db_counters import db_stage, db_stage_scope
 from muad_contracts import (
     OUTBOUND_CHANNELS,
@@ -119,6 +120,9 @@ from ..metrics import (
     RUN_ADMISSION_CREATE_STAGE_SECONDS,
     RUN_ADMISSION_METRIC,
     RUN_ADMISSION_STAGE_SECONDS,
+    RUN_BATCH_ENTRIES_METRIC,
+    RUN_BATCH_OPS_METRIC,
+    RUN_BATCH_TICK_METRIC,
     RUN_CONSUME_SECONDS,
     RUN_FINALIZE_SECONDS,
     RUN_LEASE_RENEW_FAILURES_TOTAL,
@@ -227,6 +231,7 @@ from .event_tail_hub import (
 )
 from .execution_status import project_execution_status
 from .executor import (
+    MAX_INLINE_RESULT_BYTES,
     ExecutionDefaults,
     ExecutorCredentials,
     ExecutorEvent,
@@ -1501,7 +1506,14 @@ class CancelProbeCoordinator:
         while self._pending:
             batch, self._pending = self._pending, []
             try:
-                results = await self._query(batch)
+                results = await asyncio.wait_for(
+                    self._query(batch), timeout=CANCEL_PROBE_QUERY_TIMEOUT_SEC
+                )
+            except asyncio.CancelledError:
+                for item in batch:
+                    if not item.future.done():
+                        item.future.cancel()
+                raise
             except Exception as exc:  # noqa: BLE001 - 显式回传给每个等待者
                 for item in batch:
                     if not item.future.done():
@@ -1565,6 +1577,363 @@ def cancel_probe_coordinator() -> CancelProbeCoordinator:
     if _CANCEL_COORDINATOR is None:
         _CANCEL_COORDINATOR = CancelProbeCoordinator()
     return _CANCEL_COORDINATOR
+
+
+#: FEAT-19：取消 hint / 续租进程级批处理节拍与有界分块（不新增平台配置）。
+RUN_TICK_INTERVAL_SEC = 0.25
+RUN_RENEW_BATCH_SIZE = 64
+RUN_RENEW_TICK_BUDGET_SEC = 1.0
+RUN_CANCEL_HINT_TIMEOUT_SEC = 0.2
+RUN_CANCEL_CONFIRM_TIMEOUT_SEC = 0.5
+RUN_RENEW_QUERY_TIMEOUT_SEC = 1.0
+RUN_RENEW_FALLBACK_CONCURRENCY = 8
+RUN_RENEW_FALLBACK_RESERVE_SEC = 0.25
+CANCEL_PROBE_QUERY_TIMEOUT_SEC = 0.5
+
+
+@dataclass(slots=True)
+class _RunBatchEntry:
+    run_id: uuid.UUID
+    tenant_id: str
+    identity: ExecutionIdentity
+    hint_store: CancelHintStore
+    lease_sec: int
+    hint: bool = False
+    cancelled: bool = False
+    last_hint_at: float = 0.0
+
+
+@dataclass(slots=True)
+class _RenewRequest:
+    identity: ExecutionIdentity
+    lease_sec: int
+    future: asyncio.Future[bool]
+    deadline: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRunRenewRequest:
+    tenant_id: str
+    run_id: uuid.UUID
+    owner: str
+    epoch: int
+    lease_sec: float
+
+
+_RENEW_RUNS_BATCH_SQL = sa.text(
+    """
+    WITH requested AS (
+        SELECT item ->> 'tenant_id' AS tenant_id,
+               (item ->> 'run_id')::uuid AS run_id,
+               item ->> 'owner' AS owner,
+               (item ->> 'epoch')::integer AS epoch,
+               (item ->> 'lease_sec')::double precision AS lease_sec
+        FROM jsonb_array_elements(CAST(:payload AS jsonb)) AS item
+    ), locked AS MATERIALIZED (
+        SELECT r.id, r.tenant_id, r.lease_owner, r.execution_epoch, r.lease_until,
+               r.deadline_at, req.owner AS expected_owner, req.epoch AS expected_epoch,
+               req.lease_sec
+        FROM requested req
+        JOIN runtime.run_record r
+          ON r.tenant_id = req.tenant_id AND r.id = req.run_id
+        WHERE r.is_deleted = false
+          AND r.status = 'RUNNING'
+          AND r.lease_owner = req.owner
+          AND r.execution_epoch = req.epoch
+        ORDER BY r.tenant_id, r.id
+        FOR UPDATE OF r
+    ), renewed AS (
+        UPDATE runtime.run_record r
+        SET lease_until = clock_timestamp() + make_interval(secs => l.lease_sec),
+            heartbeat_at = clock_timestamp(),
+            update_time = clock_timestamp()
+        FROM locked l
+        WHERE r.id = l.id AND r.tenant_id = l.tenant_id
+          AND l.lease_until > clock_timestamp()
+          AND (l.deadline_at IS NULL OR l.deadline_at > clock_timestamp())
+        RETURNING r.id, r.tenant_id
+    )
+    SELECT l.tenant_id AS tenant_id, l.id AS run_id,
+           l.expected_owner AS owner, l.expected_epoch AS epoch,
+           (rn.id IS NOT NULL) AS renewed
+    FROM locked l
+    LEFT JOIN renewed rn ON rn.id = l.id AND rn.tenant_id = l.tenant_id
+    ORDER BY l.tenant_id, l.id
+    """
+)
+
+
+async def renew_runs_batch(
+    requests: Sequence[BatchRunRenewRequest],
+) -> dict[tuple[str, uuid.UUID, str, int], bool]:
+    """Renew active Runs in bounded batches with deterministic row lock order (PG clock)."""
+    if not requests:
+        return {}
+    payload = json.dumps(
+        [
+            {
+                "tenant_id": request.tenant_id,
+                "run_id": str(request.run_id),
+                "owner": request.owner,
+                "epoch": request.epoch,
+                "lease_sec": request.lease_sec,
+            }
+            for request in requests
+        ]
+    )
+    factory = get_session_factory()
+    async with factory() as session, session.begin():
+        rows = (await session.execute(_RENEW_RUNS_BATCH_SQL, {"payload": payload})).all()
+    results: dict[tuple[str, uuid.UUID, str, int], bool] = {
+        (request.tenant_id, request.run_id, request.owner, request.epoch): False
+        for request in requests
+    }
+    for row in rows:
+        key = (row.tenant_id, row.run_id, row.owner, int(row.epoch))
+        if key in results:
+            results[key] = bool(row.renewed)
+    return results
+
+
+class RunTickCoordinator:
+    """Runtime process-local batch control: Redis hint MGET + chunked PG lease renewal."""
+
+    def __init__(self) -> None:
+        self._entries: dict[uuid.UUID, _RunBatchEntry] = {}
+        self._pending_renewals: list[_RenewRequest] = []
+        self._batcher: TickBatcher[_RunBatchEntry] = TickBatcher(
+            interval_sec=RUN_TICK_INTERVAL_SEC,
+            tick=self._on_tick,
+            name="runtime-run-control",
+        )
+        self.redis_operations = 0
+        self.pg_operations = 0
+        self._closed = False
+
+    def register(
+        self,
+        run: RunRecord,
+        *,
+        hint_store: CancelHintStore,
+        lease_sec: int,
+    ) -> None:
+        if run.lease_owner is None:
+            return
+        entry = _RunBatchEntry(
+            run_id=run.id,
+            tenant_id=run.tenant_id,
+            identity=ExecutionIdentity.of(run),
+            hint_store=hint_store,
+            lease_sec=lease_sec,
+        )
+        self._entries[run.id] = entry
+        self._batcher.register(run.id, entry)
+
+    def unregister(self, run_id: uuid.UUID) -> None:
+        self._entries.pop(run_id, None)
+        self._batcher.unregister(run_id)
+
+    async def hinted_or_cancelled(self, run_id: uuid.UUID) -> bool:
+        entry = self._entries.get(run_id)
+        return bool(entry is not None and (entry.hint or entry.cancelled))
+
+    async def confirm_cancel(self, run_id: uuid.UUID, identity: ExecutionIdentity) -> bool:
+        entry = self._entries.get(run_id)
+        if entry is not None and entry.cancelled:
+            return True
+        verdict = await cancel_probe_coordinator().check(identity)
+        if verdict and entry is not None:
+            entry.cancelled = True
+        return verdict
+
+    async def renew(
+        self,
+        identity: ExecutionIdentity,
+        *,
+        lease_sec: int,
+        deadline: float | None = None,
+    ) -> bool:
+        if self._closed:
+            raise RuntimeError("run tick coordinator is closed")
+        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        async with asyncio.timeout_at(deadline):
+            if deadline is not None and deadline <= asyncio.get_running_loop().time():
+                raise TimeoutError("renewal deadline expired")
+            self._pending_renewals.append(
+                _RenewRequest(
+                    identity=identity,
+                    lease_sec=lease_sec,
+                    future=future,
+                    deadline=deadline,
+                )
+            )
+            self._batcher.wake()
+            return await future
+
+    async def _on_tick(self, entries: tuple[TickEntry[_RunBatchEntry], ...]) -> None:
+        active = [
+            item.value
+            for item in entries
+            if self._entries.get(item.key) is item.value
+        ]
+        now = time.monotonic()
+        due = [
+            item
+            for item in active
+            if item.last_hint_at == 0.0
+            or now - item.last_hint_at >= self._batcher.interval_sec
+        ]
+        if due:
+            await self._tick_hints(due, started_at=now)
+        await self._tick_renewals()
+
+    async def _tick_hints(
+        self, active: list[_RunBatchEntry], *, started_at: float | None = None
+    ) -> None:
+        probe_started = time.monotonic() if started_at is None else started_at
+        for item in active:
+            item.last_hint_at = probe_started
+        groups: dict[int, tuple[CancelHintStore, list[_RunBatchEntry]]] = {}
+        for entry in active:
+            key = id(entry.hint_store)
+            if key not in groups:
+                groups[key] = (entry.hint_store, [])
+            groups[key][1].append(entry)
+        redis_ops = 0
+        failed = False
+        for store, items in groups.values():
+            ids = [item.run_id for item in items]
+            hits: set[uuid.UUID] = set()
+            try:
+                async def _fetch_hits(items=items, ids=ids, store=store):
+                    many = getattr(store, "is_set_many", None)
+                    if many is not None:
+                        if isinstance(store, NullCancelHintStore):
+                            return set(), 0
+                        return await many(ids), 1
+                    verdicts = await asyncio.gather(*(store.is_set(item_id) for item_id in ids))
+                    return {item_id for item_id, hit in zip(ids, verdicts, strict=True) if hit}, len(ids)
+
+                hits, ops = await asyncio.wait_for(
+                    _fetch_hits(), timeout=RUN_CANCEL_HINT_TIMEOUT_SEC
+                )
+                redis_ops += ops
+            except Exception as exc:  # noqa: BLE001 - Redis failure falls back to PG authority
+                failed = True
+                hits = set()
+                logger.warning(
+                    "run_cancel_hint_batch_failed",
+                    extra={"error_type": type(exc).__name__, "batch": len(items)},
+                )
+            for item in items:
+                item.hint = item.run_id in hits
+        hit_entries = [entry for entry in active if entry.hint and not entry.cancelled]
+        pg_ops = 0
+        if hit_entries:
+            pg_ops = 1
+            try:
+                verdicts = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            cancel_probe_coordinator().check(entry.identity)
+                            for entry in hit_entries
+                        ),
+                        return_exceptions=True,
+                    ),
+                    timeout=RUN_CANCEL_CONFIRM_TIMEOUT_SEC,
+                )
+            except Exception as exc:  # noqa: BLE001 - bounded degradation to next tick
+                failed = True
+                verdicts = tuple(exc for _ in hit_entries)
+                logger.warning(
+                    "run_cancel_confirm_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+            for entry, verdict in zip(hit_entries, verdicts, strict=True):
+                if isinstance(verdict, BaseException):
+                    failed = True
+                    logger.warning(
+                        "run_cancel_confirm_failed",
+                        extra={"error_type": type(verdict).__name__},
+                    )
+                elif verdict:
+                    entry.cancelled = True
+        if redis_ops:
+            self.redis_operations += redis_ops
+            record_counter(RUN_BATCH_OPS_METRIC, redis_ops, {"mode": "cancel_hint", "kind": "redis"})
+        if pg_ops:
+            self.pg_operations += pg_ops
+            record_counter(RUN_BATCH_OPS_METRIC, pg_ops, {"mode": "cancel_hint", "kind": "pg"})
+        record_counter(RUN_BATCH_ENTRIES_METRIC, len(active), {"mode": "cancel_hint"})
+        record_counter(
+            RUN_BATCH_TICK_METRIC,
+            1,
+            {"mode": "cancel_hint", "status": "failed" if failed else "ok"},
+        )
+
+    async def _tick_renewals(self) -> None:
+        if self._pending_renewals:
+            await drain_renewals(
+                self._pending_renewals, RUN_RENEW_BATCH_SIZE, RUN_RENEW_TICK_BUDGET_SEC,
+                self._renew_chunk, self._batcher.wake,
+            )
+
+    async def _renew_chunk(self, chunk: list[_RenewRequest]) -> None:
+        async def batch(items: list[_RenewRequest]) -> dict[tuple[str, uuid.UUID, str, int], bool]:
+            return await renew_runs_batch([
+                BatchRunRenewRequest(
+                    tenant_id=r.identity.tenant_id, run_id=r.identity.run_id,
+                    owner=r.identity.owner, epoch=r.identity.epoch, lease_sec=float(r.lease_sec),
+                ) for r in items
+            ])
+
+        policy = RenewalBatch(
+            key=lambda r: (r.identity.tenant_id, r.identity.run_id, r.identity.owner, r.identity.epoch),
+            batch=batch,
+            single=lambda r: renew_execution(get_session_factory(), r.identity, lease_sec=r.lease_sec),
+            missing=False,
+            budget=RUN_RENEW_TICK_BUDGET_SEC,
+            query_timeout=RUN_RENEW_QUERY_TIMEOUT_SEC,
+            reserve=RUN_RENEW_FALLBACK_RESERVE_SEC,
+            concurrency=RUN_RENEW_FALLBACK_CONCURRENCY,
+        )
+        operations, count, ok = await policy.run(chunk, self._pending_renewals)
+        self.pg_operations += operations
+        record_counter(RUN_BATCH_OPS_METRIC, operations, {"mode": "renew", "kind": "pg"})
+        record_counter(RUN_BATCH_ENTRIES_METRIC, count, {"mode": "renew"})
+        record_counter(
+            RUN_BATCH_TICK_METRIC, 1, {"mode": "renew", "status": "ok" if ok else "failed"},
+        )
+
+    async def aclose(self) -> None:
+        self._closed = True
+        for request in self._pending_renewals:
+            if not request.future.done():
+                request.future.cancel()
+        self._pending_renewals.clear()
+        await self._batcher.aclose()
+
+
+_RUN_TICK_COORDINATORS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, RunTickCoordinator] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def run_tick_coordinator() -> RunTickCoordinator:
+    loop = asyncio.get_running_loop()
+    coordinator = _RUN_TICK_COORDINATORS.get(loop)
+    if coordinator is None:
+        coordinator = RunTickCoordinator()
+        _RUN_TICK_COORDINATORS[loop] = coordinator
+    return coordinator
+
+
+async def rebuild_run_tick_coordinator() -> None:
+    """Test helper: close the current loop's coordinator so no background task leaks."""
+    loop = asyncio.get_running_loop()
+    coordinator = _RUN_TICK_COORDINATORS.pop(loop, None)
+    if coordinator is not None:
+        await coordinator.aclose()
 
 
 _RUN_OUTPUT_ATTACHMENTS_SQL = sa.text(
@@ -3893,7 +4262,8 @@ class RunService:
     def _cancel_probe_check(self, run: RunRecord) -> Any:
         """构造批次化取消探测回调：进程内全部活跃 Run 合并为一条 PG 兜底查询。"""
         identity = ExecutionIdentity.of(run)
-        return lambda: cancel_probe_coordinator().check(identity)
+        coordinator = run_tick_coordinator()
+        return lambda: coordinator.confirm_cancel(run.id, identity)
 
     async def _cancel_state_in_db(self, run: RunRecord) -> bool:
         """PG 权威判定：Run 仍存在、未请求取消、执行身份仍有效（失约即停）。"""
@@ -4036,7 +4406,7 @@ class RunService:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 return "exhausted", None
-            task: asyncio.Task[bool] = asyncio.create_task(self._renew_lease(run))
+            task = asyncio.create_task(self._renew_lease(run, deadline=deadline))
             renew_started = time.monotonic()
             try:
                 done = await self._wait_renew_attempt(task, remaining)
@@ -4065,9 +4435,13 @@ class RunService:
             record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
             return "lost", None
 
-    async def _renew_lease(self, run: RunRecord) -> bool:
-        return await renew_execution(
-            get_session_factory(), ExecutionIdentity.of(run), lease_sec=self._settings.run_lease_sec
+    async def _renew_lease(
+        self, run: RunRecord, *, deadline: float | None = None
+    ) -> bool:
+        return await run_tick_coordinator().renew(
+            ExecutionIdentity.of(run),
+            lease_sec=self._settings.run_lease_sec,
+            deadline=deadline,
         )
 
     def _reply_locale_resolver(
@@ -4114,7 +4488,18 @@ class RunService:
         )
         from .execution_checkpoint import execution_checkpoint
 
-        progress, raw_port, async_policy = await execution_checkpoint(get_session_factory(), run)
+        from muad_agent_core.tools.result_budget import derive_tool_result_budget
+        from .async_tools.materialization import materialize_local_round
+        from .attachments.tool_results import ArtifactResultWriter
+
+        delayed: dict[uuid.UUID, dict[str, Any]] = {}
+        progress, raw_port, async_policy = await execution_checkpoint(
+            get_session_factory(), run, delayed=delayed,
+        )
+        restored = await materialize_local_round(
+            get_session_factory(), run, delayed, ArtifactResultWriter(self._artifact_root),
+            derive_tool_result_budget(compaction), MAX_INLINE_RESULT_BYTES,
+        ) if delayed else {}
         port = flushable_event_port(raw_port)
         history = await self._restored_history(run, history, progress, compaction)
         skill_context = (
@@ -4124,6 +4509,8 @@ class RunService:
             if run.execution_epoch > 1 else ActiveSkillContext()
         )
         merged_messages = skill_context.merge(history.messages)
+        if restored:
+            merged_messages = _restore_delayed_messages(merged_messages, restored, delayed)
 
         async def persist_drained_events(events: Sequence[ExecutorEvent]) -> None:
             await self._persist_event_group(run, submission_id, events)
@@ -4145,7 +4532,7 @@ class RunService:
                     read_bytes=self._read_artifact_bytes,
                 ),
                 is_cancel_requested=_CancelProbe(
-                    hint_set=lambda: self._cancel_hints.is_set(run.id),
+                    hint_set=lambda: run_tick_coordinator().hinted_or_cancelled(run.id),
                     check_db=self._cancel_probe_check(run),
                 ).check,
                 skills=tuple(skills),
@@ -4193,6 +4580,7 @@ class RunService:
                     entry_id=entry_id_of(run.channel_json),
                     submission_id=submission_id,
                     memory_resume_ref=memory_resume_ref,
+                    task_family=run.task_family,
                 ),
             )
         )
@@ -4251,6 +4639,12 @@ class RunService:
         # RUN_ABANDONED。心跳与执行器分离后，准备再慢也不会失约。
         active = lifecycle or current_execution_lifecycle() or ExecutionLifecycle()
         token = bind_execution_lifecycle(active)
+        control_coordinator = run_tick_coordinator()
+        control_coordinator.register(
+            run,
+            hint_store=self._cancel_hints,
+            lease_sec=self._settings.run_lease_sec,
+        )
         owns_heartbeat = heartbeat_task is None
         heartbeat = heartbeat_task or asyncio.create_task(
             cast(
@@ -4333,6 +4727,7 @@ class RunService:
                 if owns_heartbeat:
                     await active.stop_heartbeat(heartbeat)
             finally:
+                control_coordinator.unregister(run.id)
                 reset_execution_lifecycle(token)
 
     async def _start_segment_event(
@@ -5812,3 +6207,24 @@ def _persisted_from_row(row: Artifact) -> PersistedAttachment:
         size=row.size,
         storage_key=row.storage_key,
     )
+
+
+def _restore_delayed_messages(
+    messages: tuple[ModelMessage, ...], restored: dict[str, str],
+    delayed: dict[uuid.UUID, dict[str, Any]],
+) -> tuple[ModelMessage, ...]:
+    from muad_agent_core.agent.recovery import follow_up_messages
+
+    result = list(messages)
+    insert_at = 0
+    for index, message in enumerate(messages):
+        key = message.source_event_id
+        if key is not None and key in restored:
+            result[index] = replace(message, content=restored[key])
+            insert_at = index + 1
+    if insert_at:
+        result[insert_at:insert_at] = [
+            message for item in delayed.values()
+            for message in follow_up_messages(item.get("follow_ups") or ())
+        ]
+    return tuple(result)

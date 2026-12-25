@@ -460,13 +460,16 @@ async def test_s02_editing_source_keeps_test_data(shell_env: ShellEnv) -> None:
     assert continued["revision"] == first["revision"] + 1
 
 
-async def _delete_draft(env: ShellEnv, draft_id: str):
+async def _delete_draft(env: ShellEnv, draft_id: str, expected_revision: int | None = None):
+    if expected_revision is None:
+        expected_revision = await _revision(env, draft_id)
     return await env.client.delete(
         f"/internal/skills/drafts/{draft_id}",
         params={
             "tenant_id": env.tenant_id,
             "owner_user_id": str(env.owner_user_id),
             "agent_id": str(env.agent_id),
+            "expected_revision": expected_revision,
         },
     )
 
@@ -519,7 +522,7 @@ async def test_s02_test_lock_blocks_concurrent_test_and_delete(shell_env: ShellE
         )
         assert blocked["error"]["code"] == "DRAFT_TEST_BUSY", blocked
         assert blocked["error"]["retryable"] is True
-        deleted = await _delete_draft(shell_env, draft_id)
+        deleted = await _delete_draft(shell_env, draft_id, int(started["revision"]))
         assert deleted.status_code == 409, deleted.text
         assert deleted.json()["code"] == "DRAFT_TEST_BUSY"
         independent = await _call_shell(
@@ -531,7 +534,7 @@ async def test_s02_test_lock_blocks_concurrent_test_and_delete(shell_env: ShellE
     kept = await _call_shell(toolset, draft_id=draft_id, command="python scripts/run.py status")
     assert kept["stdout"].strip() == "round-one", kept
     data_dir = draft_test_data_dir(await _agent_workspace(shell_env, draft_id), draft_id)
-    assert (await _delete_draft(shell_env, draft_id)).status_code == 200
+    assert (await _delete_draft(shell_env, draft_id, int(started["revision"]))).status_code == 200
     assert not data_dir.parent.exists()
     missing = await _call_shell(toolset, draft_id=draft_id, command="python scripts/run.py status")
     assert missing["error"]["code"] == "DRAFT_NOT_FOUND", missing

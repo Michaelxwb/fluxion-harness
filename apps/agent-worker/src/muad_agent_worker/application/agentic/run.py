@@ -46,9 +46,21 @@ from muad_agent_core.model import ModelMessage, ModelRole, ModelUsage
 from muad_agent_core.prompt import PromptSkill, resolve_zone
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore
 from muad_agent_core.skill import SkillArtifactResolver, SkillExecutor
-from muad_agent_core.tools import AttachmentReadTools, ResolvedAttachment, ToolExecutionPipeline
-from muad_agent_core.tools.attachments import TextCursor, read_text_segment
+from muad_agent_core.tools import ToolExecutionPipeline
 from muad_agent_core.tools.result_budget import derive_tool_result_budget
+from muad_agent_tools.shared.attachments import (
+    ATTACHMENT_NOT_FOUND,
+    ATTACHMENT_TOO_LARGE,
+    MAX_READ_BYTES,
+    MAX_TEXT_CHARS,
+    AttachmentExtractor,
+    AttachmentReadTools,
+    AttachmentToolError,
+    ResolvedAttachment,
+    TextCursor,
+    is_plain_text_media_type,
+    read_text_segment,
+)
 from muad_api import AppError
 from muad_common import SharedSettings
 from muad_contracts import OperationWatermark
@@ -62,7 +74,7 @@ from ...infrastructure.console_credentials import ConsoleCredentialClient
 from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
-from ...infrastructure.task_artifact_client import TaskArtifactClient
+from ...infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
 from ...infrastructure.task_capacity_client import TaskCapacityClient
 from ...infrastructure.task_operation_client import (
     TaskOperationClient,
@@ -70,7 +82,7 @@ from ...infrastructure.task_operation_client import (
     operation_result_content,
 )
 from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
-from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
+from ...metrics import CONTEXT_COMPACTION_METRIC, record_document_parse, record_outcome
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
 from ..skill_command_adjudication import raise_run_effective_risk
@@ -233,30 +245,94 @@ def _attachment_tools(deps: AgenticDependencies, frozen: FrozenAgenticExecution)
         artifact_id: str, offset: int, limit: int, cursor: TextCursor | None
     ) -> ResolvedAttachment:
         assert deps.artifacts is not None
-        ref = await deps.artifacts.read(
-            tenant_id=frozen.tenant_id,
-            execution_id=frozen.execution_id,
-            artifact_id=artifact_id,
-        )
-        path = store.resolve(ref.storage_key)
-        if ref.media_type.startswith("image/") or limit <= 0:
-            data = await asyncio.to_thread(path.read_bytes)
-            total = None
-            next_cursor = None
-        else:
+        try:
+            ref = await deps.artifacts.read(
+                tenant_id=frozen.tenant_id,
+                execution_id=frozen.execution_id,
+                artifact_id=artifact_id,
+            )
+        except TaskArtifactError as exc:
+            raise AttachmentToolError(
+                ATTACHMENT_NOT_FOUND, "附件不存在或不可访问"
+            ) from exc
+        filename = ref.filename or ""
+        try:
+            path = store.resolve(ref.storage_key)
+        except ValueError as exc:
+            raise AttachmentToolError(
+                ATTACHMENT_NOT_FOUND, f"{filename or '(未命名)'}：附件内容不可读"
+            ) from exc
+        is_image = ref.media_type.startswith("image/")
+
+        async def read_bytes() -> bytes:
+            if ref.size > MAX_READ_BYTES:
+                raise AttachmentToolError(
+                    ATTACHMENT_TOO_LARGE,
+                    "附件超过可读取上限",
+                )
+            try:
+                return await asyncio.to_thread(path.read_bytes)
+            except OSError as exc:
+                raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容不可读") from exc
+
+        if not is_image and not is_plain_text_media_type(ref.media_type):
+            async def load_document() -> bytes:
+                return await read_bytes()
+
+            return ResolvedAttachment(
+                artifact_id=artifact_id,
+                media_type=ref.media_type,
+                filename=filename,
+                data=b"",
+                kind=ref.kind if isinstance(ref.kind, str) else None,
+                load_data=load_document,
+            )
+        if is_image:
+            async def load_image() -> bytes:
+                return await read_bytes()
+
+            return ResolvedAttachment(
+                artifact_id=artifact_id,
+                media_type=ref.media_type,
+                filename=filename,
+                data=b"",
+                kind=ref.kind if isinstance(ref.kind, str) else None,
+                load_data=load_image,
+            )
+        if limit < 1 or limit > MAX_TEXT_CHARS or offset < 0:
+            return ResolvedAttachment(
+                artifact_id=artifact_id,
+                media_type=ref.media_type,
+                filename=filename,
+                data=b"",
+                kind=ref.kind if isinstance(ref.kind, str) else None,
+            )
+        if ref.size > MAX_READ_BYTES:
+            raise AttachmentToolError(
+                ATTACHMENT_TOO_LARGE,
+                f"{filename or '(未命名)'}：附件超过可读取上限",
+            )
+        try:
             data, total, next_cursor = await asyncio.to_thread(
                 read_text_segment, path, offset, limit, cursor
             )
+        except OSError as exc:
+            raise AttachmentToolError(
+                ATTACHMENT_NOT_FOUND, f"{filename or '(未命名)'}：附件内容不可读"
+            ) from exc
         return ResolvedAttachment(
             artifact_id=artifact_id,
             media_type=ref.media_type,
-            filename=ref.filename or artifact_id,
+            filename=filename,
             data=data,
             total_chars=total,
             next_cursor=next_cursor,
+            kind=ref.kind if isinstance(ref.kind, str) else None,
         )
 
-    return AttachmentReadTools(resolve)
+    return AttachmentReadTools(
+        resolve, extractor=AttachmentExtractor(observer=record_document_parse)
+    )
 
 
 async def _mcp_servers(

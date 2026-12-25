@@ -17,7 +17,7 @@
 
 - **业务数据共享**：允许跨 Skill 读写业务文件；不要假设只有当前 Skill 能访问或修改共享数据。
 - **自身缓存独立子目录**：Skill 自己的缓存、临时状态、原始响应、日志写在 `SKILL_DATA_DIR/<skill-name>/` 或独立缓存子目录（如 `cache/<skill-name>/`），避免与其他 Skill 同名文件互相覆盖。平台不按 Skill 限制目录，也不提供全局分布式锁。
-- **原子写**：更新共享文件时先写同目录临时文件，再 `os.replace` 原子替换，避免其他 Skill/定时任务读到半写文件。
+- **原子写**：更新共享文件时先写同目录临时文件并 flush，再 `os.replace` 原子替换，避免其他 Skill/定时任务读到半写文件。
 - **并发读改写**：多个执行同时修改同一业务文件时，按业务需要做版本检查、CAS、文件锁或互斥更新，并确认最终保留的内容；平台不提供跨 Skill 分布式锁。
 - **业务密钥与平台凭据边界**：Skill 自带的业务配置/密钥（如 `config/ti_source.json`）在共享 `data/` 中时，同 Agent 下所有正式 Skill 都可读取；建议放在该 Skill 独立子目录并明确共享范围。平台 Owner 凭据（模型/Bot/MCP/用户凭据）不得进入共享目录、日志、快照或导出。
 - **草稿目录保护**：`skill-drafts/`、`draft-tests/` 仅平台与草稿测试路径使用；workspace shell、正式 Python Skill 与宿主 workspace 工具不能读取或写入，也不能通过符号链接绕过。
@@ -41,6 +41,63 @@ output_dir.mkdir(parents=True, exist_ok=True)
 
 需要目录变量时应明确校验；缺失时报告错误，不回落到源码目录。
 Skill 根目录在正式执行中只读，不承载状态或结果。
+
+### 共享状态原子替换与并发版本检查示例
+
+```python
+import json
+import os
+import time
+from pathlib import Path
+
+LOCK_STALE_SEC = 300
+
+
+def atomic_write_json(path: Path, payload: dict) -> None:
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+
+
+def _acquire_lock(lock: Path) -> int:
+    try:
+        return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        # 进程崩溃可能留下锁文件；超过 LOCK_STALE_SEC 才允许清理并重试。
+        if time.time() - lock.stat().st_mtime < LOCK_STALE_SEC:
+            raise RuntimeError("共享状态正被其他执行更新，请稍后重试") from exc
+        lock.unlink(missing_ok=True)
+        try:
+            return os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError as retry_exc:
+            raise RuntimeError("共享状态正被其他执行更新，请稍后重试") from retry_exc
+
+
+def update_with_revision(path: Path, mutate) -> None:
+    state = {"revision": 1, "items": []}
+    lock = path.with_suffix(path.suffix + ".lock")
+    descriptor = _acquire_lock(lock)
+    try:
+        if path.exists():
+            state = json.loads(path.read_text(encoding="utf-8"))
+        expected = state.get("revision", 0)
+        updated = mutate(state)
+        updated["revision"] = expected + 1
+        atomic_write_json(path, updated)
+    finally:
+        os.close(descriptor)
+        lock.unlink(missing_ok=True)
+```
+
+Skill 侧只允许写 `SKILL_DATA_DIR/<skill-name>/`；若采用版本字段/CAS，先比较读取到的 `revision`/版本再替换，冲突时重读或返回明确失败，不能静默覆盖别人的更新。
+
+### 大结果与必要交付物
+
+- 完整结果写入 `SKILL_OUTPUT_DIR`（如 `result.json` 作为附件）；stdout 只打印有界摘要，说明完整内容见附件，不要完整打印大结果。
+- 必要交付物写入失败（权限、磁盘、目录缺失）必须按统一失败信封（stderr 最后一条 JSON，非零退出）退出；**不得先打印成功结果或声称已交付**。
 
 ## 交付前自检
 

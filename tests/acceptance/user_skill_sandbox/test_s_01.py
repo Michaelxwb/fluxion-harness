@@ -271,6 +271,7 @@ async def test_s01_internal_api_crud_scopes_files_and_revision(
             "tenant_id": tenant,
             "owner_user_id": str(owner),
             "agent_id": str(DEFAULT_AGENT),
+            "expected_revision": 4,
         },
     )
     assert deleted.status_code == 200, deleted.text

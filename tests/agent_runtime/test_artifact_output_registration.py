@@ -6,6 +6,7 @@ import asyncio
 import threading
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -14,6 +15,7 @@ from muad_agent_runtime.application.attachments.output_service import (
     OutputArtifactWriter,
     OutputScope,
     SkillOutputArtifactRegistrar,
+    discard_local_completion_artifacts,
     output_artifact_lock_identity,
 )
 from muad_agent_runtime.application.attachments.tools import resolve_workspace_file
@@ -671,3 +673,78 @@ async def test_register_session_exit_cancelled_after_commit_preserves_file_and_p
         await registrar.register(_output_file(tmp_path))
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1 and len(_files(artifact_root)) == 1
+
+
+async def test_discard_local_completion_artifacts_invalidates_writer_cache(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    output = _output_file(tmp_path, "report.txt", b"cache-invalidation")
+    first = await registrar.register(output)
+    assert writer._registered_cache  # noqa: SLF001 - preloaded/live cache snapshot
+    await discard_local_completion_artifacts(
+        get_session_factory,
+        artifact_root,
+        tenant_id=tenant.tenant_id,
+        run_id=run_id,
+        artifact_ids=(uuid.UUID(first),),
+        execution_id="exec-cache-invalidate",
+        tool_call_id="call-cache-invalidate",
+    )
+    assert writer._registered_cache is None  # noqa: SLF001
+    assert await _artifact_rows(tenant.tenant_id, run_id) == []
+    second = await registrar.register(output)
+    assert second != first
+    assert len(await _artifact_rows(tenant.tenant_id, run_id)) == 1
+
+
+async def test_registration_records_collect_trust_precheck_stage_publish_commit_and_io(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.application.attachments import output_service
+
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    original = output_service.record_output_registration
+
+    def spy(*args: Any, **kwargs: Any) -> None:
+        calls.append((args, kwargs))
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(output_service, "record_output_registration", spy)
+    run_id, conversation_id = await _seed_run(tenant)
+    writer = OutputArtifactWriter(
+        artifact_root=tmp_path / "artifacts",
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    data = b"metrics-bytes"
+    output = _output_file(tmp_path, "metrics.txt", data)
+    registrar.allow_output("metrics.txt", output.checksum)
+
+    first = await registrar.register(output)
+    assert first
+    stages = {
+        args[0]
+        for args, _kwargs in calls
+        if len(args) >= 2 and args[1] in {"ok", "hit", "miss", "cache_hit"}
+    }
+    assert {"collect", "trust", "precheck", "stage", "publish", "commit"} <= stages
+    assert any(
+        kwargs.get("hash_bytes", 0) > 0 and kwargs.get("logical_read_bytes", 0) > 0
+        for _args, kwargs in calls
+    )
+
+    calls.clear()
+    again = await registrar.register(output)
+    assert again == first
+    assert any(
+        args == ("precheck", "cache_hit") for args, _kwargs in calls
+    )

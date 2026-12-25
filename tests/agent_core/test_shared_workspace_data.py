@@ -83,7 +83,7 @@ def test_shared_data_path_is_per_agent_without_private_root_or_skill_split(tmp_p
 def _assert_hidden_draft_mounts(spec: SandboxSpec, agent_root: Path) -> None:
     assert spec.hidden_workspace_entries == WORKSPACE_DRAFT_ENTRIES
     argv = build_bwrap_argv(spec, "/usr/bin/bwrap")
-    pairs = list(zip(argv, argv[1:]))
+    pairs = list(zip(argv, argv[1:], strict=False))
     assert ("--bind", str(agent_root)) in pairs
     for entry in ("skill-drafts", "draft-tests"):
         assert ("--tmpfs", f"/workspace/{entry}") in pairs

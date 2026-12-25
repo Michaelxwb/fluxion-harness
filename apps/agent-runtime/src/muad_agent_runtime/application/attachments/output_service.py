@@ -10,15 +10,16 @@ import os
 import re
 import stat
 import uuid
+import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import sqlalchemy as sa
-from muad_agent_core.skill import OutputFile
+from muad_agent_core.skill import OutputFile, checksum_and_size_no_follow
 from muad_artifact_store import ArtifactContentMismatch, NfsArtifactStore
 from muad_contracts.attachments import ALLOWED_ATTACHMENT_MEDIA_TYPES
 from muad_logging import get_logger
@@ -27,10 +28,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from ...infrastructure.db import SessionFactoryProvider
-from ...infrastructure.models.runtime import Artifact
+from ...infrastructure.models.async_tools import ToolOperation
+from ...infrastructure.models.runtime import Artifact, CanonicalEvent, ToolCallAudit
+from ...metrics import record_output_registration
 from .outbound_locks import logical_artifact_lock_identity, output_artifact_lock_identity
 
 logger = get_logger(__name__)
+_WRITER_INSTANCES: weakref.WeakSet[OutputArtifactWriter] = weakref.WeakSet()
 
 OUTPUT_ARTIFACT_TYPE = "OUTPUT"
 #: 旧名称保留为同一值的别名：调用方迁移期间不需要改 import，但落库类型只有 OUTPUT。
@@ -38,6 +42,7 @@ AGENT_OUTPUT_ARTIFACT_TYPE = OUTPUT_ARTIFACT_TYPE
 MAX_OUTPUT_BYTES = 50 * 1024 * 1024
 OutputKind = Literal["IMAGE", "DOCUMENT", "OTHER"]
 PinnedSession = AsyncSession | AsyncConnection
+RegistrationGuard = Callable[[AsyncSession], Awaitable[None]]
 #: Finite idempotent retries while the session advisory lock is still held.
 COMMIT_RETRY_ATTEMPTS = 2
 _LOCK_SQL = sa.text("SELECT pg_advisory_lock(hashtextextended(:identity, 0))")
@@ -117,6 +122,7 @@ class OutputArtifactWriter:
         self.scope = scope
         self._registered_cache: dict[tuple[str, str], uuid.UUID] | None = None
         self._registered_cache_disabled = False
+        _WRITER_INSTANCES.add(self)
 
     def _engine_of(self, maker: object) -> AsyncEngine | None:
         if isinstance(maker, async_sessionmaker):
@@ -231,7 +237,17 @@ class OutputArtifactWriter:
             )
             return row, self._stage_bytes(data)
 
+        record_output_registration(
+            "collect", "ok", amount=len(data), hash_bytes=len(data)
+        )
+        started = asyncio.get_running_loop().time()
         row, staged = await asyncio.to_thread(prepare)
+        record_output_registration(
+            "stage",
+            "ok",
+            amount=row.size,
+            duration_seconds=asyncio.get_running_loop().time() - started,
+        )
         try:
             await self._publish_staged_row(
                 row, staged, relative_path=None, dedupe=False
@@ -474,6 +490,7 @@ class OutputArtifactWriter:
         media_type: str,
         kind: OutputKind,
         metadata: dict[str, object] | None = None,
+        guard: RegistrationGuard | None = None,
     ) -> uuid.UUID:
         """Stream a workspace file into an immutable outbound key, then persist its row."""
         if self.scope.run_id is None:
@@ -481,16 +498,33 @@ class OutputArtifactWriter:
         if output.size > MAX_OUTPUT_BYTES:
             raise OutputArtifactError("ATTACHMENT_TOO_LARGE", "产物文件超过可交付上限")
         canonical = _normalized_output_path(relative_path) or relative_path
+        record_output_registration(
+            "collect",
+            "ok",
+            amount=output.size,
+            hash_bytes=output.size,
+            logical_read_bytes=output.size,
+        )
         cached, precheck_mode = self._cached_precheck(canonical, output.checksum)
         if cached is not None:
+            record_output_registration(
+                "precheck", "cache_hit", amount=output.size
+            )
             return cached
         root, parts = self._output_location(output, canonical)
+        precheck_started = asyncio.get_running_loop().time()
         try:
             existing = await self._precheck_registration(
                 canonical, output.checksum, precheck_mode
             )
         except SQLAlchemyError as exc:
+            record_output_registration("precheck", "failed", amount=output.size)
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
+        record_output_registration(
+            "precheck", "hit" if existing is not None else "miss",
+            amount=output.size,
+            duration_seconds=asyncio.get_running_loop().time() - precheck_started,
+        )
         if existing is not None:
             return existing
         row = self._new_row(
@@ -505,11 +539,19 @@ class OutputArtifactWriter:
                 **(metadata or {}),
             },
         )
+        stage_started = asyncio.get_running_loop().time()
         try:
             staged = await asyncio.to_thread(
                 self._stage_output_file, output, root, parts
             )
+            record_output_registration(
+                "stage", "ok", amount=row.size,
+                duration_seconds=asyncio.get_running_loop().time() - stage_started,
+                hash_bytes=row.size,
+                logical_read_bytes=row.size,
+            )
         except OutputArtifactError:
+            record_output_registration("stage", "failed", amount=row.size)
             existing = await self._lookup_registered_after_stage_error(
                 canonical, output.checksum
             )
@@ -518,14 +560,16 @@ class OutputArtifactWriter:
             raise
         try:
             async with self._pinned_database() as (session, discard):
-                return await self._publish_staged_locked(
+                result = await self._publish_staged_locked(
                     session,
                     discard,
                     row,
                     staged,
                     relative_path=canonical,
+                    guard=guard,
                     dedupe=True,
                 )
+            return result
         except SQLAlchemyError as exc:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
         finally:
@@ -548,15 +592,27 @@ class OutputArtifactWriter:
         checksum = await asyncio.to_thread(
             lambda: "sha256:" + hashlib.sha256(data).hexdigest()
         )
+        record_output_registration(
+            "collect", "ok", amount=len(data), hash_bytes=len(data)
+        )
         cached, precheck_mode = self._cached_precheck(canonical, checksum)
         if cached is not None:
+            record_output_registration("precheck", "cache_hit", amount=len(data))
             return cached
+        precheck_started = asyncio.get_running_loop().time()
         try:
             existing = await self._precheck_registration(
                 canonical, checksum, precheck_mode
             )
         except SQLAlchemyError as exc:
+            record_output_registration("precheck", "failed", amount=len(data))
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
+        record_output_registration(
+            "precheck",
+            "hit" if existing is not None else "miss",
+            amount=len(data),
+            duration_seconds=asyncio.get_running_loop().time() - precheck_started,
+        )
         if existing is not None:
             return existing
         row = self._new_row(
@@ -571,10 +627,15 @@ class OutputArtifactWriter:
                 **(metadata or {}),
             },
         )
+        stage_started = asyncio.get_running_loop().time()
         staged = await asyncio.to_thread(self._stage_bytes, data)
+        record_output_registration(
+            "stage", "ok", amount=row.size,
+            duration_seconds=asyncio.get_running_loop().time() - stage_started,
+        )
         try:
             async with self._pinned_database() as (session, discard):
-                return await self._publish_staged_locked(
+                result = await self._publish_staged_locked(
                     session,
                     discard,
                     row,
@@ -582,6 +643,7 @@ class OutputArtifactWriter:
                     relative_path=canonical,
                     dedupe=True,
                 )
+            return result
         except SQLAlchemyError as exc:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
         finally:
@@ -614,6 +676,7 @@ class OutputArtifactWriter:
         *,
         relative_path: str | None,
         dedupe: bool,
+        guard: RegistrationGuard | None = None,
     ) -> uuid.UUID:
         identity = output_artifact_lock_identity(row.tenant_id, row.storage_key)
         publish_state = {"published": False}
@@ -628,6 +691,7 @@ class OutputArtifactWriter:
                     staged,
                     relative_path=relative_path,
                     dedupe=dedupe,
+                    guard=guard,
                     identity=identity,
                     publish_state=publish_state,
                 )
@@ -710,6 +774,7 @@ class OutputArtifactWriter:
         dedupe: bool,
         identity: str,
         publish_state: dict[str, bool],
+        guard: RegistrationGuard | None = None,
     ) -> tuple[uuid.UUID, bool]:
         last_error: BaseException | None = None
         uncertain = False
@@ -735,21 +800,57 @@ class OutputArtifactWriter:
             body_done = False
             try:
                 async with session.begin():
+                    if guard is not None:
+                        if isinstance(session, AsyncSession):
+                            await guard(session)
+                        else:
+                            async with AsyncSession(bind=session, join_transaction_mode="rollback_only") as bound:
+                                await guard(bound)
                     await session.execute(_XACT_LOCK_SQL, {"identity": identity})
-                    await self._publish_staged_for_attempt(
-                        staged,
-                        row.storage_key,
-                        retry=attempt > 0,
-                        publish_state=publish_state,
+                    publish_started = asyncio.get_running_loop().time()
+                    try:
+                        await self._publish_staged_for_attempt(
+                            staged,
+                            row.storage_key,
+                            retry=attempt > 0,
+                            publish_state=publish_state,
+                        )
+                    except BaseException:
+                        record_output_registration(
+                            "publish", "failed", amount=row.size
+                        )
+                        raise
+                    record_output_registration(
+                        "publish",
+                        "ok",
+                        amount=row.size,
+                        duration_seconds=(
+                            asyncio.get_running_loop().time() - publish_started
+                        ),
                     )
-                    outcome = await self._registration_transaction_body(
-                        session,
-                        row,
-                        relative_path=relative_path,
-                        dedupe=dedupe,
+                    commit_started = asyncio.get_running_loop().time()
+                    try:
+                        outcome = await self._registration_transaction_body(
+                            session,
+                            row,
+                            relative_path=relative_path,
+                            dedupe=dedupe,
+                        )
+                        body_done = True
+                        await session.commit()
+                    except BaseException:
+                        record_output_registration(
+                            "commit", "failed", amount=row.size
+                        )
+                        raise
+                    record_output_registration(
+                        "commit",
+                        "ok",
+                        amount=row.size,
+                        duration_seconds=(
+                            asyncio.get_running_loop().time() - commit_started
+                        ),
                     )
-                    body_done = True
-                    await session.commit()
                 return outcome
             except asyncio.CancelledError:
                 raise
@@ -810,17 +911,20 @@ class OutputArtifactWriter:
         storage_key: str,
         max_bytes: int,
     ) -> tuple[Artifact, Path]:
-        filename = _artifact_filename(latest)
-        if latest.size > max_bytes:
+        if latest.size > max_bytes or latest.size + len(content) > max_bytes:
             raise _AppendLimitExceeded
         try:
-            existing = self._store.resolve(latest.storage_key).read_bytes()
-        except (OSError, ValueError) as exc:
+            staged, size, checksum = self._store.stage_append_key(
+                latest.storage_key, content, max_bytes=max_bytes
+            )
+        except FileNotFoundError as exc:
             raise OutputArtifactError("ATTACHMENT_NOT_FOUND", "附件内容不可读") from exc
-        merged = existing + content
-        if len(merged) > max_bytes:
-            raise _AppendLimitExceeded
-        checksum = "sha256:" + hashlib.sha256(merged).hexdigest()
+        except ValueError as exc:
+            if str(exc) == "append exceeds max_bytes":
+                raise _AppendLimitExceeded from exc
+            raise OutputArtifactError("ATTACHMENT_NOT_FOUND", "附件内容不可读") from exc
+        except OSError as exc:
+            raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物文件保存失败") from exc
         row = Artifact(
             id=new_id,
             tenant_id=latest.tenant_id,
@@ -834,14 +938,10 @@ class OutputArtifactWriter:
             version=latest.version + 1,
             storage_key=storage_key,
             media_type=latest.media_type,
-            size=len(merged),
+            size=size,
             checksum=checksum,
             metadata_json=dict(latest.metadata_json or {}),
         )
-        try:
-            staged = self._store.stage_bytes(merged)
-        except OSError as exc:
-            raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物文件保存失败") from exc
         return row, staged
 
     async def append_artifact(
@@ -900,6 +1000,7 @@ class OutputArtifactWriter:
                 storage_key = output_version_key(
                     latest.run_id, new_id, uuid.uuid4().hex
                 )
+                stage_started = asyncio.get_running_loop().time()
                 try:
                     new_row, staged = await asyncio.to_thread(
                         self._prepare_append_row,
@@ -910,10 +1011,29 @@ class OutputArtifactWriter:
                         max_bytes=max_bytes,
                     )
                 except _AppendLimitExceeded:
+                    record_output_registration(
+                        "stage", "failed", amount=latest.size + len(content)
+                    )
                     raise OutputArtifactError(
                         "ATTACHMENT_TOO_LARGE",
                         f"{_artifact_filename(latest)}：追加后超过上限（{max_bytes} 字节），已有内容未改动",
                     ) from None
+                except OutputArtifactError:
+                    record_output_registration(
+                        "stage", "failed", amount=latest.size + len(content)
+                    )
+                    raise
+                logical_bytes = latest.size + len(content)
+                record_output_registration(
+                    "stage",
+                    "ok",
+                    amount=new_row.size,
+                    duration_seconds=(
+                        asyncio.get_running_loop().time() - stage_started
+                    ),
+                    hash_bytes=logical_bytes,
+                    logical_read_bytes=logical_bytes,
+                )
                 await self._publish_staged_locked(
                     session,
                     discard,
@@ -1140,9 +1260,11 @@ class SkillOutputArtifactRegistrar:
         return self._trust.rejected_reason(relative_path)
 
     async def register(
-        self, output: OutputFile, *, workspace_relative_path: str | None = None
+        self, output: OutputFile, *, workspace_relative_path: str | None = None,
+        guard: RegistrationGuard | None = None,
     ) -> str:
         check_path = workspace_relative_path or output.relative_path
+        trust_started = asyncio.get_running_loop().time()
         reason = self._trust.check(check_path, output.checksum)
         if reason == "SKILL_OUTPUT_UNTRUSTED":
             finder = getattr(type(self._writer), "find_trusted_skill_output", None)
@@ -1153,12 +1275,36 @@ class SkillOutputArtifactRegistrar:
                     checksum=output.checksum,
                 )
                 if existing is not None:
+                    record_output_registration(
+                        "trust",
+                        "ok",
+                        amount=output.size,
+                        duration_seconds=(
+                            asyncio.get_running_loop().time() - trust_started
+                        ),
+                    )
                     return str(existing)
         if reason is not None:
+            record_output_registration(
+                "trust",
+                "failed",
+                amount=output.size,
+                duration_seconds=(
+                    asyncio.get_running_loop().time() - trust_started
+                ),
+            )
             raise OutputArtifactError(
                 "ATTACHMENT_WRITE_UNAVAILABLE",
                 "该文件来自被拒绝、不完整或未经完整性判定的技能输出，不能登记交付",
             )
+        record_output_registration(
+            "trust",
+            "ok",
+            amount=output.size,
+            duration_seconds=(
+                asyncio.get_running_loop().time() - trust_started
+            ),
+        )
         media_type = mimetypes.guess_type(output.relative_path)[0] or "application/octet-stream"
         kind: OutputKind = (
             "IMAGE"
@@ -1181,6 +1327,7 @@ class SkillOutputArtifactRegistrar:
                 relative_path=canonical_path,
                 media_type=media_type,
                 kind=kind,
+                guard=guard,
                 metadata=metadata,
             )
         else:
@@ -1194,9 +1341,325 @@ class SkillOutputArtifactRegistrar:
         return str(artifact_id)
 
     async def register_skill_output(
-        self, output: OutputFile, *, workspace_relative_path: str
+        self, output: OutputFile, *, workspace_relative_path: str,
+        guard: RegistrationGuard | None = None,
     ) -> str:
-        return await self.register(output, workspace_relative_path=workspace_relative_path)
+        return await self.register(output, workspace_relative_path=workspace_relative_path, guard=guard)
+
+
+
+def _json_text_mentions(payload: object, artifact_ids: set[uuid.UUID]) -> set[uuid.UUID]:
+    try:
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = str(payload)
+    return {artifact_id for artifact_id in artifact_ids if str(artifact_id) in text}
+
+
+async def _referenced_artifact_ids(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    run_id: uuid.UUID,
+    artifact_ids: set[uuid.UUID],
+) -> set[uuid.UUID]:
+    """Collect every run-scoped reference that protects an artifact from deletion."""
+    if not artifact_ids:
+        return set()
+    ids = sorted(artifact_ids, key=str)
+    referenced: set[uuid.UUID] = set()
+    direct = await session.scalars(
+        sa.select(CanonicalEvent.artifact_id).where(
+            CanonicalEvent.tenant_id == tenant_id,
+            CanonicalEvent.run_id == run_id,
+            CanonicalEvent.artifact_id.in_(ids),
+            CanonicalEvent.is_deleted.is_(False),
+        )
+    )
+    referenced.update(item for item in direct if item is not None)
+
+    patterns = [str(item) for item in ids]
+    event_pattern = sa.or_(
+        *(
+            sa.cast(CanonicalEvent.payload_json, sa.Text).contains(
+                pattern, autoescape=True
+            )
+            for pattern in patterns
+        )
+    )
+    event_payloads = await session.scalars(
+        sa.select(CanonicalEvent.payload_json).where(
+            CanonicalEvent.tenant_id == tenant_id,
+            CanonicalEvent.run_id == run_id,
+            CanonicalEvent.is_deleted.is_(False),
+            event_pattern,
+        )
+    )
+    for payload in event_payloads:
+        referenced |= _json_text_mentions(payload, artifact_ids)
+
+    operation_pattern = sa.or_(
+        *(
+            sa.cast(ToolOperation.submission_json, sa.Text).contains(
+                pattern, autoescape=True
+            )
+            for pattern in patterns
+        )
+    )
+    operation_payloads = await session.scalars(
+        sa.select(ToolOperation.submission_json).where(
+            ToolOperation.tenant_id == tenant_id,
+            ToolOperation.run_id == run_id,
+            ToolOperation.is_deleted.is_(False),
+            operation_pattern,
+        )
+    )
+    for payload in operation_payloads:
+        referenced |= _json_text_mentions(payload, artifact_ids)
+
+    audit_direct = await session.scalars(
+        sa.select(ToolCallAudit.artifact_id).where(
+            ToolCallAudit.tenant_id == tenant_id,
+            ToolCallAudit.run_id == run_id,
+            ToolCallAudit.artifact_id.in_(ids),
+            ToolCallAudit.is_deleted.is_(False),
+        )
+    )
+    referenced.update(item for item in audit_direct if item is not None)
+    audit_pattern = sa.or_(
+        *(
+            sa.cast(ToolCallAudit.diagnostic_json, sa.Text).contains(
+                pattern, autoescape=True
+            )
+            for pattern in patterns
+        )
+    )
+    audit_diag = await session.scalars(
+        sa.select(ToolCallAudit.diagnostic_json).where(
+            ToolCallAudit.tenant_id == tenant_id,
+            ToolCallAudit.run_id == run_id,
+            ToolCallAudit.is_deleted.is_(False),
+            audit_pattern,
+        )
+    )
+    for payload in audit_diag:
+        referenced |= _json_text_mentions(payload, artifact_ids)
+
+    metadata_pattern = sa.or_(
+        *(
+            sa.cast(Artifact.metadata_json, sa.Text).contains(
+                pattern, autoescape=True
+            )
+            for pattern in patterns
+        )
+    )
+    metadata_rows = await session.scalars(
+        sa.select(Artifact.metadata_json).where(
+            Artifact.tenant_id == tenant_id,
+            Artifact.run_id == run_id,
+            Artifact.is_deleted.is_(False),
+            sa.not_(Artifact.id.in_(ids)),
+            metadata_pattern,
+        )
+    )
+    for payload in metadata_rows:
+        referenced |= _json_text_mentions(payload, artifact_ids)
+    return referenced
+
+
+async def discard_local_completion_artifacts(
+    session_factory: SessionFactoryProvider,
+    artifact_root: str | Path,
+    *,
+    tenant_id: str,
+    run_id: uuid.UUID,
+    artifact_ids: tuple[uuid.UUID, ...] = (),
+    execution_id: str | None = None,
+    tool_call_id: str | None = None,
+) -> None:
+    """Best-effort compensation when a fenced/cancelled completion leaves artifacts.
+
+    Explicit ids cover completed handles; ``execution_id``/``tool_call_id`` discover
+    artifacts registered before cancellation could return the completion object.
+    """
+    if not artifact_ids and not execution_id and not tool_call_id:
+        return
+    known_ids = set(artifact_ids)
+    rows: list[Artifact] = []
+    try:
+        async with session_factory()() as session, session.begin():
+            if execution_id:
+                known_ids.update(
+                    await session.scalars(
+                        sa.select(Artifact.id).where(
+                            Artifact.tenant_id == tenant_id,
+                            Artifact.run_id == run_id,
+                            Artifact.artifact_type == AGENT_OUTPUT_ARTIFACT_TYPE,
+                            Artifact.metadata_json["workspace_relative_path"]
+                            .astext.like(f"outputs/{execution_id}/%"),
+                            Artifact.is_deleted.is_(False),
+                        )
+                    )
+                )
+            if tool_call_id:
+                known_ids.update(
+                    await session.scalars(
+                        sa.select(Artifact.id).where(
+                            Artifact.tenant_id == tenant_id,
+                            Artifact.run_id == run_id,
+                            Artifact.artifact_type == "TOOL_RESULT",
+                            Artifact.metadata_json["tool_call_id"].astext == tool_call_id,
+                            Artifact.is_deleted.is_(False),
+                        )
+                    )
+                )
+            if not known_ids:
+                return
+            rows = list(
+                await session.scalars(
+                    sa.select(Artifact).where(
+                        Artifact.tenant_id == tenant_id,
+                        Artifact.run_id == run_id,
+                        Artifact.id.in_(known_ids),
+                        Artifact.is_deleted.is_(False),
+                    )
+                )
+            )
+            if not rows:
+                return
+            referenced = await _referenced_artifact_ids(
+                session,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                artifact_ids={row.id for row in rows},
+            )
+            removable = [row for row in rows if row.id not in referenced]
+            if removable:
+                await session.execute(
+                    sa.delete(Artifact).where(
+                        Artifact.tenant_id == tenant_id,
+                        Artifact.run_id == run_id,
+                        Artifact.id.in_([row.id for row in removable]),
+                    )
+                )
+            rows = removable
+        for writer in tuple(_WRITER_INSTANCES):
+            writer._invalidate_registered_cache()  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001 - compensation must not hide original fence failure
+        logger.warning(
+            "local_completion_artifact_cleanup_failed",
+            extra={"tenant_id": tenant_id, "run_id": str(run_id), "error_type": type(exc).__name__},
+        )
+        return
+    store = NfsArtifactStore(artifact_root)
+    for row in rows:
+        try:
+            path = store.resolve(row.storage_key)
+            await asyncio.to_thread(path.unlink, missing_ok=True)
+        except Exception as exc:  # noqa: BLE001 - best-effort file cleanup
+            logger.warning(
+                "local_completion_artifact_file_cleanup_failed",
+                extra={"artifact_id": str(row.id), "error_type": type(exc).__name__},
+            )
+
+async def register_verified_skill_outputs(
+    writer: OutputArtifactWriter,
+    *,
+    trust_facts: Mapping[str, object],
+    workspace_root: Path,
+    guard: RegistrationGuard | None = None,
+) -> list[dict[str, object]]:
+    """Recovery registration: re-verify persisted trust facts against the trusted root first."""
+    execution_id = trust_facts.get("execution_id")
+    managed_dir = trust_facts.get("workspace_relative_dir")
+    registerable = trust_facts.get("registerable")
+    raw_outputs = trust_facts.get("outputs")
+    if (
+        not isinstance(execution_id, str)
+        or not isinstance(managed_dir, str)
+        or not managed_dir.startswith("outputs/")
+        or not isinstance(registerable, bool)
+        or not isinstance(raw_outputs, list)
+    ):
+        raise OutputArtifactError("SKILL_OUTPUT_UNTRUSTED", "trust facts are missing or invalid")
+    registrar = SkillOutputArtifactRegistrar(writer)
+    reason = str(trust_facts.get("reason") or "NOT_SUCCEEDED")
+    registrar.mark_skill_execution(
+        managed_dir, registerable=registerable, reason=reason
+    )
+    entries: list[dict[str, object]] = []
+    for item in raw_outputs:
+        entries.append(
+            await _register_one_verified_output(
+                registrar,
+                item,
+                managed_dir=managed_dir,
+                workspace_root=workspace_root,
+                guard=guard,
+                registerable=registerable,
+                reason=reason,
+            )
+        )
+    return entries
+
+
+async def _register_one_verified_output(
+    registrar: SkillOutputArtifactRegistrar,
+    item: object,
+    *,
+    managed_dir: str,
+    workspace_root: Path,
+    guard: RegistrationGuard | None = None,
+    registerable: bool,
+    reason: str,
+) -> dict[str, object]:
+    if not isinstance(item, Mapping):
+        return {"relative_path": "", "error": "SKILL_OUTPUT_UNTRUSTED"}
+    relative = item.get("relative_path")
+    workspace_relative = item.get("workspace_relative_path")
+    checksum = item.get("checksum")
+    size = item.get("size")
+    if not (
+        isinstance(relative, str)
+        and relative
+        and isinstance(workspace_relative, str)
+        and workspace_relative
+        and isinstance(checksum, str)
+        and checksum
+        and isinstance(size, int)
+        and not isinstance(size, bool)
+        and size >= 0
+    ):
+        return {"relative_path": str(relative or ""), "error": "SKILL_OUTPUT_UNTRUSTED"}
+    parts = PurePosixPath(workspace_relative).parts
+    expected_prefix = PurePosixPath(managed_dir).parts
+    if (
+        len(parts) <= len(expected_prefix)
+        or parts[: len(expected_prefix)] != expected_prefix
+        or PurePosixPath(*parts[len(expected_prefix) :]).as_posix() != relative
+        or not registerable
+    ):
+        return {"relative_path": relative, "error": reason if not registerable else "SKILL_OUTPUT_UNTRUSTED"}
+    try:
+        verified_checksum, verified_size = await asyncio.to_thread(
+            checksum_and_size_no_follow, workspace_root, parts
+        )
+    except (OSError, UnsafePathError):
+        return {"relative_path": relative, "error": "SKILL_OUTPUT_UNTRUSTED"}
+    if verified_checksum != checksum or verified_size != size:
+        return {"relative_path": relative, "error": "SKILL_OUTPUT_CHANGED"}
+    output = OutputFile(
+        relative_path=relative,
+        size=size,
+        checksum=checksum,
+        path=workspace_root.joinpath(*parts),
+        workspace_root=workspace_root,
+    )
+    registrar.allow_output(workspace_relative, checksum)
+    artifact_id = await registrar.register_skill_output(
+        output, workspace_relative_path=workspace_relative, guard=guard
+    )
+    return {"relative_path": relative, "checksum": checksum, "artifact_id": artifact_id}
 
 
 def _artifact_filename(row: Artifact) -> str:
@@ -1242,6 +1705,7 @@ __all__ = [
     "cleanup_orphan_outputs",
     "output_artifact_lock_identity",
     "output_version_key",
+    "register_verified_skill_outputs",
     "run_output_trust",
 ]
 

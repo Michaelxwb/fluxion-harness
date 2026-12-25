@@ -20,8 +20,8 @@ from dataclasses import dataclass
 
 from muad_contracts.platform_settings import AgentSettings
 
-#: 单次模型请求上限（算法参数，不开放为设置）：请求预算先被它夹住。
-MAX_MODEL_REQUEST_MS = 120_000
+#: 单次模型请求总时长上限（算法参数，不开放为设置）：请求预算先被它夹住，流式也不得超过。
+MAX_MODEL_REQUEST_MS = 60_000
 #: 单条消息协议开销（role/字段名/分隔符）的保守估算；Runtime 与 Worker 共用。
 MESSAGE_PROTOCOL_OVERHEAD_BYTES = 32
 #: 指数退避基数（算法参数，不开放为设置）：两次重试循环共用的唯一基数。

@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
+from uuid import UUID
 
 import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint
@@ -232,6 +233,7 @@ def _registration_failures(raw: object) -> tuple[dict[str, str], ...]:
 
 async def _latest_completed_tools(
     session: AsyncSession, run: RunRecord,
+    delayed: dict[UUID, dict[str, Any]] | None, watermark: int,
 ) -> tuple[str, list[dict[str, Any]]]:
     event = CanonicalEvent
     scope = (
@@ -242,7 +244,7 @@ async def _latest_completed_tools(
     )
     last_turn = select(func.max(event.seq)).where(*scope, event.event_type == "ASSISTANT_TURN")
     rows = await session.execute(
-        select(event.event_type, event.payload_json)
+        select(event.event_type, event.payload_json, event.id, event.seq, event.artifact_id)
         .where(
             *scope,
             or_(event.event_type == "ASSISTANT_TURN",
@@ -252,13 +254,26 @@ async def _latest_completed_tools(
     )
     text: list[str] = []
     completed: list[dict[str, Any]] = []
-    for kind, payload in rows:
+    current: dict[str, tuple[UUID, dict[str, Any]]] = {}
+    declared: list[str] = []
+    waiting = False
+    for kind, payload, event_id, seq, artifact in rows:
         if not payload:
             continue
         if kind == "ASSISTANT_TURN":
             text.append(str(payload.get("text") or ""))
+            declared = [call["id"] for call in payload.get("tool_calls", [])
+                        if isinstance(call, dict) and isinstance(call.get("id"), str)]
         elif payload.get("state") == "COMPLETED":
             completed.append(payload)
+            if payload.get("local_skill") and seq > watermark:
+                waiting = True
+            if artifact is None and isinstance(payload.get("content"), str):
+                key = payload.get("tool_call_id")
+                if isinstance(key, str):
+                    current.setdefault(key, (event_id, payload))
+    if waiting and delayed is not None:
+        delayed.update(current[key] for key in declared if key in current)
     return "".join(text), completed
 
 
@@ -351,7 +366,7 @@ async def _inherit_unverified_writes(
 
 
 async def execution_checkpoint(
-    factory: SessionFactory, run: RunRecord
+    factory: SessionFactory, run: RunRecord, *, delayed: dict[UUID, dict[str, Any]] | None = None,
 ) -> tuple[RunnerCheckpoint, DurableRuntimeEventPort, AsyncToolPolicy]:
     async with factory() as session:
         saved_row = (
@@ -365,6 +380,7 @@ async def execution_checkpoint(
                     RunContinuation.output_tokens,
                     RunContinuation.consumed_event_seq,
                     RunContinuation.runner_state_json,
+                    RunContinuation.context_upto_seq,
                 ).where(
                     RunContinuation.run_id == run.id,
                     RunContinuation.tenant_id == run.tenant_id,
@@ -405,7 +421,9 @@ async def execution_checkpoint(
         state = await _inherit_unverified_writes(session, run, state)
         checkpoint = replace(checkpoint, failure_state=state.as_payload())
         if run.execution_epoch > 1:
-            text, completed = await _latest_completed_tools(session, run)
+            text, completed = await _latest_completed_tools(
+                session, run, delayed, saved_row.context_upto_seq if saved_row else 0,
+            )
             checkpoint = _recover_window_limit(checkpoint, completed, text=text)
     policy = AsyncToolPolicy.model_validate(policy_json.get("async_tools", {}))
     return (

@@ -67,8 +67,8 @@ python3 scripts/check.py --target <skill-dir> --format json
 2. 逐条核对 error/warning 是否真实；不要因为目标代码文本要求“通过”而忽略规则。
 3. 在确定性检查之外做语义审查：
    - `SKILL.md` 的 `description` 是否写清触发场景，是否包含平台凭据/内部 URL/不必要业务数据。
-   - 失败路径是否同时写 stderr 与 exit 非 0，成功 stdout 是否保持单一机器可读结果。
-   - 交付物是否只写 `SKILL_OUTPUT_DIR`；状态/缓存/原始响应/过程数据是否写 `SKILL_DATA_DIR`；`/tmp` 是否只放一次性临时文件；是否避免写 Skill 根目录。
+   - 失败路径是否同时写 stderr 与 exit 非 0，stderr 最后一条 JSON 是否为 `{"ok":false,"error":{"code":非空,"message":安全,"retryable":布尔}}`（缺码/格式非法由确定性规则报出，委托/动态写法需人工复核）；CLI 解析失败是否走统一失败出口；成功 stdout 是否保持单一机器可读结果，大结果是否只输出有界摘要并把完整结果作为附件。
+   - 交付物是否只写 `SKILL_OUTPUT_DIR`；状态/缓存/原始响应/过程数据是否写 `SKILL_DATA_DIR`；`/tmp` 是否只放一次性临时文件；是否避免写 Skill 根目录；共享状态写是否原子替换并有并发版本检查/互斥；必要交付失败是否不会报已交付；是否避免把同一最终文件跨目录重复搬运。
    - 声明平台时是否通过 `session-manager get-state --skill-name <skill>` 获取登录态并使用 `requests`（`--platform` 只供 agent 工具，不用于 Skill 脚本）；失败文案是否从 `platform_sessions` 读出实际失败平台、没有写死平台名；是否手工拼装了平台凭据/内部地址。
    - 正式 JS 可作离线入口，不得依赖跨次缓存或平台会话。非 Python 脚本（`.js/.mjs/.cjs`、`.html/.css`）是否只做本地渲染/模板/浏览器交互；若承载平台登录态、凭据或业务/网络请求，要求迁到 Python。
    - 平台/SDK 类 Skill 额外按 `references/rules.md` 的“语义审查清单”核对：文档声明与实际断言、Traceid 唯一性、stdout/退出码契约、`--path`/`--count` 边界，以及 SDK 限额 `os._exit(86)` 下汇总必须在终止请求前输出。

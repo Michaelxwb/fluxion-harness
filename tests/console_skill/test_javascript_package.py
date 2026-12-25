@@ -9,7 +9,6 @@ from muad_agent_core.skill import ScriptSkillExecutor, SkillExecutionRequest, Sk
 from muad_agent_worker.delivery.messages import build_delivery_message
 from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.worker.execution_outcomes import OutcomeKind, interpret_execution
-from muad_api import AppError
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_console_platform.infrastructure.skill_validator import checksum_of, validated_package
 from muad_skill_sdk import SkillPackage, locate_package_root

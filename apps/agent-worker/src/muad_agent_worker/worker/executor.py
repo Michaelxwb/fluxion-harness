@@ -114,10 +114,12 @@ class TaskExecutionError(Exception):
         failure_layer: str | None = None,
         exit_code: int | None = None,
         diagnostic: Mapping[str, Any] | None = None,
+        detail: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = code not in NON_RETRYABLE_CODES if retryable is None else retryable
+        self.detail = dict(detail) if detail else None
         self.platform_sessions = platform_sessions
         self.result = result
         self.evidence_preview = evidence_preview

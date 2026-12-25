@@ -29,7 +29,7 @@ from .memory_confirmation import MemoryConfirmationService
 from .memory_proposals import locked_confirmation_execution
 from .reply_locale import read_reply_locale
 from .run_events import EventWriter
-from .suspension_slot import SuspensionSlot
+from .suspension_slot import HumanReservation, SuspensionSlot
 
 #: 待审批合成结果事件的 source_event_id 命名空间（固定，保证同一命令幂等）。
 _REVIEW_PENDING_NAMESPACE = UUID("6f3b9c1e-2a47-4d8b-9e5a-0c7d3f1b2a90")
@@ -71,14 +71,16 @@ class HumanQuestion:
         flush_pending: Callable[[], Awaitable[None]] | None = None,
         suspension_slot: SuspensionSlot | None = None,
         locale: str = "zh-CN",
+        reserve_human: Callable[[str], bool] | None = None,
+        release_human: Callable[[str], None] | None = None,
     ) -> None:
         self._factory = factory
         self._identity = identity
         self._submission = submission_id
         self._memory = memory
         self._flush_pending = flush_pending
-        self._slot = suspension_slot
         self._locale = locale
+        self._reservation = HumanReservation("human_question", suspension_slot, reserve_human, release_human)
         self._question: SuspensionRequest | None = None
         #: 模型自带的候选项（`[{id, label}]`）；只作建议，任何非空回答都由模型结合题干解释。
         self._options: list[dict[str, str]] = []
@@ -144,20 +146,29 @@ class HumanQuestion:
             raise ToolError("COMMON_VALIDATION_ERROR", "multi_select must be a boolean")
         if self.suspend_request is not None:
             raise ToolError("COMMON_CONFLICT", "A request for user input is already staged.")
-        if self._slot is not None:
-            try:
-                await self._slot.claim("human_question")
-            except AppError as exc:
-                raise ToolError(
-                    str(exc.code), "A request for user input is already staged."
-                ) from exc
-        self._options = options
-        # multi_select 只有在给了选项时才有意义；无选项本就是自由文本。
-        self._multi_select = bool(raw_multi_select) and bool(options)
-        self._question = SuspensionRequest(uuid4(), "HUMAN_INPUT", redact_text(question.strip()))
+        try:
+            await self._reservation.claim()
+        except AppError as exc:
+            raise ToolError(str(exc.code), "A long-running skill or user question is pending.") from exc
+        try:
+            self._options = options
+            # multi_select 只有在给了选项时才有意义；无选项本就是自由文本。
+            self._multi_select = bool(raw_multi_select) and bool(options)
+            self._question = SuspensionRequest(
+                uuid4(), "HUMAN_INPUT", redact_text(question.strip())
+            )
+        except BaseException:
+            await self._reservation.release()
+            raise
         return ToolResult('{"waiting_for_user":true}')
 
     async def suspend(self, progress: RunnerCheckpoint) -> None:
+        try:
+            await self._suspend_impl(progress)
+        finally:
+            await self._reservation.release()
+
+    async def _suspend_impl(self, progress: RunnerCheckpoint) -> None:
         # 挂起会直接写 checkpoint，必须在取得 Run 锁前提交本轮 TOOL_CALL。
         if self._flush_pending is not None:
             await self._flush_pending()

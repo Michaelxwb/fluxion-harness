@@ -142,6 +142,10 @@ async def test_missing_contract_does_not_create_an_operation(async_tool_database
 
     assert error.value.code == "SKILL_INVOCATION_INVALID"
     assert error.value.detail["reason"] == "CONTRACT_MISSING"
+    assert error.value.outcome().evidence.diagnostic == {
+        "detail": {"reason": "CONTRACT_MISSING", "repair": "REIMPORT_SKILL"},
+        "action_owner": "ADMIN",
+    }
     assert error.value.retryable is False
     assert await _operation_count(factory) == 0
 

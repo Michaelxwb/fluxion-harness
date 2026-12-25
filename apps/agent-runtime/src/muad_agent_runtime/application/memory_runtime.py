@@ -1,5 +1,6 @@
 """Compose the Run's tools, named context and complete-round confirmation port once."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -47,6 +48,8 @@ def create_run_memory(
     locale: str = "zh-CN",
     recent_user_texts: tuple[str, ...] = (),
     suspension_slot: SuspensionSlot | None = None,
+    reserve_human: Callable[[str], bool] | None = None,
+    release_human: Callable[[str], None] | None = None,
 ) -> RunMemory:
     if identity is not None and (identity.tenant_id, identity.run_id) != (scope.tenant_id, run_id):
         raise ValueError("memory execution identity must match the Run")
@@ -87,6 +90,8 @@ def create_run_memory(
             timezone=timezone,
             locale=locale,
             suspension_slot=suspension_slot,
+            reserve_human=reserve_human,
+            release_human=release_human,
         )
     context = MemoryWriteContext(
         tenant_id=scope.tenant_id,

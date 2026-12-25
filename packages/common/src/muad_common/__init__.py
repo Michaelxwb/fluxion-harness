@@ -13,6 +13,7 @@ from .redis_client import (
     verify_redis_topology,
 )
 from .settings import SharedSettings, process_settings, reset_settings_cache
+from .tick_batcher import TickBatcher, TickEntry
 from .workspaces import WorkspacePolicy, workspace_policy_from_settings
 
 __all__ = [
@@ -22,6 +23,8 @@ __all__ = [
     "RedisTopologyMismatch",
     "RedisUnavailableError",
     "SharedSettings",
+    "TickBatcher",
+    "TickEntry",
     "WorkspacePolicy",
     "create_pubsub_client",
     "create_pubsub_client_sync",

@@ -1164,6 +1164,8 @@ class AgentRunner:
                 for planned, outcome in zip(batch.calls, result.outcomes, strict=True):
                     if outcome is None:
                         continue
+                    if outcome.result.deferred:
+                        continue
                     messages.append(_tool_message(planned.call_id, outcome.content))
                     executed.append(
                         (
@@ -1251,7 +1253,11 @@ class AgentRunner:
             request = _review_suspension_request(state["pending_reviews"])
         if port is not None and request is not None and not state["no_progress"]:
             self._ensure_runnable(state)
-            await port.suspend(self._checkpoint(state, request))
+            decision = await port.suspend(self._checkpoint(state, request))
+            if decision is WaitDecision.FINISH:
+                raise RunnerCancelled("run finished before suspension")
+            if decision is WaitDecision.CONTINUE:
+                return {**state, "next_node": NODE_PREPARE_CONTEXT}
             await self.notify_interrupt(
                 {
                     "interrupt_id": str(request.interrupt_id),
@@ -2287,11 +2293,13 @@ class AgentRunner:
         port = self._runtime_events
         if port is None:
             return {**state, "next_node": NODE_FINALIZE}
-        await port.checkpoint(self._checkpoint(state))
+        progress = self._checkpoint(state)
         state = await self._drain_events(state)
-        if state["injected_event_seq"] > state["consumed_event_seq"]:
+        if state["injected_event_seq"] > progress.consumed_event_seq:
+            # The next model call consumes these events. Persist only the completed turn.
+            await port.checkpoint(progress)
             return {**state, "next_node": NODE_PREPARE_CONTEXT}
-        decision = await port.try_wait(self._checkpoint(state), assistant_text=state["final_text"])
+        decision = await port.try_wait(progress, assistant_text=state["final_text"])
         if decision == WaitDecision.CONTINUE:
             return {**state, "next_node": NODE_PREPARE_CONTEXT}
         status = AgentRunStatus.WAITING_TOOL if decision == WaitDecision.WAIT else AgentRunStatus.COMPLETED

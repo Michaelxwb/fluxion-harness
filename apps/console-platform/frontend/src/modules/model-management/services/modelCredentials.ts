@@ -28,6 +28,11 @@ export interface ModelCredentialItem {
   configured: boolean;
 }
 
+/** ADMIN 编辑读取投影：仅 `include_secret=true` 单条编辑接口返回当前 `api_key`。 */
+export interface ModelCredentialEditItem extends ModelCredentialItem {
+  api_key: string;
+}
+
 export interface ModelCredentialFormValues {
   key: string;
   provider_key: string;
@@ -147,7 +152,8 @@ export function buildCredentialCreateInput(
 /** 更新输入：整份替换可编辑字段；留空密钥时连 `api_key` 键都不发（保留原值）。 */
 export function buildCredentialUpdateInput(
   credential: ModelCredentialItem,
-  values: ModelCredentialFormValues
+  values: ModelCredentialFormValues,
+  originalApiKey = ''
 ): ModelCredentialUpdateInput {
   const input: ModelCredentialUpdateInput = {
     key: credential.key,
@@ -159,7 +165,7 @@ export function buildCredentialUpdateInput(
     expected_revision: credential.revision
   };
   const apiKey = values.api_key.trim();
-  if (apiKey) {
+  if (apiKey && apiKey !== originalApiKey.trim()) {
     input.api_key = apiKey;
   }
   return input;
@@ -174,6 +180,15 @@ export async function listCredentials(params: {
 
 export async function getCredential(id: string): Promise<ModelCredentialItem> {
   return unwrap(await api.get<ApiResponse<ModelCredentialItem>>(`/model-credentials/${id}`));
+}
+
+/** ADMIN 编辑读取：仅此受控出口带 `include_secret=true` 回显当前 Key。 */
+export async function getCredentialForEdit(id: string): Promise<ModelCredentialEditItem> {
+  return unwrap(
+    await api.get<ApiResponse<ModelCredentialEditItem>>(`/model-credentials/${id}`, {
+      params: { include_secret: true }
+    })
+  );
 }
 
 export async function createCredential(
