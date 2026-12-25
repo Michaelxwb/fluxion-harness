@@ -36,6 +36,7 @@ from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_me
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import (
     DeltaCallback,
+    ImagePart,
     ModelBudget,
     ModelContent,
     ModelMessage,
@@ -171,6 +172,7 @@ from .adjudication import (
 )
 from .async_tools.continuation_service import ExecutionIdentity
 from .attachments.archive_tools import ArchiveToolSet
+from .attachments.model_images import ImageProvider
 from .attachments.output_service import (
     OutputArtifactWriter,
     OutputScope,
@@ -1538,6 +1540,12 @@ def reserved_tokens_for(request: ModelRequest, *, policy: PoolExecutionPolicy) -
         # 落成 COMMON_VALIDATION_ERROR 会让 IM 用户看到「请求参数校验失败」，而实际要改的是模型定义。
         raise AppError(ErrorCode.MODEL_OUTPUT_BUDGET_INVALID)
     estimate = conservative_input_estimate(request)
+    images = sum(
+        isinstance(part, ImagePart) for m in request.messages if not isinstance(m.content, str)
+        for part in m.content
+    )
+    if images:
+        estimate += images * process_settings().model_images.resolve(request.model_id).tokens_per_image
     return max(math.ceil(estimate * policy.input_estimate_multiplier) + max_tokens, 1)
 
 
@@ -3128,7 +3136,10 @@ async def _model_resources(
     )
     if owned is not None:
         stack.push_async_callback(_close_model, owned)
-    return _ModelResources(provider, summary, audit, trace, _summary_pool_scope_for(request) is not None)
+    main = ImageProvider(
+        provider, conservative_input_estimate, request.model.model_id, request.model.base_url
+    )
+    return _ModelResources(main, summary, audit, trace, _summary_pool_scope_for(request) is not None)
 
 
 async def _scoped_mcp_adapter(

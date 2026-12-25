@@ -369,6 +369,24 @@ messages:
   failure.SKILL_NOT_EFFECTIVE.next:
     zh-CN: "请联系管理员检查技能状态、绑定和授权。"
     en-US: "Ask an administrator to check the skill status, bindings, and access."
+  failure.MODEL_IMAGE_INVALID.title:
+    zh-CN: "图片无法解码或格式异常。"
+    en-US: "The image could not be decoded."
+  failure.MODEL_IMAGE_INVALID.next:
+    zh-CN: "请重新导出 PNG 或 JPEG 图片后发送。"
+    en-US: "Export the image again as PNG or JPEG and resend it."
+  failure.MODEL_IMAGE_LIMIT.title:
+    zh-CN: "图片超出尺寸、数量或请求预算。"
+    en-US: "The images exceed the size, count or request budget."
+  failure.MODEL_IMAGE_LIMIT.next:
+    zh-CN: "请缩小图片或分批发送。"
+    en-US: "Reduce the image size or send fewer images at a time."
+  failure.MODEL_IMAGE_UNSUPPORTED.title:
+    zh-CN: "当前模型或处理方式不支持这类图片。"
+    en-US: "This model or processing mode cannot handle this image."
+  failure.MODEL_IMAGE_UNSUPPORTED.next:
+    zh-CN: "请使用支持图片的模型并发送静态图片。"
+    en-US: "Select a vision model and send a still image."
   failure.MODEL.title:
     zh-CN: "模型服务不可用或调用失败。"
     en-US: "The model service is unavailable or the call failed."

@@ -153,7 +153,7 @@
     "packages/agent-core/src/muad_agent_core/model/__init__.py": "93eb035b5de303c48912f76588305ad3d143b1e1d3e13f2172db726470648ceb",
     "packages/agent-core/src/muad_agent_core/model/budget.py": "44065a2d6b1f2b931d10514e476339174e0a7fc1e91eb6057f6d125cfe12d3f3",
     "packages/agent-core/src/muad_agent_core/model/errors.py": "e2d2fb6850becf6c5918c75335a871b1da420590850f7b5358318183b461b485",
-    "packages/agent-core/src/muad_agent_core/model/openai_provider.py": "14eb7a41da315979ccab5f40ad215293565f8a98f75b7cec5085e42ae14e3330",
+    "packages/agent-core/src/muad_agent_core/model/openai_provider.py": "11838751f97ed1d680987e9127d4264e4476222af7c8760257982dd648e9d4d6",
     "packages/agent-core/src/muad_agent_core/model/provider.py": "91aa3c8e8514d687fca55ce50e749f7de119dcfbd4cd3b89e900dfa7373d27bb",
     "packages/agent-core/src/muad_agent_core/tools/registry.py": "cc7125fd9457f475fea7f7f2959b19b0d37c17e4578a5304cdd94a8956b65e2e",
     "packages/contracts/src/muad_contracts/memory.py": "cccb2c21ed130df0e3458b73f36c93c8cd3d2d65b2bfe0566a397d0fdd16240f",

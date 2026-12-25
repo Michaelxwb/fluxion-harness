@@ -279,9 +279,14 @@ class OpenAICompatibleProvider:
         return {} if request.timeout_sec is None else {"timeout": request.timeout_sec}
 
     def _payload(self, request: ModelRequest) -> dict[str, Any]:
+        return self.request_payload(request, self._model, self._base_url)
+
+    @classmethod
+    def request_payload(cls, request: ModelRequest, model_id: str, base_url: str) -> dict[str, Any]:
+        """供发送端和请求体预算检查共用同一份协议转换。"""
         payload: dict[str, Any] = {
-            "model": self._model,
-            "messages": [self._message(item) for item in request.messages],
+            "model": model_id,
+            "messages": [cls._message(item) for item in request.messages],
         }
         payload.update(request.params)
         if request.temperature is not None:
@@ -289,14 +294,14 @@ class OpenAICompatibleProvider:
         if request.max_tokens is not None:
             payload["max_tokens"] = request.max_tokens
         if request.tools:
-            payload["tools"] = [self._tool(definition) for definition in request.tools]
+            payload["tools"] = [cls._tool(definition) for definition in request.tools]
         # 判定用的小写副本：模型名在请求体里必须原样保留，只有比对不区分大小写。
-        model = self._model.lower()
+        model = model_id.lower()
         # 内部预占仍使用 max_tokens，输出预算字段名在这里按上游契约换算：
         # GPT 系列（包括经代理/网关访问，如自建 OpenAI 兼容网关）与官方端点的
         # 新式模型都只认 max_completion_tokens；其余模型沿用 max_tokens。
         if "max_tokens" in payload and (
-            model.startswith("gpt") or self._base_url == OPENAI_OFFICIAL_BASE_URL
+            model.startswith("gpt") or base_url == OPENAI_OFFICIAL_BASE_URL
         ):
             payload["max_completion_tokens"] = payload.pop("max_tokens")
         # gpt-6-luna 在 /chat/completions 下不允许「函数工具 + 推理强度」并存，

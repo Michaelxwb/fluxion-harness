@@ -776,6 +776,24 @@ codes:
       zh-CN: 模型已禁用
       en-US: Model is disabled
 
+  MODEL_IMAGE_INVALID:
+    http_status: 400
+    messages:
+      zh-CN: "图片无法解码或格式异常。请重新导出 PNG 或 JPEG 图片后发送。"
+      en-US: "The image could not be decoded. Export the image again as PNG or JPEG and resend it."
+
+  MODEL_IMAGE_LIMIT:
+    http_status: 400
+    messages:
+      zh-CN: "图片超出尺寸、数量或请求预算。请缩小图片或分批发送。"
+      en-US: "The images exceed the size, count or request budget. Reduce the image size or send fewer images at a time."
+
+  MODEL_IMAGE_UNSUPPORTED:
+    http_status: 400
+    messages:
+      zh-CN: "当前模型或处理方式不支持这类图片。请使用支持图片的模型并发送静态图片。"
+      en-US: "This model or processing mode cannot handle this image. Select a vision model and send a still image."
+
   MODEL_UNAVAILABLE:
     http_status: 503
     messages:

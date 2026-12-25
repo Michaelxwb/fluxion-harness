@@ -28,7 +28,7 @@ from tests.acceptance.im_gateway.environment import (
     CHAT_ID,
     GatewayStack,
 )
-from tests.e2e.wecom_media_server import AES_KEY, MediaServer, wecom_ciphertext
+from tests.e2e.wecom_media_server import AES_KEY, MediaServer, png_fixture, wecom_ciphertext
 from tests.e2e.wecom_probe_app import frame_text
 
 pytestmark = pytest.mark.e2e
@@ -41,7 +41,7 @@ WAIT_SEC = 150.0
 #: 收到回执后再静默这么久，用来确认**没有第二条**附件相关反馈跟上来
 SETTLE_SEC = 3.0
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"s04-receipt-panel" * 4
+PNG = png_fixture("purple")
 TXT = b"notes for the receipt case"
 #: 不在白名单 → 实检拒绝（原因码 ATTACHMENT_TYPE_NOT_ALLOWED）
 EXE = b"MZ" + b"not-whitelisted" * 4
