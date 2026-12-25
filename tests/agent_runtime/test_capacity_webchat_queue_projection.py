@@ -1269,6 +1269,7 @@ async def test_b236_tool_wait_stage_is_persisted_and_recovered_from_persisted_fa
         execution_mode=SkillExecutionMode.ASYNC,
         frontmatter={"invocation_contract": EMPTY_STDIN_CONTRACT},
         source="ADMIN",
+        risk_level="normal",
     )
     seeded = await _seed_claimable_run(tenant, skill)
     run_id = seeded["run_id"]

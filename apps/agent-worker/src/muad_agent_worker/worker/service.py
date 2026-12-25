@@ -19,6 +19,7 @@ from hashlib import sha256
 from typing import Any, cast
 
 import sqlalchemy as sa
+from muad_agent_core.adjudication.metrics import install_recorder as _install_adjudication_recorder
 from muad_api.context import context_scope
 from muad_common import SharedSettings
 from muad_common.leader_election import LeaderElector
@@ -51,9 +52,11 @@ from ..application.agentic.checkpoints import (
     TaskCheckpointStore,
     checkpoint_from_state,
 )
+from ..application.agentic.mcp import SnapshotMcpAdjudicatorFactory
 from ..application.batch_fanin import settle_child
 from ..application.batch_fanout import TASK_TYPE_BATCH
 from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
+from ..application.skill_command_adjudication import SkillCommandAdjudicator
 from ..application.task_cancel import cancel_children
 from ..application.task_events import (
     EntityType,
@@ -78,6 +81,7 @@ from ..infrastructure.models.task import (
 )
 from ..infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
 from ..infrastructure.task_operation_client import TaskOperationError
+from ..infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ..infrastructure.wakeup_hint import NullWakeupListener, WakeupListener
 from ..metrics import (
     MAINTENANCE_METRIC,
@@ -87,6 +91,7 @@ from ..metrics import (
     record_loop_tick,
     record_outcome,
 )
+from ..metrics import record_counter as _record_adjudication_counter
 from ..scheduler.service import TASK_DEADLINE_EXCEEDED
 from .async_sweep import AsyncResultSweeper
 from .claimer import TaskClaimer
@@ -104,6 +109,14 @@ from .execution_outcomes import (
 from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol
 from .leader_fallback import run_maintenance_loop
 from .reminder import ReminderExecutor
+
+
+def _record_adjudication_metric(name: str, amount: float, labels: dict[str, str]) -> None:
+    _record_adjudication_counter(name, amount, labels)
+
+
+# TASK-011：任务通道审核决策指标接入 worker /metrics 注册表（消除共享包 no-op 缺口）。
+_install_adjudication_recorder(_record_adjudication_metric)
 
 logger = get_logger(__name__)
 
@@ -403,10 +416,35 @@ class WorkerLoop:
                     sessions=self._session_factory,
                     settings=self._settings,
                     artifacts=self._artifacts,
+                    command_adjudicator=self._skill_command_adjudicator(),
                 ),
                 agentic=self._agentic,
             )
         return self._executor
+
+    def _skill_command_adjudicator(self) -> SkillCommandAdjudicator:
+        """技能 argv 送审器（TASK-012）：复用 agentic 的凭据与 MCP 客户端装 MCP 审核官。
+
+        受冻结设置（域档位/风险/后端）约束，旧 kill-switch 已合并为域档位；
+        后端不可用时技能侧按无人值守收敛为拒。
+        """
+        deps = getattr(self._agentic, "deps", None)
+        sessions = getattr(deps, "sessions", None)
+
+        def _audit_writer_factory(task: Any, *, _sessions: Any = sessions) -> Any:
+            tenant_id = getattr(task, "tenant_id", None)
+            task_id = getattr(task, "id", None)
+            if _sessions is None or tenant_id is None or task_id is None:
+                return None
+            return DatabaseToolCallAudit(_sessions, tenant_id=tenant_id, task_id=task_id)
+
+        return SkillCommandAdjudicator(
+            mcp_backend_factory=SnapshotMcpAdjudicatorFactory(
+                credential_resolver=getattr(deps, "credentials", None),
+                mcp_http=getattr(deps, "mcp_http", None),
+            ),
+            audit_writer_factory=_audit_writer_factory,
+        )
 
     @property
     def instance_id(self) -> str:
@@ -615,7 +653,9 @@ class WorkerLoop:
             raise
         except Exception as exc:
             await self._stop_heartbeat(heartbeat)
-            await self._handle_failure(task, exc, now=now)
+            # 执行器在失败前产出的部分结果（如审核拒绝前的报告正文）随错误一起收尾，不整单丢弃。
+            partial = exc.result if isinstance(exc, TaskExecutionError) else None
+            await self._handle_failure(task, exc, now=now, result=partial)
             return False
         await self._stop_heartbeat(heartbeat)
         # 截止判定用**执行真正结束的时刻**，不是本轮 tick 的起点——Skill 可能跑了五分钟。

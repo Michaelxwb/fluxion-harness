@@ -55,6 +55,8 @@ def _snapshot(
                 "checksum": checksum,
                 "storage_key": storage_key,
                 "execution_mode": "ASYNC",
+                # 本用例验证 checksum 拒绝，不能被「缺风险标记按 high」的隔离要求抢先拦截。
+                "risk_level": "normal",
                 "source": "USER",
                 "workspace": {
                     "tenant_id": tenant_id,

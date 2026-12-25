@@ -107,6 +107,10 @@ class ToolCallAuditEntry:
     retry_disposition: str | None = None
     agent_disposition: str | None = None
     diagnostic_json: Mapping[str, Any] | None = None
+    adjudication_decision: str | None = None
+    adjudicator_ref: str | None = None
+    final_command_hash: str | None = None
+    risk_level: str | None = None
     audit_id: uuid.UUID | None = None
 
 
@@ -157,9 +161,17 @@ class RuntimeAuditWriter:
         retry_disposition: str | None = None,
         agent_disposition: str | None = None,
         diagnostic_json: Mapping[str, Any] | None = None,
+        adjudication_decision: str | None = None,
+        adjudicator_ref: str | None = None,
+        final_command_hash: str | None = None,
+        risk_level: str | None = None,
         session: AsyncSession | None = None,
     ) -> None:
-        """写一条工具审计；同一 Run 内同一 `tool_call_id` 幂等保留首次行。"""
+        """写一条工具审计；同一 Run 内同一 `tool_call_id` 幂等保留首次行。
+
+        唯一例外：审核转人工挂起时落的 `PENDING_REVIEW` 占位行，会在批准重放真实执行后被覆盖为
+        真实结果 + 保留原审核裁决（design §438），以便"事件轮廓"显示最终态。
+        """
         entry = ToolCallAuditEntry(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
@@ -183,11 +195,17 @@ class RuntimeAuditWriter:
             retry_disposition=retry_disposition,
             agent_disposition=agent_disposition,
             diagnostic_json=diagnostic_json,
+            adjudication_decision=adjudication_decision,
+            adjudicator_ref=adjudicator_ref,
+            final_command_hash=final_command_hash,
+            risk_level=risk_level,
         )
         outcomes = await self.record_tool_calls([entry], session=session)
         if outcomes and outcomes[0].error is not None:
+            error = outcomes[0].error
+            # 仅保留异常类名会丢掉 SQL 层根因（缺列/约束不匹配等），排查时无从定位。
             raise AuditWriteError(
-                "tool_call_audit", outcomes[0].entry_id, type(outcomes[0].error).__name__
+                "tool_call_audit", outcomes[0].entry_id, f"{type(error).__name__}: {error}"[:500]
             )
 
     async def record_tool_calls(
@@ -245,6 +263,10 @@ class RuntimeAuditWriter:
             "retry_disposition": entry.retry_disposition,
             "agent_disposition": entry.agent_disposition,
             "diagnostic_json": bounded_diagnostic(entry.diagnostic_json),
+            "adjudication_decision": entry.adjudication_decision,
+            "adjudicator_ref": entry.adjudicator_ref,
+            "final_command_hash": entry.final_command_hash,
+            "risk_level": entry.risk_level,
         }
         return AuditEntry(
             table="tool_call_audit",
@@ -252,6 +274,32 @@ class RuntimeAuditWriter:
             values=values,
             conflict_elements=("run_id", "tool_call_id"),
             conflict_where="run_id IS NOT NULL AND is_deleted = false",
+            # 普通重放保持首次行（DO NOTHING）；唯一例外是审核转人工挂起时落的
+            # `PENDING_REVIEW` 占位行——批准重放真实执行完成后用本次结果覆盖它，让
+            # "事件轮廓"显示最终态（design §438）。审核裁决列不覆盖：批准重放不带审核
+            # 元数据，覆盖会清空占位行的审核标签；diagnostic_json 仅替换控制段，其
+            # `adjudication` 子键保留占位行的值。
+            update_columns=(
+                "status",
+                "start_time",
+                "end_time",
+                "latency_ms",
+                "error_code",
+                "artifact_id",
+                "business_status",
+                "execution_status",
+                "failure_layer",
+                "exit_code",
+                "output_truncated",
+                "evidence_preview",
+                "retryable",
+                "retry_disposition",
+                "agent_disposition",
+                "diagnostic_json",
+            ),
+            # ON CONFLICT DO UPDATE 的 WHERE 与 SET 同作用域：裸列名会与 excluded 歧义。
+            update_where="tool_call_audit.status = 'PENDING_REVIEW'",
+            preserve_json_keys=(("diagnostic_json", "adjudication"),),
         )
 
     async def _write_independent(self, entries: Sequence[AuditEntry]) -> list[AuditWriteOutcome]:

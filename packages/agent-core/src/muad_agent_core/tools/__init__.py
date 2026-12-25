@@ -24,8 +24,10 @@ from .outcome import (
 )
 from .pipeline import (
     PreparedToolCall,
+    ReviewRequired,
     RunnableToolCall,
     ToolExecutionPipeline,
+    ToolPolicy,
     ToolPolicyDecision,
     build_prepared_call,
 )
@@ -84,6 +86,7 @@ __all__ = [
     "PreparedCall",
     "PreparedToolCall",
     "ResolvedAttachment",
+    "ReviewRequired",
     "RunnableToolCall",
     "ToolAlreadyRegisteredError",
     "ToolAssembly",
@@ -102,6 +105,7 @@ __all__ = [
     "ToolExecutionResult",
     "ToolHandler",
     "ToolNotFoundError",
+    "ToolPolicy",
     "ToolPolicyDecision",
     "ToolRegistry",
     "ToolResult",

@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Header, Query, Request
 from muad_api import ApiResponse, AppError, ok, paginate
 from muad_api.error_codes import ErrorCode
+from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.audit_service import AuditActor
@@ -20,6 +21,8 @@ from .deps import (
     get_mcp_catalog_cache,
     get_source_ip,
 )
+
+logger = get_logger(__name__)
 
 TenantId = AccountTenantId
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -77,9 +80,14 @@ async def create_server(
 ) -> ApiResponse[Any]:
     if payload.user_scope == "ALL" and account.role != "ADMIN":
         raise AppError(ErrorCode.FORBIDDEN)
-    data = await McpService(session).create_server(
-        tenant_id, payload, _actor(account, request), idempotency_key=idempotency_key
-    )
+    try:
+        data = await McpService(session).create_server(
+            tenant_id, payload, _actor(account, request), idempotency_key=idempotency_key
+        )
+    except ValueError as exc:
+        # 能力声明非法（role / tool / adjudicator 唯一性）→ 400，而不是 500；保留异常链排障。
+        logger.warning("mcp create rejected by validation: %s", exc)
+        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from exc
     return ok(request.app.state.message_catalog, data)
 
 
@@ -103,9 +111,13 @@ async def update_server(
     tenant_id: TenantId,
     session: Session,
 ) -> ApiResponse[Any]:
-    detail = await McpService(session).update_server(
-        tenant_id, mcp_id, payload, _actor(account, request)
-    )
+    try:
+        detail = await McpService(session).update_server(
+            tenant_id, mcp_id, payload, _actor(account, request)
+        )
+    except ValueError as exc:
+        logger.warning("mcp update rejected by validation: %s", exc)
+        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from exc
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
 
 

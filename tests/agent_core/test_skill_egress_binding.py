@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from muad_agent_core.sandbox import SandboxResult
 from muad_agent_core.skill import SandboxedSkillExecutor, SkillExecutionError, SkillExecutionRequest
-from muad_agent_core.skill.sandboxed import _run_with_budget_stop
+from muad_agent_core.skill.sandboxed import EGRESS_LAUNCHER_TARGET, _run_with_budget_stop
 from muad_contracts.shared_egress import TrustedInvocation
 from muad_platform_sdk.egress_ipc import EgressTarget, InvocationEgressBroker
 
@@ -52,18 +52,42 @@ async def test_shared_binding_injects_private_mount_and_trusted_file_launcher(tm
     context = broker()
     result = await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
         ready_dir=root, input={}, source="USER", timeout_sec=5, egress_broker=context,
+        risk_level="normal",
         argv=("--literal", "$HOME"), env={"MUAD_EGRESS_SOCKET": "/untrusted/socket"},
     ))
     assert result.exit_code == 0
     spec = runner.spec
     assert spec.command[:4] == (sys.executable, "-E", "-s", "-B")
-    assert Path(spec.command[4]).name == "muad_egress_launch.py"
+    # 启动器必须从沙箱内固定挂载点执行：源码态部署（PYTHONPATH=/app）下宿主路径对沙箱不可见。
+    assert spec.command[4] == EGRESS_LAUNCHER_TARGET
     assert spec.command[5:] == ("/skill/scripts/main.py", "--literal", "$HOME")
     assert spec.env["MUAD_EGRESS_SOCKET"] == "/tmp/fx-egress/broker.sock"
     assert "MUAD_EGRESS_SOCKET" in spec.policy.env_inject
     mounts = [mount for mount in spec.mounts if mount.target == "/tmp/fx-egress"]
     assert len(mounts) == 1 and mounts[0].readonly
+    launchers = [mount for mount in spec.mounts if mount.target == EGRESS_LAUNCHER_TARGET]
+    assert len(launchers) == 1 and launchers[0].readonly
+    assert Path(launchers[0].source).name == "muad_egress_launch.py"
     assert not context.socket_path.parent.exists()
+
+
+async def test_dev_unsafe_runs_host_launcher_without_sandbox_mount(tmp_path):
+    root, _ = package(tmp_path)
+    runner = CaptureRunner()
+    runner.name = "dev-unsafe"
+    context = broker()
+    result = await SandboxedSkillExecutor(runner=runner, dev_unsafe=True).execute(
+        SkillExecutionRequest(
+            ready_dir=root, input={}, source="USER", timeout_sec=5, egress_broker=context,
+            risk_level="normal",
+        ),
+    )
+    assert result.exit_code == 0
+    spec = runner.spec
+    # dev-unsafe 直接在本机执行，启动器用宿主路径，无需也不应生成沙箱挂载点。
+    assert Path(spec.command[4]).name == "muad_egress_launch.py"
+    assert spec.command[4] != EGRESS_LAUNCHER_TARGET
+    assert not [mount for mount in spec.mounts if mount.target == EGRESS_LAUNCHER_TARGET]
 
 
 async def test_controlled_javascript_is_rejected_before_starting(tmp_path):
@@ -71,7 +95,8 @@ async def test_controlled_javascript_is_rejected_before_starting(tmp_path):
     runner = CaptureRunner()
     with pytest.raises(SkillExecutionError, match="EGRESS_CLIENT_UNSUPPORTED"):
         await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
-            ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=broker(),
+            ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
+            egress_broker=broker(), risk_level="normal",
         ))
     assert not runner.started
 
@@ -87,6 +112,7 @@ async def test_trace_only_binding_preserves_javascript_execution(tmp_path, monke
 
     result = await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
         ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
+        risk_level="normal",
         egress_broker=InvocationEgressBroker.for_tracing(
             observe=observe, deadline_seconds=5, cleanup_seconds=1,
         ),

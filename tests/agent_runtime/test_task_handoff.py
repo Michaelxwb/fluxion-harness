@@ -113,6 +113,7 @@ def _async_skill() -> ResolvedSkill:
         checksum="sha256:" + "c" * 64,
         storage_key="skills/policy_check.zip",
         execution_mode=SkillExecutionMode.ASYNC,
+        risk_level="normal",
         frontmatter={
             "invocation_contract": {
                 "version": 1,

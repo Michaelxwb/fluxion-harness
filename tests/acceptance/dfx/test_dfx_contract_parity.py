@@ -126,6 +126,7 @@ def _mcp_body(tenant_id: str = TENANT) -> dict[str, Any]:
             "auth_config": None,
             "connect_timeout_ms": None,
             "tool_cache_ttl_sec": None,
+            "capabilities": None,
         },
         "auth_secret_checksum": hashlib.sha256(MCP_SECRET.encode()).hexdigest(),
         "endpoint": ENDPOINT_MCP_REGISTER,

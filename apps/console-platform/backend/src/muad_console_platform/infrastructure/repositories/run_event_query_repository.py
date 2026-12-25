@@ -44,6 +44,9 @@ SELECT e.seq, e.event_type,
         'execution_status', a.execution_status, 'business_status', a.business_status,
         'exit_code', a.exit_code, 'retryable', a.retryable,
         'retry_disposition', a.retry_disposition, 'agent_disposition', a.agent_disposition,
+        'adjudication_decision', a.adjudication_decision,
+        'adjudicator_ref', a.adjudicator_ref,
+        'final_command_hash', a.final_command_hash,
         'diagnostic', a.diagnostic_json) AS detail
       FROM runtime.tool_call_audit a
      WHERE a.tenant_id = e.tenant_id AND a.run_id = e.run_id AND NOT a.is_deleted

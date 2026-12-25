@@ -22,6 +22,13 @@ export interface McpAuthConfig {
   secret_header: string | null;
 }
 
+export interface McpCapability {
+  role: string;
+  tool: string;
+  request_map: Record<string, string>;
+  verdict_paths: Record<string, string>;
+}
+
 export interface McpServerDetail extends McpServerListItem {
   tool_catalog_revision: number;
   tool_catalog_hash: string | null;
@@ -30,6 +37,7 @@ export interface McpServerDetail extends McpServerListItem {
   tool_cache_ttl_sec: number;
   auth_config: McpAuthConfig;
   auth_secret_configured: boolean;
+  capabilities: McpCapability[];
 }
 
 export interface McpToolEntry {
@@ -92,6 +100,7 @@ export interface McpSaveInput {
   auth_config?: McpAuthConfig;
   connect_timeout_ms?: number;
   tool_cache_ttl_sec?: number;
+  capabilities?: McpCapability[];
 }
 
 export async function createMcpServer(

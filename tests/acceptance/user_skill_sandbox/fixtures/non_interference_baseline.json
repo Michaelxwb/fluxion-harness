@@ -84,7 +84,7 @@
   },
   "schema": 1,
   "sha256": {
-    "apps/agent-runtime/src/muad_agent_runtime/application/mcp_runtime_adapter.py": "a4c642ea42952fd69a26e08e382b2b151a7f87db7ea98f488cee7e4194e968d9",
+    "apps/agent-runtime/src/muad_agent_runtime/application/mcp_runtime_adapter.py": "05bf61772043c7fb9d62d3a7bfb27f43a34addcdb89695e180b27efbaa8747ec",
     "apps/agent-runtime/src/muad_agent_runtime/application/memory_admin_queries.py": "44cac0cbd92b7bdc95746bcbc25ee540165bcfbd3cbf5cd25df8f9c2e5cbc438",
     "apps/agent-runtime/src/muad_agent_runtime/application/memory_cache.py": "8348195a1a734e128b76a7fc56136af4d0b64795bef9ade30605e5ae53abc548",
     "apps/agent-runtime/src/muad_agent_runtime/application/memory_commands.py": "88ccb4a4e8d6497e778628fd62d09e677eb65c34047c028a5bb5041311275f7d",
@@ -120,13 +120,13 @@
     "apps/agent-runtime/src/muad_agent_runtime/application/model_call_trace.py": "45cc9ef9ff07b19c6aa0308911a2d7b4afaa4113e420123b60fe8bcaea93b25d",
     "apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py": "f3e271c6439ffc19fcdda723dfb60b98901ddaa8a440fb5e00ff1cb9bb0d9233",
     "apps/agent-runtime/src/muad_agent_runtime/application/model_gateway.py": "172ab0b2811bf9890f7adc83063df6ed2427d55c0d6919b85c2a4cfeb6c44bd6",
-    "apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py": "6e951e78743bcb769114b70ed8134e3c53f85a45f336713130df2eeb231b21d8",
-    "apps/console-platform/backend/src/muad_console_platform/api/mcp_servers.py": "77c6c994ed8e5f3c70df9324580c92ad6f9729955c8800e21727890682abee2a",
+    "apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py": "f3fb4488204339fd299a0f69173116f40b0d2d8d4dc9c41445f545e66599457e",
+    "apps/console-platform/backend/src/muad_console_platform/api/mcp_servers.py": "c0903590d437be0a33133540846dc352974aaaabe31c85e8d03d26e2a7f3eac1",
     "apps/console-platform/backend/src/muad_console_platform/api/models.py": "0a7df4fc7f53d94d127b430c2989f79e39e7226cc33300fac954fd8310c76c36",
-    "apps/console-platform/backend/src/muad_console_platform/application/agent_mcp_service.py": "0ef7888bc7ddab770609cdf63148a46ce1052f891e591cf26e3a72e3317f8d52",
+    "apps/console-platform/backend/src/muad_console_platform/application/agent_mcp_service.py": "943889529a00f406292795a89900fcd530f290213fa0fb1832e2a1a12a9c2bba",
     "apps/console-platform/backend/src/muad_console_platform/application/agent_service.py": "6042b0449fc0db979447ce0c04b403707298e6ca6d76438e383deca04ee7e603",
     "apps/console-platform/backend/src/muad_console_platform/application/mcp_ports.py": "b6acc9ec6bbebe15b72f5c6749c070b63b5087bf003e561e2808367ef7e19083",
-    "apps/console-platform/backend/src/muad_console_platform/application/mcp_service.py": "b0ecd995e2dcad70dcb8a7f2a448eae63bf717c4196f642abf874c32de8df658",
+    "apps/console-platform/backend/src/muad_console_platform/application/mcp_service.py": "c1c7f93a9a8d140e420d703fb521f612870c08ad400790b794da820b5e3b8268",
     "apps/console-platform/backend/src/muad_console_platform/application/memory_service.py": "e5b2a7bd7d650306c192e08c41dbbb41117d23f1ce50f14d4972d0b1632650c7",
     "apps/console-platform/backend/src/muad_console_platform/application/model_credential_service.py": "bb7e005f9a07324048648621eff0aaf583e2b47757bea38fe6d881c04b5a7eab",
     "apps/console-platform/backend/src/muad_console_platform/application/model_deployment_service.py": "686e9742e58db2cb01c0a5db28b80ae93d43ca6d79df4a82b84d6a5dd71eed74",
@@ -135,9 +135,9 @@
     "apps/console-platform/backend/src/muad_console_platform/application/model_service.py": "44460e6d2877cce27e93e0b683f69e8b97b4b13b5669c8ae6695f96441aeeb24",
     "apps/console-platform/backend/src/muad_console_platform/application/model_test_service.py": "f57f20da45c1f60a709f90c317665d2a8f24d9d9822f0233bf2f458858afcdbb",
     "apps/console-platform/backend/src/muad_console_platform/infrastructure/mcp_client.py": "4fe47368ee0c8d7bc412eb29523505f6bf25d6d9e6f9504112305923876ed873",
-    "apps/console-platform/backend/src/muad_console_platform/infrastructure/models/mcp.py": "df8398c8fb9630c6e4c9e4148ca660abdc883548cc61a670988dd41445ed7c1f",
+    "apps/console-platform/backend/src/muad_console_platform/infrastructure/models/mcp.py": "bc73fe8e4a333ea84736d57c8391dc516c7a6a4f7aa4cf4ca56042a6ccb74ecd",
     "apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/agent_mcp_binding_repository.py": "d718400045d5e2b2a0b9a8cc535c68306cea00a3588f9d55dc9bf709ef673bbb",
-    "apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_credential_repository.py": "fdce4a0ef31e67adbac993d140fde652a64e963a3574f0fcdc7756f0d36e0750",
+    "apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_credential_repository.py": "920020febb46da26e73cd44980a8080660e1f2d7dc4f682fb758dc7629940922",
     "apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_deployment_repository.py": "ad1790e8e452861fd29e86a3efbce28dc5627efbd66cacf27809f3b5e9b22a65",
     "apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_quota_group_repository.py": "5476eb12fc58e3dfffcba17f3ca61c90444499216f94841ad34fcd117b33eabf",
     "apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_repository.py": "d7be5cc502be13486efe3facb1c9c0073076c960b4ff4a21752a0f5f271219b1",
@@ -160,5 +160,5 @@
     "packages/contracts/src/muad_contracts/memory_admin.py": "c86c244fbb941192903c087b319ffa7240470d96f11a7d09b3b5f5882e9cbe0a",
     "packages/contracts/src/muad_contracts/model_pool.py": "6c0c43bb9351712472dc4d00f8bd6a227a876d19a970c26974a3256ebc6dfb74"
   },
-  "source": "re-baselined at 098f22ca7efb062e2cfc4718fda6393d25dfb8b1 on 2026-12-16 for CI coverage (files changed by later requirements); original: re-baselined at 39e388d79eac8107471474d39485a88fcf029a04 on 2026-11-19 after reviewing later requirement changes; original: pre-requirement merge-base 4d40619839adaa241aed3a28fe69a65845b81f3a (origin/main)"
+  "source": "re-baselined at b5913cb38b95eafbf49803b1e0644f6618eb08b1 on 2026-12-21 after merging github/main into this branch: the drift is upstream main changes to MCP/Memory/Model files, not this requirement; this requirement's own edits in these domains are limited to additive adjudication columns on runtime.tool_call_audit and adjudicator-discovery MCP capabilities. re-baselined at d7d462a7840e2bd44d4188bebfd022390cea159c on 2026-12-21 after this requirement's reviewed changes (MCP server capabilities for adjudicator discovery, tool_call_audit adjudication/risk columns, model credential repo); re-baselined at 098f22ca7efb062e2cfc4718fda6393d25dfb8b1 on 2026-12-16 for CI coverage (files changed by later requirements); original: re-baselined at 39e388d79eac8107471474d39485a88fcf029a04 on 2026-11-19 after reviewing later requirement changes; original: pre-requirement merge-base 4d40619839adaa241aed3a28fe69a65845b81f3a (origin/main)"
 }

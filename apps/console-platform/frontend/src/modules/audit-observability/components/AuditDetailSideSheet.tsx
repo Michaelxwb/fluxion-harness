@@ -55,7 +55,18 @@ type AuditRelation = 'run' | 'task';
 /** 各审计类型独有字段（后端 `_detail_extras` 的 camelCase 键），顺序即设计 §3.4 口径。 */
 const TYPE_FIELDS: Record<AuditDetailType, readonly string[]> = {
   CONFIG: ['before', 'after', 'sourceIp'],
-  TOOL: ['argsPreview', 'toolCallId', 'toolKind', 'preparedArgsHash', 'errorCode'],
+  TOOL: [
+    'argsPreview',
+    'toolCallId',
+    'toolKind',
+    'preparedArgsHash',
+    'errorCode',
+    // 命令审核（TASK-008）：审核官裁决 / 标识 / 下发命令 hash / 审核诊断。
+    'adjudicationDecision',
+    'adjudicatorRef',
+    'finalCommandHash',
+    'diagnosticJson'
+  ],
   EGRESS: [
     'targetType',
     'adapterKey',

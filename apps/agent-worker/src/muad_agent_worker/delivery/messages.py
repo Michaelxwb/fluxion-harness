@@ -46,6 +46,12 @@ def _failure_reason(task: TaskExecution, texts: ActivityMessages) -> str:
         if detail:
             return texts.fixed("task_delivery_skill_detail", detail=_truncate(detail, MAX_ERROR_CHARS))
         return texts.fixed("task_delivery_skill_failed")
+    if task.error_code == "COMMAND_BLOCKED":
+        return texts.fixed("task_delivery_command_blocked")
+    if task.error_code == "SANDBOX_UNAVAILABLE":
+        return texts.fixed("task_delivery_sandbox_unavailable")
+    if task.error_code == "TASK_COMMAND_BLOCKED":
+        return texts.fixed("task_delivery_task_command_blocked")
     return texts.fixed("task_delivery_failure_fallback")
 
 
@@ -119,6 +125,12 @@ def build_delivery_message(
             "task_delivery_failed", title=title, reason=_failure_reason(task, texts),
             code=task.error_code or "UNKNOWN",
         )
+        partial = task.result_json if isinstance(task.result_json, Mapping) else None
+        if partial is not None and partial.get("partial") is True:
+            # 失败前已产出的部分结果不只留在库里：投递正文也给用户看到摘要。
+            summary = _result_summary(partial, texts)
+            if summary:
+                text = "\n".join([text, texts.fixed("task_delivery_partial", summary=summary)])
         return DeliveryMessage(text=text)
     return DeliveryMessage(text=texts.fixed("task_delivery_cancelled", title=title))
 

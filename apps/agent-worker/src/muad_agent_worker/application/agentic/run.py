@@ -12,13 +12,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 import httpx
+from muad_agent_core.adjudication import (
+    COMMAND_ADJUDICATOR,
+    READ_EFFECTIVE_RISK_SQL,
+    AdjudicationBackendKind,
+    AdjudicationConfigResolver,
+    AdjudicationMode,
+)
 from muad_agent_core.agent import (
     AgentPolicy,
     AgentRunner,
@@ -48,7 +55,7 @@ from muad_contracts import OperationWatermark
 from muad_logging import get_logger
 from muad_platform_sdk.egress_audit_store import EgressAuditIdentity
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.console_credentials import ConsoleCredentialClient
@@ -62,9 +69,11 @@ from ...infrastructure.task_operation_client import (
     TaskOperationError,
     operation_result_content,
 )
+from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
+from ..skill_command_adjudication import raise_run_effective_risk
 from ..task_events import EntityType, TaskEventType
 from ..task_outputs import load_task_outputs
 from .artifacts import TaskArtifactRoundWriter
@@ -79,7 +88,12 @@ from .checkpoints import ExecutionIdentity, TaskCheckpointStore, checkpoint_from
 from .compaction import SummaryGenerator, TaskContextCompactor, compaction_settings
 from .errors import AgenticError
 from .events import TaskEventSink
-from .mcp import McpServerRuntime, McpToolBox
+from .mcp import (
+    McpServerRuntime,
+    McpToolBox,
+    build_mcp_adjudicator,
+    declares_role,
+)
 from .model import CapacityModelPool, ModelTarget
 from .output_tools import ListOutputsTool
 from .scheduled_turn import base_messages, load_scheduled_turn, task_run_input
@@ -93,6 +107,7 @@ from .tools import (
     SkillToolRunner,
     build_registry,
     skill_tool_name,
+    task_adjudication_settings,
 )
 from .turn_result import NO_CHANGE, ResultRecorder, user_visible_text
 from .workspace import WorkspaceAccess, WorkspaceShellTool
@@ -245,17 +260,25 @@ def _attachment_tools(deps: AgenticDependencies, frozen: FrozenAgenticExecution)
 
 
 async def _mcp_servers(
-    frozen: FrozenAgenticExecution, deps: AgenticDependencies
+    frozen: FrozenAgenticExecution,
+    deps: AgenticDependencies,
+    *,
+    include: Sequence[UUID] = (),
 ) -> dict[UUID, McpServerRuntime]:
-    """冻结 server 的定义 + 按 API-09 解析的认证值（每次执行解析一次，不缓存）。"""
+    """冻结 server 的定义 + 按 API-09 解析的认证值（每次执行解析一次，不缓存）。
+
+    `include` 把"不在工具 allowlist、但执行期仍需认证的 server"（如命令审核官）一并解析，
+    否则审核官 server 未进池、`McpToolBox.call` 无法调用它。
+    """
     allowlisted = {
         key.split(":", 2)[1] for key in frozen.allowlist if key.startswith("MCP:")
     }
-    # 只为 allowlist 里真的出现的 server 解析认证值：没有 MCP 工具时不多打一次 Console。
+    include_ids = set(include)
+    # 只为 allowlist 或显式 include 里真的出现的 server 解析认证值。
     servers = {
         server.server_id: server
         for server in frozen.snapshot.mcp
-        if server.key in allowlisted
+        if server.key in allowlisted or server.server_id in include_ids
     }
     if not servers or deps.credentials is None:
         return {}
@@ -322,6 +345,49 @@ async def _platform_defaults(
         return fallback
 
 
+async def _effective_risk_bridge(
+    deps: AgenticDependencies, frozen: FrozenAgenticExecution
+) -> tuple[str | None, Callable[[str], Awaitable[str]] | None]:
+    """F12：AGENTIC 父 Run 的 `effective_risk` 抬升**持久化 + 续跑读回**。
+
+    - 无 `source_run_id`（非 Run 触发）或无可写会话时不做持久化，仅内存前向窗口
+      （`persist=None`），与 SKILL 路径的降级口径一致；
+    - 有 Run 时：`resumed` 从 `run_record` 读回上次已抬升的权威值（Human 恢复后不降级）；
+      `persist` 写回 `run_record.effective_risk`（与 `_run_skill`/runtime 共用同一 SQL）。
+    """
+    run_id = getattr(frozen.task, "source_run_id", None)
+    session_factory = deps.sessions
+    if run_id is None or session_factory is None:
+        return None, None
+    tenant_id = frozen.tenant_id
+
+    async def _read() -> str | None:
+        # F12：读回失败（DB 抖动/Run 缺失）不能中断执行——降级为 None（退回快照继承值）+ warning。
+        try:
+            async with session_factory() as session:
+                value = await session.scalar(
+                    text(READ_EFFECTIVE_RISK_SQL),
+                    {"run_id": run_id, "tenant_id": tenant_id},
+                )
+        except Exception:  # noqa: BLE001 - 降级不中断；失败可见（warning 日志）
+            logger.warning(
+                "adjudication: read effective_risk failed for run %s; degrade to snapshot", run_id,
+                exc_info=True,
+            )
+            return None
+        return str(value) if value is not None else None
+
+    async def _persist(skill_risk: str) -> str:
+        async with session_factory() as session:
+            value = await raise_run_effective_risk(
+                session, run_id, skill_risk, tenant_id=tenant_id
+            )
+            await session.commit()
+        return value
+
+    return await _read(), _persist
+
+
 async def execute_agentic(
     deps: AgenticDependencies,
     task: TaskExecution,
@@ -381,7 +447,21 @@ async def execute_agentic(
         if scheduled is not None
         else None
     )
-    mcp_servers = await _mcp_servers(frozen, deps)
+    settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
+    adjudicator_servers: tuple[Any, ...] = ()
+    if (
+        settings.mode is not AdjudicationMode.OFF
+        and settings.backend is AdjudicationBackendKind.MCP
+    ):
+        # 声明了 COMMAND_ADJUDICATOR 角色的 server 即使不在工具 allowlist，也要解析凭据进池。
+        adjudicator_servers = tuple(
+            server
+            for server in frozen.snapshot.mcp
+            if declares_role(server, COMMAND_ADJUDICATOR)
+        )
+    mcp_servers = await _mcp_servers(
+        frozen, deps, include=tuple(server.server_id for server in adjudicator_servers)
+    )
     mcp_box = (
         McpToolBox(
             mcp_servers,
@@ -408,6 +488,11 @@ async def execute_agentic(
         if mcp_servers and deps.mcp_http is not None
         else None
     )
+    # 从冻结 catalog 里按角色装出 MCP 审核官；装失败/缺失时留 None，任务侧按不可用收敛为拒。
+    mcp_adjudicator = None
+    if adjudicator_servers and mcp_box is not None:
+        secret_by_id = {sid: runtime.auth_secret for sid, runtime in mcp_servers.items()}
+        mcp_adjudicator = build_mcp_adjudicator(adjudicator_servers, secret_by_id, mcp_box)
     # 执行器与工具执行者必须拿到**同一个**挂起端口：否则工具已经暂存了异步提交，
     # Kernel 在回合收口时看不到它，会继续跑下一个模型回合（实测会把一次提交跑成 N 轮）。
     skill_runner = skill_runner_factory(suspension) if skill_runner_factory is not None else None
@@ -426,6 +511,7 @@ async def execute_agentic(
         if deps.workspace_shell is not None
         else None
     )
+    resumed_effective_risk, persist_effective_risk = await _effective_risk_bridge(deps, frozen)
     agentic_tools: AgenticToolRegistry = build_registry(
         frozen,
         mcp=mcp_box,
@@ -433,6 +519,14 @@ async def execute_agentic(
         human=human,
         platform=platform,
         attachments=attachments,
+        mcp_adjudicator=mcp_adjudicator,
+        resumed_effective_risk=resumed_effective_risk,
+        persist_effective_risk=persist_effective_risk,
+        audit_writer=DatabaseToolCallAudit(
+            deps.sessions,
+            tenant_id=frozen.tenant_id,
+            task_id=frozen.execution_id,
+        ),
         outputs=outputs_tool,
         workspace=workspace_tool,
     )
@@ -499,6 +593,16 @@ async def execute_agentic(
             raise
         else:
             await events.flush()
+    if agentic_tools.denied:
+        # 任务通道：工具被审核拒绝（review/block → deny）即判任务失败，不允许 agent 用文字“收尾”成 COMPLETED。
+        # 但拒绝前的产出不能丢：把已生成的正文与拒绝摘要放进失败结果，终态仍按 COMMAND_BLOCKED 落库。
+        denied = list(agentic_tools.denied)
+        raise AgenticError(
+            "COMMAND_BLOCKED",
+            "adjudication denied tool call(s): " + ", ".join(denied[:5]),
+            retryable=False,
+            result=_denied_partial_result(result, denied, result_status=recorder.status),
+        )
     final_text = result.final_text
     final_status = recorder.status
     if result.status is AgentRunStatus.COMPLETED:
@@ -520,6 +624,30 @@ async def execute_agentic(
         last_failure=result.last_failure,
         result_status=final_status if result.status is AgentRunStatus.COMPLETED else None,
     )
+
+
+def _denied_partial_result(
+    result: AgentRunResult, denied: Sequence[str], *, result_status: str | None
+) -> dict[str, object]:
+    """审核拒绝前的部分结果：报告正文与拒绝摘要随失败一起落库，不整单丢弃。
+
+    拒绝是任务级失败，但已生成的正文仍有交付价值：终态 `result_json` 保留它，
+    任务中心/投递正文都能看到"做到哪一步、为什么停"。
+    """
+    text = user_visible_text(result.final_text, status=result_status)
+    if not text.strip():
+        text = "部分工具调用因审核被拒绝，执行已中止，未生成完整报告。"
+    return {
+        "text": text,
+        "denied": list(denied),
+        "turns": result.turns,
+        "tool_calls": result.tool_calls,
+        "usage": {
+            "input_tokens": result.usage.input_tokens,
+            "output_tokens": result.usage.output_tokens,
+        },
+        "partial": True,
+    }
 
 
 async def _has_output_artifacts(deps: AgenticDependencies, task: Any) -> bool:

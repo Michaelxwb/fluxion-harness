@@ -122,6 +122,9 @@ def _execute_description(
         ),
         "workspace": (
             "Run a command in the user's workspace with target=workspace and command. "
+            "Call execute directly to run the command; do NOT use ask_user to pre-confirm "
+            "whether to run it—the platform automatically triggers human review when the "
+            "command needs approval. "
             "Workspace files are shared across this user's runs for the agent. "
             "For a complete user artifact, write the desired format directly to a workspace file. "
             "Keep stdout bounded and use the generated file when stdout is truncated."

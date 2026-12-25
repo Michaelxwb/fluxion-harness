@@ -39,6 +39,9 @@ MCP_CALL_TIMEOUT_SEC = 10.0
 # Egress 审计与 `egress_calls_total{platform}` 共用同一取值（非资源 ID，不含 endpoint）。
 EGRESS_TARGET_TYPE = "MCP"
 
+#: 工具已通过统一策略（含审核）后才进入 handler，故 egress 记录的决策恒为 ALLOW。
+POLICY_ALLOW = "ALLOW"
+
 
 class McpToolError(RuntimeError):
     """MCP 传输/协议/工具执行失败；只携带共享 client 的稳定 code。"""
@@ -87,6 +90,8 @@ class McpServerDefinition:
     headers: dict[str, str] = field(default_factory=dict)
     #: 承载 `auth_secret` 的请求头名；空表示 `Authorization: Bearer`。
     secret_header: str | None = None
+    #: 能力声明（TASK-003）：随快照冻结，`find_role` 据此定位审核官；**不含密钥**。
+    capabilities: tuple[dict[str, Any], ...] = ()
 
 
 def tool_registry_name(server_key: str, tool_name: str) -> str:
@@ -210,11 +215,14 @@ class McpRuntimeAdapter:
         tool: McpToolDefinition,
     ) -> ToolHandler:
         async def handler(arguments: Any, *, call: ToolCall) -> ToolResult:
+            # 能进入 handler 即已通过统一策略（含审核）：block/review 在 pipeline 卡点短路，
+            # 不会走到这里。因此该 egress 记录的 policy_decision=ALLOW 是真实的执行事实；
+            # 审核裁决/来源另记于 tool_call_audit 的 adjudication 列（TASK-008），不在此掩盖。
             result = await self.execute_tool_result(
                 server=server,
                 tool=tool,
                 arguments=dict(arguments),
-                policy_decision="ALLOW",
+                policy_decision=POLICY_ALLOW,
                 call_id=call.call_id,
             )
             return ToolResult(

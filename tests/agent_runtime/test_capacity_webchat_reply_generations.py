@@ -350,6 +350,7 @@ def _async_skill() -> ResolvedSkill:
         execution_mode="ASYNC",
         frontmatter={"invocation_contract": FIXTURE_CONTRACT},
         source="ADMIN",
+        risk_level="normal",
     )
 
 

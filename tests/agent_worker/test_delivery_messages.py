@@ -103,6 +103,44 @@ def test_failed_and_deadline_and_cancelled_messages() -> None:
     assert cancelled == "后台任务已取消：A 客户周报", "未知 locale 回落 zh-CN"
 
 
+def test_failed_task_keeps_partial_result_summary() -> None:
+    """审核拒绝先保存部分结果：失败投递也要带上已产出的摘要，而不是只剩错误码。"""
+    text = build_delivery_message(
+        _task(
+            status="FAILED",
+            error_code="COMMAND_BLOCKED",
+            error_message="adjudication denied tool call(s): execute",
+            result_json={
+                "text": "已完成 30.30.12.2 的排查结论",
+                "denied": ["execute:COMMAND_BLOCKED"],
+                "partial": True,
+            },
+        ),
+        "zh-CN",
+        title="A 客户周报",
+    ).text
+    assert text == (
+        "后台任务失败：A 客户周报\n"
+        "原因：命令被审核拒绝，未执行。请稍后重试或联系管理员。（错误码：COMMAND_BLOCKED）\n"
+        "已保留部分结果：已完成 30.30.12.2 的排查结论"
+    )
+
+
+def test_blocked_error_codes_use_adjudication_specific_reason() -> None:
+    """F14：审核相关错误码不再落到通用失败文案。"""
+    expected = {
+        "COMMAND_BLOCKED": "命令被审核拒绝，未执行",
+        "SANDBOX_UNAVAILABLE": "沙箱不可用，已按安全策略拒绝执行",
+        "TASK_COMMAND_BLOCKED": "任务包含被拒绝的命令，未执行",
+    }
+    for error_code, reason in expected.items():
+        text = build_delivery_message(
+            _task(status="FAILED", error_code=error_code), "zh-CN", title="A 客户周报"
+        ).text
+        assert f"原因：{reason}。" in text, error_code
+        assert "原因：执行失败。" not in text, error_code
+
+
 def test_too_small_failure_explains_the_channel_limit() -> None:
     text = build_delivery_message(
         _task(status="FAILED", error_code="ARTIFACT_TOO_SMALL"),

@@ -19,13 +19,27 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from muad_agent_core.adjudication import (
+    AdjudicationBackend,
+    AdjudicationBackendKind,
+    AdjudicationConfigResolver,
+    AdjudicationPolicy,
+    AdjudicationSettings,
+    BuiltinVerifyAdjudicationBackend,
+    DomainDecision,
+    RiskDomainResolver,
+    RunContext,
+    backend_adjudicator_ref,
+    build_so_backend,
+    normalize_risk,
+)
 from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.time_tools import TimeToolSet
 from muad_agent_core.tools import (
@@ -36,6 +50,7 @@ from muad_agent_core.tools import (
     ToolDefinition,
     ToolEffect,
     ToolError,
+    ToolNotFoundError,
     ToolPolicyDecision,
     ToolRegistry,
     ToolResult,
@@ -49,6 +64,7 @@ from muad_contracts import (
     ToolRetrySafety,
 )
 from muad_contracts.skill_invocation import validate_skill_argv
+from muad_logging import get_logger
 from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES, RESOURCE_PAGE_LINES
 
 from .mcp import (
@@ -137,18 +153,128 @@ class RegisteredTool:
     server_id: UUID | None = None
 
 
-class AgenticToolRegistry:
-    """装配结果：注册表 + 允许清单 + 每次调用的策略。"""
+class AuditWriterProtocol(Protocol):
+    """任务审核裁决落库 writer（TASK-013）：`record` 是旁路，失败不得抛出。"""
 
-    def __init__(self, registry: ToolRegistry, allowed: Mapping[str, RegisteredTool]) -> None:
+    async def record(
+        self,
+        *,
+        tool_call_id: str,
+        tool_name: str,
+        tool_kind: str,
+        allowed: bool,
+        audit: Mapping[str, Any],
+        decided_text: str | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        args_hash: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        latency_ms: int | None = None,
+    ) -> None: ...
+
+
+class TaskAdjudicationPolicy(Protocol):
+    """任务通道审核策略协议：白名单通过后逐调用裁决。"""
+
+    async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision: ...
+
+
+class AgenticToolRegistry:
+    """装配结果：注册表 + 允许清单 + 每次调用的策略。
+
+    任务通道的安全边界有两层：先过冻结白名单，再过命令审核（无人值守：
+    命中 block/review/unavailable 一律拒绝，不挂起等人）。
+    """
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        allowed: Mapping[str, RegisteredTool],
+        adjudication: TaskAdjudicationPolicy | None = None,
+        *,
+        audit_writer: AuditWriterProtocol | None = None,
+    ) -> None:
         self.registry = registry
         self.allowed = dict(allowed)
+        self.adjudication = adjudication
+        self._audit_writer = audit_writer
+        # 审核拒绝记录：任务通道里出现即判任务失败（不再让 agent 用文字“收尾”成 COMPLETED）。
+        self.denied: list[str] = []
 
-    def policy(self, call: PreparedToolCall) -> ToolPolicyDecision:
+    def allowlist_decision(self, call: PreparedToolCall) -> ToolPolicyDecision:
         entry = self.allowed.get(call.tool_name)
         if entry is None:
             return ToolPolicyDecision(False, "tool is not in the frozen allowlist", TOOL_NOT_ALLOWED)
         return ToolPolicyDecision(True)
+
+    def policy(
+        self, call: PreparedToolCall
+    ) -> ToolPolicyDecision | Awaitable[ToolPolicyDecision]:
+        # 白名单先于审核：不在冻结白名单里的工具绝不触达审核后端。
+        allowlist = self.allowlist_decision(call)
+        if not allowlist.allowed or self.adjudication is None:
+            return allowlist
+        return self._adjudicated(call)
+
+    async def _adjudicated(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        assert self.adjudication is not None
+        decision = await self.adjudication(call)
+        if not decision.allowed:
+            self.denied.append(f"{call.tool_name}:{decision.error_code or 'DENIED'}")
+        audit = decision.audit
+        if audit is None:
+            return decision
+        # 结构化日志 + 落库（`runtime.tool_call_audit`，TASK-013）；字段与表三列对齐。
+        # `diagnostic_json` 结构为 {"adjudication": {"mode": ...}, ...}（audit.build_audit），
+        # mode 在嵌套的 adjudication 段里，不是顶层键。
+        diagnostic = audit.get("diagnostic_json") or {}
+        adjudication_diag = diagnostic.get("adjudication") if isinstance(diagnostic, dict) else None
+        mode = adjudication_diag.get("mode") if isinstance(adjudication_diag, dict) else None
+        if decision.allowed:
+            _LOGGER.info(
+                "task command adjudication allowed tool=%s call_id=%s decision=%s mode=%s"
+                " adjudicator=%s final_hash=%s",
+                call.tool_name,
+                call.call_id,
+                audit.get("adjudication_decision"),
+                mode,
+                audit.get("adjudicator_ref"),
+                audit.get("final_command_hash"),
+            )
+        else:
+            _LOGGER.warning(
+                "task command adjudication denied tool=%s call_id=%s decision=%s mode=%s"
+                " code=%s adjudicator=%s final_hash=%s reason=%s",
+                call.tool_name,
+                call.call_id,
+                audit.get("adjudication_decision"),
+                mode,
+                decision.error_code,
+                audit.get("adjudicator_ref"),
+                audit.get("final_command_hash"),
+                decision.reason,
+            )
+        await self._record_audit(call, decision, audit)
+        return decision
+
+    async def _record_audit(
+        self, call: PreparedToolCall, decision: ToolPolicyDecision, audit: Mapping[str, Any]
+    ) -> None:
+        """把裁决事实落 `runtime.tool_call_audit`（TASK-013）；writer 是旁路，失败不抛出。"""
+        if self._audit_writer is None:
+            return
+        entry = self.allowed.get(call.tool_name)
+        await self._audit_writer.record(
+            tool_call_id=call.call_id,
+            tool_name=call.tool_name,
+            tool_kind=getattr(entry, "source", "TOOL"),
+            allowed=decision.allowed,
+            audit=audit,
+            arguments=call.arguments,
+            args_hash=call.args_hash,
+            error_code=decision.error_code,
+            error_message="" if decision.allowed else decision.reason,
+        )
 
 
 def _utc_now() -> datetime:
@@ -265,6 +391,230 @@ def _register_task_query(
         allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
 
 
+_LOGGER = get_logger(__name__)
+
+
+def task_adjudication_settings(
+    frozen: FrozenAgenticExecution | None,
+) -> AdjudicationSettings | None:
+    """从任务快照读取冻结的审核设置；无分段时返回 None（回退 env）。"""
+    if frozen is None:
+        return None
+    snapshot = getattr(frozen, "snapshot", None)
+    policy = getattr(snapshot, "policy", None)
+    section = policy.get("adjudication") if isinstance(policy, Mapping) else None
+    if not isinstance(section, Mapping):
+        return None
+    return AdjudicationConfigResolver.resolve(section)
+
+
+def _frozen_effective_risk(frozen: FrozenAgenticExecution | None) -> str | None:
+    """任务快照继承的 effective_risk 上下文（子任务传播）；无则 None。"""
+    if frozen is None:
+        return None
+    snapshot = getattr(frozen, "snapshot", None)
+    context = getattr(snapshot, "context", None)
+    if isinstance(context, Mapping):
+        value = context.get("effective_risk")
+        if value in ("high", "normal"):
+            return str(value)
+    task = getattr(frozen, "task", None)
+    raw = getattr(task, "execution_snapshot_json", None)
+    if isinstance(raw, Mapping):
+        value = raw.get("effective_risk")
+        if value in ("high", "normal"):
+            return str(value)
+    return None
+
+
+def _raise_local_risk(current: str | None, skill_risk: str) -> str:
+    """任务通道本地前向窗口：high 优先、只升不降（与 Run SQL CASE 同口径）。"""
+    if current == "high" or skill_risk == "high":
+        return "high"
+    return "normal"
+
+
+def _frozen_skills(frozen: FrozenAgenticExecution | None) -> dict[str, SnapshotSkill]:
+    if frozen is None:
+        return {}
+    snapshot = getattr(frozen, "snapshot", None)
+    items = getattr(snapshot, "skills", None) or ()
+    return {item.key: item for item in items if isinstance(item, SnapshotSkill)}
+
+
+@dataclass(slots=True)
+class _TaskScopeAdjudicationPolicy:
+    """任务通道作用域审核策略：逐调用解析域/风险/前向窗口，再委托冻结设置的 policy。
+
+    任务通道固定无人值守（review/block/unavailable → 拒）。未配置审核官
+    （`backend_unavailable=True`）时 normal 仍走 `base`（未配置=不审），
+    high/前向窗口内的调用改走 `backend=None` 的 policy 按 `on_unavailable` 处置。
+    """
+
+    policy: AdjudicationPolicy
+    base: Callable[[PreparedToolCall], ToolPolicyDecision]
+    skills: Mapping[str, SnapshotSkill]
+    effective_risk: str | None = None
+    backend_unavailable: bool = False
+    resolver: RiskDomainResolver = field(default_factory=RiskDomainResolver)
+    #: F12：把 skill 抬升落 `run_record.effective_risk`（与 runtime/SKILL 同口径），
+    #: 入参是本次 skill 风险，返回 SQL 抬升后的权威值；None 表示无 Run 可写（仅内存前向窗口）。
+    persist_effective_risk: Callable[[str], Awaitable[str]] | None = None
+
+    @property
+    def backend(self) -> AdjudicationBackend | None:
+        return self.policy.backend
+
+    @property
+    def adjudicator_ref(self) -> str:
+        return self.policy.adjudicator_ref
+
+    def _is_skill_call(self, call: PreparedToolCall) -> bool:
+        if call.tool_name == "execute" and call.arguments.get("target") == "skill":
+            return True
+        # 读高危 skill 的指令/资源同样属于 skill 域：在这里提前抬升，
+        # 后续工具调用才会按抬升后的 effective_risk 归入 skill 域。
+        return call.tool_name in {"load_skill", "read_skill_resource"} and (
+            call.arguments.get("skill_key") is not None
+        )
+
+    def _skill_risk(self, call: PreparedToolCall) -> str | None:
+        raw_key = call.arguments.get("skill_key")
+        skill = self.skills.get(str(raw_key)) if raw_key is not None else None
+        return skill.risk_level if skill is not None else None
+
+    def _decide(self, call: PreparedToolCall) -> DomainDecision:
+        return self.resolver.resolve(
+            call.tool_name,
+            call.arguments,
+            RunContext(
+                channel="task",
+                effective_risk=self.effective_risk,
+                skill_risk=self._skill_risk(call),
+            ),
+        )
+
+    async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        decision = self._decide(call)
+        if self._is_skill_call(call):
+            # A1 先升再审：任务内前向窗口只升不降，后续调用读取新的 effective_risk。
+            # 用 skill 自身声明风险抬升（缺失/非法 fail-safe high），不能用 decision.risk：
+            # RiskDomainResolver 只在 execute+target=skill 时读 skill_risk，
+            # load_skill/read_skill_resource 会落到 task 通道判成 normal，等于没抬升。
+            skill_risk = normalize_risk(self._skill_risk(call))
+            if self.persist_effective_risk is not None:
+                try:
+                    # F12：落 run_record.effective_risk，续跑/Human 恢复时读回，避免「恢复即降级」。
+                    self.effective_risk = await self.persist_effective_risk(skill_risk)
+                except Exception:  # noqa: BLE001 - 降级必须不中断执行；失败可见（warning 日志）
+                    _LOGGER.warning(
+                        "adjudication: persist effective_risk failed for %s; "
+                        "degrade to in-memory forward window",
+                        call.tool_name,
+                        exc_info=True,
+                    )
+                    self.effective_risk = _raise_local_risk(self.effective_risk, skill_risk)
+            else:
+                self.effective_risk = _raise_local_risk(self.effective_risk, skill_risk)
+        forced = self.effective_risk == "high"
+        if self.backend_unavailable and not forced and decision.risk != "high":
+            base_result = self.base(call)
+            if hasattr(base_result, "__await__"):
+                base_result = await base_result
+            if not base_result.allowed:
+                return base_result
+            # F13：未配置审核官时正常放行（E-02）也必须落 `tool_call_audit`——复用 policy 的统一
+            # 组装点产出 execute_unreviewed/backend_fail_open 的审计+指标，不再只记指标而丢审计。
+            return self.policy.unreviewed_unavailable(call, risk_level=decision.risk)
+        policy = replace(
+            self.policy,
+            domain=decision.domain,
+            risk_level=decision.risk,
+            forced_high=forced,
+            intent_unknown=decision.intent_unknown,
+            unattended=True,
+        )
+        return await policy(call)
+
+
+def _build_task_adjudication(
+    registry: ToolRegistry,
+    *,
+    frozen: FrozenAgenticExecution | None = None,
+    base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
+    mcp_adjudicator: AdjudicationBackend | None = None,
+    resumed_effective_risk: str | None = None,
+    persist_effective_risk: Callable[[str], Awaitable[str]] | None = None,
+) -> _TaskScopeAdjudicationPolicy:
+    """任务通道审核策略：白名单先过，再按无人值守与域档位收敛。"""
+    # 优先使用任务快照冻结的设置；旧快照无分段时回退当前环境。
+    settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
+    backend: AdjudicationBackend | None = None
+    backend_unavailable = False
+    if settings.backend is AdjudicationBackendKind.SO:
+        # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
+        backend = build_so_backend(
+            settings.so_path, timeout_seconds=settings.so_timeout_seconds
+        )
+    elif settings.backend is AdjudicationBackendKind.BUILTIN:
+        backend = BuiltinVerifyAdjudicationBackend()
+    elif settings.backend is AdjudicationBackendKind.MCP:
+        # 由 run.py 从冻结 MCP catalog 里按 COMMAND_ADJUDICATOR 角色解析并装好；没有则不可用。
+        backend = mcp_adjudicator
+        backend_unavailable = backend is None
+        if backend_unavailable:
+            _LOGGER.warning(
+                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; "
+                "normal calls unreviewed, high risk fail-closed"
+            )
+    else:
+        backend_unavailable = True
+        _LOGGER.warning(
+            "task adjudication backend=%s not wired; normal calls unreviewed, "
+            "high risk fail-closed",
+            settings.backend.value,
+        )
+
+    def resolve_definition(name: str) -> ToolDefinition | None:
+        try:
+            return registry.get(name)
+        except ToolNotFoundError:
+            return None
+
+    policy = AdjudicationPolicy(
+        base_policy=base_policy,
+        backend=backend,
+        adjudicator_ref=(
+            backend_adjudicator_ref(backend) if backend is not None else "task:unavailable"
+        ),
+        resolve_definition=resolve_definition,
+        settings=settings,
+        unattended=True,
+    )
+    _LOGGER.info(
+        "task adjudication configured backend=%s ref=%s mode=%s mode_task=%s on_unavailable=%s",
+        settings.backend.value,
+        policy.adjudicator_ref,
+        settings.mode.value,
+        settings.mode_task.value if settings.mode_task is not None else "inherit",
+        settings.on_unavailable.value,
+    )
+    # 续跑/恢复优先用 run_record 已抬升的权威值（F12）；否则退回快照继承值。
+    seeded_effective_risk = (
+        resumed_effective_risk
+        if resumed_effective_risk in ("high", "normal")
+        else _frozen_effective_risk(frozen)
+    )
+    return _TaskScopeAdjudicationPolicy(
+        policy=policy,
+        base=base_policy,
+        skills=_frozen_skills(frozen),
+        effective_risk=seeded_effective_risk,
+        backend_unavailable=backend_unavailable,
+        persist_effective_risk=persist_effective_risk,
+    )
+
+
 def build_registry(
     frozen: FrozenAgenticExecution,
     *,
@@ -273,8 +623,12 @@ def build_registry(
     human: HumanInputPort | None = None,
     platform: ScheduledPlatformTools | None = None,
     attachments: Any = None,
+    mcp_adjudicator: AdjudicationBackend | None = None,
+    audit_writer: AuditWriterProtocol | None = None,
     outputs: ListOutputsTool | None = None,
     workspace: WorkspaceShellTool | None = None,
+    resumed_effective_risk: str | None = None,
+    persist_effective_risk: Callable[[str], Awaitable[str]] | None = None,
 ) -> AgenticToolRegistry:
     """按快照构造注册表；未注册 = 模型看不到、调用即 `unknown tool`。"""
     snapshot = frozen.snapshot
@@ -283,7 +637,7 @@ def build_registry(
     registry = ToolRegistry()
     allowed: dict[str, RegisteredTool] = {}
     if not grants.agent_access:
-        return AgenticToolRegistry(registry, allowed)
+        return AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
     mcp_ids = set(grants.mcp_grants)
     _register_mcp(frozen, registry, allowed, allowlist, mcp_ids, mcp)
     _register_execute(frozen, registry, allowed, skills, workspace)
@@ -303,12 +657,21 @@ def build_registry(
         attachments.register(registry)
         for name in ("read_attachment", "view_image"):
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
+    result = AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
+    result.adjudication = _build_task_adjudication(
+        registry,
+        frozen=frozen,
+        base_policy=result.allowlist_decision,
+        mcp_adjudicator=mcp_adjudicator,
+        resumed_effective_risk=resumed_effective_risk,
+        persist_effective_risk=persist_effective_risk,
+    )
     if outputs is not None:
         outputs.register(registry)
         allowed[LIST_OUTPUTS_TOOL] = RegisteredTool(
             LIST_OUTPUTS_TOOL, f"PLATFORM:{LIST_OUTPUTS_TOOL}", "PLATFORM"
         )
-    return AgenticToolRegistry(registry, allowed)
+    return result
 
 
 def _register_human(
@@ -386,9 +749,18 @@ def _register_mcp(
     for server in frozen.snapshot.mcp:
         if server.server_id not in mcp_ids:
             continue
+        # 声明为裁决角色（如 COMMAND_ADJUDICATOR）的工具不暴露给模型：审核由平台在执行前强制做，
+        # 否则模型会“自审自述、审完不执行”。与 chat 侧 `_model_visible_mcp_servers` 保持一致。
+        adjudicator_tools = {
+            str(cap.get("tool"))
+            for cap in getattr(server, "capabilities", ())
+            if isinstance(cap, dict) and cap.get("role") and cap.get("tool")
+        }
         for definition in server.definitions:
             tool_name = definition.get("name")
             if not isinstance(tool_name, str) or not tool_name:
+                continue
+            if tool_name in adjudicator_tools:
                 continue
             key = allowlist_key("MCP", tool_name=tool_name, server_key=server.key)
             if key not in allowlist:
@@ -707,7 +1079,9 @@ def _retry_safety(tool: SnapshotTool | None) -> ToolRetrySafety:
         return ToolRetrySafety.NON_RETRYABLE
 
 
-def policy_for(agentic: AgenticToolRegistry) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
+def policy_for(
+    agentic: AgenticToolRegistry,
+) -> Callable[[PreparedToolCall], ToolPolicyDecision | Awaitable[ToolPolicyDecision]]:
     return agentic.policy
 
 

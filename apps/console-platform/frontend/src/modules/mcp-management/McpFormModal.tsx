@@ -7,12 +7,18 @@ import { apiErrorBody, newRequestId } from '../../api/client';
 import { useAuth } from '../../auth/AuthContext';
 import { FormModal } from '../../components/common/FormModal';
 import { Tips } from '../../components/common/Tips';
-import { buildAuthPayload, headersIssueKey, headersJsonForServer } from './authPayload';
+import {
+  buildAuthPayload,
+  headersIssueKey,
+  headersJsonForServer,
+  parseCapabilitiesJson
+} from './authPayload';
 import { McpConfigImport, type ImportedMcpConfig } from './McpConfigImport';
 import {
   createMcpServer,
   discoverTools,
   updateMcpServer,
+  type McpCapability,
   type McpSaveInput,
   type McpServerDetail
 } from './services/mcpServers';
@@ -33,6 +39,7 @@ interface FormValues {
   headers_json: string;
   connect_timeout_ms?: number;
   tool_cache_ttl_sec?: number;
+  capabilities_json: string;
 }
 
 const VALID_ENDPOINT = /^https?:\/\/.+/;
@@ -71,7 +78,8 @@ export function McpFormModal(props: McpFormModalProps) {
         server?.auth_secret_configured ?? false
       ),
       connect_timeout_ms: server?.connect_timeout_ms ?? DEFAULT_CONNECT_TIMEOUT_MS,
-      tool_cache_ttl_sec: server?.tool_cache_ttl_sec ?? DEFAULT_TOOL_CACHE_TTL_SEC
+      tool_cache_ttl_sec: server?.tool_cache_ttl_sec ?? DEFAULT_TOOL_CACHE_TTL_SEC,
+      capabilities_json: JSON.stringify(server?.capabilities ?? [])
     });
   }, [props.visible, props.server]);
 
@@ -99,6 +107,19 @@ export function McpFormModal(props: McpFormModalProps) {
       Tips.error(message);
       return;
     }
+    let capabilities: McpCapability[] | undefined;
+    const rawCapabilities = (values.capabilities_json ?? '').trim();
+    if (rawCapabilities) {
+      try {
+        capabilities = parseCapabilitiesJson(rawCapabilities) as McpCapability[];
+      } catch {
+        formApi.current?.setError('capabilities_json', t('mcp.form.capabilitiesInvalid'));
+        Tips.error(t('mcp.form.capabilitiesInvalid'));
+        return;
+      }
+    } else {
+      capabilities = [];
+    }
     setSaving(true);
     setFormError(null);
     const input: McpSaveInput = {
@@ -107,7 +128,8 @@ export function McpFormModal(props: McpFormModalProps) {
       enabled: values.enabled === 'true',
       auth_config: auth.auth_config,
       connect_timeout_ms: values.connect_timeout_ms,
-      tool_cache_ttl_sec: values.tool_cache_ttl_sec
+      tool_cache_ttl_sec: values.tool_cache_ttl_sec,
+      capabilities
     };
     if (auth.auth_secret !== undefined) {
       input.auth_secret = auth.auth_secret;
@@ -255,6 +277,16 @@ export function McpFormModal(props: McpFormModalProps) {
               onChange={(value) => setCacheTtlSec(
                 typeof value === 'number' ? value : DEFAULT_TOOL_CACHE_TTL_SEC
               )}
+            />
+          </div>
+          <div className="form-field-full">
+            <Form.TextArea
+              field="capabilities_json"
+              label={t('mcp.form.capabilitiesJson')}
+              initValue="[]"
+              autosize={{ minRows: 4, maxRows: 12 }}
+              data-testid="mcp-capabilities-json"
+              extraText={t('mcp.form.capabilitiesJsonHint')}
             />
           </div>
         </div>

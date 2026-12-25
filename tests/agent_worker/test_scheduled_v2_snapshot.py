@@ -102,6 +102,7 @@ def _skill(skill_id: uuid.UUID) -> ResolvedSkill:
             },
         },
         source=SkillSource.ADMIN,
+        risk_level="normal",
     )
 
 

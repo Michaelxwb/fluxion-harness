@@ -468,10 +468,11 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
                 dataIndex: 'channel_account_id',
                 width: 175,
                 render: (_: unknown, record: AgentChannelItem) =>
-                  record.channel === 'WEBCHAT' ? (
+                  record.channel === 'WEBCHAT' && record.channel_account_id ? (
                     <CopyableText
                       display={`/chat/${record.channel_account_id}`}
                       full={`${window.location.origin}/chat/${record.channel_account_id}`}
+                      href={`${window.location.origin}/chat/${record.channel_account_id}`}
                       copyLabel={t('agent.channel.copyChatLink')}
                     />
                   ) : (

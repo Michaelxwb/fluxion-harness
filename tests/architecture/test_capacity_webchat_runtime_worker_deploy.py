@@ -83,8 +83,18 @@ CANARY_REQUIRED_CHECKS = frozenset(
     }
 )
 
-#: 清单里不走 SharedSettings 的注入键：Secret 引用与 Pod 名（源码里用 os.getenv 读）。
-NON_SETTINGS_ENV = frozenset({"DATABASE_URL", "REDIS_URL", "INTERNAL_SERVICE_TOKEN", "POD_NAME"})
+#: 清单里不走 SharedSettings 的注入键：Secret 引用、Pod 名（源码里用 os.getenv 读），
+#: 以及审核 so 库直接读的模型凭据（不进 SharedSettings，只作为进程环境透传）。
+NON_SETTINGS_ENV = frozenset(
+    {
+        "DATABASE_URL",
+        "REDIS_URL",
+        "INTERNAL_SERVICE_TOKEN",
+        "POD_NAME",
+        # 审核 so 库直接读进程环境，不经过 SharedSettings。
+        "CMDINSPECT_LLM_KEY",
+    }
+)
 
 #: 终止宽限起始值（design §3.7：终止宽限起始 60 秒；排空有界等待后由租约接管）。
 TERMINATION_GRACE_SEC = 60
@@ -571,6 +581,19 @@ def _helm_hpa_target(chart: str, metric: str, overrides: tuple[str, ...] = ()) -
         if item.get("type") == "Pods" and item["pods"]["metric"]["name"] == metric:
             return str(item["pods"]["target"]["averageValue"])
     raise AssertionError(f"{chart}: HPA 缺 {metric} 目标")
+
+
+@pytest.mark.parametrize("chart", ("muad-agent-runtime", "muad-agent-worker"))
+def test_helm_injects_adjudication_llm_key_from_secret(chart: str) -> None:
+    """审核 so 读进程环境：chart 也要从 Secret 注入该键（base 清单与 chart 不能各说各话）。"""
+    container = _helm_pod_spec(chart)["containers"][0]
+    env = {item["name"]: item for item in container.get("env", [])}
+    assert "CMDINSPECT_LLM_KEY" in env, f"{chart}: chart 缺 CMDINSPECT_LLM_KEY 注入"
+    entry = env["CMDINSPECT_LLM_KEY"]
+    assert "value" not in entry, f"{chart}: 凭据禁止以明文 value 写进 chart"
+    source = entry["valueFrom"]["secretKeyRef"]
+    assert source["name"] == "muad-external" and source["key"] == "CMDINSPECT_LLM_KEY"
+    assert source.get("optional") is True, f"{chart}: 未配 Key 时要能启动（optional）"
 
 
 @pytest.mark.parametrize("chart", tuple(HELM_SLOT_CHARTS))
