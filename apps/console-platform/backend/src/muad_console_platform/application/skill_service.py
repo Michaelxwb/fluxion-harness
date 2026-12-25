@@ -2,7 +2,7 @@ import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal
 
 from muad_api import AppError
@@ -38,7 +38,6 @@ from ..infrastructure.skill_validator import (
     ValidatedSkillPackage,
     checksum_of,
     invalid_package,
-    require_result_entrypoint,
     validated_package,
 )
 from .audit_service import AuditActor, AuditService, sanitize_payload
@@ -522,7 +521,7 @@ class SkillService:
             if requested_source == SkillSource.SYSTEM
             else user_scope or USER_SCOPE_SELECTED
         )
-        with validated_package(data) as package:
+        with validated_package(data, default_script=default_script) as package:
             effective_version = (
                 version or package.manifest.version or DEFAULT_SKILL_VERSION
             ).strip()
@@ -628,7 +627,7 @@ class SkillService:
             storage_key=storage_key,
             version=version,
             checksum=checksum,
-            default_script=self._validated_default_script(default_script, package),
+            default_script=default_script,
             data=data,
             package=package,
             actor=actor,
@@ -661,7 +660,7 @@ class SkillService:
         actor: AuditActor,
         idempotency_key: str | None = None,
     ) -> SkillArtifactDetail:
-        with validated_package(data) as package:
+        with validated_package(data, default_script=default_script) as package:
             effective_version = (
                 version or package.manifest.version or DEFAULT_SKILL_VERSION
             ).strip()
@@ -694,7 +693,7 @@ class SkillService:
                 storage_key=storage_key,
                 version=effective_version,
                 checksum=checksum,
-                default_script=self._validated_default_script(default_script, package),
+                default_script=default_script,
                 data=data,
                 package=package,
                 actor=actor,
@@ -941,24 +940,6 @@ class SkillService:
             review_status=SkillReviewStatus.APPROVED,
             source=source,
         )
-
-    def _validated_default_script(
-        self,
-        value: str | None,
-        package: ValidatedSkillPackage,
-    ) -> str | None:
-        require_result_entrypoint(value, package)
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".py":
-            raise invalid_package("DEFAULT_SCRIPT_INVALID", path=value)
-        if not any(
-            entry["path"] == value or entry["path"].endswith(f"/{value}")
-            for entry in package.files
-        ):
-            raise invalid_package("DEFAULT_SCRIPT_INVALID", path=value)
-        return value
 
     async def _require_absent_version(
         self,

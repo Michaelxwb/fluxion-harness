@@ -41,6 +41,7 @@ from muad_agent_runtime.application.async_tools.continuation_service import Exec
 from muad_agent_runtime.application.async_tools.event_port import DurableRuntimeEventPort
 from muad_agent_runtime.application.execution_checkpoint import checkpoint_of
 from muad_agent_runtime.application.human_question import HumanQuestion
+from muad_agent_runtime.application.local_skill_supervisor import LocalSkillSuspension, RuntimeToolSuspension
 from muad_agent_runtime.application.memory_confirmation import MemoryConfirmationService
 from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation
 from muad_contracts.memory import RememberMemoryInput
@@ -342,8 +343,11 @@ async def test_production_factory_assembles_the_neutral_runtime_adapter(
         assert isinstance(  # noqa: SLF001
             getattr(runner._runtime_events, "_inner", None), DurableRuntimeEventPort
         )
-        assert isinstance(runner._tool_suspension, HumanQuestion)  # noqa: SLF001
-        assert runner._tool_suspension.suspend_request is None  # noqa: SLF001
+        suspension = runner._tool_suspension  # noqa: SLF001
+        assert isinstance(suspension, RuntimeToolSuspension)
+        assert isinstance(suspension._local, LocalSkillSuspension)  # noqa: SLF001
+        assert isinstance(suspension._human, HumanQuestion)  # noqa: SLF001
+        assert suspension.suspend_request is None
         # 清单第 2 条：模型池/压缩/结果外置/工具策略仍是这条生产路径的组成部分。
         assert runner._context_compactor is not None  # noqa: SLF001
         assert runner._round_results is not None  # noqa: SLF001

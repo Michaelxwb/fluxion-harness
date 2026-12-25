@@ -18,11 +18,12 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from httpx import AsyncClient
+from httpx import AsyncClient, MockTransport, Response
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.schedule_drafts import (
     draft_payload,
     schedule_draft_hash,
+    secret_category,
 )
 from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
@@ -30,7 +31,7 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskScheduleRevision,
 )
 from muad_agent_worker.main import app
-from muad_agent_worker.scheduler.client import ScheduleMaterialsError
+from muad_agent_worker.scheduler.client import ConsoleResolveClient, ScheduleMaterialsError
 from muad_contracts import (
     ResolvedAgent,
     ResolvedSkill,
@@ -903,7 +904,11 @@ async def test_agent_turn_follow_owner_freezes_all_material_tools(
     client: AsyncClient, tenant: TenantContext, install: Any
 ) -> None:
     """空 allowlist 的预检也必须冻结 owner 的全部工具，不能预览成“无依赖”。"""
-    install(FakeMaterials(agentic_materials([MCP_TOOL])))
+    materials = agentic_materials([MCP_TOOL])
+    materials.tools[0].input_schema.update(
+        {"type": "object", "properties": {"api_key": {"type": "string"}}}
+    )
+    install(FakeMaterials(materials))
     response = await client.post(
         "/internal/schedule-drafts",
         json=agentic_body(allowlist=[]),
@@ -914,6 +919,28 @@ async def test_agent_turn_follow_owner_freezes_all_material_tools(
     assert response.json()["data"]["preview"]["dependencies"] == ["MCP:crm:customer.report"]
     assert response.json()["data"]["preview"]["dependency_labels"] == ["customer.report"]
     assert await count_rows(tenant, "task_schedule_draft") == 1
+    await assert_no_schedule_side_effects(tenant)
+
+
+async def test_follow_owner_rejects_config_secret_before_creating_draft(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    materials = agentic_materials([])
+    marker = uuid.uuid4().hex
+    materials.model.params["api_key"] = marker
+    install(FakeMaterials(materials))
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=agentic_body(allowlist=[]),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+    assert response.json()["code"] == "SCHEDULE_ADMISSION_FAILED"
+    assert response.json()["data"] == {
+        "admission_code": "SCHEMA_INCOMPATIBLE", "repair": "UPDATE_SCHEDULE_DEPENDENCY",
+    }
+    assert marker not in response.text
+    assert await count_rows(tenant, "task_schedule_draft") == 0
+    await assert_no_schedule_side_effects(tenant)
 
 
 async def test_agentic_allowlist_must_be_resolved_by_materials(
@@ -1024,6 +1051,55 @@ async def test_push_without_a_target_is_rejected_by_the_contract(
 
     assert response.status_code == 400
     assert await count_rows(tenant, "task_schedule_draft") == 0
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"city":"杭州","limit":5}',
+        '{"city": "杭州", "limit": 5}',
+        "[1,2]",
+        "1.00",
+        "1e3",
+        '{"nested":{"values":[1,2],"enabled":true,"none":null}}',
+        '{\"city\":\"杭州\",\"limit\":5}',
+    ],
+)
+def test_plain_json_values_are_not_classified_as_secrets(value: Any) -> None:
+    assert secret_category(value) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "api_key=SECRET",
+        '{"api_key":123}',
+        '{"credentials":{"key":"CANARY"}}',
+        '{"api_key": "CANARY", "name": "keep"}',
+        '{"api_key":"TEST_CANARY","api_key":"***"}',
+        '{"api_key":"TEST_CANARY","\\u0061pi_key":"***"}',
+        '{"\\u0061pi_key":"TEST_CANARY","api_key":"***"}',
+        '{"payload":{"api_key":"TEST_CANARY"},"payload":{"api_key":"***"}}',
+        '{\"api_key\": \"CANARY\"}',
+    ],
+)
+def test_real_secret_key_value_shapes_remain_detected(value: Any) -> None:
+    assert secret_category(value) is not None
+
+
+async def test_compact_json_instruction_is_allowed_without_false_secret(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    install(FakeMaterials(reminder_materials()))
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=draft_body(instruction='{"city":"杭州","limit":5}'),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == "0"
+    assert await count_rows(tenant, "task_schedule_draft") == 1
 
 
 async def test_secret_in_the_instruction_is_rejected_without_echo(
@@ -1329,3 +1405,37 @@ async def test_pending_preview_migration_preserves_hash_and_replay(
         assert "internal-id" not in str(draft.preview_json)
         assert schedule_draft_hash(draft.payload_json) == draft.draft_hash == data["draft_hash"]
         await session.rollback()
+
+
+@pytest.mark.parametrize("wildcard", [False, True])
+async def test_draft_only_returns_local_materials_diagnostics(
+    client: AsyncClient, tenant: TenantContext, install: Any, wildcard: bool,
+) -> None:
+    marker = uuid.uuid4().hex
+    failure = {
+        "code": "SCHEDULE_DEPENDENCY_MISSING",
+        "data": {
+            "admission_code": "WILDCARD_NOT_SUPPORTED" if wildcard else marker + "\n",
+            "repair": marker, "entry": marker, "allowed_values": [marker],
+        },
+    }
+    async with AsyncClient(transport=MockTransport(lambda _: Response(422, json=failure))) as http:
+        install(ConsoleResolveClient("http://console", http))
+        response = await client.post(
+            "/internal/schedule-drafts",
+            json=agentic_body(allowlist=[f"SKILL:{SKILL_ID}:*"] if wildcard else []),
+            headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+        )
+    assert marker not in response.text
+    if wildcard:
+        assert response.json()["code"] == "SCHEDULE_TOOL_WILDCARD_UNSUPPORTED"
+        assert response.json()["data"] == {
+            "admission_code": "WILDCARD_NOT_SUPPORTED", "repair": "PROVIDE_TOOL_NAME",
+            "allowed_values": [f"SKILL:{SKILL_ID}:execute"],
+        }
+    else:
+        assert response.json()["code"] == "SCHEDULE_ADMISSION_FAILED"
+        assert response.json()["data"] == {
+            "admission_code": "RESOLVE_UNAVAILABLE", "repair": "RETRY_LATER",
+        }
+    assert await count_rows(tenant, "task_schedule_draft") == 0

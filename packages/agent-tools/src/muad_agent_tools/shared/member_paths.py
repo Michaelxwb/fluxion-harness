@@ -32,12 +32,30 @@ def normalize_member_path(value: object) -> str:
     if (
         "\\" in path
         or ":" in path
-        or any(unicodedata.category(char) in {"Cc", "Cf"} for char in path)
+        or any(unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"} for char in path)
         or any(part in {"", ".", ".."} or not part.strip() for part in path.split("/"))
         or _too_long(path)
     ):
         raise MemberPathError("文件路径不能包含绝对路径、目录逃逸或无效字符")
     return path
+
+
+def safe_member_display(value: object, *, limit: int = 512) -> str:
+    """Escape control/format/line-separator characters for model-visible display."""
+    text = value if isinstance(value, str) else str(value)
+    text = unicodedata.normalize("NFC", text)
+    escaped: list[str] = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category.startswith("C") or category in {"Zl", "Zp"}:
+            code = ord(char)
+            escaped.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
+        else:
+            escaped.append(char)
+    rendered = "".join(escaped)
+    if len(rendered) > limit:
+        return rendered[: max(0, limit - 3)] + "..."
+    return rendered
 
 
 def _too_long(path: str) -> bool:

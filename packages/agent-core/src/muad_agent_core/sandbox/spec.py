@@ -308,6 +308,8 @@ class SandboxSpec:
     package_dir: Path | None = None
     stdin: bytes = b""
     mounts: tuple[SandboxMount, ...] = ()
+    #: Workspace-relative directory names overlaid with empty tmpfs inside /workspace.
+    hidden_workspace_entries: tuple[str, ...] = ()
     cwd: str = "/workspace"
     #: 仅 dev-unsafe 使用的宿主 cwd（沙箱内路径无法直接当宿主路径）；bwrap 忽略。
     dev_unsafe_cwd: Path | None = None
@@ -355,6 +357,22 @@ class SandboxSpec:
             if not isinstance(mount, SandboxMount):
                 raise SandboxUnavailable("invalid sandbox spec: mounts must be SandboxMount")
         object.__setattr__(self, "mounts", mounts)
+        hidden = tuple(self.hidden_workspace_entries)
+        for entry in hidden:
+            if (
+                not isinstance(entry, str)
+                or not entry
+                or entry in {".", ".."}
+                or "/" in entry
+                or "\\" in entry
+                or "\x00" in entry
+            ):
+                raise SandboxUnavailable(
+                    f"invalid sandbox spec: hidden workspace entry {entry!r}"
+                )
+        if len(set(hidden)) != len(hidden):
+            raise SandboxUnavailable("invalid sandbox spec: duplicate hidden workspace entry")
+        object.__setattr__(self, "hidden_workspace_entries", hidden)
         object.__setattr__(self, "env", MappingProxyType({str(k): str(v) for k, v in self.env.items()}))
 
         if self.limits is None:

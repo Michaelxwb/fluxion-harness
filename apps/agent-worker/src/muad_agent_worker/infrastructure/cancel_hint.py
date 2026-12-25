@@ -7,7 +7,7 @@ Redis 不可用时降级为 Null 实现，取消照常由心跳读 PG 生效。
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Protocol, cast
 
 from muad_common.redis_client import create_redis_client
@@ -28,6 +28,8 @@ class AsyncRedisLike(Protocol):
 
     async def exists(self, name: str) -> int: ...
 
+    async def mget(self, keys: list[str]) -> list[object]: ...
+
     async def ping(self) -> bool: ...
 
     async def aclose(self) -> None: ...
@@ -38,6 +40,8 @@ class CancelHintStore(Protocol):
 
     async def is_marked(self, task_id: uuid.UUID) -> bool: ...
 
+    async def is_marked_many(self, task_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -47,6 +51,9 @@ class NullCancelHintStore:
 
     async def is_marked(self, task_id: uuid.UUID) -> bool:
         return False
+
+    async def is_marked_many(self, task_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
+        return set()
 
     async def aclose(self) -> None:
         return None
@@ -72,6 +79,27 @@ class RedisCancelHintStore:
             logger.warning("task_cancel_hint_read_failed")
             record_outcome("task_hint_degraded_total", "TASK_CANCEL_HINT_READ_FAILED")
             return False
+
+    async def is_marked_many(self, task_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
+        ids = list(dict.fromkeys(task_ids))
+        if not ids:
+            return set()
+        keys = [f"{TASK_CANCEL_KEY_PREFIX}{task_id}" for task_id in ids]
+        try:
+            mget_nonatomic = getattr(self._client, "mget_nonatomic", None)
+            if callable(mget_nonatomic):
+                values = await mget_nonatomic(keys)
+            else:
+                values = await self._client.mget(keys)
+        except (RedisError, RedisClusterException):
+            logger.warning("task_cancel_hint_read_many_failed")
+            record_outcome("task_hint_degraded_total", "TASK_CANCEL_HINT_READ_FAILED")
+            raise
+        return {
+            task_id
+            for task_id, value in zip(ids, values, strict=True)
+            if value is not None
+        }
 
     async def aclose(self) -> None:
         await self._client.aclose()

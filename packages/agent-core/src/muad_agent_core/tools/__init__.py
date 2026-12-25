@@ -1,4 +1,3 @@
-from .attachments import AttachmentReadTools, ResolvedAttachment
 from .capabilities import ToolAssembly, ToolCapabilityMissing
 from .identity import AssistantTurn, PreparedCall, ToolCall
 from .outcome import (
@@ -52,6 +51,7 @@ from .registry import (
     static_write_targets,
 )
 from .result import (
+    REFERENCE_READ_HINT,
     ArtifactRef,
     ArtifactRole,
     ToolCompleted,
@@ -61,6 +61,7 @@ from .result import (
     ToolFollowUp,
     ToolResult,
     completed_from_result,
+    reference_payload,
 )
 
 __all__ = [
@@ -68,7 +69,6 @@ __all__ = [
     "MCP_TOOL_NAMESPACE",
     "MAX_PARALLEL_LIMIT",
     "ArtifactRef",
-    "AttachmentReadTools",
     "ArtifactRole",
     "AgentDisposition",
     "AssistantTurn",
@@ -85,7 +85,7 @@ __all__ = [
     "PlannedToolCall",
     "PreparedCall",
     "PreparedToolCall",
-    "ResolvedAttachment",
+    "REFERENCE_READ_HINT",
     "ReviewRequired",
     "RunnableToolCall",
     "ToolAlreadyRegisteredError",
@@ -117,6 +117,7 @@ __all__ = [
     "evidence_for",
     "not_applicable_outcome",
     "plan_tool_batches",
+    "reference_payload",
     "shell_outcome",
     "skill_execution_outcome",
     "skill_result_outcome",

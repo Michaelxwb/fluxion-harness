@@ -20,7 +20,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,12 +28,22 @@ from uuid import UUID, uuid4
 import httpx
 from muad_agent_core.agent import RunnerCancelled
 from muad_agent_core.model import (
+    ImagePart,
     ModelProvider,
     ModelRequest,
     ModelResponse,
     ModelUnavailableError,
     OpenAICompatibleProvider,
 )
+from muad_agent_core.model.model_images import (
+    ImageProvider,
+    has_images,
+    image_call,
+    input_tokens_for_reservation,
+    prepared_images,
+)
+from muad_agent_core.model.reservation import reserve_or_release
+from muad_common import process_settings
 from muad_contracts import (
     SnapshotModel,
     TaskCallSettlement,
@@ -57,6 +67,7 @@ from ...infrastructure.task_capacity_client import (
     TaskCapacityClient,
     TaskCapacityError,
 )
+from ...metrics import record_model_images
 
 logger = get_logger("muad_agent_worker.application.agentic.model")
 
@@ -125,20 +136,22 @@ def frozen_members(model: SnapshotModel) -> tuple[FrozenMember, ...]:
 
 
 def reserved_tokens(request: ModelRequest) -> int:
-    """保守预占：请求体字节数 / 2 + 输出上限；至少 1。"""
-    body = json.dumps(
-        [
+    """图片按实际块和文本预占，纯文本沿用请求字节数折半的口径。"""
+    messages = []
+    for message in request.messages:
+        content = message.content
+        if not isinstance(content, str):
+            if any(isinstance(part, ImagePart) for part in content):
+                return input_tokens_for_reservation(request, process_settings) + (request.max_tokens or 0)
+            content = json.dumps(content, ensure_ascii=False, default=str)
+        messages.append(
             {
-                "role": str(message.role),
-                "content": message.content
-                if isinstance(message.content, str)
-                else json.dumps(message.content, ensure_ascii=False, default=str),
+                "role": message.role,
+                "content": content,
                 "tool_calls": [call.name for call in message.tool_calls],
             }
-            for message in request.messages
-        ],
-        ensure_ascii=False,
-    )
+        )
+    body = json.dumps(messages, ensure_ascii=False)
     tokens = len(body.encode("utf-8")) // BYTES_PER_TOKEN_FLOOR
     return max(MIN_RESERVED_TOKENS, tokens + (request.max_tokens or 0))
 
@@ -342,27 +355,52 @@ class CapacityBoundProvider:
         self._inner: ModelProvider | None = None
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
+        if not has_images(request):
+            await self._ensure_provider()
+            return await self._send(request)
+        with image_call(request.timeout_sec) as images:
+            images.remaining()
+            if self._resolved is None:
+                await images.wait(self._ensure_provider())
+            assert self._resolved is not None
+            provider = ImageProvider(
+                self._send, self._target.model_name, self._resolved.model.base_url,
+                process_settings, record_model_images, lambda code: ModelPoolError(code, code),
+            )
+            return await provider.complete(request)
+
+    async def _ensure_provider(self) -> None:
         if self._resolved is None:
             self._resolved = await self._pool._resolve(self._target)  # noqa: SLF001
         if self._inner is None:
             self._inner = self._pool.provider_for(self._resolved, self._target)
-        grant = await self._pool.reserve(request, self._resolved)
-        if grant.lease_until <= datetime.now(UTC):
-            await self._pool.settle(grant, outcome="NOT_SENT", usage=None, proof=None)
-            raise ModelUnavailableError("model capacity lease expired before call")
+
+    async def _release_unsent(self, grant: TaskCapacityGrant) -> None:
+        await self._pool.settle(grant, outcome="NOT_SENT", usage=None, proof=None)
+
+    async def _send(self, request: ModelRequest) -> ModelResponse:
+        assert self._inner is not None and self._resolved is not None
+        images = prepared_images(request)
+        if images is None:
+            grant = await self._pool.reserve(request, self._resolved)
+        else:
+            images.remaining()
+            grant = await reserve_or_release(
+                self._pool.reserve(request, self._resolved), self._release_unsent
+            )
+        try:
+            if grant.lease_until <= datetime.now(UTC):
+                raise ModelUnavailableError("model capacity lease expired before call")
+            if images is not None:
+                request = replace(request, timeout_sec=images.remaining())
+        except (asyncio.CancelledError, Exception):
+            await self._release_unsent(grant)
+            raise
         inner = self._inner
         call = asyncio.create_task(inner.complete(request))
         try:
             response, grant = await self._await_with_lease(call, grant)
-        except RunnerCancelled:
-            await _cancel(call)
-            await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
-            raise
-        except asyncio.CancelledError:
-            await _cancel(call)
-            await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
-            raise
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             await _cancel(call)
             await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
             raise

@@ -615,3 +615,45 @@ async def test_worker_partial_registration_failure_keeps_required_set_and_diagno
     ]
     assert rendered.outcome.artifact_refs == ()
     assert rendered.outcome.required_count == 2
+
+
+async def test_worker_skill_output_registration_records_collect_and_trust_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_worker.worker import skill_outputs
+
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    original = skill_outputs.record_output_registration
+
+    def spy(*args: Any, **kwargs: Any) -> None:
+        calls.append((args, kwargs))
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(skill_outputs, "record_output_registration", spy)
+    path = _worker_output_file(tmp_path, "metric.txt")
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.SUCCEEDED,
+        outputs=(_output("metric.txt", path),),
+    )
+    registered = await register_skill_outputs(
+        _Artifacts(),  # type: ignore[arg-type]
+        _worker_task(),  # type: ignore[arg-type]
+        result,
+    )
+    assert len(registered) == 1
+    assert any(args == ("collect", "ok") and kwargs.get("hash_bytes") for args, kwargs in calls)
+    assert any(args == ("trust", "ok") for args, _kwargs in calls)
+    assert any(args == ("submit", "ok") for args, _kwargs in calls)
+
+    rejected = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        output_notice="SANDBOX_OUTPUT_LIMIT",
+        outputs=(_output("metric.txt", path),),
+    )
+    calls.clear()
+    assert await register_skill_outputs(
+        _Artifacts(),  # type: ignore[arg-type]
+        _worker_task(),  # type: ignore[arg-type]
+        rejected,
+    ) == ()
+    assert any(args == ("trust", "failed") for args, _kwargs in calls)

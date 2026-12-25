@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -54,6 +55,7 @@ from ..model.errors import (
     ModelRequestError,
     ModelUnavailableError,
 )
+from ..model.model_images import has_images, image_call
 from ..model.provider import (
     DeltaCallback,
     ModelMessage,
@@ -117,6 +119,7 @@ from .termination import (
     FailureEvidence,
     FailureState,
     PendingToolCall,
+    ReviewState,
     TerminationSnapshot,
     now_iso,
 )
@@ -321,6 +324,7 @@ class RunnerCallbacks:
     on_model_completed: Callable[[], Awaitable[None]] | None = None
     on_assistant_turn: Callable[[AssistantTurn], Awaitable[None]] | None = None
     on_tool_completed: Callable[[ToolCompleted], Awaitable[None]] | None = None
+    cancel_event: asyncio.Event | None = None
 
 
 class AgentRunState(TypedDict):
@@ -360,7 +364,7 @@ class AgentRunState(TypedDict):
     unknown_target_sources: Mapping[str, str]
     unknown_write_operations: Mapping[str, frozenset[str]]
     unknown_operation_sources: Mapping[str, str]
-    reviews: dict[str, tuple[int, int]]
+    reviews: dict[str, ReviewState]
     #: 失败重复次数达到上限：停止工具派发，普通失败可在剩余预算内解释。
     no_progress: bool
     #: 第一次触发 no_progress 的调用与它指向的业务失败（门禁触发时不同）。
@@ -377,6 +381,7 @@ class AgentRunState(TypedDict):
     status: str
     started_at: float
     is_cancelled: Callable[[], bool] | None
+    cancel_event: asyncio.Event | None
     on_delta: DeltaCallback | None
     on_tool_prepared: Callable[[PreparedCall], Awaitable[None]] | None
     on_model_started: Callable[[], Awaitable[None]] | None
@@ -526,6 +531,42 @@ class _CallOutcome:
     @property
     def follow_ups(self) -> tuple[ModelMessage, ...]:
         return self.result.follow_ups
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchResult:
+    """并行批次结果：未完成调用为 None；取消与真实异常分开保留，已完成结果不丢。"""
+
+    outcomes: tuple[_CallOutcome | None, ...]
+    cancelled: bool = False
+    error: BaseException | None = None
+
+
+_CANCEL_OUTCOME_ATTR = "_muad_runner_tool_outcome"
+
+
+def _remember_cancel_outcome(exc: BaseException, outcome: _CallOutcome | None) -> None:
+    if outcome is not None:
+        setattr(exc, _CANCEL_OUTCOME_ATTR, outcome)
+
+
+def _cancel_outcome(exc: BaseException) -> _CallOutcome | None:
+    value = getattr(exc, _CANCEL_OUTCOME_ATTR, None)
+    return value if isinstance(value, _CallOutcome) else None
+
+
+async def _wait_tasks_settled(tasks: set[asyncio.Task[None]]) -> None:
+    """外层连续取消时仍等待任务清理完成；调用方负责继续抛出首次取消异常。"""
+    if not tasks:
+        return
+    gather = asyncio.gather(*tasks, return_exceptions=True)
+    while not gather.done():
+        try:
+            await asyncio.shield(gather)
+        except asyncio.CancelledError:
+            continue
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        gather.result()
 
 
 def _failure_state_of(state: AgentRunState) -> FailureState:
@@ -719,6 +760,7 @@ class AgentRunner:
         on_tool_completed: Callable[[ToolCompleted], Awaitable[None]] | None = None,
         checkpoint: RunnerCheckpoint | None = None,
         context_cursor: int | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> AgentRunResult:
         callbacks = RunnerCallbacks(
             is_cancelled,
@@ -728,6 +770,7 @@ class AgentRunner:
             on_model_completed,
             on_assistant_turn,
             on_tool_completed,
+            cancel_event,
         )
         effective_locale = await self._startup_locale(request)
         initial = self._initial_state(
@@ -868,6 +911,7 @@ class AgentRunner:
             status=str(AgentRunStatus.COMPLETED),
             started_at=time.monotonic(),
             is_cancelled=callbacks.is_cancelled,
+            cancel_event=callbacks.cancel_event,
             on_delta=callbacks.on_delta,
             on_tool_prepared=callbacks.on_tool_prepared,
             on_model_started=callbacks.on_model_started,
@@ -910,18 +954,10 @@ class AgentRunner:
             return await self._finalize(state)
         while True:
             state = self._remember(await self._prepare_context(state))
-            # 恢复后、模型前：已人工裁决的待确认命令在此冻结派发（批准执行/拒绝拦截）一次。
-            # 正常新 Run 无 pending_reviews，此分支不触发；重放后已裁决项移除，也不会再次进入。
-            if any(
-                (r.review_outcome in ("approved", "rejected") and not r.dispatched)
-                for r in state["pending_reviews"]
-            ):
-                # 必须先 await 重放（会原地更新 state 的 pending_reviews/approved_command_hashes），
-                # 再展开 `{**state}` 快照；否则 `{**state, "messages": await ...}` 会先对 state 取
-                # 快照、再执行原地修改，导致"已批准"身份与"已派发"标记被丢弃——模型原样重试会再次
-                # 触发审核（历史 bug：批准后同一条命令反复要批准）。
-                replayed_messages = await self._replay_reviews(state, list(state["messages"]))
-                state = self._remember({**state, "messages": replayed_messages})
+            if state["pending_reviews"]:
+                state = self._remember(await self._resume_reviews(state))
+                if self._route_after_tools(state) == NODE_FINALIZE:
+                    break
             prepared = self._route_after_prepare(state)
             if prepared == NODE_FINALIZE:
                 break
@@ -1078,82 +1114,106 @@ class AgentRunner:
             "post_model_pending": True,
         }
 
-    async def _execute_tools(self, state: AgentRunState) -> AgentRunState:
+    async def _execute_tools(
+        self, state: AgentRunState, *, replay: bool = False
+    ) -> AgentRunState:
         self._ensure_runnable(state)
         messages = list(state["messages"])
-        runnable, exhausted_calls, used = self._reserve_tool_calls(state)
-        state["tool_calls_used"] = used
-        # 本回合真正执行过的调用：(消息下标, 调用 id, 工具名, 状态, outcome)。整批判定与
-        # 完成事件都在回合末一次性收口（ADR-04）——不在循环里逐条报，否则产物 id 赶不上。
+        runnable, exhausted, state["tool_calls_used"] = self._reserve_tool_calls(state)
+        unexecuted = [PendingToolCall(call_id=call.call_id, tool_name=call.name) for call in exhausted]
+        for call in exhausted:
+            self._write_tool_message(messages, call.call_id, TOOL_BUDGET_EXHAUSTED, replay=replay)
+
         executed: list[tuple[int, str, str, _CallOutcome]] = []
-        unexecuted = [
-            PendingToolCall(call_id=call.call_id, tool_name=call.name)
-            for call in exhausted_calls
-        ]
-        for call in exhausted_calls:
-            # 未执行不是失败：消息必须回给模型（合法的 tool 应答），但不进失败计数/完成事件。
-            messages.append(_tool_message(call.call_id, TOOL_BUDGET_EXHAUSTED))
-        # 补消息（`ToolResult.follow_ups`）**攒到回合末再落**，理由见 finally 里的注释。
-        followed: list[ModelMessage] = []
+        pending_error: BaseException | None = None
         try:
-            batches = plan_tool_batches(
-                tuple(
-                    PlannedToolCall(call.call_id, call.name, call.arguments)
-                    for call in runnable
-                ),
-                registry=self._registry,
-                parallel_limit=self._parallel_limit,
-            )
-            for batch in batches:
-                # 取消/失约取消整批（TaskGroup 传播）；批内单调用失败只变成对应失败 ToolResult。
-                self._ensure_runnable(state)
-                if state["no_progress"] or state["window_limited"]:
-                    self._append_not_executed(
-                        messages, executed, batch,
-                        reason=(
-                            "tool call not executed after a platform rate limit"
-                            if not state["no_progress"] else TOOL_NOT_EXECUTED
-                        ),
-                    )
-                    continue
-                outcomes = await self._run_batch(state, batch)
-                for planned, outcome in zip(batch.calls, outcomes, strict=True):
-                    messages.append(_tool_message(planned.call_id, outcome.content))
-                    executed.append(
-                        (
-                            len(messages) - 1,
-                            planned.call_id,
-                            planned.tool_name,
-                            outcome,
-                        )
-                    )
-                    if (
-                        outcome.status == "OK"
-                        and planned.tool_name == "load_skill"
-                        and isinstance(planned.arguments.get("skill_key"), str)
-                    ):
-                        state["active_skills"].add(str(planned.arguments["skill_key"]))
-                    self._track_failure(state, planned.tool_name, outcome)
-                    followed.extend(outcome.follow_ups)
+            await self._execute_batches(state, runnable, messages, executed, replay=replay)
+        except BaseException as exc:
+            pending_error = exc
+            raise
         finally:
-            # 补消息**必须先于回合收口、且落在整回合之后**：它是 `user` 角色，若插在两条 tool
-            # 结果之间，后面那条结果就与声明它的 assistant 隔开了 —— 压缩器的 `split_groups`
-            # 只把「当前组声明过的」tool 消息收进组，隔开的那条会被当孤儿**整条丢掉**（同轮
-            # 「看图 + 其他工具」因此稳定丢结果，2026-10-06 review）。回合末追加后，这一回合
-            # 仍是「assistant(声明) + 它的全部 tool 结果」这个不可分单元。
-            messages.extend(followed)
-            # 回合收口**必须走 finally**：中途被取消/超时打断时，已经跑完的那些同样是"发生过的事"
-            # ——此前审计是逐条写的，中断时那些行已经落了；不收口等于把它们抹掉。
-            await self._finish_tool_round(state, messages, executed, unexecuted)
+            # 补消息是 user 角色，必须放在本轮全部 tool 结果之后，避免拆散声明和结果。
+            for _, _, _, outcome in executed:
+                messages.extend(outcome.follow_ups)
+            # 取消/超时也必须收口已完成的调用。
+            await self._finish_tool_round_protected(
+                state, messages, executed, unexecuted, preserve_pending_error=pending_error is not None,
+            )
         await self._emit_post_model(state)
-        complete = {
+        complete: AgentRunState = {
             **state,
             "messages": messages,
             "pending_tool_calls": [],
             "unexecuted_tool_calls": [*state["unexecuted_tool_calls"], *unexecuted],
-            "budget_exhausted": state["budget_exhausted"] or bool(exhausted_calls),
+            "budget_exhausted": state["budget_exhausted"] or bool(exhausted),
         }
-        return await self._checkpoint_tool_round(cast(AgentRunState, complete))
+        return await self._checkpoint_tool_round(complete)
+
+    async def _execute_batches(
+        self,
+        state: AgentRunState,
+        runnable: list[ToolCall],
+        messages: list[ModelMessage],
+        executed: list[tuple[int, str, str, _CallOutcome]],
+        *,
+        replay: bool,
+    ) -> None:
+        batches = plan_tool_batches(
+            tuple(PlannedToolCall(call.call_id, call.name, call.arguments) for call in runnable),
+            registry=self._registry,
+            parallel_limit=self._parallel_limit,
+        )
+        for batch in batches:
+            self._ensure_runnable(state)
+            if state["no_progress"] or state["window_limited"]:
+                self._append_not_executed(
+                    messages, executed, batch, replay=replay,
+                    reason=(
+                        TOOL_NOT_EXECUTED if state["no_progress"]
+                        else "tool call not executed after a platform rate limit"
+                    ),
+                )
+                continue
+            result = await self._run_batch(state, batch)
+            for planned, outcome in zip(batch.calls, result.outcomes, strict=True):
+                if outcome is None or outcome.result.deferred:
+                    continue
+                index = self._write_tool_message(messages, planned.call_id, outcome.content, replay=replay)
+                executed.append((index, planned.call_id, planned.tool_name, outcome))
+                if (
+                    outcome.status == "OK" and planned.tool_name == "load_skill"
+                    and isinstance(planned.arguments.get("skill_key"), str)
+                ):
+                    state["active_skills"].add(str(planned.arguments["skill_key"]))
+                self._track_failure(state, planned.tool_name, outcome)
+            if result.error is not None:
+                raise result.error
+            if result.cancelled:
+                raise RunnerCancelled("run cancelled during tool batch")
+
+    async def _finish_tool_round_protected(
+        self,
+        state: AgentRunState,
+        messages: list[ModelMessage],
+        executed: Sequence[tuple[int, str, str, _CallOutcome]],
+        unexecuted: Sequence[PendingToolCall],
+        *,
+        preserve_pending_error: bool,
+    ) -> None:
+        """外层连续取消时仍完成已确认结果的落盘与完成事件，再传播首次取消异常。"""
+        finish = asyncio.create_task(
+            self._finish_tool_round(state, messages, executed, unexecuted)
+        )
+        first_cancel: asyncio.CancelledError | None = None
+        while not finish.done():
+            try:
+                await asyncio.shield(finish)
+            except asyncio.CancelledError as exc:
+                if first_cancel is None and not preserve_pending_error:
+                    first_cancel = exc
+        finish.result()
+        if first_cancel is not None:
+            raise first_cancel
 
     async def _checkpoint_tool_round(self, state: AgentRunState) -> AgentRunState:
         """完整回合边界：唯一的挂起点（Human 与工具级都走这里，差别只在 adapter 的请求）。
@@ -1163,12 +1223,16 @@ class AgentRunner:
         """
         port = self._tool_suspension
         request = port.suspend_request if port is not None else None
-        # 本轮存在审核待确认命令 → 以 HUMAN_INPUT 挂起等人工确认（优先于端口自身请求）。
-        if state["pending_reviews"] and port is not None:
+        # 已接管的操作先持有等待权。审核事实随同一检查点保存，恢复时在下次送模前处理。
+        if request is None and state["pending_reviews"] and port is not None:
             request = _review_suspension_request(state["pending_reviews"])
         if port is not None and request is not None and not state["no_progress"]:
             self._ensure_runnable(state)
-            await port.suspend(self._checkpoint(state, request))
+            decision = await port.suspend(self._checkpoint(state, request))
+            if decision is WaitDecision.FINISH:
+                raise RunnerCancelled("run finished before suspension")
+            if decision is WaitDecision.CONTINUE:
+                return {**state, "next_node": NODE_PREPARE_CONTEXT}
             await self.notify_interrupt(
                 {
                     "interrupt_id": str(request.interrupt_id),
@@ -1216,27 +1280,118 @@ class AgentRunner:
             used += 1
         return runnable, exhausted, used
 
-    async def _run_batch(self, state: AgentRunState, batch: ToolBatch) -> list[_CallOutcome]:
-        """先按原序校验/授权，再把 handler IO 放进 TaskGroup（仅 lookup 与授权串行）。"""
+    async def _run_batch(self, state: AgentRunState, batch: ToolBatch) -> _BatchResult:
+        """先按原序校验/授权，再把 handler IO 放进受控并发任务（仅 lookup 与授权串行）。"""
         prepared = [await self._prepare_call(state, call) for call in batch.calls]
         if not batch.parallel:
-            return [await self._run_prepared(state, item) for item in prepared]
+            outcomes: list[_CallOutcome | None] = [None] * len(prepared)
+            for index, item in enumerate(prepared):
+                try:
+                    outcomes[index] = await self._run_prepared(state, item)
+                except asyncio.CancelledError as exc:
+                    outcome = _cancel_outcome(exc)
+                    if outcome is not None:
+                        outcomes[index] = outcome
+                    return _BatchResult(tuple(outcomes), error=exc)
+                except RunnerCancelled:
+                    return _BatchResult(tuple(outcomes), cancelled=True)
+                except Exception as exc:
+                    return _BatchResult(tuple(outcomes), error=exc)
+            return _BatchResult(
+                tuple(outcomes), cancelled=self._is_cancel_requested(state)
+            )
         return await self._run_concurrently(state, prepared)
 
     async def _run_concurrently(
         self, state: AgentRunState, prepared: list[RunnableToolCall | _CallOutcome]
-    ) -> list[_CallOutcome]:
+    ) -> _BatchResult:
         outcomes: list[_CallOutcome | None] = [None] * len(prepared)
         semaphore = asyncio.Semaphore(self._parallel_limit)
 
         async def run(index: int, item: RunnableToolCall | _CallOutcome) -> None:
+            if isinstance(item, _CallOutcome):
+                outcomes[index] = item
+                return
+            if self._is_cancel_requested(state):
+                raise RunnerCancelled("run cancelled before parallel tool dispatch")
             async with semaphore:
-                outcomes[index] = await self._run_prepared(state, item)
+                if self._is_cancel_requested(state):
+                    raise RunnerCancelled("run cancelled before parallel tool dispatch")
+                try:
+                    outcomes[index] = await self._run_prepared(state, item)
+                except asyncio.CancelledError as exc:
+                    outcome = _cancel_outcome(exc)
+                    if outcome is not None:
+                        outcomes[index] = outcome
+                    raise
 
-        async with asyncio.TaskGroup() as group:
-            for index, item in enumerate(prepared):
-                group.create_task(run(index, item))
-        return [cast(_CallOutcome, outcome) for outcome in outcomes]
+        pending = {
+            asyncio.create_task(run(index, item))
+            for index, item in enumerate(prepared)
+        }
+        errors, outer_cancelled = await self._collect_parallel_tasks(
+            pending, state["cancel_event"]
+        )
+        if outer_cancelled is not None:
+            return _BatchResult(tuple(outcomes), error=outer_cancelled)
+        real_errors = [item for item in errors if not isinstance(item, RunnerCancelled)]
+        cancelled = self._is_cancel_requested(state) or any(
+            isinstance(item, RunnerCancelled) for item in errors
+        )
+        return _BatchResult(
+            tuple(outcomes), cancelled=cancelled, error=self._parallel_error(real_errors)
+        )
+
+    async def _collect_parallel_tasks(
+        self, pending: set[asyncio.Task[None]], cancel_event: asyncio.Event | None
+    ) -> tuple[list[BaseException], BaseException | None]:
+        errors: list[BaseException] = []
+        aborted = False
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    try:
+                        task.result()
+                    except asyncio.CancelledError as exc:
+                        if not aborted:
+                            errors.append(exc)
+                    except BaseException as exc:
+                        errors.append(exc)
+                real_errors = [
+                    item for item in errors if not isinstance(item, RunnerCancelled)
+                ]
+                if pending and not aborted and (
+                    real_errors
+                    or (
+                        errors
+                        and not (cancel_event is not None and cancel_event.is_set())
+                    )
+                ):
+                    for task in pending:
+                        task.cancel()
+                    aborted = True
+        except asyncio.CancelledError as exc:
+            for task in pending:
+                task.cancel()
+            await _wait_tasks_settled(pending)
+            return errors, exc
+        return errors, None
+
+    @staticmethod
+    def _parallel_error(errors: list[BaseException]) -> BaseException | None:
+        if not errors:
+            return None
+        if len(errors) == 1:
+            return errors[0]
+        if all(isinstance(item, Exception) for item in errors):
+            return ExceptionGroup(
+                "parallel tool execution failed",
+                [cast(Exception, item) for item in errors],
+            )
+        return BaseExceptionGroup("parallel tool execution failed", errors)
 
     async def _prepare_call(
         self, state: AgentRunState, call: PlannedToolCall
@@ -1366,6 +1521,9 @@ class AgentRunner:
     ) -> _CallOutcome:
         if isinstance(item, _CallOutcome):
             return item
+        if self._is_cancel_requested(state):
+            raise RunnerCancelled("run cancelled before tool call")
+        self._ensure_runnable(state)
         prepared = build_prepared_call(item.prepared, item.definition)
         effectful = is_effectful(prepared.effect, prepared.retry_safety.value)
         notify_prepared = state["on_tool_prepared"]
@@ -1375,13 +1533,128 @@ class AgentRunner:
             except Exception as exc:
                 # 没有持久 prepared 事实就不得发生外部执行。
                 return self._exception_outcome(prepared.call, exc)
-        outcome = await self._invoke_prepared(item, prepared)
-        if (not effectful or outcome.outcome.control.outcome_known) and await self._wait_for_tool_retry(
-            state, outcome.outcome
-        ):
-            state["tool_calls_used"] += 1
-            return await self._invoke_prepared(item, prepared)
+        outcome = await self._invoke_prepared_cancellable(state, item, prepared)
+        if self._is_cancel_requested(state):
+            return outcome
+        if not effectful or outcome.outcome.control.outcome_known:
+            try:
+                retry = await self._wait_for_tool_retry(state, outcome.outcome)
+            except RunnerCancelled:
+                return outcome
+            except asyncio.CancelledError as exc:
+                _remember_cancel_outcome(exc, outcome)
+                raise
+            if retry:
+                state["tool_calls_used"] += 1
+                return await self._invoke_prepared_cancellable(state, item, prepared)
         return outcome
+
+    async def _invoke_prepared_cancellable(
+        self,
+        state: AgentRunState,
+        item: RunnableToolCall,
+        prepared: PreparedCall,
+    ) -> _CallOutcome:
+        cancel_event = state["cancel_event"]
+        if cancel_event is None:
+            return await self._invoke_prepared(item, prepared)
+        if cancel_event.is_set():
+            raise RunnerCancelled("run cancelled during tool call")
+        call = asyncio.create_task(self._invoke_prepared(item, prepared))
+        cancelled = asyncio.create_task(cancel_event.wait())
+        try:
+            try:
+                done, _ = await asyncio.wait(
+                    {call, cancelled}, return_when=asyncio.FIRST_COMPLETED
+                )
+            except asyncio.CancelledError as exc:
+                outcome, _ = await self._cancel_tool_call(call, prepared=prepared)
+                _remember_cancel_outcome(exc, outcome)
+                raise
+            if call in done:
+                return call.result()
+            outcome, outer_cancel = await self._cancel_tool_call(
+                call, prepared=prepared
+            )
+            if outer_cancel is not None:
+                _remember_cancel_outcome(outer_cancel, outcome)
+                raise outer_cancel
+            if outcome is not None:
+                return outcome
+            raise RunnerCancelled("run cancelled during tool call")
+        finally:
+            if not cancelled.done():
+                cancelled.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cancelled
+            if not call.done():
+                await self._cancel_tool_call(call, prepared=prepared)
+
+    async def _cancel_tool_call(
+        self, call: asyncio.Task[_CallOutcome], *, prepared: PreparedCall | None = None
+    ) -> tuple[_CallOutcome | None, asyncio.CancelledError | None]:
+        outer_cancel: asyncio.CancelledError | None = None
+        if not call.done():
+            call.cancel()
+        while not call.done():
+            try:
+                await asyncio.shield(call)
+            except asyncio.CancelledError as exc:
+                if call.done():
+                    break
+                if outer_cancel is None:
+                    outer_cancel = exc
+            except BaseException:
+                break
+        if not call.done():
+            return None, outer_cancel
+        tool_call_id = prepared.call.call_id if prepared is not None else None
+        tool_name = prepared.call.name if prepared is not None else None
+        try:
+            outcome = call.result()
+        except asyncio.CancelledError:
+            return None, outer_cancel
+        except Exception as exc:
+            logger.warning(
+                "tool_cancel_cleanup_failed",
+                extra={
+                    "tool_call_id": tool_call_id,
+                    "tool": tool_name,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            if prepared is None:
+                return None, outer_cancel
+            return (
+                self._exception_outcome(
+                    prepared.call,
+                    exc,
+                    handler_entered=is_effectful(
+                        prepared.effect, prepared.retry_safety.value
+                    ),
+                ),
+                outer_cancel,
+            )
+        except BaseException as exc:
+            logger.warning(
+                "tool_cancel_cleanup_failed",
+                extra={
+                    "tool_call_id": tool_call_id,
+                    "tool": tool_name,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return None, outer_cancel
+        if outcome.status == "ERROR":
+            logger.warning(
+                "tool_cancel_result_failed",
+                extra={
+                    "tool_call_id": tool_call_id,
+                    "tool": tool_name,
+                    "error_type": outcome.outcome.error_code or "TOOL_ERROR",
+                },
+            )
+        return outcome, outer_cancel
 
     async def _invoke_prepared(self, item: RunnableToolCall, prepared: PreparedCall) -> _CallOutcome:
         try:
@@ -1489,6 +1762,7 @@ class AgentRunner:
         batch: ToolBatch,
         *,
         reason: str,
+        replay: bool,
     ) -> None:
         """Every declared call gets a result, including calls skipped after an early stop."""
         for planned in batch.calls:
@@ -1516,9 +1790,9 @@ class AgentRunner:
                 outcome=outcome,
                 call_id=call.call_id,
             )
-            messages.append(_tool_message(planned.call_id, result.content))
+            index = self._write_tool_message(messages, call.call_id, result.content, replay=replay)
             executed.append(
-                (len(messages) - 1, planned.call_id, planned.tool_name, _CallOutcome(call, "ERROR", result))
+                (index, planned.call_id, planned.tool_name, _CallOutcome(call, "ERROR", result))
             )
 
     def _track_failure(self, state: AgentRunState, tool_name: str, outcome: _CallOutcome) -> None:
@@ -1612,139 +1886,54 @@ class AgentRunner:
         self._latest_state = state
 
     @staticmethod
-    def _upsert_tool_message(messages: list[ModelMessage], call_id: str, content: str) -> int:
-        """写入 tool 结果：若已有同 `tool_call_id` 的 TOOL 消息（恢复历史里"待审批"的合成结果），
-        就**就地替换**并删除多余重复，否则追加。返回该消息最终下标。
+    def _write_tool_message(
+        messages: list[ModelMessage], call_id: str, content: str, *, replay: bool,
+    ) -> int:
+        """批准或拒绝后就地替换本轮的待审占位，保留此前回合的同名调用。"""
+        if replay:
+            for index in range(len(messages) - 1, -1, -1):
+                message = messages[index]
+                if message.role == ModelRole.TOOL and message.tool_call_id == call_id:
+                    messages[index] = replace(message, content=content)
+                    return index
+        messages.append(_tool_message(call_id, content))
+        return len(messages) - 1
 
-        审核重放必须替换而非追加：恢复的历史已含被拦命令的合成 BLOCKED 结果，若再追加一条
-        真实结果，模型会看到同一 tool_call_id 两条 TOOL 消息（历史畸形），从而重新规划并重发
-        同一条命令，造成"批准后又问一次"的循环。
-        """
-        indices = [
-            i
-            for i, m in enumerate(messages)
-            if m.role == ModelRole.TOOL and m.tool_call_id == call_id
-        ]
-        if not indices:
-            messages.append(_tool_message(call_id, content))
-            return len(messages) - 1
-        keep = indices[0]
-        messages[keep] = replace(messages[keep], content=content)
-        for i in reversed(indices[1:]):
-            del messages[i]
-        return keep
-
-    async def _replay_reviews(
-        self, state: AgentRunState, messages: list[ModelMessage]
-    ) -> list[ModelMessage]:
-        """恢复后、模型前：对已裁决的待确认命令做一次冻结派发。
-
-        approved → policy（approved_reviews）放行，按冻结参数执行一次并回填真实结果；
-        rejected → policy（rejected_reviews）拦截，产出 COMMAND_BLOCKED 结果消息。
-        两者都走同一 `_run_batch`，由 policy 决定放行/拦截；处理完（含 dispatched 标记）
-        后从 pending_reviews 移除，未裁决项保留（后续继续挂起等待）。返回更新后的 messages。
-        """
-        reviews: list[_ReviewPending] = list(state["pending_reviews"])
+    async def _resume_reviews(self, state: AgentRunState) -> AgentRunState:
+        """先持久化派发标记，再按冻结参数走正常工具批次，剩余命令逐条送审。"""
+        pending = [review for review in state["pending_reviews"] if not review.dispatched]
         actionable = [
-            r
-            for r in reviews
-            if r.review_outcome in ("approved", "rejected") and not r.dispatched
+            review for review in pending if review.review_outcome in ("approved", "rejected")
         ]
+        state["pending_reviews"] = pending
         if not actionable:
-            return messages
-        # 执行前先标记 dispatched 并落一次检查点：即便 handler 执行后崩溃，重启也不会二次执行
-        # （at-most-once 安全默认：宁可漏执行也不重复执行）。
-        acted_ids = {r.command_id for r in actionable}
+            if pending:
+                return await self._checkpoint_tool_round(state)
+            return state
+
+        acted_ids = {review.command_id for review in actionable}
         state["pending_reviews"] = [
-            replace(r, dispatched=True) if r.command_id in acted_ids else r
-            for r in reviews
+            replace(review, dispatched=True) if review.command_id in acted_ids else review
+            for review in pending
         ]
-        # 已批准命令 identity 记入本 Run：模型若再次提交同一命令（新 tool_call_id、同 hash），
-        # `_prepare_call` 会直接执行、不再二次送审（design §3.2.4）。随检查点持久化以便跨轮生效。
-        approved_hashes = set(state["approved_command_hashes"])
-        for review in actionable:
-            if review.review_outcome == "approved" and review.final_command_hash:
-                approved_hashes.add(review.final_command_hash)
-        state["approved_command_hashes"] = approved_hashes
+        state["approved_command_hashes"].update(
+            review.final_command_hash for review in actionable
+            if review.review_outcome == "approved" and review.final_command_hash
+        )
         if self._runtime_events is not None:
             await self._runtime_events.checkpoint(self._checkpoint(state))
 
-        planned = [
-            PlannedToolCall(r.command_id, r.tool_name or "execute", dict(r.frozen_args or {}))
-            for r in actionable
-        ]
-        executed: list[tuple[int, str, str, _CallOutcome]] = []
-        used = state["tool_calls_used"]
-        runnable: list[PlannedToolCall] = []
-        for call in planned:
-            if used >= state["policy"].max_tool_calls:
-                # 预算耗尽：按 TOOL_BUDGET_EXHAUSTED 收口，绝不放行执行。
-                out = self._exception_outcome(
-                    ToolCall(
-                        call_id=call.call_id,
-                        name=call.tool_name,
-                        model_name=call.tool_name,
-                        arguments=call.arguments,
-                    ),
-                    ToolError(TOOL_BUDGET_EXHAUSTED, TOOL_BUDGET_EXHAUSTED),
-                )
-                idx = self._upsert_tool_message(messages, call.call_id, out.content)
-                executed.append((idx, call.call_id, call.tool_name, out))
-                continue
-            runnable.append(call)
-            used += 1
-        state["tool_calls_used"] = used
-
-        if runnable:
-            batches = plan_tool_batches(
-                tuple(runnable),
-                registry=self._registry,
-                parallel_limit=self._parallel_limit,
+        state["pending_reviews"] = [review for review in pending if review.command_id not in acted_ids]
+        state["pending_tool_calls"] = [
+            ToolCall(
+                call_id=review.command_id,
+                name=review.tool_name or "execute",
+                model_name=review.tool_name or "execute",
+                arguments=dict(review.frozen_args or {}),
             )
-            for batch in batches:
-                outcomes = await self._run_batch(state, batch)
-                for planned_call, outcome in zip(batch.calls, outcomes, strict=True):
-                    idx = self._upsert_tool_message(
-                        messages, planned_call.call_id, outcome.content
-                    )
-                    executed.append(
-                        (idx, planned_call.call_id, planned_call.tool_name, outcome)
-                    )
-                    self._track_failure(state, planned_call.tool_name, outcome)
-
-        # 只保留未裁决项（已裁决项已 dispatched，不再挂起重复）。
-        state["pending_reviews"] = [r for r in state["pending_reviews"] if r.command_id not in acted_ids]
-
-        if executed:
-            results = [item[3].result for item in executed]
-            if self._round_results is not None:
-                replaced = await self._round_results_or_inline(tuple(results))
-                if replaced is not None:
-                    results = list(replaced)
-            for (index, call_id, name, outcome), result in zip(
-                executed, results, strict=True
-            ):
-                messages[index] = replace(messages[index], content=result.content)
-                completed = replace(
-                    completed_from_result(outcome.call, result, outcome.status),
-                    handler_entered=outcome.handler_entered,
-                    attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
-                    read_scope=(
-                        outcome.prepared.read_operation.scope
-                        if outcome.prepared and outcome.prepared.read_operation
-                        else None
-                    ),
-                )
-                await self._notify_tool_completed(
-                    state,
-                    call_id,
-                    name,
-                    completed.status,
-                    completed.content,
-                    completed.outcome,
-                    completed=completed,
-                )
-        return messages
+            for review in actionable
+        ]
+        return await self._execute_tools(state, replay=True)
 
     async def _finish_tool_round(
         self,
@@ -1761,7 +1950,9 @@ class AgentRunner:
         否则 checkpoint 的完整回合校验和后续历史重建都会看到孤儿声明。
         """
         # 收集本轮审核待确认命令，供回合末挂起与检查点（design §3.2.4）。
-        state["pending_reviews"] = [o.review for o in (r[3] for r in executed) if o.review is not None]
+        state["pending_reviews"].extend(
+            outcome.review for _, _, _, outcome in executed if outcome.review is not None
+        )
         results = [item[3].result for item in executed]
         if results and self._round_results is not None:
             replaced = await self._round_results_or_inline(tuple(results))
@@ -1995,11 +2186,13 @@ class AgentRunner:
         port = self._runtime_events
         if port is None:
             return {**state, "next_node": NODE_FINALIZE}
-        await port.checkpoint(self._checkpoint(state))
+        progress = self._checkpoint(state)
         state = await self._drain_events(state)
-        if state["injected_event_seq"] > state["consumed_event_seq"]:
+        if state["injected_event_seq"] > progress.consumed_event_seq:
+            # The next model call consumes these events. Persist only the completed turn.
+            await port.checkpoint(progress)
             return {**state, "next_node": NODE_PREPARE_CONTEXT}
-        decision = await port.try_wait(self._checkpoint(state), assistant_text=state["final_text"])
+        decision = await port.try_wait(progress, assistant_text=state["final_text"])
         if decision == WaitDecision.CONTINUE:
             return {**state, "next_node": NODE_PREPARE_CONTEXT}
         status = AgentRunStatus.WAITING_TOOL if decision == WaitDecision.WAIT else AgentRunStatus.COMPLETED
@@ -2057,9 +2250,16 @@ class AgentRunner:
             return NODE_FINALIZE
         return NODE_PREPARE_CONTEXT
 
-    def _ensure_runnable(self, state: AgentRunState) -> None:
+    @staticmethod
+    def _is_cancel_requested(state: AgentRunState) -> bool:
+        event = state["cancel_event"]
+        if event is not None and event.is_set():
+            return True
         check = state["is_cancelled"]
-        if check is not None and check():
+        return bool(check is not None and check())
+
+    def _ensure_runnable(self, state: AgentRunState) -> None:
+        if self._is_cancel_requested(state):
             raise RunnerCancelled("run cancelled")
         elapsed_ms = (time.monotonic() - state["started_at"]) * 1000
         deadline = state["deadline_at"]
@@ -2075,16 +2275,27 @@ class AgentRunner:
         *,
         stream: bool = True,
     ) -> ModelResponse:
+        if has_images(request):
+            with image_call(
+                request.timeout_sec, lambda: self._ensure_runnable(state), state["cancel_event"]
+            ) as call:
+                return await self._retry_model(state, request, stream, call.deadline)
+        return await self._retry_model(state, request, stream, None)
+
+    async def _retry_model(
+        self, state: AgentRunState, request: ModelRequest, stream: bool, deadline: float | None
+    ) -> ModelResponse:
         attempts = 0
         while True:
             self._ensure_runnable(state)
             try:
                 return await self._invoke_model(state, request, stream=stream)
-            except ModelRateLimitedError as exc:
-                await self._cancel_aware_sleep(state, self._retry_delay(state, attempts, exc.retry_after))
-                attempts += 1
-            except ModelUnavailableError:
-                await self._cancel_aware_sleep(state, self._retry_delay(state, attempts, None))
+            except (ModelRateLimitedError, ModelUnavailableError) as exc:
+                retry_after = exc.retry_after if isinstance(exc, ModelRateLimitedError) else None
+                delay = self._retry_delay(state, attempts, retry_after)
+                if deadline is not None and asyncio.get_running_loop().time() + delay >= deadline:
+                    raise RunnerModelError("model request timed out") from exc
+                await self._cancel_aware_sleep(state, delay)
                 attempts += 1
             except ModelRequestError as exc:
                 raise RunnerModelError(f"model request rejected: {exc}") from exc
@@ -2097,6 +2308,7 @@ class AgentRunner:
         if started is not None:
             await started()
         try:
+            self._ensure_runnable(state)
             streamer = getattr(self._provider, "stream", None)
             on_delta = state["on_delta"]
             if stream and on_delta is not None and streamer is not None:

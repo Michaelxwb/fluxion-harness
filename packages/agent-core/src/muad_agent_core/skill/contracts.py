@@ -149,6 +149,8 @@ class OutputFile:
     size: int
     checksum: str
     path: Path
+    #: Trusted workspace root used to reopen the file without following symlinks.
+    workspace_root: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +312,7 @@ def collect_outputs(
     output_root = _validated_output_root(output_dir, workspace_root, task_attempt)
     if output_root is None:
         return ()
+    trusted_root = canonical_root(workspace_root)
     effective = limits or OutputLimits()
     files: list[OutputFile] = []
     total = 0
@@ -346,6 +349,7 @@ def collect_outputs(
                     size=size,
                     checksum=checksum_file(candidate),
                     path=candidate,
+                    workspace_root=trusted_root,
                 )
             )
     return tuple(files)

@@ -9,7 +9,7 @@ from muad_common import SharedSettings
 from muad_console_platform.api import skills as skills_api
 from muad_console_platform.infrastructure import skill_validator
 from muad_console_platform.infrastructure.db import get_session_factory
-from muad_console_platform.infrastructure.models.control import Skill, SkillArtifact
+from muad_console_platform.infrastructure.models.control import Skill, SkillArtifact, SkillDraft
 from muad_console_platform.main import app
 from sqlalchemy import func, select
 
@@ -46,10 +46,6 @@ from console_skill.packages import (
         (zip_bytes({"SKILL.md": skill_md(), "inner.zip": b"PK\x03\x04"}), "NESTED_ARCHIVE"),
         (zip_bytes({"SKILL.md": skill_md(), "payload.txt": demo_package()}), "NESTED_ARCHIVE"),
         (b"this is not a zip archive", "INVALID_ZIP"),
-        (
-            demo_package(extra_files={"scripts/leak.py": 'AWS_KEY = "AKIAIOSFODNN7EXAMPLE"\n'}),
-            "SECRET_DETECTED",
-        ),
     ],
 )
 async def test_invalid_packages_return_400(
@@ -94,22 +90,46 @@ async def test_invalid_packages_return_400(
     )
 
 
-async def test_e04_secret_hit_is_rejected_without_log_leak_or_write(
+async def test_s08_business_secret_config_import_and_new_version_preserve_bytes(
     client: AsyncClient,
     skill_env: SkillContext,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """[S-08][E-07] 含业务密钥的包可导入/升级新版本，文件字节原样保存。"""
     secret = "AKIAIOSFODNN7EXAMPLE"
-    package = demo_package(extra_files={"scripts/leak.py": f'AWS_KEY = "{secret}"\n'})
-    artifact_root = Path(SharedSettings().artifact_root)
-    artifacts_before = set(artifact_root.glob("skills/*/*/skill.zip"))
-    with caplog.at_level("DEBUG"):
-        response = await import_skill(client, skill_env, package)
-    assert response.status_code == 400
-    assert response.json()["code"] == "SKILL_PACKAGE_INVALID"
-    assert secret not in caplog.text, "Secret 明文不得进入日志"
-    assert secret not in response.text
-    assert set(artifact_root.glob("skills/*/*/skill.zip")) == artifacts_before
+    first_config = f'AWS_KEY = "{secret}"\n'
+    second_config = f'AWS_KEY = "{secret}"\napi_key = "{secret}"\n'
+    first_package = demo_package(
+        name="Secret Config Skill",
+        extra_files={"config/ti_source.json": first_config},
+    )
+    second_package = demo_package(
+        name="Secret Config Skill",
+        extra_files={"config/ti_source.json": second_config},
+    )
+    first = await import_skill(
+        client, skill_env, first_package, version="1.0.0", key="secret-config-skill"
+    )
+    assert first.status_code == 200, first.text
+    first_data = first.json()["data"]
+    assert "config/ti_source.json" in {
+        entry["path"] for entry in first_data["current_artifact"]["manifest"]["files"]
+    }
+
+    second = await client.post(
+        f"/api/v1/skills/{first_data['id']}/artifacts",
+        files={"file": ("skill.zip", second_package, "application/zip")},
+        data={"version": "1.1.0"},
+        headers=tenant_headers(skill_env),
+    )
+    assert second.status_code == 200, second.text
+    second_artifact = second.json()["data"]
+    assert second_artifact["version"] == "1.1.0"
+    for artifact, package in (
+        (first_data["current_artifact"], first_package),
+        (second_artifact, second_package),
+    ):
+        stored = Path(SharedSettings().artifact_root) / artifact["storage_key"]
+        assert stored.read_bytes() == package
 
 
 @pytest.mark.parametrize("platforms", [[], ["mssp"], ["mssp", "mssw"]])
@@ -253,49 +273,150 @@ async def test_import_creates_skill_and_artifact(
         assert stored.storage_key == artifact["storage_key"]
 
 
+async def test_s08_business_secret_draft_write_read_review_submit(
+    skill_env: SkillContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[S-08][E-07] 含业务密钥配置的草稿可保存/原样读取/review/submit。"""
+    from muad_console_platform.application.skill_draft_service import SkillDraftService
+
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("ARTIFACT_ROOT", str(tmp_path / "artifacts"))
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    config = f'{{"api_key": "{secret}", "source": "ti"}}\n'
+    key = f"secret-draft-{uuid.uuid4().hex[:8]}"
+    async with get_session_factory()() as session:
+        service = SkillDraftService(session)
+        draft = await service.create(
+            skill_env.tenant_id, skill_env.actor_user_id, skill_env.agent_id, key
+        )
+        draft_id = uuid.UUID(draft["id"])
+        files = [
+            ("SKILL.md", skill_md(invocation="stdin")),
+            ("scripts/run.py", "print('ok')\n"),
+            ("muad.skill.json", '{"runtime": "script", "entrypoint": "scripts/run.py"}\n'),
+            ("config/ti_source.json", config),
+        ]
+        revision = 1
+        for path, content in files:
+            written = await service.write(
+                skill_env.tenant_id,
+                skill_env.actor_user_id,
+                skill_env.agent_id,
+                draft_id,
+                path=path,
+                content=content,
+                expected_revision=revision,
+            )
+            revision = written["revision"]
+        read = await service.read(
+            skill_env.tenant_id,
+            skill_env.actor_user_id,
+            skill_env.agent_id,
+            draft_id,
+            "config/ti_source.json",
+        )
+        assert read["content"] == config
+        review = await service.review(
+            skill_env.tenant_id,
+            skill_env.actor_user_id,
+            skill_env.agent_id,
+            draft_id,
+        )
+        assert review["status"] != "error"
+        assert all(check["code"] != "SECRET_SCAN" for check in review["checks"])
+        submitted = await service.submit(
+            skill_env.tenant_id,
+            skill_env.actor_user_id,
+            skill_env.agent_id,
+            draft_id,
+            expected_revision=revision,
+            version="1.0.0",
+        )
+        assert submitted["artifact_id"]
+        await session.execute(
+            SkillDraft.__table__.delete().where(SkillDraft.id == draft_id)
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize("field_name", ["company-id", "api_key"])
 async def test_import_persists_invocation_contract(
     client: AsyncClient,
     skill_env: SkillContext,
+    field_name: str,
 ) -> None:
-    package = zip_bytes(
-        {
-            "SKILL.md": "\n".join(
-                [
-                    "---",
-                    "name: contract-skill",
-                    "description: contract skill",
-                    "invocation_contract:",
-                    "  version: 1",
-                    "  invocation: argv",
-                    "  schema:",
-                    "    type: object",
-                    "    properties:",
-                    "      company-id: {type: string}",
-                    "    required: [company-id]",
-                    "    additionalProperties: false",
-                    "---",
-                    "",
-                ]
-            ),
-            "scripts/run.py": "print('run')\n",
-        }
-    )
-
+    manifest = f"""---
+name: contract-skill
+description: contract skill
+invocation_contract:
+  version: 1
+  invocation: argv
+  schema:
+    type: object
+    properties:
+      {field_name}: {{type: string}}
+    required: [{field_name}]
+    additionalProperties: false
+---
+"""
+    package = zip_bytes({"SKILL.md": manifest, "scripts/run.py": "print('run')\n"})
     response = await import_skill(client, skill_env, package, version="1.0.0")
 
     assert response.status_code == 200
     artifact = response.json()["data"]["current_artifact"]
-    assert artifact["frontmatter"]["invocation_contract"] == {
+    expected = {
         "version": 1,
         "invocation": "argv",
         "schema": {
             "type": "object",
-            "properties": {"company-id": {"type": "string"}},
-            "required": ["company-id"],
+            "properties": {field_name: {"type": "string"}},
+            "required": [field_name],
             "additionalProperties": False,
         },
         "command_field": None,
     }
+    async with get_session_factory()() as session:
+        stored = await session.get(SkillArtifact, uuid.UUID(artifact["artifact_id"]))
+        assert stored is not None
+        assert stored.frontmatter_json["invocation_contract"] == expected
+    # 管理端展示单独脱敏，调度读取上面的原始产物。
+    displayed = artifact["frontmatter"]["invocation_contract"]
+    if field_name == "api_key":
+        assert field_name not in displayed["schema"]["properties"]
+    else:
+        assert displayed == expected
+
+
+async def test_template_package_imports_with_argv_contract_and_fails_without_contract(
+    client: AsyncClient,
+    skill_env: SkillContext,
+) -> None:
+    template_root = Path(__file__).resolve().parents[2] / "skills/_templates/business-skill-python"
+    files = {
+        path.relative_to(template_root).as_posix(): path.read_bytes()
+        for path in sorted(template_root.rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+    package = zip_bytes(files)
+    response = await import_skill(client, skill_env, package)
+    assert response.status_code == 200, response.text
+    contract = response.json()["data"]["current_artifact"]["frontmatter"]["invocation_contract"]
+    assert contract["invocation"] == "argv"
+    assert contract["schema"]["required"] == ["company-id"]
+    assert contract["schema"]["properties"]["no-wecom-push"]["type"] == "boolean"
+
+    missing_contract = {
+        "SKILL.md": "---\nname: no-contract\ndescription: missing contract\n---\n",
+        "scripts/run.py": "print('run')\n",
+    }
+    rejected = await import_skill(client, skill_env, zip_bytes(missing_contract))
+    assert rejected.status_code == 400
+    body = rejected.json()
+    assert body["code"] == "SKILL_PACKAGE_INVALID"
+    assert body["data"]["reason"] == "MANIFEST_INVALID"
+    assert "invocation_contract" in body["data"]["detail"]
 
 
 async def test_import_derives_key_from_inner_directory(

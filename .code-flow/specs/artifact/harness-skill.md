@@ -1,7 +1,7 @@
 ---
 {
   "description": "Skill 产物、缓存与子进程",
-  "next_rule": 20
+  "next_rule": 23
 }
 ---
 
@@ -13,7 +13,7 @@
 
 - [RULE-001] 技能目录按 `MAX_CATALOG_ENTRIES`/`MAX_CATALOG_BYTES` 取前缀，超限整条丢弃并停止；确实丢弃时必须留 warning 与目录截断指标，并在目录尾部追加 `CATALOG_TRUNCATED_NOTE`；未丢弃时不得出现该提示。
 
-- [RULE-002] 非 Skill 产物必须使用 `skills/` 之外的前缀（导出用 `exports/{tenant}/{export_id}/...`，工具大结果用 `tools/{tenant}/{run_id}/{artifact_id}/result.bin`）；孤儿清理只扫 `skills/**`，禁止复用该前缀。
+- [RULE-002] 非 Skill 产物必须使用 `skills/` 之外的前缀（导出用 `exports/{tenant}/{export_id}/...`，工具大结果用 `tools/{tenant}/{run_id}/{artifact_id}/result.bin`，Skill 输出登记使用 `outbound/`）；孤儿清理只扫 `skills/**` 与 `outbound/**`，禁止复用 `skills/` 前缀；`outbound/**` 清理只在独立低频率 leader-only 维护节拍中单轮有界扫描（文件数/时间预算与游标），批量查询 Artifact 行（禁止逐文件查询），仅对疑似孤儿按 `(tenant_id, storage_key)` 持 advisory lock 并二次核实无行后删除；锁忙、数据库查询失败或提交状态无法确认时跳过，不得删除在途登记文件，不得新增表/配置/连接池。
 
 - [RULE-003] `NfsArtifactStore.resolve` 必须校验解析路径落在 `root` 内且不等于 `root`，否则抛 `ValueError(invalid storage_key)`；禁止用 `root / storage_key` 直接拼接。
 
@@ -39,7 +39,7 @@
 
 - [RULE-014] Skill 输出与草稿路径必须从受信 workspace 根逐级校验，拒绝任何 symlink 组件；输出登记复用已校验路径，不重新解析根；草稿读写/导出必须使用不跟随 symlink 的安全打开。
 
-- [RULE-015] Skill 内容读取必须有界：SKILL.md 有硬上限与告警线；load_skill 返回有界资源索引；read_skill_resource 按行分页；search_skill_resource 只做字面量搜索；二进制资源不得按文本读取。
+- [RULE-015] Skill 内容读取必须有界：SKILL.md 有硬上限与告警线；load_skill 返回有界资源索引；read_skill_resource 与 `skill_draft read` 文本文件按行分页（共用 `muad_skill_sdk.skill_resources` 行分页语义，越界 `offset_line` 返回空页且 `truncated=false`）；search_skill_resource 只做字面量搜索；二进制资源不得按文本读取；外置工具结果 `reference_payload` 保持 artifact 四键并附确定性的 `read_attachment(artifact_id, offset, limit)` 续读提示（写入侧与重建侧共用同一实现）。
 
 - [RULE-016] 各 Skill 沙箱入口使用部署侧 SharedSettings 提供的临时空间上限，编译实际命令时使用该生效值。
 
@@ -48,6 +48,12 @@
 - [RULE-018] 登记共享工作区输出时，宿主基于可信执行归属、当前尝试和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。续接使用同一次尝试的目录和已登记版本。任务交付和交付列表只读取各产物所有者当前尝试的交付产物。
 
 - [RULE-019] Skill 输出流超限（stdout/stderr 合并口径）、输出目录限额与路径/符号链接安全拒绝必须分别识别且目录安全拒绝优先。结果契约必须区分已验证通过、已验证失败、因输出截断无法验证；截断无法验证时可准确归因输出流超限，但不得视为契约通过，要求显式结果契约时保守不可登记/不可补救。仅当正常退出且输出完整，或输出流超限但可信完成事实（进程未被宿主强制终止、正常退出成功）证明输出目录文件完整、契约已验证通过或无显式契约且无目录/路径错误时，才可将输出登记为正常交付物并作为失败补救证据；进程被强制终止/完整性无法证明、目录限额、路径违规或契约失败时不得登记或补救，不解析业务文件猜测完整性；强制终止留下的不完整文件不得经受控 workspace 路径重新登记绕过资格判定。输出边界失败解除 pending 必须满足产物完整性可证明、必需产物集合非空且全部必需产物登记成功、交付已确认且全部对应不可变版本匹配（重复交付去重）；关联判定优先于同工具无关成功，登记失败/新失败替换/缺证据保守保留，失败产物引用与已确认交付集合随现有序列化、Checkpoint 与事件重放保留，并保留安全 gate/未验证写等技术证据。导出 Run 汇总仅统计 Run 执行期模型调用（BACKGROUND 仅表示资源调度类别不得单独判定 POST_RUN），保留后置调用明细与分类限制，成功 Run 的 failure_evidence 不虚构 decisive_failure。
+
+- [RULE-020] 正式 JavaScript 入口必须在宿主强制隔离的环境执行，子进程继承断网边界，不得获得平台会话、出口通道或共享工作区数据。无法保障隔离时拒绝执行。✅ 在隔离目录生成并登记本次产物。❌ 关闭计量后共享宿主网络。
+
+- [RULE-021] 正式 Python Skill 保留现有 `<tenant>/<user>/<agent>/data` 共享（同 Agent 所有正式 Skill、会话与定时任务共享，跨 Agent 隔离）；草稿 `draft-tests/<draft_id>/data`、`skill-drafts/`、`.draft-activity` 原位隔离；workspace shell、正式 Python Skill 与宿主工具不得暴露 `skill-drafts`/`draft-tests`（拒绝前缀及 canonical symlink 解析目标），同时共享 `data/` 保持可访问；正式 JavaScript/offline 入口保持断网隔离且不挂共享工作区数据（RULE-020）；共享业务数据可跨 Skill 读写，Skill 自身缓存/临时状态建议独立子目录，文件完整写用同目录临时文件+`os.replace`，并发读改写按需版本检查/互斥，平台不按 Skill 限制目录/不加分布式锁；`outputs/` 与 `deliverables/` 按执行隔离不变。
+
+- [RULE-022] Skill 包导入、草稿 review/submit 的失败原因不得包含“命中密钥扫描”，也不得因 Skill 自带业务配置/密钥拒绝合法包；其余稳定失败原因（缺 SKILL.md、非法路径、不支持的文件类型、嵌套压缩包、大小或文件数、manifest 不合法等）继续显式返回并可定位。
 
 ## Conventions
 
@@ -61,7 +67,7 @@
 - **目录有界，且丢了要说出来**：`DefaultPromptBuilder.build` 按 `MAX_CATALOG_ENTRIES` / `MAX_CATALOG_BYTES` 取前缀，**超限整条丢弃并停止**（不挑小的凑、不截半行），丢弃顺序即 `sort_order`。被丢弃的技能模型看不见 key，因此必须：① 投影点留痕（warning + 目录截断指标）；② 目录尾部补 `CATALOG_TRUNCATED_NOTE`，**只在真的丢了条目时出现**。✅ `bounded_catalog(skills) -> (kept, dropped)`；❌ 无上限或静默丢弃。
 - **被预算挡在目录外的技能要有第二条发现路径**：`search_skills(query)` 在本次 Run 的全部生效技能上按 key/name/description 做空白切词 **AND** 子串匹配，返回与目录同一行格式的条目，结果用**同一个 `bounded_catalog`** 收口；不查库、不加端点。**省略/空 `query` 时列出同一预算内的全部技能**（用户问「我有哪些技能」时没有关键词可给）；参数非法时**返回** `COMMON_VALIDATION_ERROR` 错误体（可纠正），不得抛异常把 Run 判成确定性失败。✅ 命中数 + 条目 + 截断时才带 `truncated`/`hint`，`externalizable_result=False`；❌ 返回自由格式文本、结果无上限、用 OR 匹配、拒绝空查询。机检：`tests/agent_runtime/test_skill_tools.py`。
 - **一个生效技能都没有时，技能工具一个都不注册**（`SkillToolSet.registry` 早返回）：key 从哪来？注册只会让模型猜 key、白跑一轮换回 `SKILL_NOT_EFFECTIVE`。机检：`test_skill_tools.py::test_skill_tools_are_not_registered_without_effective_skills`。
-- **导入拒绝必须给出可定位的原因，不能只回 generic 文案**：`SKILL_PACKAGE_INVALID` 的 `data` 携带稳定 `reason`（缺 SKILL.md / 非法路径 / 不支持的文件类型 / 嵌套压缩包 / 命中密钥扫描 / 超大小或文件数 / manifest 不合法），并尽量带出 `path`、`limit`、`detail`；Console 在导入 Modal 内以常驻 Banner 展示本地化原因。✅ `{"reason":"FILE_TYPE_UNSUPPORTED","path":"run.sh"}` + 前端映射；❌ 只回「Skill 包结构或文件类型不合法」。机检：`tests/console_skill/test_import_api.py`、`tests/frontend/test_skill_module_contract.py`。
+- **导入拒绝必须给出可定位的原因，不能只回 generic 文案**：`SKILL_PACKAGE_INVALID` 的 `data` 携带稳定 `reason`（缺 SKILL.md / 非法路径 / 不支持的文件类型 / 嵌套压缩包 / 超大小或文件数 / manifest 不合法）；Skill 自带业务配置/密钥不属于拒绝原因，并尽量带出 `path`、`limit`、`detail`；Console 在导入 Modal 内以常驻 Banner 展示本地化原因。✅ `{"reason":"FILE_TYPE_UNSUPPORTED","path":"run.sh"}` + 前端映射；❌ 只回「Skill 包结构或文件类型不合法」。机检：`tests/console_skill/test_import_api.py`、`tests/frontend/test_skill_module_contract.py`。
 - **Skill 删除是软删除，且不得静默破坏已绑定 Agent**：仍有活跃 `AgentSkillBinding` 时返回 `SKILL_IN_USE`（带 key 与绑定数），要求先解绑；删除保留 `skill_artifact` 行与文件供审计/版本追溯，partial unique 允许同 key 重新导入。机检：`tests/console_skill/test_skill_delete.py`。
 
 **产物写入与缓存**：
@@ -147,3 +153,13 @@
 - {"source":"2026-12-11/schedule-prompt-constraint-regression/schedule-prompt-constraint-regression.md#TASK-027#DELTA-001","op":"update","rule":"RULE-018","payload_sha256":"5ae652add9f52c4e8ea0b233827d1ccf33ff7bca8d3b2426a5edb0e04024c0f6","at":"2026-12-11T10:00:45.020Z"}
 
 - {"source":"2026-12-19/scheduled-task-hardening/scheduled-task-hardening.md#TASK-019#DELTA-002","op":"add","rule":"RULE-019","payload_sha256":"6b731c1faafacf7075a5d0b39b8087f2d185163a1dc83e9b82b25260e11e6d80","at":"2026-12-19T13:15:15.524Z"}
+
+- {"source":"2026-12-21/skill-local-js/skill-local-js.md#TASK-001#DELTA-001","op":"add","rule":"RULE-020","payload_sha256":"700b92ef13cd9c4f4e46492e5a0416d67000a1cd10e22656d3220eece0488f6c","at":"2026-12-21T15:47:03.336Z"}
+
+- {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-002#DELTA-001","op":"update","rule":"RULE-015","payload_sha256":"426e31ef19ebeeeedddd12562538ceb2a2d05c48806186941c9dadc6d776f362","at":"2026-12-23T12:56:55.549Z"}
+
+- {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-006#DELTA-001","op":"add","rule":"RULE-021","payload_sha256":"2fbcd36b064f1f6895b3504925e4b5a0352a4d13bb5d5a63cb859528b2b75e12","at":"2026-12-23T12:56:55.550Z"}
+
+- {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-008#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"272b53e0052374e28a48e8737ec119c8c64ec3485931b5cfca7daf1a373fdac4","at":"2026-12-23T12:56:55.550Z"}
+
+- {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-003","op":"add","rule":"RULE-022","payload_sha256":"734f2091779c385219f1ba7931318db7aa86ff8742d1b2746bdc2f01a43b15bd","at":"2026-12-23T12:56:55.551Z"}

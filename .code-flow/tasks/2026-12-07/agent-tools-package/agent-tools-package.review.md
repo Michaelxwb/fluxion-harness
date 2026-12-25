@@ -1,8 +1,205 @@
 # Agent Tools 需求与设计复核
 
+## 本轮复核
+
+2026-12-25 · 工作树 HEAD `3cc7ea45`（包含本地未提交改动）。[PRD](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [前端设计](agent-tools-package.frontend.design.md) · [人工验收](agent-tools-package.scenarios.md)
+
+**优先纠正三处误判。** 重复建设会覆盖已有共享实现。把所有投递问题归成一个分支会误改触发准入。只查看最终数据库字段会漏掉等待前已经记录、恢复后又丢失的结论。下方为观察到的事实及其影响，修正方案见两份设计。
+
+路径简写为 Runtime 的 `apps/agent-runtime/src/muad_agent_runtime`、Worker 的 `apps/agent-worker/src/muad_agent_worker`、前端的 `apps/console-platform/frontend/src/modules`。表内「复现」包含构造输入与隔离库探针，不代表真实渠道验收。
+
+### 共享实现和重复范围
+
+| 现状 | 代码证据 | 对原范围的影响 |
+|---|---|---|
+| 典型交互 Runtime 与定时 Worker 可同时出现的内置同名工具有 9 个，具体集合随能力变化 | Runtime `application/executor.py`、`application/skill_tools.py`、`application/task_tools.py` 对照 Worker `application/agentic/tools.py` 和 `run.py`。不含动态 MCP 和非定时人工提问 | 其中 4 个已共享，5 个仍有独立定义。不能用固定数量代替逐场景目录比对 |
+| `current_time` 共用 `muad_agent_core.time_tools.TimeToolSet`。`execute` 共用 `muad_agent_tools/shared/execute.py` 的 `execute_definition`、`workspace_result` | Runtime `SkillToolSet._execute_definition` 和 Worker `_register_execute` 传入宿主能力。`muad_agent_tools/runtime/exports.py` 已含两项导出，`ports.py` 已有实际使用者 | 去掉重建包、接入依赖、时间及导出搬迁、重写执行工厂。仍要校准传入的能力与提示 |
+| `read_attachment` 和 `view_image` 共享 | `muad_agent_tools/shared/{attachments,archive_reader,member_paths}.py`、`AttachmentPort`。Runtime `application/attachments/tools.py` 分开注册读和看，搜索复用抽取缓存。Worker `application/agentic/run.py` 的 `_attachment_tools` 接入。解析库在函数内加载，抽取使用有界专用线程池 | [A09 / TASK-006](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md) 已落地。Runtime 的附件搜索、写入、交付和创建压缩包仍单独存在 |
+| `load_skill/search_skills/read_skill_resource` 及 `list_tasks/get_task` 还有两套定义 | Runtime `application/{skill_tools,task_tools}.py`，Worker `application/agentic/{tools,task_query}.py`、`worker/agentic_skills.py` | 同名只收拢共性。清单字段、错误次序、结果外置与并发边界先锁定。Worker 独有的 `list_outputs` 也纳入盘点 |
+
+### 用户可见问题与证据
+
+| 原编号 | 现状、触发条件与根因 | 验收差距 |
+|---|---|---|
+| 01 | Worker `application/terminal_tasks.write_terminal` 将根任务最终正文和附件交给 `application/task_message_outbox`。`delivery/message_outbox._mark_failed` 和 `_settle_prepare_failure` 的部分路由错误会调用 `flag_schedule_attention` 清理下次触发。`delivery/service.py` 也有调用。现有 `test_route_failure_marks_outbox_failed_and_schedule_needs_attention` 断言此行为 | 区分发送失败、永久准入失败和人工暂停。`_route_row_to_push` 遇到无效目标还可能仅记警告，不能假定总有失败行 |
+| 02、03 | `worker/agentic_executor._envelope` 已写结论。`ResultRecorder` 仅存本轮内存，`execute_agentic` 续跑时新建，恢复未归并已成功记录的结论。下方实验复现被改成 `done`。当前 `needs_attention` 本身不自动停调 | 先保护恢复事实，再补查询、提示和 WebChat 的缺口。保持不自动暂停 |
+| 02 | `muad_contracts/scheduling.py` 的 `FireItem/ExecutionDetail`、`schedule_read`、管理 API 和 Gateway `application/task_center.py` 已投影 `result_status/delivery_summary`。Console 的 `task-schedule/{TaskBasicDetails,ScheduleHistoryTable}.tsx` 已用 `ExecutionResults` | `LastFireSummary` 无这两个字段。`webchat/types.ts` 的历史项和详情漏字段，`task-center/labels.tsx` 将执行完成显示为成功，`ScheduleDetailPanel.tsx` 的最近、历史、详情、统计和按附件推断的回执仍可能误导 |
+| 04、05 | `_terminal_payload` 有摘要时会保留（见 `test_attachment_body_policy`），常规成功直接进入 `PENDING`。空正文加文件可绕过 `PREPARING` 的文案生成。`_rebuild_completed_payload` 在无文字时另有通用兜底。`no_change` 无文件静默、有文件仍交付 | 异常要有说明，正常纯文件和无变化保留原行为。重建与直接写入必须同义，不能新增第二次发送 |
+| 06 | Runtime `BackgroundTaskToolSet` 传 `status/page`，`WorkerTaskClient` 已支持 `page_size`。`TaskService.list` 只按创建时间倒序。Worker `DbTaskQuery` 按创建时间倒序及 ID 排序，但只收 `limit`，工具层返回 `tasks` 和 `FOUND/NOT_FOUND`，`task_summary` 无结论 | 相同可见集合下的排序和结论需一致。Runtime 保留用户范围内的精确总数、结果和待处理投影。Worker 继续额外限制 Agent，仅按需取页 |
+| 06 | 同一份带文件的任务在 Worker `api/tasks.list_payloads` 经过 `TaskService.artifact_presence` 批量核对为真，`detail_payload` 调用 `_payload` 时省略参数导致默认假。Runtime 的 `TASK_SUMMARY_KEYS` 又会在两处过滤掉这个字段 | 列表和详情应给出一致、可核实的文件线索。不能把缺省值当作没有附件，仍按任务权限列出及交付 |
+| 07 | 注册表探针复现单选 `list_tasks` 或 `get_task` 都允许两项。`build_registry` 用 `any` 得到共享开关，`ScheduledPlatformTools.register` 一次注册两项。空配置、通配和双选允许两项，仅选时间则都没有 | 按名判权。测最终模型目录和调用决策，并验证拒绝时无查询。通配仅为已有注册分支的构造输入，不扩大计划准入 |
+| 07 | 提供 `ListOutputsTool` 时模型目录有 `list_outputs`，`allowlist_decision` 仍返回 `TOOL_NOT_ALLOWED`。`AgenticToolRegistry.__init__` 复制了 `allowed`，随后 `outputs.register` 只更新了原字典。`test_agentic_output_listing.py` 直调处理器无法发现 | 验证真实策略链。仅列当前执行本次尝试的交付件，不能因终态可汇集子任务而扩大读权限 |
+| 08 | 用 `test_schedule_authoring_compiler.py` 的 `_args/_context` 调用 `compile_schedule_plan`，`PLATFORM:pause_schedule`、`PLATFORM:cancel_task` 均能编译。`scheduling._validate_tool_entry` 只管形式，`schedule_drafts.check_agent_turn/check_plan_materials` 未逐名比对定时工具 | 预览、直接草稿、确认都核对可选平台工具。不能为满足配置而向后台开放管理动作 |
+| 08 | `AgentTurnPayload.allowlist_entries` 只投影 Skill/MCP。仅选平台项时外部清单为空，Console `resolve_service._mode_skills/_mode_tools` 和 Worker `schedule_admission.build_snapshot` 存在沿用所有者授权的展开逻辑 | 提示真实外部范围，不能把「仅选择平台项」描述成「其他工具全部禁用」。未发现由此跨租户的证据 |
+| 08、10 | 直接传 `skills=None` 已只显示工作区。`worker/assembly.py` 的 `skill_runner` 能为空快照构造对象。模拟空快照、有读方法的 runner 和工作区后，目录含 3 项 Skill 读取及 Skill 执行目标。Worker Skill 的 `timeout_sec` 参与指纹、未传入执行器，`_timeout` 用任务剩余期限 | 能力按冻结内容逐项判断。文案区分实际生效时限，不静默改变旧调用的执行期限 |
+| 09 | 合成已授权技能 `daily`，名「日报」、描述「统计订单」、平台「销售」。两端查「日报」或空串均命中，查「订单」「销售 日报」均为 Runtime 1、Worker 0。前者使用 `_matches` 及 `bounded_catalog`，后者只匹配键和名称 | 共用授权后的匹配、预算和截断提示，不能通过搜索扩大目录 |
+| 11 | [A10 / TASK-007](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md) 已处理默认分页。`muad_skill_sdk.skill_resources._line_page` 对单个超长首行整行返回。用 `RESOURCE_PAGE_BYTES` 个「汉」加换行和下一行 B 做探针，预算 24,576 字节，首段 73,729 字节，下一行 1，仍有后文 | 已有 `test_line_page_returns_an_overlong_first_line_instead_of_stalling` 锁定此行为。新问题是严格限定单页体积且不丢行内内容，需要单独评审 |
+
+### 隔离库复现
+
+使用仓库 pytest 租户夹具和临时探针，确认测试数据库为 `muad_tst_` 前缀。脚本化模型与内存外部操作，真实 Worker 循环、PostgreSQL、事件、恢复和发件箱写入。以下为七组现状观察，独立于下方回归数，未调用真实模型或发往企微。
+
+1. 在 `test_scheduled_agent_turn` 的计划夹具上，以 `test_scheduled_v2_async_resume.build_harness` 创建排队的定时执行。依次调用 `record_result`、需等待的工具，看到 `WAITING_EXTERNAL` 后完成操作并回收，同一执行续跑仅回复 `end text`。
+2. 分别传 `blocked`、`no_change`。两次都能从历史看到原结论的 `RECORDED` 回执，恢复次数为 1，最终都变为 `COMPLETED`、`result_status=done`、正文 `end text`。应保留原结论，除非随后有更新的成功记录。
+3. 用 `test_task_message_outbox` 的路由、计划、执行和产物夹具，分别以 `blocked`、`needs_attention`、`no_change`、`done` 和空正文调用 `write_terminal`。四次均写入一行 `PENDING`，正文为空且各有一个附件。前两项缺少异常说明，后两项为保留样本。这里观察到的是发送前载荷。
+4. 使用 `test_async_task_center_read._seed_background_tree` 生成一份有直接子任务文件的批量任务。对同一父任务调用 `list_payloads` 和 `detail_payload`，再经 `_task_summary` 与 `_task_detail` 投影。四处的 `has_artifacts` 依次为真、假、字段缺失、字段缺失。该夹具的子任务有独立创建者与 Agent，只用于对照投影字段。实际取件须另用同用户、同 Agent 的样本验证，不能据此认定文件丢失或授权可读。
+
+### 重试后按任务取件
+
+2026-12-25 在本地 dev 只读事务中，用参数化的合成行替换业务表输入，对照 `TaskService.artifact_presence` 与 `AttachmentToolSet.list_attachments(scope=task, direction=outbound)` 生成的 SQL。固定当前尝试为第 2 次，同名文件使用不同的逻辑文件 ID。未读取业务文件或调用发送接口。
+
+| 同一任务的输入 | 任务侧有本次文件 | 聊天列出文件数 |
+|---|---|---|
+| 仅本次有效文件 / 同一逻辑文件两版 | 是 / 是 | 1 / 1 |
+| 仅上次尝试 / 两次尝试同名 | 否 / 是 | 1 / 2 |
+| 仅零字节 / 缺少尝试信息 / 仅内部结果 | 否 / 否 / 否 | 1 / 1 / 0 |
+| 文件属主与执行人不同 | 是 | 0 |
+
+`CURRENT_TASK_OUTPUT` 校验非空和所属尝试。聊天清单核验文件及任务归属，按逻辑文件取最新版，但没有标明哪份符合本次交付条件。`test_scheduled_v2_task_artifacts.py` 的 `test_new_attempt_is_a_new_logical_file` 证明重试会产生新的逻辑文件，按版本去重无法消除同名歧义。以上样本只证明查询差异，不能据此推断已发生误发或估算影响量。TASK-008 补齐当前文件标记和权限验证，保留历史文件的授权访问。
+
+另用同一只读环境验证候选 SQL。先限定租户、执行人、Agent、任务及直接子任务，在同一查询中复用 `CURRENT_TASK_OUTPUT` 标明本次文件，按逻辑文件取最新版，本次文件优先，再按创建时间和 ID 排序分页。上述 8 组样本均符合预期。补测父子尝试不同、越权、软删、孙任务、未限定方向和逐条翻页，授权旧件仍可见，当前文件未被同名旧件挤出首页。仅验证了合成数据上的查询结果，实际取件、交付和性能待实施后验证。
+
+### 数据库访问实测
+
+2026-12-25 在仓库隔离 PostgreSQL 夹具中，用 SQLAlchemy `before_cursor_execute` 记录现有调用。只计表中入口的业务语句，排除建库、夹具写入、鉴权、外层事务和后续投递。两项临时探针通过，独立于下方回归数。**这是当前语句数，尚未测得优化后的读写量或性能。**
+
+| 样本及入口 | 实测业务 SQL | 成本来源与设计依据 |
+|---|---|---|
+| 本人任务列表，非空页，`TaskService.list → list_payloads` | 5 次 SELECT | 页和总数各一次。`child_progress` 汇总子任务，`artifact_presence` 又读一遍子任务，再聚合文件数。仅判断存在性不需要统计文件总数 |
+| 同一范围翻至空页 | 2 次 SELECT | 分页和过滤总数。无任务时跳过子任务和文件查询，优化后仍须保留真实总数 |
+| 已结束的本人任务，`TaskService.detail → detail_payload` | 3 次 SELECT | 本体、事件、子任务。直接补调 `artifact_presence` 会重复读取子任务。等待人工处理时还有单独的待办查询，不计入此样本 |
+| 定时 `DbTaskQuery.list_tasks/get_task` | 各 1 次 SELECT | 当前读取整个 `TaskExecution` 再白名单投影。列表没有精确总数。候选计数方案已做同范围对照，见下文 |
+| 定时推送，受阻、空正文和一个文件，`enqueue_task_message_outbox` | 3 次 SELECT 和 1 次 INSERT | 先读修订的目标 ID，再读路由，最后读产物并写入消息。若仅为生成说明一律延后准备，`rebuild_outbox_payload` 还会重读任务和产物 |
+
+复测查询时用 `test_async_task_center_read._seed_background_tree`，以父任务的用户读取首页、空页和详情，同一租户、用户和 Agent 构造 `DbTaskQuery`。复测发件箱时用 `test_task_message_outbox` 的定时路由、修订、执行和产物夹具，先载入任务，再单独统计入箱调用。新增数据规模、并发、准备重试和发送回执的完整对照见[后端测试与性能](agent-tools-package.backend.design.md#测试与性能)。
+
+### 本地存量与模拟核验
+
+2026-12-25 22:19（北京时间），本地 dev PostgreSQL，迁移版本 `0073`。按用户指定只用本地环境。使用同一只读、可重复读快照，限制查询和等锁时间。按租户关联、去重后只汇总数量，未写入计划、草稿或事件。**本次没有生产数据，不估算线上占比。**
+
+| 核对对象 | 本地观察 | 解释 |
+|---|---|---|
+| 未软删计划 | 56 个租户共 222 份。启用 7、暂停 6、待处理 52、已结束 52、已取消 105 | 前三类共 65 份，后两类只保留历史 |
+| 65 份中的当前修订 | 29 份可核对，其中提醒 5、固定技能 24、智能任务 0。另 36 份待处理记录缺少当前修订指针 | 36 份历史修订均只见提醒。当前内容仍属未知，不按最近一条补指针，不当作 36 份工具权限故障 |
+| 智能任务与切换窗口 | 未删除且当前修订为 `AGENTIC` 的 5 份均已终结，其中结束 3、取消 2。未过期待确认草稿 0，非终态定时执行 0 | 5 份均未见单项误授权配置、不可用平台项或已检查的旧参数关键词。无在用智能计划可用于估计风险率 |
+| 历史定时智能执行 | 68 次未软删执行，创建于 2026-11-16 至 12-19。56 次留有事件，55 次有模型声明，54 次有工具事件 | 62 次对应已软删计划，6 次对应已终结计划。事件覆盖不完整，不能用缺少事件证明从未调用 |
+| 旧查询证据 | 对齐声明与完成事件后，共 4 次 `list_tasks(limit)`、1 次 `get_task` 的 `OK` 回执，涉及 3 份已软删计划的 3 次执行。4 条记录明确进入处理器，另 1 条无该字段 | 未发现单项授权却使用另一项的成功回执。历史调用不能证明提示模板写死旧返回字段，也不构成改写历史的理由 |
+
+**复核方法。** 计划从 `task.task_schedule` 左连同租户、同计划的 `current_revision_id`，仅将未删除且完整的 `task_schedule_revision.payload_json` 作为当前配置。按 `AGENT_TURN.tools_allow` 检查列表与详情异或、平台项是否超出时间与两项查询，区别空清单和通配。核对 `prompt` 中工具名、旧参数和结果字段的词界命中，命中只触发复核。另查 `task_schedule_draft` 的有效 PENDING、`task_execution` 的 SCHEDULED 非终态，不用历史计划状态代替执行状态。
+
+历史执行按 `tenant_id + execution_id` 关联 `task_event` 的 EXECUTION 事件。用 `ASSISTANT_TURN.tool_calls` 的内部工具名、调用 ID、参数键和后续 `TOOL_CALL` 的 COMPLETED 回执对齐，按租户、执行和调用身份去重。按该次 `input_json.tools_allow` 判断权限，拒绝、未进入处理器和缺失事实单列。只取键是否存在和汇总数，未导出提示、结果、调用参数或身份。对应代码为 `scheduler/fire.py`、`application/agentic/{snapshot,events,tools}.py` 和 `muad_contracts/tool_events.py`。
+
+**12 份合成计划。** 使用 `test_schedule_tool_policy` 的真实注册表、白名单裁决和假查询端口，配合 `test_schedule_authoring_compiler` 的编写夹具，构造声明和完成事件。将样本参数化传入本地只读 SQL 的临时查询结果集，复用上面的配置和回执分类，未向 dev 表插入样本。拒绝与重复回执由合成事件模拟，未调用外部模型或渠道。
+
+| 样本 | 份数 | 实际分类及处置 |
+|---|---:|---|
+| 默认正确调用、双选正常调用、仅时间 | 3 | 保留 |
+| 只选列表且只查列表、只选详情且只查详情、只选列表且另一项被拒绝 | 3 | 配置单选，未成功使用另一项。保持单选，不补权 |
+| 只选列表却查到详情、只选详情却用旧参数列举 | 2 | 现有注册和裁决均放行。后者重复回执只算一次。收紧前由所有者决定删去依赖或确认新授权 |
+| 跟随所有者且调用带旧参数、双选且模板提及旧结果字段 | 2 | 区分模型按当时目录发起的调用和模板文本线索，先复测，不能据此自动改提示 |
+| 分别选了暂停计划、取消任务 | 2 | 现有编写端可编译，定时端不可用。确认原意后走新预览，不能自动删项或开放管理权限 |
+
+断言通过。单选 5 份，成功调用另一项 2 份，旧参数 2 份，其中 1 份与越项调用重叠。无效平台项 2 份，模板词界线索 1 份。合计 8 次去重成功查询。各分类有交集，不能相加作为受影响计划量。
+
+**脚本决策。** 当前证据不支持编写批量修正脚本。无可核实的在用智能计划需要修正。缺失当前修订应独立核实完整性。若后续目标环境出现同类、可确定且无需推测意图的重复问题，再单独评估生成待确认草稿的工具。原修订、历史与冻结执行保持不动。
+
+### 三项体验复核
+
+- 在内存构造 81 个已授权技能。前 80 个仅描述含 `daily`，末项的键为 `daily`。按该键查，Worker 现有实现返回目标，Runtime 按原序截断只返回前 66 项，目标缺失。临时将精确键、精确名称、其余命中稳定分组后沿用同一预算，返回 67 项并包含目标。空查询、普通词和无命中对照保持原样。未改产品实现。
+- Worker `application/agentic/tools._register_task_query` 现有列表默认 10 条、上限 20 条。聊天 `application/task_tools._list_tasks` 省略页大小，Worker `api/tasks.list_tasks` 和 `TaskListQuery` 默认 20 条、上限 100 条。直接复用 HTTP 默认值会把定时端默认取数上限翻倍。聊天总数照旧，定时端保留原有查询规模。
+- SDK `_line_page` 为计算总行数遍历到末尾。Runtime 草稿 `read` 在收到 Console `SkillDraftService.read` 的完整内容及版本后才分页。多次续读会重复服务调用和内容传输。对上文 73,729 字节首行，若严格按当前 24,576 字节预算返回，光这一行就至少需要 4 个片段。分片数量不等于模型实际轮次，必须核对读完耗时与成功率。
+
+### 定时端查询计划实测
+
+**定时业务报告由 Skill 生成。** `tests/agent_worker/test_schedule_authoring_e2e.py` 将固定值守日报和智能计划分为两个样例。`tests/agent_worker/test_scheduled_skill_plan_e2e.py` 的 `_skill_body` 指定值守日报 Skill、客户和前一天的日期。`SKILL_PLAN` 触发后由 `worker/dispatch.py` 分派至 `worker/executor.py` 的 `SkillTaskExecutor`。该用例用本地业务数据服务核对脚本输出、附件和重新执行时的冻结参数。查询平台任务记录不参与这份报告的生成。
+
+**智能计划的只读工具。** Worker `application/agentic/run.py` 为定时智能执行注入 `DbTaskQuery`，`tools.py` 按冻结权限注册 `list_tasks(limit)` 和 `get_task(task_id)`。前者按创建时间取最近若干条，后者仅查指定编号。`task_query.py` 只读同租户、同创建者、同 Agent 的未删除执行摘要，包含多种触发类型，没有日期或定时触发过滤。当前两项权限合并的缺陷另见 07。
+
+Worker `api/tasks.py` 的 HTTP 列表已有 `start_time/end_time/trigger_type`，时间条件按 `TaskExecution.create_time` 过滤。聊天工具只声明 `status/page`，智能计划直接调用 `DbTaskQuery`。两端模型均未获得 HTTP 的全部筛选参数。另有 `application/agentic/scheduled_turn.py` 读取本计划的 `last_result_json` 并渲染日期变量，供对比上次结果使用。日期出现在提示中不会自动给列表查询加上日期条件。
+
+`tests/agent_worker/test_scheduled_agent_turn_e2e.py` 中「每天 9 点汇总昨天的定时任务执行，按失败原因分类」是另一份 `AGENT_TURN` 测试指令，仅用于核对工具链。`_agent_body` 允许时间与列表工具，脚本模型只发起一次 `list_tasks(limit=5)`。断言检查一条预置任务的编号和摘要可读，后续记录的是 `no_change`。这能验证时间模板、工具调用及策略，不能证明查全昨天、自动统计或实际用户需求。即使统计同范围所有历史，也得不到昨天的定时执行数。
+
+以下成本只针对智能计划调用 `list_tasks`，与定时执行固定 Skill 生成报告的成本无关。
+
+2026-12-25，本地 dev 只读事务，现有索引，选同租户、创建者、Agent 下未软删的 2,385 条任务。查询按 `create_time DESC, id ASC` 取最近 10 条，绑定相同参数，分别以 `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON)` 交替正反顺序各两轮。表中列出剔除首轮后重复观察到的执行阶段共享缓冲区命中块次数，非不同物理块数量。各方案实际返回行数均为 10。
+
+| 只读方案 | 共享缓冲区命中 | 观察 |
+|---|---:|---|
+| Worker 当前全列限页 | 29 | 不返回总数 |
+| 仅取摘要所需列，包含用于提取摘要的结果列 | 29 | 未减少本次访问块。仍需测大字段传输、解码及完整操作 |
+| 限页和同谓词精确计数在同一语句，计数左连页以支持空页 | 321 | 保留准确总数仍需遍历匹配范围 |
+| 先取一页加一条窄键，满页条件计数，再取摘要 | 352 | 在此大范围首页重复取键及回表更贵 |
+| 对摘要列用窗口计数再限页 | 1,536 | 同为一条 SQL，首页读取成本显著增加，空页也不能直接给出总数 |
+
+这些执行均无共享块物理读入和临时块读写。该样本说明缓存访问量的差异，不证明实际磁盘读写下降或端到端性能达标。原需求仅要求状态筛选和稳定翻页，未采用逐页计数或新增 `require_total` 开关。聊天及管理接口继续返回原有精确总数。
+
+### 本轮验证边界
+
+定时分派另做了内存核验。直接调用 `tests/agent_worker/test_schedule_intent_golden.py` 的日报、智能计划、提醒三个测试函数和 `tests/agent_worker/test_scheduled_v2_executors.py` 的分派测试函数，均通过。用 `parse_schedule_payload` 和 `derive_schedule_mode` 核对两份执行测试的输入，固定日报为 `SKILL_PLAN → SKILL`，平台查询样例为 `AGENT_TURN → AGENTIC`。核验期间禁用网络连接，没有启动真实 Skill、数据库或渠道，不计入下方 pytest 数量。
+
+三组现有回归合计 **515 项通过**。另单独复跑 `tests/agent_worker/test_schedule_tool_policy.py` 的 4 项均通过，已包含在第一组中，不重复累计。使用 `.venv/bin/python -m pytest -q --disable-warnings -rs` 加下列文件。通过代表现状可复现，部分断言明确锁定待改行为。测试未覆盖上述所有缺口。
+
+<details>
+<summary>定向回归文件，第一组 270 项，第二组 173 项，第三组 72 项</summary>
+
+```text
+tests/architecture/test_agent_tools_boundaries.py
+tests/agent_core/test_shared_attachment_tools.py
+tests/agent_core/test_skill_context_window.py
+tests/agent_runtime/test_time_tools.py
+tests/agent_runtime/test_schedule_authoring_compiler.py
+tests/agent_runtime/test_skill_tools.py
+tests/agent_runtime/test_task_pending_human_answer.py
+tests/agent_worker/test_agentic_tool_capabilities.py
+tests/agent_worker/test_workspace_assembly.py
+tests/agent_worker/test_schedule_tool_policy.py
+tests/agent_worker/test_agentic_output_listing.py
+tests/agent_worker/test_schedule_channel_admission.py
+tests/agent_worker/test_scheduled_v2_delivery.py
+tests/agent_worker/test_scheduled_agent_turn.py
+tests/agent_worker/test_delivery_messages.py
+tests/agent_worker/test_task_message_outbox.py
+tests/agent_worker/test_scheduled_v2_read_api.py
+tests/message_delivery/test_summary.py
+
+tests/agent_core/test_prompt_unattended_contract.py
+tests/agent_runtime/test_export_tools.py
+tests/agent_runtime/test_export_skill_package.py
+tests/agent_worker/test_schedule_intent_golden.py
+tests/agent_worker/test_agentic_skill_package.py
+tests/agent_worker/test_agentic_skill_argv.py
+tests/agent_worker/test_scheduled_v2_async_resume.py
+tests/agent_worker/test_schedule_read_part_status.py
+tests/gateway/test_scheduled_v2_task_center.py
+tests/frontend/test_scheduled_v2_task_center_ui.py
+tests/frontend/test_scheduled_v2_history_artifacts_ui.py
+tests/message_delivery/test_receipts.py
+
+tests/agent_worker/test_async_task_center_read.py
+tests/agent_worker/test_task_queries.py
+tests/agent_runtime/test_task_handoff.py
+tests/frontend/test_scheduled_v2_console_ui.py
+tests/frontend/test_async_skill_background_task_center_ui.py
+```
+
+</details>
+
+未核实生产计划、旧提示和待恢复执行的实际数量。本地已核对所选入口的数据库语句次数及定时列表候选查询的缓存访问量，未做镜像、同负载性能、真实企微或浏览器验收。相邻需求中的人工跳过记录不能当作本需求通过。`worker/harness-worker#RULE-003` 已区分外发意图、受理和送达，撤销旧版需要修订「唯一状态源」的建议。
+
+---
+
+## 历史评审原文
+
+> 以下为 2026-12-12 的原始记录，含当时的测试数字及已过时的投递路径。当前实施范围以本轮复核及[现行 PRD](agent-tools-package.prd.md)为准。
+
+<details>
+<summary>展开历史评审（932223bc）</summary>
+
 2026-12-12 · 评审建议 · 对照 main 的 `932223bc`，原文提交 `c746d967`
 
 [PRD](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [原始基线](agent-tools-package.baseline.md)
+
+> 范围承接（2026-12-23）：附件读取工具（`read_attachment`/`view_image`）部分已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接；本文其余内容仍作为本需求复核记录。
 
 **本期统一优化明确改善体验的部分。** 可能影响后续执行、交付或已有用法的部分按 [PRD 体验清单](agent-tools-package.prd.md#体验优化与单独对齐) 逐项对齐。
 
@@ -106,3 +303,5 @@ Runtime `application/schedule_authoring.py::_platform_tool_entry` 允许独立�
 - PostgreSQL 和 Redis 启动后，使用项目的隔离数据库与 Redis 测试夹具，13 个测试文件共 132 项通过。包含此前单跑的 5 项，覆盖 Worker 工具策略、定时回合、产物清单、消息发件箱、投递与企微路由、查询、表结构一致性、后台问答及竞态、Runtime 回答与聊天挂起。验证的是现有行为。
 - 规范复核时单独执行 `test_agent_tools_boundaries.py`、`test_time_tools.py` 和 `test_schedule_tool_policy.py`，16 项通过，验证当前实现的依赖边界、时间工具和定时工具策略。
 - 本轮没有验证其他环境的存量、真实企微、浏览器或性能基准。应用代码和已接受规范未改动。
+
+</details>

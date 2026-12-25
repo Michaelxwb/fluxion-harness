@@ -246,12 +246,21 @@ async def test_e06_cancel_lifecycle_across_states(
 class _MemoryHints:
     def __init__(self) -> None:
         self.marked: set[uuid.UUID] = set()
+        self.hit_at: float | None = None
 
     async def mark(self, task_id: uuid.UUID) -> None:
         self.marked.add(task_id)
 
     async def is_marked(self, task_id: uuid.UUID) -> bool:
         return task_id in self.marked
+
+    async def is_marked_many(self, task_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+        hits = self.marked.intersection(task_ids)
+        if hits and self.hit_at is None:
+            # Return just after the previous per-task poll would have gone back to sleep.
+            await asyncio.sleep(0.05)
+            self.hit_at = asyncio.get_running_loop().time()
+        return hits
 
     async def aclose(self) -> None:
         return None
@@ -284,6 +293,8 @@ async def test_cancel_hint_stops_running_worker_before_next_heartbeat(
     assert task.id in hints.marked
 
     await asyncio.wait_for(running, timeout=5)
+    assert hints.hit_at is not None
+    assert asyncio.get_running_loop().time() - hints.hit_at < 0.5
     assert (await _row(tenant, task.id))["status"] == "CANCELLED"
     assert executor.finished is False
 
@@ -392,3 +403,28 @@ async def test_cancel_intent_survives_a_racing_claim(
     state = await _row(tenant, task.id)
     assert state["status"] == "RUNNING"
     assert state["cancel_requested"] is True, "库里必须留下取消标记"
+
+
+async def test_worker_redis_hint_many_uses_cluster_safe_mget_nonatomic() -> None:
+    from muad_agent_worker.infrastructure.cancel_hint import RedisCancelHintStore
+
+    class _ClusterStyleRedis:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def mget_nonatomic(self, keys: list[str]) -> list[object]:
+            self.calls.append(keys)
+            return [b"1" if key.endswith(str(gone)) else None for key in keys]
+
+        async def mget(self, keys: list[str]) -> list[object]:
+            raise AssertionError("cluster client must use mget_nonatomic")
+
+        async def aclose(self) -> None:
+            return None
+
+    gone, live = uuid.uuid4(), uuid.uuid4()
+    client = _ClusterStyleRedis()
+    store = RedisCancelHintStore(client)  # type: ignore[arg-type]
+    hits = await store.is_marked_many([gone, live, gone])
+    assert hits == {gone}
+    assert len(client.calls) == 1 and len(client.calls[0]) == 2

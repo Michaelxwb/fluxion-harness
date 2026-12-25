@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -34,8 +35,11 @@ os.environ.setdefault("SANDBOX_MODE", "dev-unsafe")
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """This suite owns its databases (see tests/acceptance/datastores.py); skip the clone."""
 
+    # pytest 收集钩子收到整次调用的用例，混跑时普通测试仍需独立克隆库。
+    root = Path(__file__).resolve().parent
     for item in items:
-        item.add_marker(pytest.mark.own_datastore)
+        if item.path.is_relative_to(root):
+            item.add_marker(pytest.mark.own_datastore)
 
 
 @pytest.fixture(scope="session", autouse=True)

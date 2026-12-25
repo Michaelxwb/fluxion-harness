@@ -19,6 +19,7 @@ from muad_contracts import (
     ControlCommand,
     CreateTaskRequest,
     OperationErrorPhase,
+    OperationKind,
     OperationStatus,
     ResolvedSkill,
     RunStatus,
@@ -108,6 +109,7 @@ async def _capacity(session: AsyncSession, run: RunRecord, policy: AsyncToolPoli
         .where(
             ToolOperation.tenant_id == run.tenant_id,
             ToolOperation.run_id == run.id,
+            ToolOperation.operation_kind == OperationKind.TASK,
             ToolOperation.is_deleted.is_(False),
             ToolOperation.status.in_(ACTIVE_OPERATION_STATUSES),
         )
@@ -186,6 +188,7 @@ async def reserve_operation(
             "SKILL_INVOCATION_INVALID",
             exc.message,
             detail=exc.detail,
+            diagnostic=exc.diagnostic,
             retryable=exc.retryable,
         ) from exc
     argv = validate_skill_argv(argv)
@@ -291,7 +294,8 @@ async def cancel_operations(session: AsyncSession, run: RunRecord, *, now: datet
             OperationStatus.CANCELLED,
             now,
         )
-        await add_cancel_command(session, operation, now)
+        if operation.operation_kind != OperationKind.LOCAL_SKILL:
+            await add_cancel_command(session, operation, now)
 
 
 async def add_cancel_command(session: AsyncSession, operation: ToolOperation, now: datetime) -> None:

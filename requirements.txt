@@ -51,7 +51,9 @@ charset-normalizer==3.5.2
 click==8.5.0
     # via uvicorn
 croniter==2.0.7
-    # via muad-agent-worker
+    # via
+    #   muad-agent-worker
+    #   muad-contracts
 cryptography==50.0.1
     # via wecom-aibot-python-sdk
 et-xmlfile==2.0.0
@@ -118,11 +120,10 @@ multidict==6.8.0
     #   aiohttp
     #   yarl
 openpyxl==3.1.5
-    # via muad-agent-runtime
+    # via muad-agent-tools
 pillow==12.3.0
     # via
-    #   muad-agent-runtime
-    #   muad-agent-worker
+    #   muad-agent-core
     #   python-pptx
 propcache==0.5.4
     # via
@@ -156,13 +157,13 @@ pyee==14.0.0
 pymysql==1.2.4
     # via fluxion-harness
 pypdf==6.19.0
-    # via muad-agent-runtime
+    # via muad-agent-tools
 python-dateutil==4.0.0
     # via
     #   croniter
     #   holidays
 python-docx==1.2.0
-    # via muad-agent-runtime
+    # via muad-agent-tools
 python-dotenv==1.2.3
     # via
     #   pydantic-settings
@@ -170,7 +171,7 @@ python-dotenv==1.2.3
 python-multipart==0.0.32
     # via muad-console-platform
 python-pptx==1.0.2
-    # via muad-agent-runtime
+    # via muad-agent-tools
 pytz==2026.3.post1
     # via croniter
 pyyaml==6.0.3

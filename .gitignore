@@ -13,6 +13,8 @@ dist/
 .idea/
 .vscode/
 .DS_Store
+.archify/
+.skill-output
 
 # code-flow runtime state (local only)
 .code-flow/process/

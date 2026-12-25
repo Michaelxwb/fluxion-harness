@@ -49,6 +49,7 @@ from .spec import (
 )
 from .workspace import (
     WORKSPACE_DATA_MOUNT,
+    WORKSPACE_DRAFT_ENTRIES,
     WORKSPACE_MOUNT,
     WORKSPACE_STATE_ACTIVE,
     WorkspaceDeleting,
@@ -86,6 +87,7 @@ __all__ = [
     "SANDBOX_TMPFS_BYTES",
     "TERMINATE_GRACE_SEC",
     "WORKSPACE_DATA_MOUNT",
+    "WORKSPACE_DRAFT_ENTRIES",
     "WORKSPACE_MOUNT",
     "WORKSPACE_STATE_ACTIVE",
     "BwrapProbe",

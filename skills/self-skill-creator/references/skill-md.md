@@ -4,7 +4,7 @@ SKILL.md 是 Skill 的入口，frontmatter 决定何时触发，body 决定怎�
 
 ## frontmatter（YAML）
 
-至少写 `name` 和 `description`；后台执行加 `execution: ASYNC`。**默认创建的 Skill 是可执行 Python Skill（`entrypoint: scripts/run.py`），必须写 `invocation_contract`**；只有用户明确要求纯指令 / MCP-only Skill 时才省略。示例是可执行 Skill 的最小形状，`properties` / `required` 要按真实入口替换：
+至少写 `name` 和 `description`；后台执行加 `execution: ASYNC`。**默认创建的 Skill 是可执行 Skill（默认入口 `scripts/run.py`，优先 Python），必须写 `invocation_contract`**；只有用户明确要求纯指令 / MCP-only Skill 时才省略。本地渲染、模板和浏览器交互可使用平台支持的 `.html/.css/.js/.mjs/.cjs`；平台登录态与网络/业务请求必须用 Python。示例是可执行 Skill 的最小形状，`properties` / `required` 要按真实入口替换：
 
 ```yaml
 ---

@@ -11,9 +11,10 @@ import asyncio
 import json
 import os
 import socket
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Any, cast
@@ -21,8 +22,9 @@ from typing import Any, cast
 import sqlalchemy as sa
 from muad_agent_core.adjudication.metrics import install_recorder as _install_adjudication_recorder
 from muad_api.context import context_scope
-from muad_common import SharedSettings
+from muad_common import SharedSettings, TickBatcher, TickEntry
 from muad_common.leader_election import LeaderElector
+from muad_common.tick_batcher import Renewal, RenewalBatch, drain_renewals, probe_cancel_hints
 from muad_contracts import (
     MAX_TOOL_RESULT_BYTES,
     HumanInteractionStatus,
@@ -85,9 +87,13 @@ from ..infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ..infrastructure.wakeup_hint import NullWakeupListener, WakeupListener
 from ..metrics import (
     MAINTENANCE_METRIC,
+    TASK_BATCH_ENTRIES_METRIC,
+    TASK_BATCH_OPS_METRIC,
+    TASK_BATCH_TICK_METRIC,
     TASK_LEASE_EXPIRED_METRIC,
     TASK_RECLAIM_METRIC,
     increment,
+    record_counter,
     record_loop_tick,
     record_outcome,
 )
@@ -349,6 +355,254 @@ _RENEW_LEASE = text("""
 """)
 
 
+#: FEAT-19：Worker 心跳批量节拍/分块（不新增平台配置）。
+TASK_HEARTBEAT_TICK_INTERVAL_SEC = 0.25
+TASK_RENEW_BATCH_SIZE = 64
+TASK_RENEW_TICK_BUDGET_SEC = 1.0
+TASK_CANCEL_HINT_TIMEOUT_SEC = 0.2
+TASK_RENEW_QUERY_TIMEOUT_SEC = 1.0
+TASK_RENEW_FALLBACK_CONCURRENCY = 8
+TASK_RENEW_FALLBACK_RESERVE_SEC = 0.25
+
+
+@dataclass(slots=True)
+class _TaskBatchEntry:
+    task_id: uuid.UUID
+    lease_epoch: int
+    hint_store: CancelHintStore
+    hint: asyncio.Event = field(default_factory=asyncio.Event)
+    last_hint_at: float = 0.0
+
+
+@dataclass(slots=True)
+class _TaskLease:
+    task_id: uuid.UUID
+    lease_epoch: int
+    fallback: Callable[[], Awaitable[LeaseRenewal]]
+
+
+type _TaskRenewRequest = Renewal[_TaskLease, LeaseRenewal]
+
+
+_TASK_RENEW_BATCH_SQL = text(
+    """
+    WITH requested AS (
+        SELECT (item ->> 'task_id')::uuid AS task_id,
+               (item ->> 'lease_epoch')::bigint AS lease_epoch,
+               (item ->> 'lease_sec')::double precision AS lease_sec
+        FROM jsonb_array_elements(CAST(:payload AS jsonb)) AS item
+    ), locked AS MATERIALIZED (
+        SELECT task.id, task.tenant_id, task.lease_epoch, task.lease_owner,
+               task.lease_until, task.deadline_at, task.cancel_requested,
+               req.lease_epoch AS expected_epoch, req.lease_sec
+        FROM requested req
+        JOIN task.task_execution task ON task.id = req.task_id
+        WHERE task.status = 'RUNNING'
+          AND NOT task.is_deleted
+          AND task.lease_owner = :owner
+          AND task.lease_epoch = req.lease_epoch
+        ORDER BY task.tenant_id, task.id
+        FOR UPDATE OF task
+    ), renewed AS (
+        UPDATE task.task_execution AS task
+        SET heartbeat_at = clock_timestamp(),
+            lease_until = clock_timestamp() + make_interval(secs => l.lease_sec),
+            update_time = clock_timestamp()
+        FROM locked l
+        WHERE task.id = l.id
+          AND l.lease_until > clock_timestamp()
+          AND l.deadline_at > clock_timestamp()
+        RETURNING task.id
+    )
+    SELECT l.id AS task_id, l.expected_epoch AS lease_epoch,
+           (rn.id IS NOT NULL) AS owned,
+           l.cancel_requested AS cancel_requested,
+           (l.deadline_at <= clock_timestamp()) AS expired
+    FROM locked l
+    LEFT JOIN renewed rn ON rn.id = l.id
+    ORDER BY l.tenant_id, l.id
+    """
+)
+
+
+async def renew_tasks_batch(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    owner: str,
+    requests: Sequence[tuple[uuid.UUID, int, float]],
+) -> dict[tuple[uuid.UUID, int], LeaseRenewal]:
+    """Renew active task leases in one deterministic-order statement (PG clock)."""
+    if not requests:
+        return {}
+    payload = json.dumps(
+        [
+            {"task_id": str(task_id), "lease_epoch": epoch, "lease_sec": lease_sec}
+            for task_id, epoch, lease_sec in requests
+        ]
+    )
+    async with session_factory.begin() as session:
+        rows = (
+            await session.execute(
+                _TASK_RENEW_BATCH_SQL,
+                {"owner": owner, "payload": payload},
+            )
+        ).all()
+    results: dict[tuple[uuid.UUID, int], LeaseRenewal] = {
+        (task_id, epoch): LeaseRenewal(
+            owned=False, cancel_requested=False, expired=False
+        )
+        for task_id, epoch, _lease_sec in requests
+    }
+    for row in rows:
+        key = (row.task_id, int(row.lease_epoch))
+        if key in results:
+            results[key] = LeaseRenewal(
+                owned=bool(row.owned),
+                cancel_requested=bool(row.cancel_requested),
+                expired=bool(row.expired),
+            )
+    return results
+
+
+class TaskHeartbeatBatcher:
+    """Worker process-local heartbeat batch: Redis hint MGET + chunked PG lease renewal."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        owner: str,
+        *,
+        hint_interval_sec: float | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._hint_interval_sec = hint_interval_sec or TASK_HEARTBEAT_TICK_INTERVAL_SEC
+        self._owner = owner
+        self._pending_renewals: list[_TaskRenewRequest] = []
+        self._batcher: TickBatcher[_TaskBatchEntry] = TickBatcher(
+            interval_sec=TASK_HEARTBEAT_TICK_INTERVAL_SEC,
+            tick=self._on_tick,
+            name="worker-task-heartbeat",
+        )
+        self.redis_operations = 0
+        self.pg_operations = 0
+        self._closed = False
+
+    def register(
+        self,
+        task_id: uuid.UUID,
+        lease_epoch: int,
+        hint_store: CancelHintStore,
+    ) -> asyncio.Event:
+        entry = _TaskBatchEntry(
+            task_id=task_id, lease_epoch=lease_epoch, hint_store=hint_store
+        )
+        self._batcher.register(task_id, entry)
+        return entry.hint
+
+    def unregister(self, task_id: uuid.UUID) -> None:
+        self._batcher.unregister(task_id)
+
+    async def renew(
+        self,
+        task_id: uuid.UUID,
+        *,
+        lease_epoch: int,
+        lease_sec: float,
+        fallback: Callable[[], Awaitable[LeaseRenewal]],
+        deadline: float | None = None,
+    ) -> LeaseRenewal:
+        if self._closed:
+            raise RuntimeError("task heartbeat batcher is closed")
+        future: asyncio.Future[LeaseRenewal] = asyncio.get_running_loop().create_future()
+        async with asyncio.timeout_at(deadline):
+            if deadline is not None and deadline <= asyncio.get_running_loop().time():
+                raise TimeoutError("renewal deadline expired")
+            self._pending_renewals.append(
+                Renewal(
+                    identity=_TaskLease(task_id, lease_epoch, fallback),
+                    lease_sec=lease_sec,
+                    future=future,
+                    deadline=deadline,
+                )
+            )
+            self._batcher.wake()
+            return await future
+
+    async def _on_tick(self, entries: tuple[TickEntry[_TaskBatchEntry], ...]) -> None:
+        now = time.monotonic()
+        due = [
+            entry.value for entry in entries
+            if self._batcher.get(entry.key) is entry
+            and (entry.value.last_hint_at == 0.0 or now - entry.value.last_hint_at >= self._hint_interval_sec)
+        ]
+        if due:
+            await self._tick_hints(due, now)
+        await self._tick_renewals()
+
+    async def _tick_hints(self, active: list[_TaskBatchEntry], started_at: float) -> None:
+        for item in active:
+            item.last_hint_at = started_at
+        hits, redis_ops, failed = await probe_cancel_hints(
+            ((item.hint_store, item.task_id) for item in active
+             if not isinstance(item.hint_store, NullCancelHintStore)),
+            lambda store, ids: store.is_marked_many(ids),
+            timeout=TASK_CANCEL_HINT_TIMEOUT_SEC,
+            failure_log="task_cancel_hint_batch_failed",
+        )
+        for item in active:
+            if item.task_id in hits:
+                item.hint.set()
+        if redis_ops:
+            self.redis_operations += redis_ops
+            record_counter(TASK_BATCH_OPS_METRIC, redis_ops, {"mode": "cancel_hint", "kind": "redis"})
+        record_counter(TASK_BATCH_ENTRIES_METRIC, len(active), {"mode": "cancel_hint"})
+        record_counter(
+            TASK_BATCH_TICK_METRIC,
+            1,
+            {"mode": "cancel_hint", "status": "failed" if failed else "ok"},
+        )
+
+    async def _tick_renewals(self) -> None:
+        if self._pending_renewals:
+            await drain_renewals(
+                self._pending_renewals, TASK_RENEW_BATCH_SIZE, TASK_RENEW_TICK_BUDGET_SEC,
+                self._renew_chunk, self._batcher.wake,
+            )
+
+    async def _renew_chunk(self, chunk: list[_TaskRenewRequest]) -> None:
+        async def batch(items: list[_TaskRenewRequest]) -> dict[tuple[uuid.UUID, int], LeaseRenewal]:
+            return await renew_tasks_batch(
+                self._session_factory, owner=self._owner,
+                requests=[(r.identity.task_id, r.identity.lease_epoch, r.lease_sec) for r in items],
+            )
+
+        policy = RenewalBatch(
+            key=lambda r: (r.identity.task_id, r.identity.lease_epoch),
+            batch=batch,
+            single=lambda r: r.identity.fallback(),
+            missing=LeaseRenewal(owned=False, cancel_requested=False, expired=False),
+            budget=TASK_RENEW_TICK_BUDGET_SEC,
+            query_timeout=TASK_RENEW_QUERY_TIMEOUT_SEC,
+            reserve=TASK_RENEW_FALLBACK_RESERVE_SEC,
+            concurrency=TASK_RENEW_FALLBACK_CONCURRENCY,
+        )
+        operations, count, ok = await policy.run(chunk, self._pending_renewals)
+        self.pg_operations += operations
+        record_counter(TASK_BATCH_OPS_METRIC, operations, {"mode": "renew", "kind": "pg"})
+        record_counter(TASK_BATCH_ENTRIES_METRIC, count, {"mode": "renew"})
+        record_counter(
+            TASK_BATCH_TICK_METRIC, 1, {"mode": "renew", "status": "ok" if ok else "failed"},
+        )
+
+    async def aclose(self) -> None:
+        self._closed = True
+        for request in self._pending_renewals:
+            if not request.future.done():
+                request.future.cancel()
+        self._pending_renewals.clear()
+        await self._batcher.aclose()
+
+
 class WorkerLoop:
     def __init__(
         self,
@@ -379,6 +633,10 @@ class WorkerLoop:
         self._cancel_hints: CancelHintStore = cancel_hints or NullCancelHintStore()
         self._wakeup: WakeupListener = wakeup or NullWakeupListener()
         self._settings_client: PlatformSettingsClient = settings_client or NullPlatformSettingsClient()
+        self._heartbeat_batcher = TaskHeartbeatBatcher(
+            self._session_factory, self._instance_id,
+            hint_interval_sec=self._settings.task_cancel_check_sec,
+        )
         #: Task-owned 结果收件箱的只读面：等待前的 ready-check 与周期补扫共用（可缺席）。
         self._operations = operations
         self._async_sweeper = (
@@ -582,7 +840,10 @@ class WorkerLoop:
 
     async def aclose(self) -> None:
         """停止任务池：取消全部本地片段并等待收尾（超时显式失败，不静默）。"""
-        await self._slots.close()
+        try:
+            await self._slots.close()
+        finally:
+            await self._heartbeat_batcher.aclose()
 
     async def _supervise_task(self, task: TaskExecution, *, now: datetime | None) -> None:
         """单个槽的完整生命周期：执行与心跳共同监督，收尾只写本任务的结论。
@@ -1460,50 +1721,56 @@ class WorkerLoop:
         命中就立即读 PG 确认。一旦用户已请求取消、租约已不属于本实例（被回收/已终态），或
         执行跨过了绝对期限，立即叫停本地执行——这就是「检查点停止」。
         """
-        step = max(1, min(self._settings.task_cancel_check_sec, self._settings.task_heartbeat_sec))
-        elapsed = 0
-        while True:
-            await asyncio.sleep(step)
-            elapsed += step
-            hinted = await self._cancel_hints.is_marked(task_id)
-            if not hinted and elapsed < self._settings.task_heartbeat_sec:
-                continue
-            elapsed = 0
-            renewal = await self._renew_with_retry(task_id, lease_epoch=lease_epoch)
-            if renewal is None:
-                # 有界重试也没拿到续租结论：**退出本任务**（异常交给 run_once 的监督者），
-                # 让「执行器脱离租约监控」这件事不可能发生。
-                raise TaskExecutionError(
-                    HEARTBEAT_LOST_CODE, "lease renewal failed and could not be confirmed"
+        batcher = self._heartbeat_batcher
+        hint = batcher.register(task_id, lease_epoch, self._cancel_hints)
+        try:
+            while True:
+                try:
+                    async with asyncio.timeout(self._settings.task_heartbeat_sec):
+                        await hint.wait()
+                except TimeoutError:
+                    pass  # Regular heartbeat confirms the lease even if Redis is unavailable.
+                hint.clear()
+                renewal = await self._renew_with_retry_batch(
+                    task_id,
+                    lease_epoch=lease_epoch,
+                    batcher=batcher,
                 )
-            if execution is None:
-                continue
-            if renewal.cancel_requested:
-                if cancelled is not None:
-                    cancelled.set()
-                execution.cancel()
-                return
-            if renewal.expired:
-                if expired is not None:
-                    expired.set()
-                execution.cancel()
-                return
-            if not renewal.owned:
-                if cancelled is not None:
-                    cancelled.set()
-                execution.cancel()
-                return
+                if renewal is None:
+                    # 有界重试也没拿到续租结论：**退出本任务**（异常交给 run_once 的监督者），
+                    # 让「执行器脱离租约监控」这件事不可能发生。
+                    raise TaskExecutionError(
+                        HEARTBEAT_LOST_CODE, "lease renewal failed and could not be confirmed"
+                    )
+                if execution is None:
+                    continue
+                if renewal.cancel_requested or renewal.expired or not renewal.owned:
+                    reason = expired if renewal.expired and not renewal.cancel_requested else cancelled
+                    if reason is not None:
+                        reason.set()
+                    execution.cancel()
+                    return
+        finally:
+            batcher.unregister(task_id)
 
-    async def _renew_with_retry(self, task_id: uuid.UUID, *, lease_epoch: int) -> LeaseRenewal | None:
-        """续租的有界重试：瞬时 DB 抖动不该杀掉一个跑了五分钟的 Skill。
-
-        重试耗尽仍无结论时返回 None（调用方退出心跳）；`owned=False` 是**确定的**失约，
-        不重试——那时租约已经不在我们手上，重试只会掩盖事实。
-        """
+    async def _renew_with_retry_batch(
+        self,
+        task_id: uuid.UUID,
+        *,
+        lease_epoch: int,
+        batcher: TaskHeartbeatBatcher,
+    ) -> LeaseRenewal | None:
         for attempt in range(HEARTBEAT_RENEW_ATTEMPTS):
             try:
-                return await self._renew_lease(task_id, lease_epoch=lease_epoch)
-            except Exception:
+                deadline = asyncio.get_running_loop().time() + TASK_RENEW_TICK_BUDGET_SEC
+                return await batcher.renew(
+                    task_id,
+                    lease_epoch=lease_epoch,
+                    lease_sec=float(self._settings.task_lease_sec),
+                    fallback=lambda: self._renew_lease(task_id, lease_epoch=lease_epoch),
+                    deadline=deadline,
+                )
+            except Exception:  # noqa: BLE001 - bounded retry matches single-task heartbeat
                 logger.warning(
                     "worker_heartbeat_renew_failed",
                     extra={"instance_id": self._instance_id, "attempt": attempt + 1},

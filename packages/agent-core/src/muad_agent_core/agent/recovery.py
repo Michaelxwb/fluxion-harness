@@ -110,7 +110,7 @@ class CompletedFact:
     error_message: str = ""
     retryable: bool = False
     exit_code: int | None = None
-    review_progress: tuple[str, int, int] | None = None
+    review_progress: tuple[str, int, int, int, str] | None = None
     artifacts: tuple[Mapping[str, Any], ...] = ()
     follow_ups: tuple[Mapping[str, Any], ...] = ()
     agent_disposition: str = "CONTINUE"
@@ -390,12 +390,12 @@ def history_messages(fold: RecoveryFold, *, async_tools: Collection[str] = ()) -
                 )
             )
             if call.completed is not None:
-                follow_ups.extend(_follow_up_messages(call.completed.follow_ups))
+                follow_ups.extend(follow_up_messages(call.completed.follow_ups))
         messages.extend(follow_ups)
     return tuple(messages)
 
 
-def _follow_up_messages(
+def follow_up_messages(
     follow_ups: Sequence[Mapping[str, Any]],
 ) -> tuple[ModelMessage, ...]:
     """Follow-up 只恢复引用，不伪造图片字节；artifact ID 必须保留。"""
@@ -470,11 +470,25 @@ def prepared_fact(call_id: str, payload: Mapping[str, Any]) -> PreparedFact:
     )
 
 
-def _progress_fact(value: object) -> tuple[str, int, int] | None:
-    if isinstance(value, list | tuple) and len(value) == 3:
+def _progress_fact(value: object) -> tuple[str, int, int, int, str] | None:
+    if not isinstance(value, list | tuple):
+        return None
+    if len(value) == 3:
         draft, revision, errors = value
         if isinstance(draft, str) and type(revision) is int and type(errors) is int:
-            return draft, revision, errors
+            # Old events have no findings digest; leave it empty so restore never false-stops.
+            return draft, revision, errors, 0, ""
+        return None
+    if len(value) == 5:
+        draft, revision, errors, warnings, digest = value
+        if (
+            isinstance(draft, str)
+            and type(revision) is int
+            and type(errors) is int
+            and type(warnings) is int
+            and isinstance(digest, str)
+        ):
+            return draft, revision, errors, warnings, digest
     return None
 
 

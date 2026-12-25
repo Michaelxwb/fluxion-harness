@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -305,6 +306,85 @@ async def test_b216_reads_expose_only_configured_and_accept_group_less_keys(
     standalone = await client.post(URL, json=standalone_body, headers=_h(ctx))
     assert standalone.status_code == 200, standalone.text
     assert standalone.json()["data"]["quota_group_id"] is None
+
+
+async def test_admin_edit_read_echoes_secret_only_with_include_secret(
+    client: AsyncClient,
+    builder_client: AsyncClient,
+    credential_tenant: ApiContext,
+) -> None:
+    ctx = credential_tenant
+    created = await _create(client, ctx, key=f"cred-echo-{uuid.uuid4().hex[:8]}")
+    assert "api_key" not in created
+
+    default = await client.get(f"{URL}/{created['id']}", headers=_h(ctx))
+    assert default.status_code == 200
+    assert "api_key" not in default.json()["data"]
+    assert SECRET_ONE not in default.text
+
+    edited = await client.get(
+        f"{URL}/{created['id']}",
+        params={"include_secret": "true"},
+        headers=_h(ctx),
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["data"]["api_key"] == SECRET_ONE
+    assert edited.headers.get("cache-control") == "no-store"
+    assert set(edited.json()["data"]) == READ_FIELDS | {"api_key"}
+
+    denied = await builder_client.get(
+        f"{URL}/{created['id']}",
+        params={"include_secret": "true"},
+        headers=_h(ctx),
+    )
+    assert denied.status_code == 403
+    assert SECRET_ONE not in denied.text
+
+    listing = await client.get(URL, params={"page_size": 100}, headers=_h(ctx))
+    assert SECRET_ONE not in listing.text
+
+
+async def test_admin_edit_read_denies_anonymous_and_never_logs_or_audits_secret(
+    client: AsyncClient,
+    credential_tenant: ApiContext,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ctx = credential_tenant
+    with caplog.at_level(logging.DEBUG):
+        created = await _create(client, ctx, key=f"cred-canary-{uuid.uuid4().hex[:8]}")
+        default = await client.get(f"{URL}/{created['id']}", headers=_h(ctx))
+        assert default.status_code == 200
+        edited = await client.get(
+            f"{URL}/{created['id']}",
+            params={"include_secret": "true"},
+            headers=_h(ctx),
+        )
+        assert edited.status_code == 200
+        assert edited.json()["data"]["api_key"] == SECRET_ONE
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as anonymous:
+            denied = await anonymous.get(
+                f"{URL}/{created['id']}",
+                params={"include_secret": "true"},
+                headers=_h(ctx),
+            )
+        assert denied.status_code == 401
+        assert SECRET_ONE not in denied.text
+    assert SECRET_ONE not in caplog.text
+    factory = get_session_factory()
+    async with factory() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT before_json, after_json FROM control.config_audit_log "
+                    "WHERE tenant_id = :tenant_id"
+                ),
+                {"tenant_id": ctx.tenant_id},
+            )
+        ).all()
+    assert rows
+    assert SECRET_ONE not in json.dumps([list(row) for row in rows], default=str)
 
 
 async def test_b216_create_conflicts_and_referenced_delete_are_explicit(

@@ -19,6 +19,7 @@ from typing import Final, Literal
 
 from fastapi import FastAPI
 from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
+from muad_agent_core.model.model_images import ModelImageOutcome
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 from muad_logging import get_logger
 
@@ -44,6 +45,12 @@ DELIVERY_ARTIFACT_GONE_METRIC: Final = "delivery_artifact_gone_total"
 MESSAGE_OUTBOX_SETTINGS_FAILURES_METRIC: Final = "message_outbox_settings_failures_total"
 #: Skill 沙箱执行结局：与 Runtime 同口径（source/status），Worker 侧单独目录可见。
 SKILL_EXECUTION_METRIC: Final = "skill_execution_total"
+#: Skill READY 缓存准备预编译结局（status=PRECOMPILED/DEGRADED/SKIPPED）。
+SKILL_PRECOMPILE_METRIC: Final = "skill_precompile_total"
+#: FEAT-19 进程级批量心跳：tick 结局 / 处理条目数 / 存储操作次数（mode/status/kind 均封闭）。
+TASK_BATCH_TICK_METRIC: Final = "task_batch_tick_total"
+TASK_BATCH_ENTRIES_METRIC: Final = "task_batch_entries_total"
+TASK_BATCH_OPS_METRIC: Final = "task_batch_ops_total"
 SANDBOX_OUTPUT_LIMIT_METRIC: Final = "sandbox_output_limit_total"
 #: 输出根链被 symlink/越界拒绝：不登记 artifact，但必须可见。
 SKILL_OUTPUT_PATH_INVALID_METRIC: Final = "skill_output_path_invalid_total"
@@ -193,11 +200,22 @@ RetentionKind = Literal[
     "drafts_deleted",
     "draft_submissions_detached",
 ]
+OUTPUT_REGISTRATION_LATENCY_SECONDS: Final = "output_registration_latency_seconds"
 _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
     (
         SCHEDULE_ADMISSION_DURATION_SECONDS,
         (),
         "Schedule fire admission duration in seconds (cumulative buckets)",
+    ),
+    (
+        OUTPUT_REGISTRATION_LATENCY_SECONDS,
+        ("stage",),
+        "Output registration latency split by stage",
+    ),
+    (
+        "document_parse_seconds",
+        ("stage",),
+        "Document extraction queue and parse duration split by stage",
     ),
 )
 _LATENCY_CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = tuple(
@@ -215,6 +233,12 @@ TASK_HUMAN_TIMEOUT_METRIC: Final = "task_human_timeout_total"
 TASK_SNAPSHOT_BYTES_METRIC: Final = "task_snapshot_bytes"
 #: ASYNC Skill operation 提交结局（counter，label `status`：SUBMITTED/SUBMIT_FAILED）。
 TASK_ASYNC_OPERATION_METRIC: Final = "task_async_operation_total"
+OUTPUT_REGISTRATION_METRIC: Final = "output_registration_total"
+OUTPUT_REGISTRATION_BYTES_METRIC: Final = "output_registration_bytes_total"
+OUTPUT_HASH_BYTES_METRIC: Final = "output_hash_bytes_total"
+OUTPUT_LOGICAL_READ_BYTES_METRIC: Final = "output_logical_read_bytes_total"
+DOCUMENT_PARSE_METRIC: Final = "document_parse_total"
+DOCUMENT_PARSE_INFLIGHT_METRIC: Final = "document_parse_inflight"
 #: Web pull surface 的任务中心查询数（counter）：读取量，与投递无关。
 TASK_QUERY_ONLY_METRIC: Final = "task_query_only_total"
 #: 领取与 deadline 收尾的既有计数（此前只有裸名字、未进目录，`/metrics` 无流量时看不到）。
@@ -237,6 +261,7 @@ _loop_ticks: dict[str, float] = {}
 
 # 目录：(指标名, 类型, label 名, help)。安装时声明，使 `/metrics` 无流量时也暴露完整目录。
 CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
+    ("model_images_total", COUNTER, ("outcome",), "Model image processing by outcome"),
     ("runtime_result_dispatch_total", COUNTER, ("status",), "Durable result dispatch outcomes"),
     ("task_hint_degraded_total", COUNTER, ("status",), "Redis task hint degradations"),
     (TASKS_METRIC, COUNTER, ("type", "status"), "Task executions by task type and terminal status"),
@@ -447,6 +472,67 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         ("kind",),
         "Schedule history and draft retention counts by closed kind",
     ),
+    (
+        OUTPUT_REGISTRATION_METRIC,
+        COUNTER,
+        ("stage", "status"),
+        "Output registration stages by bounded stage and outcome",
+    ),
+    (
+        OUTPUT_REGISTRATION_BYTES_METRIC,
+        COUNTER,
+        ("stage",),
+        "Output registration bytes counted by stage (collect/stage/publish)",
+    ),
+    (
+        OUTPUT_HASH_BYTES_METRIC,
+        COUNTER,
+        ("stage",),
+        "Actual bytes hashed during output registration by stage",
+    ),
+    (
+        OUTPUT_LOGICAL_READ_BYTES_METRIC,
+        COUNTER,
+        ("stage",),
+        "Logical bytes read during output registration by stage",
+    ),
+    (
+        DOCUMENT_PARSE_METRIC,
+        COUNTER,
+        ("status",),
+        "Document extraction outcomes by closed status (SUCCESS/FAILED/CANCELLED)",
+    ),
+    ("document_parse_stuck", GAUGE, (), "Outstanding abandoned parser threads"),
+    (
+        DOCUMENT_PARSE_INFLIGHT_METRIC,
+        GAUGE,
+        (),
+        "Document extractions currently queued or running",
+    ),
+    (
+        SKILL_PRECOMPILE_METRIC,
+        COUNTER,
+        ("status",),
+        "Skill cache precompile outcomes by closed status (PRECOMPILED/DEGRADED/SKIPPED)",
+    ),
+    (
+        TASK_BATCH_TICK_METRIC,
+        COUNTER,
+        ("mode", "status"),
+        "Process tick batcher heartbeat outcomes by closed mode and status",
+    ),
+    (
+        TASK_BATCH_ENTRIES_METRIC,
+        COUNTER,
+        ("mode",),
+        "Entries processed by process tick batcher heartbeat mode",
+    ),
+    (
+        TASK_BATCH_OPS_METRIC,
+        COUNTER,
+        ("mode", "kind"),
+        "Storage operations issued by process tick batcher heartbeat mode and backend",
+    ),
 ) + _LATENCY_CATALOG
 
 
@@ -465,16 +551,16 @@ def value(name: str) -> int:
     return _counters[name]
 
 
+def record_model_images(outcome: ModelImageOutcome, count: int = 1) -> None:
+    record_counter("model_images_total", count, {"outcome": outcome})
+
+
 def record_counter(
-    name: str, amount: float = 1, labels: Mapping[str, str] | None = None
+    name: str, amount: float = 1.0, labels: Mapping[str, str] | None = None
 ) -> None:
-    """共享包指标 writer（供 `install_recorder` 注入，label 仅进 `/metrics` 注册表）。"""
-    if amount <= 0:
-        return
-    if labels:
-        inc_counter(name, int(amount), dict(labels))
-    else:
-        inc_counter(name, int(amount))
+    """累加一次带 label 的目录计数（非结局语义，如批量条目/操作次数）。"""
+    if amount > 0:
+        inc_counter(name, amount, labels)
 
 
 def record_outcome(name: str, status: str, labels: Mapping[str, str] | None = None) -> None:
@@ -545,6 +631,56 @@ def record_workspace_cleanup(status: WorkspaceCleanupStatus, amount: int = 1) ->
 def record_workspace_quota_rejected() -> None:
     """记一次配额拒绝：拒绝必须可见，不能静默截断/跳过。"""
     inc_counter(WORKSPACE_QUOTA_REJECTED_METRIC, 1)
+
+
+_document_parse_inflight = 0
+
+
+def record_document_parse(event: str, duration_ms: float, queue_ms: float) -> None:
+    """A09 shared extractor observer: bounded doc-parse queue/run/outcome metrics."""
+    global _document_parse_inflight
+    if event == "READ":
+        record_latency("document_parse_seconds", duration_ms / 1000, {"stage": "read"})
+        return
+    if event == "STUCK":
+        set_gauge("document_parse_stuck", duration_ms)
+        return
+    if event == "STARTED":
+        _document_parse_inflight += 1
+        set_gauge(DOCUMENT_PARSE_INFLIGHT_METRIC, _document_parse_inflight)
+        return
+    _document_parse_inflight = max(0, _document_parse_inflight - 1)
+    set_gauge(DOCUMENT_PARSE_INFLIGHT_METRIC, _document_parse_inflight)
+    status = event if event in {"SUCCESS", "FAILED", "CANCELLED"} else "FAILED"
+    record_outcome(DOCUMENT_PARSE_METRIC, status)
+    if status == "SUCCESS":
+        record_latency("document_parse_seconds", max(0.0, queue_ms) / 1000.0, {"stage": "queue"})
+        record_latency("document_parse_seconds", max(0.0, duration_ms) / 1000.0, {"stage": "run"})
+
+
+def record_output_registration(
+    stage: str,
+    status: str,
+    *,
+    amount: float = 0.0,
+    duration_seconds: float | None = None,
+    hash_bytes: float = 0.0,
+    logical_read_bytes: float = 0.0,
+) -> None:
+    """输出登记分段计数/字节/耗时（Worker 侧）。"""
+    inc_counter(OUTPUT_REGISTRATION_METRIC, 1, {"stage": stage, "status": status})
+    if amount:
+        inc_counter(OUTPUT_REGISTRATION_BYTES_METRIC, amount, {"stage": stage})
+    if hash_bytes:
+        inc_counter(OUTPUT_HASH_BYTES_METRIC, hash_bytes, {"stage": stage})
+    if logical_read_bytes:
+        inc_counter(
+            OUTPUT_LOGICAL_READ_BYTES_METRIC, logical_read_bytes, {"stage": stage}
+        )
+    if duration_seconds is not None:
+        record_latency(
+            OUTPUT_REGISTRATION_LATENCY_SECONDS, duration_seconds, {"stage": stage}
+        )
 
 
 def record_loop_tick(name: str, status: str) -> None:

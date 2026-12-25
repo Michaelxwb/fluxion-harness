@@ -57,7 +57,9 @@ def test_skill_import_modal_contract() -> None:
     assert "<Banner" in source and "formError" in source
     assert "skillImportErrorDetail" in source
     assert "errorTip: 'never'" in source
-    assert "SKILL_MD_MISSING" in source and "SECRET_DETECTED" in source
+    assert "SKILL_MD_MISSING" in source
+    assert "SECRET_DETECTED" not in source
+    assert "secretDetected" not in source
 
 
 def test_skill_list_has_delete_action_with_confirmation() -> None:
@@ -103,12 +105,13 @@ def test_skill_i18n_keys_bilingual() -> None:
         "skill.confirmDelete",
         "skill.import.error.skillMdMissing",
         "skill.import.error.fileTypeUnsupported",
-        "skill.import.error.secretDetected",
         "skill.import.error.manifestInvalid",
     ]
     for key in required:
         assert key in zh, f"zh-CN 缺 {key}"
         assert key in en, f"en-US 缺 {key}"
+    assert "skill.import.error.secretDetected" not in zh
+    assert "skill.import.error.secretDetected" not in en
     assert zh["skill.columns.agentCount"] == "使用 Agent 数"
     assert zh["skill.columns.userCount"] == "指定用户数"
 

@@ -160,3 +160,69 @@ async def test_pg_time_is_checked_after_waiting_for_identity_lock(run_source):
         statement = sa.text("SELECT current_fence FROM runtime.egress_execution WHERE id=:id")
         fence = await session.scalar(statement, {"id": scope.id})
         assert fence == 0
+
+
+async def test_run_source_lease_authorizes_active_local_skill_while_waiting_tool(run_source):
+    from datetime import UTC, datetime, timedelta
+
+    from muad_agent_runtime.infrastructure.models.async_tools import ToolOperation
+    from muad_contracts import CompletionMode, OperationKind, OperationStatus
+
+    sessions, authority, scope, claim = run_source
+    operation_id = uuid.uuid4()
+    lease_until = datetime.now(UTC) + timedelta(minutes=2)
+    async with sessions.begin() as session:
+        await session.execute(
+            sa.update(RunRecord)
+            .where(RunRecord.id == claim.source_id)
+            .values(status="WAITING_TOOL", lease_owner=None, lease_until=None)
+        )
+        session.add(
+            ToolOperation(
+                id=operation_id,
+                tenant_id=claim.tenant_id,
+                owner_type="RUN",
+                run_id=claim.source_id,
+                actor_user_id=uuid.uuid4(),
+                source_tool_call_id="call-local",
+                operation_kind=OperationKind.LOCAL_SKILL,
+                completion_mode=CompletionMode.JOIN,
+                status=OperationStatus.RUNNING,
+                execution_owner=claim.owner,
+                execution_epoch=claim.epoch,
+                execution_lease_until=lease_until,
+                task_snapshot_hash="sha256:" + "a" * 64,
+                submission_json={"source_run_epoch": claim.epoch},
+                input_hash="sha256:" + "b" * 64,
+            )
+        )
+    try:
+        bound = await authority.authorize(scope.id, claim, read_run_source_lease)
+        assert bound.grant.execution_id == str(scope.id)
+        assert bound.remaining_seconds() > 0
+
+        async with sessions.begin() as session:
+            await session.execute(
+                sa.update(ToolOperation)
+                .where(ToolOperation.id == operation_id)
+                .values(submission_json={"source_run_epoch": claim.epoch + 1})
+            )
+        with pytest.raises(MeteringUnavailable):
+            await authority.authorize(scope.id, claim, read_run_source_lease)
+
+        async with sessions.begin() as session:
+            await session.execute(
+                sa.update(ToolOperation)
+                .where(ToolOperation.id == operation_id)
+                .values(
+                    submission_json={"source_run_epoch": claim.epoch},
+                    status=OperationStatus.COMPLETED,
+                )
+            )
+        with pytest.raises(MeteringUnavailable):
+            await authority.authorize(scope.id, claim, read_run_source_lease)
+    finally:
+        async with sessions.begin() as session:
+            await session.execute(
+                sa.delete(ToolOperation).where(ToolOperation.id == operation_id)
+            )

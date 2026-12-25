@@ -1,5 +1,6 @@
 """Unit checks of trusted sandbox compilation and stop scheduling, not E-02."""
 import asyncio
+import hashlib
 import signal
 import sys
 from pathlib import Path
@@ -90,15 +91,43 @@ async def test_dev_unsafe_runs_host_launcher_without_sandbox_mount(tmp_path):
     assert not [mount for mount in spec.mounts if mount.target == EGRESS_LAUNCHER_TARGET]
 
 
-async def test_controlled_javascript_is_rejected_before_starting(tmp_path):
+async def test_javascript_requires_isolation(tmp_path):
     root, script = package(tmp_path, suffix="js")
     runner = CaptureRunner()
-    with pytest.raises(SkillExecutionError, match="EGRESS_CLIENT_UNSUPPORTED"):
+    runner.name = "dev-unsafe"
+    with pytest.raises(SkillExecutionError, match="isolated sandbox"):
         await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
             ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
             egress_broker=broker(), risk_level="normal",
         ))
     assert not runner.started
+
+
+@pytest.mark.parametrize("metered", [False, True])
+async def test_offline_javascript(tmp_path, monkeypatch, metered):
+    from muad_agent_core.sandbox.bwrap import build_bwrap_argv
+
+    root, script = package(tmp_path, suffix="MJS")
+    runner = CaptureRunner()
+    monkeypatch.setattr("muad_agent_core.skill.selection.shutil.which", lambda *a, **kw: "/usr/bin/node")
+    context = broker() if metered else None
+    await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
+        ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=context,
+        workspace_dir=tmp_path, env={"MUAD_EGRESS_SOCKET": "forbidden"},
+    ))
+    spec = runner.spec
+    argv = build_bwrap_argv(spec, "bwrap")
+    assert "--unshare-all" in argv and "--share-net" not in argv
+    assert not spec.mounts and "forbidden" not in argv and "/etc" not in argv
+    assert spec.workspace_dir != tmp_path and not spec.workspace_dir.exists()
+    if context:
+        context.exhausted.set()
+        runner.started = False
+        with pytest.raises(SkillExecutionError, match="LOCAL_BUDGET_EXHAUSTED"):
+            await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
+                ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=context,
+            ))
+        assert not runner.started
 
 
 async def test_trace_only_binding_preserves_javascript_execution(tmp_path, monkeypatch):
@@ -205,3 +234,78 @@ def test_process_group_signal_failure_is_explicit(monkeypatch):
     monkeypatch.setattr(native.os, "killpg", denied)
     with pytest.raises(SandboxUnavailable, match="process group signal failed"):
         native._signal_group(12345, signal.SIGTERM)
+
+
+async def test_offline_output_rejects_symlinked_destination(tmp_path, monkeypatch):
+    root, script = package(tmp_path, suffix="js")
+    workspace = tmp_path / "shared"
+    workspace.mkdir()
+    (workspace / "outputs").symlink_to(root, target_is_directory=True)
+    monkeypatch.setattr("muad_agent_core.skill.selection.shutil.which", lambda *a, **kw: "/usr/bin/node")
+
+    class Writer(CaptureRunner):
+        async def run(self, spec):
+            (spec.workspace_dir / "outputs/job/result").write_text("card")
+            return await super().run(spec)
+
+    runner = Writer()
+    with pytest.raises(SkillExecutionError, match="publication failed"):
+        await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
+            ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
+            workspace_dir=workspace, execution_id="job",
+        ))
+    assert not (root / "job").exists()
+    assert not runner.spec.workspace_dir.exists()
+
+
+async def test_publish_offline_streams_into_trusted_destination_and_rejects_source_symlink(
+    tmp_path: Path,
+) -> None:
+    from muad_agent_core.skill.contracts import OutputFile, SkillExecutionResult
+    from muad_agent_core.skill.sandboxed import _publish_offline
+
+    root = tmp_path / "package"
+    (root / "outputs").mkdir(parents=True)
+    source = root / "outputs" / "report.txt"
+    source.write_bytes(b"offline-report")
+    output = OutputFile(
+        relative_path="report.txt",
+        size=13,
+        checksum="sha256:" + hashlib.sha256(b"offline-report").hexdigest(),
+        path=source,
+        workspace_root=root,
+    )
+    result = SkillExecutionResult(
+        status="SUCCEEDED",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        duration_ms=1.0,
+        outputs=(output,),
+    )
+    destination = tmp_path / "isolated"
+    published = _publish_offline(result, root, destination)
+    assert published.outputs[0].workspace_root == destination.resolve()
+    assert published.outputs[0].path.read_bytes() == b"offline-report"
+
+    linked = root / "outputs" / "linked.txt"
+    linked.symlink_to(source)
+    bad = SkillExecutionResult(
+        status="SUCCEEDED",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        duration_ms=1.0,
+        outputs=(
+            OutputFile(
+                relative_path="linked.txt",
+                size=14,
+                checksum="sha256:" + hashlib.sha256(b"offline-report").hexdigest(),
+                path=linked,
+                workspace_root=root,
+            ),
+        ),
+    )
+    with pytest.raises(SkillExecutionError, match="publication failed"):
+        _publish_offline(bad, root, tmp_path / "isolated-2")
+    assert not (tmp_path / "isolated-2" / "linked.txt").exists()

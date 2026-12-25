@@ -183,6 +183,35 @@ class FailureEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewState:
+    """Per-draft review facts: latest check (revision/errors/warnings/digest) and best progress."""
+
+    last: tuple[int, int, int, str] | None
+    best: tuple[int, int]
+
+
+def _parse_review_last(raw: object) -> tuple[int, int, int, str] | None:
+    if isinstance(raw, list | tuple) and len(raw) == 4:
+        revision, errors, warnings, digest = raw
+        if (
+            type(revision) is int
+            and type(errors) is int
+            and type(warnings) is int
+            and isinstance(digest, str)
+        ):
+            return revision, errors, warnings, digest
+    return None
+
+
+def _parse_review_best(raw: object) -> tuple[int, int] | None:
+    if isinstance(raw, list | tuple) and len(raw) == 2:
+        revision, errors = raw
+        if type(revision) is int and type(errors) is int:
+            return revision, errors
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class FailureState:
     last_failure: FailureEvidence | None = None
     #: Most recent still-unresolved ordinary (non-output) failure.
@@ -198,7 +227,7 @@ class FailureState:
     unknown_write_operations: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: First unresolved failure per host-owned operation key.
     unknown_operation_sources: Mapping[str, str] = field(default_factory=dict)
-    reviews: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    reviews: Mapping[str, ReviewState] = field(default_factory=dict)
     #: Frozen when no_progress first becomes true: the call that tripped the limit.
     no_progress_trigger_call_id: str = ""
     #: Business failure the trigger points at; same call for a direct failure, explicit
@@ -232,7 +261,13 @@ class FailureState:
             "unknown_write_operations": {
                 key: sorted(v) for key, v in self.unknown_write_operations.items()
             },
-            "reviews": {key: list(value) for key, value in self.reviews.items()},
+            "reviews": {
+                key: {
+                    "last": list(value.last) if value.last is not None else None,
+                    "best": list(value.best),
+                }
+                for key, value in self.reviews.items()
+            },
         }
         if self.blocked_attempt_sources:
             payload["blocked_attempt_sources"] = dict(self.blocked_attempt_sources)
@@ -290,14 +325,22 @@ class FailureState:
             for key, targets in operations.items()
             if isinstance(key, str) and isinstance(targets, list)
         } if isinstance(operations, Mapping) else {}
-        reviews = {}
+        reviews: dict[str, ReviewState] = {}
         if isinstance(raw_reviews, Mapping):
             for key, values in raw_reviews.items():
-                if (
-                    isinstance(values, list | tuple) and len(values) == 2
-                    and all(type(v) is int for v in values)
-                ):
-                    reviews[str(key)] = (values[0], values[1])
+                if isinstance(values, Mapping):
+                    best = _parse_review_best(values.get("best"))
+                    if best is None:
+                        continue
+                    reviews[str(key)] = ReviewState(
+                        last=_parse_review_last(values.get("last")),
+                        best=best,
+                    )
+                    continue
+                legacy_best = _parse_review_best(values)
+                if legacy_best is not None:
+                    # Old checkpoints have no last digest; keep best only so they never false-stop.
+                    reviews[str(key)] = ReviewState(last=None, best=legacy_best)
         blocked_sources = payload.get("blocked_attempt_sources")
         target_sources = payload.get("unknown_target_sources")
         operation_sources = payload.get("unknown_operation_sources")

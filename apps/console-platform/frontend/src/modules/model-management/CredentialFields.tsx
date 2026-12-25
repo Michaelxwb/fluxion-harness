@@ -16,6 +16,7 @@ export interface CredentialFieldsProps {
   credential: ModelCredentialItem | null;
   quotaGroups: ModelQuotaGroupOption[];
   providerLocked?: boolean;
+  disabled?: boolean;
 }
 
 export function CredentialFields(props: CredentialFieldsProps) {
@@ -26,7 +27,7 @@ export function CredentialFields(props: CredentialFieldsProps) {
       <Form.Input
         field="key"
         label={t('model.credential.form.key')}
-        disabled={credential !== null}
+        disabled={props.disabled || credential !== null}
         rules={
           credential === null
             ? [{ required: true, message: t('model.credential.form.key') }]
@@ -36,13 +37,14 @@ export function CredentialFields(props: CredentialFieldsProps) {
       <Form.Input
         field="provider_key"
         label={t('model.credential.form.provider')}
-        disabled={props.providerLocked}
+        disabled={props.disabled || props.providerLocked}
         extraText={t('model.credential.form.providerHint')}
         rules={[{ required: true, message: t('model.credential.form.provider') }]}
       />
       <div className="form-field-full">
         <Form.Input
           field="base_url"
+          disabled={props.disabled}
           label={t('model.credential.form.baseUrl')}
           extraText={t('model.credential.form.baseUrlHint')}
           rules={[
@@ -57,6 +59,7 @@ export function CredentialFields(props: CredentialFieldsProps) {
       <div className="form-field-full">
         <Form.Input
           field="api_key"
+          disabled={props.disabled}
           label={t('model.credential.form.apiKey')}
           extraText={
             <>
@@ -75,6 +78,7 @@ export function CredentialFields(props: CredentialFieldsProps) {
       </div>
       <Form.Select
         field="quota_group_id"
+        disabled={props.disabled}
         label={t('model.credential.form.quotaGroup')}
         showClear
         placeholder={t('model.credential.quota.exclusive')}
@@ -83,6 +87,7 @@ export function CredentialFields(props: CredentialFieldsProps) {
       />
       <Form.InputNumber
         field="max_inflight"
+        disabled={props.disabled}
         label={t('model.credential.form.maxInflight')}
         min={1}
         precision={0}
@@ -90,7 +95,12 @@ export function CredentialFields(props: CredentialFieldsProps) {
         extraText={t('model.credential.form.maxInflightHint')}
         rules={[{ required: true, message: t('model.credential.form.maxInflightInvalid') }]}
       />
-      <Form.Switch field="enabled" label={t('model.credential.form.enabled')} initValue />
+      <Form.Switch
+        field="enabled"
+        label={t('model.credential.form.enabled')}
+        disabled={props.disabled}
+        initValue
+      />
     </div>
   );
 }

@@ -90,9 +90,11 @@ async def test_s06_cluster_surfaces(cluster_client) -> None:
     notifier = await create_wakeup_notifier(CLUSTER_URL, mode="cluster", seeds=SEEDS)
     try:
         await asyncio.sleep(0.5)  # 等订阅建立
-        await notifier.notify()
+        waiter = asyncio.create_task(listener.wait(5.0))
+        await asyncio.sleep(0.05)  # 先注册 waiter，再发通知（通知不会在注册前丢失）
         started = time.monotonic()
-        await listener.wait(5.0)
+        await notifier.notify()
+        await waiter
         assert time.monotonic() - started < 4.0
     finally:
         await notifier.aclose()

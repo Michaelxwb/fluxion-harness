@@ -10,6 +10,7 @@ from muad_skill_sdk.skill_resources import (
     MAX_INSTRUCTION_BYTES,
     RESOURCE_PAGE_LINES,
     line_page,
+    line_page_text,
     resource_index,
     search_literal,
 )
@@ -114,6 +115,48 @@ def test_line_page_returns_an_overlong_first_line_instead_of_stalling(
     assert next_offset == 4
     assert truncated is False
     assert total == 4
+
+
+def test_line_page_text_matches_file_paging_and_boundary_semantics(
+    tmp_path: Path,
+) -> None:
+    lines = [f"line-{index}\n" for index in range(1, 501)]
+    text = "".join(lines)
+    path = tmp_path / "text.txt"
+    path.write_text(text, encoding="utf-8")
+
+    paged = ""
+    text_offset = 0
+    while True:
+        page, next_offset, truncated, total = line_page_text(
+            text, offset_line=text_offset, limit_lines=200, byte_limit=24 * 1024
+        )
+        file_page, file_offset, file_truncated, file_total = line_page(
+            path, offset_line=text_offset, limit_lines=200, byte_limit=24 * 1024
+        )
+        assert (page, next_offset, truncated, total) == (
+            file_page,
+            file_offset,
+            file_truncated,
+            file_total,
+        )
+        paged += page
+        text_offset = next_offset
+        if not truncated:
+            break
+    assert paged == text
+    assert total == 500
+
+    empty, next_offset, more, total = line_page_text(
+        text, offset_line=500, limit_lines=200, byte_limit=24 * 1024
+    )
+    assert empty == "" and more is False and total == 500
+    assert next_offset == 500
+
+    with pytest.raises(ValueError):
+        line_page_text(text, offset_line=-1, limit_lines=10, byte_limit=100)
+    with pytest.raises(ValueError):
+        line_page_text(text, offset_line=0, limit_lines=0, byte_limit=100)
 
 
 def test_resource_index_covers_scripts_and_config_but_not_root_metadata(

@@ -249,3 +249,36 @@ async def test_cancel_running_run_survives_hint_failure(
         flagged = await session.get(RunRecord, run_id)
         assert flagged is not None
         assert flagged.cancel_requested is True
+
+
+class _ClusterStyleRedis:
+    def __init__(self, hits: set[uuid.UUID]) -> None:
+        self.hits = hits
+        self.mget_nonatomic_calls: list[list[str]] = []
+        self.mget_calls = 0
+
+    async def mget_nonatomic(self, keys: list[str]) -> list[object]:
+        self.mget_nonatomic_calls.append(keys)
+        return [
+            b"1" if key.rsplit(":", 1)[-1] in {str(item) for item in self.hits} else None
+            for key in keys
+        ]
+
+    async def mget(self, keys: list[str]) -> list[object]:
+        self.mget_calls += 1
+        raise AssertionError("cluster client must use mget_nonatomic for multi-key reads")
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_redis_hint_many_uses_cluster_safe_mget_nonatomic() -> None:
+    first, second, third = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    client = _ClusterStyleRedis({first, third})
+    store = RedisCancelHintStore(client)
+    hits = await store.is_set_many([first, second, third, first])
+    assert hits == {first, third}
+    assert client.mget_calls == 0
+    assert len(client.mget_nonatomic_calls) == 1
+    assert len(client.mget_nonatomic_calls[0]) == 3
+    assert await store.is_set_many([]) == set()

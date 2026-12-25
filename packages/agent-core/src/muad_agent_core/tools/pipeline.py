@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
+import json
+import math
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import islice
 from time import monotonic
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 from uuid import UUID
 
 import jsonschema
@@ -36,51 +39,141 @@ JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 REDACTED_KEYS = frozenset({"api_key", "secret", "token", "password"})
 
 
-def schema_problem(error: jsonschema.ValidationError) -> str:
-    """把 schema 校验失败变成可归因的说明：只报字段与期望，**绝不回显实例值**。
+def _render_example(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
-    入参可能含凭据，所以 `error.message` 里夹带的实例内容一律不用；字段名从
-    `error.absolute_path` 与 `error.instance` 的**键**里取，允许集从 `error.schema` 里取。
-    """
-    where = ".".join(str(part) for part in error.absolute_path) or "arguments"
+
+def _simple_schema(value: object, depth: int = 0, budget: Iterator[int] | None = None) -> bool:
+    """Limit validation work before constructing a candidate."""
+    if budget is None:
+        budget = iter(range(64))
+    if depth > 6 or next(budget, None) is None:
+        return False
+    if isinstance(value, dict):
+        if len(value) > 12 or value.get("writeOnly"):
+            return False
+        for key, child in value.items():
+            if len(key) > 64 or key.startswith("$") or key == "patternProperties":
+                return False
+            if key == "format" and child != "email":
+                return False
+            if key == "pattern" and child not in ("^[0-9]+$", "^[a-z0-9_-]+$"):
+                return False
+            if not _simple_schema(child, depth + 1, budget):
+                return False
+    if isinstance(value, list):
+        return len(value) <= 8 and all(_simple_schema(v, depth + 1, budget) for v in value)
+    if isinstance(value, str):
+        return len(value) <= 128
+    if isinstance(value, (int, float)):
+        return abs(value) <= 10**12
+    return True
+
+
+def _candidates(schema: Mapping[str, Any], upper: bool) -> Iterator[object]:
+    if isinstance(schema.get("default"), (bool, int, float)):
+        yield schema["default"]
+    for item in schema.get("enum", ()):
+        if isinstance(item, (str, int, float)):
+            yield item
+    for branch in schema.get("oneOf", schema.get("anyOf", ())):
+        if isinstance(branch, dict):
+            yield from _candidates(branch, upper)
+    kind = schema.get("type")
+    if kind in ("integer", "number"):
+        bounds = [schema.get("minimum"), schema.get("maximum")]
+        if "exclusiveMinimum" in schema:
+            bounds[0] = math.floor(schema["exclusiveMinimum"]) + 1
+        if "exclusiveMaximum" in schema:
+            bounds[1] = math.ceil(schema["exclusiveMaximum"]) - 1
+        yield from (reversed(bounds) if upper else bounds)
+        yield schema.get("multipleOf", 1)
+        yield 0
+    elif kind == "string":
+        length = schema.get("minLength", 0)
+        if length <= 64:
+            if schema.get("format") == "email":
+                yield "user@example.com"
+            yield "str"
+            yield "a" * max(1, int(length))
+            yield "0" * max(1, int(length))
+    elif kind == "boolean":
+        yield True
+    elif kind == "array":
+        yield []
+    elif kind == "object":
+        properties = schema.get("properties", {})
+        result = {}
+        for name in schema.get("required", ()):
+            value = _schema_example(properties.get(name), name)
+            if value is None or isinstance(value, (list, dict)):
+                return
+            result[name] = value
+        yield result
+
+
+def _schema_example(
+    schema: object, name: str, upper: bool = False
+) -> object | None:
+    if not isinstance(schema, dict) or not _simple_schema(schema):
+        return None
+    if any(key in name.lower() for key in REDACTED_KEYS):
+        return None
+    validator = jsonschema.Draft202012Validator(
+        schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+    )
+    for candidate in islice(_candidates(schema, upper), 12):
+        if candidate is not None and validator.is_valid(candidate):
+            return candidate
+    return None
+
+
+def _with_example(message: str, name: str, schema: object, upper: bool = False) -> str:
+    example = _schema_example(schema, name, upper)
+    if example is None:
+        return message
+    result = f"{message}; example: {name} = {_render_example(example)}"
+    return result if len(result.encode()) <= 1024 else message
+
+
+def schema_problem(error: jsonschema.ValidationError) -> str:
+    """Describe the constraint without rendering the supplied values."""
     schema = error.schema if isinstance(error.schema, Mapping) else {}
-    instance = error.instance
-    if error.validator == "required" and isinstance(instance, Mapping):
-        missing = [key for key in schema.get("required") or () if key not in instance]
-        if missing:
-            return "invalid tool arguments: missing required field(s) " + ", ".join(missing)
-    if error.validator == "additionalProperties" and isinstance(instance, Mapping):
-        allowed = [str(key) for key in (schema.get("properties") or {})]
-        unknown = sorted(str(key) for key in instance if str(key) not in set(allowed))
-        if unknown:
-            return (
-                "invalid tool arguments: unexpected field(s) "
-                + ", ".join(unknown)
-                + "; allowed: "
-                + ", ".join(sorted(allowed))
-            )
-    if error.validator == "type":
-        return f"invalid tool arguments: {where} must be {error.validator_value}"
-    if error.validator == "enum":
-        enum_values = error.validator_value
-        choices = (
-            ", ".join(str(item) for item in enum_values)
-            if isinstance(enum_values, (list, tuple))
-            else str(enum_values)
-        )
-        return f"invalid tool arguments: {where} must be one of {choices}"
-    if error.validator in {"minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"}:
-        op = {
-            "minimum": ">=",
-            "exclusiveMinimum": ">",
-            "maximum": "<=",
-            "exclusiveMaximum": "<",
-        }[error.validator]
-        return f"invalid tool arguments: {where} must be {op} {error.validator_value}"
-    if error.validator in {"minItems", "maxItems"}:
-        op = "at least" if error.validator == "minItems" else "at most"
-        return f"invalid tool arguments: {where} must have {op} {error.validator_value} item(s)"
-    return f"invalid tool arguments: {where} failed {error.validator}"
+    rule = error.validator
+    prefix = "invalid tool arguments: "
+    parts = [str(part)[:48] for part in islice(error.absolute_path, 4)]
+    where = ".".join(parts) or "arguments"
+    properties = schema.get("properties", {})
+    if rule == "required" and isinstance(error.instance, Mapping):
+        missing = next((k for k in schema["required"] if k not in error.instance), None)
+        if missing is not None:
+            message = prefix + "missing required field(s) " + missing[:64]
+            return _with_example(message, missing[:64], properties.get(missing))
+    if rule == "additionalProperties" and isinstance(error.instance, Mapping):
+        unknown = next((k for k in error.instance if k not in properties), "")
+        allowed = sorted(k[:32] for k in islice(properties, 6))
+        return prefix + f"unexpected field(s) {unknown[:32]}; allowed: " + ", ".join(allowed)
+    message = prefix + where
+    value = error.validator_value
+    operators = {"minimum": ">=", "exclusiveMinimum": ">", "maximum": "<=", "exclusiveMaximum": "<"}
+    if rule == "type" and isinstance(value, str):
+        message += f" must be {value}"
+    elif rule in operators and _simple_schema(value):
+        message += f" must be {operators[rule]} {value}"
+    elif (
+        rule == "enum" and isinstance(value, list) and _simple_schema(schema)
+        and not any(k in where.lower() for k in REDACTED_KEYS)
+    ):
+        choices = [str(v) for v in value if isinstance(v, (str, int, float))]
+        message += " must be one of " + ", ".join(choices) if len(choices) == len(value) else " failed enum"
+    elif rule in ("minItems", "maxItems") and _simple_schema(value):
+        op = "at least" if rule == "minItems" else "at most"
+        message += f" must have {op} {value} item(s)"
+    else:
+        message += f" failed {rule}"
+    if len(message.encode()) > 1024:
+        return prefix + f"{where} failed {rule}"
+    return _with_example(message, where, schema, rule in ("maximum", "exclusiveMaximum"))
 
 
 def compute_args_hash(arguments: Mapping[str, object]) -> str:
@@ -418,6 +511,18 @@ class ToolExecutionPipeline:
         started_at, started = datetime.now(UTC), monotonic()
         try:
             execution = await self._invoke(runnable.prepared, runnable.definition)
+            if execution.result.deferred:
+                await self._record_audit(
+                    runnable.prepared,
+                    runnable.definition,
+                    "DEFERRED",
+                    None,
+                    started_at,
+                    started,
+                    None,
+                    runnable.audit,
+                )
+                return execution
         except ToolError as exc:
             execution = failure_result(self._call(runnable.prepared), exc)
             await self._record_audit(
@@ -547,6 +652,8 @@ class ToolExecutionPipeline:
             raise TypeError(
                 f"tool {definition.name!r} returned {type(result).__name__}, expected ToolResult"
             )
+        if result.deferred:
+            return ToolExecutionResult(identity, result.with_identity(identity), "DEFERRED")
         try:
             context = await self._hooks.run(
                 HookEvent.POST_TOOL_USE,

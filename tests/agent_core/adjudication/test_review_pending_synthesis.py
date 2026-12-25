@@ -7,49 +7,17 @@ error_code=COMMAND_REVIEW_PENDING、handler_entered=False；只写 canonical 事
 
 from __future__ import annotations
 
-from typing import Any
 from uuid import uuid4
 
 import pytest
+from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.recovery import (
     COMMAND_REVIEW_PENDING_CODE,
     DENIED_BEFORE_PREPARED_CODES,
     SYNTHETIC_OR_NOT_EXECUTED_CODES,
 )
-from muad_agent_runtime.application import human_question as hq_module
-from muad_agent_runtime.application.human_question import HumanQuestion
-
-
-class _FakeWriter:
-    instances: list[_FakeWriter] = []
-
-    def __init__(self, _session: Any) -> None:
-        self.calls: list[dict[str, Any]] = []
-        _FakeWriter.instances.append(self)
-
-    async def append(self, **kwargs: Any) -> int:
-        self.calls.append(kwargs)
-        return len(self.calls)
-
-
-class _FakeSession:
-    def add(self, _obj: Any) -> None:  # 合成结果不应经 session.add 写审计/其它行
-        raise AssertionError("synthetic review-pending must not write extra rows")
-
-
-def _make_service() -> HumanQuestion:
-    return HumanQuestion(
-        factory=object(),  # type: ignore[arg-type]
-        identity=object(),  # type: ignore[arg-type]
-        submission_id=uuid4(),
-        memory=None,
-    )
-
-
-def _run_record(run_id, tenant_id: str, conversation_id) -> Any:
-    from types import SimpleNamespace
-
-    return SimpleNamespace(id=run_id, tenant_id=tenant_id, conversation_id=conversation_id)
+from muad_agent_runtime.application.async_tools.continuation_service import _pending_review_events
+from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 
 
 def test_constant_is_wired_into_whitelists() -> None:
@@ -58,70 +26,33 @@ def test_constant_is_wired_into_whitelists() -> None:
     assert COMMAND_REVIEW_PENDING_CODE in SYNTHETIC_OR_NOT_EXECUTED_CODES
 
 
-@pytest.mark.asyncio
-async def test_emits_one_synthetic_result_per_pending(monkeypatch) -> None:
-    _FakeWriter.instances.clear()
-    monkeypatch.setattr(hq_module, "EventWriter", _FakeWriter)
-
-    run_id, conv_id = uuid4(), uuid4()
-    run = _run_record(run_id, "t1", conv_id)
-    progress = type(
-        "P",
-        (),
-        {
-            "pending_reviews": [
-                {
-                    "tool_call_id": "call_a",
-                    "frozen_args": {"tool_name": "execute", "command": "bash /tmp/a.sh"},
-                    "reason": "suspicious",
-                },
-                {
-                    "tool_call_id": "call_b",
-                    "frozen_args": {"tool_name": "execute", "command": "rm -rf /tmp/x"},
-                    "reason": "destructive",
-                },
-            ]
-        },
-    )()
-
-    service = _make_service()
-    await service._emit_review_pending_events(_FakeSession(), run, progress)
-
-    assert len(_FakeWriter.instances) == 1
-    calls = _FakeWriter.instances[0].calls
-    assert [c["payload"]["tool_call_id"] for c in calls] == ["call_a", "call_b"]
-
+def test_emits_one_synthetic_result_per_missing_pending() -> None:
+    declared = CanonicalEvent(
+        id=uuid4(), run_id=uuid4(), conversation_id=uuid4(), tenant_id="t1", submission_id=uuid4(),
+    )
+    progress = RunnerCheckpoint(pending_reviews=(
+        {"tool_call_id": "call_a", "frozen_args": {"command": "list"}},
+        {"tool_call_id": "call_b", "frozen_args": {"command": "show"}},
+        {"tool_call_id": "done"},
+        {"frozen_args": {}},
+    ))
+    missing = {"call_a", "call_b", "local"}
+    calls = _pending_review_events(declared, missing, progress)
+    assert [call.payload["tool_call_id"] for call in calls] == ["call_a", "call_b"]
+    assert calls == _pending_review_events(declared, missing, progress)
     for call in calls:
-        assert call["event_type"] == "TOOL_CALL"
-        assert call["run_id"] == run_id
-        assert call["conversation_id"] == conv_id
-        # 不作为 tool.completed 流事件推前端，避免 BLOCKED 被误渲染成执行失败
-        assert call.get("stream_type") is None
-        # 稳定 source_event_id 保证重复挂起同一命令幂等
-        assert call.get("source_event_id") is not None
-        payload = call["payload"]
-        assert payload["state"] == "COMPLETED"
-        assert payload["status"] == "BLOCKED"
-        assert payload["handler_entered"] is False
-        assert payload["tool_call_id"]
-        assert payload["preview"]
-        outcome = payload["outcome"]
+        assert call.event_type == "TOOL_CALL" and call.stream_type is None
+        assert call.run_id == declared.run_id and call.conversation_id == declared.conversation_id
+        assert call.submission_id == declared.submission_id
+        assert call.source_event_id is not None
+        assert call.payload["state"] == "COMPLETED"
+        assert call.payload["status"] == "BLOCKED"
+        assert call.payload["handler_entered"] is False
+        assert call.payload["preview"]
+        outcome = call.payload["outcome"]
         assert outcome["error_code"] == COMMAND_REVIEW_PENDING_CODE
         assert outcome["business_status"] == "BLOCKED"
         assert outcome["retryable"] is False
-
-
-@pytest.mark.asyncio
-async def test_skips_pending_without_tool_call_id(monkeypatch) -> None:
-    _FakeWriter.instances.clear()
-    monkeypatch.setattr(hq_module, "EventWriter", _FakeWriter)
-
-    run = _run_record(uuid4(), "t1", uuid4())
-    progress = type("P", (), {"pending_reviews": [{"frozen_args": {}}]})()
-
-    service = _make_service()
-    await service._emit_review_pending_events(_FakeSession(), run, progress)
-    assert _FakeWriter.instances[0].calls == []
 
 
 def test_synthetic_payload_folds_as_blocked_completed_fact() -> None:

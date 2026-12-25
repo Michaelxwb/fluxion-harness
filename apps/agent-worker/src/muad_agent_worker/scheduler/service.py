@@ -37,13 +37,14 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
-from sqlalchemy import and_, false, func, literal, or_, select, text, tuple_
+from sqlalchemy import Select, and_, false, func, literal, or_, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.batch_fanin import settle_child
 from ..application.platform_settings import resolve_platform_settings
 from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
 from ..application.schedule_admission import (
+    ADMISSION_REVISION_COLUMNS,
     AdmissionOutcome,
     AdmissionRejected,
     RevisionDelivery,
@@ -103,22 +104,60 @@ logger = get_logger(__name__)
 
 TASK_DEADLINE_EXCEEDED = "TASK_DEADLINE_EXCEEDED"
 
-
-def _scan_statement(
-    moment: datetime,
-    *,
-    limit: int,
-    after: DueSchedule | None = None,
-) -> Any:
-    """单语句只读扫描到期正常行与空 revision 坏行，不写 lease。"""
-    invalid_condition = TaskSchedule.current_revision_id.is_(None)
-    conditions = [
+_DUE_SCHEDULE_SELECT = (
+    select(
+        TaskSchedule.id,
+        TaskSchedule.tenant_id,
+        TaskSchedule.agent_id,
+        TaskSchedule.owner_user_id,
+        TaskSchedule.current_revision_id,
+        TaskSchedule.next_fire_at,
+        TaskSchedule.occurrence_count,
+        TaskScheduleRevision,
+        DeliveryRoute.channel,
+    )
+    .options(ADMISSION_REVISION_COLUMNS)
+    .select_from(TaskSchedule)
+    .outerjoin(
+        TaskScheduleRevision,
+        and_(
+            TaskScheduleRevision.id == TaskSchedule.current_revision_id,
+            TaskScheduleRevision.tenant_id == TaskSchedule.tenant_id,
+            TaskScheduleRevision.schedule_id == TaskSchedule.id,
+            TaskScheduleRevision.is_deleted.is_(False),
+        ),
+    )
+    .outerjoin(
+        DeliveryRoute,
+        and_(
+            DeliveryRoute.tenant_id == TaskScheduleRevision.tenant_id,
+            DeliveryRoute.id == TaskScheduleRevision.delivery_route_id,
+            DeliveryRoute.is_deleted.is_(False),
+            DeliveryRoute.status == "ACTIVE",
+        ),
+    )
+    .where(
         TaskSchedule.status == "ACTIVE",
         TaskSchedule.is_deleted == false(),
         or_(
             TaskSchedule.fire_lease_until.is_(None),
             TaskSchedule.fire_lease_until < func.statement_timestamp(),
         ),
+    )
+)
+
+
+def _scan_statement(
+    moment: datetime,
+    *,
+    limit: int,
+    after: DueSchedule | None = None,
+) -> Select[tuple[
+    uuid.UUID, str, uuid.UUID, uuid.UUID, uuid.UUID | None, datetime | None, int, TaskScheduleRevision, str
+]]:
+    """单语句只读扫描到期正常行与空 revision 坏行，不写 lease。"""
+    invalid_condition = TaskSchedule.current_revision_id.is_(None)
+    conditions = [
         or_(
             and_(
                 TaskSchedule.current_revision_id.is_not(None),
@@ -147,41 +186,7 @@ def _scan_statement(
                 literal(after.id),
             )
         )
-    return (
-        select(
-            TaskSchedule.id,
-            TaskSchedule.tenant_id,
-            TaskSchedule.agent_id,
-            TaskSchedule.owner_user_id,
-            TaskSchedule.current_revision_id,
-            TaskSchedule.next_fire_at,
-            TaskSchedule.occurrence_count,
-            TaskScheduleRevision,
-            DeliveryRoute.channel,
-        )
-        .select_from(TaskSchedule)
-        .outerjoin(
-            TaskScheduleRevision,
-            and_(
-                TaskScheduleRevision.id == TaskSchedule.current_revision_id,
-                TaskScheduleRevision.tenant_id == TaskSchedule.tenant_id,
-                TaskScheduleRevision.schedule_id == TaskSchedule.id,
-                TaskScheduleRevision.is_deleted.is_(False),
-            ),
-        )
-        .outerjoin(
-            DeliveryRoute,
-            and_(
-                DeliveryRoute.tenant_id == TaskScheduleRevision.tenant_id,
-                DeliveryRoute.id == TaskScheduleRevision.delivery_route_id,
-                DeliveryRoute.is_deleted.is_(False),
-                DeliveryRoute.status == "ACTIVE",
-            ),
-        )
-        .where(*conditions)
-        .order_by(*order)
-        .limit(limit)
-    )
+    return _DUE_SCHEDULE_SELECT.where(*conditions).order_by(*order).limit(limit)
 
 
 # 领取只改租约，保留列表排序和 ix_task_schedule_owner 的索引键。

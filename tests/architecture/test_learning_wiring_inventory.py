@@ -60,4 +60,8 @@ def test_b01_scheduler_is_mounted_in_runtime_main() -> None:
     main = (ROOT / "apps/agent-runtime/src/muad_agent_runtime/main.py").read_text(encoding="utf-8")
     assert "LearningSupervisor(" in main
     assert "learning.run_forever()" in main
-    assert "learning_supervisor.close()" in main
+    functions = {node.name: node for node in ast.parse(main).body if isinstance(node, ast.AsyncFunctionDef)}
+    assert "await _close_resources(app, outbound)" in ast.unparse(functions["lifespan"])
+    shutdown = ast.unparse(functions["_close_resources"])
+    assert "await attempt('learning_supervisor', app.state.learning_supervisor.close)" in shutdown
+    assert "await operation()" in shutdown

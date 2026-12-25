@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 from .runner import SandboxRunner
 from .spec import SANDBOX_OUTPUT_LIMIT_BYTES, SandboxMount, SandboxPolicy, SandboxResult, SandboxSpec
 from .workspace import (
+    WORKSPACE_DRAFT_ENTRIES,
     WORKSPACE_MOUNT,
     WorkspaceLease,
     WorkspaceQuotaWarning,
@@ -150,6 +151,7 @@ class WorkspaceShellRunner:
                 policy=self._policy,
                 command=command,
                 workspace_dir=lease.workspace_dir,
+                hidden_workspace_entries=WORKSPACE_DRAFT_ENTRIES,
                 env=env,
                 timeout_sec=request.timeout_sec,
                 output_limit_bytes=self._output_limit_bytes,

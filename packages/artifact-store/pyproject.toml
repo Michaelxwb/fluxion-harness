@@ -2,6 +2,7 @@
 name = "muad-artifact-store"
 version = "0.1.0"
 requires-python = ">=3.12"
+dependencies = ["muad-logging"]
 
 [build-system]
 requires = ["setuptools>=70"]
@@ -12,3 +13,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "*" = ["py.typed"]
+
+[tool.uv.sources]
+muad-logging = { workspace = true }

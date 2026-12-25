@@ -16,6 +16,7 @@ from muad_agent_worker.infrastructure.models.task import (
 )
 from muad_agent_worker.metrics import SCHEDULE_INVALID_STATE_METRIC
 from muad_api import render_metrics
+from muad_contracts.platform_settings import default_platform_settings
 
 from agent_worker.conftest import TenantContext
 from agent_worker.test_scheduled_v2_fire import (
@@ -198,6 +199,8 @@ async def test_resume_after_fixing_bad_schedule_recomputes_pointer_without_backf
         )
 
     class _Accept:
+        settings = default_platform_settings()
+
         async def admit(self, _request: object, *, retry_transient_once: bool = False):
             return AdmissionOutcome()
 

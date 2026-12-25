@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import sqlalchemy as sa
 from muad_agent_worker.application.schedule_admission import (
     AdmissionOutcome,
     admission_request_from_revision,
@@ -13,8 +14,10 @@ from muad_agent_worker.application.schedule_admission import (
     load_revision_delivery,
 )
 from muad_agent_worker.application.schedule_lifecycle import ScheduleService
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import DeliveryRoute
 from muad_api import AppError
+from muad_contracts.platform_settings import default_platform_settings
 
 from agent_worker.conftest import TenantContext
 from agent_worker.test_scheduled_v2_fire import (
@@ -54,6 +57,56 @@ async def _route(
     async with tenant.session_factory() as session, session.begin():
         session.add(route)
     return route.id
+
+
+@pytest.mark.parametrize("mode", ["REMINDER", "SKILL", "AGENTIC"])
+@pytest.mark.parametrize("intent", ["NONE", "PUSH"])
+async def test_fire_and_resume_load_only_admission_columns_once(
+    tenant: TenantContext, mode: str, intent: str,
+) -> None:
+    owner = uuid.uuid4()
+    route = await _route(tenant, owner) if intent == "PUSH" else None
+    seeded = await seed(
+        tenant, owner=owner, mode=mode, next_fire_at=SLOT, context={"label": "test"},
+        delivery_intent=intent, delivery_route_id=route,
+    )
+    loop = loop_for(tenant, MaterialsClient())
+    statements: list[str] = []
+
+    def capture(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        statements.append(statement)
+
+    engine = get_engine().sync_engine
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        rows = await loop._scan_due_schedules(SLOT, limit=32)
+        scan = next(row.scope for row in rows if row.id == seeded.schedule_id)
+        async with tenant.session_factory() as session:
+            resume = await load_revision_delivery(
+                session, tenant_id=tenant.tenant_id, schedule_id=seeded.schedule_id,
+                revision_id=seeded.revision_id,
+            )
+            assert resume is not None
+            with pytest.raises(sa.exc.InvalidRequestError, match="raiseload"):
+                _ = resume.revision.preflight_json
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+    assert len(statements) == 2
+    for sql, scope in zip(statements, (scan, resume), strict=True):
+        assert "normalized_goal" not in sql and "preflight_json" not in sql
+        assert scope is not None and scope.route_active == (route is not None)
+        revision = scope.revision
+        assert sa.inspect(revision).detached
+        assert set(sa.inspect(revision).mapper.column_attrs.keys()) - sa.inspect(revision).unloaded == {
+            "id", "mode", "recurrence_kind", "cron_expr", "run_at", "timezone", "schedule_policy",
+            "payload_kind", "payload_json", "context_json", "session_target", "delivery_intent",
+        }
+        request = admission_request_from_revision(
+            revision, tenant_id=tenant.tenant_id, agent_id=seeded.agent_id, actor_user_id=owner,
+            delivery_channel=scope.delivery_channel,
+        )
+        assert request.mode.value == mode and request.delivery_intent == intent
+        assert revision.context_json == {"label": "test"}
 
 
 async def test_push_valid_active_route_admits_with_channel_once(
@@ -168,6 +221,8 @@ async def test_resume_checks_frozen_route_channel_before_admission(
     )
 
     class _Admission:
+        settings = default_platform_settings()
+
         def __init__(self) -> None:
             self.requests: list[object] = []
 
@@ -207,6 +262,8 @@ async def test_resume_invalid_route_fails_without_console_admission(
     )
 
     class _Admission:
+        settings = default_platform_settings()
+
         def __init__(self) -> None:
             self.calls = 0
 

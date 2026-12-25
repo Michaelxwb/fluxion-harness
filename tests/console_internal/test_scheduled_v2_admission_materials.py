@@ -472,6 +472,15 @@ async def test_agentic_follow_owner_expands_all_effective_tools(
     client: AsyncClient, tenant: TenantContext, materials: Materials
 ) -> None:
     """空 tools_allow / `*` = 跟随 owner：冻结全部生效 Skill 与 MCP 工具，而不是空目录。"""
+    contract = {
+        "version": 1, "invocation": "stdin",
+        "schema": {"type": "object", "properties": {"api_key": {"type": "string"}},
+                   "required": [], "additionalProperties": False},
+    }
+    async with get_session_factory()() as session, session.begin():
+        artifact = await session.get(SkillArtifact, materials.artifact_id)
+        assert artifact is not None
+        artifact.frontmatter_json = {**artifact.frontmatter_json, "invocation_contract": contract}
     response = await client.post(
         URL,
         json=_payload(tenant, mode="AGENTIC"),
@@ -481,6 +490,8 @@ async def test_agentic_follow_owner_expands_all_effective_tools(
     data = response.json()["data"]
 
     assert [skill["skill_id"] for skill in data["skills"]] == [str(materials.skill_id)]
+    assert data["skills"][0]["frontmatter"]["invocation_contract"] == contract
+    assert MCP_SECRET not in response.text
     by_source = {tool["source"]: tool for tool in data["tools"]}
     assert by_source["MCP"]["tool_name"] == MCP_TOOL_NAME
     assert by_source["SKILL"]["skill_id"] == str(materials.skill_id)

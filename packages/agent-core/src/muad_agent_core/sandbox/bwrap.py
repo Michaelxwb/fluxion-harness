@@ -98,6 +98,8 @@ def build_bwrap_argv(spec: SandboxSpec, bwrap_path: str) -> list[str]:
     if spec.package_dir is not None:
         argv.extend(("--ro-bind", str(spec.package_dir), "/skill"))
     argv.extend(("--bind", str(spec.workspace_dir), "/workspace"))
+    for entry in spec.hidden_workspace_entries:
+        argv.extend(("--tmpfs", f"/workspace/{entry}"))
     for mount in spec.mounts:
         argv.extend(_mount_args(mount))
 

@@ -210,7 +210,7 @@ async def test_read_empty_path_lists_the_root_and_missing_file_is_explicit(
     service, tenant, owner, agent, draft_id = await _create_draft(session)
 
     empty = await service.read(tenant, owner, agent, draft_id, "")
-    assert empty == {"type": "directory", "path": "", "entries": []}
+    assert empty == {"type": "directory", "path": "", "entries": [], "revision": 1}
 
     await service.write(
         tenant,
@@ -232,10 +232,15 @@ async def test_read_empty_path_lists_the_root_and_missing_file_is_explicit(
     )
     root = await service.read(tenant, owner, agent, draft_id, "")
     assert root["path"] == ""
+    assert root["revision"] == 3
     assert [entry["path"] for entry in root["entries"]] == ["SKILL.md", "scripts"]
     scripts = await service.read(tenant, owner, agent, draft_id, "scripts")
     assert scripts["path"] == "scripts"
+    assert scripts["revision"] == 3
     assert [entry["path"] for entry in scripts["entries"]] == ["scripts/run.py"]
+    file_read = await service.read(tenant, owner, agent, draft_id, "scripts/run.py")
+    assert file_read["revision"] == 3
+    assert file_read["encoding"] == "utf-8"
 
     with pytest.raises(AppError) as missing:
         await service.read(tenant, owner, agent, draft_id, "scripts/missing.py")

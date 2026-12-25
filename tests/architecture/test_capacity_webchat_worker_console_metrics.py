@@ -110,6 +110,8 @@ ALLOWED_LABEL_NAMES = frozenset(
         # 压缩层（fired/failed/skipped 与 summary/*）与独立后台循环名都是封闭枚举。
         "layer",
         "loop",
+        # 输出登记分段（collect/trust/precheck/stage/publish/commit）是封闭枚举。
+        "stage",
         "mode",
         "code",
         # 任务通道审核决策（worker 目录）：risk_level / decision / skip_reason 均为封闭枚举。

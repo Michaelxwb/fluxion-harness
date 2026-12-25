@@ -353,9 +353,13 @@ async def test_heartbeat_failure_stops_the_local_execution(
         tenant.session_factory, settings, executor=executor, instance_id="worker-a"
     )
 
+    async def failing_batch(*args: Any, **kwargs: Any) -> dict[Any, Any]:
+        raise RuntimeError("database is down")
+
     async def failing_renew(task_id: uuid.UUID, *, lease_epoch: int) -> tuple[bool, bool]:
         raise RuntimeError("database is down")
 
+    monkeypatch.setattr(worker_service, "renew_tasks_batch", failing_batch)
     monkeypatch.setattr(worker, "_renew_lease", failing_renew)
 
     assert await worker.run_once() == task.id

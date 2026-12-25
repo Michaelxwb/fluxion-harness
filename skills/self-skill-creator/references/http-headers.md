@@ -76,7 +76,7 @@ response = requests.get(
 ## Skill 不应做的事
 
 - 不要手工拼 CSRF / TraceId（SS-R007 告警）；从 `requestProfile` 取。
-- 不要硬编码 `baseUrl`、`Host`、内部域名或凭据（SS-R012）；客户 ID 由入参或客户查询接口得到。
+- 不要硬编码 `baseUrl`、`Host` 或内部域名（SS-R012）；业务配置/密钥放包内独立配置或 `SKILL_DATA_DIR` 独立子目录（不因业务凭据报错，同 Agent 可见）；平台凭据由 `session-manager` 提供，客户 ID 由入参或客户查询接口得到。
 - 不要用 `httpx` / `aiohttp` / `urllib.request` / `http.client` 直连业务接口（SS-R006）。
 - 不要用 `subprocess` 调 `curl` / `wget` 发业务请求（SS-R008）：既不计入出网计量，也不进 trace。
 - 不要把 cookie / CSRF token 写进 stdout、日志或错误信息。

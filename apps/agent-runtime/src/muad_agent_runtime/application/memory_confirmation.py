@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Literal, NoReturn
 from uuid import UUID, uuid4
 
@@ -35,7 +36,7 @@ from .memory_proposals import (
 )
 from .memory_suspension import MEMORY_CONFIRMATION_REASON, MemorySuspendRequest
 from .memory_write import validate_memory_input_v2
-from .suspension_slot import SuspensionSlot
+from .suspension_slot import HumanReservation, SuspensionSlot
 
 logger = get_logger(__name__)
 
@@ -58,12 +59,16 @@ class MemoryConfirmationService:
         timezone: str = "UTC",
         locale: str = "zh-CN",
         suspension_slot: SuspensionSlot | None = None,
+        reserve_human: Callable[[str], bool] | None = None,
+        release_human: Callable[[str], None] | None = None,
     ) -> None:
         self._factory, self._identity, self._submission_id = factory, identity, submission_id
         self._settings, self._canaries = settings or MemoryPolicySettings(), credential_canaries
         self._timezone = timezone
         self._locale = locale
-        self._slot = suspension_slot
+        self._reservation = HumanReservation(
+            "memory_confirmation", suspension_slot, reserve_human, release_human
+        )
         self._pending: MemorySuspendRequest | None = None
         self._lock = asyncio.Lock()
 
@@ -83,89 +88,72 @@ class MemoryConfirmationService:
                 raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
             candidate = RememberMemoryInput.model_validate(candidate.model_dump(mode="json"))
             validate_memory_input_v2(candidate, credential_canaries=self._canaries)
-            if self._slot is not None:
-                await self._slot.claim("memory_confirmation")
-            request: MemorySuspendRequest | None = None
-            saved: MemorySavedReceipt | None = None
-            cancelled = False
+            await self._reservation.claim()
             try:
-                async with self._factory.begin() as session:
-                    await ensure_no_memory_confirmation(session, self._identity)
-                    run, _, now, cancelled = await locked_confirmation_execution(session, self._identity)
-                    if not cancelled:
-                        event = await confirmation_source(session, run, self._submission_id)
-                        if matches_user_command(event, candidate):
-                            after_commit(
-                                session, "memory_confirmation_total", labels={"outcome": "CONFIRMED"}
-                            )
-                            saved = await save_user_command(
-                                self._factory,
-                                session,
-                                run,
-                                event,
-                                self._identity,
-                                candidate,
-                                self._settings,
-                                self._canaries,
-                            )
-                        else:
-                            epoch = await _scope_epoch(session, run)
-                            expected_version, target = await _existing_target(session, run, candidate)
-                            proposal = _proposal(candidate, run, event, epoch, now, expected_version)
-                            proposal_id = uuid4()
-                            request = MemorySuspendRequest(
-                                interrupt_id=proposal_id,
-                                reason=MEMORY_CONFIRMATION_REASON,
-                                prompt=_prompt(
-                                    proposal_id, proposal, now, target=target, timezone=self._timezone
-                                ),
-                                text_prompt=_prompt(
-                                    proposal_id,
-                                    proposal,
-                                    now,
-                                    target=target,
-                                    timezone=self._timezone,
-                                    for_text_channel=True,
-                                    locale=self._locale,
-                                ),
-                                proposal=proposal,
-                            )
-                            after_commit(
-                                session, "memory_confirmation_total", labels={"outcome": "PROPOSED"}
-                            )
-            except AppError:
-                if self._slot is not None:
-                    await self._slot.release("memory_confirmation")
-                raise
+                result = await self._prepare(candidate)
+                if isinstance(result, MemorySavedReceipt):
+                    return result
+                receipt = MemoryProposalReceipt(proposal_id=result.interrupt_id)
+                self._pending = result
+                return receipt
             except SQLAlchemyError as exc:
-                if self._slot is not None:
-                    await self._slot.release("memory_confirmation")
                 self._database_error(exc)
-            if cancelled:
-                if self._slot is not None:
-                    await self._slot.release("memory_confirmation")
-                raise AppError(ErrorCode.TASK_OPERATION_CANCELLED)
-            if saved is not None:
-                if self._slot is not None:
-                    await self._slot.release("memory_confirmation")
-                return saved
-            if request is None:  # 正常路径不会发生；不留下一个占着槽位的幽灵
-                if self._slot is not None:
-                    await self._slot.release("memory_confirmation")
-                raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
-            self._pending = request
-            return MemoryProposalReceipt(proposal_id=request.interrupt_id)
+            finally:
+                if self._pending is None:
+                    await self._reservation.release()
+
+    async def _prepare(
+        self, candidate: RememberMemoryInput,
+    ) -> MemorySuspendRequest | MemorySavedReceipt:
+        async with self._factory.begin() as session:
+            await ensure_no_memory_confirmation(session, self._identity)
+            run, _, now, cancelled = await locked_confirmation_execution(session, self._identity)
+            if not cancelled:
+                event = await confirmation_source(session, run, self._submission_id)
+                if matches_user_command(event, candidate):
+                    after_commit(
+                        session, "memory_confirmation_total", labels={"outcome": "CONFIRMED"}
+                    )
+                    return await save_user_command(
+                        self._factory, session, run, event, self._identity, candidate,
+                        self._settings, self._canaries,
+                    )
+                epoch = await _scope_epoch(session, run)
+                expected_version, target = await _existing_target(session, run, candidate)
+                proposal = _proposal(candidate, run, event, epoch, now, expected_version)
+                proposal_id = uuid4()
+                request = MemorySuspendRequest(
+                    interrupt_id=proposal_id,
+                    reason=MEMORY_CONFIRMATION_REASON,
+                    prompt=_prompt(
+                        proposal_id, proposal, now, target=target, timezone=self._timezone,
+                    ),
+                    text_prompt=_prompt(
+                        proposal_id, proposal, now, target=target, timezone=self._timezone,
+                        for_text_channel=True, locale=self._locale,
+                    ),
+                    proposal=proposal,
+                )
+                after_commit(session, "memory_confirmation_total", labels={"outcome": "PROPOSED"})
+                return request
+        # locked_confirmation_execution 已写取消终态，先提交再把取消传给调用方。
+        raise AppError(ErrorCode.TASK_OPERATION_CANCELLED)
 
     async def suspend(self, progress: RunnerCheckpoint) -> None:
-        async with self._lock:
-            request = self._pending
-            if request is None:
-                raise ValueError("no memory confirmation staged")
-            try:
-                await suspend_memory_confirmation(self._factory, self._identity, request, progress)
-            except SQLAlchemyError as exc:
-                self._database_error(exc)
-            self._pending = None
+        try:
+            async with self._lock:
+                request = self._pending
+                if request is None:
+                    raise ValueError("no memory confirmation staged")
+                try:
+                    await suspend_memory_confirmation(
+                        self._factory, self._identity, request, progress
+                    )
+                except SQLAlchemyError as exc:
+                    self._database_error(exc)
+                self._pending = None
+        finally:
+            await self._reservation.release()
 
     def _database_error(self, exc: SQLAlchemyError) -> NoReturn:
         observe("memory_confirmation_total", labels={"outcome": "ERROR"})

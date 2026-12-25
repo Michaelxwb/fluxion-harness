@@ -27,6 +27,7 @@ import {
   createCredential,
   credentialSaveErrorKey,
   deleteCredential,
+  getCredentialForEdit,
   listCredentials,
   listQuotaGroups,
   probeCredentials,
@@ -42,8 +43,8 @@ import {
  * 物理 Key 管理面（design frontend §3.2/§3.4/§3.7；backend API-16）。
  *
  * - **仅 ADMIN**：非 ADMIN 不渲染维护面（「前端隐藏 + 后端 403 兜底」的前端一半）；
- * - **读取只 `configured`**：列表/详情不持有密钥字段，密钥只在写入表单提交；
- * - **留空保留、替换显式提交**：编辑时密钥输入从空值开始，留空不发送 `api_key`；
+ * - **列表只 `configured`**：列表不持有密钥字段；仅 ADMIN 编辑打开时按需读取当前 Key 回显；
+ * - **仅修改才提交**：编辑时未修改 Key 不发送 `api_key`，仅实际 dirty 才替换；
  * - **检测只点名单个成员**：一组 `(模型 × 凭据)` 一探，结果逐项展示，不伪称整池健康；
  * - 额度组维护（RPM/TPM 单位与共享关系）属额度组面板（TASK-088），这里只消费归属选项。
  */
@@ -90,16 +91,29 @@ export function ModelCredentialForm(props: ModelCredentialFormProps) {
   const { t } = useTranslation();
   const { credential } = props;
   const [saving, setSaving] = useState(false);
+  const [loadingEdit, setLoadingEdit] = useState(false);
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const formApi = useRef<FormApi | null>(null);
+  const originalApiKey = useRef('');
+  const savingRef = useRef(false);
+  const loadingEditRef = useRef(false);
   // 一次用户提交 = 一个幂等键：结果不明时重试沿用同一个键（RULE-api-002）
   const idempotencyKey = useRef<string>('');
 
   useEffect(() => {
     if (!props.visible) {
+      loadingEditRef.current = false;
+      originalApiKey.current = '';
+      formApi.current?.reset();
+      setErrorKey(null);
+      setLoadingEdit(false);
       return;
     }
+    let cancelled = false;
     setErrorKey(null);
+    loadingEditRef.current = credential !== null;
+    setLoadingEdit(credential !== null);
+    originalApiKey.current = '';
     idempotencyKey.current = newRequestId();
     formApi.current?.reset();
     formApi.current?.setValues({
@@ -109,12 +123,41 @@ export function ModelCredentialForm(props: ModelCredentialFormProps) {
       quota_group_id: credential?.quota_group_id ?? undefined,
       max_inflight: credential?.max_inflight ?? 1,
       enabled: credential?.enabled ?? true,
-      // 密钥仅写入：编辑时从空值开始，留空表示保留原值
       api_key: ''
     });
+    if (credential === null) {
+      return;
+    }
+    getCredentialForEdit(credential.id)
+      .then((detail) => {
+        if (cancelled || savingRef.current || !loadingEditRef.current) {
+          return;
+        }
+        const current = detail.api_key ?? '';
+        originalApiKey.current = current;
+        formApi.current?.setValue('api_key', current);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setErrorKey(credentialSaveErrorKey(error));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          loadingEditRef.current = false;
+          setLoadingEdit(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [props.visible, credential]);
 
   const submit = async (raw: CredentialFormValues): Promise<void> => {
+    if (loadingEditRef.current || loadingEdit || savingRef.current) {
+      return;
+    }
+    savingRef.current = true;
     setSaving(true);
     setErrorKey(null);
     const values = toServiceValues(raw);
@@ -124,9 +167,11 @@ export function ModelCredentialForm(props: ModelCredentialFormProps) {
           errorTip: 'never'
         });
       } else {
-        await updateCredential(credential.id, buildCredentialUpdateInput(credential, values), {
-          errorTip: 'never'
-        });
+        await updateCredential(
+          credential.id,
+          buildCredentialUpdateInput(credential, values, originalApiKey.current),
+          { errorTip: 'never' }
+        );
       }
       props.onSaved();
     } catch (error) {
@@ -136,6 +181,7 @@ export function ModelCredentialForm(props: ModelCredentialFormProps) {
           : credentialSaveErrorKey(error)
       );
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -146,7 +192,8 @@ export function ModelCredentialForm(props: ModelCredentialFormProps) {
       width={640}
       title={credential === null ? t('model.credential.form.createTitle') : t('model.credential.form.editTitle')}
       okText={t('common.save')}
-      confirmLoading={saving}
+      confirmLoading={saving || loadingEdit}
+      okButtonProps={{ disabled: saving || loadingEdit }}
       onOk={() => formApi.current?.submitForm()}
       onCancel={props.onCancel}
       getFormApi={(api) => {
@@ -156,7 +203,11 @@ export function ModelCredentialForm(props: ModelCredentialFormProps) {
         void submit(values as unknown as CredentialFormValues);
       }}
     >
-      <CredentialFields credential={credential} quotaGroups={props.quotaGroups} />
+      <CredentialFields
+        credential={credential}
+        quotaGroups={props.quotaGroups}
+        disabled={loadingEdit || saving}
+      />
       {errorKey === null ? null : <Banner type="danger" closeIcon={null} description={t(errorKey)} />}
     </FormModal>
   );

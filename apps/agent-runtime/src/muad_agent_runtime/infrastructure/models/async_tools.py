@@ -9,6 +9,7 @@ from muad_contracts.enums import (
     ControlCommand,
     ControlOutboxStatus,
     OperationErrorPhase,
+    OperationKind,
     OperationStatus,
 )
 from pydantic import JsonValue
@@ -55,10 +56,30 @@ class ToolOperation(StandardColumnsMixin, Base):
                 "'RUNNING','RESULT_RECEIVED','MATERIALIZED') AND is_deleted = false"
             ),
         ),
+        sa.Index(
+            "ix_tool_operation_local_skill_lease",
+            "execution_lease_until",
+            "id",
+            postgresql_where=sa.text(
+                "operation_kind = 'LOCAL_SKILL' AND status = 'RUNNING' AND "
+                "execution_lease_until IS NOT NULL AND is_deleted = false"
+            ),
+        ),
         sa.CheckConstraint(
             "(owner_type = 'RUN' AND run_id IS NOT NULL AND owner_task_execution_id IS NULL) "
             "OR (owner_type = 'TASK' AND owner_task_execution_id IS NOT NULL AND run_id IS NULL)",
             name="owner",
+        ),
+        sa.CheckConstraint(
+            "(execution_owner IS NULL AND execution_epoch IS NULL AND execution_lease_until IS NULL) "
+            "OR (execution_owner IS NOT NULL AND execution_epoch IS NOT NULL AND execution_epoch >= 1 "
+            "AND execution_lease_until IS NOT NULL)",
+            name="execution_lease",
+        ),
+        sa.CheckConstraint(
+            "operation_kind <> 'LOCAL_SKILL' OR "
+            "(owner_type = 'RUN' AND completion_mode = 'JOIN' AND execution_owner IS NOT NULL)",
+            name="local_skill_owner",
         ),
         {"schema": "runtime"},
     )
@@ -73,6 +94,10 @@ class ToolOperation(StandardColumnsMixin, Base):
     owner_task_execution_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     actor_user_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     source_tool_call_id: Mapped[str] = mapped_column(sa.String(256), nullable=False)
+    operation_kind: Mapped[OperationKind] = mapped_column(
+        sa.Enum(OperationKind, native_enum=False, create_constraint=True, name="operation_kind"),
+        server_default=sa.text("'TASK'"),
+    )
     completion_mode: Mapped[CompletionMode] = mapped_column(
         sa.Enum(CompletionMode, native_enum=False, create_constraint=True, name="completion_mode")
     )
@@ -80,6 +105,10 @@ class ToolOperation(StandardColumnsMixin, Base):
         sa.Enum(OperationStatus, native_enum=False, create_constraint=True, name="operation_status"),
         server_default=sa.text("'SUBMIT_PENDING'"),
     )
+    execution_owner: Mapped[str | None] = mapped_column(sa.String(128))
+    execution_epoch: Mapped[int | None] = mapped_column(sa.BigInteger())
+    execution_lease_until: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    result_event_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     task_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     task_snapshot_hash: Mapped[str] = mapped_column(sa.String(128), nullable=False)
     submission_json: Mapped[dict[str, JsonValue]] = mapped_column(JSONB, nullable=False)

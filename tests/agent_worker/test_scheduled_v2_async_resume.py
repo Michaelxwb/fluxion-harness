@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -49,6 +50,7 @@ from muad_agent_worker.application.agentic.run import (
     ResumeState,
     load_resume_state,
 )
+from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
 from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution
 from muad_agent_worker.infrastructure.task_operation_client import TaskOperationError
 from muad_agent_worker.worker.agentic_executor import AgenticTaskExecutor
@@ -312,9 +314,9 @@ def build_harness(tenant: TenantContext, http: httpx.AsyncClient) -> AsyncHarnes
         provider_factory=factory,
     )
 
-    def skill_runner(task: TaskExecution, suspension: Any, egress) -> AgenticSkillTools:
+    def skill_runner(frozen: FrozenAgenticExecution, suspension: Any, egress) -> AgenticSkillTools:
         return AgenticSkillTools(
-            task=task,
+            task=frozen.task,
             resolver=StubResolver(),  # type: ignore[arg-type]
             executor=object(),  # type: ignore[arg-type]
             settings=tenant.settings,
@@ -518,7 +520,7 @@ async def test_no_checkpoint_recovery_rebuilds_counters_and_failure_state(
     )
     await sink.flush()
 
-    resume = await load_resume_state(tenant.session_factory, task, operations=None)
+    resume = await load_resume_state(tenant.session_factory, load_frozen_execution(task), operations=None)
 
     assert resume is not None
     assert resume.checkpoint.turns == 1
@@ -592,10 +594,14 @@ def test_watermarks_are_per_call_and_never_regress() -> None:
 
 
 async def test_two_operations_keep_independent_watermarks_and_resume_only_when_all_settle(
-    harness: AsyncHarness,
+    harness: AsyncHarness, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from muad_agent_worker.application.agentic import snapshot
+
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.QUEUED, attempt=0)
+    parse = Mock(wraps=snapshot.load_schedule_snapshot)
+    monkeypatch.setattr(snapshot, "load_schedule_snapshot", parse)
     harness.factory.script = [
         tool_call_reply(staging_call("call-1", "A"), staging_call("call-2", "B")),
         text_reply("已合并"),
@@ -603,6 +609,7 @@ async def test_two_operations_keep_independent_watermarks_and_resume_only_when_a
     worker = worker_loop(harness)
     assert await worker.run_once() == task.id
 
+    parse.assert_called_once()
     waiting = await fetch(tenant, task.id)
     assert waiting.status == str(TaskStatus.WAITING_EXTERNAL)
     assert waiting.wait_kind == WaitKind.ASYNC_OPERATION.value
@@ -627,6 +634,7 @@ async def test_two_operations_keep_independent_watermarks_and_resume_only_when_a
 
     harness.factory.script = [text_reply("已合并")]
     assert await worker.run_once() == task.id
+    assert parse.call_count == 2
     finished = await fetch(tenant, task.id)
     assert finished.status == str(TaskStatus.COMPLETED)
     assert finished.attempt == 1 and finished.resume_count == 1
@@ -872,7 +880,7 @@ async def _failure_state_from_events(harness: AsyncHarness, task: TaskExecution)
 
     resume = await load_resume_state(
         harness.tenant.session_factory,
-        task,
+        load_frozen_execution(task),
         operations=None,
     )
     assert resume is not None
@@ -1032,7 +1040,7 @@ async def test_recovery_compares_the_prepared_hash_not_the_assistant_arguments(
 
     resume = await load_resume_state(
         tenant.session_factory,
-        await fetch(tenant, task.id),
+        load_frozen_execution(await fetch(tenant, task.id)),
         operations=harness.operations,
         ensure_child=ensure_child,
     )
@@ -1104,7 +1112,7 @@ async def test_checkpoint_failure_state_does_not_mask_newer_events(harness: Asyn
     await sink.flush()
 
     resume = await load_resume_state(
-        tenant.session_factory, await fetch(tenant, task.id), operations=None
+        tenant.session_factory, load_frozen_execution(await fetch(tenant, task.id)), operations=None
     )
 
     assert resume is not None
@@ -1158,7 +1166,7 @@ async def test_resume_state_reports_pending_and_ready_per_call(harness: AsyncHar
     refreshed = await fetch(tenant, task.id)
 
     resume = await load_resume_state(
-        tenant.session_factory, refreshed, operations=harness.operations
+        tenant.session_factory, load_frozen_execution(refreshed), operations=harness.operations
     )
     assert isinstance(resume, ResumeState)
     assert [item.call_id for item in resume.pending] == ["call-2"]

@@ -255,6 +255,29 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
             if item.get("evidence_preview"):
                 parts.append(f"evidence={item.get('evidence_preview')}")
             lines.append(" / ".join(parts))
+    budget = _mapping(_mapping(execution.get("snapshot")).get("effective_budget"))
+    if "history_budget_tokens" in budget:
+        lines.append(
+            f"- 冻结预算: history_budget_tokens={budget.get('history_budget_tokens')}，"
+            f"persist_threshold_bytes={budget.get('persist_threshold_bytes')}"
+        )
+    lines.extend(["", "## 压缩统计", ""])
+    compaction = _mapping(summary.get("compaction"))
+    lines.append(
+        f"- budget 层: fired={compaction.get('budget_fired', 0)}，"
+        f"丢弃组={compaction.get('groups_dropped', 0)}，"
+        f"marker-only={compaction.get('marker_only', 0)}"
+    )
+    lines.append(
+        f"- degraded: occurrences={compaction.get('degraded_occurrences', 0)}，"
+        f"unique_results={compaction.get('degraded_unique_results', 0)}，"
+        f"含降级事件={compaction.get('degraded_event_count', 0)}"
+    )
+    lines.append(
+        f"- summary 层: fired={compaction.get('summary_fired', 0)}，"
+        f"groups={compaction.get('summary_groups', 0)}，"
+        f"bytes_saved={compaction.get('summary_bytes_saved', 0)}"
+    )
     lines.extend(["", "## 耗时", ""])
     timing = _mapping(summary.get("timing"))
     lines.extend(_timing_lines(timing))

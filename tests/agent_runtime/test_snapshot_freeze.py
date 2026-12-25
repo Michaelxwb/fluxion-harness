@@ -197,9 +197,13 @@ def test_background_snapshot_freezes_result_contract_without_unrelated_metadata(
         skill_id=uuid.uuid4(), artifact_id=uuid.uuid4(), key="review", name="review",
         description="Review a draft", version="1.0.0", checksum=checksum,
         storage_key="skills/review.zip", source=SkillSource.ADMIN, risk_level="normal",
-        frontmatter={"result_contract": contract, "unused": "not part of execution"},
+        frontmatter={
+            "entrypoint": "scripts/check.py", "result_contract": contract, "unused": "not part of execution",
+        },
     )
     frozen = build_task_snapshot(agent=agent, model=model, skill=skill, workspace=workspace)
     skill.frontmatter["result_contract"]["entrypoint"] = "scripts/changed.py"
     assert frozen["skills"][0]["result_contract"]["entrypoint"] == "scripts/check.py"
+    skill.frontmatter["entrypoint"] = "scripts/changed.py"
+    assert frozen["skills"][0]["entrypoint"] == "scripts/check.py"
     assert "unused" not in frozen["skills"][0]

@@ -1,5 +1,7 @@
+import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -634,6 +636,74 @@ async def test_per_request_timeout_overrides_the_client_default() -> None:
         "pool": 0.02,
     }, "调用方给的剩余预算必须落到这次请求上"
     assert seen[1].extensions["timeout"]["read"] == 30.0, "没给就沿用 client 的默认超时"
+
+
+async def test_total_timeout_is_globally_capped_by_algorithm_limit() -> None:
+    """即使调用方传入更大的超时，provider 外层总时长也不得超过 60s 全局上限。"""
+    provider = _provider(lambda request: httpx.Response(200, json={"choices": []}))
+    try:
+        request = ModelRequest(
+            model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=120.0
+        )
+        assert provider._total_timeout_sec(request) == 60.0
+    finally:
+        await provider.aclose()
+
+
+async def test_complete_enforces_total_request_timeout() -> None:
+    """请求整体超时（不只 httpx 单次读超时）后应快速转为 ModelUnavailableError。"""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(10)
+        return httpx.Response(200, json={"choices": []})
+
+    provider = _provider(handler)
+    try:
+        started = time.monotonic()
+        with pytest.raises(ModelUnavailableError, match="timed out"):
+            await provider.complete(
+                ModelRequest(model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=0.05)
+            )
+        assert time.monotonic() - started < 1.0
+    finally:
+        await provider.aclose()
+
+
+async def test_stream_enforces_total_request_timeout_with_partial_output() -> None:
+    """流式持续不结束也必须受单次总时长约束，且已收到的增量保持原样。"""
+
+    class _StalledStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            await asyncio.sleep(10)
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_StalledStream(),
+        )
+
+    deltas: list[str] = []
+
+    async def on_delta(text: str) -> None:
+        deltas.append(text)
+
+    provider = _provider(handler)
+    try:
+        started = time.monotonic()
+        with pytest.raises(ModelUnavailableError, match="timed out"):
+            await provider.stream(
+                ModelRequest(model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=0.05),
+                on_delta,
+            )
+        assert time.monotonic() - started < 1.0
+        assert deltas == ["partial"]
+    finally:
+        await provider.aclose()
 
 
 async def test_stream_without_a_completion_signal_is_not_reported_as_stopped() -> None:

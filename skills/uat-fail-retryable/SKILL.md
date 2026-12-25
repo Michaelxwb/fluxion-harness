@@ -16,7 +16,7 @@ invocation_contract:
 只用于 B-02 同类失败阈值对照。每次调用向 stderr 输出相同的结构化错误并退出 1：
 
 ```json
-{"error":{"code":"UAT_ALWAYS_FAIL","message":"uat fail retryable","retryable":true}}
+{"ok":false,"error":{"code":"UAT_ALWAYS_FAIL","message":"uat fail retryable","retryable":true}}
 ```
 
 不读文件、不访问网络、不写数据。

@@ -82,6 +82,26 @@ def test_child_symlink_is_skipped(tmp_path: Path) -> None:
     assert files == ()
 
 
+def test_stream_copy_into_output_dir_rejects_symlink_and_copies_bounded(tmp_path: Path) -> None:
+    from muad_skill_sdk.path_safety import (
+        UnsafePathError,
+        copy_file_into_dir_no_follow,
+    )
+
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"streamed-content")
+    destination = tmp_path / "dest"
+    destination.mkdir()
+    copy_file_into_dir_no_follow(destination, ("nested", "out.txt"), source)
+    assert (destination / "nested" / "out.txt").read_bytes() == b"streamed-content"
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (destination / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(UnsafePathError):
+        copy_file_into_dir_no_follow(destination, ("link", "out.txt"), source)
+
+
 def test_missing_output_directory_has_no_outputs(tmp_path: Path) -> None:
     workspace, output = _workspace(tmp_path)
 

@@ -8,8 +8,12 @@ from typing import Any
 
 import httpx
 import pytest
-from muad_agent_core.tools import AttachmentReadTools, ResolvedAttachment, ToolError
-from muad_agent_core.tools.attachments import read_text_segment
+from muad_agent_core.tools import ToolError
+from muad_agent_tools.shared.attachments import (
+    AttachmentReadTools,
+    ResolvedAttachment,
+    read_text_segment,
+)
 from muad_agent_worker.infrastructure.task_artifact_client import TaskArtifactClient
 
 
@@ -52,7 +56,7 @@ async def test_shared_read_tools_reject_non_text_but_view_image_returns_follow_u
     ) -> ResolvedAttachment:
         if artifact_id == "image":
             return ResolvedAttachment("image", "image/png", "x.png", b"png")
-        return ResolvedAttachment("bin", "application/pdf", "x.pdf", b"%PDF")
+        return ResolvedAttachment("bin", "application/octet-stream", "x.bin", b"\x00\x01")
 
     tools = AttachmentReadTools(resolver)
 

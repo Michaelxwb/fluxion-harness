@@ -33,6 +33,7 @@ from .scheduling import (
     SnapshotSkill,
     SnapshotTool,
     TaskExecutionSnapshotV4,
+    snapshot_error_path,
 )
 from .skill_invocation import validate_skill_argv
 from .skill_results import frozen_skill_result_contract
@@ -77,6 +78,8 @@ def _skill_entry(skill: ResolvedSkill, workspace: WorkspaceRef) -> dict[str, Any
         },
         "platforms": list(dict.fromkeys(platforms)),
     }
+    if "entrypoint" in skill.frontmatter:
+        entry["entrypoint"] = skill.frontmatter["entrypoint"]
     if contract is not None:
         entry["result_contract"] = contract.model_dump(mode="json")
     return entry
@@ -171,6 +174,18 @@ class ScheduleSnapshotInvalid(ValueError):
 
     code = "SCHEMA_INCOMPATIBLE"
 
+    def __init__(self, reason: str, path: str = "/") -> None:
+        self.reason = reason
+        self.path = path
+        super().__init__(f"{reason} at {path}")
+
+    @classmethod
+    def from_validation(cls, exc: ValidationError) -> ScheduleSnapshotInvalid:
+        error = exc.errors(include_input=False, include_url=False)[0]
+        if error["type"] == "snapshot_secret_key":
+            return cls("secret_key", error["ctx"]["path"])
+        return cls("invalid_schema", snapshot_error_path(error["loc"]))
+
 
 #: `snapshot_bytes` 是**包含自身**的序列化字节数；自指只影响十进制位数，最多两轮收敛。
 _MAX_BYTES_SEAL_ROUNDS = 4
@@ -183,12 +198,14 @@ def schedule_snapshot_hash(snapshot: Mapping[str, Any]) -> str:
 
 def _seal_snapshot(document: dict[str, Any]) -> dict[str, Any]:
     """把 `snapshot_bytes` 固定成最终文本自身的字节数（不动点迭代）。"""
+    # 除整数字段本身的十进制位数外，规范 JSON 的其余字节恒定。
+    fixed_bytes = len(canonical_json(document).encode("utf-8")) - len(str(document["snapshot_bytes"]))
     for _ in range(_MAX_BYTES_SEAL_ROUNDS):
-        size = len(canonical_json(document).encode("utf-8"))
+        size = fixed_bytes + len(str(document["snapshot_bytes"]))
         if document["snapshot_bytes"] == size:
             return document
         document["snapshot_bytes"] = size
-    raise ScheduleSnapshotInvalid("snapshot_bytes did not converge")
+    raise ScheduleSnapshotInvalid("invalid_size", "/snapshot_bytes")
 
 
 def build_schedule_snapshot(
@@ -290,7 +307,7 @@ def _validate_schedule_snapshot(
             window=dict(window) if window is not None else None,
         )
     except ValidationError as exc:
-        raise ScheduleSnapshotInvalid(str(exc)) from exc
+        raise ScheduleSnapshotInvalid.from_validation(exc) from None
 
 
 def load_schedule_snapshot(raw: Mapping[str, Any]) -> TaskExecutionSnapshotV4:
@@ -300,13 +317,11 @@ def load_schedule_snapshot(raw: Mapping[str, Any]) -> TaskExecutionSnapshotV4:
     """
     document = dict(raw)
     if document.get("schema_version") != SCHEDULE_SNAPSHOT_SCHEMA_VERSION:
-        raise ScheduleSnapshotInvalid(
-            f"unsupported schedule snapshot schema_version: {document.get('schema_version')!r}"
-        )
+        raise ScheduleSnapshotInvalid("unsupported_version", "/schema_version")
     try:
         return TaskExecutionSnapshotV4.model_validate(document)
-    except ValueError as exc:
-        raise ScheduleSnapshotInvalid(str(exc)) from exc
+    except ValidationError as exc:
+        raise ScheduleSnapshotInvalid.from_validation(exc) from None
 
 
 def schedule_snapshot_bytes(snapshot: Mapping[str, Any]) -> int:

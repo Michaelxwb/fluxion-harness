@@ -29,7 +29,7 @@ from muad_agent_runtime.application.attachments.task_artifacts import (
     load_task_owner,
     write_task_artifact,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     Conversation,
@@ -260,11 +260,27 @@ async def test_workspace_metadata_registration_reads_shared_output(
         lease_epoch=0,
     )
 
-    response = await client.post(
-        "/internal/artifacts/workspace",
-        json=body.model_dump(mode="json"),
-        headers={"X-Tenant-Id": task_tenant.tenant_id},
-    )
+    from muad_agent_runtime.application.attachments import task_artifacts
+
+    metric_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    original = task_artifacts.record_output_registration
+
+    def spy(*args: Any, **kwargs: Any) -> None:
+        metric_calls.append((args, kwargs))
+        original(*args, **kwargs)
+
+    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+
+    monkeypatch.setattr(task_artifacts, "record_output_registration", spy)
+    with _capture_sql(get_engine()) as statements:
+        response = await client.post(
+            "/internal/artifacts/workspace",
+            json=body.model_dump(mode="json"),
+            headers={"X-Tenant-Id": task_tenant.tenant_id},
+        )
+    reads = [sql for sql in statements if "FROM task.task_execution" in sql]
+    assert len(reads) == 2
+    assert "FOR UPDATE" not in reads[0] and "FOR UPDATE" in reads[1]
 
     assert response.status_code == 200, response.text
     data = _data(response)
@@ -273,6 +289,16 @@ async def test_workspace_metadata_registration_reads_shared_output(
     assert rows[0].storage_key.startswith("tasks/")
     assert (artifact_root / rows[0].storage_key).read_bytes() == content
     assert data["checksum"] == body.checksum
+    stages = {
+        args[0]
+        for args, _kwargs in metric_calls
+        if len(args) >= 2 and args[1] in {"ok", "hit", "miss"}
+    }
+    assert {"collect", "trust", "precheck", "stage", "publish", "commit"} <= stages
+    assert any(
+        kwargs.get("hash_bytes") and kwargs.get("logical_read_bytes")
+        for _args, kwargs in metric_calls
+    )
 
 
 async def test_skill_origin_registration_reads_output_root(

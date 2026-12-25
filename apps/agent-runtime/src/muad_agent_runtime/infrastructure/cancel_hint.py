@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import builtins
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Protocol, cast
 
 from muad_common.redis_client import create_redis_client
@@ -20,6 +21,8 @@ class AsyncRedisLike(Protocol):
 
     async def exists(self, name: str) -> int: ...
 
+    async def mget(self, keys: list[str]) -> list[object]: ...
+
     async def ping(self) -> bool: ...
 
     async def aclose(self) -> None: ...
@@ -30,6 +33,8 @@ class CancelHintStore(Protocol):
 
     async def is_set(self, run_id: uuid.UUID) -> bool: ...
 
+    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> builtins.set[uuid.UUID]: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -39,6 +44,9 @@ class NullCancelHintStore:
 
     async def is_set(self, run_id: uuid.UUID) -> bool:
         return False
+
+    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> builtins.set[uuid.UUID]:
+        return set()
 
     async def aclose(self) -> None:
         return None
@@ -61,6 +69,26 @@ class RedisCancelHintStore:
         except (RedisError, RedisClusterException):
             logger.warning("cancel_hint_read_failed")
             return False
+
+    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> builtins.set[uuid.UUID]:
+        ids = list(dict.fromkeys(run_ids))
+        if not ids:
+            return set()
+        keys = [f"{CANCEL_HINT_KEY_PREFIX}{run_id}" for run_id in ids]
+        try:
+            mget_nonatomic = getattr(self._client, "mget_nonatomic", None)
+            if callable(mget_nonatomic):
+                values = await mget_nonatomic(keys)
+            else:
+                values = await self._client.mget(keys)
+        except (RedisError, RedisClusterException):
+            logger.warning("cancel_hint_read_many_failed")
+            raise
+        return {
+            run_id
+            for run_id, value in zip(ids, values, strict=True)
+            if value is not None
+        }
 
     async def aclose(self) -> None:
         await self._client.aclose()

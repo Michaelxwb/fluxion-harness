@@ -26,12 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.agentic.run import AgenticDependencies
 from ..application.agentic.session_context import DbSessionContextReader
-from ..application.agentic.snapshot import load_frozen_execution
+from ..application.agentic.snapshot import FrozenAgenticExecution
 from ..application.agentic.suspension import AgenticSuspension
 from ..application.ports import PlatformSettingsClient
 from ..infrastructure.console_credentials import ConsoleCredentialClient
 from ..infrastructure.http_clients import WorkerHttpPools
-from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_artifact_client import TaskArtifactClient
 from ..infrastructure.task_capacity_client import TaskCapacityClient
 from ..infrastructure.task_operation_client import TaskOperationClient
@@ -144,11 +143,10 @@ def build_agentic_executor(
     )
 
     def skill_runner(
-        task: TaskExecution, suspension: AgenticSuspension, egress: HostEgressExecution | None,
+        frozen: FrozenAgenticExecution, suspension: AgenticSuspension, egress: HostEgressExecution | None,
     ) -> AgenticSkillTools:
-        frozen = load_frozen_execution(task)
         return AgenticSkillTools(
-            task=task,
+            task=frozen.task,
             resolver=skill_artifact_cache,
             executor=skill_executor,
             settings=settings,

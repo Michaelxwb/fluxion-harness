@@ -42,6 +42,7 @@ def test_e03_masking_does_not_touch_token_counts() -> None:
             "input_tokens": 100,
             "output_tokens": 20,
             "max_tokens": 4096,
+            "history_budget_tokens": 251904,
             "api_key": "sk-live",
             "Authorization": "Bearer token-value-123",
         }
@@ -49,8 +50,45 @@ def test_e03_masking_does_not_touch_token_counts() -> None:
     assert masked["input_tokens"] == 100
     assert masked["output_tokens"] == 20
     assert masked["max_tokens"] == 4096
+    assert masked["history_budget_tokens"] == 251904
     assert "sk-live" not in json.dumps(masked)
     assert "token-value-123" not in json.dumps(masked)
+
+
+def test_e03_history_budget_tokens_is_verifiable_in_json_and_markdown() -> None:
+    bundle = _run_bundle(status="COMPLETED", error_code=None)
+    section = bundle.sections["runtime.canonical_event"]
+    sections = dict(bundle.sections)
+    sections["runtime.runtime_snapshot"] = type(section)(
+        status="ok",
+        rows=(
+            {
+                "policy_json": {
+                    "compaction": {
+                        "history_budget_tokens": 251904,
+                        "tool_result": {"persist_threshold_bytes": 32768},
+                        "summary": {"enabled": True},
+                    }
+                }
+            },
+        ),
+    )
+    bundle = type(bundle)(
+        kind=bundle.kind,
+        record=bundle.record,
+        sections=sections,
+        truncation=bundle.truncation,
+        database_snapshot=bundle.database_snapshot,
+    )
+    report = build_report(bundle, build_diagnosis(bundle))
+    archive_bytes = render_zip(report)
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        payload = json.loads(archive.read("report.json"))
+        markdown = archive.read("report.md").decode("utf-8")
+    assert payload["execution"]["snapshot"]["effective_budget"]["history_budget_tokens"] == 251904
+    assert payload["execution"]["snapshot"]["effective_budget"]["persist_threshold_bytes"] == 32768
+    assert "history_budget_tokens=251904" in markdown
+    assert "history_budget_tokens=***" not in markdown
 
 
 def test_e03_masking_covers_quoted_json_cookie_pem_credentials() -> None:

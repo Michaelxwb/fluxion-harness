@@ -20,7 +20,7 @@ from ..tools.outcome import (
     FailureScope,
     SecurityDisposition,
 )
-from .termination import FailureEvidence, FailureState
+from .termination import FailureEvidence, FailureState, ReviewState
 
 #: Why the pre-dispatch gate refused a call. Frozen into the tool error and failure state.
 RETRY_GATE_BLOCKED_ATTEMPT = "BLOCKED_ATTEMPT"
@@ -59,7 +59,7 @@ class FailureSignal:
     external_started: bool = False
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
-    review_progress: tuple[str, int, int] | None = None
+    review_progress: tuple[str, int, int, int, str] | None = None
     artifact_refs: tuple[FailureArtifactRef, ...] = ()
     required_count: int = 0
     all_required_registered: bool = False
@@ -470,10 +470,11 @@ def _count_failure(
     source_call_id: str = "",
     blocked_attempts: frozenset[str] | None = None,
     blocked_attempt_sources: Mapping[str, str] | None = None,
+    force_no_progress: bool = False,
 ) -> FailureState:
     counts = dict(state.identical_failures)
     counts[key] = counts.get(key, 0) + 1
-    no_progress = state.no_progress or counts[key] >= max(
+    no_progress = state.no_progress or force_no_progress or counts[key] >= max(
         MIN_IDENTICAL_FAILURES, max_identical_failures
     )
     blocked = blocked_attempts if blocked_attempts is not None else state.blocked_attempts
@@ -527,31 +528,85 @@ def _count_failure(
     )
 
 
+def _review_values(
+    raw: tuple[str, int, int] | tuple[str, int, int, int, str],
+) -> tuple[str, int, int, int, str]:
+    if len(raw) == 3:
+        draft, revision, errors = raw
+        return draft, revision, errors, 0, ""
+    draft, revision, errors, warnings, digest = raw
+    return draft, revision, errors, warnings, digest
+
+
 def _review_progress(
     state: FailureState, signal: FailureSignal, *, max_identical_failures: int,
 ) -> FailureState:
     assert signal.review_progress is not None
-    draft, revision, errors = signal.review_progress
-    previous = state.reviews.get(draft)
+    draft, revision, errors, warnings, digest = _review_values(signal.review_progress)
     key = f"review:{draft}:NO_PROGRESS"
-    if previous is None or errors == 0 or (revision > previous[0] and errors < previous[1]):
+    current = (revision, errors, warnings, digest)
+    previous = state.reviews.get(draft)
+    if errors == 0:
         counts = dict(state.identical_failures)
         counts.pop(key, None)
         pending_ordinary = state.pending_ordinary_failure
-        if (
-            pending_ordinary is not None
-            and pending_ordinary.tool == signal.tool
-        ):
+        if pending_ordinary is not None and pending_ordinary.tool == signal.tool:
             pending_ordinary = None
         return replace(
             state,
-            reviews={**state.reviews, draft: (revision, errors)},
+            reviews={k: v for k, v in state.reviews.items() if k != draft},
             identical_failures=counts,
             pending_ordinary_failure=pending_ordinary,
         )
+    if previous is None:
+        counts = dict(state.identical_failures)
+        counts.pop(key, None)
+        pending_ordinary = state.pending_ordinary_failure
+        if pending_ordinary is not None and pending_ordinary.tool == signal.tool:
+            pending_ordinary = None
+        return replace(
+            state,
+            reviews={
+                **state.reviews,
+                draft: ReviewState(last=current, best=(revision, errors)),
+            },
+            identical_failures=counts,
+            pending_ordinary_failure=pending_ordinary,
+        )
+    if digest and previous.last == current:
+        evidence = replace(_evidence(signal), code="SKILL_REVIEW_NO_PROGRESS")
+        return _count_failure(
+            state,
+            evidence,
+            key=key,
+            max_identical_failures=max_identical_failures,
+            force_no_progress=True,
+        )
+    if revision > previous.best[0] and errors < previous.best[1]:
+        counts = dict(state.identical_failures)
+        counts.pop(key, None)
+        pending_ordinary = state.pending_ordinary_failure
+        if pending_ordinary is not None and pending_ordinary.tool == signal.tool:
+            pending_ordinary = None
+        return replace(
+            state,
+            reviews={
+                **state.reviews,
+                draft: ReviewState(last=current, best=(revision, errors)),
+            },
+            identical_failures=counts,
+            pending_ordinary_failure=pending_ordinary,
+        )
+    updated = replace(
+        state,
+        reviews={
+            **state.reviews,
+            draft: ReviewState(last=current, best=previous.best),
+        },
+    )
     evidence = replace(_evidence(signal), code="SKILL_REVIEW_NO_PROGRESS")
     return _count_failure(
-        state,
+        updated,
         evidence,
         key=key,
         max_identical_failures=max_identical_failures,

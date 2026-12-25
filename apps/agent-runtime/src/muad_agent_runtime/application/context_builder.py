@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..infrastructure.db import SessionFactoryProvider
 from ..infrastructure.models.runtime import Artifact, CanonicalEvent, Conversation
 from .attachments.inbound import attachments_from_payload, render_attachment_reference
-from .attachments.tool_results import reference_payload
+from .attachments.tool_results import TOOL_RESULT_ARTIFACT_TYPE, reference_payload
 from .context_events import covered_up_to, latest_summary, protected_event_ids
 from .human_input_outcome import human_input_context_note
 from .memory_confirmation_outcome import confirmation_context_note
@@ -39,6 +39,9 @@ HISTORY_EVENT_TYPES = (
     "BACKGROUND_RESULT",
     "TOOL_SUBMISSION_FAILED",
 )
+
+#: Confirmed terminal facts that may turn an unmatched tool call into an unknown/cancelled fact.
+TERMINAL_TOOL_FACT_EVENT_TYPES = ("CANCEL", "RUN_COMPLETED", "RUN_FAILED")
 
 #: keyset 分页的单页事件数：只是查询分块，不是历史上限。
 READ_PAGE_SIZE = 20
@@ -108,7 +111,8 @@ class DbBackedContextBuilder:
         self._session_factory = session_factory
 
     async def load_skill_context(
-        self, *, tenant_id: str, conversation_id: uuid.UUID, run_id: uuid.UUID
+        self, *, tenant_id: str, conversation_id: uuid.UUID, run_id: uuid.UUID,
+        restoring: Collection[uuid.UUID] = (),
     ) -> ActiveSkillContext:
         """Read this Run's completed Skill loads independently of the recent-history window."""
         async with self._session_factory()() as session:
@@ -127,10 +131,11 @@ class DbBackedContextBuilder:
                     )
                 )
             )
-            references = await self._artifact_references(
-                session, tenant_id, [event.artifact_id for event in events if event.artifact_id]
-            )
-        return _active_skill_context(events, references)
+            loads = _active_skill_loads(events)
+            if not loads:
+                return ActiveSkillContext()
+            references = await self._artifact_references(session, tenant_id, events, restoring)
+        return _active_skill_context(events, references, loads)
 
     async def load_history(
         self,
@@ -143,6 +148,7 @@ class DbBackedContextBuilder:
         through_seq: int | None = None,
         unconsumed_run_id: uuid.UUID | None = None,
         consumed_event_seq: int = 0,
+        restoring: Collection[uuid.UUID] = (),
     ) -> LoadedHistory:
         """Read owned canonical history within the token read budget; never trim or write."""
         if isinstance(budget_tokens, bool) or budget_tokens < 1:
@@ -224,9 +230,14 @@ class DbBackedContextBuilder:
             events = _merge_events(
                 head_events, material_events, tail_events, protected_events, previous_exchange,
             )
-            references = await self._artifact_references(
-                session, tenant_id, [event.artifact_id for event in events if event.artifact_id]
+            events = await self._attach_terminal_tool_facts(
+                session,
+                tenant_id,
+                conversation_id,
+                events,
+                through_seq=through_seq,
             )
+            references = await self._artifact_references(session, tenant_id, events, restoring)
             earlier = await self._earlier_records(
                 session,
                 tenant_id,
@@ -263,6 +274,44 @@ class DbBackedContextBuilder:
             head_end_seq=head_end,
             earlier_records=earlier,
         )
+
+    @staticmethod
+    async def _attach_terminal_tool_facts(
+        session: AsyncSession,
+        tenant_id: str,
+        conversation_id: uuid.UUID,
+        events: list[CanonicalEvent],
+        *,
+        through_seq: int | None,
+    ) -> list[CanonicalEvent]:
+        """Read cancel/interruption facts only when an assistant turn left a tool call unmatched."""
+        paired = _paired_tool_results(events, {})
+        incomplete = [
+            event
+            for event in events
+            if event.event_type == "ASSISTANT_TURN"
+            and any(
+                call.id not in paired.get(event.seq, {})
+                for call in _tool_calls((event.payload_json or {}).get("tool_calls"))
+            )
+        ]
+        if not incomplete:
+            return events
+        minimum_seq = min(event.seq for event in incomplete)
+        statement = _select_events().where(
+            CanonicalEvent.tenant_id == tenant_id,
+            CanonicalEvent.conversation_id == conversation_id,
+            ((CanonicalEvent.is_deleted) == sa.false()),
+            CanonicalEvent.event_type.in_(TERMINAL_TOOL_FACT_EVENT_TYPES),
+            CanonicalEvent.seq > minimum_seq,
+            CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
+        ).order_by(CanonicalEvent.seq)
+        terminal = _events_from_mappings(
+            _event_mappings(await session.execute(statement))
+        )
+        if not terminal:
+            return events
+        return _merge_events(events, terminal)
 
     @staticmethod
     async def _read_previous_exchange(
@@ -582,38 +631,48 @@ class DbBackedContextBuilder:
         return tuple(conditions)
 
     async def _artifact_references(
-        self,
-        session: Any,
-        tenant_id: str,
-        artifact_ids: list[uuid.UUID],
+        self, session: AsyncSession, tenant_id: str, events: Sequence[CanonicalEvent],
+        restoring: Collection[uuid.UUID],
     ) -> dict[uuid.UUID, dict[str, JsonValue]]:
-        """外置产物的完整引用（含落库时的头尾预览，**不再二次截断**）。
-
-        重建要还原"当时发出去的那份"引用 JSON（ADR-05），而那份预览是 `preview_head_tail`
-        按配置裁出来的；在这里再截一刀就会与实发不等。
-        """
-        if not artifact_ids:
-            return {}
-        rows = (
-            await session.execute(
-                select(
-                    Artifact.id, Artifact.size, Artifact.checksum, Artifact.preview_text
-                ).where(
-                    Artifact.id.in_(artifact_ids),
-                    Artifact.tenant_id == tenant_id,
-                    ((Artifact.is_deleted) == sa.false()),
-                )
-            )
-        ).mappings().all()
-        return {
-            row["id"]: {
-                "artifact_id": str(row["id"]),
-                "size": row["size"],
-                "checksum": row["checksum"],
-                "preview": row["preview_text"] or "",
-            }
-            for row in rows
+        """同一批查询恢复直接引用和长等待后按来源事件外置的结果（含同轮工具）。"""
+        ids = {event.artifact_id for event in events if event.artifact_id}
+        local_runs = {
+            event.run_id for event in events
+            if event.event_type == "TOOL_CALL" and event.id not in restoring
+            and (event.payload_json or {}).get("local_skill")
         }
+        delayed = {
+            (event.run_id, str(event.id)): event.id for event in events
+            if event.run_id in local_runs and event.event_type == "TOOL_CALL"
+            and not event.artifact_id and event.id not in restoring
+        }
+        if not ids and not delayed:
+            return {}
+        source = Artifact.metadata_json["source_event_id"].astext
+        match: sa.ColumnElement[bool] = Artifact.id.in_(ids)
+        if delayed:
+            match = sa.or_(match, sa.and_(
+                Artifact.run_id.in_(local_runs),
+                Artifact.artifact_type == TOOL_RESULT_ARTIFACT_TYPE,
+                source.in_([key for _, key in delayed]),
+            ))
+        rows = await session.execute(
+            select(Artifact.id, Artifact.size, Artifact.checksum, Artifact.preview_text,
+                   Artifact.run_id, source.label("source"), Artifact.artifact_type)
+            .where(Artifact.tenant_id == tenant_id, Artifact.is_deleted.is_(False), match)
+        )
+        references: dict[uuid.UUID, dict[str, JsonValue]] = {}
+        for row in rows:
+            ref: dict[str, JsonValue] = {
+                "artifact_id": str(row.id), "size": row.size, "checksum": row.checksum,
+                "preview": row.preview_text or "",
+            }
+            if row.id in ids:
+                references[row.id] = ref
+            event_id = delayed.get((row.run_id, row.source))
+            if event_id and row.artifact_type == TOOL_RESULT_ARTIFACT_TYPE:
+                references[event_id] = ref
+        return references
 
 
 def _is_current_input(event: CanonicalEvent, current_message_id: str | None) -> bool:
@@ -639,26 +698,26 @@ def _merge_events(*groups: Sequence[CanonicalEvent]) -> list[CanonicalEvent]:
     return sorted(unique.values(), key=lambda event: event.seq)
 
 
-def _active_skill_context(
-    events: Sequence[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
-) -> ActiveSkillContext:
+def _active_skill_loads(events: Sequence[CanonicalEvent]) -> dict[str, tuple[str, str]]:
     fold = fold_events([
         {"event_type": event.event_type, "payload": event.payload_json or {}}
         for event in events
     ])
-    latest: dict[str, str] = {}
+    latest: dict[str, tuple[str, str]] = {}
     for call in fold.calls:
         key = call.declaration.arguments.get("skill_key")
         if (call.declaration.tool_name == "load_skill" and isinstance(key, str) and key
                 and call.completed is not None and call.completed.status == "OK"):
-            latest[key] = call.declaration.call_id
-    selected = set(latest.values())
+            latest[key] = call.declaration.call_id, call.completed.content
+    return latest
+
+
+def _active_skill_context(
+    events: Sequence[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]],
+    latest: Mapping[str, tuple[str, str]],
+) -> ActiveSkillContext:
+    contents = dict(latest.values())
     results = _paired_tool_results(list(events), references)
-    contents = {
-        call.declaration.call_id: call.completed.content
-        for call in fold.calls
-        if call.declaration.call_id in selected and call.completed is not None
-    }
     for turn_results in results.values():
         for call_id, message in turn_results.items():
             if call_id in contents:
@@ -667,10 +726,44 @@ def _active_skill_context(
         _tool_exchange(event, results.get(event.seq, {}))
         for event in events
         if event.event_type == "ASSISTANT_TURN" and any(
-            call.id in selected for call in _tool_calls((event.payload_json or {}).get("tool_calls"))
+            call.id in contents for call in _tool_calls((event.payload_json or {}).get("tool_calls"))
         )
     )
     return ActiveSkillContext(tuple(latest), tuple(group for group in groups if group))
+
+
+def _terminal_tool_fact(
+    events: Sequence[CanonicalEvent], turn: CanonicalEvent
+) -> tuple[str, CanonicalEvent] | None:
+    """Confirmed terminal fact after an assistant turn: user cancel or execution interruption."""
+    for event in events:
+        if event.seq <= turn.seq or event.run_id != turn.run_id:
+            continue
+        if event.event_type == "CANCEL":
+            return "cancelled", event
+        if event.event_type == "RUN_FAILED":
+            return "interrupted", event
+        if event.event_type == "RUN_COMPLETED":
+            status = (event.payload_json or {}).get("status")
+            if status == "CANCELLED":
+                return "cancelled", event
+            if status == "FAILED":
+                return "interrupted", event
+            if status in ("COMPLETED", "SUCCEEDED"):
+                return None
+    return None
+
+
+def _synthetic_tool_content(kind: str) -> str:
+    if kind == "cancelled":
+        return (
+            "[工具调用未完成：结果未知（用户已取消）；"
+            "用户已停止，未再次明确要求不得自动恢复全量执行。]"
+        )
+    return (
+        "[工具调用未完成：结果未知（执行中断）；"
+        "未确认的外部副作用保持未知，不要自动恢复全量执行。]"
+    )
 
 
 def _is_pending_review_result(payload: Mapping[str, JsonValue]) -> bool:
@@ -682,20 +775,22 @@ def _is_pending_review_result(payload: Mapping[str, JsonValue]) -> bool:
 def _paired_tool_results(
     events: list[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
-    """按 Run 与声明轮次配对工具结果。
+    """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。
 
-    同一声明出现多条结果时的取舍：**真实结果覆盖合成结果**（审核转人工重放会先写
-    "待审批未执行"的合成结果、待人工批准后再写真实执行结果，两者同 tool_call_id），
-    其余一律保留**首条**——既让重放闭环取到真实结果，又不让同一轮的重复结果覆盖原始结果，
-    且不再依赖事件顺序。跨轮复用调用 ID 时由新的 ASSISTANT_TURN 重新绑定 turn_seq。
+    Unmatched calls only get a synthetic unknown TOOL message when a later
+    CANCEL/RUN_FAILED fact confirms the turn was cancelled/interrupted.
     """
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
+    declared: dict[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]] = {}
     synthetic: dict[tuple[int, str], bool] = {}
     for event in events:
         payload = event.payload_json or {}
         if event.event_type == "ASSISTANT_TURN":
-            for call in _tool_calls(payload.get("tool_calls")):
+            calls = _tool_calls(payload.get("tool_calls"))
+            if calls:
+                declared[event.seq] = (event, calls)
+            for call in calls:
                 pending[event.run_id, call.id] = event.seq
         elif event.event_type == "TOOL_CALL":
             call_id = payload.get("tool_call_id")
@@ -712,7 +807,7 @@ def _paired_tool_results(
                 if is_synthetic:
                     continue  # 已存合成结果：保留首条合成
                 # 真实结果覆盖此前的合成结果（放行覆盖）
-            artifact_ref = references.get(event.artifact_id) if event.artifact_id else None
+            artifact_ref = references.get(event.artifact_id or event.id)
             results.setdefault(turn_seq, {})[call_id] = ModelMessage(
                 role=ModelRole.TOOL,
                 content=_tool_message_content(payload, artifact_ref),
@@ -722,7 +817,33 @@ def _paired_tool_results(
                 origin="TOOL",
             )
             synthetic[key] = is_synthetic
+    _fill_interrupted_calls(events, declared, results)
     return results
+
+
+def _fill_interrupted_calls(
+    events: Sequence[CanonicalEvent],
+    declared: Mapping[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]],
+    results: dict[int, dict[str, ModelMessage]],
+) -> None:
+    for turn_seq, (turn, calls) in declared.items():
+        missing = [call for call in calls if call.id not in results.get(turn_seq, {})]
+        if not missing:
+            continue
+        fact = _terminal_tool_fact(events, turn)
+        if fact is None:
+            continue
+        kind, terminal = fact
+        content = _synthetic_tool_content(kind)
+        for call in missing:
+            results.setdefault(turn_seq, {})[call.id] = ModelMessage(
+                role=ModelRole.TOOL,
+                content=content,
+                tool_call_id=call.id,
+                source_event_id=str(terminal.id),
+                source_event_seq=terminal.seq,
+                origin="TOOL",
+            )
 
 
 def _history_entries(

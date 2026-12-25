@@ -14,6 +14,7 @@ def main() -> int:
         print(
             json.dumps(
                 {
+                    "ok": False,
                     "error": {
                         "code": "UAT_CUSTOMER_UNKNOWN",
                         "message": (

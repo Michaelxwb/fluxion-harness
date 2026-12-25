@@ -9,7 +9,6 @@ from muad_agent_core.skill import ScriptSkillExecutor, SkillExecutionRequest, Sk
 from muad_agent_worker.delivery.messages import build_delivery_message
 from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.worker.execution_outcomes import OutcomeKind, interpret_execution
-from muad_api import AppError
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_console_platform.infrastructure.skill_validator import checksum_of, validated_package
 from muad_skill_sdk import SkillPackage, locate_package_root
@@ -78,17 +77,15 @@ def test_failed_script_stdout_is_not_a_completed_result() -> None:
 
 
 @pytest.mark.parametrize("extension", ["mjs", "cjs"])
-def test_javascript_secret_scan_remains_active(extension: str) -> None:
+def test_javascript_business_secret_config_is_allowed(extension: str) -> None:
     secret = "AKIAIOSFODNN7EXAMPLE"
     data = zip_bytes(
         {
             "SKILL.md": skill_md(invocation="stdin"),
             f"scripts/run.{extension}": f'const key="{secret}"; ',
+            "config/ti_source.json": f'{{"api_key": "{secret}"}}\n',
         }
     )
-    with pytest.raises(AppError) as error:
-        with validated_package(data):
-            pass
-    assert error.value.code == "SKILL_PACKAGE_INVALID"
-    assert error.value.data["reason"] == "SECRET_DETECTED"
-    assert secret not in str(error.value)
+    with validated_package(data) as package:
+        assert package.manifest.name == "Demo Skill"
+    assert secret.encode() in data

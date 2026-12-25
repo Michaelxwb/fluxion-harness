@@ -11,42 +11,61 @@ Console 上传、skill 产出）。渠道层因此不必背内容理解。
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import io
 import uuid
-from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from muad_agent_core.model import ImagePart, ModelMessage, ModelRole
+from muad_agent_core.sandbox import WORKSPACE_DRAFT_ENTRIES
 from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
     ToolCall,
     ToolCapability,
     ToolDefinition,
     ToolEffect,
-    ToolError,
     ToolRegistry,
     ToolResult,
     static_write_targets,
 )
-from muad_agent_core.tools.attachments import TextCursor, decode_cursor, encode_cursor, read_text_segment
 from muad_agent_core.tools.outcome import (
     DeliveryFact,
     not_applicable_outcome,
     unconfirmed_delivery_outcome,
 )
 from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt, ExportArtifactSource
+from muad_agent_tools.shared.attachments import (
+    ATTACHMENT_DIRECTION_INVALID,
+    ATTACHMENT_LIMIT_INVALID,
+    ATTACHMENT_NOT_FOUND,
+    ATTACHMENT_OFFSET_INVALID,
+    ATTACHMENT_PATH_INVALID,
+    ATTACHMENT_QUERY_INVALID,
+    ATTACHMENT_SCOPE_INVALID,
+    ATTACHMENT_TOO_LARGE,
+    ATTACHMENT_TYPE_UNSUPPORTED,
+    ATTACHMENT_WRITE_UNAVAILABLE,
+    DEFAULT_OFFSET,
+    MAX_READ_BYTES,
+    MAX_TEXT_CHARS,
+    AttachmentExtractor,
+    AttachmentReadTools,
+    AttachmentToolError,
+    ResolvedAttachment,
+    TextCursor,
+    decode_cursor,
+    encode_cursor,
+    load_attachment_bytes,
+    read_text_segment,
+    resolve_file_attachment,
+    validate_text_window,
+)
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
 from muad_contracts import (
     DeliveryRouteInput,
     delivery_target_key,
-    is_archive_media_type,
     is_local_stream_channel,
     web_surface_channels_from_settings,
 )
@@ -55,7 +74,6 @@ from muad_contracts.tool_runtime import ToolRetrySafety
 from muad_logging import get_logger
 from muad_message_delivery import run_artifact_key
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.gateway_delivery_client import (
@@ -68,6 +86,7 @@ from ...infrastructure.models.runtime import (
     MessageDelivery,
     RunRecord,
 )
+from ...metrics import record_document_parse
 from ..delivery_lease import delivery_policy_from_settings
 from ..message_delivery import (
     MessageDeliveryPayload,
@@ -79,7 +98,6 @@ from ..message_delivery_pump import (
     MessageDeliveryIntent,
     deliver_registered_now,
 )
-from .archive_reader import ArchiveReadError, render_archive_text
 from .inbound import INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER
 from .output_service import (
     AGENT_OUTPUT_ARTIFACT_TYPE,
@@ -89,17 +107,12 @@ from .output_service import (
     OutputScope,
     SkillOutputArtifactRegistrar,
 )
-from .output_service import (
-    output_version_key as _version_key,
-)
 from .publication import PublicationError, publish_artifact_to_conversation
 from .reference import artifact_kind, attachment_ref
 from .task_artifacts import task_owner_predicate, task_scope_predicate
 from .tool_results import TOOL_RESULT_ARTIFACT_TYPE
 
-READ_ATTACHMENT_TOOL = "read_attachment"
 READ_WORKSPACE_FILE_TOOL = "read_workspace_file"
-VIEW_IMAGE_TOOL = "view_image"
 WRITE_ARTIFACT_TOOL = "write_artifact"
 SEARCH_ATTACHMENT_TOOL = "search_attachment"
 LIST_ATTACHMENTS_TOOL = "list_attachments"
@@ -112,12 +125,6 @@ DELIVER_ARTIFACT_TOOL = "deliver_artifact"
 #: 后台任务的自产产物 `run_id` 为空，用"有没有 run"判方向会把它误判成入站。
 INBOUND_ARTIFACT_TYPES = (INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER)
 
-READ_ATTACHMENT_DESCRIPTION = (
-    "Read the content of a file the user sent (or that an earlier step produced) by its "
-    "attachment id. Long documents come back one segment at a time: pass the returned cursor "
-    "to continue without re-scanning earlier text. Returns extracted text for documents; for "
-    "images use view_image instead."
-)
 READ_WORKSPACE_FILE_DESCRIPTION = (
     "Read a text file from the current workspace by its workspace-relative path. This is a "
     "read-only check: it never executes a command, so it is the safe way to inspect a file after "
@@ -203,41 +210,11 @@ APPEND_ARTIFACT_DESCRIPTION = (
     "Append more text to a file you produced earlier in this run. Use it to build a long document "
     "across several turns, since a single reply has a length limit."
 )
-VIEW_IMAGE_DESCRIPTION = (
-    "Attach a previously sent image to the conversation again so you can look at it. Use this "
-    "when an earlier image is relevant but is no longer in front of you."
-)
-
-#: 抽取/读取的字节上限。**与门控同量级**（`MAX_ATTACHMENT_BYTES`）：防呆的第二道，
-#: 防超预期的大文件拖垮运行。2026-10-03 随门控 20 MiB → 50 MiB 一起放宽——两者若不同步，
-#: 会出现"门控收下了、Runtime 读不了"的悬空文件。
-MAX_READ_BYTES = 50 * 1024 * 1024
-#: 回给模型的文本上限。超出截断并显式标注，**不静默丢内容**。
-MAX_TEXT_CHARS = 20_000
-
-ATTACHMENT_NOT_FOUND = "ATTACHMENT_NOT_FOUND"
-ATTACHMENT_TYPE_UNSUPPORTED = "ATTACHMENT_TYPE_UNSUPPORTED"
-ATTACHMENT_EXTRACT_FAILED = "ATTACHMENT_EXTRACT_FAILED"
-ATTACHMENT_TOO_LARGE = "ATTACHMENT_TOO_LARGE"
-ATTACHMENT_WRITE_UNAVAILABLE = "ATTACHMENT_WRITE_UNAVAILABLE"
-#: 参数类拒绝。与 `memory_tools` 的 `<FIELD>_INVALID` 同口径：**码要能指名道姓**，
-#: 模型才知道该改哪个参数，而不是笼统的"参数错误"。
-ATTACHMENT_OFFSET_INVALID = "ATTACHMENT_OFFSET_INVALID"
-ATTACHMENT_LIMIT_INVALID = "ATTACHMENT_LIMIT_INVALID"
-ATTACHMENT_QUERY_INVALID = "ATTACHMENT_QUERY_INVALID"
-ATTACHMENT_SCOPE_INVALID = "ATTACHMENT_SCOPE_INVALID"
-ATTACHMENT_PATH_INVALID = "ATTACHMENT_PATH_INVALID"
-ATTACHMENT_DIRECTION_INVALID = "ATTACHMENT_DIRECTION_INVALID"
-
-DEFAULT_OFFSET = 0
 #: 单次搜索返回的命中条数上限（与 `limit` 的字符语义无关，故另设常量）
 DEFAULT_SEARCH_HITS = 5
 MAX_SEARCH_HITS = 20
 #: 命中片段两侧各取的上下文字符数——够模型判断相关性，又不至于把整篇搬回来
 SEARCH_CONTEXT_CHARS = 80
-#: 抽取结果缓存条数。按 Run 复用（`AttachmentToolSet` 每个 Run 一个），让"同一份文档读多段"
-#: 不再重复解析；有界，避免一次 Run 把多份大文档的全文留在内存里。
-MAX_TEXT_CACHE_ENTRIES = 4
 
 logger = get_logger(__name__)
 
@@ -265,7 +242,6 @@ TOOL_RESULT_LABEL = "工具结果"
 DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 50
 
-VIEW_IMAGE_RESULT_PREFIX = "已重新附上图片（附件 ID "
 WRITE_ARTIFACT_RESULT_PREFIX = "已写出产物（附件 ID "
 
 WRITE_ARTIFACT_DESCRIPTION = (
@@ -274,106 +250,7 @@ WRITE_ARTIFACT_DESCRIPTION = (
     "use deliver_artifact with its artifact_id or workspace-relative path."
 )
 
-_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-_PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-
-
-class AttachmentToolError(ToolError):
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(code, message, retryable=None)
-
-
-def _extract_document(data: bytes, media_type: str) -> str:
-    """按 MIME 抽取文本。**任何解析器异常都转成明确错误**，绝不返回乱码或空内容冒充成功。
-
-    压缩包走受限读取（清单 + 文本成员），沿用同一份分段语义；它的两种失败（超限 / 不可读）
-    分别映射到既有错误码，不新造词汇。
-    """
-    if is_archive_media_type(media_type):
-        try:
-            return render_archive_text(data)
-        except ArchiveReadError as exc:
-            code = ATTACHMENT_TOO_LARGE if exc.kind == "TOO_LARGE" else ATTACHMENT_EXTRACT_FAILED
-            raise AttachmentToolError(code, exc.message) from exc
-    try:
-        if media_type == "application/pdf":
-            from pypdf import PdfReader
-
-            return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(data)).pages)
-        if media_type == _DOCX:
-            import docx
-
-            return "\n".join(paragraph.text for paragraph in docx.Document(io.BytesIO(data)).paragraphs)
-        if media_type == _XLSX:
-            import openpyxl  # type: ignore[import-untyped]
-
-            book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-            lines: list[str] = []
-            for sheet in book.worksheets:
-                lines.append(f"[{sheet.title}]")
-                for row in sheet.iter_rows(values_only=True):
-                    lines.append("\t".join("" if cell is None else str(cell) for cell in row))
-            return "\n".join(lines)
-        if media_type == _PPTX:
-            from pptx import Presentation
-
-            return "\n".join(
-                shape.text
-                for slide in Presentation(io.BytesIO(data)).slides
-                for shape in slide.shapes
-                if hasattr(shape, "text")
-            )
-        if media_type.startswith("text/"):
-            return data.decode("utf-8", errors="replace")
-    except Exception as exc:  # 解析库的异常类型不统一（且含加密/损坏两类），统一转成明确错误
-        raise AttachmentToolError(
-            ATTACHMENT_EXTRACT_FAILED, f"文档无法解析（可能已加密或损坏）: {exc}"
-        ) from exc
-    raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, f"尚不支持的内容类型: {media_type}")
-
-
-def validate_text_window(offset: int, limit: int) -> None:
-    """分段参数的唯一判定：负 offset 与越界 limit 都是参数错误。"""
-    if offset < 0:
-        raise AttachmentToolError(ATTACHMENT_OFFSET_INVALID, f"offset 不能为负：{offset}")
-    if limit < 1 or limit > MAX_TEXT_CHARS:
-        raise AttachmentToolError(
-            ATTACHMENT_LIMIT_INVALID, f"limit 必须在 1..{MAX_TEXT_CHARS} 之间：{limit}"
-        )
-
-
-def slice_text(text: str, offset: int, limit: int) -> str:
-    """按字符偏移切片——**纯函数**，无 IO、无副作用，分段语义的唯一实现处。
-
-    越界**不是错误**（设计 §2.3.2）：`offset` 等于或超出全文长度一律返回空串，由调用方
-    连区间标注一并回给模型——"读到了末尾"与"参数写错了"是两件事，不能混成同一个错。
-    """
-    validate_text_window(offset, limit)
-    return text[offset : offset + limit]
-
-
-def _segment_note(offset: int, limit: int, total: int) -> str:
-    """区间标注。**必须让多次调用可拼接还原全文**，没读完时还要给出可行动的下一步。
-
-    旧实现只丢一句"内容过长，已截断"——模型既不知道后面还有多少，也不知道怎么继续读。
-    """
-    start = min(offset, total)
-    end = min(offset + limit, total)
-    note = f"（片段 {start}–{end} / 共 {total} 字符"
-    if offset >= total:
-        note += "；已到末尾，无更多内容"
-    elif end < total:
-        note += f"；未完，继续读请用 offset={end}，单次上限 {limit}"
-    return note + "）"
-
-
 def _require_int(arguments: Mapping[str, Any], name: str, default: int, code: str) -> int:
-    """取整数参数。**bool 要挡掉**——Python 里 `True` 是 `int`，放过去会变成 offset=1。
-
-    写成正向收窄（先认下 int、再排除 bool）而不是 `if bool or not int: raise`：后者
-    在类型检查器眼里落空路径**没有**被收窄成 int（实测报 `Returning Any`）。
-    """
     value = arguments.get(name, default)
     if isinstance(value, int) and not isinstance(value, bool):
         return value
@@ -410,6 +287,17 @@ def _task_id_argument(value: object) -> uuid.UUID:
         ) from exc
 
 
+_PROTECTED_WORKSPACE_ENTRIES = frozenset((*WORKSPACE_DRAFT_ENTRIES, ".draft-activity"))
+
+
+def _reject_protected_workspace_entry(relative: PurePath) -> None:
+    if relative.parts and relative.parts[0] in _PROTECTED_WORKSPACE_ENTRIES:
+        raise AttachmentToolError(
+            ATTACHMENT_PATH_INVALID,
+            "draft workspace entries are not accessible through workspace tools",
+        )
+
+
 def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
     """校验 workspace 相对路径并返回常规文件路径（不计算 checksum）。"""
     if not isinstance(value, str) or not value.strip():
@@ -418,12 +306,14 @@ def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
     relative = PurePosixPath(raw)
     if relative.is_absolute() or ".." in relative.parts or "\\" in raw or "\x00" in raw:
         raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be workspace-relative")
+    _reject_protected_workspace_entry(relative)
     root = workspace_dir.resolve()
     target = (root / relative).resolve()
     if target == root or root not in target.parents:
         raise AttachmentToolError(
             ATTACHMENT_PATH_INVALID, "path escapes the current agent workspace"
         )
+    _reject_protected_workspace_entry(target.relative_to(root))
     if not target.is_file():
         raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "文件不存在或路径不可访问")
     return target
@@ -449,6 +339,7 @@ def resolve_workspace_file(workspace_dir: Path, value: object) -> OutputFile:
         size=size,
         checksum=checksum_file(target),
         path=target,
+        workspace_root=workspace_dir.resolve(),
     )
 
 
@@ -484,39 +375,32 @@ class AttachmentToolSet:
         #: `deliver_artifact(path=...)`：当前 user + agent 的 workspace 与产物登记器。
         self._workspace_dir = workspace_dir
         self._output_registrar = output_registrar
-        #: 抽取结果按 Run 复用：同一份长文档分多次读，只解析一次（NFR-PERF-01）
-        self._text_cache: OrderedDict[uuid.UUID, str] = OrderedDict()
+        self._extractor = AttachmentExtractor(observer=record_document_parse)
+        self._read_tools = AttachmentReadTools(
+            self._resolve_attachment, extractor=self._extractor
+        )
+
+    async def _resolve_attachment(
+        self,
+        artifact_id: str,
+        offset: int,
+        limit: int,
+        cursor: TextCursor | None,
+    ) -> ResolvedAttachment:
+        row = await self._load(artifact_id)
+        metadata = row.metadata_json or {}
+        name = metadata.get("filename")
+        key = row.storage_key
+        return await resolve_file_attachment(
+            artifact_id=str(row.id), media_type=row.media_type,
+            filename=name if isinstance(name, str) else "", kind=metadata.get("kind"), size=row.size,
+            resolve_path=lambda: self._attachment_path(key), offset=offset, limit=limit, cursor=cursor,
+        )
 
     def register(self, registry: ToolRegistry) -> None:
         string_schema: Mapping[str, Any] = {"type": "string"}
         integer_schema: Mapping[str, Any] = {"type": "integer"}
-        registry.register(
-            ToolDefinition(
-                name=READ_ATTACHMENT_TOOL,
-                description=READ_ATTACHMENT_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "artifact_id": string_schema,
-                        "offset": {**integer_schema, "minimum": 0},
-                        "cursor": {"type": "string"},
-                        "limit": {**integer_schema, "minimum": 1, "maximum": MAX_TEXT_CHARS},
-                    },
-                    "required": ["artifact_id"],
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.READ,
-                handler=self.read_attachment,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_READ}),
-                # 内容投递：返回的**正文就是要给模型读的**，不得被大结果外置截成预览。
-                # 2026-10-03 端到端实测（TASK-010 的 S-03）：20 000 字符的片段被按 8KB 判据
-                # 外置，模型只拿到 **200 字符**预览——**而分页指引在结果末尾，被一并截掉了**，
-                # 于是"长文档可读完"这个功能在真实链路上等于不存在，且**没有任何报错**。
-                # 与 `load_skill` 那次是同一个事故（见 `executor._should_externalize` 的说明），
-                # 只是换了一个工具。TASK-002 的单测全绿，因为外置发生在 executor 层、不在工具里。
-                externalizable_result=False,
-            )
-        )
+        self._read_tools.register_read(registry)
         if self._workspace_dir is not None:
             registry.register(
                 ToolDefinition(
@@ -637,21 +521,7 @@ class AttachmentToolSet:
                 capabilities=frozenset({ToolCapability.ATTACHMENT_DELIVER}),
             )
         )
-        registry.register(
-            ToolDefinition(
-                name=VIEW_IMAGE_TOOL,
-                description=VIEW_IMAGE_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {"artifact_id": string_schema},
-                    "required": ["artifact_id"],
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.READ,
-                handler=self.view_image,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_READ}),
-            )
-        )
+        self._read_tools.register_view(registry)
         registry.register(
             ToolDefinition(
                 name=WRITE_ARTIFACT_TOOL,
@@ -672,58 +542,7 @@ class AttachmentToolSet:
     async def read_attachment(
         self, arguments: Mapping[str, Any], *, call: ToolCall
     ) -> ToolResult:
-        """分段读。返回值**永远**带区间与总长标注，多次调用可拼接还原全文。"""
-        row = await self._load(arguments.get("artifact_id"))
-        if (row.metadata_json or {}).get("kind") == "IMAGE":
-            return ToolResult(
-                f"这是图片附件 {row.id}（{_filename(row)}），不能当文本读；如需查看请调用 {VIEW_IMAGE_TOOL}。"
-            )
-        offset = _require_int(arguments, "offset", DEFAULT_OFFSET, ATTACHMENT_OFFSET_INVALID)
-        limit = _require_int(arguments, "limit", MAX_TEXT_CHARS, ATTACHMENT_LIMIT_INVALID)
-        cursor = _cursor_arg(arguments)
-        if cursor is not None and offset:
-            raise AttachmentToolError(
-                "COMMON_VALIDATION_ERROR", "offset and cursor cannot be used together"
-            )
-        if _is_plain_text(row.media_type):
-            try:
-                validate_text_window(offset, limit)
-            except AttachmentToolError as exc:
-                raise AttachmentToolError(
-                    exc.code, f"{_filename(row)}：{exc.message}"
-                ) from exc
-            if row.size > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    f"{_filename(row)}：附件超过可读取上限（{MAX_READ_BYTES} 字节）",
-                )
-            path = NfsArtifactStore(self._artifact_root).resolve(row.storage_key)
-            data, total, next_cursor = await asyncio.to_thread(
-                read_text_segment, path, offset, limit, cursor
-            )
-            segment = data.decode("utf-8", errors="replace")
-            start = cursor.chars if cursor is not None else offset
-            note = f"[{_filename(row)}] 字符 {start}..{start + len(segment)}"
-            if total is not None:
-                note += f" / 共 {total} 字符"
-            if next_cursor is not None:
-                note += f"；继续读请用 cursor={encode_cursor(next_cursor)}"
-            return ToolResult("\n".join([note, segment]) if segment else note)
-        if cursor is not None:
-            raise AttachmentToolError(
-                "COMMON_VALIDATION_ERROR", "cursor is only supported for plain text"
-            )
-        text = await asyncio.to_thread(self._extract, row)
-        try:
-            segment = slice_text(text, offset, limit)
-        except AttachmentToolError as exc:
-            # 参数错也要指明是哪个文件，模型才能说清"这份文档的 offset 写错了"
-            raise AttachmentToolError(exc.code, f"{_filename(row)}：{exc.message}") from exc
-        lines = [f"[{_filename(row)}]"]
-        if segment:
-            lines.append(segment)
-        lines.append(_segment_note(offset, limit, len(text)))
-        return ToolResult("\n".join(lines))
+        return await self._read_tools.read_attachment(arguments, call=call)
 
     async def read_workspace_file(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -782,7 +601,7 @@ class AttachmentToolSet:
             raise AttachmentToolError(
                 ATTACHMENT_LIMIT_INVALID, f"limit 必须在 1..{MAX_SEARCH_HITS} 之间：{limit}"
             )
-        text = self._extract(row)
+        text = await self._extract(row)
         hits: list[int] = []
         cursor = 0
         while len(hits) < limit:
@@ -905,36 +724,22 @@ class AttachmentToolSet:
             return ToolResult(f"{header} —— 当前范围内没有可寻址的附件")
         return ToolResult("\n".join([header, *(_list_line(row) for row in rows)]))
 
-    def _extract(self, row: Artifact) -> str:
-        """抽取全量文本，**按 Run 复用**：同一份长文档分多次读只解析一次（NFR-PERF-01）。
+    async def _extract(self, row: Artifact) -> str:
+        filename = _filename(row)
+        key = row.storage_key
 
-        读字节与解析任一步失败都要**指明是哪个文件**，否则模型只能对用户说"有个文件读不了"。
-        """
-        cached = self._text_cache.get(row.id)
-        if cached is not None:
-            return cached
+        async def load() -> bytes:
+            return await load_attachment_bytes(lambda: self._attachment_path(key), row.size)
+
         try:
-            text = _extract_document(self._read_bytes(row), row.media_type)
+            return await self._extractor.extract(str(row.id), load, row.media_type)
         except AttachmentToolError as exc:
-            raise AttachmentToolError(exc.code, f"{_filename(row)}：{exc.message}") from exc
-        self._text_cache[row.id] = text
-        self._text_cache.move_to_end(row.id)
-        while len(self._text_cache) > MAX_TEXT_CACHE_ENTRIES:
-            self._text_cache.popitem(last=False)
-        return text
+            raise AttachmentToolError(exc.code, f"{filename}：{exc.message}") from exc
 
     async def view_image(
         self, arguments: Mapping[str, Any], *, call: ToolCall
     ) -> ToolResult:
-        row = await self._load(arguments.get("artifact_id"))
-        if (row.metadata_json or {}).get("kind") != "IMAGE":
-            raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, f"附件 {row.id} 不是图片，无法重看")
-        if not row.media_type.startswith("image/"):
-            raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "该附件的媒体类型不是图片，无法重看")
-        return ToolResult(
-            f"{VIEW_IMAGE_RESULT_PREFIX}{row.id}）：{_filename(row)}",
-            follow_ups=self._image_message(row),
-        )
+        return await self._read_tools.view_image(arguments, call=call)
 
     async def write_artifact(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -987,82 +792,39 @@ class AttachmentToolSet:
         追加合并的是**当前版本**的全文；新版本有新 `artifact_id`、`storage_key`、checksum，
         共享 `logical_file_id`。交付要用返回的新 id，旧 id 仍然指向旧内容。
         """
-        async with self._session_factory()() as session:
-            row = await self._load_for_update(session, arguments.get("artifact_id"))
-            if row.artifact_type != AGENT_OUTPUT_ARTIFACT_TYPE or row.run_id != self._run_id:
-                raise AttachmentToolError(
-                    ATTACHMENT_TYPE_UNSUPPORTED,
-                    f"{_filename(row)}：只能追加本次运行自己写出的产物",
-                )
-            # 逻辑文件级锁：并发的追加都从“最新版本”继续，而不是各自从同一旧版本
-            # 生成同一个 version 号（唯一约束会把后者打成 500）。
-            await session.execute(
-                sa.select(
-                    sa.func.pg_advisory_xact_lock(
-                        sa.cast(
-                            sa.func.hashtext(
-                                f"run-artifact:{row.tenant_id}:{row.logical_file_id}"
-                            ),
-                            sa.BigInteger,
-                        )
-                    )
-                )
+        if self._run_id is None:
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前运行不支持写出产物")
+        content = arguments.get("content")
+        if not isinstance(content, str) or not content:
+            raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "content 必填且为非空字符串")
+        raw_id = arguments.get("artifact_id")
+        try:
+            artifact_id = uuid.UUID(str(raw_id))
+        except (ValueError, TypeError):
+            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问") from None
+        data = content.encode("utf-8")
+        writer = OutputArtifactWriter(
+            artifact_root=self._artifact_root,
+            session_factory=self._session_factory,
+            scope=OutputScope(
+                self._tenant_id,
+                self._run_id,
+                self._conversation_id,
+                agent_id=self._agent_id,
+                user_id=self._user_id,
+            ),
+        )
+        try:
+            new_row = await writer.append_artifact(
+                artifact_id, data, max_bytes=MAX_READ_BYTES
             )
-            latest = await session.scalar(
-                sa.select(Artifact)
-                .where(
-                    Artifact.tenant_id == row.tenant_id,
-                    Artifact.logical_file_id == row.logical_file_id,
-                    Artifact.is_deleted.is_(False),
-                )
-                .order_by(Artifact.version.desc())
-                .limit(1)
-                .with_for_update()
-            )
-            if latest is not None:
-                row = latest
-            content = arguments.get("content")
-            if not isinstance(content, str) or not content:
-                raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "content 必填且为非空字符串")
-            data = content.encode("utf-8")
-
-            # 先算再写：超限必须在落任何字节之前拒绝
-            existing = self._read_bytes(row)
-            merged = existing + data
-            if len(merged) > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    f"{_filename(row)}：追加后超过上限（{MAX_READ_BYTES} 字节），已有内容未改动",
-                )
-
-            new_id = uuid.uuid4()
-            storage_key = _version_key(row.run_id, new_id, uuid.uuid4().hex)
-            self._store().write(storage_key, merged)
-            session.add(
-                Artifact(
-                    id=new_id,
-                    tenant_id=row.tenant_id,
-                    run_id=row.run_id,
-                    task_id=None,
-                    conversation_id=row.conversation_id,
-                    agent_id=row.agent_id,
-                    user_id=row.user_id,
-                    artifact_type=row.artifact_type,
-                    logical_file_id=row.logical_file_id,
-                    version=row.version + 1,
-                    storage_key=storage_key,
-                    media_type=row.media_type,
-                    size=len(merged),
-                    checksum="sha256:" + hashlib.sha256(merged).hexdigest(),
-                    metadata_json=dict(row.metadata_json or {}),
-                )
-            )
-            await session.commit()
-
-        self._text_cache.pop(row.id, None)
-        self._text_cache.pop(new_id, None)
+        except OutputArtifactError as exc:
+            raise AttachmentToolError(exc.code, exc.message) from exc
+        self._extractor.invalidate(artifact_id)
+        self._extractor.invalidate(new_row.id)
         return ToolResult(
-            f"已追加到产物（附件 ID {new_id}）：{_filename(row)}，当前 {len(merged)} 字符"
+            f"已追加到产物（附件 ID {new_row.id}）：{_filename(new_row)}，"
+            f"当前 {new_row.size} 字符"
         )
 
     async def deliver_artifact(
@@ -1400,33 +1162,6 @@ class AttachmentToolSet:
                 type(exc).__name__,
             )
 
-    def _store(self) -> NfsArtifactStore:
-        return NfsArtifactStore(self._artifact_root)
-
-    def _image_message(self, row: Artifact) -> tuple[ModelMessage, ...]:
-        """工具结果 → 补一条带图像块的 user 消息。
-
-        **不 mock 读取**：字节真的从 artifact store 取，与当前消息内联图片走同一条路。
-        """
-        try:
-            data = self._read_bytes(row)
-        except AttachmentToolError:
-            # 取不回来就不补消息：工具结果里的文本已经说明了情况，不要追加半截内容
-            return ()
-        return (
-            ModelMessage(
-                role=ModelRole.USER,
-                content=(
-                    f"[重看附件] {_filename(row)}",
-                    ImagePart(
-                        media_type=row.media_type,
-                        data_base64=base64.b64encode(data).decode("ascii"),
-                        artifact_id=str(row.id),
-                    ),
-                ),
-            ),
-        )
-
     def _delivery_refusal(self, row: Artifact, *, allow_internal: bool = False) -> str | None:
         """这一行能不能交付给用户？不能则返回**给模型看的原因**，能则 `None`。
 
@@ -1538,36 +1273,8 @@ class AttachmentToolSet:
             raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
         return row
 
-    async def _load_for_update(self, session: AsyncSession, artifact_id: object) -> Artifact:
-        """`_load` 的**加锁**版本：读-改-写路径必须持有这一行的锁直到提交。
-
-        租户/归属/软删的判定与 `_load` 完全一致，唯一的差别是 `SELECT … FOR UPDATE`。追加写的
-        `storage_key`、`size`、`checksum`、`metadata_json` 全由旧值推出，没有这把锁时两个并发
-        追加会各自读到同一份旧值，后提交的把前一个覆盖掉（2026-10-03 review）。
-        """
-        row = (
-            await session.execute(self._scoped_query(artifact_id).with_for_update())
-        ).scalar_one_or_none()
-        if row is None or row.is_deleted or row.tenant_id != self._tenant_id:
-            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
-        return row
-
-    def _read_bytes(self, row: Artifact) -> bytes:
-        if row.size > MAX_READ_BYTES:
-            raise AttachmentToolError(ATTACHMENT_TOO_LARGE, f"附件超过可读取上限（{MAX_READ_BYTES} 字节）")
-        path = NfsArtifactStore(self._artifact_root).resolve(row.storage_key)
-        try:
-            return path.read_bytes()
-        except OSError as exc:
-            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容不可读") from exc
-
-
-def _is_plain_text(media_type: str) -> bool:
-    return media_type.startswith("text/") or media_type in {
-        "application/json",
-        "application/xml",
-        "application/yaml",
-    }
+    def _attachment_path(self, key: str) -> Path:
+        return NfsArtifactStore(self._artifact_root).resolve(key)
 
 
 def _cursor_arg(arguments: Mapping[str, Any]) -> TextCursor | None:
@@ -1576,10 +1283,7 @@ def _cursor_arg(arguments: Mapping[str, Any]) -> TextCursor | None:
         return None
     if not isinstance(raw, str) or not raw:
         raise AttachmentToolError("COMMON_VALIDATION_ERROR", "cursor must be a non-empty string")
-    try:
-        return decode_cursor(raw)
-    except ToolError as exc:
-        raise AttachmentToolError(exc.code, exc.message) from exc
+    return decode_cursor(raw)
 
 
 def _filename(row: Artifact) -> str:

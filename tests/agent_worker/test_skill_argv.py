@@ -33,7 +33,8 @@ async def test_worker_uses_frozen_argv_without_changing_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspaces"))
-    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD, "scripts/main.py":
+    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD, "scripts/main.py": "raise AssertionError",
+        "scripts/selected.py":
         "import argparse, json, sys\n"
         "p=argparse.ArgumentParser(); p.add_argument('--company-id', action='append', required=True)\n"
         "print(json.dumps({'companies':p.parse_args().company_id, 'stdin':json.load(sys.stdin)}))\n"})
@@ -43,6 +44,7 @@ async def test_worker_uses_frozen_argv_without_changing_input(
         deadline_at=datetime.now(UTC) + timedelta(minutes=1),
         execution_snapshot_json={"argv": ["--company-id", "123", "--company-id", "456"],
                                  "budget": {"execution_timeout_sec": _TIMEOUT_SEC}, "skills": [{
+            "entrypoint": "scripts/selected.py",
             "artifact_id": str(env.skill.artifact_id), "checksum": env.skill.checksum,
             "storage_key": env.skill.storage_key, "source": "ADMIN", "platforms": [],
             "risk_level": "normal",

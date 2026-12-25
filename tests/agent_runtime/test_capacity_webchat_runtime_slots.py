@@ -1098,12 +1098,12 @@ async def test_b232_heartbeat_stop_cancels_local_execution_and_releases_slot(
                 update={"run_heartbeat_sec": 0.02}
             )
             if mode == "exhausted":
-                async def _failing(_run: RunRecord) -> bool:
+                async def _failing(_run: RunRecord, *, deadline: float | None = None) -> bool:
                     await started.wait()
                     raise OperationalError("UPDATE", {}, Exception("db down"))
                 service._renew_lease = _failing  # type: ignore[method-assign]
             else:
-                async def _denied(_run: RunRecord) -> bool:
+                async def _denied(_run: RunRecord, *, deadline: float | None = None) -> bool:
                     await started.wait()
                     return False
                 service._renew_lease = _denied  # type: ignore[method-assign]
@@ -1172,8 +1172,8 @@ async def test_continuation_heartbeat_covers_preparation(
     renewed = asyncio.Event()
     events: list[str] = []
 
-    async def recording_renew(self: RunService, run: RunRecord) -> bool:
-        result = await original_renew(self, run)
+    async def recording_renew(self: RunService, run: RunRecord, *, deadline: float | None = None) -> bool:
+        result = await original_renew(self, run, deadline=deadline)
         events.append("renew")
         renewed.set()
         return result
@@ -1272,17 +1272,17 @@ async def test_continuation_terminal_attempt_is_not_reclassified(
     assert state.status == "RUNNING"
 
 
+@pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
 async def test_b232_wait_transitions_mark_active_yield_for_heartbeat_race(
     isolated_runtime: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
+    rollback: bool,
 ) -> None:
     from muad_agent_runtime.application.async_tools.continuation_service import (
         ExecutionLifecycle,
         bind_execution_lifecycle,
         reset_execution_lifecycle,
-        try_wait,
     )
-    from muad_agent_runtime.application.run_events import EventWriter
+    from muad_agent_runtime.application.run_events import RUN_STAGE_EVENT
 
     factory = isolated_runtime
     source = await _seed_claimable_run(factory, with_skill=True)
@@ -1290,62 +1290,38 @@ async def test_b232_wait_transitions_mark_active_yield_for_heartbeat_race(
         factory, instance_id=INSTANCE, lease_sec=60, run_id=source.run_id
     )
     assert claimed is not None
-    await reserve_operation(
-        factory,
-        _context(source),
-        skill=_context(source).skills[0],
-        input_data={},
-        call_id="call-yield",
-        completion_mode=CompletionMode.JOIN,
-    )
+    wait = _WaitBoundaryExecution(factory, source, "WAITING_TOOL")
     lifecycle = ExecutionLifecycle()
+
+    # 在真实阶段事件写入后、提交前失败，独立于事件是否批量写入。
+    def fail_stage(
+        _mapper: sa.orm.Mapper[CanonicalEvent], _conn: sa.Connection, event: CanonicalEvent
+    ) -> None:
+        if event.run_id == source.run_id and event.event_type == RUN_STAGE_EVENT:
+            assert lifecycle.yield_in_progress
+            raise RuntimeError("stage write failed before commit")
+
     token = bind_execution_lifecycle(lifecycle)
     try:
-        decision = await try_wait(
-            factory,
-            ExecutionIdentity.of(claimed),
-            RunnerCheckpoint(turns=1),
-            assistant_text="working",
-        )
+        if rollback:
+            sa.event.listen(CanonicalEvent, "after_insert", fail_stage)
+            with pytest.raises(RuntimeError, match="stage write failed"):
+                await wait(claimed)
+        else:
+            await wait(claimed)
     finally:
         reset_execution_lifecycle(token)
-    assert decision == WaitDecision.WAIT
-    assert lifecycle.active_yield is True
+        if rollback:
+            sa.event.remove(CanonicalEvent, "after_insert", fail_stage)
 
-    # BTR-C07：事务回滚时不能留下 active_yield 保护（否则后续心跳失权被误判为主动交还）。
-    rollback_source = await _seed_claimable_run(factory, with_skill=True)
-    rollback_claimed = await claim_continuation(
-        factory, instance_id=INSTANCE, lease_sec=60, run_id=rollback_source.run_id
-    )
-    assert rollback_claimed is not None
-    await reserve_operation(
-        factory,
-        _context(rollback_source),
-        skill=_context(rollback_source).skills[0],
-        input_data={},
-        call_id="call-rollback",
-        completion_mode=CompletionMode.JOIN,
-    )
-
-    async def fail_stage(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("stage write failed before commit")
-
-    monkeypatch.setattr(EventWriter, "append_run_stage", fail_stage)
-    rollback_lifecycle = ExecutionLifecycle()
-    token = bind_execution_lifecycle(rollback_lifecycle)
-    try:
-        with pytest.raises(RuntimeError, match="stage write failed"):
-            await try_wait(
-                factory,
-                ExecutionIdentity.of(rollback_claimed),
-                RunnerCheckpoint(turns=1),
-                assistant_text="working",
-            )
-    finally:
-        reset_execution_lifecycle(token)
-    assert rollback_lifecycle.active_yield is False
-    state = await _run_state(factory, rollback_source.run_id)
-    assert state.status == "RUNNING" and state.lease_owner == INSTANCE
+    assert not lifecycle.yield_in_progress
+    state = await _run_state(factory, source.run_id)
+    if rollback:
+        assert not lifecycle.active_yield
+        assert state.status == "RUNNING" and state.lease_owner == INSTANCE
+    else:
+        assert lifecycle.active_yield
+        assert state.status == "WAITING_TOOL" and state.lease_owner is None
 
 
 class _CapacitySettingsClient:
@@ -1430,7 +1406,7 @@ async def _start_capacity_run(
         if not immediate:
             from sqlalchemy.exc import OperationalError
 
-            async def _failing(_run: RunRecord) -> bool:
+            async def _failing(_run: RunRecord, *, deadline: float | None = None) -> bool:
                 await failure_event.wait()
                 raise OperationalError("UPDATE", {}, Exception("db down"))
 
