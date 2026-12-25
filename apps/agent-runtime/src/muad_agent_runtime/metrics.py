@@ -189,6 +189,7 @@ RUN_FINALIZE_STAGE_SECONDS: Final = "run_finalize_stage_seconds"
 EVENT_BATCH_FLUSH_SECONDS: Final = "event_batch_flush_seconds"
 EVENT_BATCH_WAIT_SECONDS: Final = "event_batch_wait_seconds"
 EVENT_BATCH_SIZE: Final = "event_batch_size"
+MODEL_IMAGES_TOTAL: Final = "model_images_total"
 NUL_REPLACEMENTS_TOTAL: Final = "nul_replacements_total"
 EVENT_BATCH_EVENTS_TOTAL: Final = "event_batch_events_total"
 #: batch flush 内部分段：锁 / PG 时钟 / seq / INSERT / COMMIT / 入队等待。
@@ -350,6 +351,7 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (AGENT_RUNS_METRIC, COUNTER, ("agent", "status"), "Agent runs by agent key and outcome"),
     (GC_COLLECTIONS_TOTAL, COUNTER, ("generation",), "GC collections by generation"),
     (EVENT_BATCH_SIZE, GAUGE, (), "Last event batch size (events per flush)"),
+    (MODEL_IMAGES_TOTAL, COUNTER, ("strategy",), "Model image processing by strategy"),
     (NUL_REPLACEMENTS_TOTAL, COUNTER, ("layer",), "NUL characters replaced in runtime text"),
     (EVENT_BATCH_EVENTS_TOTAL, COUNTER, (), "Events committed through the event batcher"),
     (EVENT_BATCH_RUNS, GAUGE, (), "Runs in the last event batch"),

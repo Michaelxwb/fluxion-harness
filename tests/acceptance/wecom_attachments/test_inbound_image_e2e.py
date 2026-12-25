@@ -22,12 +22,14 @@ import json
 import re
 import time
 import uuid
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from muad_common import SharedSettings
+from PIL import Image
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -38,14 +40,14 @@ from tests.acceptance.im_gateway.environment import (
     GatewayStack,
 )
 from tests.e2e.openai_probe_app import CONSOLIDATION_MARKER
-from tests.e2e.wecom_media_server import AES_KEY, MediaServer, wecom_ciphertext
+from tests.e2e.wecom_media_server import AES_KEY, MediaServer, png_fixture, wecom_ciphertext
 from tests.e2e.wecom_probe_app import frame_text
 
 WAIT_SEC = 150.0
 PDF_TEXT = "DEVICE XL-900"
 #: 两张**不同**的图：S-05 要证明"重看的是历史那一张"，不能用同一份字节
-PNG_S01 = b"\x89PNG\r\n\x1a\n" + b"s01-device-panel" * 6
-PNG_S05 = b"\x89PNG\r\n\x1a\n" + b"s05-history-shot" * 6
+PNG_S01 = png_fixture("blue")
+PNG_S05 = png_fixture("red")
 PNG_S05_B64 = base64.b64encode(PNG_S05).decode("ascii")
 
 
@@ -527,3 +529,53 @@ async def test_s05_historical_image_is_resent_as_a_content_block_after_view_imag
     # ② 重看之后，那张**历史图片本身**被作为内容块重发（字节与第一轮一致）
     resent = [payload for body in second_turn for payload in _image_payloads(body.get("messages") or [])]
     assert resent and all(payload == PNG_S05_B64 for payload in resent)
+
+
+@pytest.mark.e2e
+async def test_long_image_sent_as_ordered_tiles_in_one_request(
+    gateway_stack: GatewayStack, media_server: MediaServer
+) -> None:
+    probe = await _wait_connected(gateway_stack)
+    await _script(gateway_stack, {"final_text": "长截图已收到"})
+    message_id, reply_id = _new_message()
+    question = f"逐段读取长图 {message_id}"
+    original = png_fixture("white", (834, 8688))
+    url = media_server.serve(f"/tiles/{message_id}", wecom_ciphertext(original), filename="long.png")
+    await _push(
+        gateway_stack,
+        _callback(message_id, reply_id, _mixed(_text_item(question), _item("image", url))),
+    )
+    assert await _wait_reply(probe, reply_id)
+    assert _stored(gateway_stack.artifact_root, message_id) == {"0": original}
+    calls = [
+        body for body in _requests(gateway_stack)
+        if _is_business_request(body) and question in json.dumps(body["messages"], ensure_ascii=False)
+    ]
+    assert len(calls) == 1
+    images = _image_payloads(calls[0]["messages"])
+    assert len(images) == 5
+    sizes = []
+    for encoded in images:
+        with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as tile:
+            sizes.append(tile.size)
+    assert sizes == [(834, 1801), (834, 1802), (834, 1801), (834, 1802), (834, 1802)]
+
+
+@pytest.mark.e2e
+async def test_broken_image_explains_failure_before_calling_model(
+    gateway_stack: GatewayStack, media_server: MediaServer
+) -> None:
+    probe = await _wait_connected(gateway_stack)
+    message_id, reply_id = _new_message()
+    question = f"检查损坏的截图 {message_id}"
+    url = media_server.serve(f"/broken/{message_id}", wecom_ciphertext(PNG_S01[:32]), filename="broken.png")
+    await _push(
+        gateway_stack,
+        _callback(message_id, reply_id, _mixed(_text_item(question), _item("image", url))),
+    )
+    reply = await _wait_reply(probe, reply_id)
+    assert "图片无法解码" in reply, reply
+    assert not any(
+        question in json.dumps(body["messages"], ensure_ascii=False)
+        for body in _requests(gateway_stack) if _is_business_request(body)
+    )

@@ -15,9 +15,11 @@ import base64
 import http.server
 import threading
 import time
+from io import BytesIO
 from urllib.parse import quote
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from PIL import Image
 
 #: 官方算法：AES-256-CBC，IV = 密钥前 16 字节，PKCS#7 填充。
 AES_KEY = base64.b64encode(b"0123456789abcdef0123456789abcdef").decode()
@@ -109,3 +111,10 @@ def wecom_ciphertext(plaintext: bytes, *, aes_key: str = AES_KEY) -> bytes:
     padded = plaintext + bytes([pad_len]) * pad_len
     encryptor = Cipher(algorithms.AES(key), modes.CBC(key[:16])).encryptor()
     return encryptor.update(padded) + encryptor.finalize()
+
+
+def png_fixture(color: str, size: tuple[int, int] = (96, 64)) -> bytes:
+    """生成可解码的测试图片，PNG 魔数加任意字节无法经过真实图片处理。"""
+    with BytesIO() as output, Image.new("RGB", size, color) as image:
+        image.save(output, "PNG")
+        return output.getvalue()

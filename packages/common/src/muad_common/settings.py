@@ -6,6 +6,7 @@ from typing import Self
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .model_images import ModelImages
 from .tls import parse_max_tls_version
 
 
@@ -244,6 +245,8 @@ class SharedSettings(BaseSettings):
     worker_loop_restart_backoff_sec: float = Field(default=1.0, gt=0)
     #: shutdown 取消循环后的有界等待；卡死循环不拖住进程退出。
     worker_loop_shutdown_timeout_sec: float = Field(default=30.0, gt=0)
+
+    model_images: ModelImages = ModelImages.model_validate({})
 
     @field_validator("*", mode="before")
     @classmethod

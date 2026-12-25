@@ -18,6 +18,7 @@ from pathlib import Path
 
 from muad_agent_core.model import ImagePart, ModelContent
 from muad_artifact_store import NfsArtifactStore
+from muad_common import process_settings
 from muad_contracts import AttachmentRef
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,9 +35,6 @@ _ARTIFACT_TYPE_BY_KIND = {
     "DOCUMENT": INBOUND_DOCUMENT,
     "OTHER": INBOUND_OTHER,
 }
-
-#: 单轮内联的图片数上限。门控已限制单消息附件数，这里是防呆的第二道。
-MAX_INLINE_IMAGES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,10 +283,11 @@ def build_current_content(
     让模型知道"用户发过东西"，而不是把它当作纯文本消息。读取失败同样退回引用，
     不让整轮因为一个坏文件失败。
     """
+    max_images = process_settings().model_images.max_inline_images
     inline: list[ImagePart] = []
     referenced: list[PersistedAttachment] = []
     for item in attachments:
-        if read_bytes is not None and item.kind == "IMAGE" and len(inline) < MAX_INLINE_IMAGES:
+        if read_bytes is not None and item.kind == "IMAGE" and len(inline) < max_images:
             try:
                 data = read_bytes(item.storage_key)
             except OSError:

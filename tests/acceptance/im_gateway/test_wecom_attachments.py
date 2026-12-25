@@ -32,7 +32,7 @@ from tests.acceptance.im_gateway.environment import (
     CHAT_ID,
     GatewayStack,
 )
-from tests.e2e.wecom_media_server import AES_KEY, MediaServer, wecom_ciphertext
+from tests.e2e.wecom_media_server import AES_KEY, MediaServer, png_fixture, wecom_ciphertext
 from tests.e2e.wecom_probe_app import frame_text
 
 CATALOG_PATH = Path(__file__).resolve().parents[3] / "config" / "api-messages.yaml"
@@ -40,8 +40,8 @@ WAIT_ARTIFACT_SEC = 90.0
 WAIT_REPLY_SEC = 90.0
 MIB = 1024 * 1024
 
-PNG_A = b"\x89PNG\r\n\x1a\n" + b"shot-A" * 8
-PNG_B = b"\x89PNG\r\n\x1a\n" + b"shot-B" * 8
+PNG_A = png_fixture("orange")
+PNG_B = png_fixture("green")
 NOTES = "# 巡检记录\n- 设备 A 正常\n".encode()
 CASE_ITEMS: tuple[tuple[bytes, str, str], ...] = (
     (PNG_A, "image", "shot.png"),

@@ -154,6 +154,8 @@ def _execution_hint(code: str, tool: str | None) -> _Hint | None:
         return _Hint("failure.SANDBOX_OUTPUT_LIMIT")
     if code == "SKILL_OUTPUT_PATH_INVALID":
         return _Hint("failure.SKILL_OUTPUT_PATH_INVALID")
+    if code in {"MODEL_IMAGE_INVALID", "MODEL_IMAGE_LIMIT", "MODEL_IMAGE_UNSUPPORTED"}:
+        return _Hint(f"failure.{code}", action_owner="USER")
     if code.startswith("MODEL_"):
         return _Hint("failure.MODEL")
     if code.startswith("SANDBOX_") or code.startswith("WORKSPACE_"):
