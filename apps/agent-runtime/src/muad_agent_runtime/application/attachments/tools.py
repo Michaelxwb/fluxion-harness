@@ -107,6 +107,8 @@ APPEND_ARTIFACT_TOOL = "append_artifact"
 #: 交付工具的**名字**在本任务就要用到（写出的返回值要告诉模型怎么把产物交出去）。
 #: 工具本身由 TASK-006 注册；名字只在这里定义一次，避免两处各写一个字符串。
 DELIVER_ARTIFACT_TOOL = "deliver_artifact"
+#: 把 chat 附件（artifact）字节落成本地 workspace 文件，供技能用 `--file` 上传。
+SAVE_ATTACHMENT_TO_WORKSPACE_TOOL = "save_attachment_to_workspace"
 
 #: 入站产物类型（封闭集合，定义在入站落库模块里）。方向判定按**类型**而不是按 run_id 是否存在——
 #: 后台任务的自产产物 `run_id` 为空，用"有没有 run"判方向会把它误判成入站。
@@ -185,6 +187,18 @@ def _delivery_operation_key(arguments: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _workspace_save_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
+    """`save_attachment_to_workspace` 的写目标：同一个目标路径的并发写不得并行。
+
+    与 `_delivery_write_targets` 同口径——按**路径**声明冲突键；缺路径时退化成工具名的
+    命名空间，绝不返回全局通配。
+    """
+    path = arguments.get("path")
+    if isinstance(path, str) and path:
+        return frozenset({f"workspace:path:{path}"})
+    return frozenset({"workspace"})
+
+
 DELIVER_ARTIFACT_DESCRIPTION = (
     "Send a file to the user you are talking to. This covers both files you produced in this run "
     'and files the user sent into this conversation (you can hand one back, e.g. "send me that '
@@ -203,6 +217,13 @@ APPEND_ARTIFACT_DESCRIPTION = (
     "Append more text to a file you produced earlier in this run. Use it to build a long document "
     "across several turns, since a single reply has a length limit."
 )
+SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION = (
+    "Save the raw bytes of a chat attachment (or a file an earlier step produced) into the "
+    "current workspace as a local file, addressed by its attachment id. Use this to hand a file "
+    "the user uploaded to a skill that reads it from disk (for example `--file`). Give a "
+    "workspace-relative destination path; the tool writes the exact bytes (binary safe) and "
+    "returns the path, byte count and checksum. It never modifies the attachment."
+)
 VIEW_IMAGE_DESCRIPTION = (
     "Attach a previously sent image to the conversation again so you can look at it. Use this "
     "when an earlier image is relevant but is no longer in front of you."
@@ -212,6 +233,9 @@ VIEW_IMAGE_DESCRIPTION = (
 #: 防超预期的大文件拖垮运行。2026-10-03 随门控 20 MiB → 50 MiB 一起放宽——两者若不同步，
 #: 会出现"门控收下了、Runtime 读不了"的悬空文件。
 MAX_READ_BYTES = 50 * 1024 * 1024
+#: `save_attachment_to_workspace` 的单文件上限。**工具自身上限**，与读取上限（50 MiB）解耦：
+#: 落盘是给后续技能上传用的中间件，8 MiB 足够覆盖应急材料，又避免被超大附件拖垮一次运行。
+MAX_SAVE_BYTES = 8 * 1024 * 1024
 #: 回给模型的文本上限。超出截断并显式标注，**不静默丢内容**。
 MAX_TEXT_CHARS = 20_000
 
@@ -267,6 +291,7 @@ MAX_LIST_LIMIT = 50
 
 VIEW_IMAGE_RESULT_PREFIX = "已重新附上图片（附件 ID "
 WRITE_ARTIFACT_RESULT_PREFIX = "已写出产物（附件 ID "
+SAVE_ATTACHMENT_RESULT_PREFIX = "已保存附件到 workspace（附件 ID "
 
 WRITE_ARTIFACT_DESCRIPTION = (
     "Write complete Markdown text as a file and return its attachment id. "
@@ -450,6 +475,34 @@ def resolve_workspace_file(workspace_dir: Path, value: object) -> OutputFile:
         checksum=checksum_file(target),
         path=target,
     )
+
+
+def resolve_workspace_write_target(workspace_dir: Path, value: object) -> Path:
+    """校验 workspace 相对路径并返回**待写入**的目标路径（允许文件尚不存在）。
+
+    与 `resolve_workspace_path` 同一套路径安全语义：拒绝绝对路径、`..`、反斜杠与 NUL，
+    并解引用后确认目标仍落在 workspace 根内（挡 symlink 逃逸）。唯一差别是不要求目标已存在
+    ——写入方会先建父目录、再落字节。越界一律报错，**绝不静默夹紧到根内**。
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be a non-empty string")
+    raw = value.strip()
+    relative = PurePosixPath(raw)
+    if relative.is_absolute() or ".." in relative.parts or "\\" in raw or "\x00" in raw:
+        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be workspace-relative")
+    root = workspace_dir.resolve()
+    target = (root / relative).resolve()
+    if target == root or root not in target.parents:
+        raise AttachmentToolError(
+            ATTACHMENT_PATH_INVALID, "path escapes the current agent workspace"
+        )
+    return target
+
+
+def _write_workspace_bytes(target: Path, data: bytes) -> None:
+    """原子性无关的简单落盘：建父目录后整块写字节（`target` 已由路径校验保证在 workspace 内）。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
 
 
 class AttachmentToolSet:
@@ -637,6 +690,23 @@ class AttachmentToolSet:
                 capabilities=frozenset({ToolCapability.ATTACHMENT_DELIVER}),
             )
         )
+        if self._workspace_dir is not None:
+            registry.register(
+                ToolDefinition(
+                    name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL,
+                    description=SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION,
+                    input_schema={
+                        "type": "object",
+                        "properties": {"artifact_id": string_schema, "path": string_schema},
+                        "required": ["artifact_id", "path"],
+                        "additionalProperties": False,
+                    },
+                    effect=ToolEffect.WRITE,
+                    write_targets=_workspace_save_write_targets,
+                    handler=self.save_attachment_to_workspace,
+                    capabilities=frozenset({ToolCapability.WORKSPACE}),
+                )
+            )
         registry.register(
             ToolDefinition(
                 name=VIEW_IMAGE_TOOL,
@@ -1098,6 +1168,49 @@ class AttachmentToolSet:
             return self._already_delivered_tool_result(row, call.call_id)
         receipt = await self.deliver_registered(row, allow_internal=allow_internal)
         return self._delivery_tool_result(receipt, row=row, call_id=call.call_id)
+
+    async def save_attachment_to_workspace(
+        self, arguments: Mapping[str, Any], *, call: ToolCall
+    ) -> ToolResult:
+        """把附件字节原样落成本地 workspace 文件，供技能以 `--file` 上传。
+
+        **对 artifact 只读**：这里只读附件、不改它；副作用仅限在 workspace 内新写出一个文件。
+        路径越界（`..` / 绝对路径 / symlink 逃逸）一律报错，绝不落盘；二进制内容原样写出。
+        """
+        if self._workspace_dir is None:
+            raise AttachmentToolError(
+                ATTACHMENT_WRITE_UNAVAILABLE, "当前运行没有可写入的 workspace"
+            )
+        row = await self._load(arguments.get("artifact_id"))
+        # 先校验目标路径再读字节：越界时连读都不必读，更不会留下半截文件。
+        target = await asyncio.to_thread(
+            resolve_workspace_write_target, self._workspace_dir, arguments.get("path")
+        )
+        if row.size > MAX_SAVE_BYTES:
+            raise AttachmentToolError(
+                ATTACHMENT_TOO_LARGE,
+                f"{_filename(row)}：附件超过可保存上限（{MAX_SAVE_BYTES} 字节）",
+            )
+        # 复用既有制品读取（NFS 存储 + 50 MiB 读上限），不重造一套字节通路。
+        data = await asyncio.to_thread(self._read_bytes, row)
+        if len(data) > MAX_SAVE_BYTES:
+            raise AttachmentToolError(
+                ATTACHMENT_TOO_LARGE,
+                f"{_filename(row)}：附件超过可保存上限（{MAX_SAVE_BYTES} 字节）",
+            )
+        try:
+            await asyncio.to_thread(_write_workspace_bytes, target, data)
+        except OSError as exc:
+            raise AttachmentToolError(
+                ATTACHMENT_WRITE_UNAVAILABLE, f"无法写入 workspace 文件：{exc}"
+            ) from exc
+        # 校验按**落盘后的真实字节**计算，而不是内存里的 `data`：写坏了能被发现。
+        canonical = target.relative_to(self._workspace_dir.resolve()).as_posix()
+        checksum = await asyncio.to_thread(checksum_file, target)
+        return ToolResult(
+            f"{SAVE_ATTACHMENT_RESULT_PREFIX}{row.id}）：{_filename(row)} -> "
+            f"workspace:{canonical}（{len(data)} 字节，{checksum}）"
+        )
 
     async def _already_delivered(self, row: Artifact) -> bool:
         """Task 产物已由任务投递链或前一轮显式交付过：默认不再重复发送。"""
