@@ -73,6 +73,28 @@ def test_internal_service_token_is_injected(name: str) -> None:
     assert source["name"] == "muad-external" and source["key"] == "INTERNAL_SERVICE_TOKEN"
 
 
+@pytest.mark.parametrize("name", ("agent-runtime", "agent-worker"))
+def test_adjudication_llm_key_is_injected_from_secret(name: str) -> None:
+    """审核 so 读进程环境：只改 Secret 不注入，模型复核永远看不到 Key。"""
+    env = {item["name"]: item for item in _container(name).get("env", [])}
+    assert "CMDINSPECT_LLM_KEY" in env, (
+        f"{name}: 缺 CMDINSPECT_LLM_KEY 注入 —— 审核 so 读进程环境，Secret 里配了也要注入才可见"
+    )
+    entry = env["CMDINSPECT_LLM_KEY"]
+    assert "value" not in entry, f"{name}: 模型凭据禁止以明文 value 写进清单"
+    source = entry["valueFrom"]["secretKeyRef"]
+    assert source["name"] == "muad-external" and source["key"] == "CMDINSPECT_LLM_KEY"
+    assert source.get("optional") is True, (
+        f"{name}: 应声明 optional —— 未配 Key 时容器要能起来并回落纯规则模式"
+    )
+
+
+def test_configmap_never_carries_the_llm_key() -> None:
+    """凭据红线：ConfigMap 明文可见（describe / GitOps 仓库），审核 Key 只能进 Secret。"""
+    data = next(d for d in _docs("configmap.yaml") if d.get("kind") == "ConfigMap")["data"]
+    assert "CMDINSPECT_LLM_KEY" not in data
+
+
 def test_configmap_carries_inter_service_urls_and_default_tenant() -> None:
     data = next(d for d in _docs("configmap.yaml") if d.get("kind") == "ConfigMap")["data"]
     for key in (

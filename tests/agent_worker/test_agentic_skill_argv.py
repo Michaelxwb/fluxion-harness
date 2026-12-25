@@ -46,6 +46,7 @@ def _skill(*, execution_mode: str = "SYNC") -> SnapshotSkill:
         checksum=CHECKSUM,
         storage_key="skills/report.zip",
         source="ADMIN",
+        risk_level="normal",
         execution_mode=execution_mode,
         frontmatter={"key": "report", "name": "报告", "description": "生成报告"},
     )

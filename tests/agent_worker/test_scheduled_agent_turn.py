@@ -543,6 +543,35 @@ async def _seed_artifact(
     return artifact_id
 
 
+async def test_agentic_error_carries_partial_result_across_the_executor_boundary(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """执行器边界：拒绝前的部分结果从 AgenticError 透传给任务终态错误。"""
+    seeded = await _seed_schedule(tenant)
+    task = await _scheduled_task(tenant, seeded)
+    partial = {
+        "text": "已完成的排查结论",
+        "denied": ["execute:COMMAND_BLOCKED"],
+        "partial": True,
+    }
+    http = httpx.AsyncClient()
+    try:
+        harness = _agentic_harness(tenant, http)
+
+        async def _fail(*_: Any, **__: Any) -> Any:
+            raise AgenticError("COMMAND_BLOCKED", "denied", retryable=False, result=partial)
+
+        monkeypatch.setattr(harness.executor, "_run_agentic", _fail)
+        with pytest.raises(TaskExecutionError) as caught:
+            await harness.executor.execute(task)
+    finally:
+        await http.aclose()
+
+    assert caught.value.code == "COMMAND_BLOCKED"
+    assert caught.value.retryable is False
+    assert caught.value.result == partial
+
+
 async def test_no_change_suppresses_text_but_delivers_attachments(
     tenant: TenantContext, runtime_sessions: Any
 ) -> None:

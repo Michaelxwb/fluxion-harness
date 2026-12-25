@@ -66,7 +66,9 @@ def domain_paths(domain: str) -> tuple[str, ...]:
 
 
 def file_sha256(relative: str) -> str:
-    return hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
+    # 归一化换行符后再哈希：Windows 工作区是 CRLF、CI 是 LF，裸字节哈希会永远不一致。
+    data = (ROOT / relative).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def assert_domain_unchanged(domain: str) -> None:

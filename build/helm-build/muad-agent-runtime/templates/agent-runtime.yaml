@@ -74,6 +74,14 @@ spec:
                   name: {{ .Values.global.existingSecret }}
                   key: EXTERNAL_ASSERTION_PLATFORMS_JSON
                   optional: true
+            # 审核模型复核凭据：只从 Secret 注入（so 库直接读进程环境，不进 ConfigMap）；
+            # 未配置时走纯规则模式，容器照常启动。
+            - name: CMDINSPECT_LLM_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.existingSecret }}
+                  key: CMDINSPECT_LLM_KEY
+                  optional: true
             - name: POD_NAME
               valueFrom:
                 fieldRef:

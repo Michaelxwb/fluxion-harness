@@ -196,7 +196,7 @@ def test_background_snapshot_freezes_result_contract_without_unrelated_metadata(
     skill = ResolvedSkill(
         skill_id=uuid.uuid4(), artifact_id=uuid.uuid4(), key="review", name="review",
         description="Review a draft", version="1.0.0", checksum=checksum,
-        storage_key="skills/review.zip", source=SkillSource.ADMIN,
+        storage_key="skills/review.zip", source=SkillSource.ADMIN, risk_level="normal",
         frontmatter={"result_contract": contract, "unused": "not part of execution"},
     )
     frozen = build_task_snapshot(agent=agent, model=model, skill=skill, workspace=workspace)

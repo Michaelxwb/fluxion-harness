@@ -166,6 +166,7 @@ def agentic_snapshot(
                 checksum=CHECKSUM,
                 storage_key="skills/deliver.zip",
                 source="ADMIN",
+                risk_level="normal",
                 execution_mode="ASYNC",
                 frontmatter={"key": "deliver", "name": "投递报告", "description": "异步投递"},
             )

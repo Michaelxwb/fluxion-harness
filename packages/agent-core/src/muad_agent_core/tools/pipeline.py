@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import inspect
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from time import monotonic
-from typing import Protocol
+from typing import Protocol, cast
 from uuid import UUID
 
 import jsonschema
@@ -97,6 +98,8 @@ class PreparedToolCall:
     args_hash: str
     model_name: str = ""
     read_operation: ReadOperation | None = None
+    #: skill 契约声明的“最终指令”字段；审核只送审该字段的值。
+    command_field: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +107,46 @@ class ToolPolicyDecision:
     allowed: bool
     reason: str = ""
     error_code: str | None = None
+    #: 审核元数据（中立 dict，由 policy 填充、审计写入方消费）：不引入 runtime 类型，
+    #: 让 agent-core 保持对审核实现无依赖。无审核时保持 None。
+    audit: Mapping[str, JsonValue] | None = None
+
+
+#: 授权回调：同步或异步均可。同步返回值直接使用，异步则 await。
+ToolPolicy = Callable[[PreparedToolCall], ToolPolicyDecision | Awaitable[ToolPolicyDecision]]
+
+
+class ReviewRequired(Exception):
+    """审核判定需人工确认：本回合不执行 handler，回合末挂起（design §3.2.4）。
+
+    由 policy 在 `prepare_execution` 的 policy 卡点抛出；`_prepare_call` 收成
+    `PENDING_REVIEW` 终态（不调 handler），并参与回合末挂起与冻结重放。
+    `command_id` 即 `tool_call_id`，`final_command_text` 是送审且将要下发的同一份冻结串；
+    `reason` 回给人工卡展示。
+    """
+
+    def __init__(
+        self,
+        command_id: str,
+        final_command_text: str,
+        reason: str,
+        *,
+        audit: dict[str, object] | None = None,
+    ) -> None:
+        super().__init__(reason or "command requires human review")
+        self.command_id = command_id
+        self.final_command_text = final_command_text
+        self.reason = reason
+        #: 审核裁决元数据（decision/adjudicator_ref 等），供审计落库（design §438）。
+        self.audit = audit
+
+
+async def _resolve_policy(policy: ToolPolicy, call: PreparedToolCall) -> ToolPolicyDecision:
+    """统一同步/异步 policy 的取用，保证异步审核与原有同步校验的调用顺序不变。"""
+    outcome = policy(call)
+    if inspect.isawaitable(outcome):
+        return await outcome
+    return outcome
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +158,8 @@ class ToolExecutionAudit:
     started_at: datetime
     latency_ms: int
     outcome: ExecutionOutcome | None = None
+    #: 审核元数据（来自命中的 `ToolPolicyDecision.audit`）；无审核时 None。
+    audit: Mapping[str, JsonValue] | None = None
 
 
 class AuditPort(Protocol):
@@ -129,6 +174,8 @@ class RunnableToolCall:
 
     prepared: PreparedToolCall
     definition: ToolDefinition
+    #: 审核元数据（policy 填充），供 `run_prepared` 的审计写入消费；无审核时 None。
+    audit: Mapping[str, JsonValue] | None = None
 
 
 #: Runner-owned pre-dispatch gate. It runs after validation/hooks and before policy/handler,
@@ -235,7 +282,7 @@ class ToolExecutionPipeline:
         *,
         registry: ToolRegistry,
         audit: AuditPort | None = None,
-        policy: Callable[[PreparedToolCall], ToolPolicyDecision] | None = None,
+        policy: ToolPolicy | None = None,
         hooks: HookPipeline | None = None,
     ) -> None:
         self._registry, self._audit, self._policy = registry, audit, policy
@@ -260,18 +307,25 @@ class ToolExecutionPipeline:
         return await self.run_prepared(outcome)
 
     async def prepare_execution(
-        self, prepared: PreparedToolCall, *, gate: DispatchGate | None = None
+        self,
+        prepared: PreparedToolCall,
+        *,
+        gate: DispatchGate | None = None,
+        skip_policy: bool = False,
     ) -> RunnableToolCall | ToolExecutionResult:
         """校验/授权（不含 handler IO）；未通过时返回终态结果并写审计。
 
         并发编排用：按原调用序先跑完这一段，TaskGroup 里只放 `run_prepared` 的 handler IO。
         `gate` 在 policy 之前执行，保证 policy deny 不会绕过 blocked attempt / unknown write。
+        `skip_policy=True` 用于"命令已被人工批准"的再次执行：跳过审核卡点（不再二次送审）但
+        仍完整走 schema 校验、钩子与 gate，命令按本次真实入参执行。
         """
         started_at, started = datetime.now(UTC), monotonic()
         if self._audit is not None:
             self._audit.prepare(prepared)
         definition: ToolDefinition | None = None
         execution: ToolExecutionResult | None = None
+        audit: Mapping[str, JsonValue] | None = None
         try:
             definition = self._registry.get(prepared.tool_name)
             jsonschema.validate(instance=prepared.arguments, schema=definition.input_schema)
@@ -284,7 +338,9 @@ class ToolExecutionPipeline:
                 prepared = replace(prepared, read_operation=read_operation)
             execution = gate(prepared, definition) if gate is not None else None
             if execution is None:
-                execution = self._blocked(prepared, definition)
+                execution, audit = await self._blocked(
+                    prepared, definition, skip_policy=skip_policy
+                )
         except ToolNotFoundError:
             execution = self._failure(
                 prepared,
@@ -307,6 +363,24 @@ class ToolExecutionPipeline:
                 prepared,
                 ToolError("SCHEMA_INVALID", "invalid tool arguments", retryable=True),
             )
+        except ReviewRequired as review:
+            # 审核判需人工确认：不是执行失败，审计落 PENDING_REVIEW + 裁决（design §438），
+            # 供"事件轮廓"显示审核标签；随后交回 `_prepare_call` 收成 PENDING_REVIEW 终态挂起。
+            await self._record_audit(
+                prepared,
+                definition,
+                "PENDING_REVIEW",
+                "COMMAND_REVIEW_REQUIRED",
+                started_at,
+                started,
+                tool_exception_outcome(
+                    code="COMMAND_REVIEW_REQUIRED",
+                    message=review.reason or "command requires human review",
+                    retryable=False,
+                ),
+                cast("Mapping[str, JsonValue] | None", review.audit),
+            )
+            raise
         except Exception as exc:
             error = str(getattr(exc, "code", "COMMON_INTERNAL_ERROR"))
             await self._record_audit(
@@ -333,10 +407,11 @@ class ToolExecutionPipeline:
                 started_at,
                 started,
                 execution.result.outcome,
+                audit,
             )
             return execution
         assert definition is not None  # 校验通过 ⇒ registry.get 已成功
-        return RunnableToolCall(prepared, definition)
+        return RunnableToolCall(prepared, definition, audit)
 
     async def run_prepared(self, runnable: RunnableToolCall) -> ToolExecutionResult:
         """handler IO + POST hook（可并发调用）；审计在本方法内完成。"""
@@ -353,6 +428,7 @@ class ToolExecutionPipeline:
                 started_at,
                 started,
                 execution.result.outcome,
+                runnable.audit,
             )
             return execution
         except Exception as exc:
@@ -371,6 +447,7 @@ class ToolExecutionPipeline:
                     sent=getattr(exc, "sent", False) is True,
                     outcome_known=getattr(exc, "outcome_known", False) is True,
                 ),
+                runnable.audit,
             )
             raise
         await self._record_audit(
@@ -381,6 +458,7 @@ class ToolExecutionPipeline:
             started_at,
             started,
             execution.result.outcome,
+            runnable.audit,
         )
         return execution
 
@@ -393,6 +471,7 @@ class ToolExecutionPipeline:
         started_at: datetime,
         started: float,
         outcome: ExecutionOutcome | None,
+        audit: Mapping[str, JsonValue] | None = None,
     ) -> None:
         if self._audit is None:
             return
@@ -405,14 +484,26 @@ class ToolExecutionPipeline:
                 started_at,
                 int((monotonic() - started) * 1000),
                 outcome=outcome,
+                audit=audit,
             )
         )
 
-    def _blocked(
-        self, call: PreparedToolCall, definition: ToolDefinition
-    ) -> ToolExecutionResult | None:
-        if self._policy is not None:
-            decision = self._policy(call)
+    async def _blocked(
+        self,
+        call: PreparedToolCall,
+        definition: ToolDefinition,
+        *,
+        skip_policy: bool = False,
+    ) -> tuple[ToolExecutionResult | None, Mapping[str, JsonValue] | None]:
+        """返回 (终态结果, 审核元数据)。放行时结果为 None，审核元数据透传给审计写入。
+
+        `skip_policy=True` 时不跑 policy（用于已人工批准命令的再次执行），但仍要求 tools
+        有 handler；无审核元数据（该次执行不是"审核裁决"）。
+        """
+        audit: Mapping[str, JsonValue] | None = None
+        if self._policy is not None and not skip_policy:
+            decision = await _resolve_policy(self._policy, call)
+            audit = decision.audit
             if not decision.allowed:
                 error = decision.error_code or "FORBIDDEN"
                 identity = self._call(call)
@@ -420,10 +511,29 @@ class ToolExecutionPipeline:
                     content=ToolError(error, decision.reason).content(),
                     outcome=policy_denied_outcome(error, decision.reason),
                 ).with_identity(identity)
-                return ToolExecutionResult(identity, result, "POLICY_DENIED")
+                return ToolExecutionResult(identity, result, "POLICY_DENIED"), audit
+            if audit and isinstance(audit.get("final_command_hash"), str):
+                # 延迟导入：adjudication 包会反向依赖 tools，模块级导入会成环。
+                from ..adjudication.audit import AuditConsistencyError, verify_command_hash
+
+                command = call.arguments.get("command")
+                final_command_hash = audit.get("final_command_hash")
+                if isinstance(command, str) and isinstance(final_command_hash, str):
+                    try:
+                        verify_command_hash(final_command_hash, command)
+                    except AuditConsistencyError as exc:
+                        identity = self._call(call)
+                        result = ToolResult(
+                            content=ToolError("COMMAND_HASH_MISMATCH", str(exc)).content(),
+                            outcome=policy_denied_outcome("COMMAND_HASH_MISMATCH", str(exc)),
+                        ).with_identity(identity)
+                        return ToolExecutionResult(identity, result, "POLICY_DENIED"), audit
         if definition.handler is None:
-            return self._failure(call, ToolError("NO_HANDLER", "no handler registered"))
-        return None
+            return (
+                self._failure(call, ToolError("NO_HANDLER", "no handler registered")),
+                audit,
+            )
+        return None, audit
 
     async def _invoke(
         self,

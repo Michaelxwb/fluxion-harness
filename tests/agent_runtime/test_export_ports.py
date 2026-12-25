@@ -93,6 +93,7 @@ async def test_skill_catalog_port_reads_raw_zip_and_checksum(tmp_path) -> None:
         checksum=checksum,
         storage_key="skills/demo.zip",
         source=SkillSource.ADMIN,
+        risk_level="normal",
     )
     NfsArtifactStore(tmp_path).write(skill.storage_key, data)
 
@@ -118,6 +119,7 @@ async def test_skill_catalog_port_rejects_checksum_mismatch(tmp_path) -> None:
         checksum="sha256:" + "0" * 64,
         storage_key="skills/demo.zip",
         source=SkillSource.ADMIN,
+        risk_level="normal",
     )
     NfsArtifactStore(tmp_path).write(skill.storage_key, b"raw-skill-zip")
 

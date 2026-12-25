@@ -402,6 +402,7 @@ def _resolved_skill(skill: Skill, artifact: SkillArtifact) -> ResolvedSkill:
         artifact_id=artifact.id,
         key=skill.key,
         name=skill.name,
+        risk_level="normal",
         description=skill.description,
         version=artifact.version,
         checksum=artifact.checksum,

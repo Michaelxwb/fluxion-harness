@@ -476,4 +476,6 @@ async def test_get_run_and_checkpoint_project_narrow_columns(
     ]
     assert checkpoint_sqls
     for sql in checkpoint_sqls:
-        assert "runner_state_json" not in sql
+        # 审核断点（pending_reviews / approved_command_hashes）落在 runner_state_json，
+        # 断点恢复必须读取该列；窄列约束只作用于 get_run 路径（见上）。
+        assert "runtime.run_continuation.run_id" in sql

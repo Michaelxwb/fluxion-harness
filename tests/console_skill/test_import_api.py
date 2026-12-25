@@ -232,6 +232,7 @@ async def test_import_creates_skill_and_artifact(
                 "properties": {},
                 "additionalProperties": False,
             },
+            "command_field": None,
         },
     }
     manifest_paths = {entry["path"] for entry in artifact["manifest"]["files"]}
@@ -293,6 +294,7 @@ async def test_import_persists_invocation_contract(
             "required": ["company-id"],
             "additionalProperties": False,
         },
+        "command_field": None,
     }
 
 

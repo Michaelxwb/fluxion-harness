@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI
+from muad_agent_core.adjudication.resolver import AdjudicationConfigResolver
+from muad_agent_core.adjudication.startup import emit_startup_snapshot
 from muad_agent_core.messages import configure_agent_messages
 from muad_agent_core.sandbox import workspace_layout_from_settings
 from muad_api import (
@@ -87,6 +89,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # 启动快照：内部服务门控等热路径只读这一份，不逐请求重读 env/.env。
     app.state.settings = settings
     app.state.workspace_policy = workspace_policy_from_settings(settings)
+    # 启动期校验审核配置：非法域档位/取值立即失败，而不是等到第一个 Run。
+    # 校验通过后再打一条启动快照（F19/RULE-D9）：宽松档结构化日志 + 告警指标留痕。
+    emit_startup_snapshot(AdjudicationConfigResolver.resolve(), source="env")
     await validate_startup(
         settings,
         get_engine(),

@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import sqlalchemy as sa
 from muad_logging import get_logger
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,6 +56,13 @@ class AuditEntry:
     values: Mapping[str, Any]
     conflict_elements: tuple[str, ...]
     conflict_where: str | None = None
+    # 条件覆盖：仅当命中原行满足 `update_where` 时，用本次插入值（`excluded`）覆盖
+    # `update_columns`，否则按 DO NOTHING 保留原行。用于审核占位行（`PENDING_REVIEW`）
+    # 在批准重放后被真实结果覆盖，同时不破坏普通重放的幂等（design §438）。
+    update_columns: tuple[str, ...] = ()
+    update_where: str | None = None
+    # 覆盖时对这些 JSONB 列保留原行的指定子键（原行子键优先于本次新值）再合并。
+    preserve_json_keys: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +85,7 @@ def _validate_entries(entries: Sequence[AuditEntry]) -> None:
     table = entries[0].table
     if table not in _TABLE_MODELS:
         raise ValueError(f"unknown audit table: {table!r}")
+    first = entries[0]
     for entry in entries:
         if not isinstance(entry, AuditEntry) or entry.table != table:
             raise ValueError("audit batch entries must share one table")
@@ -86,6 +95,12 @@ def _validate_entries(entries: Sequence[AuditEntry]) -> None:
             raise ValueError("audit entry values.id must equal entry_id")
         if not entry.values:
             raise ValueError("audit entry values must not be empty")
+        if (
+            entry.update_columns != first.update_columns
+            or entry.update_where != first.update_where
+            or entry.preserve_json_keys != first.preserve_json_keys
+        ):
+            raise ValueError("audit batch entries must share one update policy")
 
 
 def _entry_values(entry: AuditEntry) -> dict[str, Any]:
@@ -94,17 +109,63 @@ def _entry_values(entry: AuditEntry) -> dict[str, Any]:
     return values
 
 
+def _update_assignment(excluded: Any, entry: AuditEntry) -> dict[str, Any]:
+    """条件覆盖的 SET 子句：各列取本次插入值（`excluded`）；指定 JSONB 列保留原行子键。
+
+    `excluded` 指本次尝试插入的该行值，因此多行批量插入时每行各取自己的新值，符合
+    "用真实执行结果覆盖占位行"的语义。`preserve_json_keys` 列（如 `diagnostic_json`
+    的 `adjudication` 段）在原行已有时优先保留原值，避免清空审核标签。
+    """
+    preserved = dict(entry.preserve_json_keys)
+    assignment: dict[str, Any] = {}
+    for column in entry.update_columns:
+        new_value = excluded[column]
+        if column in preserved:
+            key = preserved[column]
+            # ON CONFLICT DO UPDATE 的 SET 表达式里引用目标行必须用「表名.列」限定，
+            # 且不能带 schema（三段名会报 missing FROM-clause entry）；裸列名又会与
+            # `excluded` 的同名列歧义（AmbiguousColumnError）。故用两段限定名。
+            prior = sa.literal_column(f"{entry.table}.{column}", JSONB()).op("->")(key)
+            # JSONB 列的 Python None 会绑定成 JSONB 标量 `null`（不是 SQL NULL），
+            # `coalesce` 认不出来，`null || {...}` 会拼成数组 `[null, {...}]`。
+            # 先用 nullif 把 JSONB null 折成 SQL NULL，再 coalesce 成空对象。
+            base = sa.func.coalesce(
+                sa.func.nullif(new_value, sa.literal(None, type_=JSONB)),
+                sa.literal({}, type_=JSONB),
+            )
+            assignment[column] = sa.case(
+                (prior.is_(None), new_value),
+                else_=base.op("||")(sa.func.jsonb_build_object(key, prior)),
+            )
+        else:
+            assignment[column] = new_value
+    return assignment
+
+
 async def insert_audit_entries(session: AsyncSession, entries: Sequence[AuditEntry]) -> set[uuid.UUID]:
-    """在调用方 session 内按单表批量 `INSERT ... ON CONFLICT DO NOTHING RETURNING id`。"""
+    """在调用方 session 内按单表批量 `INSERT ... RETURNING id`。
+
+    冲突时：默认 `DO NOTHING`（普通重放保留首次行）；配置了 `update_columns` 的批次则
+    `DO UPDATE`，仅当原行满足 `update_where` 时覆盖为本次新值（审核占位行批准后被真实结果覆盖）。
+    """
     _validate_entries(entries)
     if not entries:
         return set()
-    table = _TABLE_MODELS[entries[0].table]
+    first = entries[0]
+    table = _TABLE_MODELS[first.table]
     insert_stmt = pg_insert(table).values([_entry_values(entry) for entry in entries])
-    statement = insert_stmt.on_conflict_do_nothing(
-        index_elements=list(entries[0].conflict_elements),
-        index_where=sa.text(entries[0].conflict_where) if entries[0].conflict_where else None,
-    ).returning(table.id)
+    if first.update_columns:
+        statement = insert_stmt.on_conflict_do_update(
+            index_elements=list(first.conflict_elements),
+            index_where=sa.text(first.conflict_where) if first.conflict_where else None,
+            where=sa.text(first.update_where) if first.update_where else None,
+            set_=_update_assignment(insert_stmt.excluded, first),
+        ).returning(table.id)
+    else:
+        statement = insert_stmt.on_conflict_do_nothing(
+            index_elements=list(first.conflict_elements),
+            index_where=sa.text(first.conflict_where) if first.conflict_where else None,
+        ).returning(table.id)
     rows = await session.scalars(statement)
     return {row for row in rows}
 
@@ -229,8 +290,13 @@ class AuditBatcher:
                     if future.done():
                         continue
                     if outcome.error is not None:
+                        error = outcome.error
                         future.set_exception(
-                            AuditWriteError(entry.table, entry.entry_id, type(outcome.error).__name__)
+                            AuditWriteError(
+                                entry.table,
+                                entry.entry_id,
+                                f"{type(error).__name__}: {error}"[:500],
+                            )
                         )
                     else:
                         future.set_result(outcome)

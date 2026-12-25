@@ -65,7 +65,7 @@ const audit = {
 };
 
 export const listLayoutCases = [
-  { path: 'skills', api: 'skills', data: [skill], columns: 13, dense: false, actions: true },
+  { path: 'skills', api: 'skills', data: [skill], columns: 14, dense: false, actions: true },
   { path: 'mcp', api: 'mcp-servers', data: [mcp, { ...mcp, mcp_id: 'unavailable-mcp', key: 'unavailable-mcp',
     enabled: false, user_scope: 'SELECTED', connection_status: 'DISCOVERY_FAILED' } satisfies McpServerListItem],
     columns: 11, dense: true, actions: true },

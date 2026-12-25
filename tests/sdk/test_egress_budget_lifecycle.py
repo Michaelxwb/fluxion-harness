@@ -121,6 +121,7 @@ async def test_sandbox_budget_denial_reaps_running_process_group(tmp_path: Path)
     ).execute(SkillExecutionRequest(
         ready_dir=tmp_path, input={"pid_file": str(pid_file)}, source="USER",
         timeout_sec=15, cancel_event=cancel, budget_exhausted_event=invocation.exhausted,
+        risk_level="normal",
     )))
     try:
         async with asyncio.timeout(5):
@@ -186,6 +187,7 @@ async def test_sandbox_budget_watcher_preserves_success_and_user_cancel(
         SkillExecutionRequest(
             ready_dir=tmp_path, input={}, source="USER", timeout_sec=5,
             cancel_event=cancel, budget_exhausted_event=asyncio.Event(),
+            risk_level="normal",
         )
     )
     assert result.status == (SkillExecutionStatus.CANCELLED if cancelled else SkillExecutionStatus.SUCCEEDED)

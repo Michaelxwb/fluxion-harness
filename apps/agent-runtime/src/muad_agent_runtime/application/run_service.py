@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
+from muad_agent_core.adjudication.resolver import AdjudicationConfigResolver
+from muad_agent_core.adjudication.settings import AdjudicationSettings
 from muad_agent_core.agent import (
     AgentPolicy,
     RunnerEmptyReply,
@@ -130,6 +132,7 @@ from ..metrics import (
     record_outcome,
     record_reason,
 )
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
@@ -289,10 +292,12 @@ from .run_admission import (
 )
 from .run_cancellation import (
     CANCEL_EVENT,
+    INTERRUPT_WAITING,
     RUN_COMPLETED_EVENT,
     finalize_cancelled_run,
 )
 from .run_deadline import expire_run
+from .run_effective_risk import inherited_effective_risk
 from .run_events import RUN_STAGE_EVENT, RUN_STAGE_STREAM_TYPE, EventAppend, EventWriter
 from .run_resume import (
     ensure_human_resume,
@@ -475,6 +480,8 @@ def _raise_expected_interrupt_closed(
 
 
 PROMPT_TEMPLATE_VERSION = "1"
+#: `policy_json` 里冻结的审核开关段（mode/on_unavailable/enabled/backend），随 Run 冻结。
+ADJUDICATION_POLICY_KEY = "adjudication"
 
 
 def snapshot_policy(
@@ -484,6 +491,7 @@ def snapshot_policy(
     pool: PoolExecutionPolicy | None = None,
     members: Sequence[MemberRef] | None = None,
     summary_members: Sequence[MemberRef] | None = None,
+    adjudication: AdjudicationSettings | None = None,
 ) -> dict[str, Any]:
     """Run 侧 execution snapshot 的执行期策略——`policy_json` 的唯一构建口径。
 
@@ -548,6 +556,9 @@ def snapshot_policy(
         policy[SUMMARY_MODEL_MEMBERS_POLICY_KEY] = [
             frozen_member_payload(member) for member in summary_members
         ]
+    if adjudication is not None:
+        # 审核开关随 Run 冻结：只影响新 Run，之后改环境变量不影响已建/在飞 Run。
+        policy[ADJUDICATION_POLICY_KEY] = adjudication.frozen_payload()
     return policy
 
 
@@ -619,6 +630,23 @@ def summary_model_of(policy: Mapping[str, Any] | None) -> ResolvedModel | None:
         return ResolvedModel.model_validate(dict(section))
     except ValidationError:
         return None
+
+
+def adjudication_settings_of(policy: Mapping[str, Any] | None) -> AdjudicationSettings | None:
+    """从**已冻结**的 `policy_json` 还原审核开关（resume 与执行期都走这条）。
+
+    没有这个段（本需求上线前创建的行 / 配置里没开审核）⇒ 返回 None：执行器边界回退
+    `AdjudicationConfigResolver.resolve()`（`_adjudication_policy`，解析后即 validate）。
+    `parse` 是全函数——段内非法值收敛为最严默认（ENFORCE + FAIL_CLOSED），故这里不吞异常。
+    冻结语义保证改环境变量只影响
+    后续新 Run，在飞 Run 用它自己那份。
+    """
+    if not isinstance(policy, Mapping):
+        return None
+    section = policy.get(ADJUDICATION_POLICY_KEY)
+    if not isinstance(section, Mapping) or not section:
+        return None
+    return AdjudicationSettings.parse(dict(section))
 
 
 def _section(policy: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -877,7 +905,16 @@ def build_snapshot(
     effective = replace(defaults, agent_policy=AgentPolicy.from_runtime_config(
         resolved.agent.runtime_config, base=defaults.agent_policy,
     ))
-    policy = snapshot_policy(settings, effective, summary_model, pool, members, summary_members)
+    policy = snapshot_policy(
+        settings,
+        effective,
+        summary_model,
+        pool,
+        members,
+        summary_members,
+        # 冻结面板同样走 resolver：与启动期一致地 validate，避免运行期才暴露非法配置。
+        adjudication=AdjudicationConfigResolver.resolve(),
+    )
     policy["egress_budget"] = resolve_egress_budget(
         resolved.agent.runtime_config.get("egress_budget", {})
     ).model_dump(mode="json")
@@ -2718,10 +2755,16 @@ class RunService:
                 resolved.agent.runtime_config, base=execution.agent_policy
             ).deadline_ms
         )
+        # 续跑继承（会话级前向窗口）：同一会话最近一次非空 effective_risk 带到新 Run，
+        # 避免“中断后继续”丢回 chat 域；只读取历史，不修改旧 Run。
+        inherited_risk = await inherited_effective_risk(
+            self._session, tenant_id=tenant_id, conversation_id=conversation.id
+        )
         run = RunRecord(
             id=run_id,
             tenant_id=tenant_id,
             conversation_id=conversation.id,
+            effective_risk=inherited_risk,
             user_id=request.platform_user_id,
             agent_id=request.agent_id,
             status=RunStatus.CREATED,
@@ -2736,6 +2779,7 @@ class RunService:
             cancel_requested=False,
             execution_epoch=0,
             channel_json=request.channel.model_dump(mode="json"),
+            unattended=request.unattended,
         )
         self._session.add(run)
         staged_written: list[str] = []
@@ -2936,6 +2980,7 @@ class RunService:
             pool=pool,
             members=members,
             summary_members=summary_members,
+            adjudication=adjudication_settings_of(snapshot.policy_json),
         )
         self._start_launch_task(run, stream)
         return RunStart(
@@ -3105,6 +3150,7 @@ class RunService:
             pool=pool_execution_policy_of(snapshot.policy_json),
             members=frozen_model_members_of(snapshot.policy_json),
             summary_members=frozen_summary_members_of(snapshot.policy_json),
+            adjudication=adjudication_settings_of(snapshot.policy_json),
         )
         self._start_launch_task(run, stream)
         # 续跑事务已把 Run 转回 CREATED（`transition_human_resume`）：受理回执直接给这个事实，
@@ -3187,6 +3233,23 @@ class RunService:
                         ErrorCode.HUMAN_INPUT_INVALID,
                         data=human_input_invalid_data(pending[0]),
                     )
+            elif expected.interrupt_type == COMMAND_REVIEW_INTERRUPT:
+                # 审核转人工：`pending` 仅含 HUMAN_INPUT，不能用来判"唯一可答"（否则 COMMAND_REVIEW
+                # 自身永远 not pending 被误判为已结束）。只校验自身仍 WAITING 且未过期；若同时存在
+                # 未答的 HUMAN_INPUT 问答，说明不是当前唯一待答，予以拒绝。已受理/过期由 persistence 复核。
+                if (
+                    expected.status != INTERRUPT_WAITING
+                    or (expected.expires_at is not None and expected.expires_at <= now)
+                    or pending
+                ):
+                    raise AppError(
+                        ErrorCode.HUMAN_INPUT_CLOSED,
+                        data=human_input_closed_data(
+                            expected, _human_input_closed_outcome(expected, now)
+                        ),
+                    )
+                # 校验通过：返回该审核中断自身 id，供下游精确 resolve 这一条（而非全部 waiting）。
+                return expected.id
             else:
                 _raise_expected_interrupt_closed(expected, now)
         if pending:
@@ -3310,7 +3373,8 @@ class RunService:
         if expected_human_id is not None:
             if (
                 expected_human is None
-                or expected_human.interrupt_type != "HUMAN_INPUT"
+                or expected_human.interrupt_type
+                not in ("HUMAN_INPUT", COMMAND_REVIEW_INTERRUPT)
                 or expected_human.status != "WAITING"
                 or (
                     expected_human.expires_at is not None
@@ -3329,8 +3393,13 @@ class RunService:
                     ErrorCode.HUMAN_INPUT_CLOSED,
                     data={"reason": "SUPERSEDED", "question": ""},
                 )
-            if pending_human[0].id != expected_human_id:
+            if (
+                expected_human.interrupt_type == "HUMAN_INPUT"
+                and pending_human
+                and pending_human[0].id != expected_human_id
+            ):
                 # 旧的 A 题已结束，当前等待的是 B；旧答案绝不能落到 B。
+                # 仅对 HUMAN_INPUT 生效：COMMAND_REVIEW 不进 pending_human，自身已在上方校验。
                 raise AppError(
                     ErrorCode.HUMAN_INPUT_CLOSED,
                     data=human_input_closed_data(
@@ -4034,6 +4103,7 @@ class RunService:
         pool: PoolExecutionPolicy | None = None,
         members: Sequence[MemberRef] | None = None,
         summary_members: Sequence[MemberRef] | None = None,
+        adjudication: AdjudicationSettings | None = None,
     ) -> RunExecutor:
         text = run.input_text if current_text is None else current_text
         # `None` ⇒ 取本 Run 全部的入站附件（新建 Run 的常规路径）；续跑显式传**本次新落的**那批，
@@ -4089,6 +4159,13 @@ class RunService:
                 checkpoint=progress,
                 runtime_events=port,
                 deadline_at=run.deadline_at,
+                unattended=run.unattended,
+                # 审核开关由调用方从本 Run 冻结快照解析后传入；无冻结段（旧 Run）为 None，
+                # 执行器边界回退 `AdjudicationConfigResolver.resolve()`
+                # （解析后即 validate，见 `_adjudication_policy`）。
+                adjudication=adjudication,
+                # 前向窗口：从 run_record.effective_risk 读回（崩溃恢复/续跑重建窗口）。
+                effective_risk=run.effective_risk,
                 event_batch_size=async_policy.event_batch_size,
                 parallel_limit=async_policy.parallel_limit,
                 execution_identity=ExecutionIdentity.of(run),
@@ -4159,6 +4236,7 @@ class RunService:
         pool: PoolExecutionPolicy | None = None,
         members: Sequence[MemberRef] | None = None,
         summary_members: Sequence[MemberRef] | None = None,
+        adjudication: AdjudicationSettings | None = None,
         heartbeat_task: asyncio.Task[None] | None = None,
         lifecycle: ExecutionLifecycle | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
@@ -4235,6 +4313,7 @@ class RunService:
                         pool=pool,
                         members=members,
                         summary_members=summary_members,
+                        adjudication=adjudication,
                     )
 
             with db_stage("turn:segment"):

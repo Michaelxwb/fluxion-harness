@@ -50,10 +50,22 @@ class SkillInvocationContract(ContractModel):
     version: Literal[1] = 1
     invocation: Literal["argv", "stdin"]
     contract_schema: dict[str, Any] = Field(alias="schema")
+    #: 声明哪个参数是“最终要执行的指令”，审核只送审该字段的值；
+    #: 连接/路由参数（host、ticket、path 等）不参与审核。必须是 schema 的 string 属性。
+    command_field: str | None = None
 
     @model_validator(mode="after")
     def _validate_schema(self) -> Self:
         _check_contract_schema(self.contract_schema, invocation=self.invocation)
+        if self.command_field is not None:
+            properties = self.contract_schema.get("properties") or {}
+            definition = properties.get(self.command_field)
+            if definition is None:
+                raise ValueError(
+                    f"command_field {self.command_field!r} is not a declared property"
+                )
+            if definition.get("type") != "string":
+                raise ValueError("command_field must reference a string property")
         return self
 
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import sqlalchemy as sa
-from muad_agent_core.agent.recovery import fold_events
+from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE, fold_events
 from muad_agent_core.context.compactor import Group, split_groups, split_protected_prefix
 from muad_agent_core.context.plan import MessageOrigin
 from muad_agent_core.context.summary import summary_from_payload, summary_message
@@ -673,12 +673,25 @@ def _active_skill_context(
     return ActiveSkillContext(tuple(latest), tuple(group for group in groups if group))
 
 
+def _is_pending_review_result(payload: Mapping[str, JsonValue]) -> bool:
+    """判定 TOOL_CALL 是否为"待人工审批未执行"的**合成**结果（非真实执行）。"""
+    outcome = payload.get("outcome")
+    return isinstance(outcome, Mapping) and outcome.get("error_code") == COMMAND_REVIEW_PENDING_CODE
+
+
 def _paired_tool_results(
     events: list[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
-    """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。"""
+    """按 Run 与声明轮次配对工具结果。
+
+    同一声明出现多条结果时的取舍：**真实结果覆盖合成结果**（审核转人工重放会先写
+    "待审批未执行"的合成结果、待人工批准后再写真实执行结果，两者同 tool_call_id），
+    其余一律保留**首条**——既让重放闭环取到真实结果，又不让同一轮的重复结果覆盖原始结果，
+    且不再依赖事件顺序。跨轮复用调用 ID 时由新的 ASSISTANT_TURN 重新绑定 turn_seq。
+    """
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
+    synthetic: dict[tuple[int, str], bool] = {}
     for event in events:
         payload = event.payload_json or {}
         if event.event_type == "ASSISTANT_TURN":
@@ -688,9 +701,17 @@ def _paired_tool_results(
             call_id = payload.get("tool_call_id")
             if not isinstance(call_id, str):
                 continue
-            turn_seq = pending.pop((event.run_id, call_id), None)
+            turn_seq = pending.get((event.run_id, call_id))
             if turn_seq is None:
                 continue
+            is_synthetic = _is_pending_review_result(payload)
+            key = (turn_seq, call_id)
+            if key in synthetic:
+                if not synthetic[key]:
+                    continue  # 已存真实结果：保留首条，忽略后续重复
+                if is_synthetic:
+                    continue  # 已存合成结果：保留首条合成
+                # 真实结果覆盖此前的合成结果（放行覆盖）
             artifact_ref = references.get(event.artifact_id) if event.artifact_id else None
             results.setdefault(turn_seq, {})[call_id] = ModelMessage(
                 role=ModelRole.TOOL,
@@ -700,6 +721,7 @@ def _paired_tool_results(
                 source_event_seq=event.seq,
                 origin="TOOL",
             )
+            synthetic[key] = is_synthetic
     return results
 
 

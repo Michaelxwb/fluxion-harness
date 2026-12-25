@@ -66,6 +66,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.global.existingSecret }}
                   key: INTERNAL_SERVICE_TOKEN
+            # 审核模型复核凭据：与 Runtime 同源同键，只从 Secret 注入（so 库直接读进程环境）。
+            # 未配置时走纯规则模式，容器照常启动。
+            - name: CMDINSPECT_LLM_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.existingSecret }}
+                  key: CMDINSPECT_LLM_KEY
+                  optional: true
             - name: WORKER_EXECUTION_CONCURRENCY
               value: {{ .Values.service.executionConcurrency | quote }}
             - name: CONTROL_HTTP_MAX_CONNECTIONS

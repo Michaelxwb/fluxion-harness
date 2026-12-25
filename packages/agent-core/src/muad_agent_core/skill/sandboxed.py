@@ -129,6 +129,12 @@ async def _run_controlled(runner: SandboxRunner, spec: SandboxSpec, request: Ski
             await request.egress_broker.confirm_clients_closed()
 
 
+#: egress 启动器是平台 trusted 文件；bwrap 内固定只读挂载点必须落在 system mounts
+#: （/usr /lib /bin /etc /opt）之外，否则挂载点会创建在只读挂载下而失败。源码态部署
+#: （PYTHONPATH 指向 /app）下启动器路径对沙箱不可见，只能通过该挂载点进入沙箱。
+EGRESS_LAUNCHER_TARGET = "/muad-egress/muad_egress_launch.py"
+
+
 def _sandbox_command(script: Path, package_root: Path, dev_unsafe: bool,
                      egress: ScriptEgressEnvironment) -> tuple[str, ...]:
     host_path = os.environ.get("PATH", os.defpath)
@@ -143,7 +149,8 @@ def _sandbox_command(script: Path, package_root: Path, dev_unsafe: bool,
         ),
     )
     if egress.launcher is not None:
-        command = (*command[:4], str(egress.launcher), *command[4:])
+        launcher = str(egress.launcher) if dev_unsafe else EGRESS_LAUNCHER_TARGET
+        command = (*command[:4], launcher, *command[4:])
     return command
 
 
@@ -193,6 +200,8 @@ def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Pat
         cwd="/skill",
         dev_unsafe_cwd=package_root,
         mounts=(
+            *((SandboxMount(egress.launcher, EGRESS_LAUNCHER_TARGET, readonly=True),)
+              if egress.launcher is not None and not dev_unsafe else ()),
             *(SandboxMount(mount.source, mount.target, readonly=mount.readonly) for mount in session.mounts),
             *(SandboxMount(mount.source, mount.target, readonly=mount.readonly) for mount in egress.mounts),
             *((SandboxMount(request.review_target.root, review_argv(request, native=False)[1]),)
@@ -349,11 +358,12 @@ class SandboxedSkillExecutor:
     async def _execute_prepared(
         self, request: SkillExecutionRequest, source: str, package_root: Path, script: Path,
     ) -> SkillExecutionResult:
-        workspace, output_dir, execution_id = _prepare_workspace(request, package_root)
         try:
             runner = self._require_runner()
         except SandboxUnavailable as exc:
             raise SkillExecutionError(str(exc), code="SANDBOX_UNAVAILABLE") from exc
+        self._require_isolated_for_risk(request, runner)
+        workspace, output_dir, execution_id = _prepare_workspace(request, package_root)
         try:
             return await self._execute_with_session(
                 request, source, package_root, script, workspace, output_dir, execution_id, runner
@@ -499,6 +509,19 @@ class SandboxedSkillExecutor:
             source=source, status=result.status, duration_ms=result.duration_ms,
             exit_code=result.exit_code, output_count=len(result.outputs), output_notice=result.output_notice,
         ))
+
+    def _require_isolated_for_risk(
+        self, request: SkillExecutionRequest, runner: SandboxRunner
+    ) -> None:
+        """RULE-D7：高危 skill 只允许 bwrap 隔离，禁止 dev-unsafe/disabled/宿主回落。"""
+        if request.risk_level != "high":
+            return
+        name = str(getattr(runner, "name", "") or "")
+        if name != "bwrap":
+            raise SkillExecutionError(
+                f"high-risk skill requires bwrap isolation (runner={name or 'unknown'})",
+                code="SANDBOX_UNAVAILABLE",
+            )
 
     def _require_runner(self) -> SandboxRunner:
         if self._runner is None:

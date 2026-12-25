@@ -284,6 +284,7 @@ async def _seed_task(
                     "storage_key": "skills/probe.zip",
                     "checksum": "sha256:" + "a" * 64,
                     "source": "ADMIN",
+                    "risk_level": "normal",
                     "workspace": {
                         "tenant_id": tenant_id,
                         "user_id": str(actor_id),

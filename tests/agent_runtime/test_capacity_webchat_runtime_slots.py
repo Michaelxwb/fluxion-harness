@@ -175,6 +175,7 @@ def _async_skill() -> ResolvedSkill:
         execution_mode=SkillExecutionMode.ASYNC,
         frontmatter={"invocation_contract": EMPTY_STDIN_CONTRACT},
         source="ADMIN",
+        risk_level="normal",
     )
 
 

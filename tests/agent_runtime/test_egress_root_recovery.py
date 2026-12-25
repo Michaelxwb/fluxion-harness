@@ -78,6 +78,7 @@ async def test_runtime_root_recovery_keeps_budget(
         checksum="sha256:" + "a" * 64,
         storage_key="test.zip",
         source="ADMIN",
+        risk_level="normal",
     )
 
     async def cancelled():

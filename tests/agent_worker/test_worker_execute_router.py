@@ -19,6 +19,7 @@ def _skill(*, key: str = "report") -> SnapshotSkill:
         checksum="sha256:" + "a" * 64,
         storage_key="skills/report.zip",
         source="ADMIN",
+        risk_level="normal",
         execution_mode="SYNC",
         frontmatter={"name": key},
     )

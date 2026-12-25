@@ -38,7 +38,7 @@ async def _seed_background_tree(factory, tenant: str):
                     "failed": 1,
                     "cancelled": 0,
                 },
-                execution_snapshot_json={"skills": [{"name": "客户对账"}]},
+                execution_snapshot_json={"skills": [{"name": "客户对账", "risk_level": "normal"}]},
                 execution_snapshot_schema_version=3,
                 finished_at=datetime.now(UTC),
             )
