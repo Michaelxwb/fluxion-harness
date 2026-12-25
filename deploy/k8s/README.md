@@ -135,7 +135,7 @@ uv run python scripts/check_agent_capacity_deployment.py --profile tests/capacit
 | 资源声明 | 各单元的 requests/limits 必须等于 profile 的 `resources.hardware` |
 | 总连接 | PG 总连接 = Σ 进程数 × 最大副本数 × (pool+overflow)（取自真实 engine 工厂），须留维护余量并 ≤ `pg_connection_budget` |
 | FD | 每 Pod FD = `process_counts` ×（出站池连接 + PG 上限 + Redis + 入站订阅），须 ≤ `fd_budget` |
-| DB 池 | 允许按单元声明 `DB_POOL_SIZE`/`DB_MAX_OVERFLOW`；`pool+overflow` 必须 ≥ 该单元的并发闸门，且只在持库单元声明 |
+| DB 池 | Runtime 和 Worker 使用 `DB_POOL_SIZE`/`DB_MAX_OVERFLOW`，Console 使用 `CONSOLE_DB_POOL_SIZE`/`CONSOLE_DB_MAX_OVERFLOW`。`pool+overflow` 必须 ≥ 该单元的并发闸门，且只在持库单元声明 |
 | Connector | 启用时必须渲染 PDB、显式 lease 节拍（TTL ≥ 5s、renew < TTL/2）、且没有任何 Ingress 指向它 |
 | 内存缓冲 | 进程级 SSE 总缓冲 ≤ 内存上限的 50%（`sse_total_buffer_bytes` 受进程内存预算约束） |
 | 下游扇入 | Gateway 流池上界 ≤ Runtime 上界订阅容量（`runtime_max_sse_subscribers` × 最大副本） |
@@ -143,6 +143,14 @@ uv run python scripts/check_agent_capacity_deployment.py --profile tests/capacit
 | 排空 | `terminationGracePeriodSeconds` ≥ 60 秒；HPA 缩容稳定化窗口覆盖终止宽限 |
 | 探针 | readiness 接 `/readyz`、liveness 接 `/healthz`；显式超时 ≥5s、周期 ≥10s、连续失败次数 ≥3，避免突发调度延迟触发重启 |
 | 迁移 | `muad-migrate` Job 在渲染集合里，且真的调用 `migrations/db_migrate.py` |
+
+**数据库连接池配置与升级**
+
+每个进程独立建池。Runtime 和 Worker 共用一组配置，默认各 50 条，额外连接为 0。Console 每进程按需建连，最多保留 10 条空闲连接，高峰可额外使用 10 条，同时最多使用 20 条。取连接等待时间分别由 `DB_POOL_TIMEOUT_SEC` 和 `CONSOLE_DB_POOL_TIMEOUT_SEC` 控制，默认均为 5 秒。
+
+示例拓扑按最大副本计算，Console 4×(10+10)、Runtime 8×50、Worker 4×50，业务池含额外连接上限合计 680。示例 profile 的 800 是预检预算。发布前另核对 Worker 降级连接（此拓扑最多 12 条）、滚动更新期间的新旧副本、维护和其他应用占用。
+
+Deployment 的显式 env 优先于 muad-common ConfigMap。先核对已有覆盖，尤其是预检不读取的 Secret。旧版 Console 读取 DB_*，建议先设置 CONSOLE_DB_* 并升级 Console，再调高 DB_POOL_SIZE。更新环境变量后需滚动重启对应服务。回退旧版 Console 前先恢复原 DB_* 值。
 
 **退出码**：`0` 通过；`1` 存在阻断发布的违规（逐项打印单元与预算明细）；`2` 渲染/配置读取
 失败（预检无法给出结论，同样阻断）。预检不连库、不读 Secret 值，输出只有预算数字与单元名。

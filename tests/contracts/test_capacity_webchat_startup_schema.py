@@ -13,7 +13,8 @@ DEFAULTS: dict[str, int | float] = {
     "gateway_max_concurrent_handlers": 8, "gateway_max_pending_handlers": 256,
     "gateway_max_pending_per_route": 8, "gateway_max_pending_commands": 32,
     "gateway_max_sse_subscribers": 1100, "runtime_max_sse_subscribers": 1100,
-    "db_pool_size": 10, "db_max_overflow": 0, "db_pool_timeout_sec": 5.0,
+    "db_pool_size": 50, "db_max_overflow": 0, "db_pool_timeout_sec": 5.0,
+    "console_db_pool_size": 10, "console_db_max_overflow": 10, "console_db_pool_timeout_sec": 5.0,
     "redis_max_connections": 50,
     "control_http_max_connections": 32, "control_http_max_keepalive": 16,
     "stream_http_max_connections": 1100, "stream_http_max_keepalive": 64,
@@ -111,7 +112,7 @@ def test_b203_negative_resource_limits_are_rejected(name: str) -> None:
 
 @pytest.mark.parametrize("name", list(DEFAULTS))
 def test_b203_zero_has_only_declared_connection_semantics(name: str) -> None:
-    if name == "db_max_overflow" or name.endswith("_max_keepalive"):
+    if name in {"db_max_overflow", "console_db_max_overflow"} or name.endswith("_max_keepalive"):
         assert getattr(SharedSettings(_env_file=None, **{name: 0}), name) == 0
     else:
         with pytest.raises(ValidationError, match=name):

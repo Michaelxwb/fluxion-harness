@@ -24,14 +24,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -76,8 +77,9 @@ SINGLE_POD_UNITS = ("console-platform",)
 #: 持库单元（Gateway/Connector 不持库）：PG 总连接按它们求和。
 DB_UNITS = ("console-platform", "agent-runtime", "agent-worker")
 #: 每单元 DB 池的清单键（允许按单元覆盖全局 typed 池；env 名与 SQLAlchemy 接线同源）。
-DB_POOL_ENV = "DB_POOL_SIZE"
-DB_OVERFLOW_ENV = "DB_MAX_OVERFLOW"
+AGENT_DB_KEYS = ("DB_POOL_SIZE", "DB_MAX_OVERFLOW", "DB_POOL_TIMEOUT_SEC")
+CONSOLE_DB_KEYS = tuple(f"CONSOLE_{key}" for key in AGENT_DB_KEYS)
+DB_KEYS = AGENT_DB_KEYS + CONSOLE_DB_KEYS
 #: Runtime 每进程准入闸门的上界（代码常量 `run_service.ADMISSION_CONCURRENCY_LIMIT` 的
 #: 预检侧同值；`test_capacity_webchat_deployment_preflight` 断言两者一致，避免各写一份漂移）。
 RUNTIME_ADMISSION_CONCURRENCY_LIMIT = 64
@@ -89,10 +91,10 @@ SSE_BUFFER_UNITS: Mapping[str, str] = {
     "agent-runtime": "runtime_max_sse_subscribers",
 }
 #: 持库单元的 engine 工厂：PG 每进程连接上限的唯一事实来源。
-ENGINE_FACTORIES: Mapping[str, Callable[[], AsyncEngine]] = {
-    "console-platform": console_db.get_engine,
-    "agent-runtime": runtime_db.get_engine,
-    "agent-worker": worker_db.get_engine,
+ENGINE_FACTORIES: Mapping[str, Callable[[SharedSettings], AsyncEngine]] = {
+    "console-platform": console_db.build_engine,
+    "agent-runtime": runtime_db.build_engine,
+    "agent-worker": worker_db.build_engine,
 }
 
 #: 渲染器（`kubectl kustomize` 与 `kubectl apply -k` 同源）。
@@ -138,6 +140,7 @@ class DeploymentView:
     max_replicas: int
     container: Mapping[str, Any]
     pod_spec: Mapping[str, Any]
+    pool_config: Mapping[str, str] = dataclass_field(default_factory=dict)
 
     def env(self) -> dict[str, Mapping[str, Any]]:
         return {str(item["name"]): item for item in self.container.get("env", [])}
@@ -282,6 +285,23 @@ def _hpa_bounds(
     return bounds
 
 
+def _pool_config(
+    documents: Sequence[Mapping[str, Any]], container: Mapping[str, Any]
+) -> dict[str, str]:
+    """按 envFrom 声明顺序提取配置，后面的 ConfigMap 覆盖同名键。"""
+    result: dict[str, str] = {}
+    for source in container.get("envFrom", []):
+        ref = source.get("configMapRef")
+        if ref is None:
+            continue
+        data = _named(documents, "ConfigMap", ref["name"]).get("data", {})
+        for key, value in data.items():
+            name = source.get("prefix", "") + key
+            if name in DB_KEYS:
+                result[name] = value
+    return result
+
+
 def build_units(
     documents: Sequence[Mapping[str, Any]], units: Sequence[str]
 ) -> tuple[DeploymentView, ...]:
@@ -307,6 +327,7 @@ def build_units(
                 max_replicas=hpa_bounds.get(name, replicas),
                 container=containers[0],
                 pod_spec=pod_spec,
+                pool_config=_pool_config(documents, containers[0]) if name in DB_UNITS else {},
             )
         )
     return tuple(views)
@@ -439,7 +460,10 @@ def check_resource_declarations(
 def _literal_number(label: str, key: str, raw: object) -> float:
     if not isinstance(raw, str) or _LITERAL_NUMBER.fullmatch(raw) is None:
         raise PreflightError(f"{label}.{key} 必须是字面数字：{raw!r}")
-    return float(raw)
+    value = float(raw)
+    if not isfinite(value):
+        raise PreflightError(f"{label}.{key} 必须是有限数字")
+    return value
 
 
 def _typed_values(unit: str | None, settings: SharedSettings) -> dict[str, object]:
@@ -472,6 +496,9 @@ def _check_budget_map(
                     f"{label}.{key} 不是本单元的 typed 字段（不写不生效的键）",
                 )
             )
+            continue
+        # PG 池支持按组独立调参，按实际声明校验范围及总量。
+        if key in DB_KEYS:
             continue
         declared = declared_fields[field]
         if isinstance(declared, bool) or not isinstance(declared, (int, float)):
@@ -535,36 +562,40 @@ def _literal_int(label: str, raw: object) -> int:
     return int(raw)
 
 
+def _db_keys(unit: DeploymentView) -> tuple[str, ...]:
+    return CONSOLE_DB_KEYS if unit.name == "console-platform" else AGENT_DB_KEYS
+
+
+def _pool_overrides(unit: DeploymentView) -> dict[str, int | float]:
+    """Deployment.env 优先于 envFrom；只接受可离线核实的数值。"""
+    env = unit.env()
+    overrides: dict[str, int | float] = {}
+    for key in _db_keys(unit):
+        if key not in env and key not in unit.pool_config:
+            continue
+        raw = env[key].get("value") if key in env else unit.pool_config[key]
+        if key.endswith("TIMEOUT_SEC"):
+            value: int | float = _literal_number(unit.name, key, raw)
+        else:
+            value = _literal_int(f"{unit.name}.{key}", raw)
+        if value == 0 and not key.endswith("MAX_OVERFLOW"):
+            raise PreflightError(f"{unit.name}.{key} 必须大于 0")
+        overrides[key.lower()] = value
+    return overrides
+
+
 def _effective_pool(
     unit: DeploymentView, pg_per_process: Mapping[str, int], settings: SharedSettings
 ) -> tuple[int, int]:
-    """本单元生效的 (pool, overflow)。
-
-    清单允许按单元覆盖 `DB_POOL_SIZE`/`DB_MAX_OVERFLOW`（容量的真实来源）；只声明其中一个时，
-    另一个取 typed 默认（与进程内 `SharedSettings` 读到的一致）。两个都没声明 ⇒ 真实 engine
-    工厂的上限（`pool_size + max_overflow`）。
-    """
-    env = unit.env()
-    declared_pool = env.get(DB_POOL_ENV)
-    declared_overflow = env.get(DB_OVERFLOW_ENV)
-    if declared_pool is None and declared_overflow is None:
-        per_process = pg_per_process.get(unit.name)
-        if per_process is None:
+    """无逐容器覆盖时，使用已载入 ConfigMap 的真实引擎上限。"""
+    if not set(_db_keys(unit)).intersection(unit.env()):
+        if unit.name not in pg_per_process:
             raise PreflightError(f"{unit.name}: 缺真实 engine 池上限（预检无法核算 PG 总连接）")
-        return per_process, 0
-    pool = (
-        _literal_int(f"{unit.name}.{DB_POOL_ENV}", declared_pool["value"])
-        if declared_pool is not None
-        else settings.db_pool_size
-    )
-    overflow = (
-        _literal_int(f"{unit.name}.{DB_OVERFLOW_ENV}", declared_overflow["value"])
-        if declared_overflow is not None
-        else settings.db_max_overflow
-    )
-    if "value" not in (declared_pool or {}):
-        raise PreflightError(f"{unit.name}.{DB_POOL_ENV} 必须是字面量值")
-    return pool, overflow
+        return pg_per_process[unit.name], 0
+    values = settings.model_copy(update=_pool_overrides(unit))
+    if unit.name == "console-platform":
+        return values.console_db_pool_size, values.console_db_max_overflow
+    return values.db_pool_size, values.db_max_overflow
 
 
 def _pg_per_unit(
@@ -651,7 +682,7 @@ def check_db_pools(
     """每单元 DB 池：只在持库单元声明；`pool+overflow ≥ gate`。"""
     violations: list[Violation] = []
     for unit in units:
-        declared = [key for key in (DB_POOL_ENV, DB_OVERFLOW_ENV) if key in unit.env()]
+        declared = [key for key in DB_KEYS if key in unit.env()]
         if unit.name not in DB_UNITS:
             if declared:
                 violations.append(
@@ -661,6 +692,9 @@ def check_db_pools(
                     )
                 )
             continue
+        unused = sorted(set(declared).difference(_db_keys(unit)))
+        if unused:
+            violations.append(Violation("db-pool", f"{unit.name}: 未使用的连接池参数 {unused}"))
         try:
             pool, overflow = _effective_pool(unit, pg_per_process, settings)
         except PreflightError as exc:
@@ -773,7 +807,7 @@ def _fd_totals(
     totals: dict[str, tuple[int, int]] = {}
     for unit in units:
         outbound = sum(int(unit.env_value(key)) for key in _pool_keys(unit))
-        pg = pg_per_process.get(unit.name, 0) if unit.name in DB_UNITS else 0
+        pg = sum(_effective_pool(unit, pg_per_process, settings)) if unit.name in DB_UNITS else 0
         inbound = 0
         if unit.name in SSE_BUFFER_UNITS:
             inbound = int(getattr(settings, SSE_BUFFER_UNITS[unit.name]))
@@ -986,26 +1020,18 @@ def check_migration(documents: Sequence[Mapping[str, Any]]) -> list[Violation]:
 # --------------------------------------------------------------------------------------
 
 
-def _pg_limits() -> dict[str, int]:
-    """PG 每进程连接上限：真实 engine 工厂的 `pool_size + max_overflow`（不建立连接）。"""
-    previous = os.environ.get("DATABASE_URL")
-    if previous is None:
-        os.environ["DATABASE_URL"] = PLACEHOLDER_DSN
-    try:
-        limits: dict[str, int] = {}
-        for unit, factory in ENGINE_FACTORIES.items():
-            engine = factory()
-            pool = engine.pool
-            if not isinstance(pool, QueuePool):
-                raise PreflightError(
-                    f"{unit}: 预期队列连接池（SQLAlchemy QueuePool/AsyncAdaptedQueuePool），"
-                    f"实际 {type(pool).__name__}（无法核算 pool_size + max_overflow）"
-                )
-            limits[unit] = pool.size() + pool._max_overflow
-        return limits
-    finally:
-        if previous is None:
-            os.environ.pop("DATABASE_URL", None)
+def _pg_limits(units: Sequence[DeploymentView], settings: SharedSettings) -> dict[str, int]:
+    """用渲染后的配置构建惰性引擎，不读本机 .env、不连接数据库、不污染进程缓存。"""
+    limits: dict[str, int] = {}
+    for unit in units:
+        if unit.name not in DB_UNITS:
+            continue
+        values = settings.model_copy(update={"database_url": PLACEHOLDER_DSN, **_pool_overrides(unit)})
+        pool = ENGINE_FACTORIES[unit.name](values).pool
+        if not isinstance(pool, QueuePool):
+            raise PreflightError(f"{unit.name}: 无法核算非 QueuePool 的数据库连接上限")
+        limits[unit.name] = pool.size() + pool._max_overflow
+    return limits
 
 
 def _load_profile(profile_path: Path) -> CapacityProfile:
@@ -1077,9 +1103,9 @@ def run_preflight(
     resolved_settings = (
         settings if settings is not None else settings_factory(_env_file=None)
     )
-    limits = pg_per_process if pg_per_process is not None else _pg_limits()
     renderer, documents = render_manifests(base_dir)
     units = build_units(documents, tuple(resolved.resources.hardware))
+    limits = pg_per_process if pg_per_process is not None else _pg_limits(units, resolved_settings)
     violations = [
         *check_shape(units, documents, resolved.resources),
         *check_resource_declarations(units, resolved.resources),

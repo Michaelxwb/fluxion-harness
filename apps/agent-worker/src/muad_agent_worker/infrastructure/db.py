@@ -8,7 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 @lru_cache(maxsize=1)
 def get_engine() -> AsyncEngine:
-    settings = SharedSettings()
+    return build_engine(SharedSettings())
+
+
+def build_engine(settings: SharedSettings) -> AsyncEngine:
+    """使用指定的进程配置建池，供服务启动和离线容量预检复用。"""
     engine = create_async_engine(
         settings.require_database_url(),
         pool_pre_ping=True,

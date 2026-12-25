@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 
-from muad_common import process_settings
+from muad_common import SharedSettings, process_settings
 from muad_common.db_counters import install_db_counters
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -14,7 +14,11 @@ SessionFactoryProvider = Callable[[], SessionFactory]
 
 @lru_cache(maxsize=1)
 def get_engine() -> AsyncEngine:
-    settings = process_settings()
+    return build_engine(process_settings())
+
+
+def build_engine(settings: SharedSettings) -> AsyncEngine:
+    """使用指定的进程配置建池，供服务启动和离线容量预检复用。"""
     engine = create_async_engine(
         settings.require_database_url(),
         pool_pre_ping=True,

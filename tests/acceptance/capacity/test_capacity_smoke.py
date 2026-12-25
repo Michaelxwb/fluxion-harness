@@ -95,16 +95,14 @@ SMOKE_ENV: dict[str, dict[str, str]] = {
         "DB_MAX_OVERFLOW": "10",
     },
     "im-gateway": {
-        "DB_POOL_SIZE": "5",
-        "DB_MAX_OVERFLOW": "5",
         # 单 Gateway 承载 100/1000 用户：业务出站池必须覆盖并发会话/状态/通知请求。
         # 本机 .env 的开发值 16 是给单机调试的，不能用于容量结论。
         "EGRESS_HTTP_MAX_CONNECTIONS": "1024",
         "EGRESS_HTTP_MAX_KEEPALIVE": "256",
     },
     "console-platform": {
-        "DB_POOL_SIZE": "10",
-        "DB_MAX_OVERFLOW": "10",
+        "CONSOLE_DB_POOL_SIZE": "10",
+        "CONSOLE_DB_MAX_OVERFLOW": "10",
     },
     "agent-worker": {
         "DB_POOL_SIZE": "3",

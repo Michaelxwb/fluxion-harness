@@ -120,6 +120,9 @@ def base_copy(tmp_path: Path) -> Path:
 def engine_factories(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Callable[[], AsyncEngine]]]:
     """真实 engine 工厂（惰性建池、不连库）；结束清缓存，避免污染其他用例。"""
     monkeypatch.setenv("DATABASE_URL", PLACEHOLDER_DSN)
+    config = _documents(BASE / "configmap.yaml")[0]["data"]
+    for key in preflight.DB_KEYS:
+        monkeypatch.setenv(key, config[key])
     for factory in ENGINE_FACTORIES.values():
         factory.cache_clear()  # type: ignore[attr-defined]
     yield dict(ENGINE_FACTORIES)
@@ -178,7 +181,7 @@ def test_release_preflight_passes_on_the_real_repo() -> None:
     assert "kustomize" in result.stdout or "collect" in result.stdout.lower(), (
         f"预检必须报告清单渲染来源（否则不知道验的是不是正式清单）：\n{result.stdout}"
     )
-    assert "pg_connection_budget=300" in result.stdout
+    assert "680 ≤ pg_connection_budget=800" in result.stdout
     assert "fd_budget=16384" in result.stdout
 
 
@@ -805,3 +808,60 @@ def test_preflight_runtime_gate_matches_the_code_constant() -> None:
     from muad_agent_runtime.application.run_service import ADMISSION_CONCURRENCY_LIMIT
 
     assert preflight.RUNTIME_ADMISSION_CONCURRENCY_LIMIT == ADMISSION_CONCURRENCY_LIMIT
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"CONSOLE_DB_POOL_SIZE": "5"}, 660),
+        ({"DB_POOL_SIZE": "10"}, 200),
+        ({"CONSOLE_DB_MAX_OVERFLOW": "2", "DB_MAX_OVERFLOW": "1"}, 660),
+    ],
+)
+def test_pool_groups_in_configmap_are_independent(
+    base_copy: Path, overrides: dict[str, str], expected: int
+) -> None:
+    _mutate_doc(
+        base_copy / "configmap.yaml", "ConfigMap", "muad-common", lambda d: d["data"].update(overrides)
+    )
+    report = preflight.run_preflight(base_copy, PROFILE_PATH)
+    assert not report.violations
+    assert f"{expected} ≤ pg_connection_budget=" in "\n".join(report.summary)
+
+
+def test_console_pool_override_keeps_configmap_overflow(base_copy: Path) -> None:
+    def set_overflow(doc: dict[str, Any]) -> None:
+        doc["data"]["CONSOLE_DB_MAX_OVERFLOW"] = "2"
+
+    def set_pool(doc: dict[str, Any]) -> None:
+        container = doc["spec"]["template"]["spec"]["containers"][0]
+        container["env"].append({"name": "CONSOLE_DB_POOL_SIZE", "value": "7"})
+
+    _mutate_doc(base_copy / "configmap.yaml", "ConfigMap", "muad-common", set_overflow)
+    _mutate_doc(base_copy / "console-platform.yaml", "Deployment", "muad-console-platform", set_pool)
+    report = preflight.run_preflight(base_copy, PROFILE_PATH)
+    assert not report.violations
+    assert "636 ≤ pg_connection_budget=" in "\n".join(report.summary)
+
+
+def test_previous_profile_budget_rejects_new_pool_sizes(tmp_path: Path) -> None:
+    profile = _mutated_profile(tmp_path, lambda d: d["resources"].update(pg_connection_budget=300))
+    report = preflight.run_preflight(BASE, profile)
+    assert any(v.check == "pg-budget" and "680" in v.message for v in report.violations)
+
+
+@pytest.mark.parametrize(
+    ("key", "raw"),
+    [
+        ("CONSOLE_DB_POOL_SIZE", "0"),
+        ("CONSOLE_DB_MAX_OVERFLOW", "-1"),
+        ("CONSOLE_DB_POOL_TIMEOUT_SEC", "9" * 400),
+        ("DB_POOL_TIMEOUT_SEC", "0"),
+    ],
+)
+def test_invalid_pool_config_blocks_preflight(base_copy: Path, key: str, raw: str) -> None:
+    _mutate_doc(
+        base_copy / "configmap.yaml", "ConfigMap", "muad-common", lambda d: d["data"].update({key: raw})
+    )
+    with pytest.raises(preflight.PreflightError, match=key):
+        preflight.run_preflight(base_copy, PROFILE_PATH)
