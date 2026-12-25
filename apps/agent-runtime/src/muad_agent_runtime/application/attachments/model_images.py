@@ -29,7 +29,7 @@ from muad_common.model_images import ImagePolicy
 from muad_logging import get_logger
 from PIL import Image
 
-from ...metrics import MODEL_IMAGES_TOTAL, record_counter
+from ...metrics import ModelImageOutcome, record_model_images
 from .image_preprocessor import Source, allocate, checked_source, render
 
 logger = get_logger(__name__)
@@ -116,8 +116,10 @@ def _render_groups(
         used = _group_size(group)
         budget -= used
         remaining -= count
-        strategy = "tile" if count > 1 else "original" if group[0] == source.part else "resize"
-        record_counter(MODEL_IMAGES_TOTAL, labels={"strategy": strategy})
+        strategy: ModelImageOutcome = (
+            "tile" if count > 1 else "original" if group[0] == source.part else "resize"
+        )
+        record_model_images(strategy)
         if strategy != "original" or count < source.wanted(policy):
             logger.info(
                 "model_image_preprocessed",
@@ -160,7 +162,7 @@ def prepare_images(
         and sum(len(s.part.data_base64) for s in sources) <= policy.request_bytes
         and destination.size(request) <= policy.request_bytes
     ):
-        record_counter(MODEL_IMAGES_TOTAL, len(parts), {"strategy": "original"})
+        record_model_images("original", len(parts))
         return request
     budget = _byte_budget(request, destination, policy, counts)
     try:
@@ -194,7 +196,7 @@ class ImageProvider:
         # 每片除了视觉 token 还可能带一行顺序与重叠提示。
         blocks = min(policy.max_blocks, space // (policy.tokens_per_image + 96))
         if blocks < len(parts):
-            record_counter(MODEL_IMAGES_TOTAL, labels={"strategy": "rejected"})
+            record_model_images("rejected")
             raise AppError(ErrorCode.MODEL_IMAGE_LIMIT)
         policy = policy.model_copy(update={"max_blocks": blocks})
         destination = Destination(self.model, self.base_url, stream)
@@ -209,7 +211,7 @@ class ImageProvider:
                 parts,
             )
         except AppError as exc:
-            record_counter(MODEL_IMAGES_TOTAL, labels={"strategy": "rejected"})
+            record_model_images("rejected")
             logger.warning("model_image_rejected", extra={"error_code": exc.code, "image_count": len(parts)})
             raise
 

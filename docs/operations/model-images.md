@@ -46,6 +46,6 @@ MODEL_IMAGES: '{"concurrency":1,"defaults":{"long_ratio":3,"long_side":4096},"mo
 1. 主模型请求在进入审计与模型池分配之前统一处理。JPEG、PNG、WebP 和 GIF 按实际内容识别。原始文件和历史引用不改动。需要变换的多帧图片会提示改用静态图。
 2. 长图优先沿长轴切片，纵图从上向下，横图从左向右。默认按 ceil((长边 − 80) / 1840) 规划片数。每张源图先保留一个位置，其余名额分给当前分段最长的图。减少片数时重新均分全图，绝不裁掉尾部。单个位置只发送整图。文本和输出预算扣除后，按每片预估 token 加顺序提示开销再次限制名额。
 3. 普通图尺寸与字节达标时原样发送。超边长时按最大边长与原长边之比缩小，不放大。变换后的 JPEG 按质量列表尝试，其余静态图使用 PNG。按每块预估大小从小到大分配剩余字节，最终复核整包。超预算请分批发送。
-4. 查看 model_image_preprocessed 与 model_image_rejected 日志和 model_images_total 指标。MODEL_IMAGE_INVALID 表示数据损坏或无法解码，MODEL_IMAGE_LIMIT 表示资源或请求预算不足，MODEL_IMAGE_UNSUPPORTED 表示模型禁用图片、角色不支持或多帧图片需要变换。上游未说明原因的 400 不会自动归因为图片错误。
+4. 查看 model_image_preprocessed 与 model_image_rejected 日志和 `model_images_total` 指标。指标标签 `outcome` 取值为 `original`（原图）、`resize`（缩放或重编码）、`tile`（切片）和 `rejected`（拒绝）。MODEL_IMAGE_INVALID 表示数据损坏或无法解码，MODEL_IMAGE_LIMIT 表示资源或请求预算不足，MODEL_IMAGE_UNSUPPORTED 表示模型禁用图片、角色不支持或多帧图片需要变换。上游未说明原因的 400 不会自动归因为图片错误。
 
 处理线程中的完整解码、裁剪和重采样可能同时占用多个像素缓冲区。8000 万像素的单个 RGBA 缓冲区约 305 MiB。调整并发前应按 Pod 内存和进程数压测。切片会增加视觉 token，实际费用以供应商统计为准。

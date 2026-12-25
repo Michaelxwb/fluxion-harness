@@ -353,7 +353,7 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (AGENT_RUNS_METRIC, COUNTER, ("agent", "status"), "Agent runs by agent key and outcome"),
     (GC_COLLECTIONS_TOTAL, COUNTER, ("generation",), "GC collections by generation"),
     (EVENT_BATCH_SIZE, GAUGE, (), "Last event batch size (events per flush)"),
-    (MODEL_IMAGES_TOTAL, COUNTER, ("strategy",), "Model image processing by strategy"),
+    (MODEL_IMAGES_TOTAL, COUNTER, ("outcome",), "Model image processing by outcome"),
     (NUL_REPLACEMENTS_TOTAL, COUNTER, ("layer",), "NUL characters replaced in runtime text"),
     (EVENT_BATCH_EVENTS_TOTAL, COUNTER, (), "Events committed through the event batcher"),
     (EVENT_BATCH_RUNS, GAUGE, (), "Runs in the last event batch"),
@@ -738,3 +738,10 @@ def install_runtime_metrics(app: FastAPI) -> None:
     for name, kind, _labels, help_text in CATALOG:
         declare_metric(name, kind, help=help_text)
     install_metrics(app)
+
+
+ModelImageOutcome = Literal["original", "resize", "tile", "rejected"]
+
+
+def record_model_images(outcome: ModelImageOutcome, count: int = 1) -> None:
+    record_counter(MODEL_IMAGES_TOTAL, count, {"outcome": outcome})

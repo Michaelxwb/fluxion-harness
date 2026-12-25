@@ -19,7 +19,7 @@ from muad_agent_runtime.application.attachments.inbound import PersistedAttachme
 from muad_agent_runtime.application.attachments.model_images import Destination, ImageProvider, prepare_images
 from muad_agent_runtime.application.context_settings import PoolExecutionPolicy
 from muad_agent_runtime.application.executor import conservative_input_estimate, reserved_tokens_for
-from muad_api import AppError
+from muad_api import AppError, metrics
 from muad_common import SharedSettings
 from muad_common.model_images import ImagePolicy, ModelImages
 from PIL import Image
@@ -197,6 +197,9 @@ async def test_images_on_real_http(stream: bool) -> None:
         finally:
             await inner.aclose()
     assert len(received) == 1
+    destination = Destination(request.model_id, url, stream)
+    prepared = prepare_images(request, destination, ImagePolicy.model_validate({}), [part])
+    assert destination.size(prepared) == len(received[0])
     content = json.loads(received[0])["messages"][0]["content"]
     assert sum(p["type"] == "image_url" for p in content) == 5
     assert request == _request(part)
@@ -265,3 +268,24 @@ def test_runtime_configmap_injects_image_defaults(monkeypatch: pytest.MonkeyPatc
     assert isinstance(raw, str)
     monkeypatch.setenv("MODEL_IMAGES", raw)
     assert SharedSettings().model_images == ModelImages.model_validate({})
+
+
+async def test_image_metrics_report_only_fixed_outcomes(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = metrics.MetricsRegistry()
+    monkeypatch.setattr(metrics, "REGISTRY", registry)
+    monkeypatch.setenv("MODEL_IMAGES", "{}")
+    _prepare(_part(32, 32))
+    _prepare(_part(32, 32), max_side=16)
+    _prepare(_part(32, 5000))
+    url = "https://example.invalid"
+    inner = OpenAICompatibleProvider(base_url=url, model="deepseek-flash", api_key=None)
+    provider = ImageProvider(inner, conservative_input_estimate, "deepseek-flash", url)
+    try:
+        with pytest.raises(AppError, match="MODEL_IMAGE_INVALID"):
+            await provider._prepare(_request(ImagePart("image/png", "invalid", "artifact")), False)
+    finally:
+        await inner.aclose()
+    samples = {line for line in registry.render().splitlines() if line.startswith("model_images_total")}
+    assert samples == {
+        f'model_images_total{{outcome="{value}"}} 1' for value in ("original", "resize", "tile", "rejected")
+    }
