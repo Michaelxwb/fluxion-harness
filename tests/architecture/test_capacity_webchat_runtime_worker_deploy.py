@@ -295,8 +295,7 @@ def engine_factories(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Call
 def _pg_connections_per_process(factory: Callable[[], AsyncEngine]) -> int:
     """engine 工厂实际生效的每进程 PG 连接上限：pool_size + max_overflow。
 
-    `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` 目前不是 engine 工厂的入参，所以总预算必须按 engine 的
-    真实上限核算，而不是按未接线的环境键声称（见本任务延后项）。
+    Console 与 Agent 从各自的环境配置建池，统一从真实引擎读取生效值。
     """
     engine = factory()
     pool = engine.pool

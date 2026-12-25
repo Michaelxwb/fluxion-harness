@@ -856,11 +856,10 @@ def _build_wecom_stack(
         datastore=datastore,
         service_env={
             # 本用例验证故障恢复，保留完整多副本拓扑但每进程只需两条 PG 连接。
-            # 避免默认池 10 × 18 个进程超出 CI PostgreSQL 的 100 连接预算。
-            "console-platform": {"DB_POOL_SIZE": "2", "DB_MAX_OVERFLOW": "0"},
+            # 控制多副本测试栈的连接总量，避免占满 CI 数据库。
+            "console-platform": {"CONSOLE_DB_POOL_SIZE": "2", "CONSOLE_DB_MAX_OVERFLOW": "0"},
             "agent-worker": {"DB_POOL_SIZE": "2", "DB_MAX_OVERFLOW": "0"},
             "im-gateway": {
-                "DB_POOL_SIZE": "2", "DB_MAX_OVERFLOW": "0",
                 # 企微是远程 Connector 的通道面：Gateway 入站只路由、出站写 im.outbound。
                 "GATEWAY_ROUTED_CHANNELS": "WECOM",
                 "CHANNEL_PROBE_URL": "",

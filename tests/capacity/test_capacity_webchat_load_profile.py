@@ -112,7 +112,7 @@ def _document() -> dict[str, object]:
                 "agent-worker": 4,
                 "im-gateway": 2,
             },
-            "pg_connection_budget": 300,
+            "pg_connection_budget": 800,
             "fd_budget": 16384,
             "storage_budget": {
                 "event_bytes_per_day": 5368709120,
