@@ -22,7 +22,7 @@
   3. 在同一会话下一条消息明确确认。刷新定时任务详情，核对运行方式、时区、下次触发、业务要求和投递设置。
   4. 等到该时刻，打开触发历史，从本次记录进入执行详情，核对样本结论。刷新后再次核对执行数量。
 - **期望**　预览前后均无提前执行或投递，确认前计划未生效。确认后出现一份需要 Agent 判断的日计划。首个计划时刻在触发历史里只有一个关联执行，结果指出已知异常并给出依据。没有准入失败、密钥索取或额外推送。无须调用无关技能。
-- **实际结果**　待执行。
+- **实际结果**　PASS（真实企微 + Console/DB，证据 `.data/acceptance/schedule-snapshot-schema-and-tool-prompts/wecom-20261225-232918/` 的 `s01-preview.json`、`s01-confirm.json`、`s01-console-detail.json`、`cleanup.json`）：专用 Agent 绑定测试记录样本技能与仅声明 `properties.api_key` 的合成技能（跟随授权 `tools_allow=[]`）。企微请求 Run `6a1a73f5…` `COMPLETED`，预览 Draft `4e2e1522…` `PENDING`（每日 23:45、Asia/Shanghai、AGENTIC、`delivery=NONE`），确认前无 Schedule/Fire/执行/投递；企微回复“确认”Run `cb78821b…` 后 Draft `CONFIRMED`（surface `WECOM`），Schedule `8d8de9a8…` `ACTIVE`（rev1、config_version=1）。23:45 首次触发仅 1 条 Fire `66ac52f6…` `EXECUTION_CREATED` 与 1 个执行 `60b42783…` `COMPLETED`（快照 v4 `snapshot_hash=sha256:5047e813…`、20487B，快照保留 `api_key` 声明且准入通过）；结果指出 R-003 `FAILED/high/CHECKSUM_MISMATCH`（重试 2 次、摘要不一致）需跟进并说明理由，R-004 低级别 WARN 可暂不升级；仅调用样本技能与只读工具、无无关技能调用/密钥索取/额外投递；刷新后触发数仍为 1。验证后已取消计划。
 
 ## S-02 需关注的周期计划可按原修订恢复
 
@@ -34,7 +34,7 @@
   2. 直接点击恢复。关闭详情再打开，核对状态、修订、配置版本、下次触发时间和历史。
   3. 在下一次到期前检查任务列表，到期后从历史打开新执行，刷新并对照两次记录。
 - **期望**　状态变为启用，关注原因清除，修订、配置版本和业务文本未变。下次时间符合原计划，恢复动作本身没有补跑或补发。旧失败仍在，未来时刻只有一次新执行。
-- **实际结果**　待执行。
+- **实际结果**　PASS（机制验证；夹具说明见证据 `s02.json`、`s02-e01-fixtures.json`、`cleanup.json`）：候选构建已修复误判，无法自然复现“旧构建误拒”，故先用含 `api_key` 声明的同一 Agent 创建周期计划 `8453fe0a…` 并于 23:49 真实成功执行一次（执行 `24553511…` `COMPLETED`），再在 23:50 槽位注入旧失败 Fire `50800bb2…`（`FAILED_ADMISSION`/`SCHEMA_INCOMPATIBLE`、`execution_id=null`）与 `NEEDS_ATTENTION` 作为前置夹具。恢复前记录 rev1/config_version=1/业务文本/Asia/Shanghai/旧失败 23:50 且无执行链接；通过 Console 恢复接口恢复后状态 `ACTIVE`、关注原因清除、`next_fire_at=2026-12-25 15:51:00Z`，修订/配置/业务文本/时区均未变，恢复瞬间 Fire 2→2、Execution 1→1（无补跑/补发）；23:51 到期仅新增 1 条 Fire `03af6437…` 与 1 个执行 `b911b298…` `COMPLETED`，旧失败保留，刷新后 3 Fire/2 Execution 稳定；随后取消计划无多余槽位。观察（非断言项）：第二次执行模型误传 `execute(command=…)` 触发 `COMMAND_HASH_MISMATCH` 后经 workspace 读取技能缓存脚本并以 `record_result(no_change)` 结束（与上轮数据相同，任务正文为空但助手事件含汇总），建议在工具提示词/路由复核中关注。
 
 ## E-01 配置含受禁赋值时，拒绝触发并保留诊断
 
@@ -46,7 +46,7 @@
   2. 查看该计划关联的任务列表和测试收件端。保持依赖不变，尝试恢复一次，再次刷新计划。
   3. 运维按本轮测试租户、计划和时间段查找失败记录，核对阶段、拒绝位置和永久失败信息，检索合成标记。
 - **期望**　周期计划需关注，无下次触发。失败历史可见 `SCHEMA_INCOMPATIBLE`，该次无执行、无结果投递。恢复未成功，历史没有新增触发。日志能定位模型参数的禁键，页面和日志均不出现标记或原始输入。历史表允许沿用现有通用文案。
-- **实际结果**　待执行。
+- **实际结果**　PASS（证据 `e01.json`、`s02-e01-fixtures.json`、`cleanup.json`）：临时模型仅在其 `params_json` 注入禁键 `api_key` 与唯一无密标记（未进入聊天/业务指令/凭据）。23:49:00 Fire `1ef311bd…` 为 `FAILED_ADMISSION`/`SCHEMA_INCOMPATIBLE`、`execution_id=null`；计划 `NEEDS_ATTENTION`、`next_fire_at=null`、无 Task Execution、无投递；尝试恢复返回 422 `SCHEDULE_ADMISSION_FAILED`（“触发时校验未通过，任务未执行”），刷新仍 `NEEDS_ATTENTION`、Fire 历史无新增；日志命中 `schedule_snapshot_invalid source=snapshot_build error_type=secret_key reason=/model/model_json/params/api_key code=SCHEMA_INCOMPATIBLE` 与 `schedule_admission_failed permanent=True`，页面/API/日志/事件/审计中标记检索 0 命中。清理后计划取消、临时模型参数恢复并软删。
 
 ## B-02 拒绝最新预览后再次确认
 
@@ -58,6 +58,6 @@
   2. 明确拒绝最新预览。随后只发一条“确认”，不提出新的配置。
   3. 查看两份提案对应的定时任务与执行列表，刷新后再核对一次。
 - **期望**　两份提案均未生效。系统不确认已拒绝的第二份，也不回头确认第一份。没有执行、重复创建或业务推送。
-- **实际结果**　待执行。
+- **实际结果**　PASS（功能断言通过；证据 `b02.json`、截图 `screenshots/b02-*.png`）：同一企微会话连续提出两个唯一名称/不同时刻（23:52、23:54）的独立提案，得到两个 `CREATE` `PENDING` Draft `3a0280e6…`、`579c95eb…`；发送“拒绝”后第二提案 `REJECTED`、第一提案仍 `PENDING`；随后仅发送“确认”，`confirm_schedule_draft` 仍绑定最新（已拒绝）预览并返回 `REJECTED`，未确认第二份、未回退确认第一份，未新增 Draft/Schedule/Fire/Execution 或业务推送，刷新两次结果一致（第一提案按 TTL 过期）。观察（非阻塞）：该“确认”回合助手回复原样带出了工具返回中面向模型的内部下一步指令文案（“用户这声「确认」表示仍要创建：你必须立即…重新生成…”），模型未实际重拟，建议单独排查该拒绝态兜底文案。
 
 其他覆盖见[设计 §6](schedule-snapshot-schema-and-tool-prompts.design.md)。数据库 I/O、并发与异常分支由自动化验证。工具选择、无人值守、无变化与附件保留由同条件的真实模型配对评测验证。
