@@ -332,9 +332,17 @@ class WebchatResourceService:
 
     # --- API-08 ---------------------------------------------------------------------
     async def create_conversation(
-        self, identity: ChatIdentity, entry_id: UUID, *, idempotency_key: str
+        self,
+        identity: ChatIdentity,
+        entry_id: UUID,
+        *,
+        idempotency_key: str,
+        client_ref: str | None = None,
     ) -> WebchatConversationCreated:
-        """新建会话（201）：入口/主体由服务端持有，创建时不变式由 Owner 行事实校验。"""
+        """新建会话（201）：入口/主体由服务端持有，创建时不变式由 Owner 行事实校验。
+
+        `client_ref` 是调用方（BFF）本地会话 id，原样透传 Owner 冻结在会话行上。
+        """
         ref = self._resolve_entry(identity, entry_id)
         principal = identity.principal
         data = await self._runtime.create_conversation(
@@ -348,6 +356,7 @@ class WebchatResourceService:
                 bot_id=ref.bot_id,
                 external_user_id=str(principal.platform_user_id),
             ),
+            client_ref=client_ref,
         )
         if data.get("status") != "ACTIVE" or data.get("last_seq") != 0:
             # 创建回执只描述创建时事实；与行事实不符是坏封套，显式失败不伪造。

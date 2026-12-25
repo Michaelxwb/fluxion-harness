@@ -29,6 +29,7 @@ from muad_api import ApiResponse, AppError, ok
 from muad_api.error_codes import ErrorCode
 from muad_contracts import MAX_PAGE_SIZE, web_surface_channels
 from muad_contracts.webchat import (
+    WebchatConversationCreate,
     WebchatHistoryQuery,
     WebchatMarkReadRequest,
     WebchatMessageRequest,
@@ -368,9 +369,18 @@ async def create_conversation(
     chat: ChatIdentityDep,
     service: WebchatServiceDep,
     idempotency_key: IdempotencyKey,
+    payload: WebchatConversationCreate | None = None,
 ) -> ApiResponse[Any]:
-    """API-08：新建会话（201）；身份与标题由服务端持有，幂等键由调用方沿用。"""
-    created = await service.create_conversation(chat, entry_id, idempotency_key=idempotency_key)
+    """API-08：新建会话（201）；身份与标题由服务端持有，幂等键由调用方沿用。
+
+    可选 body 携带 `client_ref`（调用方本地会话 id）；无 body 的既有调用保持不变。
+    """
+    created = await service.create_conversation(
+        chat,
+        entry_id,
+        idempotency_key=idempotency_key,
+        client_ref=payload.client_ref if payload is not None else None,
+    )
     return ok(request.app.state.message_catalog, created.model_dump(mode="json"))
 
 

@@ -2418,6 +2418,7 @@ class RunService:
         idempotency_key: str | None = None,
         *,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> Conversation:
         """建会话也走准入闸门：瞬时突发下先有界排队/拒绝，不让 Console/DB 超时冒成 500。"""
         try:
@@ -2428,6 +2429,7 @@ class RunService:
                     tenant_id,
                     idempotency_key,
                     channel=channel,
+                    client_ref=client_ref,
                 )
         except AdmissionQueueFull as exc:
             record_outcome(RUN_ADMISSION_METRIC, "QUEUE_FULL")
@@ -2441,6 +2443,7 @@ class RunService:
         idempotency_key: str | None = None,
         *,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> Conversation:
         """新建会话；带 Idempotency-Key 时按设计 §3.4.2 持久重放，不创建第二会话。
 
@@ -2463,6 +2466,8 @@ class RunService:
                 "platform_user_id": str(platform_user_id),
                 "entry_id": str(channel.entry_id),
                 "external_thread_id": channel.external_thread_id,
+                # 只有携带时才进指纹：既有创建请求的指纹保持不变（重放不因升级失效）。
+                **({"client_ref": client_ref} if client_ref is not None else {}),
             },
         )
         if idempotency_key:
@@ -2483,9 +2488,18 @@ class RunService:
         if missing:
             await self._session.rollback()
             raise AppError(ErrorCode.CONVERSATION_LIMIT_REACHED)
-        conversation = await self._open_entry_conversation(scope, now=now)
+        if client_ref is not None:
+            # 部分唯一索引是硬约束；这里先给出确定的业务冲突（不返回他人的会话内容）。
+            await self._assert_client_ref_available(tenant_id, client_ref)
+        conversation = await self._open_entry_conversation(scope, now=now, client_ref=client_ref)
         if not idempotency_key:
-            await self._session.commit()
+            try:
+                await self._session.commit()
+            except IntegrityError as exc:
+                await self._session.rollback()
+                if client_ref is not None:
+                    raise AppError(ErrorCode.COMMON_CONFLICT) from exc
+                raise
             return conversation
         await self._submissions.record_in(
             self._session,
@@ -2508,7 +2522,23 @@ class RunService:
             raise AppError(ErrorCode.COMMON_CONFLICT) from exc
         return conversation
 
-    async def _open_entry_conversation(self, scope: ConversationScope, *, now: datetime) -> Conversation:
+    async def _assert_client_ref_available(self, tenant_id: str, client_ref: str) -> None:
+        """同租户活跃会话的 client_ref 必须唯一（与 `uq_conversation_tenant_client_ref` 同口径）。"""
+        existing = await self._session.scalar(
+            sa.select(Conversation.id)
+            .where(
+                Conversation.tenant_id == tenant_id,
+                Conversation.client_ref == client_ref,
+                Conversation.is_deleted.is_(False),
+            )
+            .limit(1)
+        )
+        if existing is not None:
+            raise AppError(ErrorCode.COMMON_CONFLICT)
+
+    async def _open_entry_conversation(
+        self, scope: ConversationScope, *, now: datetime, client_ref: str | None = None
+    ) -> Conversation:
         """解析定义 → 建入口会话 → 可归属入口**原地切换**该入口线程的当前指针（design §3.3）。"""
         await self._resolve_client.resolve(
             ResolveDefinitionRequest(
@@ -2520,7 +2550,9 @@ class RunService:
             tenant_id=scope.tenant_id,
             trace_id=current_trace_id(),
         )
-        conversation = await create_entry_conversation(self._session, scope, last_message_at=now)
+        conversation = await create_entry_conversation(
+            self._session, scope, last_message_at=now, client_ref=client_ref
+        )
         if scope.entry_id is not None:
             await register_pointer(self._session, scope, conversation.id)
         return conversation

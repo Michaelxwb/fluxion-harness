@@ -63,6 +63,7 @@ router = APIRouter(
 
 PageNumber = Annotated[int, Query(ge=1)]
 PageSize = Annotated[int | None, Query(ge=1, le=MAX_PAGE_SIZE)]
+ClientRef = Annotated[str, Query(min_length=1, max_length=256)]
 UserId = Annotated[uuid.UUID, Query()]
 AgentId = Annotated[uuid.UUID, Query()]
 ConversationId = Annotated[uuid.UUID, Query()]
@@ -265,6 +266,44 @@ async def list_entry_conversations(
         policy=_conversation_policy(webchat),
     )
     return ok(request.app.state.message_catalog, page_view.model_dump(mode="json"))
+
+
+@router.get("/conversations/by-client-ref")
+async def get_conversation_by_client_ref(
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    user_id: UserId,
+    client_ref: ClientRef,
+) -> ApiResponse[dict[str, Any]]:
+    """按上游本地会话 id 定位本主体会话（供 BFF 清理崩溃孤儿会话）。
+
+    只按 (tenant, user, client_ref) 核属；入口/Agent 从会话行导出，调用方不能自报。
+    不存在/他主体/不可归属一律 `COMMON_NOT_FOUND`（不泄露存在性）。
+    """
+    scope = await WebchatHistoryService(session).get_conversation_scope_by_client_ref(
+        tenant_id=tenant_id, user_id=user_id, client_ref=client_ref
+    )
+    return ok(request.app.state.message_catalog, scope.model_dump(mode="json"))
+
+
+@router.delete("/conversations/by-client-ref")
+async def delete_conversation_by_client_ref(
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    user_id: UserId,
+    client_ref: ClientRef,
+    runs: RunServiceDep,
+) -> ApiResponse[dict[str, Any]]:
+    """按上游本地会话 id 软删：复用既有删除编排（取消活跃 Run + 软删会话/指针/通知）。
+
+    会话不存在时按已达成删除返回（清理重试幂等）；幂等分支同样不取消任何 Run。
+    """
+    deleted = await WebchatHistoryService(session).delete_conversation_by_client_ref(
+        tenant_id=tenant_id, user_id=user_id, client_ref=client_ref, runs=runs
+    )
+    return ok(request.app.state.message_catalog, deleted)
 
 
 @router.get("/conversations/{conversation_id}")

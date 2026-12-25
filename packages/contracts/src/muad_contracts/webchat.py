@@ -400,7 +400,13 @@ class WebchatConversationScope(WebchatContract):
 
 
 class WebchatConversationCreate(WebchatContract):
-    """The entry is in the route; identity and the initial title are server-owned."""
+    """The entry is in the route; identity and the initial title are server-owned.
+
+    `client_ref` 是可选的调用方本地会话 id（BFF 用于崩溃孤儿会话的查询/清理），
+    不参与会话核属维度（核属仍是 tenant/user/agent/入口）。
+    """
+
+    client_ref: Annotated[StrictStr, Field(min_length=1, max_length=256)] | None = None
 
 
 class WebchatConversationCreated(WebchatContract):

@@ -168,5 +168,6 @@ async def create_conversation(
         tenant_id,
         idempotency_key=idempotency_key,
         channel=payload.channel,
+        client_ref=payload.client_ref,
     )
     return ok(request.app.state.message_catalog, conversation_view(conversation))

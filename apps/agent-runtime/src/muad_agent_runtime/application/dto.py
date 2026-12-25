@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from muad_contracts import CancelSource, ChannelContext, RunStatus, WaitReason
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..infrastructure.models.runtime import Conversation, RunRecord, RuntimeSnapshot
 from .execution_status import project_execution_status
@@ -39,6 +39,8 @@ class CreateConversationRequest(BaseModel):
     platform_user_id: uuid.UUID
     #: 入站渠道身份：入口 UUID 决定会话归属与当前指针，外线线程由同一份身份派生。
     channel: ChannelContext
+    #: 上游（BFF）本地会话 id：用于崩溃孤儿会话的查询/清理；不改变会话核属维度。
+    client_ref: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 def display_run_status(status: str, cancel_requested: bool) -> str:

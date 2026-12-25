@@ -155,6 +155,7 @@ class RuntimeClientPort(Protocol):
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def cancel_active(
@@ -401,17 +402,21 @@ class RuntimeClient:
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]:
         """新建会话（API-08）：渠道身份随会话冻结入口归属并登记当前指针。
 
         `channel` 必须携带入口 UUID；外线线程由 Runtime 从同一份渠道身份派生，
-        调用方不重复计算（消息、`/new`、`/stop` 同一条口径）。
+        调用方不重复计算（消息、`/new`、`/stop` 同一条口径）。`client_ref` 只在调用方
+        携带时进入请求体（Owner 端可选字段，旧调用保持原契约）。
         """
         payload: dict[str, Any] = {
             "agent_id": str(agent_id),
             "platform_user_id": str(platform_user_id),
             "channel": channel.model_dump(mode="json"),
         }
+        if client_ref is not None:
+            payload["client_ref"] = client_ref
         return await self._post_json(
             CONVERSATIONS_PATH, payload, tenant_id, trace_id, idempotency_key=idempotency_key
         )

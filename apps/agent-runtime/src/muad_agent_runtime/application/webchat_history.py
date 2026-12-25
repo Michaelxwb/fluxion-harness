@@ -61,6 +61,7 @@ from .channel_conversations import (
     display_title,
     load_explicit_conversation,
 )
+from .conversation_deletion import ConversationDeletionService, RunCancelPort
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
 from .public_events import PUBLIC_MESSAGE_EVENT_TYPES, project_public_fact, visible_attachment_ids
@@ -389,6 +390,70 @@ class WebchatHistoryService:
             entry_id=conversation.channel_account_id,
             agent_id=conversation.agent_id,
         )
+
+    async def find_conversation_by_client_ref(
+        self,
+        *,
+        tenant_id: str,
+        user_id: uuid.UUID,
+        client_ref: str,
+        include_deleted: bool = False,
+    ) -> Conversation | None:
+        """按上游本地会话 id 定位本主体会话（client_ref 在租户内活跃唯一）。
+
+        供上游崩溃孤儿会话清理：默认只看活跃行；`include_deleted=True` 时返回最近一次
+        tombstone，用于删除幂等回执。多次软删复用同一 client_ref 时取 `create_time` 最新一行。
+        """
+        conditions = [
+            Conversation.tenant_id == tenant_id,
+            Conversation.user_id == user_id,
+            Conversation.client_ref == client_ref,
+        ]
+        if not include_deleted:
+            conditions.append(Conversation.is_deleted == sa.false())
+        return await self._session.scalar(
+            sa.select(Conversation)
+            .where(*conditions)
+            .order_by(Conversation.create_time.desc(), Conversation.id.desc())
+            .limit(1)
+        )
+
+    async def get_conversation_scope_by_client_ref(
+        self, *, tenant_id: str, user_id: uuid.UUID, client_ref: str
+    ) -> WebchatConversationScope:
+        """按 client_ref 解析入口会话（不存在/他主体/不可归属一律 `COMMON_NOT_FOUND`）。"""
+        conversation = await self.find_conversation_by_client_ref(
+            tenant_id=tenant_id, user_id=user_id, client_ref=client_ref
+        )
+        if conversation is None or conversation.channel_account_id is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        return WebchatConversationScope(
+            conversation_id=conversation.id,
+            entry_id=conversation.channel_account_id,
+            agent_id=conversation.agent_id,
+        )
+
+    async def delete_conversation_by_client_ref(
+        self,
+        *,
+        tenant_id: str,
+        user_id: uuid.UUID,
+        client_ref: str,
+        runs: RunCancelPort,
+    ) -> dict[str, Any]:
+        """按 client_ref 软删会话：复用既有删除编排（先取消活跃 Run，再软删会话/指针/通知）。
+
+        不存在时按**已达成删除**返回（上游清理重试幂等）；已软删时复用 tombstone 回执。
+        """
+        conversation = await self.find_conversation_by_client_ref(
+            tenant_id=tenant_id, user_id=user_id, client_ref=client_ref, include_deleted=True
+        )
+        if conversation is None:
+            return {"client_ref": client_ref, "conversation_id": None, "deleted": True}
+        receipt = await ConversationDeletionService(self._session, runs).delete(
+            tenant_id=tenant_id, user_id=user_id, conversation_id=conversation.id
+        )
+        return {"client_ref": client_ref, **receipt}
 
     async def list_messages(
         self,

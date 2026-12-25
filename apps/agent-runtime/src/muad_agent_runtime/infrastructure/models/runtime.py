@@ -31,6 +31,14 @@ class Conversation(StandardColumnsMixin, Base):
             sa.text("id DESC"),
             postgresql_where=sa.text("is_deleted = false"),
         ),
+        # 上游本地会话 id：同租户内一个活跃会话只对应一个 client_ref（软删后可复用）。
+        sa.Index(
+            "uq_conversation_tenant_client_ref",
+            "tenant_id",
+            "client_ref",
+            unique=True,
+            postgresql_where=sa.text("is_deleted = false"),
+        ),
         {"schema": "runtime"},
     )
 
@@ -45,6 +53,9 @@ class Conversation(StandardColumnsMixin, Base):
     #: 旧会话只按可靠 Run 归属回填，无法证实的历史保持 NULL（不冒认成网页历史）。
     channel_account_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     external_thread_id: Mapped[str | None] = mapped_column(sa.String(256))
+    #: 上游（BFF）本地会话 id：只在创建时写入，用于崩溃孤儿会话的查询/清理；
+    #: 旧会话与未携带该键的入口保持 NULL（部分唯一索引不约束 NULL，历史数据零影响）。
+    client_ref: Mapped[str | None] = mapped_column(sa.String(256))
     #: 只在真实可见消息事务内更新（首轮创建也算一次），不随 heartbeat/订阅刷新。
     last_message_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
