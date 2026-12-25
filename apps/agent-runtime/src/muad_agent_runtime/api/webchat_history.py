@@ -336,6 +336,40 @@ async def get_conversation(
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
 
 
+@router.get("/conversations/{conversation_id}/trajectory")
+async def get_conversation_trajectory(
+    conversation_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    settings_client: PlatformSettingsClientDep,
+    user_id: UserId,
+    agent_id: AgentId,
+    entry_id: EntryId,
+    entry_agnostic: EntryAgnostic = False,
+    channel_types: ChannelTypes = None,
+) -> ApiResponse[dict[str, Any]]:
+    """API-13 / FX-01：会话级执行轨迹聚合（核属后四段式只读视图）。
+
+    事件 / 工具审计 / 中断 / 工件按 seq / 时间升序合并；工具事件白名单投影，
+    `args_preview_json` 等 argv 掩码不外泄。核属与保留期裁决同详情接口。
+    """
+    webchat = await _webchat_settings(settings_client, tenant_id)
+    view = await WebchatHistoryService(session).get_trajectory(
+        _scope(
+            tenant_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            entry_id=entry_id,
+            entry_agnostic=entry_agnostic,
+            channel_types=_channel_types(channel_types),
+        ),
+        conversation_id,
+        policy=_conversation_policy(webchat),
+    )
+    return ok(request.app.state.message_catalog, view)
+
+
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: uuid.UUID,

@@ -59,6 +59,8 @@ INTERNAL_CONVERSATIONS_PATH = "/internal/webchat/entries/{entry_id}/conversation
 INTERNAL_CONVERSATION_PATH = "/internal/webchat/conversations/{conversation_id}"
 INTERNAL_MESSAGES_PATH = "/internal/webchat/conversations/{conversation_id}/messages"
 INTERNAL_SCOPE_PATH = "/internal/webchat/conversations/{conversation_id}/scope"
+#: 会话级执行轨迹聚合（TASK-004 / FX-01）：入口显式核属后的四段式只读视图。
+INTERNAL_TRAJECTORY_PATH = "/internal/webchat/conversations/{conversation_id}/trajectory"
 #: 受信暂存上传登记端口（TASK-058）：共享字节已写好，只登记权威元信息。
 INTERNAL_UPLOADS_PATH = "/internal/webchat/uploads"
 #: 受信附件解析端口（TASK-055）：`artifact_id` → 本主体名下会话的归属 + 渠道中立引用。
@@ -508,6 +510,30 @@ class RuntimeClient:
         """API-15 会话详情（入口显式核属后的公开投影；跨入口时按 user + Agent）。"""
         return await self._get_internal_json(
             INTERNAL_CONVERSATION_PATH.format(conversation_id=conversation_id),
+            tenant_id,
+            _read_scope(
+                user_id,
+                agent_id,
+                entry_id,
+                entry_agnostic=entry_agnostic,
+                channel_types=channel_types,
+            ),
+        )
+
+    async def get_conversation_trajectory(
+        self,
+        conversation_id: UUID,
+        *,
+        tenant_id: str,
+        user_id: UUID,
+        agent_id: UUID,
+        entry_id: UUID,
+        entry_agnostic: bool = False,
+        channel_types: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """API-13 / FX-01 会话级执行轨迹聚合（入口显式；跨入口按 user + Agent）。"""
+        return await self._get_internal_json(
+            INTERNAL_TRAJECTORY_PATH.format(conversation_id=conversation_id),
             tenant_id,
             _read_scope(
                 user_id,

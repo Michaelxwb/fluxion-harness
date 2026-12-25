@@ -52,9 +52,12 @@ from ..infrastructure.models.runtime import (
     CanonicalEvent,
     ChannelNotification,
     Conversation,
+    RunInterrupt,
     RunRecord,
+    ToolCallAudit,
 )
 from .attachments.publication import PUBLISH_EVENT_TYPE
+from .attachments.transcripts import TRANSCRIPT_ARTIFACT_TYPE
 from .channel_conversations import (
     ConversationScope,
     channel_types_condition,
@@ -65,6 +68,7 @@ from .conversation_deletion import ConversationDeletionService, RunCancelPort
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
 from .public_events import PUBLIC_MESSAGE_EVENT_TYPES, project_public_fact, visible_attachment_ids
+from .trajectory import build_trajectory
 
 logger = get_logger(__name__)
 
@@ -364,6 +368,73 @@ class WebchatHistoryService:
             active_run=await self._active_run_view(conversation),
             has_unread=has_unread,
             notification_through_seq=through_seq,
+        )
+
+    async def get_trajectory(
+        self,
+        scope: HistoryScope,
+        conversation_id: uuid.UUID,
+        *,
+        policy: ConversationPolicy | None = None,
+    ) -> dict[str, Any]:
+        """API-13 / FX-01：核属后的会话级执行轨迹聚合（四段式只读视图）。
+
+        按会话 id 读取事件 / 工具审计 / 中断 / 工件四类数据，交给纯投影 `build_trajectory`
+        按 seq / 时间升序合并。工具事件白名单投影、工件隐藏存储键，`args_preview_json`
+        等 argv 掩码绝不外泄。软删行与内部 `TRANSCRIPT` 工件一律剔除。
+        """
+        conversation = await load_explicit_conversation(
+            self._session, _conversation_scope(scope), conversation_id
+        )
+        await _assert_conversation_live(self._session, conversation, policy)
+        cid = conversation.id
+
+        events = await self._session.scalars(
+            sa.select(CanonicalEvent)
+            .where(
+                CanonicalEvent.tenant_id == scope.tenant_id,
+                CanonicalEvent.conversation_id == cid,
+                ((CanonicalEvent.is_deleted) == sa.false()),
+            )
+            .order_by(CanonicalEvent.seq.asc(), CanonicalEvent.id.asc())
+        )
+        tool_audits = await self._session.scalars(
+            sa.select(ToolCallAudit)
+            .where(
+                ToolCallAudit.tenant_id == scope.tenant_id,
+                ToolCallAudit.conversation_id == cid,
+                ((ToolCallAudit.is_deleted) == sa.false()),
+            )
+            .order_by(ToolCallAudit.start_time.asc(), ToolCallAudit.id.asc())
+        )
+        interrupts = await self._session.scalars(
+            sa.select(RunInterrupt)
+            .where(
+                RunInterrupt.tenant_id == scope.tenant_id,
+                RunInterrupt.conversation_id == cid,
+                ((RunInterrupt.is_deleted) == sa.false()),
+            )
+            .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
+        )
+        artifacts = await self._session.scalars(
+            sa.select(Artifact)
+            .where(
+                Artifact.tenant_id == scope.tenant_id,
+                Artifact.conversation_id == cid,
+                Artifact.artifact_type != TRANSCRIPT_ARTIFACT_TYPE,
+                ((Artifact.is_deleted) == sa.false()),
+            )
+            .order_by(Artifact.create_time.asc(), Artifact.id.asc())
+        )
+
+        return build_trajectory(
+            conversation_id=cid,
+            last_seq=conversation.last_seq,
+            through_seq=conversation.last_seq,
+            events=list(events),
+            tool_audits=list(tool_audits),
+            interrupts=list(interrupts),
+            artifacts=list(artifacts),
         )
 
     async def resolve_conversation_scope(

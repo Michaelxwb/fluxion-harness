@@ -717,3 +717,79 @@ class WebchatClientConfig(WebchatContract):
                 reconnect_max_attempts=webchat.reconnect_max_attempts,
             ),
         )
+
+
+class WebchatTrajectoryEvent(WebchatContract):
+    """会话轨迹事件轮廓：只暴露事件元信息，**不含 payload / 内部事件正文**。"""
+
+    event_id: UUID
+    seq: ChatCount
+    run_id: UUID | None = None
+    event_type: ChatText
+    stream_type: ChatText | None = None
+    artifact_id: UUID | None = None
+    created_at: AwareDatetime
+
+
+class WebchatTrajectoryToolAudit(WebchatContract):
+    """工具调用审计：白名单投影，**绝不含 args_preview_json 等 argv 掩码字段**。"""
+
+    audit_id: UUID
+    run_id: UUID
+    tool_call_id: ChatText
+    tool_name: ChatText
+    tool_kind: ChatText | None = None
+    status: ChatText | None = None
+    execution_status: ChatText | None = None
+    business_status: ChatText | None = None
+    failure_layer: ChatText | None = None
+    latency_ms: ChatCount | None = None
+    exit_code: int | None = None
+    risk_level: ChatText | None = None
+    adjudication_decision: ChatText | None = None
+    error_code: ChatText | None = None
+    artifact_id: UUID | None = None
+    start_time: AwareDatetime
+    end_time: AwareDatetime | None = None
+    created_at: AwareDatetime
+
+
+class WebchatTrajectoryInterrupt(WebchatContract):
+    """人工确认中断：`proposal` 是可展示的命令与原因（对端按需掩码凭据）。"""
+
+    interrupt_id: UUID
+    run_id: UUID
+    interrupt_type: ChatText
+    status: ChatText
+    prompt_text: StrictStr | None = None
+    proposal: JsonValue | None = None
+    resolved_at: AwareDatetime | None = None
+    expires_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+
+
+class WebchatTrajectoryArtifact(WebchatContract):
+    """工件元信息：**不含 storage_key / metadata_json**；`checksum` 供下载校验。"""
+
+    artifact_id: UUID
+    run_id: UUID | None = None
+    artifact_type: ChatText
+    media_type: ChatText
+    size: ChatCount
+    checksum: ChatText
+    preview: StrictStr | None = None
+    logical_file_id: UUID
+    version: ChatPositiveCount
+    created_at: AwareDatetime
+
+
+class WebchatTrajectory(WebchatContract):
+    """API-13 / FX-01 会话级执行轨迹聚合：四段式，各段按 seq / 时间升序。"""
+
+    conversation_id: UUID
+    last_seq: ChatCount
+    through_seq: ChatCount
+    events: list[WebchatTrajectoryEvent] = Field(default_factory=list)
+    tool_audits: list[WebchatTrajectoryToolAudit] = Field(default_factory=list)
+    interrupts: list[WebchatTrajectoryInterrupt] = Field(default_factory=list)
+    artifacts: list[WebchatTrajectoryArtifact] = Field(default_factory=list)

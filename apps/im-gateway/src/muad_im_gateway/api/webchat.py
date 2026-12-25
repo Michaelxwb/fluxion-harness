@@ -428,6 +428,18 @@ async def get_conversation(
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
 
 
+@router.get("/conversations/{conversation_id}/trajectory")
+async def get_conversation_trajectory(
+    conversation_id: uuid.UUID,
+    request: Request,
+    chat: ChatIdentityDep,
+    service: WebchatServiceDep,
+) -> ApiResponse[Any]:
+    """API-13 / FX-01：核属后读取会话执行轨迹（四段式；工具事件不含 argv 掩码）。"""
+    trajectory = await service.get_trajectory(chat, conversation_id)
+    return ok(request.app.state.message_catalog, trajectory.model_dump(mode="json"))
+
+
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: uuid.UUID,

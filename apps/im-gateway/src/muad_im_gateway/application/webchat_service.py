@@ -55,6 +55,7 @@ from muad_contracts.webchat import (
     WebchatMessagePage,
     WebchatMessageRequest,
     WebchatRunCancelResult,
+    WebchatTrajectory,
 )
 from muad_contracts.webchat_events import (
     WebchatNotificationPage,
@@ -118,6 +119,18 @@ class WebchatOwnerPort(Protocol):
     ) -> dict[str, Any]: ...
 
     async def get_conversation(
+        self,
+        conversation_id: UUID,
+        *,
+        tenant_id: str,
+        user_id: UUID,
+        agent_id: UUID,
+        entry_id: UUID,
+        entry_agnostic: bool = False,
+        channel_types: Sequence[str] | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def get_conversation_trajectory(
         self,
         conversation_id: UUID,
         *,
@@ -422,6 +435,27 @@ class WebchatResourceService:
             channel_types=self._web_surface_channels,
         )
         return _project(WebchatConversationDetail, data)
+
+    async def get_trajectory(
+        self, identity: ChatIdentity, conversation_id: UUID
+    ) -> WebchatTrajectory:
+        """API-13 / FX-01：解析归属（含当前授权）后走入口显式轨迹端点。
+
+        `entry_agnostic=True`：轨迹聚合恒按 user+Agent（§API-05），入口仅来源；真实安全边界
+        仍是 `_resolve_scope` 的当前 Agent 授权复核。响应经 `_project` 校验，`extra=forbid`
+        顺带兜底：即便 Owner 误带 `args_preview_json` 等字段也会在公开面显式失败而非外泄。
+        """
+        scope = await self._resolve_scope(identity, conversation_id)
+        data = await self._runtime.get_conversation_trajectory(
+            conversation_id,
+            tenant_id=self._tenant_id,
+            user_id=identity.principal.platform_user_id,
+            agent_id=scope.agent_id,
+            entry_id=scope.entry_id,
+            entry_agnostic=True,
+            channel_types=self._web_surface_channels,
+        )
+        return _project(WebchatTrajectory, data)
 
     async def delete_conversation(
         self, identity: ChatIdentity, conversation_id: UUID
