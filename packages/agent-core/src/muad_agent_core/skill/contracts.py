@@ -188,9 +188,14 @@ class SkillExecutionRequest:
     result_contract: FrozenSkillResultContract | None = None
     review_target: SkillReviewTarget | None = None
     task_attempt: int | None = None
+    #: 执行风险等级（high/normal）；`high` 要求 bwrap 隔离（RULE-D7），缺失/非法按 high fail-safe。
+    #: 默认也必须是 high：调用方漏传时不能静默降级成 normal。
+    risk_level: str = "high"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "argv", validate_skill_argv(self.argv))
+        risk = str(self.risk_level).strip().lower()
+        object.__setattr__(self, "risk_level", risk if risk in {"high", "normal"} else "high")
         if self.egress_broker is not None and (
             self.budget_exhausted_event is not None or
             (self.platform_context is not None and self.platform_context.budget_scope is not None)

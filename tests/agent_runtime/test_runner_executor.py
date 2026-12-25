@@ -374,6 +374,7 @@ def test_effective_skills_enter_the_model_prompt() -> None:
         storage_key="skills/a/b/skill.zip",
         frontmatter={"platform_label": "演示"},
         source="ADMIN",
+        risk_level="normal",
     )
 
     async def _never_cancelled() -> bool:

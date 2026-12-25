@@ -44,11 +44,14 @@ def _executor(**kwargs: object) -> SandboxedSkillExecutor:
 
 
 def _request(root: Path, **kwargs: object) -> SkillExecutionRequest:
+    # 本文件只验证执行器的路径/环境/输出/协议行为，不测风险门禁（RULE-D7 的
+    # high 用例在 test_high_risk_sandbox.py），因此显式用 normal 避开 dev-unsafe 的隔离要求。
     values: dict[str, object] = {
         "ready_dir": root,
         "input": {"question": "hello"},
         "timeout_sec": 10.0,
         "source": "USER",
+        "risk_level": "normal",
     }
     values.update(kwargs)
     return SkillExecutionRequest(**values)  # type: ignore[arg-type]

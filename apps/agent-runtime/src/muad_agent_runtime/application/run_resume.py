@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import Conversation, RunInterrupt, RunRecord
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT, normalize_decision
 from .human_input_parser import (
     HumanInputInvalid,
     ParsedHumanInput,
@@ -147,6 +148,20 @@ async def resolve_generic_interrupts(
             continue
         if row.interrupt_type == "MEMORY_CONFIRMATION":
             raise RuntimeError("memory confirmation must use the dedicated dispatcher")
+        if row.interrupt_type == COMMAND_REVIEW_INTERRUPT:
+            # review 人工卡：显式校验 approve/reject，非法 input 一律视为拒绝（design §3.4.3）。
+            decision = normalize_decision(text)
+            if row.expires_at is not None and row.expires_at <= now:
+                decision = "reject"
+            row.status, row.resolved_at, row.update_time = "RESOLVED", now, now
+            proposal = row.proposal_json or {}
+            resolved_payload: dict[str, object] = {"input": decision, "raw_input": text}
+            call_id = proposal.get("tool_call_id") if isinstance(proposal, dict) else None
+            if isinstance(call_id, str) and call_id:
+                # 带出被裁决命令的 tool_call_id，供恢复时回填 checkpoint 的 review_outcome。
+                resolved_payload["tool_call_id"] = call_id
+            row.resolution_json = resolved_payload
+            continue
         if row.expires_at is not None and row.expires_at <= now:
             raise AppError(
                 ErrorCode.HUMAN_INPUT_CLOSED,

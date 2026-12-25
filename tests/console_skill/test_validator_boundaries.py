@@ -48,6 +48,9 @@ def test_import_preserves_invocation_contract() -> None:
         assert package.frontmatter["invocation_contract"] == {
             "version": 1,
             "invocation": "argv",
+            # 归一化会补全未声明的可选字段（None 表示"未指定命令字段"），
+            # 与 API 持久化/响应保持一致。
+            "command_field": None,
             "schema": {
                 "type": "object",
                 "properties": {"company-id": {"type": "string"}},

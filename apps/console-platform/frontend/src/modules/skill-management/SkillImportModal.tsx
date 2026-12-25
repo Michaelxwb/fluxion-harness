@@ -31,6 +31,7 @@ export interface SkillImportModalProps {
 interface FormValues {
   user_scope: 'ALL' | 'SELECTED';
   source?: 'SYSTEM' | 'ADMIN';
+  risk_level?: 'normal' | 'high';
 }
 
 /** Map the backend's machine-readable package reason to a precise bilingual message. */
@@ -81,7 +82,7 @@ export function SkillImportModal(props: SkillImportModalProps) {
     setSource('ADMIN');
     formApi.current?.reset();
     if (!props.skillId) {
-      formApi.current?.setValues({ user_scope: 'SELECTED', source: 'ADMIN' });
+      formApi.current?.setValues({ user_scope: 'SELECTED', source: 'ADMIN', risk_level: 'normal' });
     }
   }, [props.visible, props.skillId]);
 
@@ -107,7 +108,8 @@ export function SkillImportModal(props: SkillImportModalProps) {
             {
               file,
               user_scope: source === 'SYSTEM' ? 'ALL' : values.user_scope,
-              source: props.canManageSource ? (values.source ?? source) : undefined
+              source: props.canManageSource ? (values.source ?? source) : undefined,
+              risk_level: values.risk_level ?? 'normal'
             },
             { errorTip: 'never' }
           );
@@ -196,6 +198,18 @@ export function SkillImportModal(props: SkillImportModalProps) {
           optionList={[
             { value: 'ALL', label: t('skill.scope.all') },
             { value: 'SELECTED', label: t('skill.scope.selected') }
+          ]}
+        />
+      )}
+      {props.skillId ? null : (
+        <Form.Select
+          field="risk_level"
+          label={t('skill.risk.label')}
+          initValue="normal"
+          extraText={t('skill.risk.importHint')}
+          optionList={[
+            { value: 'normal', label: t('skill.risk.normal') },
+            { value: 'high', label: t('skill.risk.high') }
           ]}
         />
       )}

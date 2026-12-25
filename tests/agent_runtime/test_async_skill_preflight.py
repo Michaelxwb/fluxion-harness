@@ -54,6 +54,7 @@ def _skill(frontmatter: dict[str, object]) -> ResolvedSkill:
         execution_mode=SkillExecutionMode.ASYNC,
         frontmatter=frontmatter,
         source="ADMIN",
+        risk_level="normal",
     )
 
 

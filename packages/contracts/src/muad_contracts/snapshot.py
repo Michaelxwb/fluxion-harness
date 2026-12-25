@@ -57,10 +57,14 @@ def _skill_entry(skill: ResolvedSkill, workspace: WorkspaceRef) -> dict[str, Any
     if not isinstance(platforms, list) or any(not isinstance(k, str) or not k for k in platforms):
         raise ValueError("Skill platforms must be a list of platform keys")
     contract = frozen_skill_result_contract(skill.frontmatter, checksum=skill.checksum)
+    invocation = skill.frontmatter.get("invocation_contract")
+    command_field = invocation.get("command_field") if isinstance(invocation, dict) else None
     entry = {
         "skill_id": str(skill.skill_id),
         "artifact_id": str(skill.artifact_id),
         "key": skill.key,
+        "risk_level": skill.risk_level,
+        "command_field": command_field if isinstance(command_field, str) and command_field else None,
         "version": skill.version,
         "checksum": skill.checksum,
         "storage_key": skill.storage_key,

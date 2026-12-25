@@ -43,6 +43,7 @@ from ..infrastructure.models.control import (
 )
 from ..infrastructure.repositories.agent_access_grant_repository import AgentAccessGrantRepository
 from ..infrastructure.repositories.agent_repository import AgentRepository
+from ..infrastructure.repositories.model_credential_repository import ModelCredentialRepository
 from ..infrastructure.repositories.model_deployment_repository import ModelDeploymentRepository
 from ..infrastructure.repositories.skill_repository import SkillRepository
 from ..infrastructure.skill_validator import VALIDATION_READY
@@ -176,6 +177,7 @@ class ResolveService:
                 artifact_id=artifact.id,
                 key=skill.key,
                 name=skill.name,
+                risk_level=cast(Literal["high", "normal"], skill.risk_level),
                 description=skill.description,
                 version=artifact.version,
                 checksum=artifact.checksum,
@@ -277,6 +279,7 @@ class ScheduleResolveService:
         self._grants = AgentAccessGrantRepository(session)
         self._skills = SkillRepository(session)
         self._deployments = ModelDeploymentRepository(session)
+        self._credentials = ModelCredentialRepository(session)
         self._mcp = AgentMcpService(session)
 
     async def resolve(
@@ -661,6 +664,7 @@ class ScheduleResolveService:
             artifact_id=artifact.id,
             key=skill.key,
             name=skill.name,
+            risk_level=cast(Literal["high", "normal"], skill.risk_level),
             description=skill.description,
             version=artifact.version,
             checksum=artifact.checksum,

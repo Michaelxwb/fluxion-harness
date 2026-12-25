@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
+from muad_agent_core.adjudication.settings import AdjudicationSettings
 from muad_agent_runtime.application.context_settings import frozen_learning_payload
 from muad_agent_runtime.application.run_service import snapshot_policy
 from muad_agent_runtime.application.run_submission import RunSubmissionService
@@ -71,7 +72,7 @@ def _attachment_ref(storage_key: str) -> dict[str, Any]:
 def _expected_hash(resolved: ResolveDefinitionResponse) -> str:
     from muad_agent_runtime.infrastructure.runtime_snapshot_store import snapshot_content_hash
 
-    policy = snapshot_policy(members=())
+    policy = snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env())
     policy["learning"] = frozen_learning_payload({})
     policy["egress_budget"] = EffectiveEgressBudget().model_dump(mode="json")
     return snapshot_content_hash(
@@ -219,7 +220,7 @@ async def test_create_run_streams_events_and_persists_records(
         assert snapshot.tenant_id == tenant.tenant_id
         assert snapshot.prompt_template_version == "1"
         # 真实创建路径的 policy_json = 直构策略 + 冻结的成员事实（该租户模型没有成员 ⇒ 空列表）
-        expected = snapshot_policy(members=())
+        expected = snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env())
         expected["learning"] = frozen_learning_payload({})
         expected["egress_budget"] = EffectiveEgressBudget().model_dump(mode="json")
         assert snapshot.policy_json == expected

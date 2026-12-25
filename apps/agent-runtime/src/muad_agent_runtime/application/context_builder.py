@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import sqlalchemy as sa
-from muad_agent_core.agent.recovery import fold_events
+from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE, fold_events
 from muad_agent_core.context.compactor import Group, split_groups, split_protected_prefix
 from muad_agent_core.context.plan import MessageOrigin
 from muad_agent_core.context.summary import summary_from_payload, summary_message
@@ -755,6 +755,12 @@ def _synthetic_tool_content(kind: str) -> str:
     )
 
 
+def _is_pending_review_result(payload: Mapping[str, JsonValue]) -> bool:
+    """判定 TOOL_CALL 是否为"待人工审批未执行"的**合成**结果（非真实执行）。"""
+    outcome = payload.get("outcome")
+    return isinstance(outcome, Mapping) and outcome.get("error_code") == COMMAND_REVIEW_PENDING_CODE
+
+
 def _paired_tool_results(
     events: list[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
@@ -766,6 +772,7 @@ def _paired_tool_results(
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
     declared: dict[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]] = {}
+    synthetic: dict[tuple[int, str], bool] = {}
     for event in events:
         payload = event.payload_json or {}
         if event.event_type == "ASSISTANT_TURN":
@@ -778,9 +785,17 @@ def _paired_tool_results(
             call_id = payload.get("tool_call_id")
             if not isinstance(call_id, str):
                 continue
-            turn_seq = pending.pop((event.run_id, call_id), None)
+            turn_seq = pending.get((event.run_id, call_id))
             if turn_seq is None:
                 continue
+            is_synthetic = _is_pending_review_result(payload)
+            key = (turn_seq, call_id)
+            if key in synthetic:
+                if not synthetic[key]:
+                    continue  # 已存真实结果：保留首条，忽略后续重复
+                if is_synthetic:
+                    continue  # 已存合成结果：保留首条合成
+                # 真实结果覆盖此前的合成结果（放行覆盖）
             artifact_ref = references.get(event.artifact_id) if event.artifact_id else None
             results.setdefault(turn_seq, {})[call_id] = ModelMessage(
                 role=ModelRole.TOOL,
@@ -790,6 +805,16 @@ def _paired_tool_results(
                 source_event_seq=event.seq,
                 origin="TOOL",
             )
+            synthetic[key] = is_synthetic
+    _fill_interrupted_calls(events, declared, results)
+    return results
+
+
+def _fill_interrupted_calls(
+    events: Sequence[CanonicalEvent],
+    declared: Mapping[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]],
+    results: dict[int, dict[str, ModelMessage]],
+) -> None:
     for turn_seq, (turn, calls) in declared.items():
         missing = [call for call in calls if call.id not in results.get(turn_seq, {})]
         if not missing:
@@ -808,7 +833,6 @@ def _paired_tool_results(
                 source_event_seq=terminal.seq,
                 origin="TOOL",
             )
-    return results
 
 
 def _history_entries(

@@ -3,7 +3,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -62,6 +62,15 @@ AUDIT_BINDING = "AGENT_SKILL_BINDING"
 USER_SCOPE_SELECTED = "SELECTED"
 
 
+def _risk_level_of(skill: Skill) -> Literal["high", "normal"]:
+    """读取风险标记：只有显式 normal 才放行，缺失/非法一律 fail-safe 为 high。
+
+    与执行侧 `SkillExecutionRequest.__post_init__` 的口径一致；DB 层暂无 CHECK 约束，
+    读取侧不能把非法值当成普通，否则展示 normal、执行 high。
+    """
+    return "normal" if skill.risk_level == "normal" else "high"
+
+
 def skill_snapshot(skill: Skill) -> dict[str, Any]:
     return {
         "key": skill.key,
@@ -71,6 +80,7 @@ def skill_snapshot(skill: Skill) -> dict[str, Any]:
         "user_scope": skill.user_scope,
         "source": skill.source,
         "enabled": skill.enabled,
+        "risk_level": _risk_level_of(skill),
         "current_artifact_id": str(skill.current_artifact_id) if skill.current_artifact_id else None,
     }
 
@@ -141,6 +151,7 @@ def skill_list_item(
         review_status=review_status or (artifact.review_status if artifact else None),
         user_scope=skill.user_scope,
         enabled=skill.enabled,
+        risk_level=_risk_level_of(skill),
         current_artifact_id=skill.current_artifact_id,
         current_version=artifact.version if artifact else None,
         execution_mode=artifact.execution_mode if artifact else None,
@@ -292,7 +303,15 @@ class SkillService:
             if artifact is not None:
                 await require_activation_contract(artifact)
         before = skill_snapshot(skill)
-        for field, value in payload.model_dump(exclude_unset=True).items():
+        updates = payload.model_dump(exclude_unset=True)
+        if "risk_level" in updates:
+            # 风险标记只允许 ADMIN 调整：BUILDER 绕过 UI 直接调 API 也不能把高危降级。
+            if actor.role != ROLE_ADMIN:
+                raise AppError(ErrorCode.FORBIDDEN)
+            raw_risk = updates.pop("risk_level")
+            if raw_risk is not None:
+                updates["risk_level"] = self._validated_risk_level(raw_risk)
+        for field, value in updates.items():
             setattr(skill, field, value)
         skill.update_time = datetime.now(UTC)
         await self._session.flush()
@@ -491,10 +510,12 @@ class SkillService:
         actor: AuditActor,
         user_scope: str | None = None,
         source: SkillSource | None = None,
+        risk_level: str | None = None,
         idempotency_key: str | None = None,
     ) -> SkillDetail:
         requested_source = SkillSource(source) if source is not None else SkillSource.ADMIN
         self._validate_import_source(requested_source, actor)
+        risk = self._validated_risk_level(risk_level)
         scope = (
             USER_SCOPE_ALL
             if requested_source == SkillSource.SYSTEM
@@ -513,6 +534,7 @@ class SkillService:
                     "default_script": default_script,
                     "user_scope": scope,
                     "source": requested_source.value,
+                    "risk_level": risk,
                     "data_checksum": checksum_of(data),
                 },
             )
@@ -533,6 +555,7 @@ class SkillService:
                 actor=actor,
                 user_scope=scope,
                 source=requested_source,
+                risk_level=risk,
             )
         detail = await self.get_skill_detail(tenant_id, skill.id)
         if idempotency_key:
@@ -540,6 +563,16 @@ class SkillService:
                 tenant_id, idempotency_key, "import", fingerprint, detail.model_dump(mode="json")
             )
         return detail
+
+    def _validated_risk_level(self, risk_level: str | None) -> str:
+        if risk_level is None or risk_level == "":
+            return "normal"
+        if risk_level not in ("high", "normal"):
+            raise AppError(
+                ErrorCode.COMMON_BAD_REQUEST,
+                data={"field": "risk_level"},
+            )
+        return risk_level
 
     def _validate_import_source(self, source: SkillSource, actor: AuditActor) -> None:
         """导入只接受 SYSTEM/ADMIN；SYSTEM 只允许管理员，ADMIN 允许 BUILDER（显式与缺省同权）。"""
@@ -563,6 +596,7 @@ class SkillService:
         actor: AuditActor,
         user_scope: str,
         source: SkillSource,
+        risk_level: str,
     ) -> tuple[Skill, SkillArtifact]:
         chosen_key = key or package.default_key
         if not chosen_key:
@@ -584,6 +618,7 @@ class SkillService:
             platform_label=package.manifest.platform_label,
             user_scope=user_scope,
             enabled=True,
+            risk_level=risk_level,
             source=source,
         )
         artifact = self._build_artifact(

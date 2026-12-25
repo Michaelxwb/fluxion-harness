@@ -1105,6 +1105,7 @@ class SkillToolSet:
                 source=str(skill.source),
                 workspace_dir=workspace_dir,
                 execution_id=execution_id,
+                risk_level=skill.risk_level,
                 egress_broker=broker,
                 platform_context=platform_context,
             )

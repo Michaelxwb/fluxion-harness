@@ -776,6 +776,24 @@ codes:
       zh-CN: 模型已禁用
       en-US: Model is disabled
 
+  MODEL_IMAGE_INVALID:
+    http_status: 400
+    messages:
+      zh-CN: "图片无法解码或格式异常。请重新导出 PNG 或 JPEG 图片后发送。"
+      en-US: "The image could not be decoded. Export the image again as PNG or JPEG and resend it."
+
+  MODEL_IMAGE_LIMIT:
+    http_status: 400
+    messages:
+      zh-CN: "图片超出尺寸、数量或请求预算。请缩小图片或分批发送。"
+      en-US: "The images exceed the size, count or request budget. Reduce the image size or send fewer images at a time."
+
+  MODEL_IMAGE_UNSUPPORTED:
+    http_status: 400
+    messages:
+      zh-CN: "当前模型或处理方式不支持这类图片。请使用支持图片的模型并发送静态图片。"
+      en-US: "This model or processing mode cannot handle this image. Select a vision model and send a still image."
+
   MODEL_UNAVAILABLE:
     http_status: 503
     messages:
@@ -1338,6 +1356,9 @@ activity_messages:
     task_delivery_failed:
       zh-CN: "后台任务失败：{title}\n原因：{reason}。请稍后重试或联系管理员。（错误码：{code}）"
       en-US: "Background task failed: {title}\nReason: {reason}. Retry later or contact an administrator. (code: {code})"
+    task_delivery_partial:
+      zh-CN: "已保留部分结果：{summary}"
+      en-US: "Partial result kept: {summary}"
     task_delivery_deadline:
       zh-CN: "后台任务超过截止时间未完成：{title}"
       en-US: "Background task missed its deadline: {title}"
@@ -1359,6 +1380,15 @@ activity_messages:
     task_delivery_failure_fallback:
       zh-CN: "执行失败"
       en-US: "The task failed"
+    task_delivery_command_blocked:
+      zh-CN: "命令被审核拒绝，未执行"
+      en-US: "The command was blocked by adjudication and not executed"
+    task_delivery_sandbox_unavailable:
+      zh-CN: "沙箱不可用，已按安全策略拒绝执行"
+      en-US: "Sandbox unavailable; execution was refused for safety"
+    task_delivery_task_command_blocked:
+      zh-CN: "任务包含被拒绝的命令，未执行"
+      en-US: "The task contained a blocked command and was not executed"
     artifact_too_small:
       zh-CN: "文件太小，当前渠道无法接收；请补充内容后重新发送。"
       en-US: "The file is too small for the current channel; add content and send it again."

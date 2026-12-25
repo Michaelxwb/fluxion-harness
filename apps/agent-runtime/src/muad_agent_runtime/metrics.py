@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from typing import Final, Literal
 
 from fastapi import FastAPI
+from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 
 AGENT_RUNS_METRIC: Final = "agent_runs_total"
@@ -82,6 +83,7 @@ CONTEXT_SUMMARY_TOKENS_METRIC: Final = "context_summary_tokens_total"
 FINALIZATION_FAILURE_HINT_MISSING_METRIC: Final = "finalization_failure_hint_missing_total"
 # 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
 PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
+#: 审核降级可见性指标名由共享包定义（同一份语义供 runtime/worker 使用）。
 
 # --- 模型调用与容量（TASK-022/023；TASK-098 归口） ---------------------------------------
 #: 预占裁决按 workload（INTERACTIVE/BACKGROUND/PROBE）与结局计数：拒绝与放行都可区分。
@@ -189,6 +191,7 @@ RUN_FINALIZE_STAGE_SECONDS: Final = "run_finalize_stage_seconds"
 EVENT_BATCH_FLUSH_SECONDS: Final = "event_batch_flush_seconds"
 EVENT_BATCH_WAIT_SECONDS: Final = "event_batch_wait_seconds"
 EVENT_BATCH_SIZE: Final = "event_batch_size"
+MODEL_IMAGES_TOTAL: Final = "model_images_total"
 NUL_REPLACEMENTS_TOTAL: Final = "nul_replacements_total"
 EVENT_BATCH_EVENTS_TOTAL: Final = "event_batch_events_total"
 #: batch flush 内部分段：锁 / PG 时钟 / seq / INSERT / COMMIT / 入队等待。
@@ -350,6 +353,7 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (AGENT_RUNS_METRIC, COUNTER, ("agent", "status"), "Agent runs by agent key and outcome"),
     (GC_COLLECTIONS_TOTAL, COUNTER, ("generation",), "GC collections by generation"),
     (EVENT_BATCH_SIZE, GAUGE, (), "Last event batch size (events per flush)"),
+    (MODEL_IMAGES_TOTAL, COUNTER, ("outcome",), "Model image processing by outcome"),
     (NUL_REPLACEMENTS_TOTAL, COUNTER, ("layer",), "NUL characters replaced in runtime text"),
     (EVENT_BATCH_EVENTS_TOTAL, COUNTER, (), "Events committed through the event batcher"),
     (EVENT_BATCH_RUNS, GAUGE, (), "Runs in the last event batch"),
@@ -483,6 +487,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("caller", "result"),
         "Platform settings snapshot fetches by caller and result (ok/failed)",
+    ),
+    (
+        ADJUDICATION_DECISIONS_METRIC,
+        COUNTER,
+        ("risk_level", "decision", "skip_reason"),
+        "Command adjudication decisions by risk level, decision/action and skip reason",
     ),
     # --- TASK-098：模型、准入、流与交付（此前只留日志的观测点） ---------------------------
     (
@@ -728,3 +738,10 @@ def install_runtime_metrics(app: FastAPI) -> None:
     for name, kind, _labels, help_text in CATALOG:
         declare_metric(name, kind, help=help_text)
     install_metrics(app)
+
+
+ModelImageOutcome = Literal["original", "resize", "tile", "rejected"]
+
+
+def record_model_images(outcome: ModelImageOutcome, count: int = 1) -> None:
+    record_counter(MODEL_IMAGES_TOTAL, count, {"outcome": outcome})

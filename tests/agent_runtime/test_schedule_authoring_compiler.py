@@ -52,6 +52,7 @@ def _skill(*, key: str = "daily-report", frontmatter: dict[str, Any] | None = No
         execution_mode=SkillExecutionMode.SYNC,
         frontmatter=frontmatter or {},
         source=SkillSource.ADMIN,
+        risk_level="normal",
     )
 
 

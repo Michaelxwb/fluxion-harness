@@ -888,6 +888,8 @@ def build_task_body(
         artifact_id=artifact_id,
         key="capacity_external_write",
         name="Capacity External Write",
+        # 压测 Skill 未标高危：与 control.skill 存量默认（normal）一致，否则会被 fail-safe 送审。
+        risk_level="normal",
         description="",
         version="1.0.0",
         checksum=checksum,

@@ -324,3 +324,52 @@ def test_zero_argument_argv_contract_is_valid() -> None:
     )
 
     validate_skill_invocation(contract, input_data={}, argv=[], phase="rendered")
+
+
+def test_command_field_accepts_declared_string_property() -> None:
+    contract = SkillInvocationContract.model_validate(
+        {
+            "invocation": "argv",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"},
+                    "script": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+            "command_field": "script",
+        }
+    )
+
+    assert contract.command_field == "script"
+
+
+def test_command_field_rejects_unknown_property() -> None:
+    with pytest.raises(ValueError, match="not a declared property"):
+        SkillInvocationContract.model_validate(
+            {
+                "invocation": "argv",
+                "schema": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+                "command_field": "script",
+            }
+        )
+
+
+def test_command_field_rejects_non_string_property() -> None:
+    with pytest.raises(ValueError, match="string property"):
+        SkillInvocationContract.model_validate(
+            {
+                "invocation": "argv",
+                "schema": {
+                    "type": "object",
+                    "properties": {"days": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+                "command_field": "days",
+            }
+        )

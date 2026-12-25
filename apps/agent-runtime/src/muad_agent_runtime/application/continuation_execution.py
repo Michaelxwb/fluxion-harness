@@ -27,6 +27,7 @@ from .executor import ExecutorFactory
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_service import (
     RunService,
+    adjudication_settings_of,
     execution_defaults_of,
     frozen_model_members_of,
     frozen_summary_members_of,
@@ -205,6 +206,8 @@ async def _restore_and_run(
         pool=pool_execution_policy_of(inputs.policy),
         members=frozen_model_members_of(inputs.policy),
         summary_members=frozen_summary_members_of(inputs.policy),
+        # 续跑段沿用 Run 快照里的审核档位（不回溯），不在这里回退 from_env。
+        adjudication=adjudication_settings_of(inputs.policy),
         heartbeat_task=heartbeat_task,
         lifecycle=lifecycle,
     )

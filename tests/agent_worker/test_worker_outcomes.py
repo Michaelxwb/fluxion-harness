@@ -59,6 +59,7 @@ async def _row(tenant: TenantContext, task_id: uuid.UUID) -> dict[str, Any]:
                     TaskExecution.result_json,
                     TaskExecution.result_artifact_id,
                     TaskExecution.attempt,
+                    TaskExecution.error_code,
                 ).where(TaskExecution.id == task_id)
             )
         ).one()
@@ -72,6 +73,7 @@ async def _row(tenant: TenantContext, task_id: uuid.UUID) -> dict[str, Any]:
         "result": row[6],
         "result_artifact_id": row[7],
         "attempt": row[8],
+        "error_code": row[9],
     }
 
 
@@ -220,6 +222,29 @@ class _RaisingExecutor:
 
     async def execute(self, task: TaskExecution) -> dict[str, Any]:
         raise self.error
+
+
+async def test_denied_task_keeps_partial_result_before_failing(tenant: TenantContext) -> None:
+    """审核拒绝先保存部分结果再失败：状态仍 FAILED，报告正文不随错误整单丢弃。"""
+    task = await persist_task(tenant)
+    partial = {
+        "text": "已完成 30.30.12.2 的排查结论，后续命令被审核拒绝。",
+        "denied": ["execute:COMMAND_BLOCKED"],
+        "partial": True,
+    }
+    executor = _RaisingExecutor(
+        TaskExecutionError(
+            "COMMAND_BLOCKED", "adjudication denied tool call(s)", retryable=False, result=partial
+        )
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, executor=executor, instance_id="w1")
+
+    await worker.run_once()
+
+    state = await _row(tenant, task.id)
+    assert state["status"] == "FAILED"
+    assert state["error_code"] == "COMMAND_BLOCKED"
+    assert state["result"] == partial, "拒绝前的部分结果必须与失败终态一起落库"
 
 
 async def test_retry_budget_is_exhausted_exactly_once(tenant: TenantContext) -> None:

@@ -171,6 +171,16 @@ function TimelineEvent(props: { runId: string; generation: number; onOpenTask?: 
         <strong title={event.event_type}>{label}</strong>
         <span className="run-timeline-category">{t(category.label)}</span>
         {event.has_artifact ? <span className="run-timeline-artifact"><IconFile size="small" />{t('run.detail.hasArtifact')}</span> : null}
+        {event.adjudication ? (
+          <span
+            className={`run-timeline-adjudication run-timeline-adjudication-${event.adjudication.decision ?? 'unknown'}`}
+            title={event.adjudication.adjudicator_ref ?? undefined}
+            data-testid={`run-event-adjudication-${event.seq}`}
+          >
+            {t('run.timeline.adjudicated')}
+            {event.adjudication.decision ? `: ${t(`run.timeline.adjudicationDecision.${event.adjudication.decision}`, { defaultValue: event.adjudication.decision })}` : ''}
+          </span>
+        ) : null}
         <span className="run-timeline-expand">{expanded ? <IconChevronUp size="small" /> : <IconChevronDown size="small" />}</span>
       </span>
       </Button>

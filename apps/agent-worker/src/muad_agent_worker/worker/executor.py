@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from muad_agent_core.adjudication import normalize_risk
 from muad_agent_core.sandbox import (
     WorkspaceDeleting,
     WorkspaceLease,
@@ -54,6 +55,10 @@ from ..application.batch_fanout import (
     BatchPlan,
     BatchPlanError,
     FanoutSummary,
+)
+from ..application.skill_command_adjudication import (
+    SkillCommandAdjudicatorProtocol,
+    raise_run_effective_risk,
 )
 from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_artifact_client import TaskArtifactClient
@@ -103,6 +108,7 @@ class TaskExecutionError(Exception):
         *,
         retryable: bool | None = None,
         platform_sessions: dict[str, object] | None = None,
+        result: dict[str, object] | None = None,
         evidence_preview: str = "",
         output_truncated: bool | None = None,
         failure_layer: str | None = None,
@@ -113,6 +119,7 @@ class TaskExecutionError(Exception):
         self.code = code
         self.retryable = code not in NON_RETRYABLE_CODES if retryable is None else retryable
         self.platform_sessions = platform_sessions
+        self.result = result
         self.evidence_preview = evidence_preview
         self.output_truncated = output_truncated
         self.failure_layer = failure_layer
@@ -342,6 +349,7 @@ class SkillTaskExecutor:
         sessions: async_sessionmaker[AsyncSession] | None = None,
         settings: SharedSettings | None = None,
         artifacts: TaskArtifactClient | None = None,
+        command_adjudicator: SkillCommandAdjudicatorProtocol | None = None,
     ) -> None:
         self._resolver = resolver
         self._settings = settings or process_settings()
@@ -349,6 +357,8 @@ class SkillTaskExecutor:
         self._executor = executor or build_sandboxed_skill_executor(self._settings)
         self._fanout = fanout
         self._workspace_store = workspace_store
+        #: 技能执行前的 argv 送审（TASK-012）；None 表示不审（旧行为）。
+        self._command_adjudicator = command_adjudicator
         #: SKILL_OUTPUT_DIR 产物由 Runtime 登记为用户文件或内部工具结果。
         self._artifacts = artifacts
 
@@ -394,6 +404,23 @@ class SkillTaskExecutor:
             raise TaskExecutionError(exc.code, f"skill artifact rejected: {exc.code}") from exc
         return ready_dir
 
+    @staticmethod
+    def _risk_level(skill: Mapping[str, Any]) -> str:
+        raw = skill.get("risk_level")
+        return normalize_risk(raw if isinstance(raw, str) else None)
+
+    def _require_isolation_for_high_risk(self, skill: Mapping[str, Any]) -> None:
+        """RULE-D7：高危 skill 禁止非隔离执行；dev-unsafe/disabled 直接失败，不回落宿主。"""
+        if self._risk_level(skill) != "high":
+            return
+        mode = str(getattr(self._settings, "sandbox_mode", "bwrap")).strip().lower()
+        if mode != "bwrap":
+            raise TaskExecutionError(
+                "SANDBOX_UNAVAILABLE",
+                f"high-risk skill requires bwrap isolation (sandbox_mode={mode})",
+                retryable=False,
+            )
+
     def _skill_request(self, task: TaskExecution, skill: Mapping[str, Any], source: str,
                        workspace: Path, ready_dir: Path) -> SkillExecutionRequest:
         return SkillExecutionRequest(
@@ -401,11 +428,49 @@ class SkillTaskExecutor:
             timeout_sec=self._execution_timeout(task), source=source, workspace_dir=workspace,
             execution_id=str(task.id), env=task_env(task),
             task_attempt=task.attempt,
+            risk_level=self._risk_level(skill),
             platform_context=task_platform_context(task, skill, settings=self._settings),
         )
 
+    async def _raise_run_effective_risk(
+        self, task: TaskExecution, skill: Mapping[str, Any]
+    ) -> None:
+        """A1：送审前先抬升来源 Run 的 effective_risk（粘性/前向，只升不降）。"""
+        run_id = getattr(task, "source_run_id", None)
+        if run_id is None or self._sessions is None:
+            return
+        raw_risk = skill.get("risk_level")
+        risk = raw_risk if isinstance(raw_risk, str) else None
+        try:
+            async with self._sessions() as session:
+                await raise_run_effective_risk(
+                    session, run_id, risk, tenant_id=task.tenant_id
+                )
+                await session.commit()
+        except LookupError:
+            logger.warning(
+                "run_effective_risk_raise_missing_run run_id=%s task_id=%s",
+                run_id,
+                task.id,
+            )
+
     async def _run_skill(self, task: TaskExecution, skill: Mapping[str, Any], source: str,
                          workspace: Path) -> dict[str, Any]:
+        # A1：先抬升 Run 风险（粘性/前向），再对技能 argv 送审（无人值守一律拒）。
+        await self._raise_run_effective_risk(task, skill)
+        # TASK-012：执行前对技能 argv 送审；需人工审核的一律拒（无人值守），不执行脚本。
+        if self._command_adjudicator is not None:
+            decision = await self._command_adjudicator(
+                task, frozen_argv(task), frozen_skill_input(task)
+            )
+            if not decision.allowed:
+                raise TaskExecutionError(
+                    decision.error_code or "COMMAND_BLOCKED",
+                    decision.reason or "command blocked by adjudication",
+                    retryable=False,
+                )
+        # TASK-008：高危 skill 禁止非隔离执行（dev-unsafe/disabled 不回落宿主）。
+        self._require_isolation_for_high_risk(skill)
         ready_dir = await self._ready_skill(skill, source)
         request = self._skill_request(task, skill, source, workspace, ready_dir)
         key = skill.get("key")

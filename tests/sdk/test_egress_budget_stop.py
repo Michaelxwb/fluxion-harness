@@ -128,6 +128,7 @@ async def test_budget_stop_closes_broker_http_and_reaps_cli_tree(
             workspace_dir=workspace,
             platform_context=replace(execution_context, budget_scope=scope),
             budget_exhausted_event=invocation.exhausted,
+            risk_level="normal",
         )), timeout=15)
         pytest.fail(
             f"expected budget stop; sandbox returned {unexpected.status}: {unexpected.stderr[-1000:]}"

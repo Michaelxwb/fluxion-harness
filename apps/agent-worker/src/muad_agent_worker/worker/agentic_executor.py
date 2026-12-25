@@ -100,6 +100,11 @@ class AgenticTaskExecutor:
         self._skill_runner = skill_runner
 
     @property
+    def deps(self) -> AgenticDependencies:
+        """执行依赖（凭据/MCP 客户端等）：技能审核官工厂复用同一装配实例，不另建客户端。"""
+        return self._deps
+
+    @property
     def operations(self) -> TaskOperationClient | None:
         """Task-owned 结果收件箱客户端：等待前的就绪检查与周期补扫共用同一个装配实例。"""
         return self._deps.operations
@@ -132,7 +137,9 @@ class AgenticTaskExecutor:
             code = getattr(exc, "code", "MODEL_UNAVAILABLE")
             raise TaskExecutionError(code, str(exc), retryable=False) from exc
         except AgenticError as exc:
-            raise TaskExecutionError(exc.code, exc.message, retryable=exc.retryable) from exc
+            raise TaskExecutionError(
+                exc.code, exc.message, retryable=exc.retryable, result=exc.result
+            ) from exc
         except (MeteringUnavailable, IdentityUnavailable) as exc:
             raise TaskExecutionError("EGRESS_METERING_UNAVAILABLE", str(exc), retryable=False) from exc
         except TaskOperationError as exc:

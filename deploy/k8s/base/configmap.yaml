@@ -28,6 +28,35 @@ data:
   SKILL_CACHE_ROOT: /var/cache/muad/skills
   API_MESSAGES_FILE: /app/config/api-messages.yaml
   AGENT_MESSAGES_FILE: /app/config/agent-messages.yaml
+  # 模型图片预处理。defaults 为全局策略，models 按实际模型 ID 覆盖单项。
+  # 例如 "models": {"deepseek-flash": {"max_tiles": 6}}。字段单位见 docs/operations/model-images.md。
+  # 通过 envFrom 注入 JSON 字符串，修改后需重启 Runtime。删除整项或设为 "{}" 使用代码默认值。
+  MODEL_IMAGES: |-
+    {
+      "max_inline_images": 5,
+      "concurrency": 1,
+      "defaults": {
+        "enabled": true,
+        "max_side": 8192,
+        "max_pixels": 80000000,
+        "long_ratio": 3,
+        "long_side": 4096,
+        "tile_side": 1920,
+        "overlap": 80,
+        "tile_pixels": 1690000,
+        "max_tiles": 8,
+        "max_blocks": 12,
+        "max_bytes": 33554432,
+        "total_bytes": 67108864,
+        "request_bytes": 50331648,
+        "jpeg_quality": [90, 80, 70],
+        "shrink_factor": 0.85,
+        "shrink_rounds": 4,
+        "tokens_per_image": 1024,
+        "context_tokens": null
+      },
+      "models": {}
+    }
   # 服务间接线：**必须显式给**。缺了应用会回落到 `SharedSettings` 的 `http://127.0.0.1:8000`
   # 这类本机默认值，而 Pod 里的 127.0.0.1 是它自己 ⇒ 集群内必然连不上对端。
   # 名字即 Service 名（见各 *-platform.yaml / agent-*.yaml 的 Service）。
