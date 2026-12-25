@@ -50,6 +50,7 @@ from muad_agent_runtime.application.executor import (
     POOL_RESELECTION_LIMIT,
     PoolCallScope,
     PooledModelProvider,
+    _image_provider,
 )
 from muad_agent_runtime.application.model_allocator import ModelAllocator
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
@@ -153,9 +154,11 @@ def _probe_app(probe: ModelProbe) -> FastAPI:
         if mode.startswith("slow:"):
             await asyncio.sleep(float(mode.split(":", 1)[1]))
             mode = "ok"
-        if mode == "break":
+        if mode in ("break", "stall"):
             async def chunks() -> AsyncIterator[str]:
                 yield 'data: {"choices":[{"delta":{"content":"partial-a"}}]}\n\n'
+                if mode == "stall":
+                    await asyncio.sleep(2)
                 yield 'data: {"choices":[{"delta":{"content":"partial-b"}}]}\n\n'
 
             # 流被切断：既没有 finish_reason 也没有 [DONE]
@@ -1307,6 +1310,43 @@ async def test_e04_5xx_retries_are_bounded_and_occupancy_stays_unknown(
 # --------------------------------------------------------------------------- #
 # E-04：断流不混拼另一轮回复
 # --------------------------------------------------------------------------- #
+
+
+async def test_image_stream_timeout_settles_unknown_with_audit_and_supersedes(
+    pool_tenant: PoolTenant,
+    model_probe: tuple[ModelProbe, str],
+    credentials: ObservingCredentialsClient,
+) -> None:
+    from agent_runtime.test_model_images import _part
+
+    probe, _ = model_probe
+    probe.expect("stall")
+    run_id = await _seed_run(pool_tenant)
+    pool = await _pool_provider(
+        pool_tenant, credentials=credentials, run_id=run_id, probe_url=pool_tenant.base_url
+    )
+    trace = pool._trace
+    assert trace is not None
+    trace.begin()
+    provider = _image_provider(pool, MODEL_NAME, pool_tenant.base_url)
+    request = replace(
+        _model_request(), messages=(ModelMessage(ModelRole.USER, ("read", _part(32, 32))),), timeout_sec=1
+    )
+    deltas: list[str] = []
+
+    async def collect(text: str) -> None:
+        trace.note_delta()
+        deltas.append(text)
+
+    with pytest.raises(ModelUnavailableError):
+        await provider.stream(request, collect)
+    trace.close_round()
+    assert trace.begin().supersedes
+    assert deltas == ["partial-a"] and len(probe.calls) == 1
+    leases = await _lease_rows(pool_tenant.tenant_id, run_id)
+    assert [lease["state"] for lease in leases] == ["UNKNOWN"]
+    audits = await _audit_rows(pool_tenant.tenant_id, run_id)
+    assert [(a["status"], a["retry_reason"]) for a in audits] == [("RETRY", "UNAVAILABLE")]
 
 
 async def test_e04_stream_break_terminates_without_mixing_another_round(

@@ -55,6 +55,7 @@ from ..model.errors import (
     ModelRequestError,
     ModelUnavailableError,
 )
+from ..model.model_images import has_images, image_call
 from ..model.provider import (
     DeltaCallback,
     ModelMessage,
@@ -953,18 +954,10 @@ class AgentRunner:
             return await self._finalize(state)
         while True:
             state = self._remember(await self._prepare_context(state))
-            # 恢复后、模型前：已人工裁决的待确认命令在此冻结派发（批准执行/拒绝拦截）一次。
-            # 正常新 Run 无 pending_reviews，此分支不触发；重放后已裁决项移除，也不会再次进入。
-            if any(
-                (r.review_outcome in ("approved", "rejected") and not r.dispatched)
-                for r in state["pending_reviews"]
-            ):
-                # 必须先 await 重放（会原地更新 state 的 pending_reviews/approved_command_hashes），
-                # 再展开 `{**state}` 快照；否则 `{**state, "messages": await ...}` 会先对 state 取
-                # 快照、再执行原地修改，导致"已批准"身份与"已派发"标记被丢弃——模型原样重试会再次
-                # 触发审核（历史 bug：批准后同一条命令反复要批准）。
-                replayed_messages = await self._replay_reviews(state, list(state["messages"]))
-                state = self._remember({**state, "messages": replayed_messages})
+            if state["pending_reviews"]:
+                state = self._remember(await self._resume_reviews(state))
+                if self._route_after_tools(state) == NODE_FINALIZE:
+                    break
             prepared = self._route_after_prepare(state)
             if prepared == NODE_FINALIZE:
                 break
@@ -1121,100 +1114,82 @@ class AgentRunner:
             "post_model_pending": True,
         }
 
-    async def _execute_tools(self, state: AgentRunState) -> AgentRunState:
+    async def _execute_tools(
+        self, state: AgentRunState, *, replay: bool = False
+    ) -> AgentRunState:
         self._ensure_runnable(state)
         messages = list(state["messages"])
-        runnable, exhausted_calls, used = self._reserve_tool_calls(state)
-        state["tool_calls_used"] = used
-        # 本回合真正执行过的调用：(消息下标, 调用 id, 工具名, 状态, outcome)。整批判定与
-        # 完成事件都在回合末一次性收口（ADR-04）——不在循环里逐条报，否则产物 id 赶不上。
+        runnable, exhausted, state["tool_calls_used"] = self._reserve_tool_calls(state)
+        unexecuted = [PendingToolCall(call_id=call.call_id, tool_name=call.name) for call in exhausted]
+        for call in exhausted:
+            self._write_tool_message(messages, call.call_id, TOOL_BUDGET_EXHAUSTED, replay=replay)
+
         executed: list[tuple[int, str, str, _CallOutcome]] = []
-        unexecuted = [
-            PendingToolCall(call_id=call.call_id, tool_name=call.name)
-            for call in exhausted_calls
-        ]
-        for call in exhausted_calls:
-            # 未执行不是失败：消息必须回给模型（合法的 tool 应答），但不进失败计数/完成事件。
-            messages.append(_tool_message(call.call_id, TOOL_BUDGET_EXHAUSTED))
-        # 补消息（`ToolResult.follow_ups`）**攒到回合末再落**，理由见 finally 里的注释。
-        followed: list[ModelMessage] = []
         pending_error: BaseException | None = None
         try:
-            batches = plan_tool_batches(
-                tuple(
-                    PlannedToolCall(call.call_id, call.name, call.arguments)
-                    for call in runnable
-                ),
-                registry=self._registry,
-                parallel_limit=self._parallel_limit,
-            )
-            for batch in batches:
-                # 取消/失约取消整批（TaskGroup 传播）；批内单调用失败只变成对应失败 ToolResult。
-                self._ensure_runnable(state)
-                if state["no_progress"] or state["window_limited"]:
-                    self._append_not_executed(
-                        messages, executed, batch,
-                        reason=(
-                            "tool call not executed after a platform rate limit"
-                            if not state["no_progress"] else TOOL_NOT_EXECUTED
-                        ),
-                    )
-                    continue
-                result = await self._run_batch(state, batch)
-                for planned, outcome in zip(batch.calls, result.outcomes, strict=True):
-                    if outcome is None:
-                        continue
-                    if outcome.result.deferred:
-                        continue
-                    messages.append(_tool_message(planned.call_id, outcome.content))
-                    executed.append(
-                        (
-                            len(messages) - 1,
-                            planned.call_id,
-                            planned.tool_name,
-                            outcome,
-                        )
-                    )
-                    if (
-                        outcome.status == "OK"
-                        and planned.tool_name == "load_skill"
-                        and isinstance(planned.arguments.get("skill_key"), str)
-                    ):
-                        state["active_skills"].add(str(planned.arguments["skill_key"]))
-                    self._track_failure(state, planned.tool_name, outcome)
-                    followed.extend(outcome.follow_ups)
-                if result.error is not None:
-                    raise result.error
-                if result.cancelled:
-                    raise RunnerCancelled("run cancelled during tool batch")
+            await self._execute_batches(state, runnable, messages, executed, replay=replay)
         except BaseException as exc:
             pending_error = exc
             raise
         finally:
-            # 补消息**必须先于回合收口、且落在整回合之后**：它是 `user` 角色，若插在两条 tool
-            # 结果之间，后面那条结果就与声明它的 assistant 隔开了 —— 压缩器的 `split_groups`
-            # 只把「当前组声明过的」tool 消息收进组，隔开的那条会被当孤儿**整条丢掉**（同轮
-            # 「看图 + 其他工具」因此稳定丢结果，2026-10-06 review）。回合末追加后，这一回合
-            # 仍是「assistant(声明) + 它的全部 tool 结果」这个不可分单元。
-            messages.extend(followed)
-            # 回合收口**必须走 finally**：中途被取消/超时打断时，已经跑完的那些同样是"发生过的事"
-            # ——此前审计是逐条写的，中断时那些行已经落了；不收口等于把它们抹掉。
+            # 补消息是 user 角色，必须放在本轮全部 tool 结果之后，避免拆散声明和结果。
+            for _, _, _, outcome in executed:
+                messages.extend(outcome.follow_ups)
+            # 取消/超时也必须收口已完成的调用。
             await self._finish_tool_round_protected(
-                state,
-                messages,
-                executed,
-                unexecuted,
-                preserve_pending_error=pending_error is not None,
+                state, messages, executed, unexecuted, preserve_pending_error=pending_error is not None,
             )
         await self._emit_post_model(state)
-        complete = {
+        complete: AgentRunState = {
             **state,
             "messages": messages,
             "pending_tool_calls": [],
             "unexecuted_tool_calls": [*state["unexecuted_tool_calls"], *unexecuted],
-            "budget_exhausted": state["budget_exhausted"] or bool(exhausted_calls),
+            "budget_exhausted": state["budget_exhausted"] or bool(exhausted),
         }
-        return await self._checkpoint_tool_round(cast(AgentRunState, complete))
+        return await self._checkpoint_tool_round(complete)
+
+    async def _execute_batches(
+        self,
+        state: AgentRunState,
+        runnable: list[ToolCall],
+        messages: list[ModelMessage],
+        executed: list[tuple[int, str, str, _CallOutcome]],
+        *,
+        replay: bool,
+    ) -> None:
+        batches = plan_tool_batches(
+            tuple(PlannedToolCall(call.call_id, call.name, call.arguments) for call in runnable),
+            registry=self._registry,
+            parallel_limit=self._parallel_limit,
+        )
+        for batch in batches:
+            self._ensure_runnable(state)
+            if state["no_progress"] or state["window_limited"]:
+                self._append_not_executed(
+                    messages, executed, batch, replay=replay,
+                    reason=(
+                        TOOL_NOT_EXECUTED if state["no_progress"]
+                        else "tool call not executed after a platform rate limit"
+                    ),
+                )
+                continue
+            result = await self._run_batch(state, batch)
+            for planned, outcome in zip(batch.calls, result.outcomes, strict=True):
+                if outcome is None or outcome.result.deferred:
+                    continue
+                index = self._write_tool_message(messages, planned.call_id, outcome.content, replay=replay)
+                executed.append((index, planned.call_id, planned.tool_name, outcome))
+                if (
+                    outcome.status == "OK" and planned.tool_name == "load_skill"
+                    and isinstance(planned.arguments.get("skill_key"), str)
+                ):
+                    state["active_skills"].add(str(planned.arguments["skill_key"]))
+                self._track_failure(state, planned.tool_name, outcome)
+            if result.error is not None:
+                raise result.error
+            if result.cancelled:
+                raise RunnerCancelled("run cancelled during tool batch")
 
     async def _finish_tool_round_protected(
         self,
@@ -1248,8 +1223,8 @@ class AgentRunner:
         """
         port = self._tool_suspension
         request = port.suspend_request if port is not None else None
-        # 本轮存在审核待确认命令 → 以 HUMAN_INPUT 挂起等人工确认（优先于端口自身请求）。
-        if state["pending_reviews"] and port is not None:
+        # 已接管的操作先持有等待权。审核事实随同一检查点保存，恢复时在下次送模前处理。
+        if request is None and state["pending_reviews"] and port is not None:
             request = _review_suspension_request(state["pending_reviews"])
         if port is not None and request is not None and not state["no_progress"]:
             self._ensure_runnable(state)
@@ -1787,6 +1762,7 @@ class AgentRunner:
         batch: ToolBatch,
         *,
         reason: str,
+        replay: bool,
     ) -> None:
         """Every declared call gets a result, including calls skipped after an early stop."""
         for planned in batch.calls:
@@ -1814,9 +1790,9 @@ class AgentRunner:
                 outcome=outcome,
                 call_id=call.call_id,
             )
-            messages.append(_tool_message(planned.call_id, result.content))
+            index = self._write_tool_message(messages, call.call_id, result.content, replay=replay)
             executed.append(
-                (len(messages) - 1, planned.call_id, planned.tool_name, _CallOutcome(call, "ERROR", result))
+                (index, planned.call_id, planned.tool_name, _CallOutcome(call, "ERROR", result))
             )
 
     def _track_failure(self, state: AgentRunState, tool_name: str, outcome: _CallOutcome) -> None:
@@ -1910,139 +1886,54 @@ class AgentRunner:
         self._latest_state = state
 
     @staticmethod
-    def _upsert_tool_message(messages: list[ModelMessage], call_id: str, content: str) -> int:
-        """写入 tool 结果：若已有同 `tool_call_id` 的 TOOL 消息（恢复历史里"待审批"的合成结果），
-        就**就地替换**并删除多余重复，否则追加。返回该消息最终下标。
+    def _write_tool_message(
+        messages: list[ModelMessage], call_id: str, content: str, *, replay: bool,
+    ) -> int:
+        """批准或拒绝后就地替换本轮的待审占位，保留此前回合的同名调用。"""
+        if replay:
+            for index in range(len(messages) - 1, -1, -1):
+                message = messages[index]
+                if message.role == ModelRole.TOOL and message.tool_call_id == call_id:
+                    messages[index] = replace(message, content=content)
+                    return index
+        messages.append(_tool_message(call_id, content))
+        return len(messages) - 1
 
-        审核重放必须替换而非追加：恢复的历史已含被拦命令的合成 BLOCKED 结果，若再追加一条
-        真实结果，模型会看到同一 tool_call_id 两条 TOOL 消息（历史畸形），从而重新规划并重发
-        同一条命令，造成"批准后又问一次"的循环。
-        """
-        indices = [
-            i
-            for i, m in enumerate(messages)
-            if m.role == ModelRole.TOOL and m.tool_call_id == call_id
-        ]
-        if not indices:
-            messages.append(_tool_message(call_id, content))
-            return len(messages) - 1
-        keep = indices[0]
-        messages[keep] = replace(messages[keep], content=content)
-        for i in reversed(indices[1:]):
-            del messages[i]
-        return keep
-
-    async def _replay_reviews(
-        self, state: AgentRunState, messages: list[ModelMessage]
-    ) -> list[ModelMessage]:
-        """恢复后、模型前：对已裁决的待确认命令做一次冻结派发。
-
-        approved → policy（approved_reviews）放行，按冻结参数执行一次并回填真实结果；
-        rejected → policy（rejected_reviews）拦截，产出 COMMAND_BLOCKED 结果消息。
-        两者都走同一 `_run_batch`，由 policy 决定放行/拦截；处理完（含 dispatched 标记）
-        后从 pending_reviews 移除，未裁决项保留（后续继续挂起等待）。返回更新后的 messages。
-        """
-        reviews: list[_ReviewPending] = list(state["pending_reviews"])
+    async def _resume_reviews(self, state: AgentRunState) -> AgentRunState:
+        """先持久化派发标记，再按冻结参数走正常工具批次，剩余命令逐条送审。"""
+        pending = [review for review in state["pending_reviews"] if not review.dispatched]
         actionable = [
-            r
-            for r in reviews
-            if r.review_outcome in ("approved", "rejected") and not r.dispatched
+            review for review in pending if review.review_outcome in ("approved", "rejected")
         ]
+        state["pending_reviews"] = pending
         if not actionable:
-            return messages
-        # 执行前先标记 dispatched 并落一次检查点：即便 handler 执行后崩溃，重启也不会二次执行
-        # （at-most-once 安全默认：宁可漏执行也不重复执行）。
-        acted_ids = {r.command_id for r in actionable}
+            if pending:
+                return await self._checkpoint_tool_round(state)
+            return state
+
+        acted_ids = {review.command_id for review in actionable}
         state["pending_reviews"] = [
-            replace(r, dispatched=True) if r.command_id in acted_ids else r
-            for r in reviews
+            replace(review, dispatched=True) if review.command_id in acted_ids else review
+            for review in pending
         ]
-        # 已批准命令 identity 记入本 Run：模型若再次提交同一命令（新 tool_call_id、同 hash），
-        # `_prepare_call` 会直接执行、不再二次送审（design §3.2.4）。随检查点持久化以便跨轮生效。
-        approved_hashes = set(state["approved_command_hashes"])
-        for review in actionable:
-            if review.review_outcome == "approved" and review.final_command_hash:
-                approved_hashes.add(review.final_command_hash)
-        state["approved_command_hashes"] = approved_hashes
+        state["approved_command_hashes"].update(
+            review.final_command_hash for review in actionable
+            if review.review_outcome == "approved" and review.final_command_hash
+        )
         if self._runtime_events is not None:
             await self._runtime_events.checkpoint(self._checkpoint(state))
 
-        planned = [
-            PlannedToolCall(r.command_id, r.tool_name or "execute", dict(r.frozen_args or {}))
-            for r in actionable
-        ]
-        executed: list[tuple[int, str, str, _CallOutcome]] = []
-        used = state["tool_calls_used"]
-        runnable: list[PlannedToolCall] = []
-        for call in planned:
-            if used >= state["policy"].max_tool_calls:
-                # 预算耗尽：按 TOOL_BUDGET_EXHAUSTED 收口，绝不放行执行。
-                out = self._exception_outcome(
-                    ToolCall(
-                        call_id=call.call_id,
-                        name=call.tool_name,
-                        model_name=call.tool_name,
-                        arguments=call.arguments,
-                    ),
-                    ToolError(TOOL_BUDGET_EXHAUSTED, TOOL_BUDGET_EXHAUSTED),
-                )
-                idx = self._upsert_tool_message(messages, call.call_id, out.content)
-                executed.append((idx, call.call_id, call.tool_name, out))
-                continue
-            runnable.append(call)
-            used += 1
-        state["tool_calls_used"] = used
-
-        if runnable:
-            batches = plan_tool_batches(
-                tuple(runnable),
-                registry=self._registry,
-                parallel_limit=self._parallel_limit,
+        state["pending_reviews"] = [review for review in pending if review.command_id not in acted_ids]
+        state["pending_tool_calls"] = [
+            ToolCall(
+                call_id=review.command_id,
+                name=review.tool_name or "execute",
+                model_name=review.tool_name or "execute",
+                arguments=dict(review.frozen_args or {}),
             )
-            for batch in batches:
-                outcomes = await self._run_batch(state, batch)
-                for planned_call, outcome in zip(batch.calls, outcomes, strict=True):
-                    idx = self._upsert_tool_message(
-                        messages, planned_call.call_id, outcome.content
-                    )
-                    executed.append(
-                        (idx, planned_call.call_id, planned_call.tool_name, outcome)
-                    )
-                    self._track_failure(state, planned_call.tool_name, outcome)
-
-        # 只保留未裁决项（已裁决项已 dispatched，不再挂起重复）。
-        state["pending_reviews"] = [r for r in state["pending_reviews"] if r.command_id not in acted_ids]
-
-        if executed:
-            results = [item[3].result for item in executed]
-            if self._round_results is not None:
-                replaced = await self._round_results_or_inline(tuple(results))
-                if replaced is not None:
-                    results = list(replaced)
-            for (index, call_id, name, outcome), result in zip(
-                executed, results, strict=True
-            ):
-                messages[index] = replace(messages[index], content=result.content)
-                completed = replace(
-                    completed_from_result(outcome.call, result, outcome.status),
-                    handler_entered=outcome.handler_entered,
-                    attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
-                    read_scope=(
-                        outcome.prepared.read_operation.scope
-                        if outcome.prepared and outcome.prepared.read_operation
-                        else None
-                    ),
-                )
-                await self._notify_tool_completed(
-                    state,
-                    call_id,
-                    name,
-                    completed.status,
-                    completed.content,
-                    completed.outcome,
-                    completed=completed,
-                )
-        return messages
+            for review in actionable
+        ]
+        return await self._execute_tools(state, replay=True)
 
     async def _finish_tool_round(
         self,
@@ -2059,7 +1950,9 @@ class AgentRunner:
         否则 checkpoint 的完整回合校验和后续历史重建都会看到孤儿声明。
         """
         # 收集本轮审核待确认命令，供回合末挂起与检查点（design §3.2.4）。
-        state["pending_reviews"] = [o.review for o in (r[3] for r in executed) if o.review is not None]
+        state["pending_reviews"].extend(
+            outcome.review for _, _, _, outcome in executed if outcome.review is not None
+        )
         results = [item[3].result for item in executed]
         if results and self._round_results is not None:
             replaced = await self._round_results_or_inline(tuple(results))
@@ -2382,16 +2275,27 @@ class AgentRunner:
         *,
         stream: bool = True,
     ) -> ModelResponse:
+        if has_images(request):
+            with image_call(
+                request.timeout_sec, lambda: self._ensure_runnable(state), state["cancel_event"]
+            ) as call:
+                return await self._retry_model(state, request, stream, call.deadline)
+        return await self._retry_model(state, request, stream, None)
+
+    async def _retry_model(
+        self, state: AgentRunState, request: ModelRequest, stream: bool, deadline: float | None
+    ) -> ModelResponse:
         attempts = 0
         while True:
             self._ensure_runnable(state)
             try:
                 return await self._invoke_model(state, request, stream=stream)
-            except ModelRateLimitedError as exc:
-                await self._cancel_aware_sleep(state, self._retry_delay(state, attempts, exc.retry_after))
-                attempts += 1
-            except ModelUnavailableError:
-                await self._cancel_aware_sleep(state, self._retry_delay(state, attempts, None))
+            except (ModelRateLimitedError, ModelUnavailableError) as exc:
+                retry_after = exc.retry_after if isinstance(exc, ModelRateLimitedError) else None
+                delay = self._retry_delay(state, attempts, retry_after)
+                if deadline is not None and asyncio.get_running_loop().time() + delay >= deadline:
+                    raise RunnerModelError("model request timed out") from exc
+                await self._cancel_aware_sleep(state, delay)
                 attempts += 1
             except ModelRequestError as exc:
                 raise RunnerModelError(f"model request rejected: {exc}") from exc
@@ -2404,6 +2308,7 @@ class AgentRunner:
         if started is not None:
             await started()
         try:
+            self._ensure_runnable(state)
             streamer = getattr(self._provider, "stream", None)
             on_delta = state["on_delta"]
             if stream and on_delta is not None and streamer is not None:

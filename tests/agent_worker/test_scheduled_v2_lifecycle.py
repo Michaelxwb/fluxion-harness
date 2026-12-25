@@ -35,6 +35,7 @@ from muad_agent_worker.main import app
 from muad_agent_worker.scheduler.client import ScheduleMaterialsError
 from muad_contracts import ScheduleMode
 
+from agent_worker import test_scheduled_v2_fire as fire_cases
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import fetch_events, internal_service_headers, persist_task
 from agent_worker.test_scheduled_v2_confirm import confirm as confirm_draft
@@ -429,6 +430,49 @@ async def test_resume_from_needs_attention_clears_attention(
     schedule = await read_schedule(tenant, seeded.schedule_id)
     assert schedule.status == "ACTIVE"
     assert schedule.attention_reason is None and schedule.attention_since is None
+
+
+async def test_resume_rechecks_owner_and_preserves_failed_slot(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    seeded = await fire_cases.seed(tenant, owner=OWNER, mode="AGENTIC", next_fire_at=fire_cases.SLOT)
+    materials = make_materials(mode=ScheduleMode.AGENTIC)
+    marker = uuid.uuid4().hex
+    materials.model.params["api_key"] = marker
+    loop = fire_cases.loop_for(tenant, fire_cases.MaterialsClient(materials))
+    assert await loop.run_once(now=fire_cases.SLOT) is None
+    [failed] = await fire_cases.fires(tenant, seeded.schedule_id)
+    assert failed.status == "FAILED_ADMISSION" and failed.admission_error_code == "SCHEMA_INCOMPATIBLE"
+    assert failed.execution_id is None and not await fire_cases.executions(tenant, seeded.schedule_id)
+    resolver = FakeMaterialsClient(materials)
+    use_materials(resolver)
+    try:
+        denied = await action(client, tenant, seeded.schedule_id, "resume")
+        assert denied.status_code == 422 and marker not in denied.text
+        assert denied.json()["data"] == {
+            "admission_code": "SCHEMA_INCOMPATIBLE", "permanent": True,
+            "repair": "UPDATE_SCHEDULE_DEPENDENCY",
+        }
+        assert (await read_schedule(tenant, seeded.schedule_id)).status == "NEEDS_ATTENTION"
+        del materials.model.params["api_key"]
+        contract = materials.skills[0].frontmatter["invocation_contract"]
+        contract["schema"]["properties"]["api_key"] = {"type": "string"}
+        resumed = await action(client, tenant, seeded.schedule_id, "resume")
+    finally:
+        clear_materials()
+    assert resumed.status_code == 200 and len(resolver.calls) == 2
+    schedule = await read_schedule(tenant, seeded.schedule_id)
+    assert schedule.status == "ACTIVE" and schedule.config_version == 1
+    assert schedule.current_revision_id == seeded.revision_id and schedule.attention_reason is None
+    assert schedule.next_fire_at and schedule.next_fire_at > datetime.now(UTC)
+    assert not await fire_cases.executions(tenant, seeded.schedule_id)
+    assert await loop.run_once(now=schedule.next_fire_at) is not None
+    assert await loop.run_once(now=schedule.next_fire_at) is None
+    previous, current = await fire_cases.fires(tenant, seeded.schedule_id)
+    assert previous.id == failed.id and previous.admission_error_code == failed.admission_error_code
+    [execution] = await fire_cases.executions(tenant, seeded.schedule_id)
+    assert execution.id == current.execution_id and execution.scheduled_at == schedule.next_fire_at
+    assert execution.parent_id is None and execution.schedule_revision_id == seeded.revision_id
 
 
 async def test_resume_keeps_paused_when_admission_fails(

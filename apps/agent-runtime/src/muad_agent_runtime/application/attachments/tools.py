@@ -14,7 +14,7 @@ import asyncio
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Literal
 
 import sqlalchemy as sa
@@ -56,8 +56,9 @@ from muad_agent_tools.shared.attachments import (
     TextCursor,
     decode_cursor,
     encode_cursor,
-    is_plain_text_media_type,
+    load_attachment_bytes,
     read_text_segment,
+    resolve_file_attachment,
     validate_text_window,
 )
 from muad_artifact_store import NfsArtifactStore
@@ -289,7 +290,7 @@ def _task_id_argument(value: object) -> uuid.UUID:
 _PROTECTED_WORKSPACE_ENTRIES = frozenset((*WORKSPACE_DRAFT_ENTRIES, ".draft-activity"))
 
 
-def _reject_protected_workspace_entry(relative: PurePosixPath) -> None:
+def _reject_protected_workspace_entry(relative: PurePath) -> None:
     if relative.parts and relative.parts[0] in _PROTECTED_WORKSPACE_ENTRIES:
         raise AttachmentToolError(
             ATTACHMENT_PATH_INVALID,
@@ -387,77 +388,13 @@ class AttachmentToolSet:
         cursor: TextCursor | None,
     ) -> ResolvedAttachment:
         row = await self._load(artifact_id)
-        kind = (row.metadata_json or {}).get("kind")
-        raw_name = (row.metadata_json or {}).get("filename")
-        filename = raw_name if isinstance(raw_name, str) and raw_name else ""
-        if is_plain_text_media_type(row.media_type):
-            if limit < 1 or limit > MAX_TEXT_CHARS or offset < 0:
-                return ResolvedAttachment(
-                    artifact_id=str(row.id),
-                    media_type=row.media_type,
-                    filename=filename,
-                    data=b"",
-                    kind=kind if isinstance(kind, str) else None,
-                )
-            if row.size > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    f"{filename or '(未命名)'}：附件超过可读取上限（{MAX_READ_BYTES} 字节）",
-                )
-            try:
-                path = NfsArtifactStore(self._artifact_root).resolve(row.storage_key)
-                data, total, next_cursor = await asyncio.to_thread(
-                    read_text_segment, path, offset, limit, cursor
-                )
-            except (OSError, ValueError) as exc:
-                raise AttachmentToolError(
-                    ATTACHMENT_NOT_FOUND, f"{filename or '(未命名)'}：附件内容不可读"
-                ) from exc
-            return ResolvedAttachment(
-                artifact_id=str(row.id),
-                media_type=row.media_type,
-                filename=filename,
-                data=data,
-                total_chars=total,
-                next_cursor=next_cursor,
-                kind=kind if isinstance(kind, str) else None,
-            )
-        is_image = kind == "IMAGE" or row.media_type.startswith("image/")
-        if is_image:
-            # Image guidance (read_attachment) never needs bytes; view_image resolves
-            # explicitly and calls this loader.
-            async def load_image() -> bytes:
-                if row.size > MAX_READ_BYTES:
-                    raise AttachmentToolError(
-                        ATTACHMENT_TOO_LARGE,
-                        f"附件超过可读取上限（{MAX_READ_BYTES} 字节）",
-                    )
-                return await asyncio.to_thread(self._read_bytes, row)
-
-            return ResolvedAttachment(
-                artifact_id=str(row.id),
-                media_type=row.media_type,
-                filename=filename,
-                data=b"",
-                kind=kind if isinstance(kind, str) else None,
-                load_data=load_image,
-            )
-
-        async def load_document() -> bytes:
-            if row.size > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    f"附件超过可读取上限（{MAX_READ_BYTES} 字节）",
-                )
-            return await asyncio.to_thread(self._read_bytes, row)
-
-        return ResolvedAttachment(
-            artifact_id=str(row.id),
-            media_type=row.media_type,
-            filename=filename,
-            data=b"",
-            kind=kind if isinstance(kind, str) else None,
-            load_data=load_document,
+        metadata = row.metadata_json or {}
+        name = metadata.get("filename")
+        key = row.storage_key
+        return await resolve_file_attachment(
+            artifact_id=str(row.id), media_type=row.media_type,
+            filename=name if isinstance(name, str) else "", kind=metadata.get("kind"), size=row.size,
+            resolve_path=lambda: self._attachment_path(key), offset=offset, limit=limit, cursor=cursor,
         )
 
     def register(self, registry: ToolRegistry) -> None:
@@ -789,17 +726,10 @@ class AttachmentToolSet:
 
     async def _extract(self, row: Artifact) -> str:
         filename = _filename(row)
-        cached = self._extractor.cached(row.id)
-        if cached is not None:
-            return cached
+        key = row.storage_key
 
         async def load() -> bytes:
-            if row.size > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    f"附件超过可读取上限（{MAX_READ_BYTES} 字节）",
-                )
-            return await asyncio.to_thread(self._read_bytes, row)
+            return await load_attachment_bytes(lambda: self._attachment_path(key), row.size)
 
         try:
             return await self._extractor.extract(str(row.id), load, row.media_type)
@@ -1343,14 +1273,8 @@ class AttachmentToolSet:
             raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
         return row
 
-    def _read_bytes(self, row: Artifact) -> bytes:
-        if row.size > MAX_READ_BYTES:
-            raise AttachmentToolError(ATTACHMENT_TOO_LARGE, f"附件超过可读取上限（{MAX_READ_BYTES} 字节）")
-        try:
-            path = NfsArtifactStore(self._artifact_root).resolve(row.storage_key)
-            return path.read_bytes()
-        except (OSError, ValueError) as exc:
-            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容不可读") from exc
+    def _attachment_path(self, key: str) -> Path:
+        return NfsArtifactStore(self._artifact_root).resolve(key)
 
 
 def _cursor_arg(arguments: Mapping[str, Any]) -> TextCursor | None:

@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import Awaitable, Callable, Hashable, Iterable
 from dataclasses import dataclass
-from typing import Protocol
+from uuid import UUID
 
 from muad_logging import get_logger
 
 logger = get_logger(__name__)
+
 
 @dataclass(slots=True)
 class TickEntry[T]:
@@ -170,15 +171,39 @@ class TickBatcher[T]:
             pass
 
 
-__all__ = ["TickBatcher", "TickEntry", "TickCallback"]
+async def probe_cancel_hints[S](
+    targets: Iterable[tuple[S, UUID]],
+    read_many: Callable[[S, list[UUID]], Awaitable[set[UUID]]],
+    *, timeout: float, failure_log: str,
+) -> tuple[set[UUID], int, bool]:
+    """One bounded read per distinct store. An unavailable store leaves PG authoritative."""
+    groups: dict[int, tuple[S, list[UUID]]] = {}
+    for store, key in targets:
+        group = id(store)
+        if group not in groups:
+            groups[group] = (store, [])
+        groups[group][1].append(key)
+    hits: set[UUID] = set()
+    operations = 0
+    for store, keys in groups.values():
+        try:
+            async with asyncio.timeout(timeout):
+                hits.update(await read_many(store, keys))
+            operations += 1
+        except Exception as exc:
+            logger.warning(failure_log, extra={"error_type": type(exc).__name__, "batch": len(keys)})
+    return hits, operations, operations != len(groups)
 
 
-class Renewal[T](Protocol):
+@dataclass(slots=True)
+class Renewal[I, T]:
+    identity: I
+    lease_sec: float
     future: asyncio.Future[T]
-    deadline: float | None
+    deadline: float | None = None
 
 
-def pending_renewal[T](request: Renewal[T]) -> bool:
+def pending_renewal[I, T](request: Renewal[I, T]) -> bool:
     if request.future.done():
         return False
     if request.deadline is not None and request.deadline <= asyncio.get_running_loop().time():
@@ -187,9 +212,9 @@ def pending_renewal[T](request: Renewal[T]) -> bool:
     return True
 
 
-async def drain_renewals[R: Renewal](
-    queue: list[R], size: int, budget: float,
-    process: Callable[[list[R]], Awaitable[None]], wake: Callable[[], None],
+async def drain_renewals[I, T](
+    queue: list[Renewal[I, T]], size: int, budget: float,
+    process: Callable[[list[Renewal[I, T]]], Awaitable[None]], wake: Callable[[], None],
 ) -> None:
     pending = [item for item in queue if pending_renewal(item)]
     queue.clear()
@@ -217,18 +242,18 @@ async def drain_renewals[R: Renewal](
 
 
 @dataclass(slots=True)
-class RenewalBatch[R: Renewal, K: Hashable, T]:
-    key: Callable[[R], K]
-    batch: Callable[[list[R]], Awaitable[dict[K, T]]]
-    single: Callable[[R], Awaitable[T]]
+class RenewalBatch[I, K: Hashable, T]:
+    key: Callable[[Renewal[I, T]], K]
+    batch: Callable[[list[Renewal[I, T]]], Awaitable[dict[K, T]]]
+    single: Callable[[Renewal[I, T]], Awaitable[T]]
     missing: T
     budget: float
     query_timeout: float
     reserve: float
     concurrency: int
 
-    async def run(self, chunk: list[R], queue: list[R]) -> tuple[int, int, bool]:
-        groups: dict[K, list[R]] = {}
+    async def run(self, chunk: list[Renewal[I, T]], queue: list[Renewal[I, T]]) -> tuple[int, int, bool]:
+        groups: dict[K, list[Renewal[I, T]]] = {}
         for item in chunk:
             if pending_renewal(item):
                 groups.setdefault(self.key(item), []).append(item)
@@ -252,7 +277,7 @@ class RenewalBatch[R: Renewal, K: Hashable, T]:
         return 1, len(groups), True
 
     async def _fallback(
-        self, groups: list[list[R]], queue: list[R], end: float,
+        self, groups: list[list[Renewal[I, T]]], queue: list[Renewal[I, T]], end: float,
     ) -> tuple[int, int, bool]:
         loop = asyncio.get_running_loop()
         waiting = iter(groups)
@@ -289,3 +314,9 @@ class RenewalBatch[R: Renewal, K: Hashable, T]:
                 tasks.create_task(worker())
         queue[:0] = [item for group in waiting for item in group if pending_renewal(item)]
         return 1 + attempts, len(groups), not failed
+
+
+__all__ = [
+    "Renewal", "RenewalBatch", "TickBatcher", "TickEntry", "TickCallback",
+    "drain_renewals", "probe_cancel_hints",
+]

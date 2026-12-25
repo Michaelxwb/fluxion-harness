@@ -8,6 +8,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -130,7 +131,11 @@ async def _redis_fields(tenant_id: str, key: str) -> dict[str, str]:
         await client.aclose()
 
 
-async def test_worker_task_path_reserves_renews_and_settles_completion_evidence() -> None:
+@pytest.mark.parametrize("with_image", [False, True])
+async def test_worker_task_path_reserves_renews_and_settles_completion_evidence(
+    request: pytest.FixtureRequest, with_image: bool,
+) -> None:
+    assert request.node.get_closest_marker("own_datastore") is None
     tenant_id = f"taskrenew-{uuid.uuid4().hex[:14]}"
     model_id = await seed_model(tenant_id)
     seed = await seed_member(tenant_id, model_id, max_inflight=2)
@@ -139,56 +144,59 @@ async def test_worker_task_path_reserves_renews_and_settles_completion_evidence(
     await ready_control(tenant_id)
     reset_settings_cache()
 
+    from agent_runtime.test_model_images import _part
+
+    message = ModelMessage(ModelRole.USER, ("hello", _part(64, 8688)) if with_image else "hello")
     async with _serve(runtime_app) as url:
         client = TaskCapacityClient(url, service_token=TEST_INTERNAL_SERVICE_TOKEN)
-        renew_calls = {"count": 0}
-        original_renew = client.renew
-
-        async def counted_renew(**kwargs):
-            renew_calls["count"] += 1
-            return await original_renew(**kwargs)
-
-        client.renew = counted_renew  # type: ignore[method-assign]
-        async with httpx.AsyncClient() as http_client:
-            inner = _SlowProvider(0.22)
-            pool = CapacityModelPool(
-                capacity=client,
-                credentials=_Credentials(seed),  # type: ignore[arg-type]
-                tenant_id=tenant_id,
-                actor_user_id=actor,
-                execution_id=execution_id,
-                deadline_at=future(120),
-                http_client=http_client,
-                renew_interval_sec=0.03,
-                provider_factory=lambda **kwargs: inner,  # type: ignore[arg-type,return-value]
-            )
-            target = ModelTarget(
-                model_id=seed.model_id,
-                model_name="gpt-4o-mini",
-                protocol="OPENAI",
-                params={},
-                members=(FrozenMember(seed.deployment_id, seed.credential_id, 1),),
-            )
-            provider = await pool.provider(target)
-            request = ModelRequest(
-                model_id="gpt-4o-mini",
-                messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
-                max_tokens=32,
-            )
-            response = await provider.complete(request)
-            assert response.content == "done"
-            assert inner.calls == 1
-            assert renew_calls["count"] >= 1
-        await client.aclose()
+        renew = AsyncMock(wraps=client.renew)
+        client.renew = renew
+        try:
+            await _drive_renewal(client, seed, tenant_id, actor, execution_id, message)
+            assert renew.await_count >= 1
+        finally:
+            await client.aclose()
 
     async with get_session_factory()() as session:
-        rows = (await session.scalars(sa.select(ModelCallEvidence))).all()
+        query = sa.select(ModelCallEvidence).where(ModelCallEvidence.tenant_id == tenant_id)
+        rows = (await session.scalars(query)).all()
     assert len(rows) == 1
     assert rows[0].owner_type == "TASK" and rows[0].task_actor_user_id == actor
     assert rows[0].state == "SETTLED" and rows[0].outcome == "SUCCEEDED"
     assert (rows[0].input_tokens, rows[0].output_tokens) == (11, 4)
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
     assert int(fields["inflight"]) == 0 and int(fields["tokens"]) == 15
+
+
+async def _drive_renewal(
+    client: TaskCapacityClient, seed: MemberSeed, tenant_id: str, actor: uuid.UUID,
+    execution_id: uuid.UUID, message: ModelMessage,
+) -> None:
+    async with httpx.AsyncClient() as http_client:
+        inner = _SlowProvider(0.22)
+        pool = CapacityModelPool(
+            capacity=client,
+            credentials=_Credentials(seed),  # type: ignore[arg-type]
+            tenant_id=tenant_id,
+            actor_user_id=actor,
+            execution_id=execution_id,
+            deadline_at=future(120),
+            http_client=http_client,
+            renew_interval_sec=0.03,
+            provider_factory=lambda **kwargs: inner,  # type: ignore[arg-type,return-value]
+        )
+        target = ModelTarget(
+            model_id=seed.model_id,
+            model_name="gpt-4o-mini",
+            protocol="OPENAI",
+            params={},
+            members=(FrozenMember(seed.deployment_id, seed.credential_id, 1),),
+        )
+        provider = await pool.provider(target)
+        request = ModelRequest(model_id=target.model_name, messages=(message,), max_tokens=32)
+        response = await provider.complete(request)
+        assert response.content == "done"
+        assert inner.calls == 1
 
 
 class _ExpiringPool:

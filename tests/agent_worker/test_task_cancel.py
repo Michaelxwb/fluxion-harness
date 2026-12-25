@@ -246,12 +246,21 @@ async def test_e06_cancel_lifecycle_across_states(
 class _MemoryHints:
     def __init__(self) -> None:
         self.marked: set[uuid.UUID] = set()
+        self.hit_at: float | None = None
 
     async def mark(self, task_id: uuid.UUID) -> None:
         self.marked.add(task_id)
 
     async def is_marked(self, task_id: uuid.UUID) -> bool:
         return task_id in self.marked
+
+    async def is_marked_many(self, task_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+        hits = self.marked.intersection(task_ids)
+        if hits and self.hit_at is None:
+            # Return just after the previous per-task poll would have gone back to sleep.
+            await asyncio.sleep(0.05)
+            self.hit_at = asyncio.get_running_loop().time()
+        return hits
 
     async def aclose(self) -> None:
         return None
@@ -284,6 +293,8 @@ async def test_cancel_hint_stops_running_worker_before_next_heartbeat(
     assert task.id in hints.marked
 
     await asyncio.wait_for(running, timeout=5)
+    assert hints.hit_at is not None
+    assert asyncio.get_running_loop().time() - hints.hit_at < 0.5
     assert (await _row(tenant, task.id))["status"] == "CANCELLED"
     assert executor.finished is False
 

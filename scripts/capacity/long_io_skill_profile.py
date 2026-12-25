@@ -32,13 +32,19 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import yaml
+
+if TYPE_CHECKING:
+    from scripts.capacity.diag import Sample
+    from tests.acceptance.capacity.delivery_harness import ChatSession, SeededDelivery
+    from tests.acceptance.capacity.stack import CapacityStack
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -140,37 +146,35 @@ def _positive_number(value: object, name: str) -> float:
     return float(value)
 
 
-def parse_profile(document: object) -> LongIoProfile:
-    if not isinstance(document, Mapping):
-        raise ProfileError("profile must be a mapping")
-    unknown = set(document) - PROFILE_KEYS
+def _profile_section(raw: object, name: str, allowed: set[str]) -> Mapping[str, object]:
+    if not isinstance(raw, Mapping):
+        raise ProfileError(f"{name} must be a mapping")
+    unknown = set(raw) - allowed
+    missing = allowed - set(raw)
     if unknown:
-        raise ProfileError(f"unknown profile field(s): {', '.join(sorted(unknown))}")
-    missing = PROFILE_KEYS - set(document)
+        raise ProfileError(f"unknown {name} field(s): {', '.join(sorted(map(str, unknown)))}")
     if missing:
-        raise ProfileError(f"missing profile field(s): {', '.join(sorted(missing))}")
+        raise ProfileError(f"missing {name} field(s): {', '.join(sorted(missing))}")
+    return raw
+
+
+def _ladder(raw: object) -> tuple[int, ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ProfileError("ladder must be a non-empty sequence of positive integers")
+    steps = tuple(_positive_int(item, "ladder[]") for item in raw)
+    if not steps or any(right <= left for left, right in zip(steps, steps[1:], strict=False)):
+        raise ProfileError("ladder must be non-empty and strictly increasing")
+    return steps
+
+
+def parse_profile(document: object) -> LongIoProfile:
+    document = _profile_section(document, "profile", PROFILE_KEYS)
     name = document["name"]
     if not isinstance(name, str) or not name.strip() or len(name) > 128:
         raise ProfileError("name must be a non-empty string of at most 128 characters")
-    ladder_raw = document["ladder"]
-    if not isinstance(ladder_raw, Sequence) or isinstance(ladder_raw, (str, bytes)):
-        raise ProfileError("ladder must be a non-empty sequence of positive integers")
-    ladder = tuple(_positive_int(item, "ladder[]") for item in ladder_raw)
-    if not ladder or any(right <= left for left, right in zip(ladder, ladder[1:], strict=False)):
-        raise ProfileError("ladder must be non-empty and strictly increasing")
-    skill_raw = document["skill"]
-    chat_raw = document["chat"]
-    if not isinstance(skill_raw, Mapping):
-        raise ProfileError("skill must be a mapping")
-    if not isinstance(chat_raw, Mapping):
-        raise ProfileError("chat must be a mapping")
-    for section, allowed, raw in (("skill", SKILL_KEYS, skill_raw), ("chat", CHAT_KEYS, chat_raw)):
-        unknown = set(raw) - allowed
-        missing = allowed - set(raw)
-        if unknown:
-            raise ProfileError(f"unknown {section} field(s): {', '.join(sorted(unknown))}")
-        if missing:
-            raise ProfileError(f"missing {section} field(s): {', '.join(sorted(missing))}")
+    ladder = _ladder(document["ladder"])
+    skill_raw = _profile_section(document["skill"], "skill", SKILL_KEYS)
+    chat_raw = _profile_section(document["chat"], "chat", CHAT_KEYS)
     deltas_raw = chat_raw["deltas"]
     if type(deltas_raw) is not int or deltas_raw < 1 or deltas_raw > 64:
         raise ProfileError("chat.deltas must be an integer in 1..64")
@@ -361,7 +365,7 @@ def _sample_key(sample: Any) -> tuple[str, tuple[tuple[str, str], ...]]:
     return sample.name, tuple(sorted(sample.labels.items()))
 
 
-def _scrape_unit_samples(stack: Any) -> dict[str, tuple[Any, ...]]:
+def _scrape_unit_samples(stack: CapacityStack) -> dict[str, tuple[Sample, ...]]:
     snapshots: dict[str, tuple[Any, ...]] = {}
     with httpx.Client(timeout=10.0, trust_env=False) as client:
         for unit in ("agent-runtime", "agent-worker", "console-platform", "im-gateway"):
@@ -485,35 +489,14 @@ def audit_metric_labels(samples: Sequence[Any]) -> dict[str, Any]:
     }
 
 
-def _process_snapshot(parent_pid: int) -> dict[str, Any]:
-    output = subprocess.check_output(
-        ["ps", "-eo", "pid=,ppid=,pcpu=,rss=,command="], text=True
-    )
-    rows: list[tuple[int, int, float, int, str]] = []
+def _process_snapshot(unit_by_pid: Mapping[int, str]) -> dict[str, Any]:
+    output = subprocess.check_output(["ps", "-eo", "pid=,ppid=,pcpu=,rss="], text=True)
+    by_pid: dict[int, tuple[int, float, int]] = {}
     for line in output.splitlines():
-        parts = line.strip().split(None, 4)
-        if len(parts) < 5:
+        parts = line.split()
+        if len(parts) != 4:
             continue
-        try:
-            pid, ppid = int(parts[0]), int(parts[1])
-            cpu, rss_kib = float(parts[2]), int(parts[3])
-        except ValueError:
-            continue
-        rows.append((pid, ppid, cpu, rss_kib, parts[4]))
-    by_pid = {pid: (ppid, cpu, rss_kib, cmd) for pid, ppid, cpu, rss_kib, cmd in rows}
-    unit_by_pid: dict[int, str] = {}
-    modules = (
-        ("muad_agent_runtime", "agent-runtime"),
-        ("muad_agent_worker", "agent-worker"),
-        ("muad_console_platform", "console-platform"),
-        ("muad_im_gateway", "im-gateway"),
-    )
-    for pid, (_, _, _, cmd) in by_pid.items():
-        if " -m uvicorn " in cmd:
-            for module, unit in modules:
-                if module in cmd:
-                    unit_by_pid[pid] = unit
-                    break
+        by_pid[int(parts[0])] = (int(parts[1]), float(parts[2]), int(parts[3]))
 
     def root_unit(pid: int) -> str | None:
         seen: set[int] = set()
@@ -529,19 +512,16 @@ def _process_snapshot(parent_pid: int) -> dict[str, Any]:
         lambda: {"cpu_percent": 0.0, "rss_bytes": 0.0, "process_count": 0.0}
     )
     skill_children = 0
-    for pid, (ppid, cpu, rss_kib, _cmd) in by_pid.items():
-        unit = unit_by_pid.get(pid) or root_unit(pid)
+    for pid, (_, cpu, rss_kib) in by_pid.items():
+        unit = root_unit(pid)
         if unit is None:
             continue
         units[unit]["cpu_percent"] += cpu
         units[unit]["rss_bytes"] += rss_kib * 1024.0
         units[unit]["process_count"] += 1
-        if pid not in unit_by_pid and ppid in by_pid and root_unit(ppid) in {
-            "agent-runtime",
-            "agent-worker",
-        }:
+        if pid not in unit_by_pid and unit in {"agent-runtime", "agent-worker"}:
             skill_children += 1
-    parent = by_pid.get(parent_pid)
+    parent = by_pid.get(os.getpid())
     return {
         "units": {name: dict(values) for name, values in sorted(units.items())},
         "skill_children": skill_children,
@@ -646,35 +626,22 @@ def _dependency_record() -> dict[str, Any]:
     }
 
 
-def _skill_phase_metrics(database_url: str, run_ids: Sequence[str]) -> dict[str, Any]:
-    if not run_ids:
+def _skill_phase_metrics(
+    rows: Sequence[Mapping[str, Any]], skill_run_ids: set[str],
+) -> dict[str, Any]:
+    if not skill_run_ids:
         return {}
-    from tests.acceptance.capacity.delivery_harness import db_rows
-
-    rows = db_rows(
-        database_url,
-        "SELECT run_id, event_type, EXTRACT(EPOCH FROM create_time) * 1000 AS ts_ms"
-        " FROM runtime.canonical_event WHERE run_id = ANY($1::uuid[])"
-        " AND event_type = ANY($2::text[]) ORDER BY run_id, seq",
-        [uuid.UUID(rid) for rid in run_ids],
-        [
-            "ASSISTANT_TURN",
-            "TOOL_CALL_STARTED",
-            "RUN_WAITING_TOOL",
-            "TOOL_CALL",
-            "RUN_COMPLETED",
-            "RUN_FAILED",
-        ],
-    )
-    timeline: dict[str, dict[str, float]] = defaultdict(dict)
-    for row in rows:
-        timeline[str(row["run_id"])].setdefault(str(row["event_type"]), float(row["ts_ms"]))
     startups: list[float] = []
     grace: list[float] = []
     waits: list[float] = []
     execs: list[float] = []
     finalizes: list[float] = []
-    for events in timeline.values():
+    for row in rows:
+        if str(row["id"]) not in skill_run_ids:
+            continue
+        events: dict[str, float] = {}
+        for name, timestamp in zip(row["phases"] or (), row["times_ms"] or (), strict=True):
+            events.setdefault(name, timestamp)
         turn = events.get("ASSISTANT_TURN")
         started = events.get("TOOL_CALL_STARTED")
         waiting = events.get("RUN_WAITING_TOOL")
@@ -707,6 +674,8 @@ def _redis_command_total(redis_url: str) -> int:
         stats = client.info("commandstats")
     finally:
         client.close()
+    if not isinstance(stats, Mapping):
+        raise ProfileError("Redis commandstats response must be a mapping")
     total = 0
     for value in stats.values():
         if isinstance(value, Mapping):
@@ -714,7 +683,7 @@ def _redis_command_total(redis_url: str) -> int:
     return total
 
 
-def _chat_client(base_url: str, session: Any) -> httpx.Client:
+def _chat_client(base_url: str, session: ChatSession) -> httpx.Client:
     return httpx.Client(
         base_url=base_url,
         timeout=20.0,
@@ -724,7 +693,7 @@ def _chat_client(base_url: str, session: Any) -> httpx.Client:
     )
 
 
-def _create_conversation(base_url: str, session: Any, entry_id: uuid.UUID) -> str:
+def _create_conversation(base_url: str, session: ChatSession, entry_id: uuid.UUID) -> str:
     with _chat_client(base_url, session) as client:
         response = client.post(
             f"/api/v1/webchat/entries/{entry_id}/conversations",
@@ -735,10 +704,42 @@ def _create_conversation(base_url: str, session: Any, entry_id: uuid.UUID) -> st
     return str(response.json()["data"]["conversation_id"])
 
 
+def _read_turn_events(
+    stream: httpx.Response, result: dict[str, Any], started: float,
+) -> None:
+    if stream.status_code != 200:
+        result["error"] = f"stream HTTP {stream.status_code}"
+        return
+    event_type = ""
+    for line in stream.iter_lines():
+        if line.startswith("event:"):
+            event_type = line.split(":", 1)[1].strip()
+            continue
+        if not line.startswith("data:"):
+            continue
+        payload = json.loads(line.split(":", 1)[1].strip())
+        if event_type == "message.delta":
+            result["deltas"] += 1
+            if result["first_delta_ms"] is None:
+                result["first_delta_ms"] = (time.perf_counter() - started) * 1000.0
+        if event_type == "run.error":
+            result["error"] = "run.error"
+            return
+        if event_type in _TERMINAL_EVENTS:
+            result["terminal"] = str(
+                (payload.get("data") or {}).get("status") or event_type
+            )
+            break
+    if result["terminal"] != "COMPLETED":
+        result["error"] = "early_eof" if result["terminal"] is None else "terminal_failure"
+        return
+    result["final_ms"] = (time.perf_counter() - started) * 1000.0
+
+
 def _run_chat_turn(
     *,
     base_url: str,
-    session: Any,
+    session: ChatSession,
     entry_id: uuid.UUID,
     conversation_id: str,
     text: str,
@@ -768,48 +769,19 @@ def _run_chat_turn(
                 },
                 headers={"Idempotency-Key": f"{conversation_id}:{uuid.uuid4().hex}"},
             )
-        result["admission_ms"] = (time.perf_counter() - started) * 1000.0
-        if response.status_code != 202:
-            result["error"] = f"admission HTTP {response.status_code}"
-            return result
-        run_id = str(response.json()["data"]["run_id"])
-        result["run_id"] = run_id
-        with _chat_client(base_url, session) as client:
+            result["admission_ms"] = (time.perf_counter() - started) * 1000.0
+            if response.status_code != 202:
+                result["error"] = f"admission HTTP {response.status_code}"
+                return result
+            run_id = str(response.json()["data"]["run_id"])
+            result["run_id"] = run_id
             with client.stream(
                 "GET",
                 f"/api/v1/webchat/runs/{run_id}/events",
                 params={"after_seq": 0},
-                timeout=httpx.Timeout(
-                    connect=10.0, read=timeout_sec, write=10.0, pool=10.0
-                ),
+                timeout=httpx.Timeout(10.0, read=timeout_sec),
             ) as stream:
-                if stream.status_code != 200:
-                    result["error"] = f"stream HTTP {stream.status_code}"
-                    return result
-                event_type = ""
-                for line in stream.iter_lines():
-                    if line.startswith("event:"):
-                        event_type = line.split(":", 1)[1].strip()
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    payload = json.loads(line.split(":", 1)[1].strip())
-                    if event_type == "message.delta":
-                        result["deltas"] += 1
-                        if result["first_delta_ms"] is None:
-                            result["first_delta_ms"] = (time.perf_counter() - started) * 1000.0
-                    if event_type == "run.error":
-                        result["error"] = "run.error"
-                        return result
-                    if event_type in _TERMINAL_EVENTS:
-                        result["terminal"] = str(
-                            (payload.get("data") or {}).get("status") or event_type
-                        )
-                        break
-        if result["terminal"] != "COMPLETED":
-            result["error"] = "early_eof" if result["terminal"] is None else "terminal_failure"
-            return result
-        result["final_ms"] = (time.perf_counter() - started) * 1000.0
+                _read_turn_events(stream, result, started)
     except Exception as exc:  # noqa: BLE001 - recorded per-run failure in report
         result["error"] = type(exc).__name__
     return result
@@ -851,7 +823,8 @@ def _run_evidence(database_url: str, tenant: str, ids: list[uuid.UUID]) -> list[
     from tests.acceptance.capacity.delivery_harness import db_rows
 
     return db_rows(database_url, """
-        SELECT r.id, r.status, r.error_code, e.calls, e.succeeded, e.tool_error, e.waited, a.output_bytes
+        SELECT r.id, r.status, r.error_code, e.calls, e.succeeded, e.tool_error, e.waited,
+               e.phases, e.times_ms, a.output_bytes
         FROM runtime.run_record r
         LEFT JOIN LATERAL (
             SELECT count(*) FILTER (WHERE event_type='TOOL_CALL') AS calls,
@@ -861,10 +834,13 @@ def _run_evidence(database_url: str, tenant: str, ids: list[uuid.UUID]) -> list[
                    max(payload_json #>> '{outcome,error_code}')
                      FILTER (WHERE event_type='TOOL_CALL') AS tool_error,
                    max(seq) FILTER (WHERE event_type='RUN_WAITING_TOOL')
-                     < min(seq) FILTER (WHERE event_type='TOOL_CALL') AS waited
+                     < min(seq) FILTER (WHERE event_type='TOOL_CALL') AS waited,
+                   array_agg(event_type ORDER BY seq) AS phases,
+                   array_agg(EXTRACT(EPOCH FROM create_time)::float8 * 1000 ORDER BY seq) AS times_ms
             FROM runtime.canonical_event
             WHERE tenant_id=$1 AND run_id=r.id AND NOT is_deleted
-              AND event_type IN ('TOOL_CALL','RUN_WAITING_TOOL')
+              AND event_type IN ('ASSISTANT_TURN','TOOL_CALL_STARTED','RUN_WAITING_TOOL',
+                                 'TOOL_CALL','RUN_COMPLETED','RUN_FAILED')
         ) e ON true
         LEFT JOIN LATERAL (
             SELECT sum(size)::bigint AS output_bytes FROM runtime.artifact
@@ -905,18 +881,9 @@ def _verify_runs(
             item["error"] = "wait_missing"
 
 
-def _run_step(
-    *,
-    stack: Any,
-    profile: LongIoProfile,
-    step_n: int,
-    skill_users: Sequence[tuple[Any, uuid.UUID, uuid.UUID]],
-    chat_users: Sequence[tuple[Any, uuid.UUID, uuid.UUID]],
-    skill_key: str,
-    probe_url: str,
-    data_server: _DataServer,
-    data_port: int,
-) -> dict[str, Any]:
+def _configure_probes(
+    probe_url: str, profile: LongIoProfile, skill_key: str, data_port: int,
+) -> None:
     from tests.acceptance.capacity.delivery_harness import (
         PROBE_API_KEY,
         set_probe_behavior,
@@ -957,133 +924,96 @@ def _run_step(
         },
         api_key=PROBE_API_KEY,
     )
-    before_metrics = _scrape_unit_samples(stack)
-    redis_before = _redis_command_total(stack.redis_url)
-    data_before = data_server.snapshot()
-    process_samples: list[dict[str, Any]] = []
-    stop_sampling = threading.Event()
 
-    def sample_loop() -> None:
-        while not stop_sampling.is_set():
-            process_samples.append(_process_snapshot(os.getpid()))
-            stop_sampling.wait(0.1)
 
-    sampler = threading.Thread(target=sample_loop, name="longio-process-sampler", daemon=True)
-    sampler.start()
-    try:
-        time.sleep(0.05)
+def _sample_processes(stack: CapacityStack, stop: threading.Event) -> list[dict[str, Any]]:
+    units = {instance.pid: instance.unit for instance in stack.all_instances()}
+    samples = []
+    while not stop.is_set():
+        samples.append(_process_snapshot(units))
+        stop.wait(0.1)
+    return samples
 
-        selected_skill = list(skill_users[:step_n])
-        selected_chat = list(chat_users[: profile.chat_runs_per_step])
-        skill_conversations = [
-            _create_conversation(stack.proxy.url, session, entry_id)
-            for session, _user_id, entry_id in selected_skill
-        ]
-        chat_conversations = [
-            _create_conversation(stack.proxy.url, session, entry_id)
-            for session, _user_id, entry_id in selected_chat
-        ]
-        total_runs = len(selected_skill) + len(selected_chat)
-        barrier = threading.Barrier(total_runs + 1)
-        started = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=total_runs) as executor:
+
+def _run_turns(
+    stack: CapacityStack, step_n: int, timeout_sec: float,
+    skill_users: Sequence[tuple[ChatSession, uuid.UUID]],
+    chat_users: Sequence[tuple[ChatSession, uuid.UUID]],
+) -> tuple[list[dict[str, Any]], float, dict[str, Any]]:
+    total_runs = len(skill_users) + len(chat_users)
+    barrier = threading.Barrier(total_runs + 1)
+    stop = threading.Event()
+    url = stack.proxy.url
+    with ThreadPoolExecutor(max_workers=total_runs + 1) as executor:
+        sampler = executor.submit(_sample_processes, stack, stop)
+        try:
+            turns = [
+                (session, entry_id, _create_conversation(url, session, entry_id), f"{kind} n={step_n} #{i}")
+                for kind, users in (("long io skill", skill_users), ("streaming chat", chat_users))
+                for i, (session, entry_id) in enumerate(users)
+            ]
+            started = time.perf_counter()
             futures = [
                 executor.submit(
                     _run_chat_turn,
-                    base_url=stack.proxy.url,
+                    base_url=url,
                     session=session,
                     entry_id=entry_id,
                     conversation_id=conversation_id,
-                    text=f"long io skill n={step_n} #{index}",
-                    timeout_sec=profile.run_timeout_sec,
+                    text=text,
+                    timeout_sec=timeout_sec,
                     barrier=barrier,
                 )
-                for index, ((session, _user_id, entry_id), conversation_id) in enumerate(
-                    zip(selected_skill, skill_conversations, strict=True)
-                )
+                for session, entry_id, conversation_id, text in turns
             ]
-            futures.extend(
-                executor.submit(
-                    _run_chat_turn,
-                    base_url=stack.proxy.url,
-                    session=session,
-                    entry_id=entry_id,
-                    conversation_id=conversation_id,
-                    text=f"streaming chat n={step_n} #{index}",
-                    timeout_sec=profile.run_timeout_sec,
-                    barrier=barrier,
-                )
-                for index, ((session, _user_id, entry_id), conversation_id) in enumerate(
-                    zip(selected_chat, chat_conversations, strict=True)
-                )
-            )
             barrier.wait(timeout=60)
             results = [future.result() for future in futures]
-        elapsed = time.perf_counter() - started
-    finally:
-        stop_sampling.set()
-        sampler.join(timeout=5)
-    after_metrics = _scrape_unit_samples(stack)
-    redis_after = _redis_command_total(stack.redis_url)
-    data_after = data_server.snapshot()
-    delta_samples = _delta_samples(before_metrics, after_metrics)
-    skill_results = results[: len(selected_skill)]
-    chat_results = results[len(selected_skill) :]
-    grace = _configured_inline_grace_ms()
-    ids = [uuid.UUID(item["run_id"]) for item in results if item["run_id"]]
-    read_started = time.perf_counter()
-    rows = _run_evidence(stack.database_url, stack.tenant_id, ids)
-    read_ms = (time.perf_counter() - read_started) * 1000
-    _verify_runs(results, rows, len(skill_results), profile.output_bytes,
-                 grace is not None and profile.sleep_sec * 1000 > grace)
-    skill_run_ids = [item["run_id"] for item in skill_results if item["run_id"]]
+            elapsed = time.perf_counter() - started
+        finally:
+            stop.set()
+    return results, elapsed, _summarize_process_samples(sampler.result())
 
-    def summarize_runs(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        admissions = [float(item["admission_ms"]) for item in items if item["admission_ms"] is not None]
-        first_deltas = [float(item["first_delta_ms"]) for item in items if item["first_delta_ms"] is not None]
-        finals = [
-            float(item["final_ms"]) for item in items if item["final_ms"] is not None and not item["error"]
-        ]
-        completed = sum(1 for item in items if not item["error"])
-        failed = len(items) - completed
-        return {
-            "count": len(items),
-            "completed": completed,
-            "failed": failed,
-            "errors": [item["error"] for item in items if item.get("error")],
-            "admission_ms": _latency_summary(admissions),
-            "first_delta_ms": _latency_summary(first_deltas),
-            "final_ms": _latency_summary(finals),
-        }
 
+def _summarize_runs(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    admissions = [float(item["admission_ms"]) for item in items if item["admission_ms"] is not None]
+    first_deltas = [float(item["first_delta_ms"]) for item in items if item["first_delta_ms"] is not None]
+    finals = [
+        float(item["final_ms"]) for item in items if item["final_ms"] is not None and not item["error"]
+    ]
+    completed = sum(1 for item in items if not item["error"])
+    failed = len(items) - completed
+    return {
+        "count": len(items),
+        "completed": completed,
+        "failed": failed,
+        "errors": [item["error"] for item in items if item.get("error")],
+        "admission_ms": _latency_summary(admissions),
+        "first_delta_ms": _latency_summary(first_deltas),
+        "final_ms": _latency_summary(finals),
+    }
+
+
+def _tool_metrics(
+    delta_samples: Sequence[Sample], after_metrics: Mapping[str, Sequence[Sample]],
+    committed_bytes: int,
+) -> dict[str, Any]:
     output_counts = _counter_groups(
         delta_samples, "output_registration_total", ("stage", "status")
     )
     output_bytes = _counter_groups(delta_samples, "output_registration_bytes_total", ("stage",))
     output_latency = _histogram_summaries(delta_samples, "output_registration_latency_seconds")
     local_wait = _counter_groups(delta_samples, "local_skill_wait_total", ("state", "reason"))
-    admissions = _counter_groups(delta_samples, "run_admission_total", ("status",))
-    commits_count = _counter_sum(delta_samples, "db_commit_seconds_count")
     skill_execution_latency = _histogram_summaries(
         delta_samples, "skill_execution_duration_seconds"
     )
-    report_step = {
-        "n": step_n,
-        "elapsed_sec": round(elapsed, 3),
-        "workload": {
-            "long_skill_runs": len(selected_skill),
-            "chat_runs": len(selected_chat),
-            "inline_grace_ms_configured": None,
-        },
-        "runs": {
-            "chat": summarize_runs(chat_results),
-            "skill": summarize_runs(skill_results),
-        },
-        "skill_stages_ms": _skill_phase_metrics(stack.database_url, skill_run_ids),
+    parse_inflight = _gauge_max(after_metrics, "document_parse_inflight")
+    parse_total = _counter_sum(delta_samples, "document_parse_total")
+    return {
         "skill_execution_ms": skill_execution_latency,
         "local_skill_wait": local_wait,
         "output_registration": {
             "counts": output_counts,
+            "committed_bytes": committed_bytes,
             "bytes": output_bytes,
             "latency_ms": output_latency,
             "backpressure_failures": {
@@ -1093,91 +1023,270 @@ def _run_step(
             },
         },
         "document_parse": {
-            "available": (
-                _gauge_max(after_metrics, "document_parse_inflight") is not None
-                or _counter_sum(delta_samples, "document_parse_total") > 0
-            ),
-            "exercised": bool(_counter_sum(delta_samples, "document_parse_total")),
+            "available": parse_inflight is not None or parse_total > 0,
+            "exercised": bool(parse_total),
             "counts": _counter_groups(delta_samples, "document_parse_total", ("status",)),
-            "concurrency_max": _gauge_max(after_metrics, "document_parse_inflight"),
+            "concurrency_max": parse_inflight,
             "latency_ms": _histogram_summaries(delta_samples, "document_parse_seconds"),
             "note": (
                 "metrics recorded by the shared A09 extractor; "
                 "this profile has no document attachment"
             ),
         },
-        "runtime": {
-            "admission_total": admissions,
-            "queue_timeout_total": _counter_sum(delta_samples, "run_queue_timeout_total"),
-            "first_delta_ms": _latency_summary(
-                [float(item["first_delta_ms"]) for item in results if item["first_delta_ms"] is not None]
-            ),
-            "slots_configured": _gauge_max(after_metrics, "runtime_execution_slots"),
-            "inflight_max": _gauge_max(after_metrics, "runtime_execution_inflight"),
-            "queue_depth_max": _gauge_max(after_metrics, "runtime_queue_depth"),
-            "oldest_queue_age_sec_max": _gauge_max(after_metrics, "runtime_oldest_queue_age_seconds"),
-            "db_pool": {
-                "checkout_ms": _histogram_summaries(delta_samples, "db_pool_checkout_seconds"),
-                "commit_ms": _histogram_summaries(delta_samples, "db_commit_seconds"),
-                "commits_per_sec": round(commits_count / elapsed, 3) if elapsed > 0 else 0.0,
-                "size_max": _gauge_max(after_metrics, "db_pool_size"),
-                "checked_out_max": _gauge_max(after_metrics, "db_pool_checked_out"),
-            },
-            "redis": {
-                "commands": redis_after - redis_before,
-                "commands_per_sec": round((redis_after - redis_before) / elapsed, 3)
-                if elapsed > 0
-                else 0.0,
-            },
-            "event_loop_lag_ms": _histogram_summaries(delta_samples, "event_loop_lag_seconds"),
-            "gc_pause_ms": _histogram_summaries(delta_samples, "gc_pause_seconds"),
-            "processes": _summarize_process_samples(process_samples),
+    }
+
+
+def _runtime_metrics(
+    delta_samples: Sequence[Sample], after_metrics: Mapping[str, Sequence[Sample]],
+    elapsed: float, commands: int, processes: dict[str, Any], results: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    admissions = _counter_groups(delta_samples, "run_admission_total", ("status",))
+    commits_count = _counter_sum(delta_samples, "db_commit_seconds_count")
+    return {
+        "admission_total": admissions,
+        "queue_timeout_total": _counter_sum(delta_samples, "run_queue_timeout_total"),
+        "first_delta_ms": _latency_summary(
+            [float(item["first_delta_ms"]) for item in results if item["first_delta_ms"] is not None]
+        ),
+        "slots_configured": _gauge_max(after_metrics, "runtime_execution_slots"),
+        "inflight_max": _gauge_max(after_metrics, "runtime_execution_inflight"),
+        "queue_depth_max": _gauge_max(after_metrics, "runtime_queue_depth"),
+        "oldest_queue_age_sec_max": _gauge_max(after_metrics, "runtime_oldest_queue_age_seconds"),
+        "db_pool": {
+            "checkout_ms": _histogram_summaries(delta_samples, "db_pool_checkout_seconds"),
+            "commit_ms": _histogram_summaries(delta_samples, "db_commit_seconds"),
+            "commits_per_sec": round(commits_count / elapsed, 3) if elapsed > 0 else 0.0,
+            "size_max": _gauge_max(after_metrics, "db_pool_size"),
+            "checked_out_max": _gauge_max(after_metrics, "db_pool_checked_out"),
         },
-        "controlled_http": {
-            "download_bytes": data_after["download_bytes"] - data_before["download_bytes"],
-            "upload_bytes": data_after["upload_bytes"] - data_before["upload_bytes"],
-            "download_requests": data_after["download_requests"] - data_before["download_requests"],
-            "upload_requests": data_after["upload_requests"] - data_before["upload_requests"],
+        "redis": {
+            "commands": commands,
+            "commands_per_sec": round(commands / elapsed, 3) if elapsed > 0 else 0.0,
         },
+        "event_loop_lag_ms": _histogram_summaries(delta_samples, "event_loop_lag_seconds"),
+        "gc_pause_ms": _histogram_summaries(delta_samples, "gc_pause_seconds"),
+        "processes": processes,
+    }
+
+
+def _verified_runs(
+    stack: CapacityStack, profile: LongIoProfile, results: list[dict[str, Any]], step_n: int,
+) -> tuple[dict[str, Any], int]:
+    skill_results, chat_results = results[:step_n], results[step_n:]
+    grace = _configured_inline_grace_ms()
+    ids = [uuid.UUID(item["run_id"]) for item in results if item["run_id"]]
+    read_started = time.perf_counter()
+    rows = _run_evidence(stack.database_url, stack.tenant_id, ids)
+    read_ms = (time.perf_counter() - read_started) * 1000
+    _verify_runs(
+        results, rows, step_n, profile.output_bytes,
+        grace is not None and profile.sleep_sec * 1000 > grace,
+    )
+    skill_run_ids = {item["run_id"] for item in skill_results if item["run_id"]}
+    details = (
+        "run_id", "terminal", "db_status", "db_error", "tool_error",
+        "admission_ms", "first_delta_ms", "final_ms", "error", "deltas",
+    )
+    return {
+        "evidence_query_ms": read_ms,
+        "workload": {
+            "long_skill_runs": step_n,
+            "chat_runs": len(chat_results),
+            "inline_grace_ms_configured": grace,
+        },
+        "runs": {"chat": _summarize_runs(chat_results), "skill": _summarize_runs(skill_results)},
+        "skill_stages_ms": _skill_phase_metrics(rows, skill_run_ids),
         "runs_detail": [
             {
-                "kind": "skill" if index < len(skill_results) else "chat",
-                **{key: item.get(key) for key in (
-                    "run_id",
-                    "terminal",
-                    "db_status",
-                    "db_error",
-                    "tool_error",
-                    "admission_ms",
-                    "first_delta_ms",
-                    "final_ms",
-                    "error",
-                    "deltas",
-                )},
+                "kind": "skill" if index < step_n else "chat",
+                **{key: item.get(key) for key in details},
             }
             for index, item in enumerate(results)
         ],
-        "label_audit": audit_metric_labels(
-            [sample for samples in after_metrics.values() for sample in samples]
-        ),
-    }
-    report_step["workload"]["inline_grace_ms_configured"] = grace
-    report_step["evidence_query_ms"] = read_ms
-    report_step["output_registration"]["committed_bytes"] = sum(
-        row["output_bytes"] or 0 for row in rows
+    }, sum(row["output_bytes"] or 0 for row in rows)
+
+
+def _run_step(
+    *, stack: CapacityStack, profile: LongIoProfile, step_n: int,
+    skill_users: Sequence[tuple[ChatSession, uuid.UUID]],
+    chat_users: Sequence[tuple[ChatSession, uuid.UUID]],
+    skill_key: str, data_server: _DataServer,
+) -> dict[str, Any]:
+    _configure_probes(stack.model_probe.url, profile, skill_key, data_server.server_address[1])
+    before_metrics = _scrape_unit_samples(stack)
+    redis_before = _redis_command_total(stack.redis_url)
+    data_before = data_server.snapshot()
+    results, elapsed, processes = _run_turns(
+        stack, step_n, profile.run_timeout_sec, skill_users[:step_n], chat_users
     )
+    after_metrics = _scrape_unit_samples(stack)
+    redis_after = _redis_command_total(stack.redis_url)
+    data_after = data_server.snapshot()
+    delta_samples = _delta_samples(before_metrics, after_metrics)
+    audit = audit_metric_labels([sample for samples in after_metrics.values() for sample in samples])
+    if not audit["ok"]:
+        raise ProfileError(f"metric label audit failed: {audit['violations']}")
+    verified, committed_bytes = _verified_runs(stack, profile, results, step_n)
+    http = {key: value - data_before[key] for key, value in data_after.items()}
     expected_http = {
         "download_bytes": step_n * profile.download_bytes,
         "upload_bytes": step_n * profile.upload_bytes,
         "download_requests": step_n,
         "upload_requests": step_n,
     }
-    report_step["evidence_errors"] = [
-        key for key, value in expected_http.items() if report_step["controlled_http"][key] != value
+    return {
+        "n": step_n,
+        "elapsed_sec": round(elapsed, 3),
+        **verified,
+        **_tool_metrics(delta_samples, after_metrics, committed_bytes),
+        "runtime": _runtime_metrics(
+            delta_samples, after_metrics, elapsed, redis_after - redis_before, processes, results
+        ),
+        "controlled_http": http,
+        "label_audit": audit,
+        "evidence_errors": [key for key, value in expected_http.items() if http[key] != value],
+    }
+
+
+def _build_profile_stack(root: Path) -> CapacityStack:
+    from tests.acceptance.capacity.delivery_harness import build_stack, create_datastore_handle
+    from tests.acceptance.datastores import drop_datastore
+    from tests.capacity.profile import load_profile as load_stack_profile
+
+    stack_profile = load_stack_profile(STACK_PROFILE_PATH)
+    datastore = create_datastore_handle()
+    try:
+        stack: CapacityStack = build_stack(
+            root=root,
+            profile=stack_profile,
+            datastore=datastore,
+            service_env={
+                "console-platform": {"DB_POOL_SIZE": "3", "DB_MAX_OVERFLOW": "0"},
+                "agent-runtime": {
+                    "DB_POOL_SIZE": "4",
+                    "DB_MAX_OVERFLOW": "0",
+                    "RUNTIME_EXECUTION_CONCURRENCY": str(RUNTIME_EXECUTION_CONCURRENCY),
+                    "MODEL_HTTP_MAX_CONNECTIONS": "16",
+                    "MODEL_HTTP_MAX_KEEPALIVE": "16",
+                    "CHANNEL_DELIVERY_POLL_SEC": "1",
+                    "RUN_EVENT_FALLBACK_POLL_SEC": "1",
+                    "LOOP_LAG_INTERVAL_MS": "250",
+                    "GC_PROBE": "1",
+                },
+                "agent-worker": {
+                    "DB_POOL_SIZE": "2",
+                    "DB_MAX_OVERFLOW": "0",
+                    "WORKER_POLL_INTERVAL_SEC": "1",
+                },
+                "im-gateway": {"DB_POOL_SIZE": "2", "DB_MAX_OVERFLOW": "0"},
+            },
+        )
+        return stack
+    except BaseException:
+        drop_datastore(datastore.name, datastore.admin_database_url, datastore.redis_url)
+        raise
+
+
+def _seed_profile(stack: CapacityStack) -> tuple[SeededDelivery, SeededDelivery, str]:
+    from tests.acceptance.capacity.delivery_harness import (
+        PROBE_API_KEY,
+        bind_probe_credential,
+        db_scalar,
+        seed_delivery_control,
+    )
+
+    skill_seed = seed_delivery_control(
+        stack.database_url,
+        stack.tenant_id,
+        redis_url=stack.redis_url,
+        artifacts_root=stack.artifacts_root,
+        skill_execution_mode="SYNC",
+        skill_script=build_skill_script(),
+        platform_settings={
+            "capacity": {
+                "max_open_runs_per_user": 100,
+                "max_open_runs_per_tenant": 2000,
+            },
+            "model_pool": {"dispatch_epoch_sec": 3600},
+        },
+        api_key=PROBE_API_KEY,
+    )
+    chat_seed = seed_delivery_control(
+        stack.database_url,
+        stack.tenant_id,
+        redis_url=stack.redis_url,
+        api_key=CHAT_PROBE_KEY,
+    )
+    if skill_seed.skill_id is None:
+        raise ProfileError("skill seed did not create a skill row")
+    skill_key = db_scalar(
+        stack.database_url,
+        "SELECT key FROM control.skill WHERE tenant_id = $1 AND id = $2 AND NOT is_deleted",
+        stack.tenant_id, skill_seed.skill_id,
+    )
+    if not skill_key:
+        raise ProfileError("seeded skill is unavailable for the profile tenant")
+    stack.start()
+    for seed in (skill_seed, chat_seed):
+        bind_probe_credential(stack.database_url, seed.credential_id, f"{stack.model_probe.url}/v1")
+    return skill_seed, chat_seed, skill_key
+
+
+def _profile_users(
+    stack: CapacityStack, seed: SeededDelivery, count: int, prefix: str,
+) -> list[tuple[ChatSession, uuid.UUID]]:
+    from tests.acceptance.capacity.delivery_harness import exchange_chat_session
+    from tests.acceptance.capacity.execution_support import seed_chat_users
+
+    users = seed_chat_users(
+        stack.database_url, tenant_id=stack.tenant_id, agent_id=seed.agent_id,
+        count=count, user_prefix=prefix,
+    )
+    return [
+        (exchange_chat_session(stack.proxy.url, user.token, user.user_id), seed.entry_id)
+        for user in users
     ]
-    if not report_step["label_audit"]["ok"]:
-        raise ProfileError(f"metric label audit failed: {report_step['label_audit']['violations']}")
-    return report_step
+
+
+def _profile_report(
+    profile: LongIoProfile, profile_hash: str, profile_source: str | None, cgroup_root: str | None,
+    tenant_id: str, step_reports: list[dict[str, Any]], elapsed: float,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "profile": {
+            "name": profile.name,
+            "hash": profile_hash,
+            "source": profile_source or _profile_source_label(DEFAULT_PROFILE_PATH),
+            "payload": profile.public_dict(),
+        },
+        "environment": {
+            "platform": "local-isolated-stack",
+            "profile_hash": profile_hash,
+            "dependencies": _dependency_record(),
+            "startup_import": _startup_import_cost(),
+            "cgroup_memory": _cgroup_memory_bytes(cgroup_root),
+            "stack": {
+                "tenant_id": tenant_id,
+                "units": ["console-platform", "agent-runtime", "agent-worker", "im-gateway"],
+                "replicas_per_unit": 1,
+                "runtime_execution_concurrency": RUNTIME_EXECUTION_CONCURRENCY,
+                "sandbox_mode": os.environ.get("SANDBOX_MODE", "dev-unsafe"),
+            },
+            "valid_for_production_capacity": False,
+            "note": "local isolated stack; 1C/2Gi NFS target capacity is V01/TASK-020",
+        },
+        "steps": step_reports,
+        "summary": {
+            "elapsed_sec": round(elapsed, 3),
+            "ladder": [step["n"] for step in step_reports],
+            "total_runs": sum(
+                step["runs"]["chat"]["count"] + step["runs"]["skill"]["count"]
+                for step in step_reports
+            ),
+            "all_completed": _all_completed(step_reports),
+        },
+    }
 
 
 def run_profile(
@@ -1190,128 +1299,20 @@ def run_profile(
     profile_source: str | None = None,
 ) -> dict[str, Any]:
     """Run the real isolated-stack profile and return the JSON report."""
+    steps = _ladder(profile.ladder if ladder is None else ladder)
     os.environ.setdefault("SANDBOX_MODE", "dev-unsafe")
-    from tests.acceptance.capacity.delivery_harness import (
-        PROBE_API_KEY,
-        bind_probe_credential,
-        build_stack,
-        create_datastore_handle,
-        db_rows,
-        exchange_chat_session,
-        seed_delivery_control,
-    )
-    from tests.acceptance.capacity.execution_support import seed_chat_users
-    from tests.capacity.profile import load_profile as load_stack_profile
-
-    steps = profile.ladder if ladder is None else tuple(ladder)
-    if (
-        not steps
-        or any(type(item) is not int or item <= 0 for item in steps)
-        or any(right <= left for left, right in zip(steps, steps[1:], strict=False))
-    ):
-        raise ProfileError("effective ladder must contain strictly increasing positive integers")
     root = Path(work_dir or tempfile.mkdtemp(prefix="muad-longio-profile-"))
     root.mkdir(parents=True, exist_ok=True)
-    data_server = _DataServer(("127.0.0.1", 0), profile)
-    data_port = data_server.server_address[1]
-    data_thread = threading.Thread(target=data_server.serve_forever, daemon=True)
-    data_thread.start()
-    datastore = create_datastore_handle()
-    stack = build_stack(
-        root=root,
-        profile=load_stack_profile(STACK_PROFILE_PATH),
-        datastore=datastore,
-        service_env={
-            "console-platform": {"DB_POOL_SIZE": "3", "DB_MAX_OVERFLOW": "0"},
-            "agent-runtime": {
-                "DB_POOL_SIZE": "4",
-                "DB_MAX_OVERFLOW": "0",
-                "RUNTIME_EXECUTION_CONCURRENCY": str(RUNTIME_EXECUTION_CONCURRENCY),
-                "MODEL_HTTP_MAX_CONNECTIONS": "16",
-                "MODEL_HTTP_MAX_KEEPALIVE": "16",
-                "CHANNEL_DELIVERY_POLL_SEC": "1",
-                "RUN_EVENT_FALLBACK_POLL_SEC": "1",
-                "LOOP_LAG_INTERVAL_MS": "250",
-                "GC_PROBE": "1",
-            },
-            "agent-worker": {
-                "DB_POOL_SIZE": "2",
-                "DB_MAX_OVERFLOW": "0",
-                "WORKER_POLL_INTERVAL_SEC": "1",
-            },
-            "im-gateway": {"DB_POOL_SIZE": "2", "DB_MAX_OVERFLOW": "0"},
-        },
-    )
-    try:
-        skill_seed = seed_delivery_control(
-            datastore.database_url,
-            stack.tenant_id,
-            redis_url=datastore.redis_url,
-            artifacts_root=stack.artifacts_root,
-            skill_execution_mode="SYNC",
-            skill_script=build_skill_script(),
-            platform_settings={
-                "capacity": {
-                    "max_open_runs_per_user": 100,
-                    "max_open_runs_per_tenant": 2000,
-                },
-                "model_pool": {"dispatch_epoch_sec": 3600},
-            },
-            api_key=PROBE_API_KEY,
-        )
-        chat_seed = seed_delivery_control(
-            datastore.database_url,
-            stack.tenant_id,
-            redis_url=datastore.redis_url,
-            api_key=CHAT_PROBE_KEY,
-        )
-        stack.start()
-        bind_probe_credential(
-            datastore.database_url, skill_seed.credential_id, f"{stack.model_probe.url}/v1"
-        )
-        bind_probe_credential(
-            datastore.database_url, chat_seed.credential_id, f"{stack.model_probe.url}/v1"
-        )
-        if skill_seed.skill_id is None:
-            raise ProfileError("skill seed did not create a skill row")
-        skill_key = str(
-            db_rows(
-                datastore.database_url,
-                "SELECT key FROM control.skill WHERE id = $1",
-                skill_seed.skill_id,
-            )[0]["key"]
-        )
-        max_skill = max(steps)
-        skill_user_seeds = seed_chat_users(
-            datastore.database_url,
-            tenant_id=stack.tenant_id,
-            agent_id=skill_seed.agent_id,
-            count=max_skill,
-            user_prefix="longio-skill-user",
-        )
-        chat_user_seeds = seed_chat_users(
-            datastore.database_url,
-            tenant_id=stack.tenant_id,
-            agent_id=chat_seed.agent_id,
-            count=profile.chat_runs_per_step,
-            user_prefix="longio-chat-user",
-        )
-        skill_users = [
-            (
-                exchange_chat_session(stack.proxy.url, user.token, user.user_id),
-                user.user_id,
-                skill_seed.entry_id,
-            )
-            for user in skill_user_seeds
-        ]
-        chat_users = [
-            (
-                exchange_chat_session(stack.proxy.url, user.token, user.user_id),
-                user.user_id,
-                chat_seed.entry_id,
-            )
-            for user in chat_user_seeds
-        ]
+    with ExitStack() as cleanup:
+        stack = _build_profile_stack(root)
+        cleanup.callback(stack.teardown)
+        skill_seed, chat_seed, skill_key = _seed_profile(stack)
+        skill_users = _profile_users(stack, skill_seed, max(steps), "longio-skill-user")
+        chat_users = _profile_users(stack, chat_seed, profile.chat_runs_per_step, "longio-chat-user")
+        data_server = cleanup.enter_context(_DataServer(("127.0.0.1", 0), profile))
+        data_thread = threading.Thread(target=data_server.serve_forever, daemon=True)
+        data_thread.start()
+        cleanup.callback(data_server.shutdown)
         started = time.monotonic()
         step_reports = [
             _run_step(
@@ -1321,52 +1322,14 @@ def run_profile(
                 skill_users=skill_users,
                 chat_users=chat_users,
                 skill_key=skill_key,
-                probe_url=stack.model_probe.url,
                 data_server=data_server,
-                data_port=data_port,
             )
             for step_n in steps
         ]
         elapsed = time.monotonic() - started
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "profile": {
-                "name": profile.name,
-                "hash": profile_hash,
-                "source": profile_source or _profile_source_label(DEFAULT_PROFILE_PATH),
-                "payload": profile.public_dict(),
-            },
-            "environment": {
-                "platform": "local-isolated-stack",
-                "profile_hash": profile_hash,
-                "dependencies": _dependency_record(),
-                "startup_import": _startup_import_cost(),
-                "cgroup_memory": _cgroup_memory_bytes(cgroup_root),
-                "stack": {
-                    "tenant_id": stack.tenant_id,
-                    "units": ["console-platform", "agent-runtime", "agent-worker", "im-gateway"],
-                    "replicas_per_unit": 1,
-                    "runtime_execution_concurrency": RUNTIME_EXECUTION_CONCURRENCY,
-                    "sandbox_mode": os.environ.get("SANDBOX_MODE", "dev-unsafe"),
-                },
-                "valid_for_production_capacity": False,
-                "note": "local isolated stack; 1C/2Gi NFS target capacity is V01/TASK-020",
-            },
-            "steps": step_reports,
-            "summary": {
-                "elapsed_sec": round(elapsed, 3),
-                "ladder": list(steps),
-                "total_runs": sum(
-                    step["runs"]["chat"]["count"] + step["runs"]["skill"]["count"]
-                    for step in step_reports
-                ),
-                "all_completed": _all_completed(step_reports),
-            },
-        }
-    finally:
-        stack.teardown()
-        data_server.shutdown()
-        data_server.server_close()
+        return _profile_report(
+            profile, profile_hash, profile_source, cgroup_root, stack.tenant_id, step_reports, elapsed
+        )
 
 
 REQUIRED_STEP_KEYS = (

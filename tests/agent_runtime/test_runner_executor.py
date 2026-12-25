@@ -2,6 +2,7 @@ import asyncio
 import dataclasses
 import logging
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,6 +31,7 @@ from muad_agent_runtime.application.executor import (
     RunExecutor,
     resolve_model_api_key,
 )
+from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord
 from muad_agent_runtime.main import app
@@ -176,37 +178,60 @@ class _QuestionProvider(StaticProvider):
         )
 
 
-def _question_factory(provider: _QuestionProvider) -> ExecutorFactory:
+def _question_executor(
+    request: ExecutorRequest, provider: ModelProvider, registry: ToolRegistry,
+) -> RunExecutor:
     from muad_agent_runtime.application.executor import flushable_event_port
     from muad_agent_runtime.application.human_question import HumanQuestion
 
+    ctx = request.run_context
+    assert ctx and ctx.submission_id and request.execution_identity and request.runtime_events
+    question = HumanQuestion(
+        get_session_factory(), request.execution_identity, ctx.submission_id, None,
+        flush_pending=flushable_event_port(request.runtime_events).flush_pending,
+    )
+    registry.register(question.definition())
+    runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
+    return AgentRunnerExecutor(runner=runner, request=request)
+
+
+def _question_factory(provider: _QuestionProvider) -> ExecutorFactory:
     async def factory(request: ExecutorRequest) -> RunExecutor:
-        ctx = request.run_context
-        assert ctx and ctx.submission_id and request.execution_identity and request.runtime_events
         assert request.execution and request.execution.locale == "en-US"
         assert request.input_text == ("3" if provider.requests else "请用中文回答。")
-        question = HumanQuestion(
-            get_session_factory(), request.execution_identity, ctx.submission_id, None,
-            flush_pending=flushable_event_port(request.runtime_events).flush_pending,
-        )
-        registry = ToolRegistry()
-        registry.register(question.definition())
-        runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
-        return AgentRunnerExecutor(runner=runner, request=request)
+        return _question_executor(request, provider, ToolRegistry())
 
     return factory
+
+
+async def _wait_for_question(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, payload: dict[str, Any],
+    factory: ExecutorFactory, settings: PlatformSettingsClient,
+) -> uuid.UUID:
+    from contextlib import aclosing
+
+    from muad_agent_runtime.application.run_service import RunService
+    from muad_contracts import RunRequest
+
+    async with get_session_factory()() as session, asyncio.timeout(20):
+        service = RunService(
+            session, fake_resolve, "test-instance", executor_factory=factory, settings_client=settings,
+            supervisor=app.state.execution_supervisor,
+        )
+        started = await service.start(RunRequest.model_validate(payload), tenant.tenant_id)
+        # Waiting for user input leaves the Run open. Stop reading at the same boundary as Gateway.
+        async with aclosing(started.events) as stream:
+            async for event in stream:
+                if event.type == "run.stage" and event.data.get("stage") == "WAITING_INPUT":
+                    return started.run_id
+            pytest.fail("the first submission did not reach the question")
 
 
 async def test_answering_three_uses_original_default_after_console_change(
     client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
 ) -> None:
-    import asyncio
-    from contextlib import aclosing
-
     from muad_agent_runtime.api.deps import get_platform_settings_client
     from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
-    from muad_agent_runtime.application.run_service import RunService
-    from muad_contracts import RunRequest
 
     class Settings:
         locale = "en-US"
@@ -222,31 +247,84 @@ async def test_answering_three_uses_original_default_after_console_change(
     payload = _payload(tenant)
     payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
     payload["message"]["text"] = "请用中文回答。"
-    async with get_session_factory()() as session, asyncio.timeout(20):
-        service = RunService(
-            session, fake_resolve, "test-instance", executor_factory=factory, settings_client=settings,
-            supervisor=app.state.execution_supervisor,
-        )
-        started = await service.start(RunRequest.model_validate(payload), tenant.tenant_id)
-        # Waiting for user input leaves the Run open. Stop reading at the same boundary as Gateway.
-        async with aclosing(started.events) as stream:
-            async for event in stream:
-                if event.type == "run.stage" and event.data.get("stage") == "WAITING_INPUT":
-                    break
-            else:
-                pytest.fail("the first submission did not reach the question")
+    run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, settings)
     settings.locale = "zh-CN"
     payload["message"].update(id=f"msg-{uuid.uuid4()}", text="3")
     response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
     assert response.status_code == 200
     events = parse_sse(response.text)
-    assert events[0]["run_id"] == str(started.run_id)
+    assert events[0]["run_id"] == str(run_id)
     assert [e["data"]["reply_locale"] for e in events if e["type"] == "run.reply_locale"] == ["en-US"]
     first, second = provider.requests
     assert "Use Chinese (zh-CN)" in str(first.messages[0].content)
     assert "Use English (en-US)" in str(second.messages[0].content)
     selection = 'selected=3: "Build MSSP first, keep MSSW as a placeholder"'
     assert any(selection in str(m.content) for m in second.messages), second.messages
+
+
+async def _skill_submissions(tenant: TenantContext, run_id: uuid.UUID) -> list[tuple[object, str]]:
+    from muad_agent_runtime.infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
+    from sqlalchemy import select
+
+    async with get_session_factory()() as session:
+        submissions = (await session.execute(
+            select(ToolOperation.submission_json, ToolControlOutbox.command)
+            .outerjoin(ToolControlOutbox, ToolControlOutbox.operation_id == ToolOperation.id)
+            .where(ToolOperation.tenant_id == tenant.tenant_id, ToolOperation.run_id == run_id)
+        )).all()
+    return [(body["input"], command) for body, command in submissions]
+
+
+@pytest.mark.parametrize(("answer", "approve"), [("确认执行", True), ("拒绝执行", False)])
+async def test_async_skill_after_user_answer(
+    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
+    tmp_path: Path, answer: str, approve: bool,
+) -> None:
+    """脚本只驱动模型决策。真实挂起、回答、恢复和提交入库，阻断向 Worker 的派发。"""
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
+    from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
+    from muad_agent_runtime.application.executor import build_registry
+    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+
+    from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
+    from agent_runtime.test_execution_defaults_settings import _cache
+    from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
+
+    skill = _skill({"invocation_contract": CONTRACT})
+    fake_resolve.response.skills[:] = [skill]
+    ask = ModelToolCall(id="ask", name="ask_user", arguments={"question": "确认 preflight(message=hi)？"})
+    execute = ModelToolCall(id="run", name="execute", arguments={
+        "target": "skill", "skill_key": skill.key, "input": {"message": "hi"},
+    })
+    replies = [tool_call_reply(execute), text_reply("等待回执")] if approve else [text_reply("已取消")]
+    provider = ScriptedModelProvider([tool_call_reply(ask), *replies])
+    dispatcher = AsyncMock(spec=ControlDispatcher)
+
+    async def factory(request: ExecutorRequest) -> RunExecutor:
+        registry = build_registry(
+            request=request, cache=_cache(tmp_path), audit_writer=None, mcp_adapter=None,
+            task_submitter=DurableTaskSubmitter(get_session_factory(), dispatcher),
+        )
+        return _question_executor(request, provider, registry)
+
+    app.dependency_overrides[get_executor_factory] = lambda: factory
+    payload = _payload(tenant)
+    payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
+    payload["message"]["text"] = "用 preflight 执行 message=hi"
+    run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, NullPlatformSettingsClient())
+    assert await _skill_submissions(tenant, run_id) == []
+    payload["message"].update(id=f"msg-{uuid.uuid4()}", text=answer)
+    response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[-1]["run_id"] == str(run_id) and events[-1]["type"] == "run.completed"
+    assert any(answer in str(message.content) for message in provider.requests[1].messages)
+    expected = [({"message": "hi"}, "SUBMIT")] if approve else []
+    assert await _skill_submissions(tenant, run_id) == expected
+    assert dispatcher.dispatch_operation.await_count == int(approve)
 
 
 async def test_executor_request_carries_resolved_skills(

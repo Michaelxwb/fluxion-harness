@@ -21,7 +21,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 def run_check(target: Path, *args: str, env=None) -> subprocess.CompletedProcess:
     command = [sys.executable, "-I", str(CHECK), "--target", str(target), *args]
-    return subprocess.run(command, capture_output=True, text=True, env=env, check=False)
+    return subprocess.run(command, capture_output=True, text=True, env=env, check=False, timeout=5)
 
 
 def line_of(path: Path, needle: str) -> int:
@@ -502,6 +502,37 @@ def test_ss_r015_requires_parseable_failure_envelope_with_wrapping_support(tmp_p
     delegated_report = json.loads(run_check(delegated, "--format", "json").stdout)
     delegated_findings = findings_by_rule(delegated_report)["SS-R015"]
     assert delegated_findings and delegated_findings[0]["severity"] == "warning"
+
+
+def test_ss_r016_accepts_indentless_required_sequence(tmp_path: Path) -> None:
+    contract = """invocation_contract:
+  version: 1
+  invocation: argv
+  schema:
+    type: object
+    properties:
+      company-id:
+        type: string
+      dry-run:
+        type: boolean
+    required:
+    # YAML permits the dash at the same indentation as the key.
+    - company-id
+    additionalProperties: false
+"""
+    script = """import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--company-id", required=True)
+parser.add_argument("--dry-run", action="store_true")
+args = parser.parse_args()
+"""
+    good = _make_skill(tmp_path, name="indentless", contract=contract, script=script)
+    assert "SS-R016" not in findings_by_rule(json.loads(run_check(good, "--format", "json").stdout))
+    bad = _make_skill(
+        tmp_path, name="missing-required", contract=contract, script=script.replace(", required=True", ""),
+    )
+    errors = findings_by_rule(json.loads(run_check(bad, "--format", "json").stdout))["SS-R016"]
+    assert len(errors) == 1 and "required mismatch" in errors[0]["message"]
 
 
 def test_ss_r016_detects_channel_option_required_and_boolean_contradictions(tmp_path: Path) -> None:
@@ -1094,6 +1125,46 @@ def test_ss_r015_requires_message_and_retryable_and_uses_last_stderr_output(
         json.loads(run_check(helper_valid_then_invalid, "--format", "json").stdout)
     )
     assert any(item["severity"] == "error" for item in findings["SS-R015"])
+
+
+def test_business_exception_wrapping_leaves_envelope_to_caller(tmp_path: Path) -> None:
+    target = _make_skill(tmp_path, script="""def parse(text):
+    try:
+        return int(text)
+    except ValueError as exc:
+        raise RuntimeError("invalid input") from exc
+""")
+    assert "SS-R015" not in findings_by_rule(json.loads(run_check(target, "--format", "json").stdout))
+
+
+def test_recursive_last_stderr_is_uncertain_but_preserves_exit_facts(tmp_path: Path) -> None:
+    script = """import json, sys
+def a(n):
+    print("not ready", file=sys.stderr)
+    if n: b(n - 1)
+def b(n):
+    print(json.dumps({"ok": False, "error": {
+        "code": "FAIL", "message": "retry", "retryable": True}}), file=sys.stderr)
+    if n: c(n - 1)
+def c(n):
+    if n: a(n - 1)
+    sys.exit(1)
+def main():
+    try:
+        work()
+    except Exception:
+        a(3)
+"""
+    target = _make_skill(tmp_path, name="recursive", script=script)
+    findings = findings_by_rule(json.loads(run_check(target, "--format", "json").stdout))
+    assert "SS-R009" not in findings
+    assert [item["severity"] for item in findings["SS-R015"]] == ["warning"]
+
+    # A later, unconditional write decides the last stderr line even across a cycle.
+    direct = script.replace("if n: b(n - 1)", "if n: b(n - 1)\n    print('bad', file=sys.stderr)")
+    target = _make_skill(tmp_path, name="direct", script=direct)
+    findings = findings_by_rule(json.loads(run_check(target, "--format", "json").stdout))
+    assert [item["severity"] for item in findings["SS-R015"]] == ["error"]
 
 
 def test_ss_r009_and_r015_resolve_helper_termination_and_transitive_envelopes(

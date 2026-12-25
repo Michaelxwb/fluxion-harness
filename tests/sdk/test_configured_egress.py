@@ -126,6 +126,30 @@ async def test_settings_only_budget_assembly_needs_no_configuration_file(monkeyp
     assert captured["closed"]
 
 
+async def test_failed_host_creation_closes_redis_once(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from muad_platform_sdk import configured_egress as module
+
+    redis = AsyncMock()
+    monkeypatch.setattr(module, "create_redis_client", lambda *args, **kwargs: redis)
+    monkeypatch.setattr(module, "_publish_policy", AsyncMock())
+    monkeypatch.setattr(module.HostEgressExecution, "create", AsyncMock(side_effect=RuntimeError("init")))
+    with pytest.raises(RuntimeError, match="init"):
+        async with configured_host_egress(
+            settings=SharedSettings(_env_file=None, egress_meter_domain="test", egress_meter_epoch="test"),
+            policy=resolve_egress_budget({"execution": {"max_requests": 2}}),
+            skill_keys=(),
+            session_factory=lambda: "sessions",
+            claim=lambda: SimpleNamespace(tenant_id="tenant"),
+            reader=None,
+            minimum_stop_margin_seconds=0,
+        ):
+            pytest.fail("startup failed before the caller could own the host")
+    redis.aclose.assert_awaited_once_with()
+
+
 async def test_invalid_lifecycle_is_rejected_before_redis(monkeypatch):
     import muad_platform_sdk.configured_egress as module
 

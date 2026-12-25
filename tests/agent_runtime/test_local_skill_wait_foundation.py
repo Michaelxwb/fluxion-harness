@@ -32,6 +32,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     Conversation,
     RunRecord,
+    ToolCallAudit,
 )
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -600,6 +601,26 @@ async def test_claim_constraints_reject_missing_ownership_and_duplicate_calls(
         )
         with pytest.raises(IntegrityError):
             await session.commit()
+
+
+async def test_bad_deferred_audit_timestamp_does_not_block_result(tenant: TenantContext) -> None:
+    now = datetime.now(UTC)
+    run = await _seed_run(tenant, start=now)
+    operation = await claim_local_skill_operation(
+        get_session_factory(), ExecutionIdentity.of(run), actor_user_id=run.user_id,
+        source_tool_call_id="call-1", input_hash=INPUT_HASH, lease_sec=60, now=now,
+        submission_json={"audit": {"started_at": "2026-12-20T08:15:00"}},
+    )
+    await _waiting(run)
+    event_id = await commit_local_skill_result(
+        get_session_factory(), _owner(operation), _completed("call-1"), now=now,
+    )
+    async with get_session_factory()() as session:
+        audit = await session.scalar(sa.select(ToolCallAudit).where(
+            ToolCallAudit.tenant_id == run.tenant_id, ToolCallAudit.run_id == run.id,
+        ))
+        assert audit is not None and audit.latency_ms == 0 and audit.start_time == now
+        assert (await _fetch_operation(operation.id)).result_event_id == event_id
 
 
 async def test_commit_local_skill_result_writes_canonical_tool_call_once(

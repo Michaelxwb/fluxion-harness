@@ -18,7 +18,6 @@ dependencies = [
   "muad-platform-sdk",
   "muad-logging",
   "redis>=5,<7",
-  "pillow>=12,<13",
 ]
 
 [build-system]

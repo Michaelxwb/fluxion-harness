@@ -360,6 +360,49 @@ async def test_closed_fact_note_does_not_promise_an_answer(async_tool_database) 
 
 
 
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_review_yields_ownership_only_after_commit(
+    async_tool_database, monkeypatch: pytest.MonkeyPatch, rollback: bool,
+) -> None:
+    from muad_agent_runtime.application import human_question
+    from muad_agent_runtime.application.async_tools.continuation_service import (
+        ExecutionLifecycle,
+        bind_execution_lifecycle,
+        reset_execution_lifecycle,
+    )
+
+    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+
+    factory, run, identity, submission_id = await source(async_tool_database)
+    question = HumanQuestion(factory, identity, submission_id, None)
+    progress = RunnerCheckpoint(pending_reviews=({"tool_call_id": "review", "reason": "check"},))
+    lifecycle = ExecutionLifecycle()
+    token = bind_execution_lifecycle(lifecycle)
+
+    async def fail_notification(*args, **kwargs):
+        assert lifecycle.yield_in_progress
+        raise RuntimeError("notification failed")
+
+    try:
+        if rollback:
+            monkeypatch.setattr(human_question, "_notify_waiting_confirmation", fail_notification)
+            with pytest.raises(RuntimeError, match="notification failed"):
+                await question.suspend(progress)
+        else:
+            with _capture_sql(async_tool_database) as statements:
+                await question.suspend(progress)
+            assert not any("FROM runtime.run_interrupt" in sql for sql in statements)
+    finally:
+        reset_execution_lifecycle(token)
+    assert lifecycle.active_yield is not rollback
+    assert not lifecycle.yield_in_progress
+    async with factory() as session:
+        interrupt = await session.scalar(select(RunInterrupt.id).where(
+            RunInterrupt.tenant_id == run.tenant_id, RunInterrupt.run_id == run.id,
+        ))
+        assert (interrupt is None) == rollback
+
+
 async def test_suspend_command_review_writes_text_prompt_not_card(
     async_tool_database,
 ) -> None:

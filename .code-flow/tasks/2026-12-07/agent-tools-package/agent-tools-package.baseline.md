@@ -2,7 +2,7 @@
 
 2026-12-07 · v0.1 · 只读分析，未改代码
 >
-> 需求基线：[PRD](agent-tools-package.prd.md)
+> 2026-12-25 更新指引见[本轮复核](agent-tools-package.review.md#本轮复核)及[现行 PRD](agent-tools-package.prd.md)。下文的「当前」均指采样当日，旧工具数量、依赖关系和单次测量不用于本轮验收。
 >
 > 范围承接（2026-12-23）：本文为历史只读快照；其中附件读取工具（`read_attachment`/`view_image`）部分已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接，不在本需求实施。
 
@@ -478,7 +478,7 @@ package 只返回定义；注册条件和授权仍在 `build_registry` / `Agenti
 | 日志/指标断链 | logger 使用模块 `__name__`，搬家后名字变了 | 保留 logger 名或同步更新看板 |
 | 构建遗漏 | 新增模块未进入构建产物 | `uv sync`、Docker build、import 冒烟 |
 
-**验收依据**见[后端设计](agent-tools-package.backend.design.md)第 7.3 节。现有数据不足以判断改动后的性能。
+**现行验收依据**见[后端设计的测试与性能](agent-tools-package.backend.design.md#测试与性能)。现有数据不足以判断改动后的性能。
 
 ## 9. 包结构与装配
 

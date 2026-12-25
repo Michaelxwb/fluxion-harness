@@ -6,7 +6,7 @@ import random
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,9 +34,9 @@ from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
 from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_artifact_store import NfsArtifactStore
-from muad_common.tick_batcher import RenewalBatch, drain_renewals
 from muad_common import TickBatcher, TickEntry, process_settings
 from muad_common.db_counters import db_stage, db_stage_scope
+from muad_common.tick_batcher import Renewal, RenewalBatch, drain_renewals, probe_cancel_hints
 from muad_contracts import (
     OUTBOUND_CHANNELS,
     AsyncToolPolicy,
@@ -1603,12 +1603,7 @@ class _RunBatchEntry:
     last_hint_at: float = 0.0
 
 
-@dataclass(slots=True)
-class _RenewRequest:
-    identity: ExecutionIdentity
-    lease_sec: int
-    future: asyncio.Future[bool]
-    deadline: float | None = None
+type _RenewRequest = Renewal[ExecutionIdentity, bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1699,7 +1694,6 @@ class RunTickCoordinator:
     """Runtime process-local batch control: Redis hint MGET + chunked PG lease renewal."""
 
     def __init__(self) -> None:
-        self._entries: dict[uuid.UUID, _RunBatchEntry] = {}
         self._pending_renewals: list[_RenewRequest] = []
         self._batcher: TickBatcher[_RunBatchEntry] = TickBatcher(
             interval_sec=RUN_TICK_INTERVAL_SEC,
@@ -1726,23 +1720,22 @@ class RunTickCoordinator:
             hint_store=hint_store,
             lease_sec=lease_sec,
         )
-        self._entries[run.id] = entry
         self._batcher.register(run.id, entry)
 
     def unregister(self, run_id: uuid.UUID) -> None:
-        self._entries.pop(run_id, None)
         self._batcher.unregister(run_id)
 
     async def hinted_or_cancelled(self, run_id: uuid.UUID) -> bool:
-        entry = self._entries.get(run_id)
-        return bool(entry is not None and (entry.hint or entry.cancelled))
+        entry = self._batcher.get(run_id)
+        return entry is not None and (entry.value.hint or entry.value.cancelled)
 
     async def confirm_cancel(self, run_id: uuid.UUID, identity: ExecutionIdentity) -> bool:
-        entry = self._entries.get(run_id)
-        if entry is not None and entry.cancelled:
+        registered = self._batcher.get(run_id)
+        entry = registered.value if registered is not None else None
+        if entry is not None and entry.identity == identity and entry.cancelled:
             return True
         verdict = await cancel_probe_coordinator().check(identity)
-        if verdict and entry is not None:
+        if verdict and entry is not None and entry.identity == identity:
             entry.cancelled = True
         return verdict
 
@@ -1760,7 +1753,7 @@ class RunTickCoordinator:
             if deadline is not None and deadline <= asyncio.get_running_loop().time():
                 raise TimeoutError("renewal deadline expired")
             self._pending_renewals.append(
-                _RenewRequest(
+                Renewal(
                     identity=identity,
                     lease_sec=lease_sec,
                     future=future,
@@ -1771,93 +1764,35 @@ class RunTickCoordinator:
             return await future
 
     async def _on_tick(self, entries: tuple[TickEntry[_RunBatchEntry], ...]) -> None:
-        active = [
-            item.value
-            for item in entries
-            if self._entries.get(item.key) is item.value
-        ]
         now = time.monotonic()
         due = [
-            item
-            for item in active
-            if item.last_hint_at == 0.0
-            or now - item.last_hint_at >= self._batcher.interval_sec
+            entry.value for entry in entries
+            if self._batcher.get(entry.key) is entry
+            and (
+                entry.value.last_hint_at == 0.0
+                or now - entry.value.last_hint_at >= self._batcher.interval_sec
+            )
         ]
         if due:
-            await self._tick_hints(due, started_at=now)
+            await self._tick_hints(due, now)
         await self._tick_renewals()
 
-    async def _tick_hints(
-        self, active: list[_RunBatchEntry], *, started_at: float | None = None
-    ) -> None:
-        probe_started = time.monotonic() if started_at is None else started_at
+    async def _tick_hints(self, active: list[_RunBatchEntry], started_at: float) -> None:
         for item in active:
-            item.last_hint_at = probe_started
-        groups: dict[int, tuple[CancelHintStore, list[_RunBatchEntry]]] = {}
-        for entry in active:
-            key = id(entry.hint_store)
-            if key not in groups:
-                groups[key] = (entry.hint_store, [])
-            groups[key][1].append(entry)
-        redis_ops = 0
-        failed = False
-        for store, items in groups.values():
-            ids = [item.run_id for item in items]
-            hits: set[uuid.UUID] = set()
-            try:
-                async def _fetch_hits(items=items, ids=ids, store=store):
-                    many = getattr(store, "is_set_many", None)
-                    if many is not None:
-                        if isinstance(store, NullCancelHintStore):
-                            return set(), 0
-                        return await many(ids), 1
-                    verdicts = await asyncio.gather(*(store.is_set(item_id) for item_id in ids))
-                    return {item_id for item_id, hit in zip(ids, verdicts, strict=True) if hit}, len(ids)
-
-                hits, ops = await asyncio.wait_for(
-                    _fetch_hits(), timeout=RUN_CANCEL_HINT_TIMEOUT_SEC
-                )
-                redis_ops += ops
-            except Exception as exc:  # noqa: BLE001 - Redis failure falls back to PG authority
-                failed = True
-                hits = set()
-                logger.warning(
-                    "run_cancel_hint_batch_failed",
-                    extra={"error_type": type(exc).__name__, "batch": len(items)},
-                )
-            for item in items:
-                item.hint = item.run_id in hits
+            item.last_hint_at = started_at
+        hits, redis_ops, failed = await probe_cancel_hints(
+            ((item.hint_store, item.run_id) for item in active
+             if not isinstance(item.hint_store, NullCancelHintStore)),
+            lambda store, ids: store.is_set_many(ids),
+            timeout=RUN_CANCEL_HINT_TIMEOUT_SEC,
+            failure_log="run_cancel_hint_batch_failed",
+        )
+        for item in active:
+            item.hint = item.run_id in hits
         hit_entries = [entry for entry in active if entry.hint and not entry.cancelled]
-        pg_ops = 0
-        if hit_entries:
-            pg_ops = 1
-            try:
-                verdicts = await asyncio.wait_for(
-                    asyncio.gather(
-                        *(
-                            cancel_probe_coordinator().check(entry.identity)
-                            for entry in hit_entries
-                        ),
-                        return_exceptions=True,
-                    ),
-                    timeout=RUN_CANCEL_CONFIRM_TIMEOUT_SEC,
-                )
-            except Exception as exc:  # noqa: BLE001 - bounded degradation to next tick
-                failed = True
-                verdicts = tuple(exc for _ in hit_entries)
-                logger.warning(
-                    "run_cancel_confirm_failed",
-                    extra={"error_type": type(exc).__name__},
-                )
-            for entry, verdict in zip(hit_entries, verdicts, strict=True):
-                if isinstance(verdict, BaseException):
-                    failed = True
-                    logger.warning(
-                        "run_cancel_confirm_failed",
-                        extra={"error_type": type(verdict).__name__},
-                    )
-                elif verdict:
-                    entry.cancelled = True
+        pg_ops = int(bool(hit_entries))
+        if hit_entries and not await self._confirm_hints(hit_entries):
+            failed = True
         if redis_ops:
             self.redis_operations += redis_ops
             record_counter(RUN_BATCH_OPS_METRIC, redis_ops, {"mode": "cancel_hint", "kind": "redis"})
@@ -1870,6 +1805,37 @@ class RunTickCoordinator:
             1,
             {"mode": "cancel_hint", "status": "failed" if failed else "ok"},
         )
+
+    @staticmethod
+    async def _confirm_hints(hit_entries: list[_RunBatchEntry]) -> bool:
+        try:
+            verdicts = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        cancel_probe_coordinator().check(entry.identity)
+                        for entry in hit_entries
+                    ),
+                    return_exceptions=True,
+                ),
+                timeout=RUN_CANCEL_CONFIRM_TIMEOUT_SEC,
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded degradation to next tick
+            logger.warning(
+                "run_cancel_confirm_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            return False
+        failed = False
+        for entry, verdict in zip(hit_entries, verdicts, strict=True):
+            if isinstance(verdict, BaseException):
+                failed = True
+                logger.warning(
+                    "run_cancel_confirm_failed",
+                    extra={"error_type": type(verdict).__name__},
+                )
+            elif verdict:
+                entry.cancelled = True
+        return not failed
 
     async def _tick_renewals(self) -> None:
         if self._pending_renewals:
@@ -4486,11 +4452,11 @@ class RunService:
         attachments = (
             await self._load_inbound_attachments(run) if current_attachments is None else current_attachments
         )
-        from .execution_checkpoint import execution_checkpoint
-
         from muad_agent_core.tools.result_budget import derive_tool_result_budget
+
         from .async_tools.materialization import materialize_local_round
         from .attachments.tool_results import ArtifactResultWriter
+        from .execution_checkpoint import execution_checkpoint
 
         delayed: dict[uuid.UUID, dict[str, Any]] = {}
         progress, raw_port, async_policy = await execution_checkpoint(
@@ -4501,10 +4467,11 @@ class RunService:
             derive_tool_result_budget(compaction), MAX_INLINE_RESULT_BYTES,
         ) if delayed else {}
         port = flushable_event_port(raw_port)
-        history = await self._restored_history(run, history, progress, compaction)
+        history = await self._restored_history(run, history, progress, compaction, delayed.keys())
         skill_context = (
             await self._context_builder.load_skill_context(
-                tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id
+                tenant_id=run.tenant_id, conversation_id=run.conversation_id,
+                run_id=run.id, restoring=delayed.keys(),
             )
             if run.execution_epoch > 1 else ActiveSkillContext()
         )
@@ -4591,6 +4558,7 @@ class RunService:
         history: LoadedHistory,
         progress: RunnerCheckpoint,
         compaction: CompactionSettings | None,
+        restoring: Collection[uuid.UUID],
     ) -> LoadedHistory:
         if run.execution_epoch <= 1 and history.messages:
             return history
@@ -4607,6 +4575,7 @@ class RunService:
             current_message_id=run.input_message_id,
             unconsumed_run_id=run.id,
             consumed_event_seq=progress.consumed_event_seq,
+            restoring=restoring,
         )
 
     async def _stream_run(
@@ -5073,7 +5042,7 @@ class RunService:
     async def _persist_event_group(
         self,
         run: RunRecord,
-        submission_id: uuid.UUID,
+        submission_id: uuid.UUID | None,
         events: Sequence[ExecutorEvent],
     ) -> None:
         """把一批边界事件作为一个原子组提交（同事务锁源、连续 seq、一次唤醒）。"""

@@ -160,7 +160,10 @@ def schema_problem(error: jsonschema.ValidationError) -> str:
         message += f" must be {value}"
     elif rule in operators and _simple_schema(value):
         message += f" must be {operators[rule]} {value}"
-    elif rule == "enum" and _simple_schema(schema) and not any(k in where.lower() for k in REDACTED_KEYS):
+    elif (
+        rule == "enum" and isinstance(value, list) and _simple_schema(schema)
+        and not any(k in where.lower() for k in REDACTED_KEYS)
+    ):
         choices = [str(v) for v in value if isinstance(v, (str, int, float))]
         message += " must be one of " + ", ".join(choices) if len(choices) == len(value) else " failed enum"
     elif rule in ("minItems", "maxItems") and _simple_schema(value):

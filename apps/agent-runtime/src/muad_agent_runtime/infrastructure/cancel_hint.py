@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import uuid
 from collections.abc import Callable, Iterable
 from typing import Protocol, cast
@@ -32,7 +33,7 @@ class CancelHintStore(Protocol):
 
     async def is_set(self, run_id: uuid.UUID) -> bool: ...
 
-    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]: ...
+    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> builtins.set[uuid.UUID]: ...
 
     async def aclose(self) -> None: ...
 
@@ -44,7 +45,7 @@ class NullCancelHintStore:
     async def is_set(self, run_id: uuid.UUID) -> bool:
         return False
 
-    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
+    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> builtins.set[uuid.UUID]:
         return set()
 
     async def aclose(self) -> None:
@@ -69,7 +70,7 @@ class RedisCancelHintStore:
             logger.warning("cancel_hint_read_failed")
             return False
 
-    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
+    async def is_set_many(self, run_ids: Iterable[uuid.UUID]) -> builtins.set[uuid.UUID]:
         ids = list(dict.fromkeys(run_ids))
         if not ids:
             return set()

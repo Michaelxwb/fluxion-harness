@@ -27,6 +27,7 @@ from muad_agent_runtime.application.run_service import (
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
 from muad_common import TickBatcher
+from muad_common.tick_batcher import Renewal
 
 from agent_runtime.conftest import TenantContext
 
@@ -420,7 +421,6 @@ async def test_runtime_coordinator_hint_timeout_does_not_starve_renewals(
 async def test_runtime_renewal_budget_requeues_remaining_requests_without_starvation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from muad_agent_runtime.application.run_service import _RenewRequest
 
     coordinator = RunTickCoordinator()
     processed: list[str] = []
@@ -439,7 +439,7 @@ async def test_runtime_renewal_budget_requeues_remaining_requests_without_starva
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         futures.append(future)
         coordinator._pending_renewals.append(
-            _RenewRequest(
+            Renewal(
                 identity=ExecutionIdentity(
                     "tenant-a", uuid.uuid4(), f"owner-{index}", 1
                 ),
@@ -462,13 +462,12 @@ async def test_runtime_renewal_budget_requeues_remaining_requests_without_starva
 async def test_runtime_renewal_cancellation_and_errors_complete_pending_futures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from muad_agent_runtime.application.run_service import _RenewRequest
 
     for error in (asyncio.CancelledError(), RuntimeError("tick failed")):
         coordinator = RunTickCoordinator()
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         coordinator._pending_renewals.append(
-            _RenewRequest(
+            Renewal(
                 identity=ExecutionIdentity("tenant-a", uuid.uuid4(), "owner-a", 1),
                 lease_sec=60,
                 future=future,
@@ -551,7 +550,9 @@ async def test_runtime_cancel_confirmation_timeout_does_not_starve_tick(
         coordinator.register(run, hint_store=store, lease_sec=60)  # type: ignore[arg-type]
         await _wait_until(lambda: bool(store.calls))
         await asyncio.sleep(0.08)
-        entry = coordinator._entries[run.id]
+        registered = coordinator._batcher.get(run.id)
+        assert registered is not None
+        entry = registered.value
         assert entry.hint is True
         assert entry.cancelled is False
     finally:
@@ -615,7 +616,6 @@ async def test_cancel_probe_coordinator_query_timeout_returns_exception(
 async def test_runtime_renew_fallback_isolates_slow_row_and_prioritizes_deferred(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from muad_agent_runtime.application.run_service import _RenewRequest
 
     coordinator = RunTickCoordinator()
     slow_id = uuid.uuid4()
@@ -639,12 +639,12 @@ async def test_runtime_renew_fallback_isolates_slow_row_and_prioritizes_deferred
     healthy_future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
     coordinator._pending_renewals.extend(  # noqa: SLF001
         [
-            _RenewRequest(
+            Renewal(
                 identity=ExecutionIdentity("tenant-a", slow_id, "owner-a", 1),
                 lease_sec=60,
                 future=slow_future,
             ),
-            _RenewRequest(
+            Renewal(
                 identity=ExecutionIdentity("tenant-a", healthy_id, "owner-a", 1),
                 lease_sec=60,
                 future=healthy_future,
@@ -665,7 +665,6 @@ async def test_runtime_renew_fallback_isolates_slow_row_and_prioritizes_deferred
 async def test_runtime_renew_fallback_defers_rows_without_slot_and_keeps_fairness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from muad_agent_runtime.application.run_service import _RenewRequest
 
     coordinator = RunTickCoordinator()
     first_id, second_id = uuid.uuid4(), uuid.uuid4()
@@ -691,12 +690,12 @@ async def test_runtime_renew_fallback_defers_rows_without_slot_and_keeps_fairnes
     second: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
     coordinator._pending_renewals.extend(  # noqa: SLF001
         [
-            _RenewRequest(
+            Renewal(
                 identity=ExecutionIdentity("tenant-a", first_id, "owner-a", 1),
                 lease_sec=60,
                 future=first,
             ),
-            _RenewRequest(
+            Renewal(
                 identity=ExecutionIdentity("tenant-a", second_id, "owner-a", 1),
                 lease_sec=60,
                 future=second,
@@ -940,7 +939,6 @@ async def test_runtime_cancel_probe_cadence_uses_probe_start_time_with_redis_del
 async def test_expired_renewal_never_requeues_or_expires_a_healthy_sibling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from muad_agent_runtime.application.run_service import _RenewRequest
 
     coordinator = RunTickCoordinator()
     identity = ExecutionIdentity("tenant-a", uuid.uuid4(), "owner", 1)
@@ -953,8 +951,8 @@ async def test_expired_renewal_never_requeues_or_expires_a_healthy_sibling(
 
     monkeypatch.setattr(run_service_module, "renew_runs_batch", batch)
     coordinator._pending_renewals.extend([
-        _RenewRequest(identity, 60, expired, loop.time() - 1),
-        _RenewRequest(identity, 60, healthy, loop.time() + 1),
+        Renewal(identity, 60, expired, loop.time() - 1),
+        Renewal(identity, 60, healthy, loop.time() + 1),
     ])
     await coordinator._tick_renewals()
     with pytest.raises(TimeoutError):

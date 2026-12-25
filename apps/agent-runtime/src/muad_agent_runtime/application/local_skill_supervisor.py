@@ -115,6 +115,11 @@ class LocalSkillEntry:
     claim_started: float = field(default_factory=time.monotonic)
     stop_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
 
+    def record_once(self, result: SkillExecutionResult | None) -> None:
+        record, self.record_execution = self.record_execution, None
+        if record is not None:
+            record(result)
+
     def arm_lease(self, started: float) -> None:
         if self.cancel_reason is not None or self.drive is None or self.drive.done():
             return
@@ -408,7 +413,10 @@ class LocalSkillSupervisor:
                 entry.owner.owner,
                 entry.owner.epoch,
             )
-            if results.get(key, False):
+            renewed = results.get(key, False)
+            if renewed is None:
+                entry.next_renew_at = now + self._batcher.interval_sec
+            elif renewed:
                 entry.arm_lease(now)
             else:
                 entry.mark_cancel("LEASE_LOST")
@@ -420,14 +428,12 @@ class LocalSkillSupervisor:
             result, error = await self._collect_task(entry)
             if entry.cancel_reason is not None:
                 exit_reason = entry.cancel_reason
-                if entry.record_execution is not None:
-                    entry.record_execution(result)
+                entry.record_once(result)
                 return
             exit_reason = await self._complete_and_commit(entry, result, error)
         except asyncio.CancelledError:
             entry.mark_cancel("SHUTDOWN")
-            if entry.record_execution is not None:
-                entry.record_execution(None)
+            entry.record_once(None)
             raise
         except Exception as exc:  # noqa: BLE001 - one entry failure must not hurt others
             logger.exception(
@@ -527,9 +533,7 @@ class LocalSkillSupervisor:
             exit_reason = completion.exit_reason
             if entry.cancel_reason is not None:
                 status = await self._preserve_or_discard(entry, completion)
-                if status == "COMMITTED":
-                    return exit_reason
-                return entry.cancel_reason
+                return exit_reason if status == "COMMITTED" else entry.cancel_reason
             await commit_local_skill_result(
                 factory,
                 entry.owner,
@@ -540,16 +544,12 @@ class LocalSkillSupervisor:
             )
             entry.committed = True
             return exit_reason
-        except asyncio.CancelledError:
-            status = await self._preserve_or_discard(entry, completion)
-            if status == "COMMITTED":
+        except (asyncio.CancelledError, LocalSkillFenceRejected) as exc:
+            if await self._preserve_or_discard(entry, completion) == "COMMITTED":
                 return exit_reason
-            entry.mark_cancel("SHUTDOWN")
-            raise
-        except LocalSkillFenceRejected:
-            status = await self._preserve_or_discard(entry, completion)
-            if status == "COMMITTED":
-                return exit_reason
+            if isinstance(exc, asyncio.CancelledError):
+                entry.mark_cancel("SHUTDOWN")
+                raise
             entry.mark_cancel("LEASE_LOST")
             return "LEASE_LOST"
         except Exception as exc:  # noqa: BLE001 - visible fallback so the Run is not stranded

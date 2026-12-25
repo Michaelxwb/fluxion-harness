@@ -3,13 +3,13 @@
 ---
 # Tasks: agent-run-effectiveness
 
-依据同目录 PRD v0.14、`agent-run-effectiveness.backend.design.md` v0.7、`agent-run-effectiveness.frontend.design.md` v0.3 与 `agent-run-effectiveness.scenarios.md`（含联合整改补验）。实现遵循 CLAUDE.md、相关 Spec 与项目约定：最简最优设计、优先封装复用；不做兼容层/双写/过渡适配；改动不引发无关行为；降低 DB IO/往返且性能不降；规范阻塞最优设计时通过 Spec Delta 修正。
+依据同目录 PRD v0.14、`agent-run-effectiveness.backend.design.md` v0.8、`agent-run-effectiveness.frontend.design.md` v0.3 与 `agent-run-effectiveness.scenarios.md`（含联合整改补验）。实现遵循 CLAUDE.md、相关 Spec 与项目约定：最简最优设计、优先封装复用；不做兼容层/双写/过渡适配；改动不引发无关行为；降低 DB IO/往返且性能不降；规范阻塞最优设计时通过 Spec Delta 修正。
 
 **覆盖范围（PRD v0.14 交付项）**：A01–A03、A08–A10、A13、I01–I07、C01–C04、FEAT-15、FEAT-16、FEAT-17/18（以 I 项验收）、FEAT-19、FEAT-21；V01–V03 运维/人工留证。**不纳入本需求**：A04/A05/A06/A07/A11/A12、FEAT-13、FEAT-20/22、S01–S03、agent-tools 整包搬迁、其它同名工具统一。
 
 **原交付任务总览与依赖**：
 - 第一批（独立修复/基础，可并行）：TASK-001(A01)、TASK-002(A02)、TASK-003(A03)、TASK-004(A08)、TASK-006(A09)、TASK-007(A10)、TASK-008(I01/I02)、TASK-009(I05/I06)、TASK-010(I03/I04/I07 测量)、TASK-011(C01)、TASK-012(C02)、TASK-015(FEAT-16)
-- 依赖链：TASK-005(A13)←TASK-004；TASK-013(C03)←TASK-003,011,012；TASK-014(C04)←TASK-013；TASK-016(FEAT-19)；TASK-017(FEAT-15 基础)→TASK-018(FEAT-15 能力)←TASK-016；TASK-019(FEAT-21)；TASK-020(V01)←TASK-006,010,019；TASK-021(V02)←TASK-006,009；TASK-022(V03)←TASK-001–TASK-009、TASK-014、TASK-015、TASK-016、TASK-018、TASK-019、TASK-020、TASK-021（经依赖传递覆盖全部交付 TASK）
+- 依赖链：TASK-005(A13)←TASK-004；TASK-013(C03)←TASK-003,011,012；TASK-014(C04)←TASK-013；TASK-016(FEAT-19)；TASK-017(FEAT-15 基础)→TASK-018(FEAT-15 能力)←TASK-016；TASK-019(FEAT-21)；TASK-020(V01)←TASK-006,010,019；TASK-021(V02)←TASK-006,009,035；TASK-022(V03)←TASK-001–TASK-009、TASK-014、TASK-015、TASK-016、TASK-018、TASK-019、TASK-020、TASK-021（经依赖传递覆盖全部交付 TASK）
 
 **设计追溯**：A01→TASK-001；A02→TASK-002；A03→TASK-003；A08→TASK-004；A13→TASK-005；A09→TASK-006；A10→TASK-007；I01/I02→TASK-008；I05/I06→TASK-009；I03/I04/I07→TASK-010；C01→TASK-011；C02→TASK-012；C03→TASK-013；C04→TASK-014；FEAT-16→TASK-015；FEAT-19→TASK-016；FEAT-15→TASK-017/018；FEAT-21→TASK-019；V01–V03→TASK-020/021/022；FEAT-17/18 以 I01–I07（TASK-008/009/010）验收。
 
@@ -23,7 +23,8 @@
 | 生命周期 | 016 → 017 → 018 → 024 → 028 → 032 | R01 调度、R07 索引前置、R06 停止、R09 配额与节拍、R11 占位 |
 | 持久化与恢复 | 008 → 023 → 033 → 034 | R02 执行权、R05 整轮正文、R07 恢复、R08 等待查询 |
 | 输入与诊断 | 006 → 001 → 003 → 012 → 014 | R03、R04、R10、R12 源码与发布包 |
-| 联验 | 020 → 021 → 022 | V01 目标性能、V02 企微、V03 发布回滚 |
+| 企微入站 | 035 → 021 | §3.4.7 F-01 修复与自动化回归，V02 真实企微复测 |
+| 联验 | 020、021 → 022 | V01 目标性能和 V02 企微均通过后执行 V03 发布回滚 |
 
 **执行与留证**
 
@@ -81,6 +82,7 @@ schema_problem 仅采用公开约束，分配前限制深度、长度、元素�
 - [x] 场景 S-01/E-01 验证/留档
 
 - [x] 联合整改 · 示例通过原校验，拒绝路径内存有界且无泄漏
+- [x] 复审 3cc7ea45 · 枚举约束缺失时保留校验失败信息，避免遍历未设置的值。
 
 ### Spec Delta
 
@@ -93,6 +95,7 @@ schema_problem 仅采用公开约束，分配前限制深度、长度、元素�
 - [2026-12-23] created
 - [2026-12-23T16:04:08.761Z] started tests=94c5d4942fa7
 - [2026-12-25T09:09:08.627Z] reopen: 联合整改2026-12-25
+- [2026-12-25T13:13:23.466Z] reopen: 复审3cc7ea45：校验错误的枚举值读取边界
 
 ### Verification
 
@@ -104,6 +107,8 @@ schema_problem 仅采用公开约束，分配前限制深度、长度、元素�
 - 2026-12-23T16:07:25.804Z PASS commands=1/1 executed=1 deduped=0 elapsed=3928ms tests=94c5d4942fa7 head=077531200c4f dirty=1
   - unit PASS exit=0
 - 2026-12-25T09:09:13.102Z PASS commands=1/1 executed=1 deduped=0 elapsed=4072ms tests=94c5d4942fa7 head=077531200c4f dirty=1
+  - unit PASS exit=0
+- 2026-12-25T13:14:06.110Z PASS commands=1/1 executed=1 deduped=0 elapsed=4861ms tests=94c5d4942fa7 head=3cc7ea459d5d dirty=1
   - unit PASS exit=0
 ## TASK-002: A02 草稿 expected_revision 统一解析
 
@@ -365,7 +370,7 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 - **Source**: agent-run-effectiveness.backend.design.md#3.2、3.3.2、3.4.1–3.4.3、3.7、3.4.5、3.4.6
 - **Scenarios**: S-05, S-25, E-05, B-01, E-26
 - **Spec-Refs**: arch/harness-arch, artifact/harness-skill, test/harness-test, logging/harness-log, worker/harness-worker
-- **Paths**: packages/agent-tools/src/muad_agent_tools/shared/**, packages/agent-tools/src/muad_agent_tools/ports.py, packages/agent-tools/pyproject.toml, packages/agent-core/src/muad_agent_core/tools/attachments.py, packages/agent-core/src/muad_agent_core/tools/__init__.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/archive_reader.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/member_paths.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/archive_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_import.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/agent-runtime/pyproject.toml, apps/agent-worker/pyproject.toml, uv.lock, tests/agent_core/test_shared_attachment_tools.py, tests/test_attachment_contract.py, tests/agent_runtime/test_attachment_tools.py, tests/agent_runtime/test_archive_tools.py, tests/agent_runtime/test_draft_import.py, tests/agent_worker/test_scheduled_v2_agentic_adapter.py, tests/architecture/test_agent_tools_boundaries.py, tests/agent_worker/test_attachment_resolver.py
+- **Paths**: packages/agent-tools/src/muad_agent_tools/shared/**, packages/agent-tools/src/muad_agent_tools/ports.py, packages/agent-tools/pyproject.toml, packages/agent-core/src/muad_agent_core/tools/attachments.py, packages/agent-core/src/muad_agent_core/tools/__init__.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/archive_reader.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/member_paths.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/archive_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_import.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/agent-runtime/pyproject.toml, apps/agent-worker/pyproject.toml, uv.lock, tests/agent_core/test_shared_attachment_tools.py, tests/test_attachment_contract.py, tests/agent_runtime/test_attachment_tools.py, tests/agent_runtime/test_archive_tools.py, tests/agent_runtime/test_draft_import.py, tests/agent_worker/test_scheduled_v2_agentic_adapter.py, tests/architecture/test_agent_tools_boundaries.py, tests/agent_worker/test_attachment_resolver.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/final_media.py, tests/agent_runtime/test_artifact_read_scope.py, tests/agent_runtime/test_media_compat.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -376,7 +381,7 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 [
   {
     "id": "attachment-shared",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_core/test_shared_attachment_tools.py", "tests/test_attachment_contract.py", "tests/agent_runtime/test_attachment_tools.py", "tests/agent_runtime/test_archive_tools.py", "tests/agent_runtime/test_draft_import.py", "tests/agent_worker/test_scheduled_v2_agentic_adapter.py", "tests/architecture/test_agent_tools_boundaries.py", "tests/agent_worker/test_attachment_resolver.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_core/test_shared_attachment_tools.py", "tests/test_attachment_contract.py", "tests/agent_runtime/test_attachment_tools.py", "tests/agent_runtime/test_archive_tools.py", "tests/agent_runtime/test_draft_import.py", "tests/agent_worker/test_scheduled_v2_agentic_adapter.py", "tests/architecture/test_agent_tools_boundaries.py", "tests/agent_worker/test_attachment_resolver.py", "tests/agent_runtime/test_artifact_read_scope.py", "tests/agent_runtime/test_media_compat.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -406,6 +411,8 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 
 - [x] 联合整改 · 排队零读取，真实解析完成才释放容量
 
+- [x] 复审 3cc7ea45 · 共享文件解析、错误映射和有界分段读取。两宿主先核属再传入存储路径解析函数，图片提示和文档缓存命中跳过路径解析。
+
 ### Spec Delta
 
 ```json
@@ -418,6 +425,7 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 - [2026-12-23T16:15:06.175Z] started tests=2e2611d15bce
 - [2026-12-25T09:04:46.803Z] reopen: 联合整改2026-12-25
 - [2026-12-25T09:56:18.245Z] reopen: 联合整改2026-12-25
+- [2026-12-25T13:14:22.444Z] reopen: 复审3cc7ea45：双宿主附件装配复用、消除重复读取与类型错误
 
 ### Verification
 
@@ -433,6 +441,8 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 - 2026-12-25T09:08:49.220Z PASS commands=1/1 executed=1 deduped=0 elapsed=87319ms tests=48f3ac475cbc head=077531200c4f dirty=1 tests-changed
   - attachment-shared PASS exit=0
 - 2026-12-25T09:59:47.261Z PASS commands=1/1 executed=1 deduped=0 elapsed=88103ms tests=48f3ac475cbc head=077531200c4f dirty=1 tests-changed
+  - attachment-shared PASS exit=0
+- 2026-12-25T13:18:42.100Z PASS commands=1/1 executed=1 deduped=0 elapsed=98099ms tests=84d2dcdec639 head=3cc7ea459d5d dirty=1 tests-changed
   - attachment-shared PASS exit=0
 ## TASK-007: A10 内容读取默认分页按字节预算主导
 
@@ -498,7 +508,7 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 - **Source**: agent-run-effectiveness.backend.design.md#3.3.4、3.4.3、3.7.2/3.7.3、3.4.5、3.4.6
 - **Scenarios**: S-08, S-09, E-08, S-18, S-27, E-23
 - **Spec-Refs**: artifact/harness-skill, persistence/harness-data, logging/harness-log, test/harness-test, time/harness-time, snapshot/harness-snapshot
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-worker/src/muad_agent_worker/worker/skill_outputs.py, apps/agent-worker/src/muad_agent_worker/metrics.py, packages/agent-core/src/muad_agent_core/skill/contracts.py, packages/artifact-store/src/muad_artifact_store/immutable.py, tests/agent_runtime/test_output_artifacts.py, tests/agent_runtime/test_output_registration_performance.py, tests/agent_runtime/test_artifact_output_registration.py, tests/agent_runtime/test_scheduled_v2_task_artifacts.py, tests/agent_core/test_sandboxed_skill_executor.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py, tests/agent_runtime/test_local_skill_wait.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py, apps/agent-runtime/src/muad_agent_runtime/api/artifacts.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-worker/src/muad_agent_worker/worker/skill_outputs.py, apps/agent-worker/src/muad_agent_worker/metrics.py, packages/agent-core/src/muad_agent_core/skill/contracts.py, packages/artifact-store/src/muad_artifact_store/immutable.py, tests/agent_runtime/test_output_artifacts.py, tests/agent_runtime/test_output_registration_performance.py, tests/agent_runtime/test_artifact_output_registration.py, tests/agent_runtime/test_scheduled_v2_task_artifacts.py, tests/agent_core/test_sandboxed_skill_executor.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py, tests/agent_runtime/test_local_skill_wait.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -550,6 +560,7 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 - [2026-12-23] created
 - [2026-12-23T16:29:40.829Z] started tests=8c5d574c2314
 - [2026-12-25T08:48:19.892Z] reopen: 联合整改2026-12-25
+- [2026-12-25T13:33:45.319Z] reopen: 复审3cc7ea45：登记复用归属并收拢流式暂存和取消清理
 
 ### Verification
 
@@ -559,6 +570,8 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 - 2026-12-23T16:31:42.118Z PASS commands=1/1 executed=1 deduped=0 elapsed=37601ms tests=8c5d574c2314 head=077531200c4f dirty=1
   - output-baseline PASS exit=0
 - 2026-12-25T08:50:45.006Z PASS commands=1/1 executed=1 deduped=0 elapsed=74840ms tests=5bfb4ab4cdae head=077531200c4f dirty=1 tests-changed
+  - output-baseline PASS exit=0
+- 2026-12-25T13:39:24.736Z PASS commands=1/1 executed=1 deduped=0 elapsed=96892ms tests=5bfb4ab4cdae head=3cc7ea459d5d dirty=1 tests-changed
   - output-baseline PASS exit=0
 ## TASK-009: I05/I06 离线发布与 append 有界流式化
 
@@ -666,6 +679,7 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 
 - [2026-12-23] created
 - [2026-12-23T16:33:20.247Z] started tests=c0a1b30ff7ca
+- [2026-12-25T13:25:38.952Z] reopen: 复审3cc7ea45：隔离复制探针临时文件并保留真实失败证据
 
 ### Verification
 
@@ -673,6 +687,8 @@ agent-core 对可信 SkillContractError 仅投影允许的 reason、repair。Run
 
 ---
 - 2026-12-23T16:37:41.928Z PASS commands=1/1 executed=1 deduped=0 elapsed=6706ms tests=c0a1b30ff7ca head=077531200c4f dirty=1
+  - measurements PASS exit=0
+- 2026-12-25T13:27:55.979Z PASS commands=1/1 executed=1 deduped=0 elapsed=8337ms tests=c0a1b30ff7ca head=3cc7ea459d5d dirty=1
   - measurements PASS exit=0
 ## TASK-011: C01 Creator 主流程与模板失败信封对齐
 
@@ -1162,7 +1178,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - **Source**: agent-run-effectiveness.backend.design.md#3.3.4、3.4.3–3.4.4、3.5.2、3.7、3.4.5、3.4.6
 - **Scenarios**: S-18, S-27, E-13, E-14, B-02, S-20, S-24, E-21
 - **Spec-Refs**: arch/harness-arch, persistence/harness-data, snapshot/harness-snapshot, worker/harness-worker, artifact/harness-skill, test/harness-test, time/harness-time
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/**, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, packages/common/src/muad_common/settings.py, .env.example, deploy/k8s/base/configmap.yaml, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_runner_executor.py, tests/agent_runtime/test_capacity_cancel.py, tests/agent_core/test_sandboxed_skill_executor.py, tests/test_configuration_convergence.py, tests/test_configuration_inventory.py, packages/platform-sdk/src/muad_platform_sdk/egress_segment_supervisor.py, tests/sdk/test_egress_segment_supervisor.py, tests/sdk/test_configured_egress.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/**, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, packages/common/src/muad_common/settings.py, .env.example, deploy/k8s/base/configmap.yaml, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_runner_executor.py, tests/agent_runtime/test_capacity_cancel.py, tests/agent_core/test_sandboxed_skill_executor.py, tests/test_configuration_convergence.py, tests/test_configuration_inventory.py, packages/platform-sdk/src/muad_platform_sdk/egress_segment_supervisor.py, tests/sdk/test_egress_segment_supervisor.py, tests/sdk/test_configured_egress.py, packages/platform-sdk/src/muad_platform_sdk/configured_egress.py, packages/agent-core/src/muad_agent_core/agent/runner.py, apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/execution_checkpoint.py, tests/agent_core/adjudication/test_review_pending_synthesis.py, tests/agent_runtime/test_human_input_resolution_context.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1173,7 +1189,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 [
   {
     "id": "local-skill-wait",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_local_skill_wait.py", "tests/agent_runtime/test_runner_executor.py", "tests/agent_runtime/test_capacity_cancel.py", "tests/agent_core/test_sandboxed_skill_executor.py", "tests/sdk/test_egress_segment_supervisor.py", "tests/sdk/test_configured_egress.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_local_skill_wait.py", "tests/agent_runtime/test_runner_executor.py", "tests/agent_runtime/test_capacity_cancel.py", "tests/agent_core/test_sandboxed_skill_executor.py", "tests/sdk/test_egress_segment_supervisor.py", "tests/sdk/test_configured_egress.py", "tests/agent_core/adjudication/test_review_pending_synthesis.py", "tests/agent_runtime/test_command_review_resume_replay.py", "tests/agent_runtime/test_human_input_resolution_context.py"],
     "timeout": 300,
     "parallel": false
   },
@@ -1203,6 +1219,9 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 ### Checklist
 
+- [x] 长等待与待审同轮先收口本地操作，再逐条审核，批准、拒绝与再挂起复用同一批次执行路径。
+- [x] 连续续跑保留已外置结果引用。单行锁冲突仅重试受影响操作，保留原安全停止时限。
+
 - [x] inline grace 快路径与长执行持久转等待实现
 - [x] inline grace 配置登记 SharedSettings/.env.example/ConfigMap/配置盘点并通过收敛测试
 - [x] ownership/fencing/租约续租/取消/崩溃扫描/关闭清理/trust 登记
@@ -1225,6 +1244,9 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-25T08:36:36.680Z] reopen: 联合整改2026-12-25
 - [2026-12-25T10:01:00.130Z] reopen: 联合整改2026-12-25
 - [2026-12-25T10:06:50.686Z] reopen: 联合整改2026-12-25
+- [2026-12-25T12:31:01.060Z] reopen: 复审3cc7ea45：审核与长等待同轮冲突、批准恢复、历史引用及续租隔离
+- [2026-12-25T13:43:07.001Z] reopen: 复审3cc7ea45：合并同步执行路径与出站资源清理并联验
+- [2026-12-25T13:48:04.959Z] reopen: 复审3cc7ea45：统一输入和审核挂起时的心跳交还与事务边界
 
 ### Verification
 
@@ -1244,6 +1266,18 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
   - local-skill-wait PASS exit=0
   - config-contract PASS exit=0
 - 2026-12-25T10:09:46.497Z PASS commands=2/2 executed=2 deduped=0 elapsed=104533ms tests=77bb93deee2f head=077531200c4f dirty=1 tests-changed
+  - local-skill-wait PASS exit=0
+  - config-contract PASS exit=0
+- 2026-12-25T12:41:46.208Z FAIL commands=1/2 executed=2 deduped=0 elapsed=114104ms tests=efb3237f7657 head=3cc7ea459d5d dirty=1 tests-changed
+  - local-skill-wait PASS exit=0
+  - config-contract FAIL exit=1
+- 2026-12-25T12:43:52.445Z PASS commands=2/2 executed=2 deduped=0 elapsed=109873ms tests=efb3237f7657 head=3cc7ea459d5d dirty=1 tests-changed
+  - local-skill-wait PASS exit=0
+  - config-contract PASS exit=0
+- 2026-12-25T13:46:09.092Z PASS commands=2/2 executed=2 deduped=0 elapsed=123503ms tests=efb3237f7657 head=3cc7ea459d5d dirty=1 tests-changed
+  - local-skill-wait PASS exit=0
+  - config-contract PASS exit=0
+- 2026-12-25T13:51:46.944Z PASS commands=2/2 executed=2 deduped=0 elapsed=116912ms tests=efb3237f7657 head=3cc7ea459d5d dirty=1 tests-changed
   - local-skill-wait PASS exit=0
   - config-contract PASS exit=0
 ## TASK-019: FEAT-21 长程 IO 容量 harness、profile 与回归护栏
@@ -1305,6 +1339,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-23] created
 - [2026-12-23T18:19:41.934Z] started tests=b9ce77ac32be
 - [2026-12-25T08:24:39.544Z] reopen: 联合整改2026-12-25
+- [2026-12-25T13:21:25.594Z] reopen: 复审3cc7ea45：容量测量职责拆分与流式登记门禁
+- [2026-12-25T13:46:57.329Z] reopen: 复审3cc7ea45：补齐容量工具的独立严格类型检查
 
 ### Verification
 
@@ -1317,9 +1353,13 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
   - capacity-harness PASS exit=0
 - 2026-12-25T08:31:36.722Z PASS commands=1/1 executed=1 deduped=0 elapsed=13223ms tests=7528f2f38c66 head=077531200c4f dirty=1 tests-changed
   - capacity-harness PASS exit=0
+- 2026-12-25T13:25:32.422Z PASS commands=1/1 executed=1 deduped=0 elapsed=14113ms tests=7528f2f38c66 head=3cc7ea459d5d dirty=1 tests-changed
+  - capacity-harness PASS exit=0
+- 2026-12-25T13:47:57.826Z PASS commands=1/1 executed=1 deduped=0 elapsed=15520ms tests=7528f2f38c66 head=3cc7ea459d5d dirty=1 tests-changed
+  - capacity-harness PASS exit=0
 ## TASK-020: V01 目标环境 NFS/多节点容量与混合负载验证
 
-- **Status**: blocked
+- **Status**: in-progress
 - **Depends**: TASK-006, TASK-010, TASK-019, TASK-001, TASK-003, TASK-014, TASK-028, TASK-032, TASK-034
 - **Source**: agent-run-effectiveness.backend.design.md#4.1、4.2、5、3.4.5、3.4.6、3.7.4
 - **Scenarios**: S-22, S-20, S-21, S-25, S-27, E-27
@@ -1373,6 +1413,9 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-25T09:19:15.857Z] block: 长任务本地样本PG成本增加，缺目标多节点NFS及同口径性能通过证据
 - [2026-12-25T09:38:24.807Z] started tests=4f53cda18c2b
 - [2026-12-25T09:43:50.161Z] block: 本地 N=2 长任务 PG 开销仍高于 07753120，短任务延迟有波动，缺目标多节点 NFS 性能验收
+- [2026-12-25T11:21:22.114Z] started tests=4f53cda18c2b
+- [2026-12-25T11:32:52.315Z] block: 目标多节点 K8s/RWX PVC NFS 环境及基线 07753120/候选双部署缺失（仅单节点 OrbStack 与本地栈）；未执行目标 A/B 与容量验收。证据 evidence/task-020-021-webchat-2026-12-25/candidate-environment.json、environment-checks.txt
+- [2026-12-25T14:09:43.181Z] started tests=4f53cda18c2b
 
 ### Verification
 
@@ -1426,14 +1469,16 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 - 本地模拟（2026-12-24，用户确认）：`S-22` 本地隔离栈 ladder 1,2,4 全 COMPLETED；OrbStack K8s 双 NFS PV 吞吐/IOPS/尾延迟与跨 Pod 共享卷可见性通过；证据 `evidence/TASK-020-022-local-simulation-summary.json`、`S-22-local-*.json`。边界：非目标 NFS/多节点/1C·2Gi 容量结论，目标环境 V01 仍待后续环境复核。
 
+**2026-12-25 目标环境验收执行尝试（blocked，未通过）。** 候选为 HEAD `3cc7ea45` 加未提交工作区差异（排除 `.code-flow`/`.data` 的 code diff SHA256 `84b6ca050bc20bd0c604ee94d953d58e369055f41ef66b7c9bf0550e41b9966c`）；本地 dev 五单元栈从该工作区启动，DB alembic head `0073`。已自主排查可用环境：`KUBECONFIG` 仅 `orbstack` 单节点且 `~/.kube/config` 也只有该 context，1 node、StorageClass `local-path`；`muad-acceptance` 命名空间的 `muad-artifacts-rwx`/`muad-workspaces-rwx` 是 2 天前的本地 userspace NFS PV，Runtime/Worker 镜像为 2 天前本地构建 `local/muad-suite:ar-final`（`sha256:661c620d…`）/`ar-current`（`sha256:ea7b1ed3…`），不是当前候选构建；无目标多节点 RWX PVC/NFS 集群、无基线 `07753120` 与候选的目标环境部署/双库对。因此本轮未执行目标环境 A/B、故障注入或 SQL/PG/Redis/NFS/镜像容量指标；按规则不以本地 OrbStack 单节点结果替代目标验收，任务保持 blocked（owner：环境/运维提供目标多节点集群、真实 RWX PVC/NFS、候选镜像 digest、基线镜像与隔离双库 Schema）。证据：`.data/acceptance/agent-run-effectiveness/evidence/task-020-021-webchat-2026-12-25/candidate-environment.json`、`environment-checks.txt`。
+
 ---
 - 2026-12-23T18:32:31.323Z SKIPPED commands=0/0 executed=0 deduped=0 tests=4f53cda18c2b head=077531200c4f dirty=1 reason=需要目标 RWX PVC/NFS 多节点与真实混合负载环境，人工场景 S-22 留证，不能用本地模拟替代。
 ## TASK-021: V02 企微大附件交付边界复测
 
 - **Status**: blocked
-- **Depends**: TASK-006, TASK-009
-- **Source**: agent-run-effectiveness.backend.design.md#4.1、4.2、5、3.4.5、3.4.6
-- **Scenarios**: S-23, S-25, E-26
+- **Depends**: TASK-006, TASK-009, TASK-035
+- **Source**: agent-run-effectiveness.backend.design.md#4.1、4.2、5、3.4.5、3.4.6、3.4.7
+- **Scenarios**: S-23, S-25, E-26, S-31, B-08, E-28
 - **Spec-Refs**: im/harness-im, test/harness-test, artifact/harness-skill
 - **Paths**:
 - **E2E**:
@@ -1468,6 +1513,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [x] S-23 本地模拟留档（真实通道 16MiB 回执/下载哈希尚未确认）
 
 - [ ] 联合整改 · 真实企微边界交付和权限证据齐备
+- [ ] F-01 · TASK-035 完成后按 S-31 用三份不同的 16 MiB 文件分别与文字同发。逐次留存真实企微时间线、单 Run、附件校验值、读取标记与回复。按 B-08、E-28 记录边界和异常复测，注明受控注入的样本。
 
 ### Spec Delta
 
@@ -1481,12 +1527,25 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-23T18:32:35.943Z] started tests=4f53cda18c2b
 - [2026-12-25T09:19:15.924Z] reopen: 联合整改2026-12-25
 - [2026-12-25T09:20:15.011Z] block: 缺真实测试企微通道及实际收件下载证据
+- [2026-12-25T11:21:22.263Z] started tests=4f53cda18c2b
+- [2026-12-25T11:32:52.369Z] block: webchat 端到端 16MiB 出/入站、下载哈希与多附件通过；真实企微内部提交 16MiB 出站 DELIVERED，但真实入站/客户端下载 SHA256 未验证且终态 DEGRADED/REPLY_REF_EXPIRED。证据 evidence/task-020-021-webchat-2026-12-25/acceptance-summary.json
+- [2026-12-25T11:48:13.585Z] started tests=4f53cda18c2b
+- [2026-12-25T12:09:30.035Z] block: 真实企微桌面端复测：16MiB/小文件出站、小文件入站与客户端下载哈希通过；发现 F-01：16MiB 文件与文字同次发送时文字先启动 Run，文件批到达被 RUN_BUSY 拒绝，附件未登记/读取；真实边界/重试去重/并发解析未复测。证据 evidence/task-020-021-webchat-2026-12-25/wecom-live-e2e-summary.json
+- [2026-12-25T14:09:04.083Z] started tests=4f53cda18c2b
+- [2026-12-25T15:18:19.078Z] block: F-01 在真实企微 3 份不同 16MiB 文件+文字同发场景 3/3 复现：text 批 members=1 先启动 Run，file push 晚 1.376-1.784s 后命中 RUN_BUSY，无 INBOUND_DOCUMENT/读取；出站16MiB、小文件同发、16MiB单发、多格式多附件、边界/ dedupe/权限/20文档并发自动化通过。报告 evidence/task-021-wecom-retest-20261225-223124/TASK-021-acceptance-report.md
 
 ### Verification
 
 - 2026-12-25 联合整改 · 企微媒体及上传、产物登记与配置清单联合回归 72 项通过，SDK 触发 2 条弃用告警。缺真实测试企微目标、发送授权和下载回执。
 
 - 本地模拟（2026-12-24，用户确认）：协议探针下 16MiB 企微出站 32 分片上传哈希一致/回执 0/DELIVERED/重试去重，16MiB 入站解密落库校验一致；证据 `evidence/S-23-local-simulation.json`。真实企微出站仍为 `UNKNOWN/DELIVERY_OUTCOME_UNKNOWN` 留档，真实通道 16MiB 回执/下载哈希仍待渠道环境确认。
+
+**2026-12-25 浏览器 webchat 端到端与真实企微出站复测（部分通过，仍 blocked）。** 候选为 HEAD `3cc7ea45` 加未提交工作区差异（code diff SHA256 `84b6ca050bc20bd0c604ee94d953d58e369055f41ef66b7c9bf0550e41b9966c`）。通过 kimi-webbridge 控制真实 Console webchat（`session=agent-run-acceptance`，tab `394776575`，URL `http://localhost:5173/chat/2ebfbf9b-d7fd-46e9-be91-a867c4fb5494?conversation=7036dd2f-208b-4dce-a648-c5e139cd8eb0`）完成 4 个 Run，全部 `COMPLETED`：① `e2e-baseline-big-output` Run `ea437b31-b82d-4a49-a52c-89b7c10fbbe5` 生成 `OUTPUT` artifact `00328f00-9864-4d34-bd57-c5de39d5aae8`（16,777,216B，`sha256:341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`），在 UI 点击附件下载按钮，真实客户端落盘大小与 SHA256 完全一致；② 上传 62B 文本附件 Run `fc166750-c35d-4f4b-b2ad-41853facc651`，`read_attachment` 完整读回 40 字符且落库 checksum `d33a3f6a…` 一致；③ 同时上传 2 个附件 Run `0630a656-d591-4299-849f-2258dc866390`（23B `MULTI-A-20261225` 与 24B CSV，artifact `7b6784e3…`/`09d3d0d4…`）均完整读回；④ 上传 16MiB 文本 Run `14334199-3ada-446b-8d4f-8ffba39b3fc4` 落库 16,777,216B、checksum `e6c907c2…` 与源一致，`read_attachment(limit=10)` 仅返回 `AAAAAAAAAA` 未读全文。证据：`.data/acceptance/agent-run-effectiveness/evidence/task-020-021-webchat-2026-12-25/acceptance-summary.json`、`downloaded-big-output.bin`、`webchat-*.png`。说明：Chrome 扩展未开启文件 URL 访问，上传通过在真实 composer file input 注入 File/DataTransfer + 点击真实发送按钮完成（未走系统文件选择器）。
+真实企微侧以 Runtime 内部 `/v1/conversations` + `/v1/runs` 携带真实 WECOM 通道身份（entry `e149ef95…`、bot `aiblnVC…`、测试接收人 `XuWenBin`）提交 16MiB Run `9b31c026-238c-4844-a060-8d95d4e87b18`：artifact `f276885b-80b9-4f2b-a77c-c454a45daad1` 16,777,216B/同 checksum，`ARTIFACT` 投递 attempt=1 `DELIVERED`（11:30:13Z），`control.artifact_delivery_audit` `DELIVERED`，connector WebSocket `aibot_send_msg` ack；该提交非真实企微入站，终态消息投递为 `DEGRADED/REPLY_REF_EXPIRED`。未验证：真实企微客户端实际下载后的文件大小/SHA256（WeCom 桌面 UI 不可控、本地缓存无该 16MiB 文件）、真实企微入站 16MiB 及解密登记路径、真实渠道超限两侧/重试去重/并发解析/租户权限本轮复测。缺真实客户端下载哈希与真实入站回执，任务保持 blocked（owner：渠道/测试环境提供真实客户端收件下载核验与新鲜企微入站 reply ref；目标验收需在可交互企微客户端环境复测）。证据：同目录 `real-wecom-16m-internal-run.json`、`.log`、`acceptance-summary.json`。
+
+**2026-12-25 20:00 真实企微桌面端复测补充（发现 F-01，仍 blocked）。** 通过 AppleScript/CoreGraphics 控制已登录企微桌面端「fluxion测试」BOT 会话：① 16MiB 出站：发送自然语言请求 Run `d6ca2f15-59ad-46ca-898b-6fe9f7ed29ac` `COMPLETED`，artifact `0b8fb808-43f4-4217-a9b1-15bdb4241d33` 16,777,216B/`sha256:341aacac…`，`ARTIFACT`+`TERMINAL` 均 `DELIVERED` attempt=1，UI 收到回复与文件卡；此前内部提交 Run `9b31c026…` 的同 checksum 文件卡点击下载后落入 WeCom 客户端缓存 `big-output.bin` 16,777,216B，SHA256 与源一致（live 消息为同内容缓存去重）。② 小文件出站：Run `5820fad5-f7d9-4b15-8570-37bec28156c8` `COMPLETED`，`live-small.txt` artifact `04323760…` 28B `sha256:e7a103ba…`，ARTIFACT+TERMINAL `DELIVERED`，客户端自动落盘哈希一致。③ 小文件入站：在企微 composer 附加 42B 文件并发送提示 Run `6744f9ca-fd2d-418c-93f6-072119883cf1` `COMPLETED`，`INBOUND_DOCUMENT` artifact `ca94a9ae…` 42B `sha256:f8477e1b…` 与源一致，`read_attachment`/`search_attachment` 返回含换行的完整内容，TERMINAL `DELIVERED`。④ **F-01（16MiB 入站+提示词同次发送失败）**：附加 16MiB `wecom-inbound-16m-20261225.txt`（`sha256:e6c907c2…`）并输入提示同次发送；WeCom 将文字与文件推送为两条独立 push（text msgid `9132c987…` 20:06:40.117，300ms quiet 后 20:06:40.436 `members=1` 成批并启动 Run `4988af61-94c5-4604-947e-8cf1885e3f2d`；file msgid `af896adb…` 20:06:41.395 才到达，20:06:45.218 下载 16MiB，20:06:45.529 成批提交时 Run 仍在运行，gateway 20:06:47.126 `inbound_dependency_error code=RUN_BUSY`，无 16MiB `INBOUND_DOCUMENT` 落库）。助手先回复“本条消息里没有检测到附件…”，客户端随后显示“已收到 1 个附件 / 上一条还在处理，这条暂未处理…”。对照 42B 入站文件 push 间隔 64ms、`members=2` 聚合成功，说明大文件上传延迟超过 `im.inbound_batch_quiet_ms` 后文字批先启动 Run，文件批命中单活跃 Run 的 `RUN_BUSY`；影响 16MiB 入站附件下载/解密/登记/读取验收不通过，建议评估批次窗口/同路由紧随媒体合并（详见 `wecom-live-e2e-summary.json` F-01）。验证期间另有本地 dev 并发代码编辑/临时脚本触发 reload 导致辅助 Run `bcbca5fc…` `RUN_SHUTDOWN`（非产品结论）。结论：出站与小文件入站/客户端哈希已验证，但 F-01 未修复且真实渠道边界/重试去重/并发解析未复测，TASK-021 仍 blocked。证据：同目录 `wecom-live-e2e-summary.json`、`wecom-live-*.json`、`wecom-inbound-attachment-e2e.json`、`wecom-inbound-16m-failure.json/.png`、`wecom-client-download-internal-run.json`。
+
+**2026-12-25 23:15 真实企微专项复测（F-01 3/3 复现，FAIL，不满足关闭条件）。** 候选 HEAD `3cc7ea45` + 工作区未提交差异（测试期间 code diff SHA256 由 `0b8af817…` 变为 `42658a3a…`，另一会话修改 scheduling 文件；本会话未改业务代码）；DB Alembic `0073`，生效 `im.inbound_batch_quiet_ms=300`、`max_wait=5000`、`max_attachments=5`。完整报告与脱敏证据目录：`.data/acceptance/agent-run-effectiveness/evidence/task-021-wecom-retest-20261225-223124/`（`TASK-021-acceptance-report.md`、`environment.json`、各场景 JSON/截图/测试日志）。实机对照：A 小文件+文字 **PASS**（Run `cb36f862…`，text/file push 间隔 0.091s，批次 `members=2`，artifact `fc8b86fd…` 51B checksum 匹配，`read_attachment` 返回首行 `S23A_SMALL_EC84736E59CE`，TERMINAL `DELIVERED`）；B 16MiB 单发 **PASS**（Run `6bc72cd3…`，artifact `b2224d59…` 16,777,216B `sha256:12011019…` 匹配，自动读取首行标识 `S23_SOLO_2430FA7ACD66`，TERMINAL `DELIVERED`）；C1–C3 三份不同内容 16MiB 文件+文字同发 **FAIL（F-01 3/3 复现）**：file push 比 text 晚 1.784/1.376/1.716s，text 批均 `members=1` 先启动 Run `6b7a0ca0…`/`0d877153…`/`514fe2a5…`，file 下载完成后批次提交均触发 `inbound_dependency_error code=RUN_BUSY`，无 16MiB `INBOUND_DOCUMENT` 落库、无读取工具调用，Run 仅文字并回复“没有附件”。真实企微出站 16MiB **PASS（缓存限制注记）**：Run `6a0d595c…`，artifact `b5b72b21…` 16,777,216B `sha256:341aacac…`，`ARTIFACT`+`TERMINAL` 均 `DELIVERED` attempt=1，连接器 34 个上传请求（init+32×512KiB+finish）及 34 ack、`aibot_send_msg` 及 ack、审计 `DELIVERED`；当前消息卡右键“另存为…”文件大小/SHA256 与 artifact 一致（客户端同内容缓存去重，fresh-network 区分标 UNKNOWN）。真实企微多附件 **PASS**：TXT/DOCX/XLSX/PDF 4 文件+文字 Run `eb6a7bb9…`，5 条 push 762ms 内到齐、批次 `members=5`，4 个 `INBOUND_DOCUMENT` checksum 全匹配，`read_attachment`/`search_attachment` 返回标识与命中并在回复中报告，TERMINAL `DELIVERED`。自动化/协议回归：G1 85 + G2 12 + G3 86 + G4 11 + G5 8+4 + G6 66 = **272 passed**（边界面值、超限/最小、重试去重、权限隔离、心跳租约）；`automated-multiformat-e26.json` 多格式抽取/分页/损坏文件与 E-26 20 文档受控并发通过（峰值 2 workers、5 个排队取消零读取、事件循环最大延迟 11.45ms、超时/耗尽/恢复通过）。F-01 根因代码位置：`packages/im-core/src/muad_im_core/inbound_batch.py:88,319-350`、`packages/contracts/src/muad_contracts/platform_settings.py:199-206`、`apps/im-gateway/src/muad_im_gateway/application/inbound.py:1603-1610`、`apps/agent-runtime/src/muad_agent_runtime/application/run_service.py:2252/2256`；建议按报告 §4 评估有界合并/挂起修复并补 text→file 延迟 1.5–2s 的协议回归。真实客户端恰好 50MiB/>50MiB 未实际提交（记 BLOCKED，由协议/自动化覆盖）；22:53 外部停止 dev 服务导致 23:07 首次多附件测试无后端处理，23:12 `WITH_CONNECTOR=1 scripts/dev.sh` 重启后重跑通过（非产品缺陷，证据 `env-service-outage-multi-attempt.json`）。结论：除 F-01 外本轮可执行项均通过；F-01 为 P1 高（触发条件：企微同发送动作文字先到、文件 push 延迟 >300ms quiet 窗口；影响 16MiB 入站附件当轮未登记/读取，用户需重发），TASK-021 保持 blocked 待修复复测。
 
 ---
 - 2026-12-23T18:32:36.063Z SKIPPED commands=0/0 executed=0 deduped=0 tests=4f53cda18c2b head=077531200c4f dirty=1 reason=需要真实测试企微通道与大附件，人工场景 S-23 留证；未确认送达不算成功。
@@ -1559,7 +1618,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - **Source**: agent-run-effectiveness.review.md / 全量复审 R-01；agent-run-effectiveness.backend.design.md#3.4.5、3.4.6
 - **Scenarios**: S-12, S-18, S-27, S-29, B-05, E-24
 - **Spec-Refs**: artifact/harness-skill, test/harness-test, persistence/harness-data, snapshot/harness-snapshot
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_artifact_output_registration.py, packages/agent-core/src/muad_agent_core/agent/runner.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, tests/agent_core/test_runner.py, tests/agent_runtime/test_artifact_results.py, tests/agent_runtime/test_runner_executor.py, packages/agent-core/src/muad_agent_core/agent/continuation.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/event_port.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_artifact_output_registration.py, packages/agent-core/src/muad_agent_core/agent/runner.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, tests/agent_core/test_runner.py, tests/agent_runtime/test_artifact_results.py, tests/agent_runtime/test_runner_executor.py, packages/agent-core/src/muad_agent_core/agent/continuation.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/event_port.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, tests/agent_runtime/test_skill_output_boundary.py, tests/agent_runtime/test_context_protection.py, tests/agent_runtime/test_output_registration_performance.py
 
 ### Tests
 
@@ -1567,8 +1626,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 [
   {
     "id": "local-skill-commit-uncertainty",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_local_skill_wait.py", "tests/agent_runtime/test_artifact_output_registration.py", "tests/agent_core/test_runner.py", "tests/agent_runtime/test_artifact_results.py", "tests/agent_runtime/test_runner_executor.py", "tests/agent_runtime/test_tool_result_history.py", "tests/agent_runtime/test_execution_audit.py", "tests/agent_runtime/test_clock_and_checkpoint_folding.py", "tests/agent_runtime/test_tool_result_materialization.py", "tests/agent_runtime/test_run_events.py", "tests/agent_core/test_scheduled_v2_kernel_ports.py", "tests/agent_worker/test_scheduled_v2_agentic_adapter.py", "tests/agent_runtime/test_tool_wait_state_machine.py", "tests/agent_runtime/test_async_background_semantics.py"],
-    "timeout": 300,
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_local_skill_wait.py", "tests/agent_runtime/test_artifact_output_registration.py", "tests/agent_core/test_runner.py", "tests/agent_runtime/test_artifact_results.py", "tests/agent_runtime/test_runner_executor.py", "tests/agent_runtime/test_tool_result_history.py", "tests/agent_runtime/test_execution_audit.py", "tests/agent_runtime/test_clock_and_checkpoint_folding.py", "tests/agent_runtime/test_tool_result_materialization.py", "tests/agent_runtime/test_run_events.py", "tests/agent_core/test_scheduled_v2_kernel_ports.py", "tests/agent_worker/test_scheduled_v2_agentic_adapter.py", "tests/agent_runtime/test_tool_wait_state_machine.py", "tests/agent_runtime/test_async_background_semantics.py", "tests/agent_runtime/test_context_protection.py", "tests/agent_runtime/test_skill_output_boundary.py", "tests/agent_runtime/test_output_registration_performance.py", "tests/agent_runtime/test_output_artifacts.py", "tests/agent_runtime/test_media_compat.py", "tests/agent_runtime/test_attachment_tools.py"],
+    "timeout": 600,
     "parallel": false
   }
 ]
@@ -1596,6 +1655,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 - [x] 联合整改 · 模型请求正文完整，重领无重复外置，失败整批回退
 
+- [x] 复审 3cc7ea45 · 文件发布后按数据库时钟复核期限，空输出免预写，补偿批量核对引用并按租户、Run、产物 ID 清缓存，分次批准的结果按差集外置。
+
 ### Spec Delta
 
 ```json
@@ -1609,6 +1670,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-25T08:50:52.492Z] reopen: 联合整改2026-12-25
 - [2026-12-25T09:32:16.184Z] reopen: 联合整改2026-12-25
 - [2026-12-25T09:35:23.420Z] reopen: 联合整改2026-12-25
+- [2026-12-25T12:43:58.714Z] reopen: 复审3cc7ea45：登记前租约复核、空输出免预写、补偿引用批查与缓存精确失效
 
 ### Verification
 
@@ -1626,6 +1688,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - 2026-12-25T09:34:17.392Z PASS commands=1/1 executed=1 deduped=0 elapsed=91147ms tests=52d1c937e7f3 head=077531200c4f dirty=1 tests-changed
   - local-skill-commit-uncertainty PASS exit=0
 - 2026-12-25T09:38:02.584Z PASS commands=1/1 executed=1 deduped=0 elapsed=123503ms tests=dc95cf88c30f head=077531200c4f dirty=1 tests-changed
+  - local-skill-commit-uncertainty PASS exit=0
+- 2026-12-25T12:58:10.456Z PASS commands=1/1 executed=1 deduped=0 elapsed=197307ms tests=fb0eba26c5a5 head=3cc7ea459d5d dirty=1 tests-changed
   - local-skill-commit-uncertainty PASS exit=0
 ## TASK-024: R-02/R-03/R-06 批处理续租隔离、Tick 探测节拍与 Worker 失约回归
 
@@ -1854,7 +1918,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - **Source**: agent-run-effectiveness.review.md / TASK-023～026 复审 P2-01；agent-run-effectiveness.backend.design.md#3.4.5、3.4.6
 - **Scenarios**: S-12, S-20, B-04
 - **Spec-Refs**: worker/harness-worker, arch/harness-arch, test/harness-test, time/harness-time
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, tests/agent_runtime/test_process_tick_batcher.py, tests/agent_worker/test_task_heartbeat_folding.py, tests/agent_worker/test_task_cancel.py, tests/agent_worker/test_worker_leases.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, tests/agent_runtime/test_process_tick_batcher.py, tests/agent_worker/test_task_heartbeat_folding.py, tests/agent_worker/test_task_cancel.py, tests/agent_worker/test_worker_leases.py, packages/common/src/muad_common/tick_batcher.py, apps/agent-worker/src/muad_agent_worker/main.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/cancel_hint.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, tests/agent_runtime/test_cancel_hint.py, tests/agent_worker/test_worker_lifecycle.py
 
 ### Tests
 
@@ -1862,7 +1926,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 [
   {
     "id": "cancel-probe-cadence",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_process_tick_batcher.py", "tests/agent_worker/test_task_heartbeat_folding.py", "tests/agent_worker/test_task_cancel.py", "tests/agent_worker/test_worker_leases.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_process_tick_batcher.py", "tests/agent_worker/test_task_heartbeat_folding.py", "tests/agent_worker/test_task_cancel.py", "tests/agent_worker/test_worker_leases.py", "tests/agent_runtime/test_cancel_hint.py", "tests/agent_worker/test_worker_lifecycle.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -1891,6 +1955,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 - [x] 联合整改 · Worker 按期批查，低负载 Redis 请求无增长
 
+- [x] 复审 3cc7ea45 · 两个宿主复用有界批量读取，Worker 命中提示立即唤醒心跳，用 PG 续租结果确认取消。真实取消 API 回归覆盖 Redis 返回后到停止的时延。
+
 ### Spec Delta
 
 ```json
@@ -1902,6 +1968,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-24] created
 - [2026-12-24T15:56:53.566Z] started tests=8fe87a3632dd
 - [2026-12-25T08:43:45.244Z] reopen: 联合整改2026-12-25
+- [2026-12-25T12:58:21.464Z] reopen: 复审3cc7ea45：Worker命中取消提示时立即向PG确认、复用批量读取
 
 ### Verification
 
@@ -1910,6 +1977,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
   - cancel-probe-cadence PASS exit=0
 - 2026-12-25T08:45:02.519Z PASS commands=1/1 executed=1 deduped=0 elapsed=63944ms tests=69e80d185c92 head=077531200c4f dirty=1 tests-changed
   - cancel-probe-cadence PASS exit=0
+- 2026-12-25T13:02:48.233Z PASS commands=1/1 executed=1 deduped=0 elapsed=78571ms tests=5ba7be288d1a head=3cc7ea459d5d dirty=1 tests-changed
+  - cancel-probe-cadence PASS exit=0
 ## TASK-029: Review 静态 JSON 信封语义统一与重新打包
 
 - **Status**: done
@@ -1917,7 +1986,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - **Source**: agent-run-effectiveness.review.md / TASK-023～026 复审 P2-02
 - **Scenarios**: S-16
 - **Spec-Refs**: artifact/harness-skill, test/harness-test
-- **Paths**: skills/self-skill-review/scripts/check.py, skills/self-skill-review/references/rules.md, tests/skills/self_skill_review/test_check.py, tests/skills/test_self_skill_release_packages.py
+- **Paths**: skills/self-skill-review/scripts/check.py, skills/self-skill-review/references/rules.md, tests/skills/self_skill_review/test_check.py, tests/skills/test_self_skill_release_packages.py, skills/self-skill-review/muad.skill.json, tests/skills/test_self_skill_execute_contract.py
 
 ### Tests
 
@@ -1925,7 +1994,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 [
   {
     "id": "review-static-json-semantics",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/skills/self_skill_review/test_check.py", "tests/skills/test_self_skill_release_packages.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/skills/self_skill_review/test_check.py", "tests/skills/test_self_skill_release_packages.py", "tests/skills/test_self_skill_execute_contract.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -1934,7 +2003,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 ### Description
 
-统一 Review 对结构化 JSON 诊断与静态 JSON 字符串失败信封的语义：按 `ok` 实际值、`error` 对象结构和分支是否非零终止判定；`json.dumps` 字典与字面量 JSON 字符串同内容同结论；动态不确定仍为 warning。修复后回归生产 poc 样例并重新构建本地 0.1.8 发布包（ZIP 仍不提交）。
+统一 Review 对结构化 JSON 诊断与静态 JSON 字符串失败信封的语义：按 `ok` 实际值、`error` 对象结构和分支是否非零终止判定；`json.dumps` 字典与字面量 JSON 字符串同内容同结论；动态不确定仍为 warning。修复后回归已有样例并按当前 manifest 重建本地发布包（ZIP 仍不提交）。
 
 - **Invariants / Failure cases**: 普通 JSON 诊断不误报；合法失败信封 return0 报 SS-R009、return1 通过；静态字面量与 json.dumps 一致；既有信封规则不放松。
 - **Verification**: 四类 JSON stderr 场景测试、全部 Review 检查器测试、发布包确定性构建与回滚夹具测试。
@@ -1946,6 +2015,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [x] 四类回归测试与生产样例复核
 - [x] 本地 0.1.8 发布包重建
 
+- [x] 复审 3cc7ea45 · SS-R016 识别同级 YAML 必填列表，SS-R009/015 对递归调用图单调传播退出事实，末次输出成环降为 warning。对照仓库 12 个 Skill 的规则、行号、严重级别。
+
 ### Spec Delta
 
 ```json
@@ -1956,13 +2027,17 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 - [2026-12-24] created
 - [2026-12-24T15:57:21.771Z] started tests=a182766c4d6d
+- [2026-12-25T13:03:03.432Z] reopen: 复审3cc7ea45：递归辅助函数判定收敛与YAML同级必填项
 
 ### Verification
+
+- 2026-12-25 复审 3cc7ea45 · 保留原 0.1.13 包，单独构建 self-skill-review 0.1.14。两次 ZIP 摘要均为 5a898fb344d4d8bfaf7b0811f2b568a279b34cd772fba1cba1bbb4057358d192，均通过导入校验器。
 
 - 尚未执行
 - 2026-12-24T15:57:51.071Z PASS commands=1/1 executed=1 deduped=0 elapsed=29144ms tests=a182766c4d6d head=077531200c4f dirty=1
   - review-static-json-semantics PASS exit=0
-
+- 2026-12-25T13:13:09.491Z PASS commands=1/1 executed=1 deduped=0 elapsed=45747ms tests=e9c8aa12304a head=3cc7ea459d5d dirty=1 tests-changed
+  - review-static-json-semantics PASS exit=0
 ## TASK-030: Skill 创作门禁：缺信息先问，禁止默认调研或复制其他业务 Skill
 
 - **Status**: done
@@ -2086,7 +2161,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - **Source**: agent-run-effectiveness.backend.design.md#3.4.5、3.4.6
 - **Scenarios**: E-22
 - **Spec-Refs**: worker/harness-worker, snapshot/harness-snapshot, memory/harness-memory, test/harness-test
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/suspension_slot.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_confirmation.py, apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_suspension.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_memory_redesign_confirmation.py, tests/agent_runtime/test_human_question_single_delivery.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/suspension_slot.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_confirmation.py, apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_suspension.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_memory_redesign_confirmation.py, tests/agent_runtime/test_human_question_single_delivery.py, tests/acceptance/user_skill_sandbox/fixtures/non_interference_baseline.json
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -2110,6 +2185,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 复用 SuspensionSlot。Human、Memory 与本地等待互斥，同轮本地调用可并存。每次申请立即保护，暂存后由 suspend 接管。
 
+记忆提议在事务提交后才交给 suspend。显式保存与确认提议按各自的返回类型直接返回，取消终态提交后向调用方报告取消。S-45 同步更新 memory_confirmation.py 指纹，覆盖事务开始及提交失败时占位释放。
+
 - **Invariants / Failure cases**: 申请中断按持有人逆序释放，清理幂等。提交未知按持久问题和检查点核实，已暂存问题只恢复一次。
 - **Verification**: 两次申请间、事务内、提交和 suspend 注入异常或取消。断言同轮后续可用、无误释放、无重复提问。
 - **Non-goals / Compatibility**: 沿用现有问题协议与持久化结构。
@@ -2128,11 +2205,14 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 - [2026-12-25] created
 - [2026-12-25T08:45:25.333Z] started tests=42ada8c6d955
+- [2026-12-25T13:39:33.454Z] reopen: 复审3cc7ea45：简化记忆提议事务与提交失败释放验证
 
 ### Verification
 
 - 尚未执行
 - 2026-12-25T08:48:02.048Z PASS commands=1/1 executed=1 deduped=0 elapsed=123790ms tests=42ada8c6d955 head=077531200c4f dirty=1
+  - regression PASS exit=0
+- 2026-12-25T13:43:00.833Z PASS commands=1/1 executed=1 deduped=0 elapsed=157317ms tests=42ada8c6d955 head=3cc7ea459d5d dirty=1
   - regression PASS exit=0
 ## TASK-033: R07 过期恢复逐项隔离
 
@@ -2183,11 +2263,14 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 - [2026-12-25] created
 - [2026-12-25T08:58:41.665Z] started tests=2337670fb1de
+- [2026-12-25T13:28:52.228Z] reopen: 复审3cc7ea45：复用锁内归属信息并消除恢复与登记重复查询
 
 ### Verification
 
 - 尚未执行
 - 2026-12-25T09:00:39.367Z PASS commands=1/1 executed=1 deduped=0 elapsed=56063ms tests=2337670fb1de head=077531200c4f dirty=1
+  - regression PASS exit=0
+- 2026-12-25T13:33:15.534Z PASS commands=1/1 executed=1 deduped=0 elapsed=74235ms tests=2337670fb1de head=3cc7ea459d5d dirty=1
   - regression PASS exit=0
 ## TASK-034: R08 等待就绪与领取查询
 
@@ -2249,3 +2332,75 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
   - regression PASS exit=0
 - 2026-12-25T09:30:20.229Z PASS commands=1/1 executed=1 deduped=0 elapsed=65518ms tests=fbc1e200a152 head=077531200c4f dirty=1 tests-changed
   - regression PASS exit=0
+
+---
+
+## TASK-035: F-01 企微文字与晚到大附件合批及截止时间裁决
+
+- **Status**: draft
+- **Depends**:
+- **Source**: agent-run-effectiveness.backend.design.md#3.4.7、5.3、6.2
+- **Scenarios**: S-31, B-08, E-28
+- **Spec-Refs**: im/harness-im, arch/harness-arch, test/harness-test, logging/harness-log, i18n/harness-i18n
+- **Paths**: apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py, apps/im-connector/src/muad_im_connector/channels/wecom/sdk_port.py, apps/im-connector/src/muad_im_connector/runtime.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, packages/contracts/src/muad_contracts/platform_settings.py, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/im_core/test_inbound_batch.py, tests/im_core/test_inbound_batch_redis.py, tests/im_connector/test_runtime_inbound.py, tests/im_connector/test_runtime_media.py, tests/gateway/test_wecom_sdk_wiring.py, tests/acceptance/im_gateway/test_connector_attachment_integrity.py, tests/frontend/test_platform_settings_contract.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "regression",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q",
+      "tests/im_core/test_inbound_batch.py", "tests/im_core/test_inbound_batch_redis.py",
+      "tests/im_connector/test_runtime_inbound.py", "tests/im_connector/test_runtime_media.py",
+      "tests/gateway/test_wecom_sdk_wiring.py", "tests/gateway/test_wecom_media.py",
+      "tests/gateway/test_inbound_batch_failure.py", "tests/gateway/test_inbound.py",
+      "tests/acceptance/im_gateway/test_connector_attachment_integrity.py",
+      "tests/acceptance/im_gateway/test_wecom_attachments.py",
+      "tests/architecture/test_channel_neutrality.py", "tests/architecture/test_im_gateway_boundaries.py",
+      "tests/architecture/test_import_direction.py", "tests/test_platform_settings_schema.py",
+      "tests/frontend/test_platform_settings_contract.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+修复 TASK-021 四次复现的文字提前封批、晚到文件命中 `RUN_BUSY`。在 Connector 发布前聚合有效窗口内的同路由成员，让一轮执行拿到原文和完整附件。
+
+**实施前置 · OQ-07 待确认。** 企微样本缺少同次发送标识。§3.4.7 提议由企微适配器识别明确要求读取或核对本次随附文件的指令，仅向共享批次逻辑传递计时提示。命中后只发文字会等待首帧至上限，同路由紧随的独立文件可能误合并。实施前由产品与渠道负责人确认判定范围、误合并风险及两阶段上限，并回写设计。
+
+- **Invariants / Failure cases**: 按建批设置冻结静默时间 Q 和阶段上限 M。仅提示命中的新文字批等待首个媒体至 M，按期登记首个媒体时一次性切换到取件期限，含排队合计最长 2M。全部就绪后静默受剩余期限约束。普通文字按 Q 收口，文件先到、单帧图文沿用原取件期限。无媒体时到期按原文发布，第二段文字或命令隔开前批。
+- **并发与恢复**：登记、完成、失败和定时器在同一批次锁内按单调时钟裁决，到点先封批。随首次媒体登记保存 UTC 截止点。重投、追加成员及重试均不得续期。取件失败、超限、超时或接管时成员缺失则整批失败，释放取件名额。复用 journal 按已存成员恢复，发布确认中断按原身份重放，已封批成员固定。
+- **Verification**: S-31 用隔离 PG、Redis、HTTP 媒体源和企微协议探针验证单次执行、附件归属、校验值与实际读取。B-08、E-28 用可控时钟和故障注入覆盖隔离、迟到、去重、接管与拒绝回执。按既有脱敏规则记录时间线、成员数、批次原因和性能对照。真实企微验收归 TASK-021。
+- **Non-goals / Compatibility**: 复用现有设置、容量、定时器、回执和单活跃 Run 约束。禁止全局加长静默窗口、向已启动 Run 补投、新增模型调用、数据库迁移、双写和兼容层。回退 Connector 构建时按已存成员核对在途批次。
+
+### Checklist
+
+- [ ] 确认 OQ-07 并同步设计、设置说明及中英文文案，明确每阶段和总等待上限。
+- [ ] S-31 先复现再修复。回放四组实测时序，含首帧晚 1.278 秒、取件再耗时 3.823 秒。验证两成员、单事件、单 Run、附件可读。覆盖小文件、单发、多附件及重复回调。
+- [ ] B-08 覆盖两种明确指令及问候、普通咨询、否定、历史引用、生成或发送文件等反例。验证无媒体、第二条文字、命令、文件先到、跨租户和跨用户并发。
+- [ ] B-08、E-28 在定时器延迟时覆盖静默、首帧和取件截止点前、恰好到点、到点后。验证迟到新帧独立处理、忙碌拒绝回执可重放、迟到完成无法重开原批。
+- [ ] E-28 覆盖排队超时、部分下载失败、超限、重复帧、发布确认中断及各阶段接管。断言失败零执行，成功只执行一次，资源释放且后续请求可用。
+- [ ] 同负载对照普通文字封批与首回复延迟、吞吐、批次驻留量、PG 往返和 journal 保存次数。普通文字性能无回退，数据库 I/O 与同形批次保存次数无增长，无新增 Redis 轮询。留存基线、候选版本和声明测试结果。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-25] created · 来自 TASK-021 真实企微 F-01，实施方案待 OQ-07 确认。
+
+### Verification
+
+- 尚未执行。修复前四次失败记录见 TASK-021 Verification。

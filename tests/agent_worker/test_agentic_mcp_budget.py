@@ -15,7 +15,7 @@ import pytest
 from muad_agent_core.agent import AgentRunStatus
 from muad_agent_core.model import ModelToolCall
 from muad_agent_core.skill import SkillExecutionRequest, SkillExecutionResult, SkillExecutionStatus
-from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
+from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import AgenticSuspension
 from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.worker.agentic_executor import AgenticTaskExecutor
@@ -144,11 +144,10 @@ async def budget_harness(
     deps = replace(_deps_for(tenant, harness), settings=metered_settings)
 
     def skills(
-        task: TaskExecution, suspension: AgenticSuspension, egress: HostEgressExecution | None
+        frozen: FrozenAgenticExecution, suspension: AgenticSuspension, egress: HostEgressExecution | None
     ) -> AgenticSkillTools:
-        frozen = load_frozen_execution(task)
         return AgenticSkillTools(
-            task=task,
+            task=frozen.task,
             resolver=ReadyResolver(tmp_path),
             executor=HttpSkillExecutor(mcp_probe[0]),
             settings=metered_settings,

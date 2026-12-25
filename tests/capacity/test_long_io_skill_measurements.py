@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
 import threading
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -66,9 +69,15 @@ def _run_small_report() -> dict[str, object]:
 def test_copy_strategies_report_samples_and_keep_default_without_target_proof(
     tmp_path: Path,
 ) -> None:
+    staging = tmp_path / "mounted"
+    staging.mkdir()
+    existing = staging / ".measure-chunked.tmp"
+    existing.write_bytes(b"other measurement")
     report = measurements.measure_copy_strategies(
-        tmp_path, size=256 * 1024, repeats=2
+        tmp_path, size=256 * 1024, repeats=2, staging_dir=staging
     )
+    assert list(staging.iterdir()) == [existing]
+    assert existing.read_bytes() == b"other measurement"
     assert report["checksum_mismatch_rejected"] is True
     assert report["cross_volume_verified"] is False
     strategies = {item["strategy"]: item for item in report["strategies"]}
@@ -90,7 +99,10 @@ def test_copy_strategies_report_samples_and_keep_default_without_target_proof(
     assert report["gate"]["min_p95_speedup"] == measurements.COPY_BENEFIT_GATE
     assert report["production_change"] == "none"
     # 本地同设备不能证明目标 NFS 跨卷语义，因此不得自动切换复制路径。
-    assert "default" in report["decision"]
+    if report["gate"]["gate_passed_locally"]:
+        assert report["decision"] == "candidate_only_requires_target_nfs_review"
+    else:
+        assert report["decision"] == "keep_copy_stream_to_temp_default"
 
 
 def test_concurrency_report_measures_wait_lag_cancel_and_lock_state(
@@ -126,6 +138,15 @@ def test_concurrency_report_measures_wait_lag_cancel_and_lock_state(
         "review_limiter_required",
     )
     assert report["production_change"] == "none"
+
+
+def test_cancel_probe_propagates_copy_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(measurements, "copy_stream_to_temp", fail)
+    with pytest.raises(OSError, match="disk unavailable"):
+        _run_isolated(asyncio.run, measurements._measure_cancel_wait(4096))
 
 
 def test_shared_tree_scan_and_boundaries_match_existing_layout(

@@ -36,7 +36,6 @@ from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_me
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import (
     DeltaCallback,
-    ImagePart,
     ModelBudget,
     ModelContent,
     ModelMessage,
@@ -51,6 +50,12 @@ from muad_agent_core.model import (
     OpenAICompatibleProvider,
     StreamingModelProvider,
     text_of,
+)
+from muad_agent_core.model.image_preprocessor import ImageError
+from muad_agent_core.model.model_images import (
+    ImageProvider,
+    input_tokens_for_reservation,
+    prepared_images,
 )
 from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore, workspace_layout_from_settings
@@ -153,6 +158,7 @@ from ..metrics import (
     TOOL_CALLS_METRIC,
     record_counter,
     record_latency,
+    record_model_images,
     record_outcome,
 )
 from .adjudication import (
@@ -172,7 +178,6 @@ from .adjudication import (
 )
 from .async_tools.continuation_service import ExecutionIdentity
 from .attachments.archive_tools import ArchiveToolSet
-from .attachments.model_images import ImageProvider
 from .attachments.output_service import (
     OutputArtifactWriter,
     OutputScope,
@@ -275,8 +280,6 @@ MCP_TOOL_PREFIX = "mcp::"
 POOL_RESELECTION_LIMIT = 3
 #: 额度暂不可用时的重试间隔（秒）：冻结等待预算内的有界退避，不是无限自旋
 POOL_CAPACITY_RETRY_INTERVAL_SEC = 0.25
-#: 未知 tokenizer 的保守输入估算：每条消息的协议开销（role/字段名/分隔符）按字节计
-MESSAGE_PROTOCOL_OVERHEAD_BYTES = 32
 #: 消费者退出后通知 drainer 生产者已结束的内部哨兵；drainer 处理完全部队列事件后自然退出。
 _DRAIN_END = object()
 
@@ -1046,13 +1049,13 @@ class AgentRunnerExecutor:
                         await self._settle_cleanup_task(drainer, captured)
             finally:
                 if self._close is not None:
-                    close_task = asyncio.create_task(self._close())
+                    close_task = asyncio.ensure_future(self._close())
                     await self._settle_cleanup_task(close_task, captured)
         return captured[0] if captured else None
 
     @staticmethod
-    async def _settle_cleanup_task(
-        task: asyncio.Task[Any], captured: list[asyncio.CancelledError]
+    async def _settle_cleanup_task[T](
+        task: asyncio.Future[T], captured: list[asyncio.CancelledError]
     ) -> None:
         """等待清理任务完成；外层连续取消时仅记录首次取消，不中断清理或覆盖原取消。"""
         while not task.done():
@@ -1653,32 +1656,6 @@ def _summary_pool_scope_for(request: ExecutorRequest) -> PoolCallScope | None:
     )
 
 
-def conservative_input_estimate(request: ModelRequest) -> int:
-    """未知 tokenizer 的保守输入估算（design §3.7）：UTF-8 字节量 + 协议开销。
-
-    按"1 token ≈ 1 字节"计（英文约 4 字节/token、中文约 1.5 字节/token，取字节数即高估），
-    每条消息再加协议开销（role/字段名/分隔符），工具定义按同一口径计入。这是**保守估算**，
-    不是精确 TPM：实际偏差由容量报告核对，真实供方额度仍需资源声明。
-    """
-    total = MESSAGE_PROTOCOL_OVERHEAD_BYTES * len(request.messages)
-    for message in request.messages:
-        total += len(text_of(message.content).encode("utf-8"))
-        if message.tool_call_id is not None:
-            total += len(message.tool_call_id.encode("utf-8"))
-        if message.reasoning_content is not None:
-            total += len(message.reasoning_content.encode("utf-8"))
-        for call in message.tool_calls:
-            total += len(call.name.encode("utf-8"))
-            total += len(json.dumps(dict(call.arguments), ensure_ascii=False).encode("utf-8"))
-    for definition in request.tools:
-        total += len(definition.name.encode("utf-8"))
-        total += len(definition.description.encode("utf-8"))
-        total += len(
-            json.dumps(dict(definition.input_schema), ensure_ascii=False, sort_keys=True).encode("utf-8")
-        )
-    return total
-
-
 def reserved_tokens_for(request: ModelRequest, *, policy: PoolExecutionPolicy) -> int:
     """预占 = ceil(保守输入估算 × 冻结倍率) + 本次**实际发送**的最大输出预算（design §3.7）。"""
     max_tokens = request.max_tokens
@@ -1687,13 +1664,7 @@ def reserved_tokens_for(request: ModelRequest, *, policy: PoolExecutionPolicy) -
         # 这是**模型配置**缺失（不是用户请求参数错误），必须用独立错误码明示给用户与运维：
         # 落成 COMMON_VALIDATION_ERROR 会让 IM 用户看到「请求参数校验失败」，而实际要改的是模型定义。
         raise AppError(ErrorCode.MODEL_OUTPUT_BUDGET_INVALID)
-    estimate = conservative_input_estimate(request)
-    images = sum(
-        isinstance(part, ImagePart) for m in request.messages if not isinstance(m.content, str)
-        for part in m.content
-    )
-    if images:
-        estimate += images * process_settings().model_images.resolve(request.model_id).tokens_per_image
+    estimate = input_tokens_for_reservation(request, process_settings)
     return max(math.ceil(estimate * policy.input_estimate_multiplier) + max_tokens, 1)
 
 
@@ -1821,7 +1792,15 @@ class PooledModelProvider:
         emitted = _Emitted()
         started = time.monotonic()
         try:
-            attempt = await self._select_and_reserve(reserved_tokens)
+            if images := prepared_images(request):
+                images.remaining()
+                try:
+                    async with asyncio.timeout_at(images.deadline):
+                        attempt = await self._select_and_reserve(reserved_tokens)
+                except TimeoutError as exc:
+                    raise ModelUnavailableError("model request timed out") from exc
+            else:
+                attempt = await self._select_and_reserve(reserved_tokens)
             upstream_started = time.monotonic()
             try:
                 return await self._send(attempt, request, on_delta, emitted)
@@ -1862,7 +1841,18 @@ class PooledModelProvider:
                 time.monotonic() - reserve_started,
                 {"stage": "reserve"},
             )
+            project_started = time.monotonic()
             self._claim_attempt_audit_id()
+            try:
+                await self._project_model_running()
+            except asyncio.CancelledError:
+                await self._release_unsent(allocation, reason="PROJECT_CANCELLED", error_code="CANCELLED")
+                raise
+            record_latency(
+                MODEL_CALL_SECONDS,
+                time.monotonic() - project_started,
+                {"stage": "project_running"},
+            )
             credentials_started = time.monotonic()
             try:
                 credential = await self._resolve_selected(allocation)
@@ -1882,12 +1872,7 @@ class PooledModelProvider:
     async def _allocate(
         self, candidates: Sequence[Any], reserved_tokens: int
     ) -> ModelAllocation:
-        """池锁内选择并预占；额度暂不可用时在冻结等待预算内退避重试（重试不刷新预算）。
-
-        等待与恢复都**先落持久阶段投影**（Run 行 + `run.stage` 事件，同一事务；B-236）：
-        受限时显示 `WAITING_MODEL`（原因取自 `MODEL_CAPACITY_UNAVAILABLE.data.reason`），
-        拿到额度即回到 `RUNNING`。投影写入失败只留警告，不打断模型执行。
-        """
+        """在冻结等待预算内退避重试，受限时将等待原因投影到 WAITING_MODEL。"""
         if self._cancel_event is not None and self._cancel_event.is_set():
             raise RunnerCancelled("cancelled while waiting for model capacity")
         wait_until = min(
@@ -1926,18 +1911,7 @@ class PooledModelProvider:
                     {"stage": "retry_wait"},
                 )
                 continue
-            record_latency(
-                MODEL_CALL_SECONDS,
-                time.monotonic() - allocate_started,
-                {"stage": "allocate"},
-            )
-            project_started = time.monotonic()
-            await self._project_model_running()
-            record_latency(
-                MODEL_CALL_SECONDS,
-                time.monotonic() - project_started,
-                {"stage": "project_running"},
-            )
+            record_latency(MODEL_CALL_SECONDS, time.monotonic() - allocate_started, {"stage": "allocate"})
             return allocation
 
     async def _project_model_wait(self, exc: AppError, *, wait_until: datetime) -> None:
@@ -2022,6 +1996,9 @@ class PooledModelProvider:
                 trace_id=current_trace_id() or "",
             )
             credential = SelectedModelCredential.model_validate(data.get("model"))
+        except asyncio.CancelledError:
+            await self._release_unsent(allocation, reason="RESOLVE_CANCELLED", error_code="CANCELLED")
+            raise
         except AppError as exc:
             if exc.code != str(ErrorCode.MODEL_CREDENTIAL_CHANGED):
                 # 预占后、发上游前的任何解析失败都**确定未发送**：释放预占，不保留占用
@@ -2116,6 +2093,21 @@ class PooledModelProvider:
             self._audited.bind(inner)
         return self._audited
 
+    async def _prepare_dispatch(self, attempt: _PoolAttempt, request: ModelRequest) -> ModelRequest:
+        images = prepared_images(request)
+        if images is None:
+            return request
+        try:
+            return await images.for_endpoint(request, attempt.credential.base_url)
+        except ImageError as exc:
+            record_model_images("rejected")
+            await self._release_unsent(attempt.allocation, reason="IMAGE_LIMIT", error_code=exc.code)
+            raise AppError(exc.code) from exc
+        except (asyncio.CancelledError, Exception) as exc:
+            code = "MODEL_UNAVAILABLE" if isinstance(exc, ModelUnavailableError) else "CANCELLED"
+            await self._release_unsent(attempt.allocation, reason="IMAGE_PREPARE_FAILED", error_code=code)
+            raise
+
     async def _send(
         self,
         attempt: _PoolAttempt,
@@ -2125,6 +2117,7 @@ class PooledModelProvider:
     ) -> ModelResponse:
         """发上游（带续租心跳）并按证据结算；上游 provider 每次尝试独立创建并关闭。"""
         allocation = attempt.allocation
+        request = await self._prepare_dispatch(attempt, request)
         if allocation.lease_until <= datetime.now(UTC):
             await self._release_unsent(
                 allocation,
@@ -3244,7 +3237,7 @@ def _memory_runtime_for(
         preference_bytes=learning.preference_bytes,
         learning_enabled=learning.enabled,
         initial_task_family=(
-            request.run_context.task_family or f"agent:{request.agent.id}"
+            context.task_family or f"agent:{request.agent.id}"
         ),
         timezone=defaults.timezone,
         recent_user_texts=_recent_user_texts(request.history),
@@ -3328,6 +3321,13 @@ async def _main_provider_for(
     )
 
 
+def _image_provider(provider: ModelProvider, model: str, base_url: str) -> ImageProvider:
+    stream = cast(StreamingModelProvider, provider).stream if hasattr(provider, "stream") else None
+    return ImageProvider(
+        provider.complete, model, base_url, process_settings, record_model_images, AppError, stream
+    )
+
+
 async def _model_resources(
     request: ExecutorRequest, inputs: _ExecutorInputs, stack: contextlib.AsyncExitStack,
     *, cancel_event: asyncio.Event | None = None,
@@ -3352,9 +3352,7 @@ async def _model_resources(
     )
     if owned is not None:
         stack.push_async_callback(_close_model, owned)
-    main = ImageProvider(
-        provider, conservative_input_estimate, request.model.model_id, request.model.base_url
-    )
+    main = _image_provider(provider, request.model.model_id, request.model.base_url)
     return _ModelResources(main, summary, audit, trace, _summary_pool_scope_for(request) is not None)
 
 
@@ -3703,7 +3701,7 @@ def _agent_runner(
         tool_suspension = RuntimeToolSuspension(
             local=local_suspension, human=human_suspension
         )
-    if local_wait is not None:
+    if local_wait is not None and local_suspension is not None:
         local_wait.human_pending = (
             lambda: local_suspension.human_reserved
             or (

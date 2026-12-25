@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import sqlalchemy as sa
+from muad_agent_core.model.reservation import reserve_or_release
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
@@ -140,7 +141,7 @@ class _ReserveAttempt:
     grant: ReserveGrant | None = None
     request: ModelCapacityReservationRequest | None = None
     record: EvidenceRecord | None = None
-    committed: bool = False
+    commit_started: bool = False
 
 
 class PoolLockGate:
@@ -613,21 +614,21 @@ class ModelControlService:
             self._require_fresh_grant(grant)
             return self._reservation_result(grant, attempt.request, started)
         except EvidenceRejected as exc:
-            await self._release_unless_committed(tenant_id, attempt)
+            await self._release_before_commit(tenant_id, attempt)
             error = _map_evidence_error(exc)
             self._record_reserve_error(error.code, attempt.grant, request_owner_hint)
             raise error from exc
         except AppError as exc:
-            await self._release_unless_committed(tenant_id, attempt)
+            await self._release_before_commit(tenant_id, attempt)
             self._record_reserve_error(exc.code, attempt.grant, request_owner_hint)
             raise
         except (ModelControlRejected, ModelControlUnavailable) as exc:
-            await self._release_unless_committed(tenant_id, attempt)
+            await self._release_before_commit(tenant_id, attempt)
             error = _map_control_error(exc)
             self._record_reserve_error(error.code, attempt.grant, request_owner_hint)
             raise error from exc
-        except Exception:
-            await self._release_unless_committed(tenant_id, attempt)
+        except (asyncio.CancelledError, Exception):
+            await self._release_before_commit(tenant_id, attempt)
             raise
 
     async def _run_reserve(
@@ -669,7 +670,6 @@ class ModelControlService:
         explicit: bool,
         wait_since: datetime | None,
     ) -> None:
-        body_done = False
         try:
             async with session.begin():
                 await self._prepare_reserve_body(
@@ -683,13 +683,12 @@ class ModelControlService:
                     explicit=explicit,
                     wait_since=wait_since,
                 )
-                body_done = True
-        except BaseException as exc:
-            if body_done and isinstance(exc, Exception) and attempt.record is not None:
-                await self._handle_reserve_commit_error(attempt, attempt.record, exc)
-            else:
+                # 从 COMMIT 开始，取消或丢失回执都不能再按回滚直接归还 Redis 容量。
+                attempt.commit_started = True
+        except Exception as exc:
+            if not attempt.commit_started or attempt.record is None:
                 raise
-        attempt.committed = True
+            await self._handle_reserve_commit_error(attempt.record, exc)
 
     async def _prepare_reserve_body(
         self,
@@ -742,12 +741,10 @@ class ModelControlService:
 
     async def _handle_reserve_commit_error(
         self,
-        attempt: _ReserveAttempt,
         record: EvidenceRecord,
         exc: Exception,
     ) -> None:
         status, evidence_error = await self._classify_reserve_commit(record)
-        attempt.committed = True
         if status == "committed":
             return
         if status == "conflict" and evidence_error is not None:
@@ -817,10 +814,10 @@ class ModelControlService:
             {"workload": _workload_of(request_owner_hint, grant)},
         )
 
-    async def _release_unless_committed(
+    async def _release_before_commit(
         self, tenant_id: str, attempt: _ReserveAttempt
     ) -> None:
-        if attempt.grant is not None and not attempt.grant.reused and not attempt.committed:
+        if attempt.grant is not None and not attempt.grant.reused and not attempt.commit_started:
             await self._release_grant_quietly(tenant_id, attempt.grant)
 
     async def _redis_reserve(
@@ -859,7 +856,12 @@ class ModelControlService:
             aging_interval_sec=policy.aging_interval_sec,
             wait_since_ms=None if wait_since is None else _ms(wait_since),
         )
-        return await self._store().reserve(tenant_id, spec)
+
+        async def release(grant: ReserveGrant) -> None:
+            if not grant.reused:
+                await self._release_grant_quietly(tenant_id, grant)
+
+        return await reserve_or_release(self._store().reserve(tenant_id, spec), release)
 
     async def _classify_reserve_commit(
         self, record: EvidenceRecord

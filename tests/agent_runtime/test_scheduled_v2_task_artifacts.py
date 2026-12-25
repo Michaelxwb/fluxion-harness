@@ -29,7 +29,7 @@ from muad_agent_runtime.application.attachments.task_artifacts import (
     load_task_owner,
     write_task_artifact,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     Conversation,
@@ -269,12 +269,18 @@ async def test_workspace_metadata_registration_reads_shared_output(
         metric_calls.append((args, kwargs))
         original(*args, **kwargs)
 
+    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+
     monkeypatch.setattr(task_artifacts, "record_output_registration", spy)
-    response = await client.post(
-        "/internal/artifacts/workspace",
-        json=body.model_dump(mode="json"),
-        headers={"X-Tenant-Id": task_tenant.tenant_id},
-    )
+    with _capture_sql(get_engine()) as statements:
+        response = await client.post(
+            "/internal/artifacts/workspace",
+            json=body.model_dump(mode="json"),
+            headers={"X-Tenant-Id": task_tenant.tenant_id},
+        )
+    reads = [sql for sql in statements if "FROM task.task_execution" in sql]
+    assert len(reads) == 2
+    assert "FOR UPDATE" not in reads[0] and "FOR UPDATE" in reads[1]
 
     assert response.status_code == 200, response.text
     data = _data(response)

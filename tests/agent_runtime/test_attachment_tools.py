@@ -1753,16 +1753,14 @@ async def test_search_attachment_reads_off_loop_and_reuses_extracted_cache(
         filename="notes.txt",
     )
     tool_set = _tool_set(tenant, artifact_root)
-    reads: list[uuid.UUID] = []
     threads: list[int] = []
-    original = tool_set._read_bytes
+    original = tool_set._attachment_path
 
-    def counting(row):
-        reads.append(row.id)
+    def counting(key: str):
         threads.append(threading.get_ident())
-        return original(row)
+        return original(key)
 
-    monkeypatch.setattr(tool_set, "_read_bytes", counting)
+    monkeypatch.setattr(tool_set, "_attachment_path", counting)
     loop_thread = threading.get_ident()
     first = await _call(
         tool_set,
@@ -1775,7 +1773,7 @@ async def test_search_attachment_reads_off_loop_and_reuses_extracted_cache(
         {"artifact_id": str(artifact_id), "query": "alpha", "limit": 2},
     )
     assert "命中" in first and second.splitlines()[0] == first.splitlines()[0]
-    assert len(reads) == 1, "cache hit must not re-read or reparse the document"
+    assert len(threads) == 1, "cache hit must not resolve or re-read the document"
     assert threads and all(thread != loop_thread for thread in threads)
 
 

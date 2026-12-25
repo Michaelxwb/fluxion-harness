@@ -33,6 +33,7 @@ from typing import Final, Literal
 
 from fastapi import FastAPI
 from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
+from muad_agent_core.model.model_images import ModelImageOutcome
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 
 AGENT_RUNS_METRIC: Final = "agent_runs_total"
@@ -891,9 +892,6 @@ def install_runtime_metrics(app: FastAPI) -> None:
     for name, kind, _labels, help_text in CATALOG:
         declare_metric(name, kind, help=help_text)
     install_metrics(app)
-
-
-ModelImageOutcome = Literal["original", "resize", "tile", "rejected"]
 
 
 def record_model_images(outcome: ModelImageOutcome, count: int = 1) -> None:

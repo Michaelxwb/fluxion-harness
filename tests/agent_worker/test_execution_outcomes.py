@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
+import pytest
 from muad_agent_core.tools import BusinessStatus, FailureLayer
 from muad_agent_worker.worker.execution_outcomes import (
     FailureDisposition,
@@ -212,3 +215,40 @@ def test_contract_failure_keeps_original_exit_and_failure_reason() -> None:
     assert outcome.kind is OutcomeKind.RETRYABLE_FAILURE
     assert (outcome.error_code, outcome.exit_code, outcome.retryable) == ("SKILL_RESULT_INVALID", 1, False)
     assert outcome.failure_layer == "TOOL"
+
+
+@pytest.mark.parametrize("safety", [ToolRetrySafety.IDEMPOTENT, ToolRetrySafety.NON_RETRYABLE])
+@pytest.mark.parametrize("code", ["SCHEMA_INCOMPATIBLE", "SNAPSHOT_HASH_MISMATCH"])
+async def test_bad_frozen_execution_is_terminal(code: str, safety: ToolRetrySafety) -> None:
+    from muad_agent_worker.application.agentic.run import AgenticDependencies
+    from muad_agent_worker.application.schedule_admission import build_snapshot, execution_snapshot_columns
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
+    from muad_agent_worker.worker.agentic_executor import AgenticTaskExecutor
+    from muad_agent_worker.worker.executor import TaskExecutionError
+    from muad_agent_worker.worker.service import _describe_error
+    from muad_contracts import ScheduleMode
+    from muad_contracts.platform_settings import default_platform_settings
+
+    from agent_worker.test_scheduled_v2_snapshot import _agentic_request, make_materials
+
+    skill_id = uuid.uuid4()
+    outcome = build_snapshot(
+        make_materials(mode=ScheduleMode.AGENTIC, skill_id=skill_id),
+        _agentic_request(skill_id), default_platform_settings(),
+    )
+    assert outcome.snapshot is not None
+    task = TaskExecution(id=uuid.uuid4(), tenant_id="test", **execution_snapshot_columns(outcome))
+    outcome.snapshot["agent"]["instructions"] = "MARKER"
+    if code == "SCHEMA_INCOMPATIBLE":
+        outcome.snapshot["agent"]["runtime_config"]["token"] = "MARKER"
+    runner = Mock()
+    executor = AgenticTaskExecutor(deps=Mock(spec=AgenticDependencies), skill_runner=runner)
+    with pytest.raises(TaskExecutionError) as failure:
+        await executor.execute(task)
+    actual, message, retryable = _describe_error(failure.value)
+    decision = classify_failure(
+        retry_safety=safety, error_code=actual, error_message=message, retryable=retryable
+    )
+    assert (decision.disposition, decision.error_code) == (FailureDisposition.FAILED, code)
+    assert "MARKER" not in decision.error_message and not retryable
+    runner.assert_not_called()

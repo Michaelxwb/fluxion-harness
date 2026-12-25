@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
+    FORBIDDEN_SNAPSHOT_KEYS,
     AgentTurnPayload,
     AsyncWaitPayload,
     CancelScope,
@@ -40,12 +41,16 @@ from muad_contracts import (
     ScheduleMode,
     SchedulePlan,
     SchedulePolicy,
+    ScheduleSnapshotInvalid,
+    ScheduleSnapshotTooLarge,
     ScheduleStatus,
     SkillInvocationContract,
     SkillPlanPayload,
     SnapshotAgent,
+    SnapshotMcpServer,
     SnapshotModel,
     SnapshotSkill,
+    SnapshotTool,
     TaskArtifactRef,
     TaskArtifactWriteRequest,
     TaskCapacityOwner,
@@ -58,6 +63,8 @@ from muad_contracts import (
     WaitKind,
     build_schedule_snapshot,
     derive_schedule_mode,
+    load_schedule_snapshot,
+    schedule_snapshot_bytes,
     schedule_snapshot_hash,
 )
 from muad_contracts.model_pool import (
@@ -211,6 +218,17 @@ class TestScheduleDraftRequest:
             AgentTurnPayload(prompt="g", tools_allow=["*", "MCP:crm:customer.report"])
         with pytest.raises(ValidationError):
             AgentTurnPayload(prompt="g", tools_allow=["SKILL:not-a-uuid:t"])
+
+    def test_draft_validates_tool_lengths_before_materials_resolution(self) -> None:
+        server, name = "s" * 128, "t" * 200
+        tools = [f"MCP:{server}:{name}", f"SKILL:{uuid.uuid4()}:{name}"]
+        payload = {"kind": "AGENT_TURN", "prompt": "g", "tools_allow": tools}
+        draft = ScheduleDraftRequest(**_draft(payload=payload))
+        assert isinstance(draft.payload, AgentTurnPayload)
+        assert [e.tool_name for e in draft.payload.allowlist_entries()] == [name, name]
+        for invalid in (f"MCP:{server}s:t", tools[0] + "t", tools[1] + "t"):
+            with pytest.raises(ValidationError):
+                ScheduleDraftRequest(**_draft(payload={**payload, "tools_allow": [invalid]}))
 
     def test_memory_mode_is_not_a_payload_option(self) -> None:
         with pytest.raises(ValidationError):
@@ -481,7 +499,161 @@ class TestTaskOwner:
             )
 
 
+def _schema_snapshot(root: str, schema: dict[str, object]) -> dict[str, Any]:
+    if root == "skill":
+        contract = {"version": 1, "invocation": "stdin", "schema": schema}
+        skill = SnapshotSkill(**_skill(), frontmatter={"invocation_contract": contract})
+        return _built_snapshot(skills=[skill])
+    if root == "tool":
+        tool = SnapshotTool(source="MCP", tool_name="demo", input_schema=schema)
+        return _built_snapshot(tools=[tool])
+    server = SnapshotMcpServer(
+        server_id=uuid.uuid4(), key="demo", endpoint="https://demo.example",
+        definitions=[{"name": "demo", root: schema}],
+    )
+    return _built_snapshot(mcp=[server])
+
+
 class TestSnapshotV4:
+    def test_byte_limit_includes_utf8_and_size_digit_growth(self) -> None:
+        def build(pad: int, limit: int) -> dict[str, Any]:
+            return _built_snapshot(context={"pad": "边界" + "x" * pad}, max_snapshot_bytes=limit)
+
+        base = build(0, 10000)["snapshot_bytes"]
+        assert 1000 <= base < 9999
+        pad = 9999 - base
+        assert schedule_snapshot_bytes(build(pad, 9999)) == 9999
+        with pytest.raises(ScheduleSnapshotTooLarge):
+            build(pad + 1, 10000)
+        raw = build(pad + 1, 10001)
+        assert raw["snapshot_bytes"] == schedule_snapshot_bytes(raw) == 10001
+
+    @pytest.mark.parametrize("root", ["skill", "tool", "input_schema", "inputSchema"])
+    @pytest.mark.parametrize("name", sorted(FORBIDDEN_SNAPSHOT_KEYS))
+    def test_freezes_schema_property_names(self, root: str, name: str) -> None:
+        field = {"type": "string", "description": "parameter", "enum": ["a"], "default": "a"}
+        nested = {"properties": {name.upper(): field}}
+        schema = {
+            "type": "object",
+            "properties": {name: field, "rows": {"items": {"anyOf": [nested, {"oneOf": [nested]}]}}},
+            "additionalProperties": False,
+        }
+        raw = _schema_snapshot(root, schema)
+        loaded = load_schedule_snapshot(raw).model_dump(mode="json")
+        if root == "skill":
+            frozen = loaded["skills"][0]["frontmatter"]["invocation_contract"]["schema"]
+        elif root == "tool":
+            frozen = loaded["tools"][0]["input_schema"]
+        else:
+            frozen = loaded["mcp"][0]["definitions"][0][root]
+        assert frozen == schema
+        assert loaded == raw and schedule_snapshot_bytes(loaded) == raw["snapshot_bytes"]
+        assert schedule_snapshot_hash(loaded) == schedule_snapshot_hash(raw)
+
+    def test_mcp_checks_both_schema_spellings_and_boolean_definitions(self) -> None:
+        raw = _schema_snapshot("inputSchema", {"properties": {"token": False}})
+        definition = raw["mcp"][0]["definitions"][0]
+        definition["input_schema"] = {"$defs": {"row": {"properties": {"secret": True}}}}
+        load_schedule_snapshot(raw)
+        definition["input_schema"]["properties"] = {"token": {"secret": "canary"}}
+        with pytest.raises(ScheduleSnapshotInvalid, match=r"/properties/\*/secret"):
+            load_schedule_snapshot(raw)
+
+    @pytest.mark.parametrize("keyword", ["default", "examples", "const", "enum", "metadata"])
+    def test_schema_data_cannot_reenter_schema(self, keyword: str) -> None:
+        data = {"properties": {" TOKEN ": {"type": "string"}}}
+        definition = {keyword: [data] if keyword in ("examples", "enum") else data}
+        with pytest.raises(ScheduleSnapshotInvalid, match="/token") as exc:
+            _schema_snapshot("tool", {"properties": {"private-name": definition}})
+        assert "private-name" not in str(exc.value)
+
+    @pytest.mark.parametrize("root", ["skill", "tool", "input_schema", "inputSchema"])
+    def test_malformed_properties_fail_closed(self, root: str) -> None:
+        with pytest.raises(ScheduleSnapshotInvalid, match="/api_key"):
+            _schema_snapshot(root, {"type": "object", "properties": {"api_key": "canary"}})
+
+    @pytest.mark.parametrize("root", ["skill", "tool", "input_schema", "inputSchema"])
+    @pytest.mark.parametrize("invalid", [
+        {"type": ["object", 123]}, {"type": ["object", "object"]},
+        {"properties": {"api_key": {"type": 123}}},
+        {"allOf": [42, {"properties": {"api_key": {}}}]},
+        {"properties": {"api_key": {}, "bad": 123}},
+        {"$defs": {"row": 0}}, {"items": "invalid"},
+    ])
+    def test_invalid_schema_edges_never_grant_exemptions(
+        self, root: str, invalid: dict[str, object],
+    ) -> None:
+        schema = {"type": "object", "additionalProperties": False, "properties": {"api_key": {}}}
+        with pytest.raises(ScheduleSnapshotInvalid, match="/api_key"):
+            _schema_snapshot(root, {**schema, **invalid})
+        raw = _schema_snapshot(root, schema)
+        if root == "skill":
+            target = raw["skills"][0]["frontmatter"]["invocation_contract"]["schema"]
+        elif root == "tool":
+            target = raw["tools"][0]["input_schema"]
+        else:
+            target = raw["mcp"][0]["definitions"][0][root]
+        target.update(invalid)
+        with pytest.raises(ScheduleSnapshotInvalid, match="/api_key"):
+            load_schedule_snapshot(raw)
+
+    def test_only_check_skill_contract_once_when_an_exemption_is_needed(self) -> None:
+        from unittest.mock import patch
+
+        schema = {"type": "object", "additionalProperties": False, "properties": {"ordinary": {}}}
+        with patch.object(
+            SkillInvocationContract, "model_validate", wraps=SkillInvocationContract.model_validate
+        ) as validate:
+            _schema_snapshot("skill", schema)
+            validate.assert_not_called()
+            schema["properties"] = {
+                "token": {"type": "string"}, "api_key": {"properties": {"password": {}}},
+            }
+            result = _schema_snapshot("skill", schema)
+            validate.assert_called_once()
+            load_schedule_snapshot(result)
+            assert validate.call_count == 2
+
+    def test_malformed_skill_contract_cannot_hide_forbidden_values(self) -> None:
+        with pytest.raises(ScheduleSnapshotInvalid, match="/password"):
+            _schema_snapshot("skill", {"type": "object", "properties": {"password": {}}})
+
+    @pytest.mark.parametrize(
+        "location", ["runtime_config", "model_json", "frontmatter", "context",
+                     "policy", "input", "headers", "definitions"],
+    )
+    def test_only_real_schema_roots_grant_exceptions(self, location: str) -> None:
+        raw = _schema_snapshot("inputSchema", {})
+        targets = {
+            "runtime_config": raw["agent"], "model_json": raw["model"], "frontmatter": raw["skills"][0],
+            "headers": raw["mcp"][0], "definitions": raw["mcp"][0]["definitions"][0],
+        }
+        if location == "headers":
+            targets[location][location] = {"Authorization": "canary"}
+        else:
+            targets.get(location, raw)[location] = {
+                "tools": [{"input_schema": {"properties": {"password": {"type": "string"}}}}]
+            }
+        with pytest.raises(ScheduleSnapshotInvalid):
+            load_schedule_snapshot(raw)
+
+    @pytest.mark.parametrize("field", ["schema_version", "budget", "context"])
+    def test_snapshot_errors_never_echo_dynamic_input(self, field: str) -> None:
+        raw = _built_snapshot()
+        raw[field] = {
+            "schema_version": "canary",
+            "budget": {"max_steps": "canary"},
+            "context": {"canary": [{" Secret ": "canary"}]},
+        }[field]
+        with pytest.raises(ScheduleSnapshotInvalid) as caught:
+            load_schedule_snapshot(raw)
+        assert "canary" not in str(caught.value)
+        assert caught.value.__cause__ is None
+        assert caught.value.path == {
+            "schema_version": "/schema_version", "budget": "/budget/max_steps",
+            "context": "/context/*[0]/secret",
+        }[field]
+
     def test_reminder_has_no_skill(self) -> None:
         assert TaskExecutionSnapshotV4(**_snapshot()).skills == []
         with pytest.raises(ValidationError):

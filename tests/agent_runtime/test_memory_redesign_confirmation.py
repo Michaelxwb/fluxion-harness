@@ -947,12 +947,14 @@ async def test_resume_multi_select_allows_custom_when_enabled(async_tool_databas
 
 
 @pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
+@pytest.mark.parametrize("at_commit", [False, True])
 async def test_proposal_failure_releases_human_and_local_slots(
-    async_tool_database, monkeypatch, error
+    async_tool_database, monkeypatch, error, at_commit
 ):
     from muad_agent_runtime.application import memory_confirmation
     from muad_agent_runtime.application.local_skill_supervisor import LocalSkillSuspension
     from muad_agent_runtime.application.suspension_slot import SuspensionSlot
+
     from tests.agent_runtime.memory_confirmation_support import candidate, source
 
     factory, _, identity, submission = await source(async_tool_database)
@@ -963,12 +965,21 @@ async def test_proposal_failure_releases_human_and_local_slots(
         reserve_human=local.try_reserve_human, release_human=local.release_human,
     )
 
-    async def fail(*args):
+    check = memory_confirmation.ensure_no_memory_confirmation
+
+    def fail(*args):
         raise error()
 
-    monkeypatch.setattr(memory_confirmation, "ensure_no_memory_confirmation", fail)
+    async def inject(session, identity):
+        if not at_commit:
+            fail()
+        await check(session, identity)
+        sa.event.listen(session.sync_session, "before_commit", fail, once=True)
+
+    monkeypatch.setattr(memory_confirmation, "ensure_no_memory_confirmation", inject)
     with pytest.raises(error):
         await memory.propose(candidate(), call_id="interrupted")
+    assert memory.suspend_request is None
     assert local.try_reserve_local()
     local.release_local()
     await slot.claim("human_question")

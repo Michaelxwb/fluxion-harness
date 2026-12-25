@@ -118,8 +118,8 @@ except Exception:
 
 其他确定性/启发式规则要点：
 
-- **SS-R016 调用契约**：`argparse` 的 `--long-option` 名称、`required=True` 与 `action="store_true"` 必须与 `SKILL.md` 的 `invocation_contract` 一致；`argv` 契约不接受位置参数，`stdin` 契约不接受 CLI 解析；契约里没有 `error.code` 时先查 SS-R013/SS-R004 所指问题。纯知识包/合法包装（入口只代理到别处）不拦截。
-- **SS-R015 委托/动态**：如果失败分支调用项目内定义且能看出 json 错误信封的辅助函数，不报 error；调用未知函数或动态拼 JSON 只给 warning 提示人工复核，不把不确定项当 error。
+- **SS-R016 调用契约**：`argparse` 的 `--long-option` 名称、`required=True` 与 `action="store_true"` 必须与 `SKILL.md` 的 `invocation_contract` 一致；`argv` 契约不接受位置参数，`stdin` 契约不接受 CLI 解析；契约里没有 `error.code` 时先查 SS-R013/SS-R004 所指问题。YAML 必填列表的短横线可与 required 同级，也可缩进。纯知识包/合法包装（入口只代理到别处）不拦截。
+- **SS-R015 委托/动态**：如果失败分支调用项目内定义且能看出 json 错误信封的辅助函数，不报 error；调用未知函数、动态拼 JSON 或递归调用使最后写入无法静态确定时，给 warning 提示人工复核，不把不确定项当 error。
 - **SS-R015/SS-R009 业务降级**：未以非零退出或抛错终止的 `except`/状态失败分支里，普通 stderr 文本或非错误字典诊断日志属于业务降级，不强制失败信封；只有可证明的失败信封（含 `ok`/`error` 字段）或终止失败的路径才严格检查，动态 stderr 无法判定时只给 warning 提示复核。
 - **SS-R017 大结果**：只提示同一 payload 同时写文件和完整 print 的写法；大结果应把完整内容写入 `SKILL_OUTPUT_DIR` 附件，stdout 只打印有界摘要，小型状态结果仍可正常 print。
 - **SS-R018 共享状态**：只针对 `SKILL_DATA_DIR` 共享状态写；普通 `SKILL_OUTPUT_DIR` 交付物不算。同目录临时文件 + `os.replace` 原子替换，或带 `revision`/版本 CAS/文件锁的读改写不报。

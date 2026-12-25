@@ -636,6 +636,16 @@ class TestDelivery:
 
 
 class TestToolsPolicy:
+    def test_oversized_skill_tool_fails_before_draft(self) -> None:
+        name = "t" * 201
+        with pytest.raises(ScheduleAuthoringError) as caught:
+            compile_schedule_plan(
+                _args({"prompt": "汇总", "tools_allow": [f"SKILL:{SKILL_ID}:{name}"]}),
+                context=_context(skills=(_skill(),)),
+            )
+        assert _fields(caught.value)[0]["field"].startswith("payload.tools_allow")
+        assert name not in str(caught.value.data)
+
     def test_skill_tool_must_belong_to_an_effective_skill(self) -> None:
         with pytest.raises(ScheduleAuthoringError) as caught:
             compile_schedule_plan(

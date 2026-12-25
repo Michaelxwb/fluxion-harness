@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,7 +20,7 @@ def _tools(tmp_path: Any, *, storage_key: str, media_type: str = "text/plain"):
         media_type=media_type,
         filename="",
         size=1,
-        kind="DOCUMENT",
+        kind="IMAGE" if media_type.startswith("image/") else "DOCUMENT",
     )
 
     class Artifacts:
@@ -31,6 +33,29 @@ def _tools(tmp_path: Any, *, storage_key: str, media_type: str = "text/plain"):
     )
     frozen = SimpleNamespace(tenant_id="t", execution_id="e")
     return _attachment_tools(deps, frozen)
+
+
+async def test_worker_resolves_image_path_only_for_view_off_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_artifact_store import NfsArtifactStore
+
+    (tmp_path / "image.png").write_bytes(b"png")
+    tools = _tools(tmp_path, storage_key="image.png", media_type="image/png")
+    threads = []
+    resolve = NfsArtifactStore.resolve
+
+    def track(store: NfsArtifactStore, key: str) -> Path:
+        threads.append(threading.get_ident())
+        return resolve(store, key)
+
+    monkeypatch.setattr(NfsArtifactStore, "resolve", track)
+    args = {"artifact_id": "a"}
+    guidance = await tools.read_attachment(args, call=ToolCall(call_id="read", name="read_attachment"))
+    assert "view_image" in guidance.content and not threads
+    viewed = await tools.view_image(args, call=ToolCall(call_id="view", name="view_image"))
+    assert viewed.follow_ups
+    assert len(threads) == 1 and threads[0] != threading.get_ident()
 
 
 async def test_worker_resolver_maps_invalid_key_and_missing_file_to_not_found(

@@ -10,7 +10,6 @@ WorkerLoop 落等待状态。
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -50,16 +49,12 @@ from muad_agent_core.tools import ToolExecutionPipeline
 from muad_agent_core.tools.result_budget import derive_tool_result_budget
 from muad_agent_tools.shared.attachments import (
     ATTACHMENT_NOT_FOUND,
-    ATTACHMENT_TOO_LARGE,
-    MAX_READ_BYTES,
-    MAX_TEXT_CHARS,
     AttachmentExtractor,
     AttachmentReadTools,
     AttachmentToolError,
     ResolvedAttachment,
     TextCursor,
-    is_plain_text_media_type,
-    read_text_segment,
+    resolve_file_attachment,
 )
 from muad_api import AppError
 from muad_common import SharedSettings
@@ -108,9 +103,9 @@ from .mcp import (
 )
 from .model import CapacityModelPool, ModelTarget
 from .output_tools import ListOutputsTool
-from .scheduled_turn import base_messages, load_scheduled_turn, task_run_input
+from .scheduled_turn import ScheduledTurn, base_messages, task_run_input
 from .session_context import SessionContextReader
-from .snapshot import FrozenAgenticExecution, load_frozen_execution
+from .snapshot import FrozenAgenticExecution
 from .suspension import AgenticSuspension, SuspensionBoundary
 from .task_query import DbTaskQuery
 from .tools import (
@@ -255,79 +250,10 @@ def _attachment_tools(deps: AgenticDependencies, frozen: FrozenAgenticExecution)
             raise AttachmentToolError(
                 ATTACHMENT_NOT_FOUND, "附件不存在或不可访问"
             ) from exc
-        filename = ref.filename or ""
-        try:
-            path = store.resolve(ref.storage_key)
-        except ValueError as exc:
-            raise AttachmentToolError(
-                ATTACHMENT_NOT_FOUND, f"{filename or '(未命名)'}：附件内容不可读"
-            ) from exc
-        is_image = ref.media_type.startswith("image/")
-
-        async def read_bytes() -> bytes:
-            if ref.size > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    "附件超过可读取上限",
-                )
-            try:
-                return await asyncio.to_thread(path.read_bytes)
-            except OSError as exc:
-                raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容不可读") from exc
-
-        if not is_image and not is_plain_text_media_type(ref.media_type):
-            async def load_document() -> bytes:
-                return await read_bytes()
-
-            return ResolvedAttachment(
-                artifact_id=artifact_id,
-                media_type=ref.media_type,
-                filename=filename,
-                data=b"",
-                kind=ref.kind if isinstance(ref.kind, str) else None,
-                load_data=load_document,
-            )
-        if is_image:
-            async def load_image() -> bytes:
-                return await read_bytes()
-
-            return ResolvedAttachment(
-                artifact_id=artifact_id,
-                media_type=ref.media_type,
-                filename=filename,
-                data=b"",
-                kind=ref.kind if isinstance(ref.kind, str) else None,
-                load_data=load_image,
-            )
-        if limit < 1 or limit > MAX_TEXT_CHARS or offset < 0:
-            return ResolvedAttachment(
-                artifact_id=artifact_id,
-                media_type=ref.media_type,
-                filename=filename,
-                data=b"",
-                kind=ref.kind if isinstance(ref.kind, str) else None,
-            )
-        if ref.size > MAX_READ_BYTES:
-            raise AttachmentToolError(
-                ATTACHMENT_TOO_LARGE,
-                f"{filename or '(未命名)'}：附件超过可读取上限",
-            )
-        try:
-            data, total, next_cursor = await asyncio.to_thread(
-                read_text_segment, path, offset, limit, cursor
-            )
-        except OSError as exc:
-            raise AttachmentToolError(
-                ATTACHMENT_NOT_FOUND, f"{filename or '(未命名)'}：附件内容不可读"
-            ) from exc
-        return ResolvedAttachment(
-            artifact_id=artifact_id,
-            media_type=ref.media_type,
-            filename=filename,
-            data=data,
-            total_chars=total,
-            next_cursor=next_cursor,
-            kind=ref.kind if isinstance(ref.kind, str) else None,
+        return await resolve_file_attachment(
+            artifact_id=artifact_id, media_type=ref.media_type, filename=ref.filename or "",
+            kind=ref.kind, size=ref.size, resolve_path=lambda: store.resolve(ref.storage_key),
+            offset=offset, limit=limit, cursor=cursor,
         )
 
     return AttachmentReadTools(
@@ -466,9 +392,9 @@ async def _effective_risk_bridge(
 
 async def execute_agentic(
     deps: AgenticDependencies,
-    task: TaskExecution,
     frozen: FrozenAgenticExecution,
     *,
+    scheduled: ScheduledTurn | None,
     identity: ExecutionIdentity,
     workspace_egress: HostEgressExecution | None = None,
     skill_runner_factory: Callable[[AgenticSuspension], SkillToolRunner] | None = None,
@@ -500,12 +426,6 @@ async def execute_agentic(
         deps.sessions, identity, before_persist=events.flush
     )
     platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
-    scheduled = await load_scheduled_turn(
-        deps.sessions,
-        frozen,
-        deps.session_context,
-        workday_calendar=platform_defaults.workday_calendar,
-    )
     recorder = ResultRecorder()
     platform = (
         ScheduledPlatformTools(
@@ -622,7 +542,9 @@ async def execute_agentic(
         answer_verifier=build_verifier(frozen.output_contract),
         verification_max_attempts=1,
     )
-    history_messages = resume.messages if resume is not None else base_messages(frozen, scheduled)
+    history_messages = base_messages(frozen, scheduled)
+    if resume is not None:
+        history_messages += resume.messages
     run_input = task_run_input(frozen, scheduled)
     material_scan_end, head_end = _worker_history_meta(history_messages, run_input)
     request = AgentRunRequest(
@@ -908,7 +830,7 @@ def _int_param(params: Mapping[str, Any], key: str) -> int | None:
 
 @dataclass(frozen=True, slots=True)
 class ResumeState:
-    """恢复同一个执行：宿主自己落库的 checkpoint + 重建的历史 + 仍未终态的调用。"""
+    """恢复同一个执行：宿主落库的 checkpoint、事件历史和未终态调用。基础消息统一在执行时装配。"""
 
     checkpoint: RunnerCheckpoint
     messages: tuple[ModelMessage, ...]
@@ -931,10 +853,9 @@ class FoldedHistory:
 
 async def load_resume_state(
     sessions: async_sessionmaker[AsyncSession],
-    task: TaskExecution,
+    frozen: FrozenAgenticExecution,
     *,
     operations: OperationReader | None,
-    session_context: SessionContextReader | None = None,
     ensure_child: Callable[[str, Any, str, Mapping[str, Any]], Any] | None = None,
 ) -> ResumeState | None:
     """按事件事实恢复同一执行；checkpoint 只是可选的水位，不是恢复入口。
@@ -942,6 +863,7 @@ async def load_resume_state(
     先 fold 出每个 assistant 回合与其声明/ prepared / completed 事实，再按 `call_id` 对账：
     没有 checkpoint 也要恢复；声明窗口补显式 `NOT_EXECUTED`，不重跑模型、不重放原始参数。
     """
+    task = frozen.task
     checkpoint = RunnerCheckpoint()
     has_checkpoint = False
     async with sessions() as session:
@@ -957,8 +879,6 @@ async def load_resume_state(
     if row is not None:
         checkpoint = checkpoint_from_state(row.state_json)
         has_checkpoint = True
-    frozen = load_frozen_execution(task)
-    scheduled = await load_scheduled_turn(sessions, frozen, session_context)
     async_tools = _async_skill_tools(frozen)
     folded = await _history_from_events(
         sessions,
@@ -987,7 +907,7 @@ async def load_resume_state(
             consumed_event_seq=folded.consumed_event_seq,
             failure_state=folded.failure_state,
         )
-    messages = [*base_messages(frozen, scheduled), *folded.messages]
+    messages = list(folded.messages)
     pending = list(checkpoint.pending_tool_calls)
     has_history = has_checkpoint or bool(folded.messages)
     if operations is not None and (has_history or pending):

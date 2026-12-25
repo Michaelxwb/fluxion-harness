@@ -1,4 +1,4 @@
-"""TASK-014 (C04): system Skill release packages 0.1.13 and deterministic rebuild."""
+"""TASK-014 (C04): system Skill release packages and deterministic rebuild."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from muad_skill_sdk.skill_package import SkillPackage
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ROOT / "skills"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "self_skill_release"
-RELEASES = ("self-skill-creator", "self-skill-review")
+RELEASES = {"self-skill-creator": "0.1.13", "self-skill-review": "0.1.14"}
 ROLLBACK_FIXTURES = {
     "self-skill-creator": FIXTURES / "self-skill-creator-0.1.7.zip",
     "self-skill-review": FIXTURES / "self-skill-review-0.1.7.zip",
@@ -70,8 +70,8 @@ def _build_release(tmp_path: Path, *names: str) -> dict[str, bytes]:
 def test_release_versions_are_bumped_and_other_packages_untouched() -> None:
     for name in RELEASES:
         manifest = json.loads((SKILLS / name / "muad.skill.json").read_text(encoding="utf-8"))
-        assert manifest["version"] == "0.1.13"
-        assert SkillPackage.load(SKILLS / name).manifest.version == "0.1.13"
+        assert manifest["version"] == RELEASES[name]
+        assert SkillPackage.load(SKILLS / name).manifest.version == RELEASES[name]
     upload = json.loads((SKILLS / "self-skill-upload" / "muad.skill.json").read_text(encoding="utf-8"))
     assert upload["version"] == "0.1.3", "self-skill-upload must not be bumped or rebuilt"
 
@@ -86,7 +86,7 @@ def test_rebuilt_zips_match_source_and_are_deterministic(tmp_path: Path) -> None
         assert archive == source, f"{name}.zip differs from source files"
         with validated_package(first[name]) as validated:
             assert validated.manifest.name == name
-            assert validated.manifest.version == "0.1.13"
+            assert validated.manifest.version == RELEASES[name]
 
     upload_build = _build_release(tmp_path / "upload", "self-skill-upload")
     upload_zip = SKILLS / "self-skill-upload.zip"
@@ -102,7 +102,7 @@ def test_rollback_copies_remain_valid_0_1_7_packages(tmp_path: Path) -> None:
         with validated_package(data) as validated:
             assert validated.manifest.name == name
             assert validated.manifest.version == "0.1.7"
-        assert new_builds[name] != data, "0.1.13 must not overwrite the 0.1.7 rollback archive"
+        assert new_builds[name] != data, f"{name} must not overwrite the 0.1.7 rollback archive"
 
 
 @pytest.mark.parametrize("name", RELEASES)

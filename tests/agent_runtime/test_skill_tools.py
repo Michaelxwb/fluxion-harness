@@ -1115,6 +1115,8 @@ def test_skill_only_execute_description_guides_scripts_without_advertising_works
     assert "target=workspace" not in description
     assert "fail-closed" in description
     assert "do not ask for another confirmation" in description
+    assert "summarize resolved arguments" in description and "confirmation via ask_user" in description
+    assert "keep the receipt" in description and "Do not output credentials" in description
     assert "exits successfully" in description and "avoid repeating the failed call unchanged" in description
 
 

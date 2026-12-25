@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.failure import FailureSignal, record_unverified_write, update_failure_state
 from muad_agent_core.agent.recovery import (
+    COMMAND_REVIEW_PENDING_CODE,
     SYNTHETIC_OR_NOT_EXECUTED_CODES,
     fold_events,
     prepared_fact,
@@ -268,6 +269,9 @@ async def _latest_completed_tools(
             completed.append(payload)
             if payload.get("local_skill") and seq > watermark:
                 waiting = True
+            outcome = payload.get("outcome")
+            if isinstance(outcome, Mapping) and outcome.get("error_code") == COMMAND_REVIEW_PENDING_CODE:
+                continue
             if artifact is None and isinstance(payload.get("content"), str):
                 key = payload.get("tool_call_id")
                 if isinstance(key, str):

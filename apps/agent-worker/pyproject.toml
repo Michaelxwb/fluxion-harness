@@ -10,7 +10,6 @@ dependencies = [
   "httpx>=0.28,<1",
   "croniter>=2,<3",
   "types-croniter>=2",
-  "pillow>=12,<13",
   "muad-api",
   "muad-common",
   "muad-contracts",

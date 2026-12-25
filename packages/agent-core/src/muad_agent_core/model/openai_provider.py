@@ -300,6 +300,12 @@ class OpenAICompatibleProvider:
     def _payload(self, request: ModelRequest) -> dict[str, Any]:
         return self.request_payload(request, self._model, self._base_url)
 
+    @staticmethod
+    def output_budget_field(model_id: str, base_url: str) -> str:
+        if model_id.lower().startswith("gpt") or base_url.rstrip("/") == OPENAI_OFFICIAL_BASE_URL:
+            return "max_completion_tokens"
+        return "max_tokens"
+
     @classmethod
     def request_payload(cls, request: ModelRequest, model_id: str, base_url: str) -> dict[str, Any]:
         """供发送端和请求体预算检查共用同一份协议转换。"""
@@ -319,10 +325,10 @@ class OpenAICompatibleProvider:
         # 内部预占仍使用 max_tokens，输出预算字段名在这里按上游契约换算：
         # GPT 系列（包括经代理/网关访问，如自建 OpenAI 兼容网关）与官方端点的
         # 新式模型都只认 max_completion_tokens；其余模型沿用 max_tokens。
-        if "max_tokens" in payload and (
-            model.startswith("gpt") or base_url == OPENAI_OFFICIAL_BASE_URL
-        ):
-            payload["max_completion_tokens"] = payload.pop("max_tokens")
+        if "max_tokens" in payload:
+            field = cls.output_budget_field(model, base_url)
+            if field != "max_tokens":
+                payload[field] = payload.pop("max_tokens")
         # gpt-6-luna 在 /chat/completions 下不允许「函数工具 + 推理强度」并存，
         # 带工具时必须显式声明不推理；这与走官方还是走网关无关。
         if model == "gpt-6-luna" and payload.get("tools"):

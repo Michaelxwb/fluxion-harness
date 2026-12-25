@@ -514,6 +514,8 @@ def test_schema_examples_are_bounded_valid_and_private() -> None:
     import jsonschema
     from muad_agent_core.tools.pipeline import schema_problem
 
+    incomplete = jsonschema.ValidationError("sensitive input", validator="enum", schema={})
+    assert schema_problem(incomplete) == "invalid tool arguments: arguments failed enum"
     for schema in (
         {"type": "string", "minLength": 10**8},
         {"type": "array", "minItems": 10**8, "items": {"type": "array", "minItems": 10**8}},

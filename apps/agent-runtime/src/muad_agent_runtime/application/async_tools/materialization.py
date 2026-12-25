@@ -555,8 +555,11 @@ async def materialize_local_round(
     try:
         async with factory() as session:
             existing = await _existing_results(session, run, selected)
-        if len(existing) == len(selected):
-            return contents | existing
+        # A reviewed sibling may finish on a later suspension of this same assistant turn.
+        contents.update(existing)
+        selected = {key: value for key, value in selected.items() if key not in existing}
+        if not selected:
+            return contents
         prepared = await writer.prepare_round(
             tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
             results=[(key, name, text) for key, (name, text) in selected.items()],

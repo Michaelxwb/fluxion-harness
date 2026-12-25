@@ -19,8 +19,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
+from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
+from muad_agent_worker.application.schedule_admission import ScheduleAdmissionService
+from muad_agent_worker.application.schedule_drafts import DraftIdentity, ScheduleDraftPreflight
+from muad_agent_worker.application.schedule_lifecycle import ScheduleService
 from muad_agent_worker.application.schedule_quota import ScheduleQuota
 from muad_agent_worker.application.task_events import EntityType
 from muad_agent_worker.infrastructure.models.task import (
@@ -31,7 +36,11 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskScheduleRevision,
 )
 from muad_agent_worker.scheduler import fire as fire_module
-from muad_agent_worker.scheduler.client import ScheduleMaterialsError
+from muad_agent_worker.scheduler.client import (
+    ConsoleResolveClient,
+    ScheduleMaterialsError,
+    ScheduleMaterialsProtocol,
+)
 from muad_agent_worker.scheduler.fire import (
     PRECHECK_RACED_ALLOW,
     TRANSIENT_FAILURES_BEFORE_ATTENTION,
@@ -45,9 +54,11 @@ from muad_agent_worker.scheduler.recurrence import (
     plan_occurrence,
 )
 from muad_agent_worker.scheduler.service import SchedulerLoop
+from muad_api import AppError
 from muad_contracts import (
     ScheduleAdmissionMaterials,
     ScheduleAdmissionRequest,
+    ScheduleDraftRequest,
     ScheduleMode,
     SchedulePolicy,
     SkipReason,
@@ -291,7 +302,7 @@ async def event_types(
 
 def loop_for(
     tenant: TenantContext,
-    client: MaterialsClient,
+    client: ScheduleMaterialsProtocol,
     *,
     settings_client: Any = None,
 ) -> SchedulerLoop:
@@ -407,6 +418,27 @@ async def test_reminder_and_agentic_executions_bind_no_skill(
     assert execution.input_json["mode"] == mode
     [fire] = await fires(tenant, seeded.schedule_id)
     assert (fire.status, fire.execution_id) == ("EXECUTION_CREATED", execution.id)
+
+
+async def test_follow_owner_freezes_new_declarations_only_on_new_fires(tenant: TenantContext) -> None:
+    seeded = await seed(
+        tenant, mode="AGENTIC", next_fire_at=SLOT, schedule_policy={"concurrency_policy": "QUEUE"},
+    )
+    materials = make_materials(mode=ScheduleMode.AGENTIC)
+    client = MaterialsClient(materials)
+    loop = loop_for(tenant, client)
+    assert await loop.run_once(now=SLOT) is not None
+    contract = materials.skills[0].frontmatter["invocation_contract"]
+    contract["schema"]["properties"]["api_key"] = {"type": "string"}
+    assert await loop.run_once(now=SLOT + timedelta(days=1)) is not None
+    assert len(client.calls) == 2
+    first, second = await executions(tenant, seeded.schedule_id)
+    assert first.schedule_revision_id == second.schedule_revision_id == seeded.revision_id
+    before, after = (load_frozen_execution(task) for task in (first, second))
+    assert before.tools_allow == after.tools_allow == ()
+    old_contract = before.snapshot.skills[0].frontmatter["invocation_contract"]
+    assert "api_key" not in old_contract["schema"]["properties"]
+    assert after.snapshot.skills[0].frontmatter["invocation_contract"] == contract
 
 
 # --------------------------------------------------------------------- 2. 幂等身份
@@ -1372,3 +1404,68 @@ async def test_precheck_still_denied_writes_all_entries_and_advances_once(
     assert refreshed.next_fire_at == SLOT + timedelta(hours=4)
     assert refreshed.last_fire_at is None
     assert refreshed.fire_lease_owner is None and refreshed.fire_lease_until is None
+
+
+async def test_unknown_materials_error_is_safe_through_fire_commit(
+    tenant: TenantContext, caplog: pytest.LogCaptureFixture,
+) -> None:
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    marker = uuid.uuid4().hex
+    failure = {
+        "code": "SCHEDULE_DEPENDENCY_MISSING",
+        "data": {"admission_code": marker + "\n", "repair": marker},
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(422, json=failure))
+    async with httpx.AsyncClient(transport=transport) as http:
+        loop = loop_for(tenant, ConsoleResolveClient("http://console", http))
+        assert await loop.run_once(now=SLOT + timedelta(seconds=1)) is None
+    [fire] = await fires(tenant, seeded.schedule_id)
+    assert fire.admission_error_code == "RESOLVE_UNAVAILABLE"
+    assert fire.status == "FAILED_ADMISSION" and fire.execution_id is None
+    [event] = await events(tenant, fire.id, EntityType.FIRE)
+    assert event.payload_json["admission_error_code"] == "RESOLVE_UNAVAILABLE"
+    assert event.payload_json["repair"] == "RETRY_LATER"
+    assert event.payload_json["permanent"] is False
+    assert marker not in str(event.payload_json)
+    assert any(r.getMessage() == "schedule_admission_failed" for r in caplog.records)
+    assert all(marker not in str(vars(r)) for r in caplog.records)
+
+
+async def test_draft_resume_and_fire_include_rendered_prompt_in_size(tenant: TenantContext) -> None:
+    settings = default_platform_settings()
+    materials = make_materials(mode=ScheduleMode.AGENTIC)
+    client = MaterialsClient(materials)
+    now = SLOT - timedelta(minutes=1)
+    preflight = ScheduleDraftPreflight(
+        client, settings=settings, quota=ScheduleQuota.from_settings(settings), now=now
+    )
+    identity = DraftIdentity(tenant.tenant_id, OWNER, AGENT)
+    payload = payload_for("AGENTIC", prompt="x" * 6700 + "{{previous_day}} {{fire_time}}")
+    body = ScheduleDraftRequest.model_validate({
+        "instruction": "检查", "payload": {**payload, "prompt": "检查"},
+        "recurrence": {"kind": "CRON", "cron": "0 9 * * *", "timezone": SHANGHAI},
+    })
+    small = await preflight.run(body, identity=identity)
+    assert small.first_fire_at == SLOT
+    assert small.dispatch_check is not None
+    # 短提示词可执行，完整渲染后的长提示词应在三处都超限。
+    padding = settings.schedule.max_snapshot_bytes - small.dispatch_check["snapshot_bytes"] - 3000
+    materials.model.params["padding"] = "x" * padding
+    await preflight.run(body, identity=identity)
+    long_body = ScheduleDraftRequest.model_validate({**body.model_dump(), "payload": payload})
+    with pytest.raises(AppError) as draft:
+        await preflight.run(long_body, identity=identity)
+    assert draft.value.data["admission_code"] == "SNAPSHOT_TOO_LARGE"
+    paused = await seed(tenant, mode="AGENTIC", payload=payload, status="PAUSED")
+    with pytest.raises(AppError) as resume:
+        async with tenant.session_factory() as session, session.begin():
+            await ScheduleService(session, now=now).resume(
+                paused.schedule_id, tenant_id=tenant.tenant_id, actor_user_id=OWNER,
+                admission=ScheduleAdmissionService(client, settings=settings),
+            )
+    assert resume.value.data["admission_code"] == "SNAPSHOT_TOO_LARGE"
+    assert (await fetch_schedule(tenant, paused.schedule_id)).status == "PAUSED"
+    active = await seed(tenant, mode="AGENTIC", payload=payload, next_fire_at=SLOT)
+    assert await loop_for(tenant, client).run_once(now=SLOT + timedelta(seconds=1)) is None
+    [fire] = await fires(tenant, active.schedule_id)
+    assert fire.admission_error_code == "SNAPSHOT_TOO_LARGE" and fire.execution_id is None

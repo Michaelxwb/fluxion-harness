@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 
 import httpx
@@ -170,7 +170,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 await task
         errors: list[Exception] = []
 
-        async def attempt(label: str, operation) -> None:
+        async def attempt(label: str, operation: Callable[[], Awaitable[None]]) -> None:
             try:
                 await operation()
             except Exception as exc:  # noqa: BLE001 - finish every shutdown resource
@@ -181,14 +181,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 errors.append(exc)
 
         if supervisor is not None:
-            try:
-                await supervisor.aclose()
-            except Exception as exc:  # noqa: BLE001 - finish every shutdown resource
-                logger.warning(
-                    "worker_shutdown_resource_close_failed",
-                    extra={"resource": "supervisor", "error_type": type(exc).__name__},
-                )
-                errors.append(exc)
+            await attempt("supervisor", supervisor.aclose)
         await attempt("wakeup_notifier", wakeup_notifier.aclose)
         await attempt("wakeup_listener", wakeup_listener.aclose)
         await attempt("leader", leader.aclose)

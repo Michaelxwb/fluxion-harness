@@ -12,6 +12,7 @@ import ast
 import importlib.util
 import json
 import sys
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -347,6 +348,8 @@ def _function_calls_and_reads(source: str, function_name: str) -> tuple[set[str]
                     func = child.func
                     name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
                     calls.add(name)
+                    if name == "to_thread" and child.args and isinstance(child.args[0], ast.Attribute):
+                        calls.add(child.args[0].attr)
                     if name == "read_bytes":
                         bad_reads.append(f"{function_name}: read_bytes()")
                     if name == "read" and (not child.args or (
@@ -354,14 +357,6 @@ def _function_calls_and_reads(source: str, function_name: str) -> tuple[set[str]
                     )):
                         bad_reads.append(f"{function_name}: unbounded read()")
             return calls, bad_reads
-    raise AssertionError(f"{function_name} not found")
-
-
-def _function_source(source: str, function_name: str) -> str:
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name:
-            return ast.get_source_segment(source, node) or ""
     raise AssertionError(f"{function_name} not found")
 
 
@@ -387,8 +382,9 @@ def test_guard_locks_streaming_output_registration_and_single_hash_pass() -> Non
     calls, bad_reads = _function_calls_and_reads(output_service, "_stage_output_file")
     assert bad_reads == [] and "stage_stream" in calls
     calls, bad_reads = _function_calls_and_reads(output_service, "save_registered_file")
-    assert bad_reads == []
-    assert "_stage_output_file" in _function_source(output_service, "save_registered_file")
+    assert bad_reads == [] and "_stage_and_register" in calls
+    calls, bad_reads = _function_calls_and_reads(output_service, "_stage_and_register")
+    assert bad_reads == [] and "_stage_output_file" in calls
 
     bad = 'def copy_stream_to_temp():\n    data = path.read_bytes()\n    return data\n'
     _, bad_reads = _function_calls_and_reads(bad, "copy_stream_to_temp")
@@ -505,3 +501,69 @@ def test_failed_workload_writes_report_and_exits_nonzero(
     out = tmp_path / "failed.json"
     assert profile_module.main(["--json-out", str(out)]) == 1
     assert json.loads(out.read_text())["summary"]["all_completed"] is False
+
+
+def test_process_snapshot_counts_only_current_stack_and_its_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processes = (
+        "10 1 0.1 100\n"
+        "11 10 2.5 200\n"
+        "12 11 0.5 300\n"
+        "20 1 30 5000\n"
+    )
+    monkeypatch.setattr(profile_module.subprocess, "check_output", lambda *a, **kw: processes)
+    sample = profile_module._process_snapshot({11: "agent-runtime"})
+    assert sample["units"] == {
+        "agent-runtime": {"cpu_percent": 3.0, "rss_bytes": 500 * 1024, "process_count": 2}
+    }
+    assert sample["skill_children"] == 1
+
+
+def test_run_evidence_supplies_ordered_skill_phases_in_one_tenant_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.acceptance.capacity import delivery_harness
+
+    profile, _ = profile_module.load_profile(profile_module.DEFAULT_PROFILE_PATH)
+    stack = SimpleNamespace(database_url="isolated", tenant_id="t1")
+    skill, chat = uuid.uuid4(), uuid.uuid4()
+    calls = []
+
+    def query(url: str, sql: str, tenant: str, ids: list[uuid.UUID]) -> list[dict[str, Any]]:
+        calls.append((url, tenant, ids))
+        assert "tenant_id=$1" in sql and "ORDER BY seq" in sql
+        row = dict(
+            status="COMPLETED", error_code=None, calls=1, succeeded=1, waited=True,
+            phases=["ASSISTANT_TURN", "TOOL_CALL_STARTED", "RUN_WAITING_TOOL", "TOOL_CALL",
+                    "ASSISTANT_TURN", "RUN_COMPLETED"],
+            times_ms=[10, 20, 40, 75, 90, 110],
+        )
+        return [dict(row, id=chat, output_bytes=None), dict(row, id=skill, output_bytes=profile.output_bytes)]
+
+    monkeypatch.setattr(delivery_harness, "db_rows", query)
+    results = [
+        dict(
+            run_id=str(run), terminal="COMPLETED", admission_ms=2,
+            first_delta_ms=5, final_ms=100, error=None,
+        )
+        for run in (skill, chat)
+    ]
+    report, committed = profile_module._verified_runs(stack, profile, results, 1)
+    assert calls == [("isolated", "t1", [skill, chat])]
+    assert committed == profile.output_bytes
+    assert report["skill_stages_ms"]["startup"]["count"] == 1
+    assert report["skill_stages_ms"]["startup"]["max_ms"] == 10
+    assert report["skill_stages_ms"]["wait"]["max_ms"] == 35
+    assert report["runs"]["skill"]["completed"] == report["runs"]["chat"]["completed"] == 1
+
+
+def test_redis_counter_rejects_invalid_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    import redis
+
+    closed = []
+    client = SimpleNamespace(info=lambda key: None, close=lambda: closed.append(True))
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *args, **kwargs: client)
+    with pytest.raises(profile_module.ProfileError, match="commandstats"):
+        profile_module._redis_command_total("isolated")
+    assert closed == [True]

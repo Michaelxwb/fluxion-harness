@@ -78,7 +78,8 @@ from .schedule_admission import (
     AdmissionRequest,
     allowlist_key,
     build_snapshot,
-    classify_failure,
+    materials_failure,
+    render_agent_turn,
 )
 from .schedule_destination import destination_for, is_bound
 from .schedule_quota import ScheduleQuota, ensure_min_interval, ensure_schedule_capacity
@@ -447,28 +448,27 @@ def _material_key(tool: ScheduleToolMaterials) -> str:
     return f"SKILL:{tool.skill_id}:{tool.tool_name}"
 
 
-def materials_error(exc: ScheduleMaterialsError) -> AppError:
-    """Console 的精确原因 → §3.4.7 的 Draft 面错误码；精确原因与修复动作留在 data。"""
-    error = classify_failure(exc.code, exc.data)
-    admission_code = exc.data.get("admission_code") or exc.code
-    if exc.code in (
-        str(ErrorCode.SCHEDULE_DEPENDENCY_MISSING),
-        str(ErrorCode.SCHEDULE_GRANT_DENIED),
-        str(ErrorCode.SCHEDULE_DELIVERY_UNSUPPORTED),
-        str(ErrorCode.SCHEDULE_TOOL_WILDCARD_UNSUPPORTED),
-    ):
-        code = exc.code
-    elif admission_code in _GRANT_ADMISSION_CODES:
-        code = str(ErrorCode.SCHEDULE_GRANT_DENIED)
+def materials_error(
+    tenant_id: str, exc: ScheduleMaterialsError, request: ScheduleAdmissionRequest
+) -> AppError:
+    """只用归一后的准入原因和本地请求生成可返回的提示。"""
+    error = materials_failure(tenant_id, exc)
+    data: dict[str, object] = {"admission_code": error.code, "repair": error.repair}
+    if error.code == "WILDCARD_NOT_SUPPORTED":
+        code = ErrorCode.SCHEDULE_TOOL_WILDCARD_UNSUPPORTED
+        data["allowed_values"] = [
+            f"SKILL:{entry.skill_id}:execute"
+            for entry in request.tool_allowlist
+            if entry.source == "SKILL" and entry.tool_name == "*"
+        ]
+    elif error.code == "SCHEDULE_DELIVERY_UNSUPPORTED":
+        code = ErrorCode.SCHEDULE_DELIVERY_UNSUPPORTED
+    elif error.code in _GRANT_ADMISSION_CODES:
+        code = ErrorCode.SCHEDULE_GRANT_DENIED
     elif error.permanent:
-        code = str(ErrorCode.SCHEDULE_DEPENDENCY_MISSING)
+        code = ErrorCode.SCHEDULE_DEPENDENCY_MISSING
     else:
-        # 一次网络探测不构成长期可用保证：瞬时不可用是「现在无法受理」，不是依赖缺陷。
-        code = str(ErrorCode.SCHEDULE_ADMISSION_FAILED)
-    data = {"admission_code": admission_code, "repair": error.repair}
-    for key in ("allowed_values", "entry"):
-        if key in exc.data:
-            data[key] = exc.data[key]
+        code = ErrorCode.SCHEDULE_ADMISSION_FAILED
     return AppError(code, data=data)
 
 
@@ -563,6 +563,8 @@ def _dispatch_request(
     payload: SchedulePayload,
     *,
     deadline_at: datetime,
+    scheduled_at: datetime,
+    calendar: str,
     rendered_input: Mapping[str, Any],
     rendered_argv: list[str],
 ) -> AdmissionRequest:
@@ -590,10 +592,14 @@ def _dispatch_request(
             window=payload.window.model_dump(mode="json"),
         )
     assert isinstance(payload, AgentTurnPayload)
+    prompt, window = render_agent_turn(
+        payload.prompt, scheduled_at, body.recurrence.timezone, calendar
+    )
     return AdmissionRequest(
         **base,
         tool_allowlist=tuple(payload.allowlist_entries()),
-        budget={},
+        prompt=prompt,
+        window=window,
         context={"prompt_hash": snapshot_hash({"prompt": payload.prompt})},
     )
 
@@ -676,6 +682,8 @@ class ScheduleDraftPreflight:
                 identity,
                 payload,
                 deadline_at=deadline_at,
+                scheduled_at=first_fire_at,
+                calendar=self._settings.locale.workday_calendar,
                 rendered_input=rendered_input,
                 rendered_argv=rendered_argv,
             ),
@@ -740,7 +748,7 @@ class ScheduleDraftPreflight:
         try:
             return await self._client.resolve_schedule_materials(identity.tenant_id, request)
         except ScheduleMaterialsError as exc:
-            raise materials_error(exc) from exc
+            raise materials_error(identity.tenant_id, exc, request) from None
 
 
 def budget_source(payload: SchedulePayload) -> str:

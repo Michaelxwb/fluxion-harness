@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_core.skill import OutputFile
 from muad_agent_runtime.application.attachments.output_service import (
     OutputArtifactError,
     OutputArtifactWriter,
@@ -46,7 +47,7 @@ async def _try_output_lock(tenant_id: str, storage_key: str) -> bool:
         return acquired
 
 
-def _output_file(tmp_path: Path, name: str = "report.txt", data: bytes = b"report") -> object:
+def _output_file(tmp_path: Path, name: str = "report.txt", data: bytes = b"report") -> OutputFile:
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     path = workspace / name
@@ -282,6 +283,36 @@ async def test_registered_cache_drops_snapshot_when_limit_reached(
     )
     assert fourth
     assert writer._registered_cache is None
+
+
+async def test_cancel_during_copy_cleans_up_staged_file(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=root, session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    stage = writer._stage_output_file
+    staged = threading.Event()
+    release = threading.Event()
+
+    def pause(*args, **kwargs):
+        path = stage(*args, **kwargs)
+        staged.set()
+        assert release.wait(5)
+        return path
+
+    monkeypatch.setattr(writer, "_stage_output_file", pause)
+    task = asyncio.create_task(registrar.register(_output_file(tmp_path)))
+    assert await asyncio.to_thread(staged.wait, 2)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not any(path.is_file() for path in root.rglob("*"))
 
 
 async def test_register_lock_is_after_stage_and_before_publish_and_released(
@@ -689,6 +720,14 @@ async def test_discard_local_completion_artifacts_invalidates_writer_cache(
     output = _output_file(tmp_path, "report.txt", b"cache-invalidation")
     first = await registrar.register(output)
     assert writer._registered_cache  # noqa: SLF001 - preloaded/live cache snapshot
+    other = OutputArtifactWriter(
+        artifact_root=artifact_root, session_factory=get_session_factory,
+        scope=OutputScope("unrelated", uuid.uuid4(), None),
+    )
+    await other._precheck_registration("unrelated", "checksum", "load")
+    other._remember_registered("unrelated", "checksum", uuid.uuid4())
+    second_file = _output_file(tmp_path, "keep.txt", b"unchanged")
+    keep = await registrar.register(second_file)
     await discard_local_completion_artifacts(
         get_session_factory,
         artifact_root,
@@ -698,11 +737,12 @@ async def test_discard_local_completion_artifacts_invalidates_writer_cache(
         execution_id="exec-cache-invalidate",
         tool_call_id="call-cache-invalidate",
     )
-    assert writer._registered_cache is None  # noqa: SLF001
-    assert await _artifact_rows(tenant.tenant_id, run_id) == []
+    assert other._cached_precheck("unrelated", "checksum")[1] == "hit"
+    assert writer._cached_precheck("report.txt", output.checksum)[0] is None
+    assert writer._cached_precheck("keep.txt", second_file.checksum)[0] == uuid.UUID(keep)
     second = await registrar.register(output)
     assert second != first
-    assert len(await _artifact_rows(tenant.tenant_id, run_id)) == 1
+    assert len(await _artifact_rows(tenant.tenant_id, run_id)) == 2
 
 
 async def test_registration_records_collect_trust_precheck_stage_publish_commit_and_io(

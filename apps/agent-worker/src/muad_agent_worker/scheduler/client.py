@@ -128,8 +128,8 @@ class ConsoleResolveClient:
                 json=payload.model_dump(mode="json"),
                 headers=headers,
             )
-        except httpx.HTTPError as exc:
-            raise ScheduleMaterialsError(str(exc)) from exc
+        except httpx.HTTPError:
+            raise ScheduleMaterialsError("schedule materials unavailable") from None
         if response.status_code >= 400:
             code, data = _failure_body(response)
             raise ScheduleMaterialsError(
@@ -137,4 +137,10 @@ class ConsoleResolveClient:
                 code=code,
                 data=data,
             )
-        return ScheduleAdmissionMaterials.model_validate(response.json()["data"])
+        try:
+            body = response.json()
+            return ScheduleAdmissionMaterials.model_validate(
+                body.get("data") if isinstance(body, dict) else None
+            )
+        except ValueError:  # JSON 解码或 DTO 校验失败，禁止把响应内容带出客户端。
+            raise ScheduleMaterialsError("invalid schedule materials response") from None

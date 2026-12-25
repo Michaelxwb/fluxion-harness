@@ -59,6 +59,9 @@ def test_prompt_contains_the_unattended_contract() -> None:
     assert "Nobody is available" in rendered
     assert "Your final reply is the deliverable" in rendered
     assert "record_result(no_change)" in rendered
+    assert "record_result(blocked)" in rendered
+    assert "Check start < end" in rendered and "Never claim receipt" in rendered
+    assert "Do not output NO_REPLY" in rendered
     assert "Do not ask for facts the platform already knows" in rendered
 
 

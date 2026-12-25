@@ -132,6 +132,11 @@ async def test_workspace_is_baseline_for_agent_turn_even_with_explicit_mcp_only(
     )
     definition = registry.registry.get("execute")
     assert definition is not None and definition.handler is not None
+    assert "Call execute directly" in definition.description
+    assert "required approvals" in definition.description
+    assert "$SKILL_OUTPUT_DIR" in definition.description
+    assert "Nobody is available" not in definition.description
+    assert "target=draft" not in definition.description
 
     assert definition.write_targets is not None
     targets = definition.write_targets(

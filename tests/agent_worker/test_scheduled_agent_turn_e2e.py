@@ -154,7 +154,7 @@ def _agentic_materials() -> ScheduleAdmissionMaterials:
                         "description": "customer report",
                         "inputSchema": {
                             "type": "object",
-                            "properties": {"q": {"type": "string"}},
+                            "properties": {"q": {"type": "string"}, "api_key": {"type": "string"}},
                         },
                     }
                 ],
@@ -358,6 +358,9 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     assert snapshot["allowlist"] == [], "only platform read-only tools are allowed"
     assert [server["key"] for server in snapshot["mcp"]] == ["crm"]
     assert snapshot["mcp"][0]["definitions"][0]["name"] == "customer.report"
+    assert snapshot["mcp"][0]["definitions"][0]["inputSchema"]["properties"]["api_key"] == {
+        "type": "string"
+    }
     budget = snapshot["budget"]
     assert budget["max_steps"] == 7
     assert budget["max_tool_calls"] == 9
@@ -386,7 +389,7 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
             provider_factory=factory,
             clock=lambda: NOW,
         )
-        executor = AgenticTaskExecutor(deps=deps, skill_runner=lambda task, suspension, egress: None)
+        executor = AgenticTaskExecutor(deps=deps, skill_runner=lambda frozen, suspension, egress: None)
         factory.script = [
             tool_call_reply(ModelToolCall("call-1", "current_time", {})),
             tool_call_reply(ModelToolCall("call-2", "list_tasks", {"limit": 5})),

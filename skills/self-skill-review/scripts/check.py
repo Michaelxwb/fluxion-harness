@@ -171,83 +171,47 @@ def _strip_yaml_scalar(value: str) -> str:
     return text
 
 
-def _parse_invocation_contract(lines: list[str], header_end: int):
-    """Parse the deterministic YAML subset used by invocation_contract frontmatter."""
-    start = None
-    base_indent = 0
-    for index in range(1, header_end):
-        if re.match(r"^invocation_contract\s*:", lines[index]):
-            start = index
-            base_indent = len(lines[index]) - len(lines[index].lstrip())
-            break
-    if start is None:
-        return None
-    contract_lines: list[tuple[int, str]] = []
-    for index in range(start + 1, header_end):
-        line = lines[index]
-        if line.strip():
-            indent = len(line) - len(line.lstrip())
-            if indent <= base_indent:
-                break
-        contract_lines.append((index + 1, line))
-
-    invocation = None
-    invocation_line = start + 1
-    for line_no, line in contract_lines:
-        match = re.match(r"^\s*invocation\s*:\s*(.+?)\s*$", line)
-        if match:
-            invocation = _strip_yaml_scalar(match.group(1))
-            invocation_line = line_no
-            break
-    if invocation not in {"argv", "stdin"}:
-        return None
-
-    def block_after(key: str) -> tuple[int, list[tuple[int, str]]]:
-        for pos, (line_no, line) in enumerate(contract_lines):
-            match = re.match(rf"^(\s*){key}\s*:\s*$", line)
-            if not match:
-                continue
-            indent = len(match.group(1))
-            collected: list[tuple[int, str]] = []
-            for next_no, next_line in contract_lines[pos + 1:]:
-                if next_line.strip():
-                    next_indent = len(next_line) - len(next_line.lstrip())
-                    if next_indent <= indent:
-                        break
-                collected.append((next_no, next_line))
-            return line_no, collected
-        return invocation_line, []
-
-    schema_line, schema_lines = block_after("schema")
-    if not schema_lines:
-        return None
-    properties: dict[str, dict] = {}
-    required: list[str] = []
-    required_line = schema_line
-    for pos, (_line_no, line) in enumerate(schema_lines):
-        match_req = re.match(r"^(\s*)required\s*:\s*(.*)$", line)
-        if not match_req:
+def _yaml_children(lines: list[tuple[int, str]], key: str) -> tuple[int, list[tuple[int, str]]]:
+    if not lines:
+        return 0, []
+    indent = len(lines[0][1]) - len(lines[0][1].lstrip())
+    for pos, (number, line) in enumerate(lines):
+        match = re.match(rf"^(\s*){key}\s*:\s*$", line)
+        if not match or len(match.group(1)) != indent:
             continue
-        rest = match_req.group(2).strip()
-        required_line = _line_no
+        children = []
+        for item in lines[pos + 1:]:
+            if len(item[1]) - len(item[1].lstrip()) <= len(match.group(1)):
+                break
+            children.append(item)
+        return number, children
+    return 0, []
+
+
+def _required_options(schema_lines: list[tuple[int, str]], indent: int) -> tuple[int, list[str]]:
+    for pos, (number, line) in enumerate(schema_lines):
+        match = re.match(r"^(\s*)required\s*:\s*(.*)$", line)
+        if not match or len(match.group(1)) != indent:
+            continue
+        rest = match.group(2)
         if rest.startswith("[") and rest.endswith("]"):
-            inner = rest[1:-1].strip()
-            required = [
-                _strip_yaml_scalar(item)
-                for item in inner.split(",")
-                if item.strip()
-            ]
-        elif not rest:
-            indent = len(match_req.group(1))
-            for _next_no, next_line in schema_lines[pos + 1:]:
-                item = re.match(r"^(\s*)-\s*(.+?)\s*$", next_line)
-                if item and len(item.group(1)) > indent:
-                    required.append(_strip_yaml_scalar(item.group(2)))
-                elif next_line.strip() and len(next_line) - len(next_line.lstrip()) <= indent:
+            return number, [_strip_yaml_scalar(v) for v in rest[1:-1].split(",") if v.strip()]
+        names = []
+        if not rest:
+            for _, following in schema_lines[pos + 1:]:
+                item = re.match(r"^(\s*)-\s+(.+)$", following)
+                if not item or len(item.group(1)) < indent:
                     break
+                names.append(_strip_yaml_scalar(item.group(2)))
+        return number, names
+    return 0, []
+
+
+def _contract_properties(schema_lines: list[tuple[int, str]], schema_indent: int) -> dict | None:
+    properties: dict[str, dict] = {}
     for pos, (_line_no, line) in enumerate(schema_lines):
         props_match = re.match(r"^(\s*)properties\s*:\s*(.*)$", line)
-        if not props_match:
+        if not props_match or len(props_match.group(1)) != schema_indent:
             continue
         rest = props_match.group(2).strip()
         if rest:
@@ -279,16 +243,43 @@ def _parse_invocation_contract(lines: list[str], header_end: int):
                     if type_match:
                         properties[current]["type"] = type_match.group(1)
         break
-    if not required and required_line == schema_line:
-        # required may legitimately be absent (zero-arg contract).
-        pass
+    return properties
+
+
+def _parse_invocation_contract(lines: list[str], header_end: int):
+    """Parse the deterministic YAML subset used by invocation_contract frontmatter."""
+    header = []
+    for index in range(1, header_end):
+        line = lines[index].split(" #", 1)[0].rstrip()
+        if line.strip() and not line.startswith("#"):
+            header.append((index + 1, line))
+    start, contract_lines = _yaml_children(header, "invocation_contract")
+    if not contract_lines:
+        return None
+    invocation = None
+    invocation_line = start
+    for line_no, line in contract_lines:
+        match = re.match(r"^\s*invocation\s*:\s*(.+?)\s*$", line)
+        if match:
+            invocation = _strip_yaml_scalar(match.group(1))
+            invocation_line = line_no
+            break
+    schema_line, schema_lines = _yaml_children(contract_lines, "schema")
+    if invocation not in {"argv", "stdin"} or not schema_lines:
+        return None
+    first = schema_lines[0][1]
+    indent = len(first) - len(first.lstrip())
+    required_line, required = _required_options(schema_lines, indent)
+    properties = _contract_properties(schema_lines, indent)
+    if properties is None:
+        return None
     return {
         "invocation": invocation,
         "invocation_line": invocation_line,
         "properties": properties,
         "required": required,
-        "required_line": required_line,
-        "line": start + 1,
+        "required_line": required_line or schema_line,
+        "line": start,
     }
 
 
@@ -696,48 +687,26 @@ def _is_zero_exit_call(node: ast.Call) -> bool:
     return False
 
 
-def _nodes_terminate_failure(
-    nodes: list[ast.AST],
-    *,
-    main_function: bool = False,
-    terminating_helpers: set[str] | None = None,
-) -> bool:
-    terminating_helpers = terminating_helpers or set()
-    for node in nodes:
-        for child in ast.walk(node):
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Name)
-                and child.func.id in terminating_helpers
-            ):
-                return True
-            if isinstance(child, ast.Call) and _call_name(child.func) in {"sys.exit", "exit"}:
-                if not _is_zero_exit_call(child):
-                    return True
-            if isinstance(child, ast.Raise):
-                if child.exc is None:
-                    return True
-                if isinstance(child.exc, ast.Call) and _call_name(child.exc.func) == "SystemExit":
-                    if not child.exc.args:
-                        continue
-                    if isinstance(child.exc.args[0], ast.Constant):
-                        value = child.exc.args[0].value
-                        if value == 0 or value is None:
-                            continue
-                    return True
-                if isinstance(child.exc, ast.Name) and child.exc.id == "SystemExit":
-                    continue
-                return True
-            if (
-                main_function
-                and isinstance(child, ast.Return)
-                and isinstance(child.value, ast.Constant)
-                and isinstance(child.value.value, int)
-                and not isinstance(child.value.value, bool)
-                and child.value.value != 0
-            ):
-                return True
-    return False
+def _failure_termination(
+    nodes: list[ast.AST], main: bool, facts: dict[str, dict[str, bool]],
+) -> tuple[bool, bool]:
+    """Raising a business exception ends a branch but leaves envelope writing to its caller."""
+    terminates = False
+    for statement in nodes:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                helper = facts.get(node.func.id, {})
+                if helper.get("exits"):
+                    return True, True
+                terminates |= helper.get("terminates", False)
+            if _direct_failure_termination(node):
+                if _exits_process(node):
+                    return True, True
+                terminates = True
+            if (main and isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
+                    and type(node.value.value) is int and node.value.value != 0):
+                return True, True
+    return terminates, False
 
 
 def _check_helper_exit_rules(
@@ -779,90 +748,25 @@ def _check_helper_exit_rules(
     return findings
 
 
-def _check_fail_loud(path: Path, target: Path, tree) -> list[Finding]:
-    findings = []
-    _helpers, helper_facts, _helper_kinds = _helper_analysis(tree)
-    for handler in ast.walk(tree):
-        if not isinstance(handler, ast.ExceptHandler):
-            continue
-        for node in ast.walk(handler):
-            if not isinstance(node, ast.Call):
-                continue
-            name = _call_name(node.func)
-            if name in {"sys.exit", "exit"} and _is_zero_exit_call(node):
+def _check_fail_loud(
+    nodes: list[ast.AST], path: Path, target: Path, helper_facts: dict[str, dict[str, bool]],
+) -> list[Finding]:
+    findings = _check_helper_exit_rules(nodes, path, target, helper_facts)
+    for statement in nodes:
+        for node in ast.walk(statement):
+            if _direct_zero_exit(node):
+                action = "raises SystemExit(0)" if isinstance(node, ast.Raise) else "exits 0"
                 findings.append(_finding(
                     "SS-R009", path, target, node.lineno,
-                    "error path exits 0; failures must exit non-zero",
+                    f"error path {action}; failures must exit non-zero",
                 ))
-            if name == "print":
+            elif isinstance(node, ast.Call) and _call_name(node.func) == "print":
                 file_keyword = next((kw for kw in node.keywords if kw.arg == "file"), None)
-                writes_stdout = file_keyword is None or _call_name(file_keyword.value) == "sys.stdout"
-                if writes_stdout:
+                if file_keyword is None or _call_name(file_keyword.value) == "sys.stdout":
                     findings.append(_finding(
                         "SS-R009", path, target, node.lineno,
                         "error path writes to stdout; failures must go to stderr",
                     ))
-        findings.extend(
-            _check_helper_exit_rules([handler], path, target, helper_facts)
-        )
-        for node in ast.walk(handler):
-            if not isinstance(node, ast.Raise):
-                continue
-            if isinstance(node.exc, ast.Call) and _call_name(node.exc.func) == "SystemExit":
-                if not node.exc.args or (
-                    isinstance(node.exc.args[0], ast.Constant)
-                    and (node.exc.args[0].value == 0 or node.exc.args[0].value is None)
-                ):
-                    findings.append(_finding(
-                        "SS-R009", path, target, node.lineno,
-                        "error path raises SystemExit(0); failures must exit non-zero",
-                    ))
-            elif isinstance(node.exc, ast.Name) and node.exc.id == "SystemExit":
-                findings.append(_finding(
-                    "SS-R009", path, target, node.lineno,
-                    "error path raises SystemExit (exit 0); failures must exit non-zero",
-                ))
-    for _branch, nodes in _failure_if_branches(tree):
-        findings.extend(_check_helper_exit_rules(nodes, path, target, helper_facts))
-        for statement in nodes:
-            for node in ast.walk(statement):
-                if isinstance(node, ast.Call):
-                    name = _call_name(node.func)
-                    if name in {"sys.exit", "exit"} and _is_zero_exit_call(node):
-                        findings.append(_finding(
-                            "SS-R009", path, target, node.lineno,
-                            "error path exits 0; failures must exit non-zero",
-                        ))
-                    if name == "print":
-                        file_keyword = next((kw for kw in node.keywords if kw.arg == "file"), None)
-                        writes_stdout = (
-                            file_keyword is None
-                            or _call_name(file_keyword.value) == "sys.stdout"
-                        )
-                        if writes_stdout:
-                            findings.append(_finding(
-                                "SS-R009", path, target, node.lineno,
-                                "error path writes to stdout; failures must go to stderr",
-                            ))
-                if isinstance(node, ast.Raise):
-                    raises_zero_exit = (
-                        isinstance(node.exc, ast.Call)
-                        and _call_name(node.exc.func) == "SystemExit"
-                        and (
-                            not node.exc.args
-                            or (
-                                isinstance(node.exc.args[0], ast.Constant)
-                                and (node.exc.args[0].value == 0 or node.exc.args[0].value is None)
-                            )
-                        )
-                    ) or (
-                        isinstance(node.exc, ast.Name) and node.exc.id == "SystemExit"
-                    )
-                    if raises_zero_exit:
-                        findings.append(_finding(
-                            "SS-R009", path, target, node.lineno,
-                            "error path exits 0; failures must exit non-zero",
-                        ))
     return findings
 
 
@@ -1193,7 +1097,7 @@ def _assess_envelope_mapping_value(mapping: dict) -> tuple[str, str]:
             "invalid",
             "failure envelope missing ok=false (fix: emit ok=false and error{code,message,retryable})",
         )
-    if mapping.get("ok") is not False:
+    if not isinstance(mapping["ok"], ast.AST) and mapping["ok"] is not False:
         return (
             "invalid",
             "failure envelope must set ok=false (fix: emit ok=false and error{code,message,retryable})",
@@ -1204,12 +1108,16 @@ def _assess_envelope_mapping_value(mapping: dict) -> tuple[str, str]:
             "failure envelope missing error object/code (fix: emit error{code,message,retryable})",
         )
     error_value = mapping.get("error")
+    if isinstance(error_value, ast.AST) and not isinstance(error_value, (ast.List, ast.Tuple)):
+        return "unknown", "failure envelope error object is dynamic; verify error.code is a non-empty string"
     if not isinstance(error_value, dict):
         return "invalid", "failure envelope error field must be an object with non-empty code"
     if "code" not in error_value:
         return "invalid", "failure envelope missing error.code (fix: emit a stable non-empty error.code)"
     code_value = error_value.get("code")
-    if not isinstance(code_value, str) or not code_value.strip():
+    if not isinstance(code_value, ast.AST) and (
+        not isinstance(code_value, str) or not code_value.strip()
+    ):
         return "invalid", "failure envelope error.code must be a non-empty string"
     if "message" not in error_value:
         return (
@@ -1217,127 +1125,63 @@ def _assess_envelope_mapping_value(mapping: dict) -> tuple[str, str]:
             "failure envelope missing error.message (fix: emit safe readable error.message)",
         )
     message_value = error_value.get("message")
-    if not isinstance(message_value, str) or not message_value.strip():
+    if not isinstance(message_value, ast.AST) and (
+        not isinstance(message_value, str) or not message_value.strip()
+    ):
         return "invalid", "failure envelope error.message must be a non-empty string"
     if "retryable" not in error_value:
         return (
             "invalid",
             "failure envelope missing error.retryable (fix: emit boolean error.retryable)",
         )
-    if not isinstance(error_value.get("retryable"), bool):
+    if not isinstance(error_value["retryable"], (bool, ast.AST)):
         return "invalid", "failure envelope error.retryable must be a boolean"
     return "valid", ""
 
 
-def _assess_envelope_expr(expr, local_dicts=None):
+def _literal_fields(node: ast.Dict) -> dict[str, object]:
+    return {
+        key.value: value.value if isinstance(value, ast.Constant) else value
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+
+
+def _assess_envelope_expr(expr, local_dicts=None) -> tuple[str, str]:
     """Classify statically visible stderr payload as valid/invalid/unknown."""
-    if expr is None:
-        return "invalid", "stderr write has no JSON error envelope (expected ok=false and error.code)"
+    invalid = (
+        "invalid", "stderr failure output is not a JSON object envelope "
+        "(fix: emit ok=false and error{code,message,retryable})",
+    )
     inner = expr
-    wrapped = False
     if isinstance(expr, ast.Call):
-        if _call_name(expr.func) == "json.dumps" and expr.args:
-            inner = expr.args[0]
-            wrapped = True
-        else:
+        if _call_name(expr.func) != "json.dumps" or not expr.args:
             return (
-                "unknown",
-                "stderr error envelope is generated dynamically; "
+                "unknown", "stderr error envelope is generated dynamically; "
                 "verify last JSON line has ok=false and error.code",
             )
+        inner = expr.args[0]
     if isinstance(inner, ast.Name) and local_dicts and inner.id in local_dicts:
         inner = local_dicts[inner.id]
+    if isinstance(inner, ast.Dict):
+        mapping = _literal_fields(inner)
+        if isinstance(mapping.get("error"), ast.Dict):
+            mapping["error"] = _literal_fields(mapping["error"])
+        return _assess_envelope_mapping_value(mapping)
     if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
-        if wrapped:
-            return (
-                "invalid",
-                "stderr failure output is not a JSON object envelope "
-                "(fix: emit ok=false and error{code,message,retryable})",
-            )
+        if isinstance(expr, ast.Call):
+            return invalid
         try:
             parsed = json.loads(inner.value)
-        except (TypeError, ValueError):
-            return (
-                "invalid",
-                "stderr failure output is not a JSON object envelope "
-                "(fix: emit ok=false and error{code,message,retryable})",
-            )
-        if isinstance(parsed, dict):
-            return _assess_envelope_mapping_value(parsed)
-        return (
-            "invalid",
-            "stderr failure output is not a JSON object envelope "
-            "(fix: emit ok=false and error{code,message,retryable})",
-        )
-    if not isinstance(inner, ast.Dict):
-        if isinstance(expr, (ast.Constant, ast.List, ast.Tuple)):
-            return (
-                "invalid",
-                "stderr failure output is not a JSON object envelope "
-                "(fix: emit ok=false and error{code,message,retryable})",
-            )
-        return (
-            "unknown",
-            "stderr error envelope is not a static dict; "
-            "verify last JSON line has ok=false and error.code",
-        )
-    mapping = {}
-    for key, value in zip(inner.keys, inner.values, strict=True):
-        if isinstance(key, ast.Constant) and isinstance(key.value, str):
-            mapping[key.value] = value
-    ok_value = mapping.get("ok")
-    if ok_value is None:
-        return (
-            "invalid",
-            "failure envelope missing ok=false (fix: emit ok=false and error{code,message,retryable})",
-        )
-    if isinstance(ok_value, ast.Constant) and ok_value.value is not False:
-        return (
-            "invalid",
-            "failure envelope must set ok=false (fix: emit ok=false and error{code,message,retryable})",
-        )
-    error_value = mapping.get("error")
-    if error_value is None:
-        return (
-            "invalid",
-            "failure envelope missing error object/code (fix: emit error{code,message,retryable})",
-        )
-    if not isinstance(error_value, ast.Dict):
-        if isinstance(error_value, (ast.Constant, ast.List, ast.Tuple)):
-            return "invalid", "failure envelope error field must be an object with non-empty code"
-        return (
-            "unknown",
-            "failure envelope error object is dynamic; verify error.code is a non-empty string",
-        )
-    error_mapping = {}
-    for key, value in zip(error_value.keys, error_value.values, strict=True):
-        if isinstance(key, ast.Constant) and isinstance(key.value, str):
-            error_mapping[key.value] = value
-    code_value = error_mapping.get("code")
-    if code_value is None:
-        return "invalid", "failure envelope missing error.code (fix: emit a stable non-empty error.code)"
-    if isinstance(code_value, ast.Constant):
-        if not isinstance(code_value.value, str) or not code_value.value.strip():
-            return "invalid", "failure envelope error.code must be a non-empty string"
-    message_value = error_mapping.get("message")
-    if message_value is None:
-        return (
-            "invalid",
-            "failure envelope missing error.message (fix: emit safe readable error.message)",
-        )
-    if isinstance(message_value, ast.Constant) and (
-        not isinstance(message_value.value, str) or not message_value.value.strip()
-    ):
-        return "invalid", "failure envelope error.message must be a non-empty string"
-    retryable_value = error_mapping.get("retryable")
-    if retryable_value is None:
-        return (
-            "invalid",
-            "failure envelope missing error.retryable (fix: emit boolean error.retryable)",
-        )
-    if isinstance(retryable_value, ast.Constant) and not isinstance(retryable_value.value, bool):
-        return "invalid", "failure envelope error.retryable must be a boolean"
-    return "valid", ""
+        except ValueError:
+            return invalid
+        return _assess_envelope_mapping_value(parsed) if isinstance(parsed, dict) else invalid
+    if isinstance(expr, (ast.Constant, ast.List, ast.Tuple)):
+        return invalid
+    return (
+        "unknown", "stderr error envelope is not a static dict; "
+        "verify last JSON line has ok=false and error.code",
+    )
 
 
 def _scope_nodes(node):
@@ -1357,24 +1201,19 @@ def _helper_definitions(tree) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDe
     }
 
 
-def _direct_failure_termination(node) -> bool:
-    if isinstance(node, ast.Call) and _call_name(node.func) in {"sys.exit", "exit"}:
-        return not _is_zero_exit_call(node)
+def _exits_process(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call):
+        return _call_name(node.func) in {"sys.exit", "exit"} and not _is_zero_exit_call(node)
+    return (
+        isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+        and _call_name(node.exc.func) == "SystemExit" and not _direct_zero_exit(node)
+    )
+
+
+def _direct_failure_termination(node: ast.AST) -> bool:
     if isinstance(node, ast.Raise):
-        if node.exc is None:
-            return True
-        if isinstance(node.exc, ast.Call) and _call_name(node.exc.func) == "SystemExit":
-            return not (
-                not node.exc.args
-                or (
-                    isinstance(node.exc.args[0], ast.Constant)
-                    and (node.exc.args[0].value == 0 or node.exc.args[0].value is None)
-                )
-            )
-        if isinstance(node.exc, ast.Name) and node.exc.id == "SystemExit":
-            return False
-        return True
-    return False
+        return not _direct_zero_exit(node)
+    return _exits_process(node)
 
 
 def _direct_zero_exit(node) -> bool:
@@ -1392,141 +1231,93 @@ def _direct_zero_exit(node) -> bool:
     return False
 
 
-def _helper_analysis(
-    tree,
-) -> tuple[
-    dict[str, tuple[str, str]],
-    dict[str, dict[str, bool]],
-    dict[str, str],
-]:
-    """Summarize helper functions including transitive calls between them.
-
-    Returns envelope assessments for failure output, facts used by SS-R009
-    (stdout writes, zero exits, non-zero termination), and payload intent kinds.
-    """
-    defs = _helper_definitions(tree)
-    direct_envelopes: dict[
-        str, tuple[int, int, tuple[str, str], str] | None
-    ] = {}
-    for name, function in defs.items():
-        local_dicts = _local_dict_assignments(list(_scope_nodes(function)))
-        last: tuple[int, int, tuple[str, str], str] | None = None
-        for child in _scope_nodes(function):
-            if not isinstance(child, ast.Call):
-                continue
-            if _call_name(child.func) in {"print", "sys.stderr.write"}:
-                expr = _stderr_payload_expr(child)
-                if expr is not None:
-                    last = (
-                        child.lineno,
-                        child.col_offset,
-                        _assess_envelope_expr(expr, local_dicts),
-                        _stderr_payload_kind(expr, local_dicts),
-                    )
-        direct_envelopes[name] = last
-
-    raw_calls: dict[str, list[tuple[int, int, str]]] = {}
-    raw_facts: dict[str, dict[str, bool]] = {}
-    for name, function in defs.items():
-        scoped = list(_scope_nodes(function))
-        calls: list[tuple[int, int, str]] = []
-        for child in scoped:
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                if child.func.id in defs and child.func.id != name:
-                    calls.append((child.lineno, child.col_offset, child.func.id))
-        raw_calls[name] = calls
-        raw_facts[name] = {
+def _helper_facts(
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+) -> tuple[dict[str, list[ast.AST]], dict[str, dict[str, bool]]]:
+    """Each fact can propagate at most once per edge, including recursive calls."""
+    scopes = {name: list(_scope_nodes(function)) for name, function in functions.items()}
+    callers: dict[str, set[str]] = {name: set() for name in functions}
+    facts = {}
+    for name, nodes in scopes.items():
+        calls = [node for node in nodes if isinstance(node, ast.Call)]
+        for call in calls:
+            if isinstance(call.func, ast.Name) and call.func.id in functions:
+                callers[call.func.id].add(name)
+        facts[name] = {
+            "stderr": any(_stderr_payload_expr(call) is not None for call in calls),
             "stdout": any(
-                isinstance(child, ast.Call)
-                and _call_name(child.func) == "print"
-                and not _prints_to_stderr(child)
-                for child in scoped
-            ) or any(
-                isinstance(child, ast.Call)
-                and _call_name(child.func) == "sys.stdout.write"
-                for child in scoped
+                _call_name(call.func) == "sys.stdout.write"
+                or (_call_name(call.func) == "print" and not _prints_to_stderr(call))
+                for call in calls
             ),
-            "zero_exit": any(_direct_zero_exit(child) for child in scoped),
-            "terminates": any(_direct_failure_termination(child) for child in scoped),
+            "zero_exit": any(_direct_zero_exit(node) for node in nodes),
+            "terminates": any(_direct_failure_termination(node) for node in nodes),
+            "exits": any(_exits_process(node) for node in nodes),
         }
+    pending = [name for name, flags in facts.items() if any(flags.values())]
+    while pending:
+        callee = pending.pop()
+        for caller in callers[callee]:
+            changed = False
+            for key, present in facts[callee].items():
+                if present and not facts[caller][key]:
+                    facts[caller][key] = True
+                    changed = True
+            if changed:
+                pending.append(caller)
+    return scopes, facts
 
-    helpers: dict[str, tuple[str, str]] = {}
-    helper_kinds: dict[str, str] = {}
-    facts: dict[str, dict[str, bool]] = {
-        name: dict(value) for name, value in raw_facts.items()
-    }
-    envelope_by_name: dict[
-        str, tuple[int, int, tuple[str, str], str] | None
-    ] = {}
-    # Iterate to a fixed point so wrappers around wrappers are understood.
-    changed = True
-    while changed:
-        changed = False
-        for name in defs:
-            calls = raw_calls[name]
-            candidates: list[tuple[int, int, tuple[str, str], str]] = []
-            if direct_envelopes[name] is not None:
-                candidates.append(direct_envelopes[name])
-            for line, col, callee in calls:
-                known = envelope_by_name.get(callee)
-                if known is not None:
-                    candidates.append((line, col, known[2], known[3]))
-            envelope_by_name[name] = (
-                max(candidates, key=lambda item: (item[0], item[1]))
-                if candidates
-                else None
+
+def _last_stderr_call(nodes: list[ast.AST], writers: set[str]) -> ast.Call:
+    return max(
+        (
+            node for node in nodes if isinstance(node, ast.Call) and (
+                _stderr_payload_expr(node) is not None
+                or (isinstance(node.func, ast.Name) and node.func.id in writers)
             )
-            previous = helpers.get(name)
-            current = envelope_by_name[name]
-            if current is not None and previous != current[2]:
-                helpers[name] = current[2]
-                changed = True
-            if current is not None and helper_kinds.get(name) != current[3]:
-                helper_kinds[name] = current[3]
-                changed = True
-            for _line, _col, callee in calls:
-                callee_facts = facts.get(callee, {})
-                for key in ("stdout", "zero_exit", "terminates"):
-                    if callee_facts.get(key) and not facts[name][key]:
-                        facts[name][key] = True
-                        changed = True
-    return helpers, facts, helper_kinds
+        ),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+
+
+def _helper_analysis(
+    tree: ast.AST,
+) -> tuple[dict[str, tuple[str, str]], dict[str, dict[str, bool]], dict[str, str]]:
+    scopes, facts = _helper_facts(_helper_definitions(tree))
+    writers = {name for name, flags in facts.items() if flags["stderr"]}
+    helpers: dict[str, tuple[str, str]] = {}
+    kinds: dict[str, str] = {}
+    delegates: dict[str, str] = {}
+    for name in writers:
+        last = _last_stderr_call(scopes[name], writers)
+        expr = _stderr_payload_expr(last)
+        if expr is None:
+            delegates[name] = last.func.id
+        else:
+            local_dicts = _local_dict_assignments(scopes[name])
+            helpers[name] = _assess_envelope_expr(expr, local_dicts)
+            kinds[name] = _stderr_payload_kind(expr, local_dicts)
+
+    # Follow only the final possible write. A cycle has no statically known last output.
+    for name in delegates:
+        path: set[str] = set()
+        current = name
+        while current not in helpers and current not in path:
+            path.add(current)
+            current = delegates[current]
+        status = helpers.get(current, (
+            "unknown", "recursive helpers write stderr; verify the final JSON error envelope",
+        ))
+        kind = kinds.get(current, "unknown")
+        for caller in path:
+            helpers[caller] = status
+            kinds[caller] = kind
+    return helpers, facts, kinds
 
 
 def _prints_to_stderr(call: ast.Call) -> bool:
     file_keyword = next((kw for kw in call.keywords if kw.arg == "file"), None)
     return file_keyword is not None and _call_name(file_keyword.value) == "sys.stderr"
-
-
-def _collect_envelope_helpers(tree) -> dict[str, tuple[str, str]]:
-    helpers, _facts, _kinds = _helper_analysis(tree)
-    return helpers
-
-
-def _handler_is_failure_branch(handler: ast.ExceptHandler, parents) -> bool:
-    function = _enclosing_function(handler, parents)
-    main_function = isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name == "main"
-    for node in ast.walk(handler):
-        if isinstance(node, ast.Call) and _call_name(node.func) in {"sys.exit", "exit"}:
-            if not _is_zero_exit_call(node):
-                return True
-        if isinstance(node, ast.Raise) and node.exc is not None:
-            if isinstance(node.exc, ast.Call) and _call_name(node.exc.func) == "SystemExit":
-                if not (
-                    not node.exc.args
-                    or (
-                        isinstance(node.exc.args[0], ast.Constant)
-                        and (node.exc.args[0].value == 0 or node.exc.args[0].value is None)
-                    )
-                ):
-                    return True
-            elif isinstance(node.exc, ast.Name) and node.exc.id == "SystemExit":
-                continue
-        if main_function and isinstance(node, ast.Return) and isinstance(node.value, ast.Constant):
-            value = node.value.value
-            if isinstance(value, int) and not isinstance(value, bool) and value != 0:
-                return True
-    return False
 
 
 def _handler_only_reraises(handler: ast.ExceptHandler) -> bool:
@@ -1558,50 +1349,9 @@ def _failure_stderr_outputs(nodes, helpers):
     return outputs
 
 
-def _check_failure_outputs(
-    nodes: list[ast.AST],
-    path: Path,
-    target: Path,
-    helpers: dict[str, tuple[str, str]],
-    *,
-    fallback_line: int,
-    main_function: bool = False,
-    delegated_warning: bool = False,
-    terminating_helpers: set[str] | None = None,
+def _missing_failure_output(
+    nodes: list[ast.AST], path: Path, target: Path, fallback_line: int, delegated_warning: bool,
 ) -> list[Finding]:
-    findings: list[Finding] = []
-    outputs = _failure_stderr_outputs(nodes, helpers)
-    if outputs:
-        line, _col, kind, node, payload = outputs[-1]
-        if kind == "helper":
-            status, detail = payload
-            if status == "invalid":
-                findings.append(_finding("SS-R015", path, target, line, detail))
-            elif status == "unknown":
-                findings.append(_finding("SS-R015", path, target, line, detail, severity="warning"))
-        else:
-            expr = payload
-            local_dicts = _local_dict_assignments(
-                [child for statement in nodes for child in ast.walk(statement)]
-            )
-            assessment, message = _assess_envelope_expr(expr, local_dicts)
-            if assessment == "invalid":
-                findings.append(_finding("SS-R015", path, target, line, message))
-            elif assessment == "unknown":
-                findings.append(_finding("SS-R015", path, target, line, message, severity="warning"))
-        if not _nodes_terminate_failure(
-            nodes, main_function=main_function, terminating_helpers=terminating_helpers
-        ):
-            findings.append(
-                _finding(
-                    "SS-R009",
-                    path,
-                    target,
-                    line,
-                    "failure path prints an error envelope but does not exit non-zero",
-                )
-            )
-        return findings
     if delegated_warning:
         unknown_calls = [
             child
@@ -1635,117 +1385,54 @@ def _check_failure_outputs(
     ]
 
 
-def _failure_output_intent(
-    nodes: list[ast.AST],
-    helpers: dict[str, tuple[str, str]],
-    helper_kinds: dict[str, str],
-) -> str:
-    outputs = _failure_stderr_outputs(nodes, helpers)
-    if not outputs:
-        return "none"
-    _line, _col, kind, node, payload = outputs[-1]
-    if kind == "helper":
-        name = node.func.id if isinstance(node.func, ast.Name) else ""
-        return helper_kinds.get(name, "unknown")
-    local_dicts = _local_dict_assignments(
-        [child for statement in nodes for child in ast.walk(statement)]
-    )
-    return _stderr_payload_kind(payload, local_dicts)
-
-
-def _check_fail_envelope(path: Path, target: Path, tree) -> list[Finding]:
+def _check_failures(path: Path, target: Path, tree: ast.AST, parents: dict) -> list[Finding]:
     findings: list[Finding] = []
-    helpers, helper_facts, helper_kinds = _helper_analysis(tree)
-    terminating_helpers = {
-        name for name, facts in helper_facts.items() if facts.get("terminates")
-    }
-    parents = _index_parents(tree)
-    for handler in ast.walk(tree):
-        if not isinstance(handler, ast.ExceptHandler):
+    helpers, facts, kinds = _helper_analysis(tree)
+    branches = [(node, [node]) for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)]
+    branches.extend(_failure_if_branches(tree))
+    for branch, nodes in branches:
+        findings.extend(_check_fail_loud(nodes, path, target, facts))
+        handler = isinstance(branch, ast.ExceptHandler)
+        if handler and _handler_only_reraises(branch):
             continue
-        if _handler_only_reraises(handler):
-            continue
-        nodes = list(ast.walk(handler))
-        terminal = _handler_is_failure_branch(handler, parents)
-        intent = _failure_output_intent(nodes, helpers, helper_kinds)
-        if not terminal and intent == "diagnostic":
-            continue
-        if not terminal and intent == "none":
-            continue
-        if not terminal and intent == "unknown":
-            outputs = _failure_stderr_outputs(nodes, helpers)
-            line = outputs[-1][0] if outputs else handler.lineno
-            findings.append(
-                _finding(
-                    "SS-R015",
-                    path,
-                    target,
-                    line,
-                    "non-terminating except writes dynamic stderr output; verify whether it is "
-                    "a recoverable diagnostic or a failure envelope",
-                    severity="warning",
-                )
-            )
-            continue
-        function = _enclosing_function(handler, parents)
-        main_function = (
-            isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and function.name == "main"
-        )
-        findings.extend(
-            _check_failure_outputs(
-                nodes,
-                path,
-                target,
-                helpers,
-                fallback_line=handler.lineno,
-                main_function=main_function,
-                delegated_warning=terminal,
-                terminating_helpers=terminating_helpers,
-            )
-        )
-    for branch, nodes in _failure_if_branches(tree):
-        if _branch_has_raise(nodes):
+        if not handler and _branch_has_raise(nodes):
             continue
         function = _enclosing_function(branch, parents)
-        main_function = (
-            isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and function.name == "main"
-        )
-        if not _nodes_terminate_failure(
-            nodes,
-            main_function=main_function,
-            terminating_helpers=terminating_helpers,
-        ):
-            intent = _failure_output_intent(nodes, helpers, helper_kinds)
-            if intent == "diagnostic":
-                continue
-            if intent == "none":
-                continue
-            if intent == "unknown":
-                findings.append(
-                    _finding(
-                        "SS-R015",
-                        path,
-                        target,
-                        branch.lineno,
-                        "non-terminating status-failure branch writes dynamic stderr output; "
-                        "verify whether it is a recoverable diagnostic or a failure envelope",
-                        severity="warning",
-                    )
-                )
-                continue
-        findings.extend(
-            _check_failure_outputs(
-                nodes,
-                path,
-                target,
-                helpers,
-                fallback_line=branch.lineno,
-                main_function=main_function,
-                terminating_helpers=terminating_helpers,
+        main = isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name == "main"
+        terminates, exits = _failure_termination(nodes, main, facts)
+        terminal = exits if handler else terminates
+        outputs = _failure_stderr_outputs(nodes, helpers)
+        if not outputs:
+            if terminal:
+                findings.extend(_missing_failure_output(nodes, path, target, branch.lineno, handler))
+            continue
+        line, _col, kind, node, payload = outputs[-1]
+        if kind == "helper":
+            intent = kinds[node.func.id]
+            status, detail = payload
+        else:
+            assignments = _local_dict_assignments(
+                [child for statement in nodes for child in ast.walk(statement)]
             )
-        )
+            intent = _stderr_payload_kind(payload, assignments)
+            status, detail = _assess_envelope_expr(payload, assignments)
+        if not terminal and intent == "diagnostic":
+            continue
+        if not terminal and intent == "unknown":
+            findings.append(_finding(
+                "SS-R015", path, target, line,
+                "non-terminating branch writes dynamic stderr output; verify whether it is "
+                "a recoverable diagnostic or a failure envelope", severity="warning",
+            ))
+            continue
+        if status in {"invalid", "unknown"}:
+            severity = "warning" if status == "unknown" else "error"
+            findings.append(_finding("SS-R015", path, target, line, detail, severity=severity))
+        if not terminates:
+            findings.append(_finding(
+                "SS-R009", path, target, line,
+                "failure path prints an error envelope but does not exit non-zero",
+            ))
     return findings
 
 
@@ -1814,7 +1501,7 @@ def _uses_argv(tree) -> tuple[bool, int]:
 
 
 def _check_invocation_contract(
-    target: Path, contract, parsed: list[tuple[Path, str, ast.AST]], manifest, files
+    target: Path, contract, parsed: list[tuple[Path, str, ast.AST]], manifest
 ) -> list[Finding]:
     if not isinstance(contract, dict):
         return []
@@ -1833,9 +1520,9 @@ def _check_invocation_contract(
     if entry is None:
         return []
     script_path, _source, tree = entry
-    skill_md = target / "SKILL.md"
     findings = []
     invocation = contract["invocation"]
+    arg_info = _argparse_options(tree)
     stdin_used, stdin_line = _uses_stdin(tree)
     if invocation == "argv" and stdin_used:
         findings.append(_finding(
@@ -1845,7 +1532,6 @@ def _check_invocation_contract(
         ))
     if invocation == "stdin":
         argv_used, argv_line = _uses_argv(tree)
-        arg_info = _argparse_options(tree)
         if argv_used or arg_info["uses_argparse"]:
             line = argv_line if argv_used else next(
                 (item["line"] for item in arg_info["options"].values()), 1
@@ -1857,9 +1543,14 @@ def _check_invocation_contract(
             ))
         return findings
 
-    arg_info = _argparse_options(tree)
-    if not arg_info["uses_argparse"]:
-        return findings
+    if arg_info["uses_argparse"]:
+        findings.extend(_check_argument_options(target, contract, arg_info))
+    return findings
+
+
+def _check_argument_options(target: Path, contract: dict, arg_info: dict) -> list[Finding]:
+    skill_md = target / "SKILL.md"
+    findings = []
     options = arg_info["options"]
     contract_props = contract.get("properties") or {}
     contract_required = set(contract.get("required") or [])
@@ -1885,7 +1576,7 @@ def _check_invocation_contract(
         expected_required = name in contract_required
         if item["required"] is not None and item["required"] != expected_required:
             findings.append(_finding(
-                "SS-R016", skill_md, target, contract["line"],
+                "SS-R016", skill_md, target, contract["required_line"],
                 f"option --{name} required mismatch: script required={item['required']} "
                 f"contract required={expected_required}; fix: align required fields",
             ))
@@ -2023,28 +1714,6 @@ def _output_dir_reference(names: set[str], node: ast.AST) -> bool:
     return False
 
 
-def _module_output_var_names(tree) -> set[str]:
-    names: set[str] = set()
-    changed = True
-    assignments: list[tuple[list[ast.Name], ast.AST]] = []
-    for node in _scope_nodes(tree):
-        if isinstance(node, ast.Assign):
-            targets = [t for t in node.targets if isinstance(t, ast.Name)]
-            assignments.append((targets, node.value))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
-            assignments.append(([node.target], node.value))
-    while changed:
-        changed = False
-        for targets, value in assignments:
-            if not _output_dir_reference(names, value):
-                continue
-            for target in targets:
-                if target.id not in names:
-                    names.add(target.id)
-                    changed = True
-    return names
-
-
 def _data_dir_reference(data_vars: set[str], node: ast.AST) -> bool:
     for child in ast.walk(node):
         if isinstance(child, ast.Name) and child.id in data_vars:
@@ -2162,11 +1831,10 @@ def _is_append_only_open(call: ast.Call) -> bool:
     return "a" in mode and not any(flag in mode for flag in "wx+")
 
 
-def _check_shared_state(path: Path, target: Path, source: str, tree) -> list[Finding]:
+def _check_shared_state(
+    path: Path, target: Path, source: str, tree, parents, data_vars, outputs,
+) -> list[Finding]:
     findings = []
-    parents = _index_parents(tree)
-    data_vars = _data_var_names(tree)
-    module_output_names = _module_output_var_names(tree)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not _is_write_call(node):
             continue
@@ -2178,7 +1846,7 @@ def _check_shared_state(path: Path, target: Path, source: str, tree) -> list[Fin
         if _has_protection_markers(source, function):
             continue
         # Ordinary deliverables under SKILL_OUTPUT_DIR are not shared state.
-        output_names = module_output_names | (_output_var_names(function) if function else set())
+        output_names = outputs(function)
         target_expr = _write_target(node)
         if target_expr is not None and _output_dir_reference(output_names, target_expr):
             continue
@@ -2187,7 +1855,7 @@ def _check_shared_state(path: Path, target: Path, source: str, tree) -> list[Fin
             continue
         reads_in_scope = any(
             isinstance(child, ast.Call) and _is_read_call(child)
-            for child in _scope_nodes(function) if function is not None
+            for child in _scope_nodes(function or tree)
         )
         reason = (
             "read-modify-write of shared SKILL_DATA_DIR state has no visible concurrency protection"
@@ -2248,83 +1916,58 @@ def _file_suffixes(node: ast.AST | None) -> set[str]:
     }
 
 
-def _check_redundant_move(path: Path, target: Path, source: str, tree) -> list[Finding]:
+def _redundant_copy(node: ast.Call, outputs: set[str]) -> bool:
+    dest = _copy_destination(node)
+    src = _copy_source(node)
+    if dest is None or _looks_temporary(src) or not _output_dir_reference(outputs, dest):
+        return False
+    source_suffixes = _file_suffixes(src)
+    dest_suffixes = _file_suffixes(dest)
+    return not (source_suffixes and dest_suffixes and source_suffixes.isdisjoint(dest_suffixes))
+
+
+def _check_redundant_move(path: Path, target: Path, tree, parents, data_vars, outputs) -> list[Finding]:
     findings = []
-    parents = _index_parents(tree)
-    copy_calls = {
-        "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.move",
-    }
+    copy_calls = {"shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.move"}
+    delivered: set[tuple[ast.AST, str]] = set()
+    candidates: list[tuple[ast.AST, str, int]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         name = _call_name(node.func)
         if name in copy_calls:
-            dest = _copy_destination(node)
-            if dest is None:
-                continue
-            src = _copy_source(node)
-            if _looks_temporary(src):
-                continue
-            source_suffixes = _file_suffixes(src)
-            dest_suffixes = _file_suffixes(dest)
-            if source_suffixes and dest_suffixes and source_suffixes.isdisjoint(dest_suffixes):
-                continue  # intentional format conversion / packaging
-            function = _enclosing_function(node, parents)
-            output_names = _module_output_var_names(tree) | (
-                _output_var_names(function) if function else set()
-            )
-            if _output_dir_reference(output_names, dest):
+            if _redundant_copy(node, outputs(_enclosing_function(node, parents))):
                 findings.append(_finding(
                     "SS-R020", path, target, node.lineno,
                     f"{name} copies a file into the output directory; "
                     "fix: generate the final deliverable directly in SKILL_OUTPUT_DIR "
-                    "(ignore intentional format conversion/cache copies)",
-                    severity="warning",
+                    "(ignore intentional format conversion/cache copies)", severity="warning",
                 ))
-        elif _is_write_call(node):
-            if _is_append_only_open(node):
-                continue
-            function = _enclosing_function(node, parents)
-            if function is None:
-                continue
-            scoped = list(_scope_nodes(function))
-            filename = next(
-                (
-                    item.value for item in ast.walk(node)
-                    if isinstance(item, ast.Constant)
-                    and isinstance(item.value, str)
-                    and item.value.endswith((".json", ".md", ".html", ".csv", ".txt", ".pdf", ".xlsx"))
-                ),
-                None,
-            )
-            if not filename:
-                continue
-            target_expr = _write_target(node)
-            if _looks_temporary(target_expr) or _data_dir_reference(_data_var_names(tree), target_expr):
-                continue
-            output_names = _output_var_names(function)
-            if _output_dir_reference(output_names, target_expr):
-                continue
-            for other in scoped:
-                if other is node or not isinstance(other, ast.Call) or not _is_write_call(other):
-                    continue
-                if not any(
-                    isinstance(item, ast.Constant) and item.value == filename
-                    for item in ast.walk(other)
-                ):
-                    continue
-                other_target = _write_target(other)
-                if other_target is not None and _output_dir_reference(output_names, other_target):
-                    findings.append(_finding(
-                        "SS-R020", path, target, node.lineno,
-                        f"same final filename {filename!r} is written outside and inside "
-                        "the output directory; "
-                        "fix: generate the final deliverable directly in SKILL_OUTPUT_DIR",
-                        severity="warning",
-                    ))
-                    break
+            continue
+        if not _is_write_call(node):
+            continue
+        function = _enclosing_function(node, parents)
+        dest = _write_target(node)
+        if function is None or dest is None:
+            continue
+        names = [
+            item.value for item in ast.walk(node)
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            and item.value.endswith((".json", ".md", ".html", ".csv", ".txt", ".pdf", ".xlsx"))
+        ]
+        if _output_dir_reference(outputs(function), dest):
+            delivered.update((function, filename) for filename in names)
+        elif names and not (_is_append_only_open(node) or _looks_temporary(dest)
+                            or _data_dir_reference(data_vars, dest)):
+            candidates.append((function, names[0], node.lineno))
+    for function, filename, line in candidates:
+        if (function, filename) in delivered:
+            findings.append(_finding(
+                "SS-R020", path, target, line,
+                f"same final filename {filename!r} is written outside and inside the output directory; "
+                "fix: generate the final deliverable directly in SKILL_OUTPUT_DIR", severity="warning",
+            ))
     return findings
-
 
 
 def _check_instruction_size(target: Path) -> list[Finding]:
@@ -2351,11 +1994,19 @@ def _check_python(path: Path, target: Path, source: str, tree, expected_name) ->
     findings += _check_direct_http(path, target, tree)
     findings += _check_manual_headers(path, target, tree)
     findings += _check_subprocess_requests(path, target, tree)
-    findings += _check_fail_loud(path, target, tree)
-    findings += _check_fail_envelope(path, target, tree)
+    findings += _check_failures(path, target, tree, parents)
     findings += _check_large_stdout(path, target, tree)
-    findings += _check_shared_state(path, target, source, tree)
-    findings += _check_redundant_move(path, target, source, tree)
+    data_vars = _data_var_names(tree)
+    module_outputs = _output_var_names(tree)
+    scoped_outputs = {None: module_outputs}
+
+    def outputs(function: ast.AST | None) -> set[str]:
+        if function not in scoped_outputs:
+            scoped_outputs[function] = module_outputs | _output_var_names(function)
+        return scoped_outputs[function]
+
+    findings += _check_shared_state(path, target, source, tree, parents, data_vars, outputs)
+    findings += _check_redundant_move(path, target, tree, parents, data_vars, outputs)
     findings += _check_output_dir(path, target, source, tree, parents)
     findings += _check_session_manager(path, target, tree, expected_name)
     return findings
@@ -2417,7 +2068,7 @@ def check_skill(target: Path) -> list[Finding]:
     elif isinstance(frontmatter, str):
         expected_name = frontmatter
     findings += _check_platform_usage(target, manifest, parsed)
-    findings += _check_invocation_contract(target, contract, parsed, manifest, files)
+    findings += _check_invocation_contract(target, contract, parsed, manifest)
     for path, source, tree in parsed:
         findings += _check_python(path, target, source, tree, expected_name)
     findings += _check_internal_urls(target, files)

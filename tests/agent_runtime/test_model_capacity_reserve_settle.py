@@ -18,7 +18,11 @@ from muad_agent_runtime.infrastructure.model_call_evidence import (
     EvidenceRejected,
     ModelCallEvidenceStore,
 )
-from muad_agent_runtime.infrastructure.model_control_store import ModelControlUnavailable
+from muad_agent_runtime.infrastructure.model_control_store import (
+    ModelControlUnavailable,
+    ReserveGrant,
+    ReserveSpec,
+)
 from muad_agent_runtime.infrastructure.models.runtime import (
     ModelCallEvidence,
     ModelInvocationAudit,
@@ -493,6 +497,43 @@ async def test_replay_rejects_pg_unknown_while_redis_still_active() -> None:
     assert int(fields["inflight"]) == 1 and int(fields["tokens"]) == 100
 
 
+@pytest.mark.parametrize("reused", [False, True])
+async def test_cancel_during_redis_reserve_releases_only_fresh_grant(
+    monkeypatch: pytest.MonkeyPatch, reused: bool,
+) -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    store = default_model_control_store()
+    service = ModelCapacityService(get_session_factory, redis_store=store)
+    request = _request(seed)
+    if reused:
+        await service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=request)
+    reserved, reply = asyncio.Event(), asyncio.Event()
+    original = store.reserve
+
+    async def delayed(tenant: str, spec: ReserveSpec) -> ReserveGrant:
+        grant = await original(tenant, spec)
+        reserved.set()
+        await reply.wait()
+        return grant
+
+    monkeypatch.setattr(store, "reserve", delayed)
+    task = asyncio.create_task(service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=request))
+    try:
+        await asyncio.wait_for(reserved.wait(), 5)
+        task.cancel()
+    finally:
+        reply.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == int(reused)
+    async with get_session_factory()() as session:
+        count = await session.scalar(
+            sa.select(sa.func.count(ModelCallEvidence.id)).where(ModelCallEvidence.tenant_id == tenant_id)
+        )
+    assert count == int(reused)
+
+
 async def test_reused_grant_cannot_create_first_evidence_or_release_winner_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -845,7 +886,8 @@ def _after_commit_barrier_provider(committed: asyncio.Event, resume: asyncio.Eve
 
     return provider
 
-async def test_committed_grant_reused_then_original_expiry_never_releases_peer_capacity() -> None:
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_committed_grant_reused_then_original_exit_never_releases_peer_capacity(cancel: bool) -> None:
     tenant_id, seed = await _seed(key_max=1)
     committed = asyncio.Event()
     resume = asyncio.Event()
@@ -862,11 +904,16 @@ async def test_committed_grant_reused_then_original_expiry_never_releases_peer_c
             tenant_id=tenant_id, lease_owner="rt-1", request=request
         )
         assert peer.state == "ACTIVE" and peer.reused is True
-        await asyncio.sleep(1.1)
-        resume.set()
-        with pytest.raises(AppError) as expired:
-            await original
-        assert expired.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
+        if cancel:
+            original.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await original
+        else:
+            await asyncio.sleep(1.1)
+            resume.set()
+            with pytest.raises(AppError) as expired:
+                await original
+            assert expired.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
     finally:
         resume.set()
         if not original.done():

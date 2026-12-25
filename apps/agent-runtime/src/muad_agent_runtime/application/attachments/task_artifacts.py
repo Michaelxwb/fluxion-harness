@@ -25,8 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
-import stat
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,6 +34,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import sqlalchemy as sa
+from muad_agent_core.sandbox.workspace import WorkspaceLayout, task_attempt_directory
+from muad_agent_core.sandbox.workspace_shell import WORKSPACE_DELIVER_ROOT
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import ArtifactContentMismatch, NfsArtifactStore
@@ -45,7 +46,7 @@ from muad_contracts import (
     TaskWorkspaceArtifactWriteRequest,
 )
 from muad_logging import get_logger
-from muad_skill_sdk.path_safety import UnsafePathError, open_file_no_follow
+from muad_skill_sdk.path_safety import UnsafePathError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
@@ -57,7 +58,7 @@ from ...metrics import (
     record_output_registration,
 )
 from .commit_verification import verify_artifacts_committed
-from .output_service import MAX_OUTPUT_BYTES
+from .output_service import MAX_OUTPUT_BYTES, await_staged_file, open_output_file
 from .reference import attachment_ref
 
 logger = get_logger(__name__)
@@ -188,7 +189,9 @@ def plan_task_artifact_version(
     raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
 
 
-def _same_version(current: CurrentVersion, request: TaskArtifactWriteRequest) -> bool:
+def _same_version(
+    current: CurrentVersion, request: TaskArtifactWriteRequest | TaskWorkspaceArtifactWriteRequest,
+) -> bool:
     """同一次调用的重放：内容、媒体类型与长度都必须与已落库的不可变版本一致。"""
     return (
         current.checksum == request.checksum
@@ -336,7 +339,8 @@ async def _plan_task_artifact(
 
 
 async def _task_guard_current(
-    session: AsyncSession, owner: TaskArtifactOwner, guard: TaskArtifactOwner
+    session: AsyncSession, owner: TaskArtifactOwner,
+    guard: TaskArtifactOwner | TaskWorkspaceArtifactWriteRequest,
 ) -> bool:
     if (
         owner.attempt != guard.attempt
@@ -361,18 +365,10 @@ async def _publish_task_artifact(
     publish_started = asyncio.get_running_loop().time()
     try:
         if staged is not None:
-            try:
-                await asyncio.to_thread(store.publish_staged, staged, storage_key)
-            except FileExistsError:
-                if _stored_checksum(store, storage_key) != request.checksum:
-                    raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from None
-            except OSError as exc:
-                logger.warning(
-                    "task_artifact_write_failed key=%s error=%s",
-                    storage_key,
-                    type(exc).__name__,
-                )
-                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+            await asyncio.to_thread(
+                _publish, store, storage_key, request.checksum,
+                lambda: store.publish_staged(staged, storage_key),
+            )
         elif publish is not None:
             await asyncio.to_thread(publish, storage_key)
         else:
@@ -410,12 +406,8 @@ async def _persist_task_artifact_row(
             )
             if verified == "committed":
                 record_output_registration(
-                    "commit",
-                    "ok",
-                    amount=artifact_row.size,
-                    duration_seconds=(
-                        asyncio.get_running_loop().time() - commit_started
-                    ),
+                    "commit", "ok", amount=artifact_row.size,
+                    duration_seconds=asyncio.get_running_loop().time() - commit_started,
                 )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -443,13 +435,99 @@ async def _persist_task_artifact_row(
     return response
 
 
+async def _workspace_owner(
+    session: AsyncSession, tenant_id: str, request: TaskWorkspaceArtifactWriteRequest,
+) -> TaskArtifactOwner:
+    started = time.monotonic()
+    try:
+        owner = await _load_owner(session, tenant_id=tenant_id, execution_id=request.task_execution_id)
+        if not await _task_guard_current(session, owner, request):
+            raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+    except BaseException:
+        record_output_registration("trust", "failed", amount=request.size)
+        raise
+    record_output_registration(
+        "trust", "ok", amount=request.size, duration_seconds=time.monotonic() - started,
+    )
+    return owner
+
+
+async def _workspace_version(
+    session: AsyncSession, owner: TaskArtifactOwner, request: TaskWorkspaceArtifactWriteRequest,
+) -> TaskArtifactWriteResponse | int:
+    started = time.monotonic()
+    row = await _load_current(
+        session, tenant_id=owner.tenant_id, execution_id=owner.execution_id,
+        filename=request.relative_path, artifact_type=_artifact_type_for_purpose(request.purpose),
+        attempt=owner.attempt,
+    )
+    current = _current_version(row) if row is not None else None
+    hit = current is not None and _same_version(current, request)
+    record_output_registration(
+        "precheck", "hit" if hit else "miss", amount=request.size,
+        duration_seconds=time.monotonic() - started,
+    )
+    if hit and current is not None:
+        return TaskArtifactWriteResponse(
+            artifact_id=current.artifact_id, version=str(current.version), checksum=current.checksum,
+        )
+    return current.version if current is not None else 0
+
+
+def _stage_workspace_file(
+    store: NfsArtifactStore, layout: WorkspaceLayout, owner: TaskArtifactOwner,
+    request: TaskWorkspaceArtifactWriteRequest,
+) -> Path:
+    started = time.monotonic()
+    workspace = layout.workspace_dir(
+        tenant_id=owner.tenant_id, user_id=str(owner.actor_user_id), agent_id=str(owner.agent_id),
+    )
+    parts = (
+        *workspace.relative_to(layout.root).parts,
+        WORKSPACE_DELIVER_ROOT if request.origin == "WORKSPACE" else "outputs",
+        str(owner.execution_id), task_attempt_directory(owner.attempt),
+        *PurePosixPath(request.relative_path).parts,
+    )
+    try:
+        stream = open_output_file(layout.root, parts, request.size)
+    except ArtifactContentMismatch as exc:
+        record_output_registration("collect", "failed", amount=request.size)
+        raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from exc
+    except (OSError, UnsafePathError) as exc:
+        record_output_registration("collect", "failed", amount=request.size)
+        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
+    with stream:
+        record_output_registration(
+            "collect", "ok", amount=request.size, duration_seconds=time.monotonic() - started,
+        )
+        started = time.monotonic()
+        try:
+            staged = store.stage_stream(
+                stream, expected_size=request.size, expected_checksum=request.checksum,
+            )
+        except ArtifactContentMismatch as exc:
+            record_output_registration("stage", "failed", amount=request.size)
+            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from exc
+        except OSError as exc:
+            record_output_registration("stage", "failed", amount=request.size)
+            logger.warning(
+                "task_artifact_stage_failed execution_id=%s error=%s",
+                request.task_execution_id, type(exc).__name__,
+            )
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+    record_output_registration(
+        "stage", "ok", amount=request.size, duration_seconds=time.monotonic() - started,
+        hash_bytes=request.size, logical_read_bytes=request.size,
+    )
+    return staged
+
+
 async def write_task_artifact_from_workspace(
     session: AsyncSession,
     *,
     tenant_id: str,
     request: TaskWorkspaceArtifactWriteRequest,
-    workspace_root: Path,
-    output_parts: tuple[str, ...],
+    layout: WorkspaceLayout,
     store: NfsArtifactStore,
 ) -> TaskArtifactWriteResponse:
     """从可信 workspace 根逐级读取相对路径并登记为 Task 产物（元数据请求）。"""
@@ -458,145 +536,25 @@ async def write_task_artifact_from_workspace(
     relative = PurePosixPath(request.relative_path)
     if relative.is_absolute() or ".." in relative.parts or "\\" in request.relative_path:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-    trust_started = asyncio.get_running_loop().time()
-    try:
-        owner = await _load_owner(
-            session, tenant_id=tenant_id, execution_id=request.task_execution_id
-        )
-        if (
-            request.attempt != owner.attempt
-            or request.lease_epoch != owner.lease_epoch
-            or owner.cancel_requested
-            or owner.status != "RUNNING"
-            or (
-                owner.deadline_at is not None
-                and owner.deadline_at <= await database_now(session)
-            )
-        ):
-            raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
-    except BaseException:
-        record_output_registration("trust", "failed", amount=request.size)
-        raise
-    record_output_registration(
-        "trust",
-        "ok",
-        amount=request.size,
-        duration_seconds=asyncio.get_running_loop().time() - trust_started,
-    )
-    artifact_type = _artifact_type_for_purpose(request.purpose)
-    precheck_started = asyncio.get_running_loop().time()
-    current_row = await _load_current(
-        session,
-        tenant_id=tenant_id,
-        execution_id=request.task_execution_id,
-        filename=request.relative_path,
-        artifact_type=artifact_type,
-        attempt=owner.attempt,
-    )
-    current = _current_version(current_row) if current_row is not None else None
-    if (
-        current is not None
-        and current.checksum == request.checksum
-        and current.media_type == request.media_type
-        and current.size == request.size
-    ):
-        record_output_registration(
-            "precheck",
-            "hit",
-            amount=request.size,
-            duration_seconds=asyncio.get_running_loop().time() - precheck_started,
-        )
-        return TaskArtifactWriteResponse(
-            artifact_id=current.artifact_id,
-            version=str(current.version),
-            checksum=current.checksum,
-        )
-    record_output_registration(
-        "precheck",
-        "miss",
-        amount=request.size,
-        duration_seconds=asyncio.get_running_loop().time() - precheck_started,
-    )
-    # 版本由账本决定：续接/重启后 Worker 不需要记住上一版。
-    base_version = current.version if current is not None else 0
-    # 文件读取/复制阶段不持 PG 事务；发布前由 write_task_artifact 重新加载并提交。
+    owner = await _workspace_owner(session, tenant_id, request)
+    version = await _workspace_version(session, owner, request)
+    if isinstance(version, TaskArtifactWriteResponse):
+        return version
+    # 复制前释放 PG 连接，发布前在短事务内重新锁定 Task 并复核租约、期限和取消。
     await session.rollback()
-    collect_started = asyncio.get_running_loop().time()
-    try:
-        descriptor = await asyncio.to_thread(
-            open_file_no_follow, workspace_root, (*output_parts, *relative.parts)
-        )
-        try:
-            stream = os.fdopen(descriptor, "rb")
-        except OSError:
-            os.close(descriptor)
-            raise
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size != request.size:
-            stream.close()
-            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
-    except (OSError, UnsafePathError) as exc:
-        record_output_registration("collect", "failed", amount=request.size)
-        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
-    except BaseException:
-        record_output_registration("collect", "failed", amount=request.size)
-        raise
-    record_output_registration(
-        "collect",
-        "ok",
-        amount=request.size,
-        duration_seconds=asyncio.get_running_loop().time() - collect_started,
+    body = TaskArtifactWriteRequest(
+        task_execution_id=owner.execution_id, purpose=request.purpose, filename=request.relative_path,
+        media_type=request.media_type, size=request.size, checksum=request.checksum, base_version=version,
     )
-    with stream:
-        body = TaskArtifactWriteRequest(
-            task_execution_id=request.task_execution_id,
-            purpose=request.purpose,
-            filename=request.relative_path,
-            media_type=request.media_type,
-            size=request.size,
-            checksum=request.checksum,
-            base_version=base_version,
+    staged = await await_staged_file(
+        store, asyncio.to_thread(_stage_workspace_file, store, layout, owner, request),
+    )
+    try:
+        return await _commit_task_artifact(
+            session, tenant_id=tenant_id, request=body, store=store, staged=staged, guard=owner,
         )
-        # 复制阶段不持 PG 事务；提交阶段在短事务内重新锁 Task 行并复核租约/期限/取消。
-        stage_started = asyncio.get_running_loop().time()
-        try:
-            staged = await asyncio.to_thread(
-                store.stage_stream,
-                stream,
-                expected_size=request.size,
-                expected_checksum=request.checksum,
-            )
-            record_output_registration(
-                "stage",
-                "ok",
-                amount=request.size,
-                duration_seconds=asyncio.get_running_loop().time() - stage_started,
-                hash_bytes=request.size,
-                logical_read_bytes=request.size,
-            )
-        except ArtifactContentMismatch:
-            record_output_registration("stage", "failed", amount=request.size)
-            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from None
-        except OSError as exc:
-            record_output_registration("stage", "failed", amount=request.size)
-            logger.warning(
-                "task_artifact_stage_failed execution_id=%s error=%s",
-                request.task_execution_id,
-                type(exc).__name__,
-            )
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-        try:
-            result = await _commit_task_artifact(
-                session,
-                tenant_id=tenant_id,
-                request=body,
-                store=store,
-                staged=staged,
-                guard=owner,
-            )
-            return result
-        finally:
-            await asyncio.to_thread(store.discard_staged, staged)
+    finally:
+        await asyncio.to_thread(store.discard_staged, staged)
 
 
 async def resolve_task_artifact_version(

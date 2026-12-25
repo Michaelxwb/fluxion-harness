@@ -12,12 +12,14 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
+from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE
 from muad_agent_core.agent.runner import RunnerCancelled
 from muad_contracts import CompletionMode, OperationKind, OperationStatus, RunStatus
+from muad_logging.redaction import redact_text
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import DateTime, func, literal, select, text, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -236,7 +238,7 @@ async def _write_checkpoint(
     progress: RunnerCheckpoint,
     now: datetime,
 ) -> RunContinuation:
-    await _ensure_complete_round(session, run)
+    await _ensure_complete_round(session, run, progress)
     if progress.consumed_event_seq > 0:
         await _complete_consumed(session, run, progress.consumed_event_seq, now)
     max_seq = (
@@ -290,12 +292,60 @@ async def _write_checkpoint(
     return saved
 
 
-async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
-    """Checkpoint 只能落在完整工具回合之后：每个声明的 tool_call 都必须有结果事件。
+def _pending_review_events(
+    declared: CanonicalEvent, missing: set[str], progress: RunnerCheckpoint,
+) -> list[EventAppend]:
+    """在首次检查点写待审占位。实际审计和完成流事件留给裁决后的真实执行。"""
+    if declared.run_id is None:
+        raise ValueError("pending review requires a run")
+    events: list[EventAppend] = []
+    for review in progress.pending_reviews:
+        call_id = review.get("tool_call_id")
+        if not isinstance(call_id, str) or call_id not in missing or review.get("dispatched"):
+            continue
+        frozen = review.get("frozen_args")
+        args = frozen if isinstance(frozen, dict) else {}
+        preview = redact_text(f"[待人工审批] 命令未执行，等待确认：{args.get('command', '')}")
+        events.append(EventAppend(
+            tenant_id=declared.tenant_id,
+            conversation_id=declared.conversation_id,
+            run_id=declared.run_id,
+            submission_id=declared.submission_id,
+            event_type="TOOL_CALL",
+            source_event_id=uuid5(declared.id, call_id),
+            payload={
+                "tool_call_id": call_id,
+                "tool_name": str(review.get("tool_name") or args.get("tool_name") or "execute"),
+                "state": "COMPLETED",
+                "status": "BLOCKED",
+                "handler_entered": False,
+                "content": preview,
+                "preview": preview,
+                "outcome": {
+                    "business_status": "BLOCKED",
+                    "failure_layer": "NONE",
+                    "error_code": COMMAND_REVIEW_PENDING_CODE,
+                    "retryable": False,
+                },
+            },
+        ))
+    return events
 
-    预算截断的调用也由 Kernel 以 `TOOL_BUDGET_EXHAUSTED` 结果补一条 TOOL_CALL，因此这条
-    双向配对没有例外；缺失任何一条都说明回合没收口，不能落 checkpoint。
-    """
+
+def _declared_call_ids(declared: CanonicalEvent) -> set[str]:
+    raw = JSON_OBJECT.validate_python(declared.payload_json).get("tool_calls")
+    if not isinstance(raw, list):
+        raise ValueError("checkpoint requires a complete tool round")
+    ids = {key for call in raw if isinstance(call, dict) and isinstance(key := call.get("id"), str)}
+    if len(ids) != len(raw):
+        raise ValueError("checkpoint requires a complete tool round")
+    return ids
+
+
+async def _ensure_complete_round(
+    session: AsyncSession, run: RunRecord, progress: RunnerCheckpoint,
+) -> None:
+    """每条声明必须有结果、持久待审占位或本 Run 尚在执行的本地 JOIN。"""
     declared = await session.scalar(
         select(CanonicalEvent)
         .where(
@@ -309,24 +359,23 @@ async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
     )
     if declared is None:
         return
-    payload = JSON_OBJECT.validate_python(declared.payload_json)
-    raw = payload.get("tool_calls")
-    if not isinstance(raw, list):
-        raise ValueError("checkpoint requires a complete tool round")
-    ids = {call["id"] for call in raw if isinstance(call, dict) and isinstance(call.get("id"), str)}
-    responses = tuple(
-        await session.scalars(
-            select(CanonicalEvent).where(
-                CanonicalEvent.tenant_id == run.tenant_id,
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.event_type == "TOOL_CALL",
-                CanonicalEvent.seq > declared.seq,
-                ((CanonicalEvent.is_deleted) == sa.false()),
-            )
+    ids = _declared_call_ids(declared)
+    if not ids:
+        return
+    answered = await session.scalars(
+        select(CanonicalEvent.payload_json["tool_call_id"].astext).where(
+            CanonicalEvent.tenant_id == run.tenant_id,
+            CanonicalEvent.run_id == run.id,
+            CanonicalEvent.event_type == "TOOL_CALL",
+            CanonicalEvent.seq > declared.seq,
+            CanonicalEvent.is_deleted.is_(False),
         )
     )
-    answered = {str(row.payload_json.get("tool_call_id")) for row in responses}
-    missing = ids - answered
+    missing = ids.difference(answered)
+    if missing and progress.pending_reviews:
+        events = _pending_review_events(declared, missing, progress)
+        await EventWriter(session).append_many(events)
+        missing.difference_update(item.payload["tool_call_id"] for item in events)
     if missing:
         pending = set(
             await session.scalars(
@@ -341,10 +390,8 @@ async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
                 )
             )
         )
-        if pending == missing:
-            return
-    if len(ids) != len(raw) or not ids <= answered:
-        raise ValueError("checkpoint requires a complete tool round")
+        if pending != missing:
+            raise ValueError("checkpoint requires a complete tool round")
 
 
 async def _complete_consumed(session: AsyncSession, run: RunRecord, cursor: int, now: datetime) -> None:
@@ -496,7 +543,7 @@ def _wait_events(run: RunRecord, generation: int, assistant_text: str) -> list[E
 
 
 async def renew_execution(
-    factory: SessionFactory, identity: ExecutionIdentity, *, lease_sec: int, now: datetime | None = None
+    factory: SessionFactory, identity: ExecutionIdentity, *, lease_sec: float, now: datetime | None = None
 ) -> bool:
     """续租：先锁 Run 行，再以锁后的 PG 实际时间判定租约与绝对期限（`now` 仅测试注入）。
 
@@ -600,7 +647,9 @@ def _claimable_predicate() -> ColumnElement[bool]:
         continuation.run_id == RunRecord.id,
         continuation.tenant_id == RunRecord.tenant_id,
         ((continuation.is_deleted) == sa.false()),
-        _ready_predicate(continuation.consumed_event_seq, continuation.context_upto_seq),
+        _ready_predicate(
+            continuation.consumed_event_seq.expression, continuation.context_upto_seq.expression,
+        ),
     ).exists()
     return frozen & (waiting | ((RunRecord.status == RunStatus.CREATED) & submitted))
 

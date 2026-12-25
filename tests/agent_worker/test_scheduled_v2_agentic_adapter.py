@@ -36,6 +36,7 @@ from muad_agent_worker.application.agentic.checkpoints import (
     checkpoint_from_state,
 )
 from muad_agent_worker.application.agentic.run import AgenticDependencies
+from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import ASYNC_SUBMITTED_PROMPT
 from muad_agent_worker.application.agentic.tools import build_registry
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
@@ -627,12 +628,9 @@ class WorkerAdapterHarness:
             },
         )
 
-    def _skill_runner(self, task: TaskExecution, suspension: Any, egress) -> Any:
-        from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
-        frozen = load_frozen_execution(task)
+    def _skill_runner(self, frozen: FrozenAgenticExecution, suspension: Any, egress) -> Any:
         return AgenticSkillTools(
-            task=task,
+            task=frozen.task,
             resolver=self._artifact_resolver,  # type: ignore[arg-type]
             executor=object(),  # type: ignore[arg-type]
             settings=self._tenant.settings,
@@ -853,7 +851,7 @@ async def test_human_question_opens_interaction_and_checkpoint(
     harness = worker_adapter
     harness._executor = AgenticTaskExecutor(  # noqa: SLF001
         deps=_deps_for(tenant, harness),
-        skill_runner=lambda task, suspension, egress: human_runner(suspension),
+        skill_runner=lambda frozen, suspension, egress: human_runner(suspension),
     )
     harness._factory.script = [tool_call_reply(harness.staging_call())]  # noqa: SLF001
     task = await insert_task(tenant)
@@ -1080,8 +1078,6 @@ async def test_registry_only_contains_allowlisted_and_granted_tools(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
     """allowlist 之外的工具不注册；冻结授权撤销后即使 allowlist 有也不注册。"""
-    from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
     task = await insert_task(worker_adapter._tenant, agentic_snapshot())  # noqa: SLF001
     frozen = load_frozen_execution(task)
     registered = build_registry(frozen, mcp=None, skills=None)
@@ -1100,8 +1096,6 @@ async def test_worker_host_passes_the_original_input_with_a_stable_message_id(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
     from muad_agent_worker.application.agentic.scheduled_turn import base_messages, task_run_input
-    from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
     task = await insert_task(worker_adapter._tenant, agentic_snapshot())  # noqa: SLF001
     frozen = load_frozen_execution(task)
     original = task_run_input(frozen, None)
@@ -1118,8 +1112,6 @@ async def test_skill_tool_without_input_schema_accepts_free_form_arguments(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
     """Skill 没有服务端 input schema：`input` 仍是任意 JSON，不能把参数挡成 {}。"""
-    from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
     snapshot = agentic_snapshot()
     for tool in snapshot["tools"]:
         if tool.get("source") == "SKILL":

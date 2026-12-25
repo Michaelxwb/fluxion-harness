@@ -341,49 +341,52 @@ async def test_s08_business_secret_draft_write_read_review_submit(
         await session.commit()
 
 
+@pytest.mark.parametrize("field_name", ["company-id", "api_key"])
 async def test_import_persists_invocation_contract(
     client: AsyncClient,
     skill_env: SkillContext,
+    field_name: str,
 ) -> None:
-    package = zip_bytes(
-        {
-            "SKILL.md": "\n".join(
-                [
-                    "---",
-                    "name: contract-skill",
-                    "description: contract skill",
-                    "invocation_contract:",
-                    "  version: 1",
-                    "  invocation: argv",
-                    "  schema:",
-                    "    type: object",
-                    "    properties:",
-                    "      company-id: {type: string}",
-                    "    required: [company-id]",
-                    "    additionalProperties: false",
-                    "---",
-                    "",
-                ]
-            ),
-            "scripts/run.py": "print('run')\n",
-        }
-    )
-
+    manifest = f"""---
+name: contract-skill
+description: contract skill
+invocation_contract:
+  version: 1
+  invocation: argv
+  schema:
+    type: object
+    properties:
+      {field_name}: {{type: string}}
+    required: [{field_name}]
+    additionalProperties: false
+---
+"""
+    package = zip_bytes({"SKILL.md": manifest, "scripts/run.py": "print('run')\n"})
     response = await import_skill(client, skill_env, package, version="1.0.0")
 
     assert response.status_code == 200
     artifact = response.json()["data"]["current_artifact"]
-    assert artifact["frontmatter"]["invocation_contract"] == {
+    expected = {
         "version": 1,
         "invocation": "argv",
         "schema": {
             "type": "object",
-            "properties": {"company-id": {"type": "string"}},
-            "required": ["company-id"],
+            "properties": {field_name: {"type": "string"}},
+            "required": [field_name],
             "additionalProperties": False,
         },
         "command_field": None,
     }
+    async with get_session_factory()() as session:
+        stored = await session.get(SkillArtifact, uuid.UUID(artifact["artifact_id"]))
+        assert stored is not None
+        assert stored.frontmatter_json["invocation_contract"] == expected
+    # 管理端展示单独脱敏，调度读取上面的原始产物。
+    displayed = artifact["frontmatter"]["invocation_contract"]
+    if field_name == "api_key":
+        assert field_name not in displayed["schema"]["properties"]
+    else:
+        assert displayed == expected
 
 
 async def test_template_package_imports_with_argv_contract_and_fails_without_contract(

@@ -27,7 +27,6 @@ import resource
 import statistics
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +84,8 @@ def _peak_rss_bytes() -> int:
 
 
 def _write_source(path: Path, size: int) -> None:
+    if size <= 0:
+        raise ValueError("source size must be positive")
     path.parent.mkdir(parents=True, exist_ok=True)
     remaining = size
     with path.open("wb") as handle:
@@ -114,13 +115,16 @@ def _kernel_sendfile(source: Path, dest: Path, size: int) -> None:
 
 
 def _kernel_copy_file_range(source: Path, dest: Path, size: int) -> None:
+    copy_range = getattr(os, "copy_file_range", None)
+    if copy_range is None:
+        raise OSError(errno.ENOSYS, "copy_file_range is unavailable")
     src_fd = os.open(source, os.O_RDONLY)
     dst_fd = -1
     try:
         dst_fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         remaining = size
         while remaining:
-            copied = os.copy_file_range(src_fd, dst_fd, min(remaining, 8 * MIB))
+            copied = copy_range(src_fd, dst_fd, min(remaining, 8 * MIB))
             if copied <= 0:
                 raise OSError(errno.EIO, "copy_file_range made no progress")
             remaining -= copied
@@ -130,23 +134,27 @@ def _kernel_copy_file_range(source: Path, dest: Path, size: int) -> None:
             os.close(dst_fd)
 
 
-def _kernel_strategy(name: str) -> Any:
+def _copy_verified(name: str, source: Path, dest: Path, size: int, checksum: str) -> None:
+    if name == "chunked":
+        with source.open("rb") as stream:
+            copy_stream_to_temp(dest, stream, expected_size=size, expected_checksum=checksum)
+        return
     if name == "sendfile":
-        return getattr(os, "sendfile", None)
-    if name == "copy_file_range":
-        return getattr(os, "copy_file_range", None)
-    raise ValueError(f"unknown kernel strategy: {name}")
+        _kernel_sendfile(source, dest, size)
+    elif name == "copy_file_range":
+        _kernel_copy_file_range(source, dest, size)
+    else:
+        raise ValueError(f"unknown kernel strategy: {name}")
+    # 内核复制不计算摘要，必须再读一遍校验。
+    if checksum_file(dest) != checksum:
+        raise ArtifactContentMismatch("kernel copy checksum mismatch")
 
 
-def _measure_kernel_strategy(
-    name: str,
-    source: Path,
-    staging_dir: Path,
-    checksum: str,
-    size: int,
-    repeats: int,
+def _measure_strategy(
+    name: str, source: Path, staging: Path, checksum: str, size: int, repeats: int,
 ) -> dict[str, Any]:
-    if _kernel_strategy(name) is None:
+    kernel = name != "chunked"
+    if kernel and not hasattr(os, name):
         return {
             "strategy": name,
             "supported": False,
@@ -154,20 +162,17 @@ def _measure_kernel_strategy(
         }
     samples: list[float] = []
     cpu_samples: list[float] = []
-    for index in range(repeats):
-        dest = staging_dir / f".measure-{name}-{index}.tmp"
-        dest.unlink(missing_ok=True)
+    dest = staging / f"{name}.tmp"
+    for _ in range(repeats):
         started_cpu = time.process_time()
         started = time.perf_counter()
         try:
-            if name == "sendfile":
-                _kernel_sendfile(source, dest, size)
-            else:
-                _kernel_copy_file_range(source, dest, size)
-            # 内核复制不计算摘要；必须再读一遍校验，保留与默认一致的校验语义。
-            if checksum_file(dest) != checksum:
-                raise ArtifactContentMismatch("kernel copy checksum mismatch")
+            _copy_verified(name, source, dest, size, checksum)
+            samples.append(time.perf_counter() - started)
+            cpu_samples.append(time.process_time() - started_cpu)
         except OSError as exc:
+            if not kernel:
+                raise
             return {
                 "strategy": name,
                 "supported": False,
@@ -176,8 +181,6 @@ def _measure_kernel_strategy(
             }
         finally:
             dest.unlink(missing_ok=True)
-        samples.append(time.perf_counter() - started)
-        cpu_samples.append(time.process_time() - started_cpu)
     return {
         "strategy": name,
         "supported": True,
@@ -186,91 +189,20 @@ def _measure_kernel_strategy(
         "cpu_seconds_mean": round(statistics.fmean(cpu_samples), 6),
         "bytes": size,
         "hash_bytes_per_copy": size,
-        "logical_read_bytes_per_copy": size * 2,
+        "logical_read_bytes_per_copy": size * 2 if kernel else size,
         "checksum_equivalent": True,
-        "cross_volume_supported": "requires target filesystem verification",
+        "cross_volume_supported": "requires target filesystem verification" if kernel else True,
         "cpu_seconds_samples": [round(value, 6) for value in cpu_samples],
     }
 
 
-def measure_copy_strategies(
-    work_dir: Path,
-    *,
-    size: int = DEFAULT_SIZE_BYTES,
-    repeats: int = DEFAULT_REPEATS,
-    staging_dir: Path | None = None,
+def _copy_decision(
+    results: list[dict[str, Any]], same_device: bool, mismatch_rejected: bool,
 ) -> dict[str, Any]:
-    if size <= 0 or repeats <= 0:
-        raise ValueError("size and repeats must be positive")
-    source = work_dir / "i03-source.bin"
-    _write_source(source, size)
-    checksum = checksum_file(source)
-    staging = staging_dir or work_dir / "staging"
-    staging.mkdir(parents=True, exist_ok=True)
-    same_device = os.stat(source).st_dev == os.stat(staging).st_dev
-    results: list[dict[str, Any]] = []
-    for name in ("chunked", "sendfile", "copy_file_range"):
-        if name == "chunked":
-            samples: list[float] = []
-            cpu_samples: list[float] = []
-            for _ in range(repeats):
-                dest = staging / ".measure-chunked.tmp"
-                started_cpu = time.process_time()
-                started = time.perf_counter()
-                with source.open("rb") as stream:
-                    copy_stream_to_temp(
-                        dest, stream, expected_size=size, expected_checksum=checksum
-                    )
-                samples.append(time.perf_counter() - started)
-                cpu_samples.append(time.process_time() - started_cpu)
-                dest.unlink(missing_ok=True)
-            results.append(
-                {
-                    "strategy": "chunked",
-                    "supported": True,
-                    "repeats": repeats,
-                    **_latency_summary(samples),
-                    "cpu_seconds_mean": round(statistics.fmean(cpu_samples), 6),
-                    "cpu_seconds_samples": [round(value, 6) for value in cpu_samples],
-                    "bytes": size,
-                    "hash_bytes_per_copy": size,
-                    "logical_read_bytes_per_copy": size,
-                    "checksum_equivalent": True,
-                    "cross_volume_supported": True,
-                }
-            )
-        else:
-            results.append(
-                _measure_kernel_strategy(
-                    name, source, staging, checksum, size, repeats
-                )
-            )
-    # 篡改相同大小/错误 checksum 必须拒绝（默认路径语义）。
-    wrong = "sha256:" + hashlib.sha256(b"not-the-source").hexdigest()
-    mismatch_rejected = False
-    try:
-        with source.open("rb") as stream:
-            copy_stream_to_temp(
-                staging / ".measure-corrupt.tmp",
-                stream,
-                expected_size=size,
-                expected_checksum=wrong,
-            )
-    except ArtifactContentMismatch:
-        mismatch_rejected = True
-    finally:
-        (staging / ".measure-corrupt.tmp").unlink(missing_ok=True)
-    chunked = next(item for item in results if item["strategy"] == "chunked")
-    supported_kernels = [
-        item
-        for item in results
-        if item["strategy"] != "chunked" and item["supported"]
-    ]
+    chunked, *kernels = results
+    supported_kernels = [item for item in kernels if item["supported"]]
     best_speedup = max(
-        (
-            chunked["p95_ms"] / max(item["p95_ms"], 0.001)
-            for item in supported_kernels
-        ),
+        (chunked["p95_ms"] / max(item["p95_ms"], 0.001) for item in supported_kernels),
         default=None,
     )
     gate_passed = bool(
@@ -281,15 +213,6 @@ def measure_copy_strategies(
         and all(item["checksum_equivalent"] for item in supported_kernels)
     )
     return {
-        "source_bytes": size,
-        "staging_same_device": same_device,
-        "cross_volume_verified": False,
-        "cross_volume_note": (
-            "本地临时目录与 staging 同设备，不能证明跨卷/NFS 行为；"
-            "需在目标 RWX/NFS 上复跑并传 --staging-dir"
-        ),
-        "checksum_mismatch_rejected": mismatch_rejected,
-        "strategies": results,
         "best_kernel_p95_speedup": (
             round(best_speedup, 3) if best_speedup is not None else None
         ),
@@ -311,6 +234,44 @@ def measure_copy_strategies(
     }
 
 
+def measure_copy_strategies(
+    work_dir: Path,
+    *,
+    size: int = DEFAULT_SIZE_BYTES,
+    repeats: int = DEFAULT_REPEATS,
+    staging_dir: Path | None = None,
+) -> dict[str, Any]:
+    if size <= 0 or repeats <= 0:
+        raise ValueError("size and repeats must be positive")
+    source = work_dir / "i03-source.bin"
+    _write_source(source, size)
+    checksum = checksum_file(source)
+    staging = staging_dir or work_dir / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    same_device = os.stat(source).st_dev == os.stat(staging).st_dev
+    with tempfile.TemporaryDirectory(dir=staging, prefix="measure-") as scratch:
+        results = [
+            _measure_strategy(name, source, Path(scratch), checksum, size, repeats)
+            for name in ("chunked", "sendfile", "copy_file_range")
+        ]
+        wrong = "sha256:" + hashlib.sha256(b"not-the-source").hexdigest()
+        try:
+            _copy_verified("chunked", source, Path(scratch) / "corrupt.tmp", size, wrong)
+        except ArtifactContentMismatch:
+            mismatch_rejected = True
+        else:
+            mismatch_rejected = False
+    return {
+        "source_bytes": size,
+        "staging_same_device": same_device,
+        "cross_volume_verified": False,
+        "cross_volume_note": "设备号仅反映本次挂载，需在目标 RWX/NFS 上复跑并核对跨卷行为",
+        "checksum_mismatch_rejected": mismatch_rejected,
+        "strategies": results,
+        **_copy_decision(results, same_device, mismatch_rejected),
+    }
+
+
 @dataclass(slots=True)
 class _CopyMeasurement:
     submitted_to_thread_start: float
@@ -325,14 +286,11 @@ def _copy_in_thread(
     submitted: float,
 ) -> _CopyMeasurement:
     started = time.perf_counter()
-    with source.open("rb") as stream:
-        copy_stream_to_temp(
-            dest,
-            stream,
-            expected_size=size,
-            expected_checksum=checksum,
-        )
-    ended = time.perf_counter()
+    try:
+        _copy_verified("chunked", source, dest, size, checksum)
+        ended = time.perf_counter()
+    finally:
+        dest.unlink(missing_ok=True)
     return _CopyMeasurement(
         submitted_to_thread_start=max(0.0, started - submitted),
         copy_seconds=max(0.0, ended - started),
@@ -344,9 +302,18 @@ class _SlowReader(io.BytesIO):
         super().__init__(data)
         self._delay_sec = delay_sec
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1) -> bytes:
         time.sleep(self._delay_sec)
         return super().read(size)
+
+
+async def _monitor_lag(stop: asyncio.Event) -> list[float]:
+    samples = []
+    while not stop.is_set():
+        before = time.perf_counter()
+        await asyncio.sleep(0.005)
+        samples.append(max(0.0, time.perf_counter() - before - 0.005))
+    return samples
 
 
 async def _run_concurrent_copies(
@@ -358,20 +325,10 @@ async def _run_concurrent_copies(
     latencies: list[float] = []
     waits: list[float] = []
     copies: list[float] = []
-    lag_samples: list[float] = []
     in_flight = 0
     max_in_flight = 0
-    done = False
 
-    async def monitor() -> None:
-        while not done:
-            before = time.perf_counter()
-            await asyncio.sleep(0.005)
-            lag_samples.append(max(0.0, time.perf_counter() - before - 0.005))
-
-    async def one(
-        source: Path, dest: Path, size: int, checksum: str
-    ) -> None:
+    async def one(source: Path, dest: Path, size: int, checksum: str) -> None:
         nonlocal in_flight, max_in_flight
         async with semaphore:
             in_flight += 1
@@ -387,24 +344,31 @@ async def _run_concurrent_copies(
                 copies.append(measured.copy_seconds)
             finally:
                 in_flight -= 1
-                dest.unlink(missing_ok=True)
 
-    monitor_task = asyncio.create_task(monitor())
+    stop = asyncio.Event()
+    monitor = asyncio.create_task(_monitor_lag(stop))
     started_cpu = time.process_time()
     started = time.perf_counter()
     try:
-        await asyncio.gather(
-            *(one(source, dest, size, checksum) for source, dest, size, checksum in files)
-        )
+        await asyncio.gather(*(one(*file) for file in files))
     finally:
-        done = True
-        await monitor_task
-    wall = time.perf_counter() - started
-    cpu = time.process_time() - started_cpu
-    total_bytes = sum(size for _, _, size, _ in files)
+        wall = time.perf_counter() - started
+        cpu = time.process_time() - started_cpu
+        stop.set()
+        lag_samples = await monitor
     return {
         "concurrency": concurrency,
+        "max_in_flight": max_in_flight,
         **_latency_summary(latencies),
+        **_copy_metrics(waits, copies, lag_samples, wall, cpu, sum(file[2] for file in files)),
+    }
+
+
+def _copy_metrics(
+    waits: list[float], copies: list[float], lag_samples: list[float],
+    wall: float, cpu: float, total_bytes: int,
+) -> dict[str, Any]:
+    return {
         "thread_wait_p50_ms": round(_percentile(waits, 0.50) * 1000.0, 4),
         "thread_wait_p95_ms": round(_percentile(waits, 0.95) * 1000.0, 4),
         "copy_p50_ms": round(_percentile(copies, 0.50) * 1000.0, 4),
@@ -413,7 +377,6 @@ async def _run_concurrent_copies(
         "event_loop_lag_p95_ms": round(
             _percentile(lag_samples or [0.0], 0.95) * 1000.0, 4
         ),
-        "max_in_flight": max_in_flight,
         "wall_seconds": round(wall, 6),
         "throughput_mb_s": round(total_bytes / max(wall, 1e-9) / MIB, 3),
         "cpu_seconds": round(cpu, 6),
@@ -424,39 +387,66 @@ async def _run_concurrent_copies(
 
 
 async def _measure_cancel_wait(size: int) -> float:
-    data = _PATTERN * max(1, (size // len(_PATTERN)) + 1)
-    reader = _SlowReader(data[:size], 0.05)
-    finished = threading.Event()
+    data = (_PATTERN * (size // len(_PATTERN) + 1))[:size]
+    reader = _SlowReader(data, 0.05)
+    checksum = "sha256:" + hashlib.sha256(data).hexdigest()
 
     def slow_copy() -> None:
-        dest = Path(tempfile.gettempdir()) / f".cancel-measure-{os.getpid()}.tmp"
-        try:
+        with tempfile.TemporaryDirectory(prefix="cancel-measure-") as scratch:
             copy_stream_to_temp(
-                dest,
-                reader,
-                expected_size=size,
-                expected_checksum="sha256:" + "0" * 64,
+                Path(scratch) / "copy.tmp", reader, expected_size=size, expected_checksum=checksum,
             )
-        except ArtifactContentMismatch:
-            pass
-        except BaseException:
-            pass
-        finally:
-            dest.unlink(missing_ok=True)
-            finished.set()
 
-    task = asyncio.create_task(asyncio.to_thread(slow_copy))
+    worker = asyncio.create_task(asyncio.to_thread(slow_copy))
+
+    async def wait_for_copy() -> None:
+        await asyncio.shield(worker)
+
+    waiter = asyncio.create_task(wait_for_copy())
     await asyncio.sleep(0.02)
     started = time.perf_counter()
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        elapsed = (time.perf_counter() - started) * 1000.0
-        await asyncio.to_thread(finished.wait, 5.0)
-        return elapsed
-    await asyncio.to_thread(finished.wait, 5.0)
-    return 0.0
+    waiter.cancel()
+    await asyncio.wait({waiter})
+    elapsed = (time.perf_counter() - started) * 1000.0
+    if not waiter.cancelled():
+        waiter.result()
+        raise RuntimeError("copy completed before cancellation probe")
+    await worker
+    return elapsed
+
+
+async def _compare_concurrency(
+    files: list[tuple[Path, Path, int, str]], concurrency: int,
+) -> dict[str, Any]:
+    baseline = await _run_concurrent_copies(files, concurrency=1)
+    concurrent = await _run_concurrent_copies(files, concurrency=concurrency)
+    cancel_wait_ms = await _measure_cancel_wait(2 * MIB)
+    tail_ratio = concurrent["p95_ms"] / max(baseline["p95_ms"], 0.001)
+    throughput_gain = concurrent["throughput_mb_s"] / max(
+        baseline["throughput_mb_s"], 0.001
+    )
+    contention = bool(
+        tail_ratio >= CONTENTION_TAIL_RATIO
+        and throughput_gain < CONTENTION_THROUGHPUT_GAIN
+    )
+    return {
+        "baseline": baseline,
+        "concurrent": concurrent,
+        "cancel_wait_ms": round(cancel_wait_ms, 3),
+        "cancel_exits_await_promptly": cancel_wait_ms < 250.0,
+        "p95_tail_ratio": round(tail_ratio, 3),
+        "throughput_gain": round(throughput_gain, 3),
+        "contention_detected": contention,
+        "gate": {
+            "tail_ratio": CONTENTION_TAIL_RATIO,
+            "max_throughput_gain_when_tail_high": CONTENTION_THROUGHPUT_GAIN,
+        },
+        "decision": (
+            "review_limiter_required"
+            if contention
+            else "keep_asyncio_to_thread_no_limiter"
+        ),
+    }
 
 
 def measure_concurrency(
@@ -472,95 +462,41 @@ def measure_concurrency(
         raise ValueError("invalid concurrency workload")
     if large_files + small_files == 0:
         raise ValueError("workload needs at least one file")
-    sources_dir = work_dir / "i04-sources"
-    _write_source(sources_dir / "large.bin", large_bytes)
-    _write_source(sources_dir / "small.bin", small_bytes)
-    large_checksum = checksum_file(sources_dir / "large.bin")
-    small_checksum = checksum_file(sources_dir / "small.bin")
     files: list[tuple[Path, Path, int, str]] = []
-    index = 0
-    for _ in range(large_files):
-        files.append(
-            (
-                sources_dir / "large.bin",
-                work_dir / f"i04-dest-{index}.tmp",
-                large_bytes,
-                large_checksum,
-            )
-        )
-        index += 1
-    for _ in range(small_files):
-        files.append(
-            (
-                sources_dir / "small.bin",
-                work_dir / f"i04-dest-{index}.tmp",
-                small_bytes,
-                small_checksum,
-            )
-        )
-        index += 1
+    for name, count, size in (("large", large_files, large_bytes), ("small", small_files, small_bytes)):
+        if not count:
+            continue
+        source = work_dir / "i04-sources" / f"{name}.bin"
+        _write_source(source, size)
+        checksum = checksum_file(source)
+        for index in range(count):
+            files.append((source, work_dir / f"i04-{name}-{index}.tmp", size, checksum))
 
-    async def run() -> dict[str, Any]:
-        baseline = await _run_concurrent_copies(files, concurrency=1)
-        concurrent = await _run_concurrent_copies(files, concurrency=concurrency)
-        cancel_wait_ms = await _measure_cancel_wait(2 * MIB)
-        return {
-            "baseline": baseline,
-            "concurrent": concurrent,
-            "cancel_wait_ms": round(cancel_wait_ms, 3),
-            "cancel_exits_await_promptly": cancel_wait_ms < 250.0,
-        }
-
-    result = asyncio.run(run())
-    baseline = result["baseline"]
-    concurrent = result["concurrent"]
-    tail_ratio = concurrent["p95_ms"] / max(baseline["p95_ms"], 0.001)
-    throughput_gain = concurrent["throughput_mb_s"] / max(
-        baseline["throughput_mb_s"], 0.001
-    )
-    contention = bool(
-        tail_ratio >= CONTENTION_TAIL_RATIO
-        and throughput_gain < CONTENTION_THROUGHPUT_GAIN
-    )
-    result.update(
-        {
-            "files": len(files),
-            "large_files": large_files,
-            "large_bytes": large_bytes,
-            "small_files": small_files,
-            "small_bytes": small_bytes,
-            "p95_tail_ratio": round(tail_ratio, 3),
-            "throughput_gain": round(throughput_gain, 3),
-            "contention_detected": contention,
-            "lock_state": {
-                "staging_holds_db_connection": False,
-                "append_exception": (
-                    "append staging keeps pinned session + advisory lock by design (I06)"
-                ),
-            },
-            "hash_passes_note": (
-                "stage copy_stream_to_temp hashes once; full registration also hashes "
-                "source in collect_outputs (2 passes total, I02 default)"
+    return {
+        **asyncio.run(_compare_concurrency(files, concurrency)),
+        "files": len(files),
+        "large_files": large_files,
+        "large_bytes": large_bytes,
+        "small_files": small_files,
+        "small_bytes": small_bytes,
+        "lock_state": {
+            "staging_holds_db_connection": False,
+            "append_exception": (
+                "append staging keeps pinned session + advisory lock by design (I06)"
             ),
-            "gate": {
-                "tail_ratio": CONTENTION_TAIL_RATIO,
-                "max_throughput_gain_when_tail_high": CONTENTION_THROUGHPUT_GAIN,
-            },
-            "decision": (
-                "review_limiter_required"
-                if contention
-                else "keep_asyncio_to_thread_no_limiter"
-            ),
-            "production_change": "none",
-        }
-    )
-    return result
+        },
+        "hash_passes_note": (
+            "stage copy_stream_to_temp hashes once; full registration also hashes "
+            "source in collect_outputs (2 passes total, I02 default)"
+        ),
+        "production_change": "none",
+    }
 
 
 async def _measure_pg_lease_roundtrip(
     database_url: str, *, samples: int = 20
 ) -> list[float]:
-    import asyncpg
+    import asyncpg  # type: ignore[import-untyped]
 
     dsn = database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
     connection = await asyncpg.connect(dsn)
@@ -609,6 +545,74 @@ def _lease_boundary(database_url: str | None) -> dict[str, Any]:
     return boundary
 
 
+def _measure_scans(data_dir: Path, files: int, repeats: int) -> dict[str, Any]:
+    samples: list[float] = []
+    usage = None
+    started_cpu = time.process_time()
+    for _ in range(repeats):
+        started = time.perf_counter()
+        usage = scan_workspace_usage(data_dir)
+        samples.append(time.perf_counter() - started)
+    cpu_seconds = time.process_time() - started_cpu
+    if usage is None:
+        raise RuntimeError("shared tree scan produced no usage record")
+    early_limit = max(1, files // 2)
+    early = scan_workspace_usage(data_dir, file_limit=early_limit)
+    return {
+        "files": files,
+        "bytes": usage.size_bytes,
+        "file_count": usage.file_count,
+        "scan_repeats": repeats,
+        **_latency_summary(samples),
+        "cpu_seconds": round(cpu_seconds, 6),
+        "peak_rss_bytes": _peak_rss_bytes(),
+        "file_limit_early_exit": {
+            "limit": early_limit,
+            "file_count": early.file_count,
+            "truncated": early.truncated,
+        },
+    }
+
+
+def _workspace_boundaries(
+    layout: WorkspaceLayout, data_dir: Path, tenant_id: str, user_id: str, agent_a: str,
+) -> dict[str, Any]:
+    # 扫描一个含隐藏 draft 条目的兄弟目录不报错，但正式沙箱隐藏规则保持不变。
+    (data_dir.parent / "skill-drafts").mkdir(parents=True, exist_ok=True)
+    exec_one = layout.output_dir(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        agent_id=agent_a,
+        execution_id="execution-1",
+    )
+    exec_two = layout.output_dir(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        agent_id=agent_a,
+        execution_id="execution-2",
+    )
+    agent_b_data = layout.data_dir(tenant_id=tenant_id, user_id=user_id, agent_id="agent-b")
+    return {
+        "data_dir_shared_across_executions": (
+            layout.data_dir(
+                tenant_id=tenant_id, user_id=user_id, agent_id=agent_a
+            )
+            == data_dir
+        ),
+        "output_dir_isolated_per_execution": exec_one != exec_two,
+        "cross_agent_data_distinct": agent_b_data != data_dir,
+        "draft_entries_hidden_from_formal_sandbox": list(
+            WORKSPACE_DRAFT_ENTRIES
+        ),
+        "ttl_seconds": layout.data_ttl_seconds,
+        "ttl_policy_unchanged": True,
+        "credential_visibility": (
+            "平台/模型凭据按执行注入 session env/mounts，不写入共享 data/；策略未改动"
+        ),
+        "credential_isolation_unchanged": True,
+    }
+
+
 def measure_shared_tree(
     work_dir: Path,
     *,
@@ -626,10 +630,8 @@ def measure_shared_tree(
         file_limit=100_000,
         data_ttl_seconds=30 * 86400,
     )
-    tenant_id, user_id, agent_a, agent_b = "tenant-a", "user-1", "agent-a", "agent-b"
-    data_dir = layout.data_dir(
-        tenant_id=tenant_id, user_id=user_id, agent_id=agent_a
-    )
+    tenant_id, user_id, agent_a = "tenant-a", "user-1", "agent-a"
+    data_dir = layout.data_dir(tenant_id=tenant_id, user_id=user_id, agent_id=agent_a)
     data_dir.mkdir(parents=True, exist_ok=True)
     for index in range(files):
         nested = data_dir / f"dir-{index % 10:02d}" / f"nested-{index % 3}"
@@ -638,68 +640,10 @@ def measure_shared_tree(
         size = 64 * 1024 if index % 10 == 0 else 1024
         (nested / f"file-{index:04d}.bin").write_bytes(_PATTERN[:size])
 
-    samples: list[float] = []
-    usage = None
-    started_cpu = time.process_time()
-    for _ in range(repeats):
-        started = time.perf_counter()
-        usage = scan_workspace_usage(data_dir)
-        samples.append(time.perf_counter() - started)
-    cpu_seconds = time.process_time() - started_cpu
-    if usage is None:
-        raise RuntimeError("shared tree scan produced no usage record")
-    early_limit = max(1, files // 2)
-    early = scan_workspace_usage(data_dir, file_limit=early_limit)
-    # 扫描一个含隐藏 draft 条目的兄弟目录不报错，但正式沙箱隐藏规则保持不变。
-    (data_dir.parent / "skill-drafts").mkdir(parents=True, exist_ok=True)
-    exec_one = layout.output_dir(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        agent_id=agent_a,
-        execution_id="execution-1",
-    )
-    exec_two = layout.output_dir(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        agent_id=agent_a,
-        execution_id="execution-2",
-    )
-    agent_b_data = layout.data_dir(
-        tenant_id=tenant_id, user_id=user_id, agent_id=agent_b
-    )
     return {
         "root_shape": "tenant/user/agent/{data,outputs/<execution_id>}",
-        "files": files,
-        "bytes": usage.size_bytes,
-        "file_count": usage.file_count,
-        "scan_repeats": repeats,
-        **_latency_summary(samples),
-        "cpu_seconds": round(cpu_seconds, 6),
-        "peak_rss_bytes": _peak_rss_bytes(),
-        "file_limit_early_exit": {
-            "limit": early_limit,
-            "file_count": early.file_count,
-            "truncated": early.truncated,
-        },
-        "boundaries": {
-            "data_dir_shared_across_executions": (
-                layout.data_dir(
-                    tenant_id=tenant_id, user_id=user_id, agent_id=agent_a
-                )
-                == data_dir
-            ),
-            "output_dir_isolated_per_execution": exec_one != exec_two,
-            "cross_agent_data_distinct": agent_b_data != data_dir,
-            "draft_entries_hidden_from_formal_sandbox": list(
-                WORKSPACE_DRAFT_ENTRIES
-            ),
-            "ttl_seconds": layout.data_ttl_seconds,
-            "ttl_policy_unchanged": True,
-            "credential_visibility": (
-                "平台/模型凭据按执行注入 session env/mounts，不写入共享 data/；策略未改动"
-            ),
-            "credential_isolation_unchanged": True,
-        },
+        **_measure_scans(data_dir, files, repeats),
+        "boundaries": _workspace_boundaries(layout, data_dir, tenant_id, user_id, agent_a),
         "lease": _lease_boundary(database_url),
         "decision": "record_baseline_only_no_policy_change",
         "production_change": "none",

@@ -16,6 +16,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic
 from typing import Any
 
@@ -129,16 +130,12 @@ def decode_cursor(raw: str) -> TextCursor:
         raise AttachmentToolError("COMMON_VALIDATION_ERROR", "cursor is invalid") from exc
 
 
-def _is_plain_text(media_type: str) -> bool:
+def is_plain_text_media_type(media_type: str) -> bool:
     return media_type.startswith("text/") or media_type in {
         "application/json",
         "application/xml",
         "application/yaml",
     }
-
-
-def is_plain_text_media_type(media_type: str) -> bool:
-    return _is_plain_text(media_type)
 
 
 def validate_text_window(offset: int, limit: int) -> None:
@@ -167,7 +164,7 @@ def segment_note(offset: int, limit: int, total: int) -> str:
 
 
 def read_text_segment(
-    path: Any,
+    path: Path,
     offset: int,
     limit: int,
     cursor: TextCursor | None = None,
@@ -429,6 +426,45 @@ def _is_image(row: ResolvedAttachment) -> bool:
     return row.kind == "IMAGE" or row.media_type.startswith("image/")
 
 
+async def load_attachment_bytes(resolve_path: Callable[[], Path], size: int) -> bytes:
+    if size > MAX_READ_BYTES:
+        raise AttachmentToolError(ATTACHMENT_TOO_LARGE, f"附件超过可读取上限（{MAX_READ_BYTES} 字节）")
+    try:
+        return await asyncio.to_thread(lambda: resolve_path().read_bytes())
+    except (OSError, ValueError) as exc:
+        raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容不可读") from exc
+
+
+async def resolve_file_attachment(
+    *, artifact_id: str, media_type: str, filename: str, kind: object, size: int,
+    resolve_path: Callable[[], Path], offset: int, limit: int, cursor: TextCursor | None,
+) -> ResolvedAttachment:
+    """宿主先核对归属。路径解析与文件读取同线程执行，文档在缓存未命中且取得许可后读取。"""
+    file_kind = kind if isinstance(kind, str) else None
+    if not is_plain_text_media_type(media_type):
+        return ResolvedAttachment(
+            artifact_id, media_type, filename, b"", kind=file_kind,
+            load_data=lambda: load_attachment_bytes(resolve_path, size),
+        )
+    if not 1 <= limit <= MAX_TEXT_CHARS or offset < 0:
+        # view_image 与无效窗口只需元数据，由工具层统一返回对应错误。
+        return ResolvedAttachment(artifact_id, media_type, filename, b"", kind=file_kind)
+    display = filename or "(未命名)"
+    if size > MAX_READ_BYTES:
+        raise AttachmentToolError(
+            ATTACHMENT_TOO_LARGE, f"{display}：附件超过可读取上限（{MAX_READ_BYTES} 字节）",
+        )
+    try:
+        data, total, next_cursor = await asyncio.to_thread(
+            lambda: read_text_segment(resolve_path(), offset, limit, cursor)
+        )
+    except (OSError, ValueError) as exc:
+        raise AttachmentToolError(ATTACHMENT_NOT_FOUND, f"{display}：附件内容不可读") from exc
+    return ResolvedAttachment(
+        artifact_id, media_type, filename, data, total_chars=total, next_cursor=next_cursor, kind=file_kind,
+    )
+
+
 def _read_definition(handler: Any) -> ToolDefinition:
     return ToolDefinition(
         name=READ_ATTACHMENT_TOOL,
@@ -505,7 +541,7 @@ class AttachmentReadTools:
                 f"这是图片附件 {row.artifact_id}（{filename}），不能当文本读；"
                 f"如需查看请调用 {VIEW_IMAGE_TOOL}。"
             )
-        if _is_plain_text(row.media_type):
+        if is_plain_text_media_type(row.media_type):
             try:
                 validate_text_window(offset, limit)
             except AttachmentToolError as exc:
@@ -611,7 +647,9 @@ __all__ = [
     "encode_cursor",
     "extract_document",
     "is_plain_text_media_type",
+    "load_attachment_bytes",
     "read_text_segment",
+    "resolve_file_attachment",
     "segment_note",
     "slice_text",
     "validate_text_window",

@@ -41,10 +41,13 @@ from sqlalchemy import DateTime, false, func, literal, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import load_only
 
+from ...infrastructure.audit_writer import RuntimeAuditWriter
 from ...infrastructure.db import SessionFactory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation
-from ...infrastructure.models.runtime import CanonicalEvent, RunRecord
+from ...infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
+from ...metrics import TOOL_CALLS_METRIC, record_outcome
+from ..attachments.output_service import OutputArtifactWriter, OutputScope, register_verified_skill_outputs
 from ..attachments.tool_results import preview_head_tail
 from ..run_events import EventWriter
 from ..runtime_wakeup import arm_runtime_wakeup_on_commit
@@ -89,24 +92,36 @@ def _validate_claim(
         raise ValueError("lease_sec must be a finite positive number")
 
 
+async def _lock_local_run(
+    session: AsyncSession, tenant_id: str, run_id: UUID | None,
+) -> RunRecord | None:
+    # Resolve identity and lock only the Conversation here, then refresh the Run under its own lock.
+    source = (await session.execute(
+        select(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id)
+        .join(Conversation, Conversation.id == RunRecord.conversation_id)
+        .where(
+            RunRecord.id == run_id, RunRecord.tenant_id == tenant_id, RunRecord.is_deleted.is_(False),
+            Conversation.tenant_id == tenant_id, Conversation.is_deleted.is_(False),
+        )
+        .with_for_update(of=Conversation)
+    )).one_or_none()
+    if source is None:
+        return None
+    run, _ = await lock_run_source(
+        session, tenant_id, source, conversation_locked=True, with_continuation=False,
+    )
+    return run
+
+
 async def _lock_run_for_claim(
     session: AsyncSession,
     identity: ExecutionIdentity,
     actor_user_id: UUID,
     now: datetime | None,
 ) -> tuple[RunRecord, datetime]:
-    run = await session.scalar(
-        select(RunRecord).where(
-            RunRecord.id == identity.run_id,
-            RunRecord.tenant_id == identity.tenant_id,
-            RunRecord.is_deleted.is_(False),
-        )
-    )
+    run = await _lock_local_run(session, identity.tenant_id, identity.run_id)
     if run is None:
         raise LocalSkillFenceRejected("Run source missing")
-    run, _ = await lock_run_source(
-        session, identity.tenant_id, run, with_continuation=False
-    )
     instant = now if now is not None else await database_now(session)
     try:
         ensure_execution(run, identity, instant)
@@ -150,6 +165,31 @@ def _new_local_skill_operation(
     )
 
 
+def _validate_existing_claim(
+    existing: ToolOperation, identity: ExecutionIdentity, input_hash: str, instant: datetime,
+) -> None:
+    if (
+        existing.operation_kind != OperationKind.LOCAL_SKILL
+        or existing.input_hash != input_hash
+        or existing.completion_mode != CompletionMode.JOIN
+        or existing.owner_type != "RUN"
+    ):
+        raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+    if (
+        existing.status != OperationStatus.RUNNING
+        or existing.result_event_id is not None
+        or existing.cancel_requested
+        or existing.execution_owner != identity.owner
+        or existing.execution_epoch is None
+        or existing.execution_epoch < 1
+        or existing.execution_lease_until is None
+        or existing.execution_lease_until <= instant
+    ):
+        raise LocalSkillFenceRejected(
+            "existing local Skill operation is not claimable by this execution"
+        )
+
+
 async def claim_local_skill_operation(
     factory: async_sessionmaker[AsyncSession],
     identity: ExecutionIdentity,
@@ -162,11 +202,7 @@ async def claim_local_skill_operation(
     operation_id: UUID | None = None,
     now: datetime | None = None,
 ) -> ToolOperation:
-    """Claim a durable LOCAL_SKILL operation under the active Run lease/epoch.
-
-    Duplicate submission of the same call returns the existing operation only when the
-    kind and frozen request hash match; otherwise the unique call constraint rejects it.
-    """
+    """Claim a local operation or reuse the live one with the same owner and input hash."""
     _validate_claim(identity, source_tool_call_id, input_hash, lease_sec)
     submission = JSON_OBJECT.validate_python(ensure_strict_json(dict(submission_json)))
     async with factory() as session, session.begin():
@@ -180,26 +216,7 @@ async def claim_local_skill_operation(
             )
         )
         if existing is not None:
-            if (
-                existing.operation_kind != OperationKind.LOCAL_SKILL
-                or existing.input_hash != input_hash
-                or existing.completion_mode != CompletionMode.JOIN
-                or existing.owner_type != "RUN"
-            ):
-                raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-            if (
-                existing.status != OperationStatus.RUNNING
-                or existing.result_event_id is not None
-                or existing.cancel_requested
-                or existing.execution_owner != identity.owner
-                or existing.execution_epoch is None
-                or existing.execution_epoch < 1
-                or existing.execution_lease_until is None
-                or existing.execution_lease_until <= instant
-            ):
-                raise LocalSkillFenceRejected(
-                    "existing local Skill operation is not claimable by this execution"
-                )
+            _validate_existing_claim(existing, identity, input_hash, instant)
             session.expunge(existing)
             return existing
         operation = _new_local_skill_operation(
@@ -236,16 +253,9 @@ async def _lock_fenced_operation(
         )
         if run_id is None:
             raise LocalSkillFenceRejected("local Skill operation missing")
-    run = await session.scalar(
-        select(RunRecord).where(
-            RunRecord.id == run_id,
-            RunRecord.tenant_id == owner.tenant_id,
-            RunRecord.is_deleted.is_(False),
-        )
-    )
+    run = await _lock_local_run(session, owner.tenant_id, run_id)
     if run is None:
         raise LocalSkillFenceRejected("Run source missing")
-    run, _ = await lock_run_source(session, owner.tenant_id, run, with_continuation=False)
     operation = await session.scalar(
         select(ToolOperation)
         .where(
@@ -339,11 +349,14 @@ def _payload_artifact_id(payload: Mapping[str, JsonValue]) -> UUID | None:
 
 async def lock_local_output(
     session: AsyncSession, owner: LocalSkillOwner, call_id: str,
-) -> None:
-    _, operation, _ = await _lock_fenced_operation(session, owner, None)
+) -> datetime:
+    run, operation, _ = await _lock_fenced_operation(session, owner, None)
     if (operation.source_tool_call_id != call_id or operation.result_event_id is not None
             or operation.status != OperationStatus.RUNNING):
         raise LocalSkillFenceRejected("local output no longer writable")
+    lease = operation.execution_lease_until
+    assert lease is not None  # _check_owner_fence requires a live lease.
+    return min(lease, run.deadline_at) if run.deadline_at is not None else lease
 
 
 async def verify_local_skill_owner(
@@ -357,85 +370,48 @@ async def verify_local_skill_owner(
         await _lock_fenced_operation(session, owner, now)
 
 
-async def verify_local_skill_commit(
-    factory: SessionFactory,
-    owner: LocalSkillOwner,
-) -> str:
-    """Re-read the committed completion fact in a fresh transaction.
-
-    Returns ``COMMITTED`` only when the operation points at a matching canonical
-    completion event (or the deterministic completion event exists); ``NOT_COMMITTED``
-    only after locking the operation row and confirming both pointers are absent;
-    all uncertain outcomes return ``UNKNOWN`` so callers preserve artifacts.
-    """
+async def verify_local_skill_commit(factory: SessionFactory, owner: LocalSkillOwner) -> str:
+    """Only a locked operation with both completion pointers absent permits compensation."""
     try:
         async with factory() as session, session.begin():
-            source = await session.scalar(
-                select(ToolOperation).where(
-                    ToolOperation.id == owner.operation_id,
-                    ToolOperation.tenant_id == owner.tenant_id,
-                    ToolOperation.is_deleted.is_(False),
-                )
+            scope = (
+                ToolOperation.id == owner.operation_id,
+                ToolOperation.tenant_id == owner.tenant_id,
+                ToolOperation.operation_kind == OperationKind.LOCAL_SKILL,
+                ToolOperation.is_deleted.is_(False),
             )
-            if (
-                source is None
-                or source.operation_kind != OperationKind.LOCAL_SKILL
-                or source.run_id is None
-            ):
+            source = (await session.execute(
+                select(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id)
+                .join(ToolOperation, ToolOperation.run_id == RunRecord.id)
+                .where(*scope, RunRecord.tenant_id == owner.tenant_id, RunRecord.is_deleted.is_(False))
+            )).one_or_none()
+            if source is None or (owner.run_id is not None and owner.run_id != source.id):
                 return "UNKNOWN"
-            run = await session.scalar(
-                select(RunRecord).where(
-                    RunRecord.id == source.run_id,
-                    RunRecord.tenant_id == owner.tenant_id,
-                    RunRecord.is_deleted.is_(False),
-                )
-            )
-            if run is None:
+            run, _ = await lock_run_source(session, owner.tenant_id, source, with_continuation=False)
+            operation = (await session.execute(
+                select(ToolOperation.result_event_id, ToolOperation.source_tool_call_id)
+                .where(*scope, ToolOperation.run_id == run.id).with_for_update()
+            )).one_or_none()
+            if operation is None:
                 return "UNKNOWN"
-            run, _ = await lock_run_source(session, owner.tenant_id, run)
-            operation = await session.scalar(
-                select(ToolOperation)
-                .where(
-                    ToolOperation.id == owner.operation_id,
-                    ToolOperation.tenant_id == owner.tenant_id,
-                    ToolOperation.is_deleted.is_(False),
-                )
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if operation is None or operation.run_id != run.id:
-                return "UNKNOWN"
-
-            async def _event_matches(event: CanonicalEvent | None) -> bool:
-                if event is None:
-                    return False
-                payload = event.payload_json if isinstance(event.payload_json, Mapping) else {}
-                return payload.get("tool_call_id") == operation.source_tool_call_id
-
-            if operation.result_event_id is not None:
-                event = await session.scalar(
-                    select(CanonicalEvent).where(
-                        CanonicalEvent.id == operation.result_event_id,
-                        CanonicalEvent.tenant_id == owner.tenant_id,
-                        CanonicalEvent.run_id == run.id,
-                        CanonicalEvent.event_type == RESULT_EVENT_TYPE,
-                        CanonicalEvent.is_deleted.is_(False),
-                    )
-                )
-                return "COMMITTED" if await _event_matches(event) else "UNKNOWN"
-            event = await session.scalar(
-                select(CanonicalEvent).where(
-                    CanonicalEvent.source_event_id == _result_source_id(operation.id),
+            pointer = operation.result_event_id
+            event = (await session.execute(
+                select(CanonicalEvent.payload_json["tool_call_id"].astext).where(
+                    CanonicalEvent.id == pointer if pointer is not None
+                    else CanonicalEvent.source_event_id == _result_source_id(owner.operation_id),
                     CanonicalEvent.tenant_id == owner.tenant_id,
                     CanonicalEvent.run_id == run.id,
                     CanonicalEvent.event_type == RESULT_EVENT_TYPE,
                     CanonicalEvent.is_deleted.is_(False),
                 )
-            )
-            if event is not None:
-                return "COMMITTED" if await _event_matches(event) else "UNKNOWN"
-            return "NOT_COMMITTED"
+            )).one_or_none()
+            if event is None:
+                return "NOT_COMMITTED" if pointer is None else "UNKNOWN"
+            return "COMMITTED" if event[0] == operation.source_tool_call_id else "UNKNOWN"
     except Exception:  # noqa: BLE001 - uncertain commit must preserve artifacts
+        logger.exception(
+            "local_skill_commit_verification_failed", extra={"operation_id": str(owner.operation_id)},
+        )
         return "UNKNOWN"
 
 
@@ -455,6 +431,24 @@ async def persist_local_skill_trust(
         submission["trust"] = JSON_OBJECT.validate_python(dict(trust_facts))
         operation.submission_json = submission
         operation.update_time = instant
+
+
+async def _append_local_result(
+    session: AsyncSession, run: RunRecord, operation: ToolOperation, payload: dict[str, JsonValue],
+) -> UUID:
+    event_id = uuid4()
+    await EventWriter(session).append(
+        tenant_id=run.tenant_id,
+        conversation_id=run.conversation_id,
+        run_id=run.id,
+        event_type=RESULT_EVENT_TYPE,
+        stream_type=RESULT_STREAM_TYPE,
+        payload=payload,
+        artifact_id=_payload_artifact_id(payload),
+        source_event_id=_result_source_id(operation.id),
+        event_id=event_id,
+    )
+    return event_id
 
 
 async def commit_local_skill_result(
@@ -479,18 +473,7 @@ async def commit_local_skill_result(
             return operation.result_event_id
         if operation.status != OperationStatus.RUNNING:
             raise LocalSkillFenceRejected("operation is not running")
-        event_id = uuid4()
-        await EventWriter(session).append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            event_type=RESULT_EVENT_TYPE,
-            stream_type=RESULT_STREAM_TYPE,
-            payload=payload,
-            artifact_id=_payload_artifact_id(payload),
-            source_event_id=_result_source_id(operation.id),
-            event_id=event_id,
-        )
+        event_id = await _append_local_result(session, run, operation, payload)
         # Keep final trust and completion in one UPDATE after event allocation has flushed.
         if trust_facts is not None:
             submission = dict(operation.submission_json)
@@ -498,8 +481,7 @@ async def commit_local_skill_result(
             operation.submission_json = submission
         operation.result_event_id = event_id
         operation.status = OperationStatus.COMPLETED
-        operation.completed_at = instant
-        operation.update_time = instant
+        operation.completed_at = operation.update_time = instant
         if completed.status == "OK":
             skill_key = operation.submission_json.get("skill_key")
             if isinstance(skill_key, str) and skill_key.strip():
@@ -510,6 +492,17 @@ async def commit_local_skill_result(
     return event_id
 
 
+def _audit_started_at(raw: object, instant: datetime) -> datetime:
+    try:
+        started_at = datetime.fromisoformat(str(raw))
+        if started_at.tzinfo is None:
+            raise ValueError("missing timezone")
+        return started_at
+    except ValueError:
+        logger.warning("local_skill_invalid_audit_timestamp")
+        return instant
+
+
 async def _record_deferred_audit(
     session: AsyncSession,
     run: RunRecord,
@@ -517,32 +510,20 @@ async def _record_deferred_audit(
     completed: ToolCompletedEvent,
     instant: datetime,
 ) -> None:
-    """Write the final tool audit/metric for a deferred local Skill call once."""
     raw = operation.submission_json.get("audit")
     if not isinstance(raw, Mapping):
         return
-    from ...infrastructure.audit_writer import RuntimeAuditWriter
-    from ...metrics import TOOL_CALLS_METRIC, record_outcome
-
-    # The writer atomically replaces PENDING_REVIEW and deduplicates final rows.
     audit = raw.get("adjudication")
     adjudication = audit if isinstance(audit, Mapping) else None
-    started_raw = raw.get("started_at")
-    try:
-        started_at = datetime.fromisoformat(str(started_raw))
-    except (TypeError, ValueError):
-        started_at = instant
+    started_at = _audit_started_at(raw.get("started_at"), instant)
     tool_name = str(raw.get("tool_name") or completed.tool_name)
     tool_kind = str(raw.get("tool_kind") or "SKILL")
     preview = raw.get("args_preview_json")
     outcome = completed.outcome
     status = "OK" if completed.status == "OK" else "ERROR"
     writer = RuntimeAuditWriter(
-        tenant_id=run.tenant_id,
-        run_id=run.id,
-        task_id=None,
-        conversation_id=run.conversation_id,
-        user_id=run.user_id,
+        tenant_id=run.tenant_id, run_id=run.id, task_id=None,
+        conversation_id=run.conversation_id, user_id=run.user_id,
     )
     await writer.record_tool_call(
         tool_call_id=completed.tool_call_id,
@@ -581,8 +562,8 @@ class LocalSkillProbe:
 async def renew_local_skills_batch(
     factory: SessionFactory,
     requests: Sequence[tuple[LocalSkillOwner, float]],
-) -> dict[tuple[str, UUID, str, int], bool]:
-    """Renew active LOCAL_SKILL leases in one ordered statement using PG time."""
+) -> dict[tuple[str, UUID, str, int], bool | None]:
+    """None means a matching row was locked. Only a confirmed renewal extends ownership."""
     if not requests:
         return {}
     payload = json.dumps(
@@ -601,15 +582,10 @@ async def renew_local_skills_batch(
         rows = (
             await session.execute(_RENEW_LOCAL_SKILLS_SQL, {"payload": payload})
         ).all()
-    results = {
-        (owner.tenant_id, owner.operation_id, owner.owner, owner.epoch): False
-        for owner, _ in requests
+    return {
+        (row.tenant_id, row.operation_id, row.owner, int(row.epoch)): row.renewed
+        for row in rows
     }
-    for row in rows:
-        key = (row.tenant_id, row.operation_id, row.owner, int(row.epoch))
-        if key in results:
-            results[key] = bool(row.renewed)
-    return results
 
 
 _RENEW_LOCAL_SKILLS_SQL = text(
@@ -624,7 +600,7 @@ _RENEW_LOCAL_SKILLS_SQL = text(
     ), locked AS MATERIALIZED (
         SELECT o.id, o.tenant_id, o.status AS operation_status,
                o.execution_owner, o.execution_epoch,
-               o.execution_lease_until, r.status AS run_status,
+               o.execution_lease_until, o.cancel_requested, r.status AS run_status,
                r.cancel_requested AS run_cancel_requested, r.deadline_at,
                req.owner AS expected_owner, req.epoch AS expected_epoch, req.lease_sec
         FROM requested req
@@ -638,7 +614,7 @@ _RENEW_LOCAL_SKILLS_SQL = text(
           AND o.execution_owner = req.owner
           AND o.execution_epoch = req.epoch
         ORDER BY o.tenant_id, o.id
-        FOR UPDATE OF o
+        FOR UPDATE OF o SKIP LOCKED
     ), renewed AS (
         UPDATE runtime.tool_operation o
         SET execution_lease_until = clock_timestamp() + make_interval(secs => l.lease_sec),
@@ -649,15 +625,25 @@ _RENEW_LOCAL_SKILLS_SQL = text(
           AND l.execution_lease_until > clock_timestamp()
           AND (l.deadline_at IS NULL OR l.deadline_at > clock_timestamp())
           AND l.run_status IN ('RUNNING', 'WAITING_TOOL')
-          AND l.run_cancel_requested = false
+          AND l.run_cancel_requested = false AND l.cancel_requested = false
         RETURNING o.id, o.tenant_id
     )
-    SELECT l.tenant_id AS tenant_id, l.id AS operation_id,
-           l.expected_owner AS owner, l.expected_epoch AS epoch,
-           (rn.id IS NOT NULL OR l.operation_status = 'COMPLETED') AS renewed
-    FROM locked l
+    SELECT req.tenant_id, req.operation_id, req.owner, req.epoch,
+           CASE
+               WHEN l.id IS NOT NULL THEN rn.id IS NOT NULL OR l.operation_status = 'COMPLETED'
+               WHEN EXISTS (
+                   SELECT 1 FROM runtime.tool_operation o
+                   WHERE o.tenant_id = req.tenant_id AND o.id = req.operation_id
+                     AND o.operation_kind = 'LOCAL_SKILL' AND o.is_deleted = false
+                     AND o.execution_owner = req.owner AND o.execution_epoch = req.epoch
+                     AND o.status IN ('RUNNING', 'COMPLETED')
+               ) THEN NULL
+               ELSE false
+           END AS renewed
+    FROM requested req
+    LEFT JOIN locked l ON l.tenant_id = req.tenant_id AND l.id = req.operation_id
+        AND l.expected_owner = req.owner AND l.expected_epoch = req.epoch
     LEFT JOIN renewed rn ON rn.id = l.id AND rn.tenant_id = l.tenant_id
-    ORDER BY l.tenant_id, l.id
     """
 )
 
@@ -777,81 +763,64 @@ def interrupted_result(call_id: str, tool_name: str) -> ToolCompletedEvent:
     )
 
 
-async def record_local_skill_aborted(
-    factory: SessionFactory,
-    owner: LocalSkillOwner,
-) -> None:
-    """Record audit/metric for a deferred call that ended without committing a result."""
+def _interruption(operation: ToolOperation) -> ToolCompletedEvent:
+    name = operation.submission_json.get("tool_name")
+    return interrupted_result(
+        operation.source_tool_call_id, name if isinstance(name, str) and name else "execute",
+    )
+
+
+async def record_local_skill_aborted(factory: SessionFactory, owner: LocalSkillOwner) -> None:
+    """Record an interrupted call only if its canonical completion has not been written."""
     async with factory() as session, session.begin():
-        operation = await session.scalar(
-            select(ToolOperation).where(
-                ToolOperation.id == owner.operation_id,
-                ToolOperation.tenant_id == owner.tenant_id,
-                ToolOperation.is_deleted.is_(False),
+        row = (await session.execute(
+            select(RunRecord, ToolOperation, func.statement_timestamp())
+            .join(ToolOperation, ToolOperation.run_id == RunRecord.id)
+            .where(
+                RunRecord.tenant_id == owner.tenant_id, RunRecord.is_deleted.is_(False),
+                ToolOperation.id == owner.operation_id, ToolOperation.tenant_id == owner.tenant_id,
+                ToolOperation.operation_kind == OperationKind.LOCAL_SKILL,
+                ToolOperation.result_event_id.is_(None), ToolOperation.is_deleted.is_(False),
             )
-        )
-        if operation is None:
-            return
-        run = await session.scalar(
-            select(RunRecord).where(
-                RunRecord.id == operation.run_id,
-                RunRecord.tenant_id == operation.tenant_id,
-                RunRecord.is_deleted.is_(False),
-            )
-        )
-        if run is None:
-            return
-        instant = await database_now(session)
-        tool_name = operation.submission_json.get("tool_name")
-        completed = interrupted_result(
-            operation.source_tool_call_id,
-            tool_name if isinstance(tool_name, str) and tool_name else "execute",
-        )
-        await _record_deferred_audit(session, run, operation, completed, instant)
+        )).one_or_none()
+        if row is not None:
+            run, operation, instant = row
+            await _record_deferred_audit(session, run, operation, _interruption(operation), instant)
+
+
+def _can_recover(run: RunRecord, operation: ToolOperation, instant: datetime) -> bool:
+    return (
+        run.status == RunStatus.WAITING_TOOL
+        and not run.cancel_requested
+        and not operation.cancel_requested
+        and (run.deadline_at is None or run.deadline_at > instant)
+    )
+
+
+def _output_scope(run: RunRecord) -> OutputScope:
+    return OutputScope(
+        run.tenant_id, run.id, run.conversation_id, agent_id=run.agent_id, user_id=run.user_id,
+    )
 
 
 async def _revalidate_recovered_trust(
-    factory: SessionFactory,
-    candidate: ToolOperation,
-    now: datetime | None,
+    factory: SessionFactory, candidate: ToolOperation, now: datetime | None,
+    scope: OutputScope, trust: Mapping[str, object],
 ) -> None:
-    """Recovery path: re-verify persisted skill output trust before treating result as final."""
-    trust = (candidate.submission_json or {}).get("trust")
-    if not isinstance(trust, Mapping) or not trust.get("outputs"):
-        return
-    from ..attachments.output_service import (
-        OutputArtifactWriter,
-        OutputScope,
-        register_verified_skill_outputs,
-    )
-
-    async with factory() as session:
-        run = await session.get(RunRecord, candidate.run_id)
-        if run is None:
-            return
-        tenant_id, conversation_id = run.tenant_id, run.conversation_id
-        user_id, agent_id = run.user_id, run.agent_id
     settings = process_settings()
     workspace = workspace_layout_from_settings(settings).workspace_dir(
-        tenant_id=tenant_id, user_id=str(user_id), agent_id=str(agent_id)
+        tenant_id=scope.tenant_id, user_id=str(scope.user_id), agent_id=str(scope.agent_id)
     )
     writer = OutputArtifactWriter(
-        artifact_root=settings.artifact_root,
-        session_factory=lambda: factory,
-        scope=OutputScope(
-            tenant_id,
-            candidate.run_id,
-            conversation_id,
-            agent_id=agent_id,
-            user_id=user_id,
-        ),
+        artifact_root=settings.artifact_root, session_factory=lambda: factory, scope=scope,
     )
-    async def guard(session: AsyncSession) -> None:
+
+    async def guard(session: AsyncSession) -> datetime | None:
         locked, operation, instant = await _lock_recovery(session, candidate, now)
-        if (locked is None or operation is None or locked.status != RunStatus.WAITING_TOOL
-                or locked.cancel_requested or operation.cancel_requested
-                or (locked.deadline_at is not None and locked.deadline_at <= instant)):
+        if (locked is None or operation is None or not _can_recover(locked, operation, instant)
+                or _output_scope(locked) != scope):
             raise LocalSkillFenceRejected("recovery ownership lost")
+        return locked.deadline_at
 
     try:
         entries = await register_verified_skill_outputs(
@@ -912,12 +881,7 @@ async def recover_expired_local_skills(
 async def _lock_recovery(
     session: AsyncSession, candidate: ToolOperation, now: datetime | None,
 ) -> tuple[RunRecord | None, ToolOperation | None, datetime]:
-    run = await session.scalar(select(RunRecord).where(
-        RunRecord.id == candidate.run_id, RunRecord.tenant_id == candidate.tenant_id,
-        RunRecord.is_deleted.is_(False),
-    ))
-    if run is not None:
-        run, _ = await lock_run_source(session, candidate.tenant_id, run)
+    run = await _lock_local_run(session, candidate.tenant_id, candidate.run_id)
     operation = await session.scalar(select(ToolOperation).where(
         ToolOperation.id == candidate.id, ToolOperation.tenant_id == candidate.tenant_id,
         ToolOperation.run_id == candidate.run_id,
@@ -948,13 +912,7 @@ async def _recover_expired_one(
             operation.error_code = "LOCAL_SKILL_RUN_MISSING"
             operation.completed_at = operation.update_time = instant
             return 1
-        waiting = (
-            run.status == RunStatus.WAITING_TOOL
-            and not run.cancel_requested
-            and not operation.cancel_requested
-            and (run.deadline_at is None or run.deadline_at > instant)
-        )
-        if not waiting:
+        if not _can_recover(run, operation, instant):
             operation.status = (
                 OperationStatus.CANCELLED
                 if operation.cancel_requested or run.cancel_requested
@@ -963,25 +921,18 @@ async def _recover_expired_one(
             operation.completed_at = operation.update_time = instant
             await session.flush()
             if operation.result_event_id is None:
-                tool_name = operation.submission_json.get("tool_name")
-                completed = interrupted_result(
-                    operation.source_tool_call_id,
-                    tool_name if isinstance(tool_name, str) and tool_name else "execute",
-                )
-                await _record_deferred_audit(session, run, operation, completed, instant)
+                await _record_deferred_audit(session, run, operation, _interruption(operation), instant)
             return 1
         trust = operation.submission_json.get("trust")
         if not isinstance(trust, Mapping) or not trust.get("outputs"):
             return await _recover_waiting_result(session, run, operation, instant)
         if operation.result_event_id and not await _has_result(session, run, operation):
-            return await _recover_waiting_result(session, run, operation, instant)
-        session.expunge(operation)
-    await _revalidate_recovered_trust(factory, operation, now)
+            return await _recover_interrupted(session, run, operation, instant)
+        scope = _output_scope(run)
+    await _revalidate_recovered_trust(factory, candidate, now, scope, trust)
     async with factory() as session, session.begin():
         run, operation, instant = await _lock_recovery(session, candidate, now)
-        if (run is None or operation is None or run.status != RunStatus.WAITING_TOOL
-                or run.cancel_requested or operation.cancel_requested
-                or (run.deadline_at is not None and run.deadline_at <= instant)):
+        if run is None or operation is None or not _can_recover(run, operation, instant):
             return 0
         return await _recover_waiting_result(session, run, operation, instant)
 
@@ -1007,25 +958,16 @@ async def _recover_waiting_result(
         await session.flush()
         arm_runtime_wakeup_on_commit(session, "continuation")
         return 1
-    tool_name = operation.submission_json.get("tool_name")
-    completed = interrupted_result(
-        operation.source_tool_call_id,
-        tool_name if isinstance(tool_name, str) and tool_name else "execute",
+    return await _recover_interrupted(session, run, operation, instant)
+
+
+async def _recover_interrupted(
+    session: AsyncSession, run: RunRecord, operation: ToolOperation, instant: datetime,
+) -> int:
+    completed = _interruption(operation)
+    operation.result_event_id = await _append_local_result(
+        session, run, operation, local_skill_result_payload(completed),
     )
-    payload = local_skill_result_payload(completed)
-    event_id = uuid4()
-    await EventWriter(session).append(
-        tenant_id=run.tenant_id,
-        conversation_id=run.conversation_id,
-        run_id=run.id,
-        event_type=RESULT_EVENT_TYPE,
-        stream_type=RESULT_STREAM_TYPE,
-        payload=payload,
-        artifact_id=_payload_artifact_id(payload),
-        source_event_id=_result_source_id(operation.id),
-        event_id=event_id,
-    )
-    operation.result_event_id = event_id
     operation.status = OperationStatus.COMPLETED
     operation.completed_at = operation.update_time = instant
     await session.flush()

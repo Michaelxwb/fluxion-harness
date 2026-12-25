@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -14,6 +15,7 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.model import ModelRole, ModelToolCall
 from muad_agent_core.tools import ToolCall
+from muad_agent_worker.application.agentic import snapshot
 from muad_agent_worker.application.agentic.errors import AgenticError
 from muad_agent_worker.application.agentic.output_tools import ListOutputsTool
 from muad_agent_worker.application.agentic.run import AgenticDependencies
@@ -33,6 +35,7 @@ from muad_agent_worker.application.agentic.tools import (
 from muad_agent_worker.application.agentic.turn_result import ResultRecorder
 from muad_agent_worker.application.delivery_routes import upsert_delivery_route
 from muad_agent_worker.application.terminal_tasks import TerminalChange, write_terminal
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import (
     TaskDelivery,
     TaskExecution,
@@ -269,6 +272,9 @@ async def test_scheduled_platform_tools_use_the_schedule_timezone(tenant: Tenant
 
     recorded = registry.registry.get("record_result")
     assert recorded.handler is not None
+    assert "no_change" not in recorded.description
+    status = recorded.input_schema["properties"]["status"]["description"]
+    assert "suppresses the text message" in status and "still delivers attachments" in status
     assert json.loads((await recorded.handler(
         {"status": "no_change"},
         call=ToolCall(call_id="call-2", name="record_result"),
@@ -512,10 +518,47 @@ def _agentic_harness(tenant: TenantContext, http: httpx.AsyncClient) -> _Agentic
     )
     return _AgenticHarness(
         tenant=tenant,
-        executor=AgenticTaskExecutor(deps=deps, skill_runner=lambda task, suspension, egress: None),
+        executor=AgenticTaskExecutor(deps=deps, skill_runner=lambda frozen, suspension, egress: None),
         factory=factory,
         http=http,
     )
+
+
+async def test_execution_reads_one_snapshot_and_one_narrow_scheduled_turn(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = await _scheduled_task(tenant, await _seed_schedule(tenant))
+    parse = Mock(wraps=snapshot.load_schedule_snapshot)
+    monkeypatch.setattr(snapshot, "load_schedule_snapshot", parse)
+    queries: list[str] = []
+
+    def capture(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        if sql.startswith("SELECT") and "FROM task.task_schedule" in sql:
+            queries.append(sql)
+
+    engine = get_engine().sync_engine
+    async with httpx.AsyncClient() as http:
+        harness = _agentic_harness(tenant, http)
+        harness.factory.script = [text_reply("正常")]
+        sa.event.listen(engine, "before_cursor_execute", capture)
+        try:
+            await harness.executor.execute(task)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", capture)
+    parse.assert_called_once()
+    [query] = queries
+    columns = query.split("FROM", 1)[0]
+    assert "task_schedule_revision.timezone" in columns
+    assert "preflight_json" not in columns and "payload_json" not in columns
+    assert "fire_lease_owner" not in columns
+
+
+async def test_turn_rejects_a_revision_from_another_schedule(tenant: TenantContext) -> None:
+    task = await _scheduled_task(tenant, await _seed_schedule(tenant))
+    task.schedule_revision_id = (await _seed_schedule(tenant)).revision.id
+    with pytest.raises(AgenticError) as caught:
+        await load_scheduled_turn(tenant.session_factory, load_frozen_execution(task), None)
+    assert caught.value.code == "SCHEDULE_REVISION_MISSING"
 
 
 async def _seed_artifact(
@@ -748,7 +791,7 @@ async def test_archived_session_fails_through_the_execution_funnel(
             mcp_http=http,
             session_context=_MissingReader(),  # type: ignore[arg-type]
         )
-        executor = AgenticTaskExecutor(deps=deps, skill_runner=lambda task, suspension, egress: None)
+        executor = AgenticTaskExecutor(deps=deps, skill_runner=lambda frozen, suspension, egress: None)
         with pytest.raises(TaskExecutionError) as caught:
             await executor.execute(task)
     finally:

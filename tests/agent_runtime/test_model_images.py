@@ -5,20 +5,31 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import threading
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 from muad_agent_core.failures import failure_hint
-from muad_agent_core.model import ImagePart, ModelMessage, ModelRequest, ModelRole, OpenAICompatibleProvider
-from muad_agent_runtime.application.attachments.image_preprocessor import allocate, checked_source, regions
+from muad_agent_core.model import (
+    ImagePart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelRole,
+    OpenAICompatibleProvider,
+)
+from muad_agent_core.model.image_preprocessor import ImageError, allocate, checked_source, regions
+from muad_agent_core.model.model_images import Destination, conservative_input_estimate, prepare_images
 from muad_agent_runtime.application.attachments.inbound import PersistedAttachment, build_current_content
-from muad_agent_runtime.application.attachments.model_images import Destination, ImageProvider, prepare_images
 from muad_agent_runtime.application.context_settings import PoolExecutionPolicy
-from muad_agent_runtime.application.executor import conservative_input_estimate, reserved_tokens_for
+from muad_agent_runtime.application.executor import PooledModelProvider, _image_provider, reserved_tokens_for
+from muad_agent_runtime.metrics import record_model_images
 from muad_api import AppError, metrics
 from muad_common import SharedSettings
 from muad_common.model_images import ImagePolicy, ModelImages
@@ -42,8 +53,8 @@ def _request(*images: ImagePart) -> ModelRequest:
 
 def _prepare(part: ImagePart, **options: object) -> list[ImagePart]:
     req = _request(part)
-    dest = Destination(req.model_id, "https://example.invalid", False)
-    result = prepare_images(req, dest, ImagePolicy.model_validate(options), [part])
+    dest = Destination(req.model_id, "https://example.invalid", False, record_model_images)
+    result = prepare_images(req, dest, ImagePolicy.model_validate(options), [part]).request
     assert req == _request(part)
     return [i for i in result.messages[0].content if isinstance(i, ImagePart)]
 
@@ -131,7 +142,7 @@ def test_fair_budget_and_tile_scaling() -> None:
     ],
 )
 def test_rejection_is_actionable(options: dict[str, object], code: str) -> None:
-    with pytest.raises(AppError) as exc:
+    with pytest.raises(ImageError) as exc:
         _prepare(_part(20, 20), **options)
     assert exc.value.code == code
     for locale in ("zh-CN", "en-US"):
@@ -139,7 +150,7 @@ def test_rejection_is_actionable(options: dict[str, object], code: str) -> None:
 
 
 def test_invalid_image_does_not_disclose_data() -> None:
-    with pytest.raises(AppError) as exc:
+    with pytest.raises(ImageError) as exc:
         _prepare(ImagePart("image/png", "not-a-valid-image"))
     assert exc.value.code == "MODEL_IMAGE_INVALID"
     assert "not-a-valid-image" not in str(exc.value)
@@ -151,10 +162,10 @@ def test_whole_request_includes_text_and_base64() -> None:
     request = _request(part)
     limit = dest.size(request) - 500
     policy = ImagePolicy.model_validate({"request_bytes": limit})
-    changed = prepare_images(request, dest, policy, [part])
+    changed = prepare_images(request, dest, policy, [part]).request
     assert dest.size(changed) <= limit
     assert request == _request(part)
-    with pytest.raises(AppError):
+    with pytest.raises(ImageError):
         prepare_images(replace(request, params={"test": "x" * limit}), dest, policy, [part])
 
 
@@ -181,7 +192,7 @@ async def test_images_on_real_http(stream: bool) -> None:
     part = _part(100, 8688)
     request = _request(part)
     inner = OpenAICompatibleProvider(base_url=url, model=request.model_id, api_key=None)
-    provider = ImageProvider(inner, conservative_input_estimate, request.model_id, url)
+    provider = _image_provider(inner, request.model_id, url)
     deltas: list[str] = []
 
     async def collect(text: str) -> None:
@@ -198,11 +209,53 @@ async def test_images_on_real_http(stream: bool) -> None:
             await inner.aclose()
     assert len(received) == 1
     destination = Destination(request.model_id, url, stream)
-    prepared = prepare_images(request, destination, ImagePolicy.model_validate({}), [part])
+    prepared = prepare_images(request, destination, ImagePolicy.model_validate({}), [part]).request
     assert destination.size(prepared) == len(received[0])
     content = json.loads(received[0])["messages"][0]["content"]
     assert sum(p["type"] == "image_url" for p in content) == 5
     assert request == _request(part)
+
+
+@pytest.mark.parametrize("official", [False, True])
+async def test_selected_endpoint_budget_reuses_reservation_and_sizes_off_loop(
+    monkeypatch: pytest.MonkeyPatch, official: bool,
+) -> None:
+    request = replace(_request(_part(500, 400)), max_tokens=100)
+    configured = Destination(request.model_id, "https://proxy.invalid/v1", False)
+    actual = replace(configured, base_url="https://api.openai.com/v1/" if official else "https://b.invalid")
+    limit = configured.size(request)
+    monkeypatch.setenv("MODEL_IMAGES", json.dumps({"defaults": {"request_bytes": limit}}))
+    original_size = Destination.size
+    owner = threading.get_ident()
+    checks: list[str] = []
+
+    def size(destination: Destination, item: ModelRequest) -> int:
+        assert threading.get_ident() != owner
+        checks.append(destination.base_url)
+        return original_size(destination, item)
+
+    monkeypatch.setattr(Destination, "size", size)
+    inner, capacity = AsyncMock(), AsyncMock()
+    inner.complete.return_value = ModelResponse("ok", "stop")
+    pool = PooledModelProvider(
+        scope=Mock(tenant_id="test", policy=PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)),
+        allocator=AsyncMock(), capacity=capacity, credentials=AsyncMock(),
+        provider_factory=lambda _: inner, model=request.model_id,
+    )
+    allocation = Mock(
+        lease_until=datetime.now(UTC) + timedelta(minutes=1), lease_epoch=1, lease_owner="test", reused=False,
+    )
+    select = AsyncMock(return_value=Mock(allocation=allocation, credential=Mock(base_url=actual.base_url)))
+    monkeypatch.setattr(pool, "_select_and_reserve", select)
+    await _image_provider(pool, request.model_id, configured.base_url).complete(request)
+    select.assert_awaited_once()
+    inner.complete.assert_awaited_once()
+    sent = inner.complete.await_args.args[0]
+    assert original_size(actual, sent) <= limit
+    assert (sent.messages != request.messages) == official
+    assert (actual.base_url in checks) == official
+    capacity.settle.assert_awaited_once()
+    capacity.release_unsent.assert_not_awaited()
 
 
 def test_inline_limit_keeps_extra_images_as_references(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,7 +275,7 @@ def test_deepseek_many_images_use_lower_limit() -> None:
     request = _request(*parts)
     dest = Destination("deepseek-flash", "https://example.invalid", False)
     policy = ImagePolicy.model_validate({"long_side": 6000, "max_blocks": 15})
-    result = prepare_images(request, dest, policy, parts)
+    result = prepare_images(request, dest, policy, parts).request
     sizes = [_size(p) for p in result.messages[0].content if isinstance(p, ImagePart)]
     assert sizes == [(4096, 16)] * 15
 
@@ -237,24 +290,22 @@ async def test_model_override_limits_history_and_current_and_reserves_tokens(
     first = _request(part)
     req = replace(first, messages=first.messages * 2, max_tokens=50)
     url = "https://example.invalid"
-    inner = OpenAICompatibleProvider(base_url=url, model=req.model_id, api_key=None)
-    provider = ImageProvider(inner, conservative_input_estimate, req.model_id, url)
-    try:
-        prepared = await provider._prepare(req, True)
-        counts = [sum(isinstance(p, ImagePart) for p in msg.content) for msg in prepared.messages]
-        assert counts == [2, 1]
-        pool = PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)
-        assert reserved_tokens_for(prepared, policy=pool) == conservative_input_estimate(prepared) + 1500 + 50
-        monkeypatch.setenv("MODEL_IMAGES", '{"defaults":{"context_tokens":100}}')
-        with pytest.raises(AppError, match="MODEL_IMAGE_LIMIT"):
-            await provider.complete(req)
-        monkeypatch.setenv("MODEL_IMAGES", '{"defaults":{"enabled":false}}')
-        with pytest.raises(AppError, match="MODEL_IMAGE_UNSUPPORTED"):
-            await provider.complete(req)
-        text = _request()
-        assert await provider._prepare(text, True) is text
-    finally:
-        await inner.aclose()
+    inner = AsyncMock()
+    inner.complete.return_value = ModelResponse("ok", "stop")
+    provider = _image_provider(inner, req.model_id, url)
+    await provider.complete(req)
+    prepared = inner.complete.await_args.args[0]
+    counts = [sum(isinstance(p, ImagePart) for p in msg.content) for msg in prepared.messages]
+    assert counts == [2, 1]
+    pool = PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)
+    assert reserved_tokens_for(prepared, policy=pool) == conservative_input_estimate(prepared) + 1500 + 50
+    monkeypatch.setenv("MODEL_IMAGES", '{"defaults":{"context_tokens":100}}')
+    with pytest.raises(AppError, match="MODEL_IMAGE_LIMIT"):
+        await provider.complete(req)
+    monkeypatch.setenv("MODEL_IMAGES", '{"defaults":{"enabled":false}}')
+    with pytest.raises(AppError, match="MODEL_IMAGE_UNSUPPORTED"):
+        await provider.complete(req)
+    inner.complete.assert_awaited_once()
 
 
 def test_runtime_configmap_injects_image_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,10 +330,10 @@ async def test_image_metrics_report_only_fixed_outcomes(monkeypatch: pytest.Monk
     _prepare(_part(32, 5000))
     url = "https://example.invalid"
     inner = OpenAICompatibleProvider(base_url=url, model="deepseek-flash", api_key=None)
-    provider = ImageProvider(inner, conservative_input_estimate, "deepseek-flash", url)
+    provider = _image_provider(inner, "deepseek-flash", url)
     try:
         with pytest.raises(AppError, match="MODEL_IMAGE_INVALID"):
-            await provider._prepare(_request(ImagePart("image/png", "invalid", "artifact")), False)
+            await provider.complete(_request(ImagePart("image/png", "invalid", "artifact")))
     finally:
         await inner.aclose()
     samples = {line for line in registry.render().splitlines() if line.startswith("model_images_total")}

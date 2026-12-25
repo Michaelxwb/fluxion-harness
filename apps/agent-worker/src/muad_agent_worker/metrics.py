@@ -19,6 +19,7 @@ from typing import Final, Literal
 
 from fastapi import FastAPI
 from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
+from muad_agent_core.model.model_images import ModelImageOutcome
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 from muad_logging import get_logger
 
@@ -260,6 +261,7 @@ _loop_ticks: dict[str, float] = {}
 
 # 目录：(指标名, 类型, label 名, help)。安装时声明，使 `/metrics` 无流量时也暴露完整目录。
 CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
+    ("model_images_total", COUNTER, ("outcome",), "Model image processing by outcome"),
     ("runtime_result_dispatch_total", COUNTER, ("status",), "Durable result dispatch outcomes"),
     ("task_hint_degraded_total", COUNTER, ("status",), "Redis task hint degradations"),
     (TASKS_METRIC, COUNTER, ("type", "status"), "Task executions by task type and terminal status"),
@@ -547,6 +549,10 @@ def increment(name: str, amount: int = 1) -> None:
 
 def value(name: str) -> int:
     return _counters[name]
+
+
+def record_model_images(outcome: ModelImageOutcome, count: int = 1) -> None:
+    record_counter("model_images_total", count, {"outcome": outcome})
 
 
 def record_counter(
