@@ -64,7 +64,8 @@ resources:
   # Runtime/Worker 的 HPA 上界按实测。
   max_replica_counts: {console-platform: 1, agent-runtime: 8, agent-worker: 4, im-gateway: 2}
   # 全进程 × 最大副本的 PG 连接总预算另留维护/迁移余量。
-  pg_connection_budget: 300
+  # 示例部署的应用预算，独立于 PostgreSQL 实例上限。
+  pg_connection_budget: 800
   fd_budget: 16384
   storage_budget:
     event_bytes_per_day: 5368709120

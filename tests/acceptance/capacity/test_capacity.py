@@ -1398,11 +1398,18 @@ def test_s15_fd_http_pg_budgets_are_computable_and_measured(
     assert resources is not None
     settings = SharedSettings()
 
-    # ② PG 总连接预算
+    # ② PG 总连接预算。Gateway 不持库。
+    agent_limit = settings.db_pool_size + settings.db_max_overflow
+    pg_limits = {
+        "console-platform": settings.console_db_pool_size + settings.console_db_max_overflow,
+        "agent-runtime": agent_limit,
+        "agent-worker": agent_limit,
+        "im-gateway": 0,
+    }
     pg_total = sum(
         resources.process_counts[unit]
         * resources.max_replica_counts[unit]
-        * (settings.db_pool_size + settings.db_max_overflow)
+        * pg_limits[unit]
         for unit in UNITS
     )
     assert pg_total + PG_MAINTENANCE_RESERVE <= resources.pg_connection_budget, (
@@ -1424,8 +1431,7 @@ def test_s15_fd_http_pg_budgets_are_computable_and_measured(
         )
         per_process = (
             pools
-            + settings.db_pool_size
-            + settings.db_max_overflow
+            + pg_limits[unit]
             + settings.redis_max_connections
             + FD_SERVER_OVERHEAD
         )

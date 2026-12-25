@@ -127,9 +127,13 @@ class SharedSettings(BaseSettings):
     execution_export_event_excerpt_before: int = Field(default=5, ge=0)
     execution_export_event_excerpt_after: int = Field(default=5, ge=0)
 
-    db_pool_size: int = Field(default=10, ge=1)
+    # Runtime 和 Worker 使用同组参数，各进程独立建池。
+    db_pool_size: int = Field(default=50, ge=1)
     db_max_overflow: int = Field(default=0, ge=0)
     db_pool_timeout_sec: float = Field(default=5.0, gt=0)
+    console_db_pool_size: int = Field(default=10, ge=1)
+    console_db_max_overflow: int = Field(default=10, ge=0)
+    console_db_pool_timeout_sec: float = Field(default=5.0, gt=0)
     redis_max_connections: int = Field(default=50, ge=1)
 
     # Pools are separate per process. Deployment-wide budgets belong to the capacity profile.

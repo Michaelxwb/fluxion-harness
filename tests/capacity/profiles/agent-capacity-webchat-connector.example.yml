@@ -61,7 +61,8 @@ resources:
   replica_counts: {console-platform: 1, agent-runtime: 8, agent-worker: 4, im-gateway: 2, connector: 2}
   # Console 仍是单 Pod（HA 不在本设计）；Gateway 允许 N 副本。
   max_replica_counts: {console-platform: 1, agent-runtime: 8, agent-worker: 4, im-gateway: 2, connector: 2}
-  pg_connection_budget: 300
+  # 示例部署的应用预算，独立于 PostgreSQL 实例上限。
+  pg_connection_budget: 800
   fd_budget: 16384
   storage_budget:
     event_bytes_per_day: 5368709120
