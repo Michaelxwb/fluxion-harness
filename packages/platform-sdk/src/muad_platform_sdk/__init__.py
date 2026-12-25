@@ -8,6 +8,7 @@ from .adapter import (
     PlatformAdapterRegistry,
 )
 from .adapter.mss import MSSAdapter
+from .adapter.mss_ai_channel import MSSAIChannelAdapter
 from .adapter.mss_config import PlatformAuthError
 from .client import PlatformClient
 from .egress_client import EgressAccess, RuntimeEgressClient
@@ -38,6 +39,7 @@ from .types import (
 __all__ = [
     "RedisPlatformSessionManager",
     "MSSAdapter",
+    "MSSAIChannelAdapter",
     "PlatformAuthError",
     "CREDENTIAL_SCHEMA",
     "NONE_ACTOR_SCOPE",

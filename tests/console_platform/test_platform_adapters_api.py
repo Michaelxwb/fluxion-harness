@@ -14,9 +14,9 @@ async def test_list_and_get_adapter_metadata(client: AsyncClient, tenant: Tenant
     assert listing.status_code == 200
     data = listing.json()["data"]
     assert data["page"] == 1
-    assert data["total"] == 2
+    assert data["total"] == 3
     entries = {item["key"]: item for item in data["items"]}
-    assert set(entries) == {"generic-http", "mss-session"}
+    assert set(entries) == {"generic-http", "mss-session", "mss-ai-channel"}
     entry = entries["generic-http"]
     assert entry["key"] == "generic-http"
     assert entry["session_mode"] == "NONE"
@@ -34,6 +34,16 @@ async def test_list_and_get_adapter_metadata(client: AsyncClient, tenant: Tenant
     mss_detail = await client.get("/api/v1/platform-adapters/mss-session", headers=_headers(tenant))
     assert mss_detail.status_code == 200
     assert mss_detail.json()["data"] == mss
+
+    channel = entries["mss-ai-channel"]
+    assert channel["session_mode"] == "SESSION"
+    assert channel["credential_schema"]["properties"]["token"]["x-secret"] is True
+    assert "session_endpoint" in channel["platform_config_schema"]["properties"]
+    channel_detail = await client.get(
+        "/api/v1/platform-adapters/mss-ai-channel", headers=_headers(tenant)
+    )
+    assert channel_detail.status_code == 200
+    assert channel_detail.json()["data"] == channel
 
 
 async def test_e01_unknown_adapter_key_returns_platform_adapter_not_found(

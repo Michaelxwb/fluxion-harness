@@ -5,6 +5,7 @@ from typing import Any
 from muad_platform_sdk import (
     GenericHttpAdapter,
     MSSAdapter,
+    MSSAIChannelAdapter,
     PlatformAdapter,
     PlatformAdapterRegistry,
 )
@@ -14,8 +15,9 @@ def build_default_registry(extra_keys: tuple[str, ...] = ()) -> PlatformAdapterR
     registry = PlatformAdapterRegistry()
     registry.register(GenericHttpAdapter())
     registry.register(MSSAdapter())
+    registry.register(MSSAIChannelAdapter())
     for key in extra_keys:
-        if key in {"", "generic-http", "mss-session"}:
+        if key in {"", "generic-http", "mss-session", "mss-ai-channel"}:
             continue
         registry.register(GenericHttpAdapter(key=key, name=f"通用 HTTP ({key})", version="2"))
     return registry
