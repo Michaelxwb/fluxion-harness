@@ -2337,12 +2337,12 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 
 ## TASK-035: F-01 企微文字与晚到大附件合批及截止时间裁决
 
-- **Status**: draft
+- **Status**: blocked
 - **Depends**:
 - **Source**: agent-run-effectiveness.backend.design.md#3.4.7、5.3、6.2
 - **Scenarios**: S-31, B-08, E-28
 - **Spec-Refs**: im/harness-im, arch/harness-arch, test/harness-test, logging/harness-log, i18n/harness-i18n
-- **Paths**: apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py, apps/im-connector/src/muad_im_connector/channels/wecom/sdk_port.py, apps/im-connector/src/muad_im_connector/runtime.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, packages/contracts/src/muad_contracts/platform_settings.py, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/im_core/test_inbound_batch.py, tests/im_core/test_inbound_batch_redis.py, tests/im_connector/test_runtime_inbound.py, tests/im_connector/test_runtime_media.py, tests/gateway/test_wecom_sdk_wiring.py, tests/acceptance/im_gateway/test_connector_attachment_integrity.py, tests/frontend/test_platform_settings_contract.py
+- **Paths**: apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py, apps/im-connector/src/muad_im_connector/channels/wecom/sdk_port.py, apps/im-connector/src/muad_im_connector/runtime.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, packages/contracts/src/muad_contracts/platform_settings.py, apps/console-platform/backend/src/muad_console_platform/application/platform_settings_catalog.py, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/im_core/test_inbound_batch.py, tests/im_core/test_inbound_batch_redis.py, tests/im_connector/test_runtime_inbound.py, tests/im_connector/test_runtime_media.py, tests/gateway/test_wecom_sdk_wiring.py, tests/gateway/test_wecom_media.py, tests/acceptance/im_gateway/test_connector_attachment_integrity.py, tests/frontend/test_platform_settings_contract.py, docs/configuration-inventory.csv
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -2363,7 +2363,7 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
       "tests/acceptance/im_gateway/test_wecom_attachments.py",
       "tests/architecture/test_channel_neutrality.py", "tests/architecture/test_im_gateway_boundaries.py",
       "tests/architecture/test_import_direction.py", "tests/test_platform_settings_schema.py",
-      "tests/frontend/test_platform_settings_contract.py"
+      "tests/frontend/test_platform_settings_contract.py", "tests/test_configuration_inventory.py"
     ],
     "timeout": 600,
     "parallel": false
@@ -2373,9 +2373,9 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 
 ### Description
 
-修复 TASK-021 四次复现的文字提前封批、晚到文件命中 `RUN_BUSY`。在 Connector 发布前聚合有效窗口内的同路由成员，让一轮执行拿到原文和完整附件。
+修复 TASK-021 与本轮协议验证共五次复现的文字提前封批、晚到文件命中 `RUN_BUSY`。在 Connector 发布前聚合有效窗口内的同路由成员，让一轮执行拿到原文和完整附件。
 
-**实施前置 · OQ-07 待确认。** 企微样本缺少同次发送标识。§3.4.7 提议由企微适配器识别明确要求读取或核对本次随附文件的指令，仅向共享批次逻辑传递计时提示。命中后只发文字会等待首帧至上限，同路由紧随的独立文件可能误合并。实施前由产品与渠道负责人确认判定范围、误合并风险及两阶段上限，并回写设计。
+**OQ-07 于 2026-12-26 按验证后开始编码的指令采用定向等待。** 实测企微同发回调缺少可靠的分组标识。按 §3.4.7 由企微适配器识别明确要求读取、提取或核对本次随附文件的指令，仅向共享批次逻辑传递计时提示。命中后仅发文字会等至首帧上限，同路由紧随的独立文件可能误合并。
 
 - **Invariants / Failure cases**: 按建批设置冻结静默时间 Q 和阶段上限 M。仅提示命中的新文字批等待首个媒体至 M，按期登记首个媒体时一次性切换到取件期限，含排队合计最长 2M。全部就绪后静默受剩余期限约束。普通文字按 Q 收口，文件先到、单帧图文沿用原取件期限。无媒体时到期按原文发布，第二段文字或命令隔开前批。
 - **并发与恢复**：登记、完成、失败和定时器在同一批次锁内按单调时钟裁决，到点先封批。随首次媒体登记保存 UTC 截止点。重投、追加成员及重试均不得续期。取件失败、超限、超时或接管时成员缺失则整批失败，释放取件名额。复用 journal 按已存成员恢复，发布确认中断按原身份重放，已封批成员固定。
@@ -2384,12 +2384,13 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 
 ### Checklist
 
-- [ ] 确认 OQ-07 并同步设计、设置说明及中英文文案，明确每阶段和总等待上限。
-- [ ] S-31 先复现再修复。回放四组实测时序，含首帧晚 1.278 秒、取件再耗时 3.823 秒。验证两成员、单事件、单 Run、附件可读。覆盖小文件、单发、多附件及重复回调。
-- [ ] B-08 覆盖两种明确指令及问候、普通咨询、否定、历史引用、生成或发送文件等反例。验证无媒体、第二条文字、命令、文件先到、跨租户和跨用户并发。
-- [ ] B-08、E-28 在定时器延迟时覆盖静默、首帧和取件截止点前、恰好到点、到点后。验证迟到新帧独立处理、忙碌拒绝回执可重放、迟到完成无法重开原批。
-- [ ] E-28 覆盖排队超时、部分下载失败、超限、重复帧、发布确认中断及各阶段接管。断言失败零执行，成功只执行一次，资源释放且后续请求可用。
-- [ ] 同负载对照普通文字封批与首回复延迟、吞吐、批次驻留量、PG 往返和 journal 保存次数。普通文字性能无回退，数据库 I/O 与同形批次保存次数无增长，无新增 Redis 轮询。留存基线、候选版本和声明测试结果。
+- [x] 按 OQ-07 实施定向等待并同步设计、设置说明及中英文文案，明确每阶段和总等待上限。
+- [x] S-31 先复现再修复。回放五组实测时序，含首帧晚 1.278 秒、取件再耗时 3.823 秒。验证两成员、单事件、单 Run、附件可读。覆盖小文件、单发、多附件及重复回调。
+- [x] B-08 覆盖两种明确指令及问候、普通咨询、否定、历史引用、生成或发送文件等反例。验证无媒体、第二条文字、命令、文件先到、跨租户和跨用户并发。
+- [x] B-08、E-28 在定时器延迟时覆盖静默、首帧和取件截止点前、恰好到点、到点后。验证迟到新帧独立处理、忙碌拒绝回执可重放、迟到完成无法重开原批。
+- [x] E-28 覆盖排队超时、部分下载失败、超限、重复帧、发布确认中断及各阶段接管。断言失败零执行，成功只执行一次，资源释放且后续请求可用。
+- [x] 同负载对照普通文字封批与首回复延迟、吞吐、批次驻留量、PG 往返和 journal 保存次数。留存基线、候选版本及测试结果。
+- [ ] B-08 普通文字性能无回退，数据库 I/O 与同形批次保存次数无增长，无新增 Redis 轮询。同栈复测首回复延迟和吞吐未达标。
 
 ### Spec Delta
 
@@ -2400,10 +2401,24 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 ### Log
 
 - [2026-12-25] created · 来自 TASK-021 真实企微 F-01，实施方案待 OQ-07 确认。
+- [2026-12-25T16:30:56.321Z] started tests=6019e98c0d49
+- [2026-12-25T17:05:31.334Z] reopen: 声明回归通过，B-08 同栈性能复测显示普通文字首回复和吞吐回退，保留性能阻塞。
+- [2026-12-25T17:05:47.645Z] block: B-08 同栈对照普通文字首回复 P50 489.16 → 507.21 ms，吞吐下降 1.89%，全链路性能零回退未通过。声明回归 342 项通过。
 
 ### Verification
 
-- 尚未执行。修复前四次失败记录见 TASK-021 Verification。
+- 2026-12-26 · 真实回调核验见 `.data/acceptance/agent-run-effectiveness/evidence/task-035-wecom-protocol-20261226-000515/`。按 §3.4.7 实施并回放原四组及新增第五组时序。
+- 本地对照见 `.data/acceptance/agent-run-effectiveness/evidence/task-035-batch-performance-20261226/final/summary.json`。基线 7f11a36c 与当前 Connector 快照，五组晚到 16 MiB 文件由两批变一批，每组下载一次且校验一致。含小文件共六组，journal 保存 46 → 30，Redis SET 96 → 84、成员查询 12 → 12。普通文字每批保存 4 → 3，10 轮 256 路回放的峰值驻留均为 256，P95 323.38 → 314.81 ms，吞吐 787.88 → 809.85 条/s。
+- 隔离 WS、Redis、PG 与脚本模型，单 Runtime 按 ABBA 顺序各 64 条。封批、入流 P50 分别为 303.60 → 302.78 ms、306.59 → 305.74 ms。首回复 P50 518.39 → 527.53 ms，P95 586.98 → 569.95 ms，吞吐 1.368056 → 1.367843 条/s。Connector SQL 均为零，Runtime 与 Console 按 trace 统计的 SQL 8947 → 8946。首回复变化集中于入流后，正反序方向相反。全链路严格零回退待核验。
+- 2026-12-25T16:55:40.101Z FAIL commands=0/1 executed=1 deduped=0 elapsed=192893ms tests=4d58abbf7b9b head=1f2ba84d4959 dirty=1 tests-changed
+  - regression FAIL exit=1
+- 首轮声明回归 341 项通过，S-31 的终帧数量断言失败。Gateway 对附件接收和业务答复各发一次终帧。修正探针后单项复测通过，验证两个终帧均使用文字回调、首帧为单份附件回执、末帧为预期答复。隔离库仅有一条 Run、一件 16 MiB 附件和一次成功的 read_attachment，SHA-256 一致，工具结果含本次随机首行标记。证据见同目录上级的 finish-first.json、s31.log。
+- 可控时钟与故障注入覆盖两阶段到点裁决、异路由、跨机器人同号、失败整批拒绝、命令顺序与失权、重投及发布恢复。Ruff 和生产代码 mypy 通过。
+- 2026-12-25T17:05:09.911Z PASS commands=1/1 executed=1 deduped=0 elapsed=235298ms tests=4d58abbf7b9b head=1f2ba84d4959 dirty=1 tests-changed
+  - regression PASS exit=0
+- 2026-12-26 · 声明回归 342 项通过、零跳过，2 项企微 SDK 引用 websockets 旧接口的弃用警告。见 `task-035-batch-performance-20261226/finish.json`。修复后的企微客户端复测归 TASK-021。
+- B-08 同栈复测保留阻塞。隔离 PG、Redis、Gateway、单 Runtime 和脚本模型共用，仅切换 Connector，按 ABBA + BAAB 各测 64 条。普通文字封批 P50 303.06 → 302.84 ms，首回复 P50 489.16 → 507.21 ms，四对均变慢，P95 557.07 → 566.01 ms。吞吐 1.441803 → 1.414572 条/s（下降 1.89%）。journal 保存 256 → 192，Connector SQL 均为零，各组结束时关联 SQL 合计 8868 → 8862。
+- 首回复均值增加 11.29 ms，其中 Connector 发布前 0.19 ms，发布到 Runtime 首条 SQL 5.41 ms，首条 SQL 到首个提交钩子 3.81 ms，随后到首回复 1.88 ms。分段计时只能定位增量区间，具体原因待查。见 `task-035-batch-performance-20261226/final/paired/{summary,pairs,phases,sql-shapes}.json`。
 
 ## TASK-036: PR #79 后端回归修复
 

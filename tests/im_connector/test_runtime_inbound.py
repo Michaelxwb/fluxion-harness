@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from muad_contracts import InboundEvent
 from muad_im_connector.channels.wecom.sdk_port import WeComInboundMessage
 from muad_im_connector.platform_settings import ConnectorBatchSettings
 from muad_im_connector.runtime import ConnectorRuntime
@@ -107,14 +109,53 @@ async def test_command_message_publishes_without_a_coroutine_frame() -> None:
 
 
 async def test_text_message_is_batched_then_published() -> None:
-    runtime, _replies, publisher = _runtime(batch_journal=_MemoryJournal())
+    journal = _MemoryJournal()
+    runtime, _replies, publisher = _runtime(batch_journal=journal)
 
     message = _message("text-1", "你好")
     await runtime._publish_inbound(message)
-    await asyncio.sleep(0.05)
+    async with asyncio.timeout(1):
+        while journal.writes < 3:
+            await asyncio.sleep(0.001)
 
+    assert journal.writes == 3
+    assert next(iter(journal.batches.values())).state == "PUBLISHED"
     assert [event.external_message_id for event in publisher.events] == ["text-1"]
     assert publisher.events[0].received_at == message.received_at
+
+
+@pytest.mark.parametrize("lost_lease", [False, True])
+async def test_stop_waits_for_first_publication_under_its_lease(
+    monkeypatch: pytest.MonkeyPatch, lost_lease: bool,
+) -> None:
+    runtime, _, publisher = _runtime(batch_journal=_MemoryJournal())
+    entered, release = asyncio.Event(), asyncio.Event()
+    publish = publisher.publish
+
+    async def blocked(event: InboundEvent, *, dedupe_ids: Sequence[str] | None) -> PublishOutcome:
+        if event.external_message_id == "first":
+            entered.set()
+            await release.wait()
+        return await publish(event, dedupe_ids=dedupe_ids)
+
+    monkeypatch.setattr(publisher, "publish", blocked)
+    await runtime._publish_inbound(_message("first", "hello"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    stop = asyncio.create_task(runtime._publish_inbound(_message("next", "/stop")))
+    try:
+        await asyncio.sleep(0)
+        assert not stop.done() and not publisher.events
+        if lost_lease:
+            runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+            await runtime._drop_inbound_bot(TENANT, BOT)
+        release.set()
+        await asyncio.wait_for(stop, timeout=1)
+        expected = [] if lost_lease else ["first", "next"]
+        assert [event.external_message_id for event in publisher.events] == expected
+    finally:
+        release.set()
+        await runtime._cancel_tasks((stop,))
+        await runtime._drop_inbound_bot(TENANT, BOT)
 
 
 class _OrderAdapter:

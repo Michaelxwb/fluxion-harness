@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Final, Literal, Protocol
 
 from muad_api import inc_counter
@@ -43,6 +43,7 @@ class BatchFrame:
     text: str = ""
     reply_ref: str | None = None
     media_count: int = 1
+    received_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
     def route(self) -> str:

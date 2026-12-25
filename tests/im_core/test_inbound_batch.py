@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,12 +24,14 @@ class MemoryJournal:
     def __init__(self) -> None:
         self.batches: dict[str, BatchRecord] = {}
         self.members: dict[tuple[str, str, str], str] = {}
+        self.writes = 0
 
     async def load(self, *, tenant_id: str, bot_id: str, batch_id: str) -> BatchRecord | None:
         return self.batches.get(batch_id)
 
     async def save(self, *, tenant_id: str, bot_id: str, batch_id: str, payload: BatchRecord) -> None:
         await asyncio.sleep(0)
+        self.writes += 1
         self.batches[batch_id] = payload.model_copy(deep=True)
         for message_id in payload.members:
             self.members[(tenant_id, bot_id, message_id)] = batch_id
@@ -104,7 +107,6 @@ async def test_text_and_multiple_media_merge_into_one_event() -> None:
     )
     settings = BatchSettings(quiet_ms=20, max_wait_ms=500, max_attachments=5)
     assert await coordinator.register(_frame("t1", text="解析附件"), settings)
-    await coordinator.complete(_event("t1", text="解析附件"))
     assert await coordinator.register(_frame("f1", media=True), settings)
     await coordinator.complete(_event("f1", attachments=(_ref("a.pdf"),)))
     assert await coordinator.register(_frame("f2", media=True), settings)
@@ -124,7 +126,6 @@ async def test_pending_media_times_out_without_running_text_only() -> None:
     coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=10, max_wait_ms=40, max_attachments=5)
     await coordinator.register(_frame("t1", text="解析附件"), settings)
-    await coordinator.complete(_event("t1", text="解析附件"))
     await coordinator.register(_frame("f1", media=True), settings)
     # f1 never materializes.
 
@@ -142,7 +143,6 @@ async def test_media_caption_is_merged_with_previous_text() -> None:
     coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=20, max_wait_ms=500, max_attachments=5)
     assert await coordinator.register(_frame("t1", text="hello"), settings)
-    await coordinator.complete(_event("t1", text="hello"))
     assert await coordinator.register(_frame("m1", text="look at this", media=True), settings)
     await coordinator.complete(
         _event("m1", text="look at this", attachments=(_ref("a.png"),))
@@ -160,9 +160,7 @@ async def test_second_text_flushes_previous_batch() -> None:
     coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=5)
     await coordinator.register(_frame("t1", text="第一句"), settings)
-    await coordinator.complete(_event("t1", text="第一句"))
     await coordinator.register(_frame("t2", text="第二句"), settings)
-    await coordinator.complete(_event("t2", text="第二句"))
 
     await _wait_published(publisher)
     assert [event.text for event, _ in publisher.events] == ["第一句"]
@@ -176,7 +174,6 @@ async def test_count_limit_rejects_whole_batch() -> None:
     coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=1)
     await coordinator.register(_frame("t1", text="解析"), settings)
-    await coordinator.complete(_event("t1", text="解析"))
     await coordinator.register(_frame("f1", media=True), settings)
     await coordinator.complete(_event("f1", attachments=(_ref("a.pdf"),)))
     await coordinator.register(_frame("f2", media=True), settings)
@@ -193,7 +190,6 @@ async def test_published_member_is_not_registered_again() -> None:
     coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=10, max_wait_ms=200, max_attachments=5)
     await coordinator.register(_frame("t1", text="解析"), settings)
-    await coordinator.complete(_event("t1", text="解析"))
     await _wait_published(publisher)
 
     assert await coordinator.register(_frame("t1", text="解析"), settings) is False
@@ -207,7 +203,6 @@ async def test_recover_and_new_message_on_same_route_both_publish() -> None:
     old = InboundBatchCoordinator(journal=journal, publish=Publisher())
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=5)
     await old.register(_frame("t1", text="old"), settings)
-    await old.complete(_event("t1", text="old"))
     await old.suspend_bot("tenant", "bot")
 
     gate = asyncio.Event()
@@ -222,7 +217,6 @@ async def test_recover_and_new_message_on_same_route_both_publish() -> None:
     await coordinator.recover("tenant", "bot")
     assert await coordinator.register(_frame("t1", text="old"), settings) is False
     assert await coordinator.register(_frame("t2", text="new"), settings)
-    await coordinator.complete(_event("t2", text="new"))
     gate.set()
     for _ in range(100):
         if events:
@@ -248,7 +242,6 @@ async def test_explicit_flush_is_owned_by_batch_task_and_suspend_unblocks_caller
     coordinator = InboundBatchCoordinator(journal=journal, publish=blocked_publish)
     frame = _frame("t1", text="hello")
     await coordinator.register(frame, BatchSettings(1000, 2000, 5))
-    await coordinator.complete(_event("t1", text="hello"))
     caller = asyncio.create_task(coordinator.flush_route(frame, "command"), name="incoming-command")
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
@@ -261,3 +254,153 @@ async def test_explicit_flush_is_owned_by_batch_task_and_suspend_unblocks_caller
         await coordinator.suspend_bot("tenant", "bot")
         caller.cancel()
         await asyncio.gather(caller, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("arrival_ms", "fetch_ms"),
+    [(1278, 3823), (1784, 1029), (1376, 1034), (1716, 877), (1982, 926)],
+)
+async def test_delayed_file_gets_one_fetch_window(arrival_ms: int, fetch_ms: int) -> None:
+    """回放五次真实同发的相对时序，按登记时刻裁决首帧和取件期限。"""
+    now = 0.0
+    journal, publisher = MemoryJournal(), Publisher()
+    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher, clock=lambda: now)
+    settings = BatchSettings(300, 5000, 5)
+    text, media = _frame("t", text="请读取本条消息附件"), _frame("f", media=True)
+    await coordinator.register(text, settings, wait_for_media=True)
+    now = arrival_ms / 1000
+    assert not await coordinator.register(text, settings, wait_for_media=True)
+    assert await coordinator.register(media, BatchSettings(100, 600, 1))
+    assert coordinator.remaining(media) == pytest.approx(5.0)
+    assert not publisher.events
+    now += fetch_ms / 1000
+    assert not await coordinator.register(media, settings)
+    assert coordinator.remaining(media) == pytest.approx(5 - fetch_ms / 1000)
+    await coordinator.complete(_event("f", attachments=(_ref("s31.pdf"),)))
+    await coordinator.flush_all()
+    assert len(publisher.events) == 1
+    event, members = publisher.events[0]
+    assert members == ("t", "f") and event.require_complete_attachments
+    assert event.text == text.text and event.reply_ref == text.reply_ref
+    assert event.attachments == (_ref("s31.pdf"),) and not event.attachment_failures
+    assert journal.writes == 5
+
+
+@pytest.mark.parametrize(("hint", "cutoff"), [(False, 0.3), (True, 5.0)])
+@pytest.mark.parametrize("offset", [-0.001, 0.0, 0.001])
+async def test_registration_decides_before_a_delayed_timer(hint: bool, cutoff: float, offset: float) -> None:
+    now = 0.0
+    publisher = Publisher()
+    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher, clock=lambda: now)
+    settings = BatchSettings(300, 5000, 5)
+    await coordinator.register(_frame("t", text="read"), settings, wait_for_media=hint)
+    now = cutoff + offset
+    assert await coordinator.register(_frame("f", media=True), settings)
+    await coordinator.complete(_event("f", attachments=(_ref("a.pdf"),)))
+    await coordinator.flush_all()
+    expected = [("t", "f")] if offset < 0 else [("t",), ("f",)]
+    assert [members for _, members in publisher.events] == expected
+    assert all(not event.attachment_failures for event, _ in publisher.events)
+
+
+@pytest.mark.parametrize("offset", [-0.001, 0.0, 0.001])
+@pytest.mark.parametrize("success", [True, False])
+async def test_fetch_result_at_deadline_cannot_reopen_batch(offset: float, success: bool) -> None:
+    now = 0.0
+    journal, publisher = MemoryJournal(), Publisher()
+    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher, clock=lambda: now)
+    settings = BatchSettings(300, 5000, 5)
+    first, second = _frame("f1", media=True), _frame("f2", media=True)
+    await coordinator.register(_frame("t", text="read"), settings, wait_for_media=True)
+    now = 4.0
+    await coordinator.register(first, settings)
+    deadline = next(iter(journal.batches.values())).deadline_at
+    now = 8.0
+    await coordinator.register(second, settings)
+    assert next(iter(journal.batches.values())).deadline_at == deadline
+    assert coordinator.remaining(second) == 1.0
+    await coordinator.complete(_event("f1", attachments=(_ref("a.pdf"),)))
+    now = 9.0 + offset
+    if success:
+        await coordinator.complete(_event("f2", attachments=(_ref("b.pdf"),)))
+    else:
+        await coordinator.fail(second, "ATTACHMENT_FETCH_FAILED")
+    await coordinator.complete(_event("f2", attachments=(_ref("duplicate.pdf"),)))
+    await coordinator.flush_all()
+    assert len(publisher.events) == 1
+    event, members = publisher.events[0]
+    assert members == ("t", "f1", "f2") and event.require_complete_attachments
+    if success and offset < 0:
+        assert event.attachments == (_ref("a.pdf"), _ref("b.pdf"))
+        assert not event.attachment_failures
+    else:
+        assert event.attachments == (_ref("a.pdf"),)
+        code = "ATTACHMENT_FETCH_FAILED" if offset < 0 else "ATTACHMENT_FETCH_TIMEOUT"
+        assert [f.code for f in event.attachment_failures] == [code]
+
+
+async def test_file_first_keeps_its_deadline_when_text_joins() -> None:
+    now = 0.0
+    publisher = Publisher()
+    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher, clock=lambda: now)
+    settings = BatchSettings(300, 5000, 5)
+    media = _frame("file", media=True, text="caption")
+    await coordinator.register(media, settings, wait_for_media=True)
+    now = 2.0
+    await coordinator.register(_frame("t", text="read"), settings, wait_for_media=True)
+    assert coordinator.remaining(media) == 3.0
+    await coordinator.complete(_event("file", attachments=(_ref("a.pdf"),)))
+    now = 2.3
+    await coordinator.register(_frame("late", media=True), settings)
+    assert [ids for _, ids in publisher.events] == [("file", "t")]
+    await coordinator.flush_all()
+
+
+@pytest.mark.parametrize("other_route", [{"tenant_id": "other"}, {"external_user_id": "other"},
+                                         {"bot_id": "other"}, {"external_conversation_id": "other"}])
+async def test_hinted_text_only_joins_its_route(other_route: dict[str, str]) -> None:
+    publisher = Publisher()
+    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher)
+    settings = BatchSettings(300, 5000, 5)
+    await coordinator.register(_frame("t", text="read"), settings, wait_for_media=True)
+    other = replace(_frame("other", media=True), **other_route)
+    await coordinator.register(other, settings)
+    await coordinator.complete(_event("other", attachments=(_ref("a.pdf"),)).model_copy(update=other_route))
+    await coordinator.register(_frame("next", text="hello"), settings)
+    assert [ids for _, ids in publisher.events] == [("t",)]
+    await coordinator.flush_all()
+    assert sorted(ids for _, ids in publisher.events) == [("next",), ("other",), ("t",)]
+
+
+async def test_text_without_media_uses_bounded_wait_and_keeps_original_request() -> None:
+    publisher = Publisher()
+    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher)
+    text = _frame("t", text="read")
+    await coordinator.register(text, BatchSettings(10, 100, 5), wait_for_media=True)
+    await _wait_published(publisher)
+    await coordinator.flush_all()
+    assert len(publisher.events) == 1
+    event, members = publisher.events[0]
+    assert members == ("t",) and event.text == text.text
+    assert not event.attachment_failures and not event.require_complete_attachments
+
+
+async def test_recover_text_saved_before_media_materialization() -> None:
+    journal, publisher = MemoryJournal(), Publisher()
+    first = InboundBatchCoordinator(journal=journal, publish=publisher)
+    await first.register(_frame("t", text="hello"), BatchSettings(300, 5000, 5), wait_for_media=True)
+    await first.suspend_bot("tenant", "bot")
+    # 旧的登记快照只有文字，还未写入单独的完成事件。
+    (batch_id,) = journal.batches
+    raw = journal.batches[batch_id].model_dump(mode="json")
+    member = raw["member_states"][0]
+    member["frame"].pop("received_at")
+    member["status"] = "PENDING"
+    journal.batches[batch_id] = BatchRecord.model_validate(raw)
+
+    second = InboundBatchCoordinator(journal=journal, publish=publisher)
+    await second.recover("tenant", "bot")
+    await second.flush_all()
+    ((event, members),) = publisher.events
+    assert members == ("t",) and event.text == "hello"
+    assert not event.attachment_failures

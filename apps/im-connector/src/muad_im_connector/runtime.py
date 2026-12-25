@@ -177,7 +177,7 @@ class ConnectorRuntime:
             maxsize=capacity
         )
         self._media_slots = asyncio.Semaphore(concurrency)
-        self._media_tasks: dict[asyncio.Task[None], str] = {}
+        self._media_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._recovered: dict[tuple[str, str], int] = {}
 
     # ---- lifecycle ------------------------------------------------------------
@@ -209,7 +209,7 @@ class ConnectorRuntime:
     async def stop(self) -> None:
         self._stopped.set()
         await self._cancel_tasks(tuple(self._tasks))
-        await self._cancel_tasks(tuple(self._media_tasks))
+        await self._cancel_tasks(tuple(self._media_tasks.values()))
         if self._batch_coordinator is not None:
             try:
                 await asyncio.wait_for(self._batch_coordinator.flush_all(), timeout=5.0)
@@ -443,55 +443,62 @@ class ConnectorRuntime:
             epoch=epoch,
             ttl_sec=values.reply_target_ttl_sec,
         )
+        if not self._has_inbound_lease(message.bot_id, epoch):
+            return
         coordinator = self._batch_coordinator
-        if coordinator is None:
-            await self._publish_event(await self._event_for(message))
+        if coordinator is None or _is_command(message.text.strip()) or message.unsupported_media is not None:
+            if coordinator is not None:
+                await coordinator.flush_route(self._batch_frame(message), "command")
+            await self._publish_event(await self._event_for(message), epoch)
             return
         frame = self._batch_frame(message)
-        text = message.text.strip()
-        if _is_command(text) or message.unsupported_media is not None:
-            # 命令/不支持媒体不参与聚合；先把当前批次按已收内容处理，再单独发布。
-            await coordinator.flush_route(frame, "command")
-            await self._publish_event(await self._event_for(message))
-            return
         settings = BatchSettings(
             quiet_ms=values.quiet_ms,
             max_wait_ms=values.max_wait_ms,
             max_attachments=values.max_attachments,
         )
-        if not await coordinator.register(frame, settings):
+        if not await coordinator.register(frame, settings, wait_for_media=message.wait_for_media):
             record_inbound("duplicate")
             return
         if message.media:
-            await self._schedule_media(message)
-        else:
-            await coordinator.complete(await self._event_for(message))
+            await self._schedule_media(message, frame)
 
-    async def _schedule_media(self, message: WeComInboundMessage) -> None:
+    def _has_inbound_lease(self, bot_id: str, epoch: int) -> bool:
+        current = self._owned.get((self._tenant_id, bot_id))
+        if current is not None and current.lease.epoch == epoch:
+            return True
+        record_inbound("failed")
+        logger.warning("connector_inbound_lease_changed bot_id=%s epoch=%s", bot_id, epoch)
+        return False
+
+    async def _schedule_media(self, message: WeComInboundMessage, frame: BatchFrame) -> None:
         coordinator = self._batch_coordinator
         assert coordinator is not None
         if len(self._media_tasks) >= self._queue.maxsize:
             logger.error("connector_attachment_capacity_exceeded message_id=%s", message.message_id)
             record_inbound("failed")
-            await coordinator.fail(self._batch_frame(message), ATTACHMENT_FETCH_FAILED)
+            await coordinator.fail(frame, ATTACHMENT_FETCH_FAILED)
             return
-        task = asyncio.create_task(self._complete_media(message),
+        task = asyncio.create_task(self._complete_media(message, frame),
                                    name=f"connector.media:{message.message_id}")
-        self._media_tasks[task] = message.bot_id
-        task.add_done_callback(self._media_done)
+        key = (frame.bot_id, frame.message_id)
+        self._media_tasks[key] = task
+        task.add_done_callback(lambda done: self._media_done(key, done))
 
-    async def _complete_media(self, message: WeComInboundMessage) -> None:
+    async def _complete_media(self, message: WeComInboundMessage, frame: BatchFrame) -> None:
         coordinator = self._batch_coordinator
         assert coordinator is not None
-        frame = self._batch_frame(message)
         remaining = coordinator.remaining(frame)
-        if remaining is None:
+        if not remaining:
             return
         try:
             async with asyncio.timeout(remaining):
                 async with self._media_slots:
-                    if coordinator.remaining(frame) is not None:
-                        await coordinator.complete(await self._event_for(message))
+                    if not coordinator.remaining(frame):
+                        return
+                    event = await self._event_for(message)
+            # 物化完成后释放取件名额。批次锁内裁决迟到，避免超时打断 journal 写入。
+            await coordinator.complete(event)
         except TimeoutError:
             await coordinator.fail(frame, "ATTACHMENT_FETCH_TIMEOUT")
         except Exception as exc:  # noqa: BLE001 - translate unexpected per-member failures
@@ -500,8 +507,9 @@ class ConnectorRuntime:
                          message.message_id, type(exc).__name__)
             await coordinator.fail(frame, ATTACHMENT_FETCH_FAILED)
 
-    def _media_done(self, task: asyncio.Task[None]) -> None:
-        self._media_tasks.pop(task, None)
+    def _media_done(self, key: tuple[str, str], task: asyncio.Task[None]) -> None:
+        if self._media_tasks.get(key) is task:
+            del self._media_tasks[key]
         if not task.cancelled() and (error := task.exception()) is not None:
             record_inbound("failed")
             logger.error("connector_attachment_task_failed error=%s", type(error).__name__)
@@ -514,7 +522,7 @@ class ConnectorRuntime:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _drop_inbound_bot(self, tenant_id: str, bot_id: str) -> None:
-        await self._cancel_tasks(tuple(t for t, bot in self._media_tasks.items() if bot == bot_id))
+        await self._cancel_tasks(tuple(t for (bot, _), t in self._media_tasks.items() if bot == bot_id))
         if self._batch_coordinator is not None:
             await self._batch_coordinator.suspend_bot(tenant_id, bot_id)
         self._recovered.pop((tenant_id, bot_id), None)
@@ -548,6 +556,7 @@ class ConnectorRuntime:
             text=message.text,
             reply_ref=message.reply_id or None,
             media_count=len(message.media),
+            received_at=message.received_at,
         )
 
     async def _platform_values(self) -> ConnectorBatchSettings:
@@ -574,12 +583,12 @@ class ConnectorRuntime:
             received_at=message.received_at,
         )
 
-    async def _publish_event(
-        self, event: InboundEvent, member_ids: Sequence[str] | None = None
-    ) -> None:
+    async def _publish_event(self, event: InboundEvent, epoch: int) -> None:
         while not self._stopped.is_set():
+            if not self._has_inbound_lease(event.bot_id, epoch):
+                return
             try:
-                await self._publish_once(event, member_ids)
+                await self._publish_once(event)
             except Exception as exc:  # noqa: BLE001 - Redis 抖动不能吞消息
                 record_inbound("failed")
                 logger.error(
@@ -593,6 +602,12 @@ class ConnectorRuntime:
         raise asyncio.CancelledError
 
     async def _publish_once(self, event: InboundEvent, member_ids: Sequence[str] | None = None) -> None:
+        if event.attachment_failures and member_ids:
+            # 命令、第二段文字或超限可能提前封批，已无归属的取件不能继续占用名额。
+            for message_id in member_ids:
+                task = self._media_tasks.get((event.bot_id, message_id))
+                if task is not None:
+                    task.cancel()
         outcome = await self._publisher.publish(event, dedupe_ids=member_ids)
         record_inbound("published" if outcome is PublishOutcome.PUBLISHED else "duplicate")
 
@@ -697,7 +712,7 @@ class ConnectorRuntime:
 
 
 def _media_envelope(channel: str, message: WeComInboundMessage) -> ChannelEnvelope:
-    """取件只需要渠道身份与消息 id（媒体引用按 message_id 存在适配器里）。"""
+    """适配器按 (bot_id, message_id) 查找取件引用。"""
     return ChannelEnvelope(
         channel=channel,
         bot_id=message.bot_id,

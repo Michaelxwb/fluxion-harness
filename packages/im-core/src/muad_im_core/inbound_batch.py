@@ -32,11 +32,13 @@ logger = get_logger(__name__)
 @dataclass(slots=True)
 class _Batch:
     id: str
+    route: str
     settings: BatchSettings
     deadline: float
     deadline_at: datetime
     members: dict[str, BatchMember] = field(default_factory=dict)
-    last_ready_at: float = 0.0
+    wait_for_media: bool = False
+    quiet_until: float | None = None
     event: InboundEvent | None = None
     reason: str = "quiet"
     sealed: bool = False
@@ -51,8 +53,14 @@ class _Batch:
                     next(iter(self.members.values())))
 
     @property
-    def route(self) -> str:
-        return self.primary().frame.route
+    def close_at(self) -> float:
+        return self.deadline if self.quiet_until is None else min(self.deadline, self.quiet_until)
+
+    def update_quiet_window(self, now: float) -> None:
+        if self.wait_for_media or any(m.status == "PENDING" for m in self.members.values()):
+            self.quiet_until = None
+        else:
+            self.quiet_until = now + self.settings.quiet_ms / 1000
 
 
 class InboundBatchCoordinator:
@@ -85,65 +93,93 @@ class InboundBatchCoordinator:
             return None
         return max(0.0, batch.deadline - self._clock())
 
-    async def register(self, frame: BatchFrame, settings: BatchSettings) -> bool:
+    async def register(
+        self, frame: BatchFrame, settings: BatchSettings, *, wait_for_media: bool = False,
+    ) -> bool:
         if self._stopped or await self._duplicate(frame):
             return False
-        batch = self._batches.get(frame.route)
-        if batch is not None and frame.kind == FRAME_TEXT and any(
-            m.frame.kind == FRAME_TEXT for m in batch.members.values()
-        ):
-            await self.flush_route(frame, "second_text")
-            batch = None
-        if batch is None:
-            if len(self._active) >= self._capacity:
-                raise RuntimeError("inbound batch capacity exceeded")
-            batch = self._new_batch(settings)
-        async with batch.lock:
-            if batch.sealed:
-                return await self.register(frame, settings)
-            member = BatchMember(frame=frame)
-            batch.members[frame.message_id] = member
-            self._batches[frame.route] = batch
-            self._active[batch.id] = batch
-            self._member_index[self._identity(frame)] = batch.id
-            overflow = self._media_count(batch) > batch.settings.max_attachments
-            if overflow:
-                member.failure = AttachmentFailure(key=f"{frame.message_id}#overflow",
-                                                   code="ATTACHMENT_COUNT_EXCEEDED")
-                member.status = "FAILED"
-                self._seal(batch, "count_limit")
-            self._arm(batch)
-            await self._save(batch)
-        if overflow:
+        route = frame.route
+        while not self._stopped:
+            batch = self._batches.get(route)
+            if batch is None:
+                if len(self._active) >= self._capacity:
+                    raise RuntimeError("inbound batch capacity exceeded")
+                batch = self._new_batch(settings, route)
+                batch.wait_for_media = wait_for_media and frame.kind == FRAME_TEXT
+            async with batch.lock:
+                if batch.suspended or self._identity(frame) in self._member_index:
+                    return False
+                now = self._clock()
+                if batch.members:
+                    self._seal_if_due(batch, now)
+                    if not batch.sealed and frame.kind == FRAME_TEXT and any(
+                        member.frame.kind == FRAME_TEXT for member in batch.members.values()
+                    ):
+                        self._seal(batch, "second_text")
+                if batch.sealed:
+                    batch.wake.set()
+                else:
+                    self._add_member(batch, frame, now)
+                    await self._save(batch)
+                    if not batch.sealed:
+                        return True
+            # 旧批次由自己的定时器发布。释放锁后再等，下一次登记重新取当前路由。
             await batch.attempted.wait()
-        return not overflow
+            if batch.suspended or frame.message_id in batch.members:
+                return False
+        return False
+
+    def _add_member(self, batch: _Batch, frame: BatchFrame, now: float) -> None:
+        if batch.wait_for_media and frame.kind == FRAME_MEDIA:
+            # 仅首个媒体可以切换一次期限。新截止点随本次登记写入 journal。
+            batch.wait_for_media = False
+            batch.deadline = now + batch.settings.max_wait_ms / 1000
+            batch.deadline_at = datetime.now(UTC) + timedelta(milliseconds=batch.settings.max_wait_ms)
+        # 文字随帧登记即就绪，只有需要取件的媒体才有第二次写入。
+        member = BatchMember(frame=frame, status="READY" if frame.kind == FRAME_TEXT else "PENDING")
+        batch.members[frame.message_id] = member
+        self._batches[batch.route] = batch
+        self._active[batch.id] = batch
+        self._member_index[self._identity(frame)] = batch.id
+        if frame.kind == FRAME_MEDIA and self._media_count(batch) > batch.settings.max_attachments:
+            member.failure = AttachmentFailure(key=f"{frame.message_id}#overflow",
+                                               code="ATTACHMENT_COUNT_EXCEEDED")
+            member.status = "FAILED"
+            self._seal(batch, "count_limit")
+        else:
+            batch.update_quiet_window(now)
+        self._arm(batch)
 
     async def complete(self, event: InboundEvent) -> None:
         identity = (event.tenant_id, event.bot_id, event.external_message_id)
+        await self._settle(identity, event)
+
+    async def fail(self, frame: BatchFrame, code: str) -> None:
+        await self._settle(self._identity(frame), AttachmentFailure(key=f"{frame.message_id}#0", code=code))
+
+    async def _settle(
+        self, identity: tuple[str, str, str], result: InboundEvent | AttachmentFailure,
+    ) -> None:
         batch = self._active.get(self._member_index.get(identity, ""))
         if batch is None:
             return
         async with batch.lock:
-            if batch.sealed:
+            now = self._clock()
+            if batch.suspended or batch.sealed:
                 return
-            member = batch.members[event.external_message_id]
-            member.event = event
-            member.status = "FAILED" if event.attachment_failures else "READY"
-            batch.last_ready_at = self._clock()
-            batch.wake.set()
-            await self._save(batch)
-
-    async def fail(self, frame: BatchFrame, code: str) -> None:
-        batch = self._active.get(self._member_index.get(self._identity(frame), ""))
-        if batch is None:
-            return
-        async with batch.lock:
-            if batch.sealed:
+            if self._seal_if_due(batch, now):
+                batch.wake.set()
                 return
-            member = batch.members[frame.message_id]
-            member.failure = AttachmentFailure(key=f"{frame.message_id}#0", code=code)
-            member.status = "FAILED"
-            batch.last_ready_at = self._clock()
+            member = batch.members[identity[2]]
+            if member.status != "PENDING":
+                return
+            if isinstance(result, AttachmentFailure):
+                member.failure = result
+                member.status = "FAILED"
+            else:
+                member.event = result
+                member.status = "FAILED" if result.attachment_failures else "READY"
+            batch.update_quiet_window(now)
             batch.wake.set()
             await self._save(batch)
 
@@ -151,7 +187,8 @@ class InboundBatchCoordinator:
         batch = self._batches.get(frame.route)
         if batch is not None:
             async with batch.lock:
-                self._seal(batch, reason)
+                if not self._seal_if_due(batch, self._clock()):
+                    self._seal(batch, reason)
                 batch.wake.set()
             await batch.attempted.wait()
 
@@ -172,6 +209,7 @@ class InboundBatchCoordinator:
         tasks = [b.timer for b in batches if b.timer is not None]
         for batch in batches:
             batch.suspended = True
+            batch.attempted.set()
         for task in tasks:
             task.cancel()
         if tasks:
@@ -191,8 +229,7 @@ class InboundBatchCoordinator:
             if len(self._active) >= self._capacity:
                 raise RuntimeError("batch recovery capacity exceeded")
             self._active[batch.id] = batch
-            # 恢复出的批次已在 _restore 封口，只由自己的 timer 发布；不写入 _batches[route]：
-            # 否则同路由新消息的 register 会拿到 sealed 批次并递归等锁，新消息应另起批次。
+            # 接管的批次已封口，只重放已存成员。同路由的新消息另起批次。
             for member in batch.members.values():
                 self._member_index[self._identity(member.frame)] = batch.id
             self._arm(batch)
@@ -200,14 +237,15 @@ class InboundBatchCoordinator:
     def _restore(self, record: BatchRecord) -> _Batch:
         if not record.member_states or record.settings is None or record.deadline_at is None:
             raise ValueError("journal lacks recoverable input")
-        batch = self._new_batch(record.settings)
-        batch.id = record.batch_id
-        batch.members = {m.frame.message_id: m.model_copy(deep=True) for m in record.member_states}
+        batch = _Batch(
+            id=record.batch_id, route=record.member_states[0].frame.route, settings=record.settings,
+            deadline_at=record.deadline_at,
+            deadline=self._clock() + max(0.0, (record.deadline_at - datetime.now(UTC)).total_seconds()),
+            members={m.frame.message_id: m.model_copy(deep=True) for m in record.member_states},
+        )
         if record.state == BATCH_STATE_PUBLISHING and record.event is not None:
             batch.event, batch.sealed = record.event, True
             return batch
-        batch.deadline_at = record.deadline_at
-        batch.deadline = self._clock() + max(0.0, (record.deadline_at - datetime.now(UTC)).total_seconds())
         self._seal(batch, "recovery")
         return batch
 
@@ -225,11 +263,10 @@ class InboundBatchCoordinator:
             await self.recover(frame.tenant_id, frame.bot_id)
         return True
 
-    def _new_batch(self, settings: BatchSettings) -> _Batch:
-        return _Batch(id=uuid.uuid4().hex, settings=settings,
+    def _new_batch(self, settings: BatchSettings, route: str) -> _Batch:
+        return _Batch(id=uuid.uuid4().hex, settings=settings, route=route,
                       deadline=self._clock() + settings.max_wait_ms / 1000,
-                      deadline_at=datetime.now(UTC) + timedelta(milliseconds=settings.max_wait_ms),
-                      last_ready_at=self._clock())
+                      deadline_at=datetime.now(UTC) + timedelta(milliseconds=settings.max_wait_ms))
 
     @staticmethod
     def _identity(frame: BatchFrame) -> tuple[str, str, str]:
@@ -239,18 +276,25 @@ class InboundBatchCoordinator:
     def _media_count(batch: _Batch) -> int:
         return sum(m.frame.media_count for m in batch.members.values() if m.frame.kind == FRAME_MEDIA)
 
+    def _seal_if_due(self, batch: _Batch, now: float) -> bool:
+        if not batch.sealed and now >= batch.close_at:
+            self._seal(batch, "max_wait" if now >= batch.deadline else "quiet")
+        return batch.sealed
+
     def _seal(self, batch: _Batch, reason: str) -> None:
         if batch.sealed:
             return
         for member in batch.members.values():
             if member.status == "PENDING":
+                if member.frame.kind == FRAME_TEXT:
+                    # 文字已随登记持久化，接管时无需取件。
+                    member.status = "READY"
+                    continue
                 code = "ATTACHMENT_FETCH_TIMEOUT" if reason == "max_wait" else "ATTACHMENT_FETCH_FAILED"
                 member.failure = AttachmentFailure(key=f"{member.frame.message_id}#0", code=code)
                 member.status = "FAILED"
         batch.sealed, batch.reason = True, reason
         batch.event = self._merge(batch)
-        if self._batches.get(batch.route) is batch:
-            self._batches.pop(batch.route)
 
     @staticmethod
     def _merge(batch: _Batch) -> InboundEvent:
@@ -272,7 +316,7 @@ class InboundBatchCoordinator:
             attachments=tuple(ref for event in events for ref in event.attachments),
             attachment_keys=tuple(f.key for f in failures), attachment_failures=tuple(failures),
             reply_ref=primary.frame.reply_ref,
-            received_at=primary.event.received_at if primary.event is not None else datetime.now(UTC),
+            received_at=primary.event.received_at if primary.event is not None else primary.frame.received_at,
             require_complete_attachments=len(batch.members) > 1,
         )
 
@@ -317,20 +361,13 @@ class InboundBatchCoordinator:
             raise
 
     def _remaining(self, batch: _Batch) -> float:
-        if batch.sealed:
-            return 0.0
-        deadline = batch.deadline
-        if not any(m.status == "PENDING" for m in batch.members.values()):
-            deadline = min(deadline, batch.last_ready_at + batch.settings.quiet_ms / 1000)
-        return max(0.0, deadline - self._clock())
+        return 0.0 if batch.sealed else max(0.0, batch.close_at - self._clock())
 
     async def _attempt(self, batch: _Batch) -> None:
         try:
             async with batch.lock:
-                if not batch.sealed:
-                    if self._remaining(batch) > 0:
-                        return
-                    self._seal(batch, "max_wait" if self._clock() >= batch.deadline else "quiet")
+                if not self._seal_if_due(batch, self._clock()):
+                    return
                 await self._save(batch)
             if batch.event is None:
                 raise ValueError("sealed batch has no event")
@@ -342,6 +379,9 @@ class InboundBatchCoordinator:
             return
         finally:
             if batch.sealed:
+                # 首次发布结束前保留路由，让紧随的命令等到前批尝试入流。
+                if self._batches.get(batch.route) is batch:
+                    self._batches.pop(batch.route)
                 batch.attempted.set()
         self._forget(batch)
         logger.info("inbound_batch_flush batch_id=%s primary=%s members=%s reason=%s",

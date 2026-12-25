@@ -115,7 +115,7 @@ _FIELD_META: dict[str, dict[str, Any]] = {
         "min": 500,
         "max": 30000,
         "unit_key": "settings.unit.ms",
-        "effect_key": "settings.effect.new_message",
+        "effect_key": "settings.effect.attachment_batch_wait",
     },
     "im.inbound_batch_max_attachments": {
         "min": 1,

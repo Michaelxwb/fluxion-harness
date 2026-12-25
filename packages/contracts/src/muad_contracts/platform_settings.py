@@ -195,12 +195,12 @@ class ImSettings:
     #: 状态行与计时器的刷新节拍。与正文合并窗口共用「同一会话 30 条/分钟」的额度，
     #: 所以两者都取 2s（≈30 帧/分钟的上限，靠出站侧的最小时距兜底）。
     progress_interval_sec: float = 2.0
-    #: 同一 route 最后一条帧到达后的静默等待；纯文本回复主要延迟。
+    #: 同一路由成员全部就绪后的静默时间，受当前阶段剩余时间约束。
     inbound_batch_quiet_ms: int = field(
         default=300,
         metadata={"minimum": 100, "maximum": 2000, "unit": "ms"},
     )
-    #: 从批次创建起的最长等待；超过仍存在待取件成员则整批失败。
+    #: 每阶段上限。明确要求处理随附文件时先等首帧，再限时排队与取件，总计至多两倍。
     inbound_batch_max_wait_ms: int = field(
         default=5000,
         metadata={"minimum": 500, "maximum": 30000, "unit": "ms"},

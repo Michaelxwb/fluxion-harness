@@ -1,19 +1,133 @@
 # Agent Tools 需求与设计复核
 
+## 等价优化实测
+
+2026-12-26 · [需求范围](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [任务](agent-tools-package.md) · [人工场景](agent-tools-package.scenarios.md)
+
+**本期只接受功能等价且可证明有收益的优化。** 以下是本地候选方案的取舍依据。尚未合入实现，不能将样本结果记作 TASK 通过或生产收益。先由 TASK-001 固定实施前的版本、依赖和负载，再用同一套输入测候选与合入后的完整路径。工具定义移动本身不计作提速。
+
+### 本人任务列表的查询成本
+
+TASK-008。入口为 Worker 的 `TaskService.list → api/tasks.list_payloads`。当前分页、总数各查一次，`child_progress` 和 `artifact_presence` 分别读取子任务，最后按任务统计不同逻辑文件个数。候选保留分页和总数，合并后三次查询。用本页 ID 限定任务和直接子任务，一行一次判断有效产物是否存在，复用 `CURRENT_TASK_OUTPUT`、租户、未删除条件，并排除空逻辑文件 ID，等价于原去重计数大于零。按直接父子关系计算进度和文件标记，父子同页时各算各的直接关系。空页直接返回原有总数。
+
+本地 dev PostgreSQL 同一只读、可重复读快照，按同租户、同创建者取未删除任务，每页 20 条。2,421 条记录分为 122 个非空页，再取首个空页。样本累计覆盖 2,019 个直接子关系、122 个有文件标记的列表项，单页最多涉及 49 个直接子任务。逐页比对完整返回对象、次序和总数，123 页均一致。未比对线上数据或并发写入期间的结果。
+
+| 范围与指标 | 当前实现 | 三次查询候选 | 观察 |
+|---|---:|---:|---|
+| 每个非空页 / 空页的业务 SELECT | 5 / 2 | 3 / 2 | 空页继续跳过关联读取 |
+| 遍历 123 页一次的业务 SELECT | 612 | 368 | 减少 39.9% |
+| 遍历一次的共享缓冲区命中次数 | 215,429 | 154,554 | 减少 28.3% |
+| 单页 P50 / P95，毫秒 | 11.160 / 14.473 | 10.209 / 14.061 | 分别下降 8.5% 和 2.8% |
+| 四轮业务读取累计耗时，毫秒 | 5,763 | 5,202 | 下降约 9.7% |
+
+用 SQLAlchemy 记录业务语句，首轮按原绑定参数另跑 `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON)`，累加各语句执行根节点的块数。两组共享块读入、临时块读写均为零。共享命中包含重复访问，不能据此推断物理磁盘读取下降。随机打乱页序（种子 42），同页交替先后次序，去掉首轮后各测 492 次。计时覆盖会话、查询、对象装载和返回值组装，连接与外层只读事务已建立，不含鉴权、HTTP、模型和消息投递。
+
+**尾延迟仍需复测。** 四轮中第三轮全页 P95 从 13.109 升至 14.344 毫秒。另一组单测空页的 P95 从 8.123 升至 8.827 毫秒，空页两组 SQL 完全相同。应控制并发和后台负载，分开复测空页、首页、深页和高扇出页。合计值不能抵消可重复的局部退化。
+
+另外两组独立对照均在本地执行，绝对耗时不能跨组比较。
+
+- 保留独立文件查询，仅合并两次子任务读取时，非空页为 4 次 SELECT。首页与第 50 页的共享命中分别由 971、1,655 降至 680、1,364。三次查询候选在相同页的命中为 453、1,159。生产分布未知，需另测相关子查询的实际循环次数、子任务返回行数和内存峰值。
+- 取不同创建者范围的首页，交替预热两轮，再各测 60 次。范围内有 1、5、15 条记录时，当前与三次查询候选的 P50（毫秒）分别为 8.118 → 6.930、9.001 → 8.373、11.936 → 10.078，缓冲区命中分别为 42 → 11、194 → 49、648 → 132。样本结果均一致。
+
+### 定时查询和其他按需取列
+
+TASK-009。在同一租户、创建者和 Agent 的 2,385 条未删除任务范围内，复用真实 `DbTaskQuery.list_tasks`，在内存探针里给查询增加 `load_only(..., raiseload=True)`。按原创建时间倒序、ID 升序读取，保留 `result_json` 及原摘要提取逻辑。两组各一次 SELECT，53 列收窄为 11 列。每个上限交替预热 6 轮，再各计时 100 次，输出逐次相等。计时覆盖会话、查询、反序列化和摘要投影。
+
+| 定时列表 | 当前 P50 / P95，毫秒 | 候选 P50 / P95，毫秒 | P50 降幅 |
+|---|---:|---:|---:|
+| 取 10 条 | 1.513 / 2.070 | 0.932 / 1.516 | 38.4% |
+| 取 20 条 | 2.630 / 3.316 | 1.424 / 1.958 | 45.9% |
+
+此前[定时端查询计划实测](#定时端查询计划实测)在取 10 条时全列和摘要列各命中 29 次。此处仅观察到耗时下降，不能由列数推断读块或传输字节的变化。定时端仍只收 `limit` 或任务编号，保持原范围和返回结构，不追加总数或遍历。该样本与上面的本人列表相差 Agent 条件。
+
+以下仅核对了当前选列及调用方访问的属性，**未实测收益**。
+
+| 任务 | 现有读取和使用范围 | 必须补测 |
+|---|---|---|
+| TASK-008 详情 | `TaskService.detail` 每个子任务读取 53 列，`_child_payload` 和计数只需 `id/status/item_key/create_time` | 本人、管理详情，空子集、多子任务、失败计数、待答与事件顺序。主任务与时间线保持完整，禁止逐行补查 |
+| TASK-009 定时详情 | `DbTaskQuery.get_task` 与列表共用 `task_summary`，整行 53 列使用其中 11 列 | 存在、未找到、越权、摘要回退和大结果。保持相同错误和查询次数 |
+| TASK-017 计划列表 | `ScheduleReadService.list_page` 主查询投影 48 列，列表使用 7 个计划字段、2 个修订字段，另需修订存在性 | 保留外连接、缺修订时跳过、筛选总数、排序、最近执行和待处理信息。核对大配置的传输量和解码成本 |
+
+### 提示词与执行逻辑的局部耗时
+
+下表为本地内存探针，单位为微秒。每行只比较同一输入、同一段代码的处理成本，不累计为整轮耗时。未请求模型或外部服务，未测数据库收益。
+
+| 任务与入口 | 样本及现状 → 候选 | 等价边界与复测重点 |
+|---|---|---|
+| TASK-007 聊天 `SkillToolSet.search_skills` | 100 个中文技能，10 轮交替中位数。空查询 92.13 → 51.34，多词 96.17 → 95.37 | 无词时直接使用本次完整授权目录。10、100、500 项和 7 种输入的输出或错误一致，保留原匹配、排序、总数和截断 |
+| TASK-018 `_catalog_skills` 与 `DefaultPromptBuilder.build` | 100 个短条目渲染 300 → 100 次，目录片段 33 → 12 | 单次生成同时保留丢弃项。空目录、恰满、条数超限、字节超限、首条超限共 5 组合成样本核对了片段和丢弃项。完整提示词仍须逐字节比较，保留日志与指标，检索使用完整授权目录 |
+| TASK-019 `tools/pipeline.py` 参数校验 | `current_time` 的两次校验，5 组各 200 次的中位数 688 → 351 | 同一次调用复用校验器，钩子前后各校验一次。5 组输入含多错的 `schema_problem` 相同，保留原选错规则。补测钩子改参、无效 Schema、动态工具和并发 |
+| TASK-020 `MemoryToolSet._definitions` | 三份静态 Schema 的重复生成与模板深拷贝 464 → 40 | 样本内容一致，按开关装配，身份、处理器和可变对象隔离。`_recall_payload` 重复序列化的收益尚未测量，另核对 UTF-8 字节边界、截断标志和超限错误 |
+| TASK-021 `ToolRegistry.model_tools` | 30 份合成定义，5 轮列表构造合计 220 → 43 | 仅在同一注册表内复用，新增注册后失效。补测单轮、名称冲突、跨租户和动态 MCP，避免持有旧处理器 |
+| TASK-022 `skill_resources.search_literal` | 2,000 行中文、158,890 字节，默认 20 个命中，10 轮交替中位数。隔行命中 631 → 301，无命中 596 → 526 | 发现额外命中确认截断后仍逐行解码。216 组长度、上下文、查询和异常尾部对照一致，未减少文件读取量 |
+
+### 实施时复核
+
+在隔离夹具中按 TASK-001 重建上述数据形状，固定版本和输入，分别记录每个入口的成功、拒绝、空结果、重试与并发。比较完整请求中的提示词、工具定义和顺序，逐项核对返回、错误、权限、事件与副作用。对目标负载分别记录语句、读写块、临时读写、WAL、传输字节、CPU、内存、吞吐及 P50/P95。关键路径的退化、结果差异或无法复现的收益均须单独排查。仅有微测、未覆盖样本或历史回归通过，均不足以通过本期性能验收。
+
+TASK-001 和 TASK-023 在此分别记录实施前与合并后的结果。同一操作、数据分布、身份和负载使用同一组编号。原始记录只保存脱敏的统计与复测方法。各项候选只在其任务的 Verification 中记录单项差异，避免并行写入同一份证据。
+
+| 比较范围 | 应留存的数据 | TASK-001 | TASK-023 |
+|---|---|---|---|
+| 同等工作量与可复现性 | 代码和依赖版本、机器、数据规模、并发、样本比例、计时范围、预热、轮数与基准波动 | 待记录 | 待对照 |
+| 模型输入与业务等价 | Prompt 和工具定义字节差异数、逐页输出差异数、错误、执行与投递次数、权限及失败分支 | 待记录 | 待对照 |
+| 本人、管理、智能及计划列表 | 按入口记录每次操作的 SQL、事务、共享块命中与读入、临时块、WAL、传输和解码，细分空页及高扇出 | 待记录 | 待对照 |
+| 各关键路径与完整业务组合 | 同批有效操作总耗时、分路径 P50 和 P95、吞吐、成功率、CPU、内存和额外调用。附异常轮次复测与取舍 | 待记录 | 待对照 |
+
+### 文档修订时的检查
+
+2026-12-26 在本地工作区（HEAD `1f2ba84d`）检查 v0.8。16 个任务均为草稿。声明测试去重后有 59 个文件，pytest 收集 1,071 项。单独通过现有 `scripts/run_required_pytest.py --forbid-skips` 运行下列现状样本，105 项通过，无跳过。它们不覆盖尚未实现的优化，也不替代实施时的声明测试、真实用户旅程或性能复测。
+
+- 架构和 SDK 覆盖 `test_agent_tools_boundaries.py`、`test_import_direction.py`、`test_tool_registry.py`。
+- 内核覆盖 `test_prompt_builder.py`、`test_tool_execution_pipeline.py`、`test_tool_contract.py`、`test_skill_context_window.py`、`test_tool_events.py`。
+- 两端覆盖 `test_schedule_tool_policy.py`、`test_agentic_tool_capabilities.py`、`test_time_tools.py`。
+
 ## 本轮复核
 
-2026-12-25 · 工作树 HEAD `3cc7ea45`（包含本地未提交改动）。[PRD](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [前端设计](agent-tools-package.frontend.design.md) · [人工验收](agent-tools-package.scenarios.md)
+> 以下保留 2026-12-25 至 26 日前一版的现状调查与方案比较。表中的旧验收方向和修订建议只供追溯。搜索扩展、权限调整、替换查询协议、文件排序及标记、行内游标、恢复与通知规则、WebChat 展示均需独立评审。原 TASK-010 至 TASK-016 不在本期执行范围。本期范围以[现行 PRD](agent-tools-package.prd.md)及[任务文档](agent-tools-package.md)为准。
 
-**优先纠正三处误判。** 重复建设会覆盖已有共享实现。把所有投递问题归成一个分支会误改触发准入。只查看最终数据库字段会漏掉等待前已经记录、恢复后又丢失的结论。下方为观察到的事实及其影响，修正方案见两份设计。
+2026-12-25 基线为 `3cc7ea45`（含当时的本地改动）。2026-12-26 对照 `7f11a36c` 复核工具清单、搜索与迁移边界。[PRD](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [前端设计](agent-tools-package.frontend.design.md) · [人工验收](agent-tools-package.scenarios.md)
+
+**优先纠正三处误判。** 重复建设会覆盖已有共享实现。把所有投递问题归成一个分支会误改触发准入。只查看最终数据库字段会漏掉等待前已经记录、恢复后又丢失的结论。下方保留观察到的事实及其影响，本期仅执行现行设计中的等价部分。
 
 路径简写为 Runtime 的 `apps/agent-runtime/src/muad_agent_runtime`、Worker 的 `apps/agent-worker/src/muad_agent_worker`、前端的 `apps/console-platform/frontend/src/modules`。表内「复现」包含构造输入与隔离库探针，不代表真实渠道验收。
+
+### 内置工具清单与搜索复测
+
+2026-12-26 复核 `7f11a36c`。统计各条件下可注册的静态工具名称并集，含互斥的确认与拒绝、仅构造样本可达的 Worker 提问声明，不含动态 MCP、Skill 业务脚本或内部处理函数。Runtime 有 38 个名称，Worker 有 12 个，重合 10 个，去重共 40 个。单次注册仍由本次权限、快照、能力和会话决定。按正常创建入口比较聊天与定时智能执行，两端重合 9 个名称。
+
+| 范围 | 现有证据及结论 |
+|---|---|
+| 两端同名 | `current_time` 已共用 `muad_agent_core.time_tools.TimeToolSet`。仅搬现有实现并改两端和测试导入。包内已有 `read_attachment/view_image/execute`。技能读取与任务查询的五项仍需收拢。第十项 `ask_user` 分别见 Runtime `human_question.HumanQuestion.definition` 与 Worker `agentic/tools._register_human`，输入和使用场景不同，保留各自声明 |
+| Runtime 独有 | `SkillToolSet._definitions` 含 `search_skill_resource`，`BackgroundTaskToolSet._task_specs` 含 `answer_task`。两项工具声明移入 Runtime 子包。资源搜索仍按字面量，回答前仍核对任务和交互身份 |
+| Worker 独有 | `ScheduledPlatformTools.register` 注册 `record_result`。`agentic/run.execute_agentic` 对定时和非定时执行都构造 `ListOutputsTool`，只有非定时传入提问端口。两类执行都需验证产物授权 |
+| 动态工具 | Runtime `mcp_runtime_adapter.py` 和 Worker `agentic/tools._register_mcp` 依赖实际服务目录及授权。继续动态注册，不能把本次列表冻结成包内的固定能力 |
+
+**搜索退化复现。** 内存构造 81 个授权技能，前 80 个仅描述含「日报」，末项键为 `sales-report`、名称「销售日报」。调用现有 `AgenticSkillTools.search_skills`，并以 `_matches` 和 `bounded_catalog` 对照两版候选规则。数字是该样本处理器返回的条目数，未测真实模型的可见窗口。
+
+| 查询 | 当前 Worker | 原设计使用聊天目录行 | 修订方案模拟 |
+|---|---|---|---|
+| 日报 | 只返回销售日报 | 返回 58 项，漏掉销售日报 | Worker 保留唯一的名称命中，聊天将其放在描述匹配之前 |
+| 空查询 | 81 项 | 58 项 | Worker 仍为原序 81 项，聊天沿用原预算 |
+| 信息摘要，匹配前 80 项名称 | 80 项 | 58 项 | Worker 保留 80 项 |
+| 仅描述「销售业绩」或仅平台「交易」 | 无 | 命中销售日报 | 无直接命中时，两端均能找到销售日报 |
+
+另测完整名称、键的大小写、键名片段、多词和无命中，共 10 组查询。修订方案保留了这些样本原有的 Worker 键名命中。此处的排序调整和匹配扩展只作历史方案对照。现行 TASK-007 只优化聊天空查询的等价路径。其余实测沿用各自的版本。
+
+**现状回归。** 按源码中的工具声明和任务工具元组核对，40 个静态名称全部见[后端搬迁清单](agent-tools-package.backend.design.md)的 §3.3。2026-12-26 实跑 `test_import_direction.py`、`test_agent_tools_boundaries.py`、`test_time_tools.py`、`test_skill_tools.py`、`test_task_pending_human_answer.py`、`test_schedule_tool_policy.py`、`test_agentic_tool_capabilities.py`、`test_skill_context_window.py` 和 `test_prompt_builder.py`，共 113 项通过。此处只验证迁移前的实现。
+
+### 后台提问入口复核
+
+2026-12-26 从创建入口复核 `ask_user`。Runtime 的 `executor._agent_runner` 在聊天上下文齐备时注册提问。立即后台任务由 `CreateTaskRequest` 限制为 `SKILL`，`worker/dispatch.py` 将其交给技能执行器。调度的 `scheduler/fire.py` 创建 `SCHEDULED` 执行，`application/agentic/run.py` 明确不为其提供提问端口。参数确认发生在聊天中。任务的 `needs_attention` 结论本身不会触发提问。已有待答项仍可通过 `answer_task` 回答。
+
+`test_scheduled_v2_agentic_adapter.py` 的 `insert_task` 直接构造 `IMMEDIATE + AGENTIC`，绕过上述创建契约。用现有请求夹具逐项校验 `TaskType`，仅 `SKILL` 通过。定时工具注册的默认、通配和显式指定 `PLATFORM:ask_user` 样本均没有提问工具。为非定时智能执行样本注入挂起端口才注册。此处仅验证请求和注册，不表示用户可创建此类任务。创建契约、定时策略与答复测试共 10 项通过，与上面的回归有重合。
 
 ### 共享实现和重复范围
 
 | 现状 | 代码证据 | 对原范围的影响 |
 |---|---|---|
 | 典型交互 Runtime 与定时 Worker 可同时出现的内置同名工具有 9 个，具体集合随能力变化 | Runtime `application/executor.py`、`application/skill_tools.py`、`application/task_tools.py` 对照 Worker `application/agentic/tools.py` 和 `run.py`。不含动态 MCP 和非定时人工提问 | 其中 4 个已共享，5 个仍有独立定义。不能用固定数量代替逐场景目录比对 |
-| `current_time` 共用 `muad_agent_core.time_tools.TimeToolSet`。`execute` 共用 `muad_agent_tools/shared/execute.py` 的 `execute_definition`、`workspace_result` | Runtime `SkillToolSet._execute_definition` 和 Worker `_register_execute` 传入宿主能力。`muad_agent_tools/runtime/exports.py` 已含两项导出，`ports.py` 已有实际使用者 | 去掉重建包、接入依赖、时间及导出搬迁、重写执行工厂。仍要校准传入的能力与提示 |
+| `current_time` 共用 `muad_agent_core.time_tools.TimeToolSet`。`execute` 共用 `muad_agent_tools/shared/execute.py` 的 `execute_definition`、`workspace_result` | Runtime `SkillToolSet._execute_definition` 和 Worker `_register_execute` 传入宿主能力。`muad_agent_tools/runtime/exports.py` 已含两项导出，`ports.py` 已有实际使用者 | 无需重建包、接入依赖、搬迁导出或重写执行工厂。时间工具仅调整模块归属。仍要校准传入的能力与提示 |
 | `read_attachment` 和 `view_image` 共享 | `muad_agent_tools/shared/{attachments,archive_reader,member_paths}.py`、`AttachmentPort`。Runtime `application/attachments/tools.py` 分开注册读和看，搜索复用抽取缓存。Worker `application/agentic/run.py` 的 `_attachment_tools` 接入。解析库在函数内加载，抽取使用有界专用线程池 | [A09 / TASK-006](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md) 已落地。Runtime 的附件搜索、写入、交付和创建压缩包仍单独存在 |
 | `load_skill/search_skills/read_skill_resource` 及 `list_tasks/get_task` 还有两套定义 | Runtime `application/{skill_tools,task_tools}.py`，Worker `application/agentic/{tools,task_query}.py`、`worker/agentic_skills.py` | 同名只收拢共性。清单字段、错误次序、结果外置与并发边界先锁定。Worker 独有的 `list_outputs` 也纳入盘点 |
 
@@ -55,7 +169,7 @@
 | 仅零字节 / 缺少尝试信息 / 仅内部结果 | 否 / 否 / 否 | 1 / 1 / 0 |
 | 文件属主与执行人不同 | 是 | 0 |
 
-`CURRENT_TASK_OUTPUT` 校验非空和所属尝试。聊天清单核验文件及任务归属，按逻辑文件取最新版，但没有标明哪份符合本次交付条件。`test_scheduled_v2_task_artifacts.py` 的 `test_new_attempt_is_a_new_logical_file` 证明重试会产生新的逻辑文件，按版本去重无法消除同名歧义。以上样本只证明查询差异，不能据此推断已发生误发或估算影响量。TASK-008 补齐当前文件标记和权限验证，保留历史文件的授权访问。
+`CURRENT_TASK_OUTPUT` 校验非空和所属尝试。聊天清单核验文件及任务归属，按逻辑文件取最新版，但没有标明哪份符合本次交付条件。`test_scheduled_v2_task_artifacts.py` 的 `test_new_attempt_is_a_new_logical_file` 证明重试会产生新的逻辑文件，按版本去重无法消除同名歧义。以上样本只证明查询差异，不能据此推断已发生误发或估算影响量。新增标记和调整文件顺序已从 TASK-008 移出。
 
 另用同一只读环境验证候选 SQL。先限定租户、执行人、Agent、任务及直接子任务，在同一查询中复用 `CURRENT_TASK_OUTPUT` 标明本次文件，按逻辑文件取最新版，本次文件优先，再按创建时间和 ID 排序分页。上述 8 组样本均符合预期。补测父子尝试不同、越权、软删、孙任务、未限定方向和逐条翻页，授权旧件仍可见，当前文件未被同名旧件挤出首页。仅验证了合成数据上的查询结果，实际取件、交付和性能待实施后验证。
 
@@ -190,7 +304,7 @@ tests/frontend/test_async_skill_background_task_center_ui.py
 
 ## 历史评审原文
 
-> 以下为 2026-12-12 的原始记录，含当时的测试数字及已过时的投递路径。当前实施范围以本轮复核及[现行 PRD](agent-tools-package.prd.md)为准。
+> 以下为 2026-12-12 的原始记录，含当时的测试数字及已过时的投递路径。文中的「本期」仅指当时的建议。当前实施范围见[现行 PRD](agent-tools-package.prd.md)。
 
 <details>
 <summary>展开历史评审（932223bc）</summary>
