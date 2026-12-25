@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import compileall
 import hashlib
-import logging
 import os
 import shutil
 import tempfile
@@ -11,9 +10,11 @@ import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
+from muad_logging import get_logger
+
 from .nfs import NfsArtifactStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Closed status vocabulary for the host-owned precompile counter.
 PRECOMPILE_PRECOMPILED = "PRECOMPILED"

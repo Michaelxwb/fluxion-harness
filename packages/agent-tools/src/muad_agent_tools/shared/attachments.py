@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import logging
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -31,6 +30,7 @@ from muad_agent_core.tools import (
     ToolResult,
 )
 from muad_contracts import is_archive_media_type
+from muad_logging import get_logger
 
 from .archive_reader import ArchiveReadError, render_archive_text
 
@@ -277,7 +277,7 @@ async def _acquire_slot() -> None:
     global _available
     with _PARSE_STUCK_LOCK:
         if _PARSE_STUCK >= MAX_DOCUMENT_PARSE_WORKERS:
-            logging.getLogger(__name__).error("document_parse_pool_exhausted stuck=%d", _PARSE_STUCK)
+            get_logger(__name__).error("document_parse_pool_exhausted stuck=%d", _PARSE_STUCK)
             raise AttachmentToolError(
                 ATTACHMENT_EXTRACT_FAILED, "文档解析线程池暂不可用，请联系管理员检查未返回的解析线程"
             )

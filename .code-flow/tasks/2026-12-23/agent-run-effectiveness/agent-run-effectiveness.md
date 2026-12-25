@@ -2404,3 +2404,87 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 ### Verification
 
 - 尚未执行。修复前四次失败记录见 TASK-021 Verification。
+
+## TASK-036: PR #79 后端回归修复
+
+- **Status**: done
+- **Depends**: TASK-006, TASK-008, TASK-013, TASK-015, TASK-018
+- **Source**: [check #734](https://github.com/Michaelxwb/fluxion-harness/actions/runs/51812032139)
+- **Scenarios**: S-05, S-08, S-16, S-18, E-15, E-22
+- **Spec-Refs**: logging/harness-log, test/harness-test, arch/harness-arch#RULE-001, snapshot/harness-snapshot#RULE-003, worker/harness-worker#RULE-worker-001, artifact/harness-skill#RULE-006
+- **Paths**: packages/agent-tools/src/muad_agent_tools/shared/attachments.py, packages/artifact-store/src/muad_artifact_store/skill_cache.py, packages/artifact-store/pyproject.toml, uv.lock, docs/configuration-inventory.csv, tests/architecture/test_learning_wiring_inventory.py, tests/architecture/test_scheduled_v2_lifecycle_wiring.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_learning_family_wiring.py, tests/agent_runtime/test_scheduled_v2_runtime_adapter.py, tests/agent_worker/test_capacity_webchat_worker_wiring.py, tests/agent_worker/test_scheduled_v2_observability.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "fast",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "--tb=short", "-m", "not capacity_load",
+      "tests/architecture/test_learning_wiring_inventory.py",
+      "tests/architecture/test_scheduled_v2_lifecycle_wiring.py",
+      "tests/test_logging.py",
+      "tests/test_skill_artifact_cache.py",
+      "tests/agent_core/test_shared_attachment_tools.py",
+      "tests/architecture/test_agent_tools_boundaries.py",
+      "tests/architecture/test_import_direction.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  },
+  {
+    "id": "runtime",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "--tb=short", "-m", "not capacity_load",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_learning_family_wiring.py",
+      "tests/agent_runtime/test_scheduled_v2_runtime_adapter.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_wiring.py::test_b294_lifespan_runs_independent_maintenance_loops_and_stops_them_on_exit"
+    ],
+    "timeout": 600,
+    "parallel": false
+  },
+  {
+    "id": "worker",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "--tb=short", "-m", "not capacity_load",
+      "tests/agent_worker/test_capacity_webchat_worker_wiring.py",
+      "tests/agent_worker/test_scheduled_v2_observability.py",
+      "tests/agent_worker/test_execution_outcomes.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+修复附件解析和缓存日志入口。按生产调用验证监督器退出、等待事务回滚、学习族切换和挂起端装配。用合法失败信封验证冻结重试策略，保持指标标签封闭。
+
+### Checklist
+
+- [x] 在隔离环境按分片复现 8 条失败。
+- [x] 两个共享包使用统一日志入口，依赖和配置盘点一致。
+- [x] 按实际等待与关闭路径验证，保留租约、重试安全性及敏感标签断言。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-26] created · PR #79 复现并确认修复范围。
+- [2026-12-25T16:39:54.952Z] started tests=517506a2f6f1
+
+### Verification
+
+- 7f11a36c 按 #734 失败节点分进程复跑，fast、runtime、worker 分别复现 3、3、2 条，错误与 CI 一致。
+- 2026-12-25T16:44:48.964Z PASS commands=3/3 executed=3 deduped=0 elapsed=108158ms tests=517506a2f6f1 head=7f11a36c45d6 dirty=1
+  - fast PASS exit=0
+  - runtime PASS exit=0
+  - worker PASS exit=0

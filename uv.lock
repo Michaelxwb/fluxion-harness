@@ -1459,6 +1459,12 @@ requires-dist = [
 name = "muad-artifact-store"
 version = "0.1.0"
 source = { editable = "packages/artifact-store" }
+dependencies = [
+    { name = "muad-logging" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "muad-logging", editable = "packages/logging-kit" }]
 
 [[package]]
 name = "muad-common"

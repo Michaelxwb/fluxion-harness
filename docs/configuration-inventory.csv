@@ -2758,9 +2758,9 @@ packages/api-kit/src/muad_api/security.py,15,BEARER_PREFIX,'bearer ',python-cons
 packages/api-kit/src/muad_api/security.py,16,INTERNAL_SERVICE_HEADER,'X-Internal-Service',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/artifact-store/src/muad_artifact_store/immutable.py,23,STREAM_CHUNK_BYTES,1 << 20,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/artifact-store/src/muad_artifact_store/nfs.py,15,STAGING_DIR,'.staging',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/artifact-store/src/muad_artifact_store/skill_cache.py,19,PRECOMPILE_PRECOMPILED,'PRECOMPILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/artifact-store/src/muad_artifact_store/skill_cache.py,20,PRECOMPILE_DEGRADED,'DEGRADED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/artifact-store/src/muad_artifact_store/skill_cache.py,21,PRECOMPILE_SKIPPED,'SKIPPED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/artifact-store/src/muad_artifact_store/skill_cache.py,20,PRECOMPILE_PRECOMPILED,'PRECOMPILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/artifact-store/src/muad_artifact_store/skill_cache.py,21,PRECOMPILE_DEGRADED,'DEGRADED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/artifact-store/src/muad_artifact_store/skill_cache.py,22,PRECOMPILE_SKIPPED,'SKIPPED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/common/src/muad_common/auth_cache.py,41,AUTH_CACHE_ROOT,'muad:authcache',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/common/src/muad_common/auth_cache.py,43,READY_PREFIX,'READY:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/common/src/muad_common/auth_cache.py,127,_READ_CACHED,"""\nlocal barrier = redis.call('GET', KEYS[1])\nif barrier then\n  if string.sub(barrier, 1, 6) ~= 'READY:' then\n    return {0, barrier}\n  end\nend\nlocal payload = redis.call('GET', KEYS[2])\nif not payload then\n  return {2, ''}\nend\nlocal ver = redis.call('GET', KEYS[3])\nif not ver or ver ~= ARGV[1] then\n  return {2, ''}\nend\nif ARGV[3] == '1' then\n  local epoch = redis.call('GET', KEYS[4])\n  if not epoch or epoch ~= ARGV[2] then\n    return {2, ''}\n  end\nend\nreturn {1, payload}\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
