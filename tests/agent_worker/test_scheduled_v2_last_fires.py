@@ -15,6 +15,7 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_agent_worker.application.schedule_read import ScheduleReadService
+from muad_agent_worker.infrastructure.models.task import TaskSchedule
 from sqlalchemy import inspect
 
 from agent_worker.conftest import TenantContext
@@ -327,3 +328,40 @@ async def test_last_fire_query_is_lateral_bounded_across_history_growth(
     assert not any("latest" in str(name) or "recent" in str(name) for name in indexes), (
         "最近 Fire 不新增索引，避免写放大"
     )
+
+
+async def test_list_projection_and_missing_revision_pagination(tenant: TenantContext) -> None:
+    ids = sorted([(await seed_schedule(tenant, status="PAUSED"))[0] for _ in range(3)])
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.tenant_id == tenant.tenant_id)
+            .values(update_time=NOW)
+        )
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.id == ids[0])
+            .values(current_revision_id=None, update_time=NOW)
+        )
+    sql: list[str] = []
+
+    def capture(_conn, _cursor, statement: str, *_args) -> None:
+        sql.append(statement)
+
+    async with tenant.session_factory() as session:
+        service = ScheduleReadService(session)
+        conn = (await session.connection()).sync_connection
+        sa.event.listen(conn, "before_cursor_execute", capture)
+        assert await service.list_page(tenant_id=tenant.tenant_id, agent_ids=()) == ([], 0)
+        assert not sql
+        for page in (1, 2):
+            rows, total = await service.list_page(tenant_id=tenant.tenant_id, page=page, page_size=2)
+            assert total == 3 and [item.schedule_id for item in rows] == [ids[page]]
+            assert rows[0].last_fire is None and not rows[0].pending_human
+            assert len(sql) == 4
+            projection = sql[1].split("FROM", 1)[0]
+            assert len(projection.split(",")) == 10
+            assert "payload_json" not in projection and "context_json" not in projection
+            sql.clear()
+        assert await service.list_page(tenant_id=tenant.tenant_id, page=3, page_size=2) == ([], 3)
+        assert len(sql) == 2

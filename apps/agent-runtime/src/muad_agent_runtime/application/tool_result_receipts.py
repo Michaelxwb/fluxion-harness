@@ -16,7 +16,7 @@ from muad_contracts import (
     canonical_json,
 )
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import Select, false, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
@@ -79,16 +79,19 @@ async def lock_run_source(
         raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
     if not with_continuation:
         return locked, None
-    continuation = await session.scalar(
+    return locked, await session.scalar(locked_continuation(tenant, run.id))
+
+
+def locked_continuation(tenant: str, run_id: UUID) -> Select[tuple[RunContinuation]]:
+    return (
         select(RunContinuation)
         .where(
-            RunContinuation.run_id == run.id,
+            RunContinuation.run_id == run_id,
             RunContinuation.tenant_id == tenant,
-            RunContinuation.is_deleted.is_(False),
+            RunContinuation.is_deleted == false(),
         )
         .with_for_update()
     )
-    return locked, continuation
 
 
 async def _lock_operation(

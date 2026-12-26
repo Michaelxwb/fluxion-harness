@@ -14,8 +14,8 @@ from muad_agent_runtime.application.async_tools import continuation_service
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.channel_conversations import (
     ConversationScope,
-    _latest_entry_thread_conversation,
     conversation_recency_key,
+    resolve_source_conversation,
 )
 from muad_agent_runtime.application.channel_retention import (
     RetentionPolicy,
@@ -133,6 +133,25 @@ async def _seed_run(
         return run.id
 
 
+async def test_source_event_lookup_can_use_tenant_source_index(tenant: TenantContext) -> None:
+    conversation = await _seed_conversation(tenant, entry_id=uuid.uuid4())
+    queries: list[sa.ClauseElement] = []
+    async with get_session_factory()() as session:
+        @event.listens_for(session.sync_session, "do_orm_execute")
+        def capture(state: sa.orm.ORMExecuteState) -> None:
+            if state.is_select:
+                queries.append(state.statement)
+
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id, conversation_id=conversation.id, run_id=uuid.uuid4(),
+            event_type="RUN_CREATED", payload={}, source_event_id=uuid.uuid4(),
+        )
+
+    lookup, = (q for q in queries if "FROM runtime.canonical_event" in _compiled(q))
+    plan = await _explain(lookup)
+    assert "uq_canonical_event_source" in plan, plan
+
+
 async def test_claim_continuation_uses_exists_without_outerjoin_and_index(
     tenant: TenantContext,
 ) -> None:
@@ -232,7 +251,7 @@ async def test_conversation_recency_uses_user_message_index_and_semantics(
     plan = await _explain(order)
     assert "ix_canonical_event_user_message_recency" in plan, plan
     async with get_session_factory()() as session:
-        latest = await _latest_entry_thread_conversation(
+        latest = await resolve_source_conversation(
             session,
             ConversationScope(
                 tenant_id=tenant.tenant_id,
@@ -241,6 +260,7 @@ async def test_conversation_recency_uses_user_message_index_and_semantics(
                 entry_id=entry_id,
                 external_thread_id="",
             ),
+            conversation_id=None,
         )
     assert latest is not None and latest.id == first.id
 

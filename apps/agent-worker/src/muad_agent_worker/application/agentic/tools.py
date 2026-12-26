@@ -42,7 +42,6 @@ from muad_agent_core.adjudication import (
 )
 from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.skill import SkillContractError
-from muad_agent_core.time_tools import TimeToolSet
 from muad_agent_core.tools import (
     ArtifactRef,
     PreparedToolCall,
@@ -51,6 +50,7 @@ from muad_agent_core.tools import (
     ToolDefinition,
     ToolEffect,
     ToolError,
+    ToolHandler,
     ToolNotFoundError,
     ToolPolicyDecision,
     ToolRegistry,
@@ -59,12 +59,22 @@ from muad_agent_core.tools import (
 )
 from muad_agent_core.tools.pipeline import compute_args_hash
 from muad_agent_tools.shared.execute import execute_definition
+from muad_agent_tools.shared.skills import skill_read_definitions
+from muad_agent_tools.shared.time_tools import TimeToolSet
+from muad_agent_tools.worker.execution import (
+    ASK_USER_ALLOWLIST_KEY,
+    ASK_USER_TOOL,
+    LIST_OUTPUTS_TOOL,
+    RECORD_RESULT_ALLOWLIST_KEY,
+    RECORD_RESULT_TOOL,
+    ask_user_definition,
+)
+from muad_agent_tools.worker.tasks import MAX_LIST_TASKS, task_read_definitions
 from muad_contracts import (
     SnapshotSkill,
     SnapshotTool,
     ToolRetrySafety,
 )
-from muad_contracts.skill_invocation import validate_skill_argv
 from muad_logging import get_logger
 from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES
 
@@ -75,27 +85,24 @@ from .mcp import (
     mcp_tool_name,
     mcp_tool_trust,
 )
-from .output_tools import LIST_OUTPUTS_TOOL, ListOutputsTool
+from .output_tools import ListOutputsTool
 from .skill_router import SkillExecutionRouter
 from .snapshot import FrozenAgenticExecution
-from .turn_result import RECORD_RESULT_ALLOWLIST_KEY, RECORD_RESULT_TOOL, ResultRecorder
+from .turn_result import ResultRecorder
 from .workspace import WorkspaceShellTool
 
 TOOL_NOT_ALLOWED = "TOOL_NOT_ALLOWED"
 EXECUTE_TOOL = "execute"
-#: Skill 工具没有服务端 input schema：入参是任意 JSON，不能把“未知 schema”当成“禁止参数”。
-FREE_FORM_TOOL_SCHEMA = {"type": "object", "additionalProperties": True}
-ASK_USER_TOOL = "ask_user"
-ASK_USER_ALLOWLIST_KEY = "PLATFORM:ask_user"
-ASK_USER_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["question"],
-    "properties": {
-        "question": {"type": "string", "minLength": 1, "maxLength": 2000},
-        "input_schema": {"type": "object"},
-    },
-    "additionalProperties": False,
-}
+
+
+class _SkillReader(Protocol):
+    async def load_skill(self, skill_key: str) -> str: ...
+
+    async def read_skill_resource(
+        self, skill_key: str, relative: str, *, offset_line: int, limit_lines: int
+    ) -> str: ...
+
+    async def search_skills(self, query: str) -> str: ...
 
 
 class SkillToolRunner(Protocol):
@@ -282,6 +289,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _platform_enabled(tools_allow: tuple[str, ...], name: str) -> bool:
+    return not tools_allow or tools_allow == ("*",) or f"PLATFORM:{name}" in tools_allow
+
+
 @dataclass(frozen=True, slots=True)
 class ScheduledPlatformTools:
     """AGENT_TURN 的定时上下文平台工具：可信时间 + 结构化结果记录。
@@ -300,10 +311,9 @@ class ScheduledPlatformTools:
         registry: ToolRegistry,
         allowed: dict[str, RegisteredTool],
         *,
-        current_time: bool,
-        task_query: bool = False,
+        tools_allow: tuple[str, ...],
     ) -> None:
-        if current_time:
+        if _platform_enabled(tools_allow, "current_time"):
             TimeToolSet(
                 zone=self.zone,
                 clock=self.clock,
@@ -312,8 +322,8 @@ class ScheduledPlatformTools:
             allowed["current_time"] = RegisteredTool(
                 "current_time", "PLATFORM:current_time", "PLATFORM"
             )
-        if task_query and self.task_query is not None:
-            _register_task_query(registry, allowed, self.task_query)
+        if self.task_query is not None:
+            _register_task_query(registry, allowed, self.task_query, tools_allow)
         self.result_recorder.register(registry)
         allowed[RECORD_RESULT_TOOL] = RegisteredTool(
             RECORD_RESULT_TOOL, RECORD_RESULT_ALLOWLIST_KEY, "PLATFORM"
@@ -324,6 +334,7 @@ def _register_task_query(
     registry: ToolRegistry,
     allowed: dict[str, RegisteredTool],
     query: TaskQueryPort,
+    tools_allow: tuple[str, ...],
 ) -> None:
     """Owner-scoped read-only task facts; list is bounded, get is exact-id only."""
 
@@ -333,7 +344,7 @@ def _register_task_query(
             return ToolResult(
                 json.dumps({"status": "INVALID", "error": "limit must be an integer"})
             )
-        limit = max(1, min(raw_limit, 20))
+        limit = max(1, min(raw_limit, MAX_LIST_TASKS))
         items = await query.list_tasks(limit=limit)
         return ToolResult(json.dumps({"tasks": items}, ensure_ascii=False, default=str))
 
@@ -354,41 +365,11 @@ def _register_task_query(
             )
         )
 
-    for name, description, schema, handler in (
-        (
-            "list_tasks",
-            "List this creator's recent tasks (bounded, newest first). Use it to inspect "
-            "previous scheduled executions; task summaries only.",
-            {
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-                },
-                "additionalProperties": False,
-            },
-            list_tasks,
-        ),
-        (
-            "get_task",
-            "Read one task by id, scoped to this creator and agent. Returns a bounded summary.",
-            {
-                "type": "object",
-                "properties": {"task_id": {"type": "string"}},
-                "required": ["task_id"],
-                "additionalProperties": False,
-            },
-            get_task,
-        ),
-    ):
-        registry.register(
-            ToolDefinition(
-                name=name,
-                description=description,
-                input_schema=schema,
-                effect=ToolEffect.READ,
-                handler=handler,
-            )
-        )
+    for definition in task_read_definitions(list_tasks=list_tasks, get_task=get_task):
+        name = definition.name
+        if not _platform_enabled(tools_allow, name):
+            continue
+        registry.register(definition)
         allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
 
 
@@ -643,21 +624,18 @@ def build_registry(
     _register_mcp(frozen, registry, allowed, allowlist, mcp_ids, mcp)
     _register_execute(frozen, registry, allowed, skills, workspace)
     if platform is not None and frozen.scheduled:
-        configured = frozen.tools_allow
-        follows_owner = not configured or "*" in configured
-        current_time = follows_owner or "PLATFORM:current_time" in configured
-        task_query = follows_owner or any(
-            f"PLATFORM:{name}" in configured for name in ("list_tasks", "get_task")
-        )
-        platform.register(
-            registry, allowed, current_time=current_time, task_query=task_query
-        )
+        platform.register(registry, allowed, tools_allow=frozen.tools_allow)
     if human is not None:
         _register_human(registry, allowed, human, deadline_at=frozen.deadline_at)
     if attachments is not None:
         attachments.register(registry)
         for name in ("read_attachment", "view_image"):
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
+    if outputs is not None:
+        outputs.register(registry)
+        allowed[LIST_OUTPUTS_TOOL] = RegisteredTool(
+            LIST_OUTPUTS_TOOL, f"PLATFORM:{LIST_OUTPUTS_TOOL}", "PLATFORM"
+        )
     result = AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
     result.adjudication = _build_task_adjudication(
         registry,
@@ -667,11 +645,6 @@ def build_registry(
         resumed_effective_risk=resumed_effective_risk,
         persist_effective_risk=persist_effective_risk,
     )
-    if outputs is not None:
-        outputs.register(registry)
-        allowed[LIST_OUTPUTS_TOOL] = RegisteredTool(
-            LIST_OUTPUTS_TOOL, f"PLATFORM:{LIST_OUTPUTS_TOOL}", "PLATFORM"
-        )
     return result
 
 
@@ -714,18 +687,7 @@ def _register_human(
             )
         return ToolResult(json.dumps({"status": "QUESTION_PENDING"}, ensure_ascii=False))
 
-    registry.register(
-        ToolDefinition(
-            name=ASK_USER_TOOL,
-            description=(
-                "Ask the user for missing information or confirmation. The execution pauses at "
-                "the end of this turn and resumes with the user's answer."
-            ),
-            input_schema=ASK_USER_SCHEMA,
-            effect=ToolEffect.READ,
-            handler=ask,
-        )
-    )
+    registry.register(ask_user_definition(ask))
     allowed[ASK_USER_TOOL] = RegisteredTool(ASK_USER_TOOL, ASK_USER_ALLOWLIST_KEY, "PLATFORM")
 
 
@@ -833,30 +795,15 @@ def _mcp_handler(
     return call
 
 
-def _register_execute(
-    frozen: FrozenAgenticExecution,
-    registry: ToolRegistry,
-    allowed: dict[str, RegisteredTool],
-    skills: SkillToolRunner | None,
-    workspace: WorkspaceShellTool | None = None,
-) -> None:
-    """One model-facing entry: execute(target=skill|workspace)."""
-    if skills is None and workspace is None:
-        return
-    router = (
-        SkillExecutionRouter(
-            skills=frozen.snapshot.skills,
-            tools=frozen.snapshot.tools,
-            allowlist=frozen.snapshot.allowlist,
-            skill_grants=frozen.snapshot.grants.skill_grants,
-        )
-        if skills is not None
-        else None
+def _execute_skill_handler(frozen: FrozenAgenticExecution, skills: SkillToolRunner) -> ToolHandler:
+    router = SkillExecutionRouter(
+        skills=frozen.snapshot.skills,
+        tools=frozen.snapshot.tools,
+        allowlist=frozen.snapshot.allowlist,
+        skill_grants=frozen.snapshot.grants.skill_grants,
     )
 
     async def execute_skill(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        if skills is None or router is None:
-            raise ToolError("SKILL_NOT_EFFECTIVE", "no skill is effective")
         route = router.resolve(arguments.get("skill_key"), arguments.get("tool"))
         input_value = router.validate_input(route, arguments.get("input"))
         argv = router.validate_argv(arguments.get("argv"))
@@ -875,18 +822,35 @@ def _register_execute(
             raise _skill_error(exc) from exc
         return content if isinstance(content, ToolResult) else ToolResult(content)
 
+    return execute_skill
+
+
+def _register_execute(
+    frozen: FrozenAgenticExecution,
+    registry: ToolRegistry,
+    allowed: dict[str, RegisteredTool],
+    skills: SkillToolRunner | None,
+    workspace: WorkspaceShellTool | None = None,
+) -> None:
+    """One model-facing entry: execute(target=skill|workspace)."""
+    if skills is None and workspace is None:
+        return
+
     def write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
         if arguments.get("target") == "workspace":
             return frozenset({_workspace_write_target(frozen.task.id)})
         key = arguments.get("skill_key")
         return frozenset({f"skill:{key}" if isinstance(key, str) and key else "skill"})
 
-    registry.register(execute_definition(
-        skill=execute_skill if skills is not None else None,
-        workspace=workspace.execute if workspace else None,
-        platforms=bool(workspace and workspace.supports_platforms),
-        multi_tool=True, write_targets=write_targets,
-    ))
+    registry.register(
+        execute_definition(
+            skill=_execute_skill_handler(frozen, skills) if skills is not None else None,
+            workspace=workspace.execute if workspace else None,
+            platforms=bool(workspace and workspace.supports_platforms),
+            multi_tool=True,
+            write_targets=write_targets,
+        )
+    )
     allowed[EXECUTE_TOOL] = RegisteredTool(
         EXECUTE_TOOL,
         "SKILL:execute" if skills is not None else "PLATFORM:execute",
@@ -894,163 +858,52 @@ def _register_execute(
     )
 
     if hasattr(skills, "load_skill"):
-        instruction_skills = cast(Any, skills)
+        _register_skill_reads(registry, allowed, cast(_SkillReader, skills))
 
-        async def load_skill(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-            key = arguments.get("skill_key")
-            if not isinstance(key, str) or not key:
-                raise ToolError("COMMON_VALIDATION_ERROR", "skill_key must be a non-empty string")
-            return ToolResult(await instruction_skills.load_skill(key))
 
-        async def read_resource(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-            key = arguments.get("skill_key")
-            path = arguments.get("path")
-            if not isinstance(key, str) or not key or not isinstance(path, str) or not path:
-                raise ToolError("COMMON_VALIDATION_ERROR", "skill_key and path are required")
-            offset_line = arguments.get("offset_line", 0)
-            limit_lines = arguments.get("limit_lines", MAX_RESOURCE_PAGE_LINES)
-            if type(offset_line) is not int or offset_line < 0:
-                raise ToolError("COMMON_VALIDATION_ERROR", "offset_line must be non-negative")
-            if type(limit_lines) is not int or not 1 <= limit_lines <= MAX_RESOURCE_PAGE_LINES:
-                raise ToolError(
-                    "COMMON_VALIDATION_ERROR",
-                    f"limit_lines must be in 1..{MAX_RESOURCE_PAGE_LINES}.",
-                )
-            return ToolResult(
-                await instruction_skills.read_skill_resource(
-                    key, path, offset_line=offset_line, limit_lines=limit_lines
-                )
+def _register_skill_reads(
+    registry: ToolRegistry, allowed: dict[str, RegisteredTool], instruction_skills: _SkillReader
+) -> None:
+    async def load_skill(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        key = arguments.get("skill_key")
+        if not isinstance(key, str) or not key:
+            raise ToolError("COMMON_VALIDATION_ERROR", "skill_key must be a non-empty string")
+        return ToolResult(await instruction_skills.load_skill(key))
+
+    async def read_resource(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        key = arguments.get("skill_key")
+        path = arguments.get("path")
+        if not isinstance(key, str) or not key or not isinstance(path, str) or not path:
+            raise ToolError("COMMON_VALIDATION_ERROR", "skill_key and path are required")
+        offset_line = arguments.get("offset_line", 0)
+        limit_lines = arguments.get("limit_lines", MAX_RESOURCE_PAGE_LINES)
+        if type(offset_line) is not int or offset_line < 0:
+            raise ToolError("COMMON_VALIDATION_ERROR", "offset_line must be non-negative")
+        if type(limit_lines) is not int or not 1 <= limit_lines <= MAX_RESOURCE_PAGE_LINES:
+            raise ToolError(
+                "COMMON_VALIDATION_ERROR",
+                f"limit_lines must be in 1..{MAX_RESOURCE_PAGE_LINES}.",
             )
-
-        async def search(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-            query = arguments.get("query", "")
-            if not isinstance(query, str):
-                raise ToolError("COMMON_VALIDATION_ERROR", "query must be a string")
-            return ToolResult(await instruction_skills.search_skills(query))
-
-        registry.register(
-            ToolDefinition(
-                name="load_skill",
-                description="Load a frozen skill's instructions.",
-                input_schema={
-                    "type": "object",
-                    "required": ["skill_key"],
-                    "additionalProperties": False,
-                    "properties": {"skill_key": {"type": "string"}},
-                },
-                effect=ToolEffect.READ,
-                handler=load_skill,
-                externalizable_result=False,
-                capabilities=frozenset({ToolCapability.SKILL_INSTRUCTIONS}),
+        return ToolResult(
+            await instruction_skills.read_skill_resource(
+                key, path, offset_line=offset_line, limit_lines=limit_lines
             )
         )
-        registry.register(
-            ToolDefinition(
-                name="read_skill_resource",
-                description="Read one text resource from a frozen skill.",
-                input_schema={
-                    "type": "object",
-                    "required": ["skill_key", "path"],
-                    "additionalProperties": False,
-                    "properties": {
-                        "skill_key": {"type": "string"},
-                        "path": {"type": "string"},
-                        "offset_line": {"type": "integer", "minimum": 0},
-                        "limit_lines": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": MAX_RESOURCE_PAGE_LINES,
-                        },
-                    },
-                },
-                effect=ToolEffect.READ,
-                handler=read_resource,
-                externalizable_result=False,
-                capabilities=frozenset({ToolCapability.SKILL_RESOURCE}),
-            )
+
+    async def search(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        query = arguments.get("query", "")
+        if not isinstance(query, str):
+            raise ToolError("COMMON_VALIDATION_ERROR", "query must be a string")
+        return ToolResult(await instruction_skills.search_skills(query))
+
+    for definition in skill_read_definitions(
+        load=load_skill, search=search, read=read_resource,
+        max_page_lines=MAX_RESOURCE_PAGE_LINES, worker=True,
+    ):
+        registry.register(definition)
+        allowed[definition.name] = RegisteredTool(
+            definition.name, f"PLATFORM:{definition.name}", "PLATFORM"
         )
-        registry.register(
-            ToolDefinition(
-                name="search_skills",
-                description="Search the frozen skill catalog by key or name.",
-                input_schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {"query": {"type": "string"}},
-                },
-                effect=ToolEffect.READ,
-                handler=search,
-                capabilities=frozenset({ToolCapability.SKILL_CATALOG}),
-            )
-        )
-        allowed["load_skill"] = RegisteredTool("load_skill", "PLATFORM:load_skill", "PLATFORM")
-        allowed["read_skill_resource"] = RegisteredTool(
-            "read_skill_resource", "PLATFORM:read_skill_resource", "PLATFORM"
-        )
-        allowed["search_skills"] = RegisteredTool("search_skills", "PLATFORM:search_skills", "PLATFORM")
-
-
-def _skill_tool_schema(tool: SnapshotTool) -> dict[str, Any]:
-    """Skill 工具的入参信封：`input` 只写 stdin，`argv` 追加到脚本。
-
-    `input` 保留冻结的业务 schema；没有 schema 时是任意 JSON 对象。两者分开是因为
-    argparse 参数与 stdin 文档是两种契约，混在一起时脚本无法区分。
-    """
-    business = dict(tool.input_schema) or dict(FREE_FORM_TOOL_SCHEMA)
-    return {
-        "type": "object",
-        "properties": {
-            "input": business,
-            "argv": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Business CLI arguments appended after the script.",
-            },
-        },
-        "additionalProperties": False,
-    }
-
-
-def _parse_skill_arguments(
-    arguments: Mapping[str, Any],
-) -> tuple[dict[str, Any], tuple[str, ...]] | ToolError:
-    """把模型参数拆成 `(input, argv)`；形状不对时返回 typed 工具失败。"""
-    if "input" in arguments:
-        raw_input = arguments["input"]
-    else:
-        raw_input = {}
-    if not isinstance(raw_input, Mapping):
-        return ToolError("COMMON_VALIDATION_ERROR", "input must be an object")
-    raw_argv = arguments.get("argv", [])
-    try:
-        argv = validate_skill_argv(raw_argv)
-    except ValueError as exc:
-        return ToolError("COMMON_VALIDATION_ERROR", str(exc))
-    return dict(raw_input), argv
-
-
-def _skill_handler(runner: SkillToolRunner, skill: SnapshotSkill, tool_name: str) -> Any:
-    async def call(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        parsed = _parse_skill_arguments(arguments)
-        if isinstance(parsed, ToolError):
-            raise parsed
-        input_value, argv = parsed
-        try:
-            content = await runner.call(
-                skill,
-                tool_name,
-                input_value,
-                argv,
-                call_id=call.call_id,
-                args_hash=compute_args_hash(arguments),
-            )
-        except ToolError:
-            raise
-        except Exception as exc:
-            raise _skill_error(exc) from exc
-        return content if isinstance(content, ToolResult) else ToolResult(content)
-
-    return call
 
 
 def _skill_error(exc: Exception) -> ToolError:

@@ -21,12 +21,12 @@ from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
 from muad_agent_runtime.application.run_service import delivery_route_of
 from muad_agent_runtime.application.skill_tools import EXECUTE_SKILL_TOOL, EXECUTE_TOOL, SkillToolSet
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
-from muad_agent_runtime.application.task_tools import (
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
+from muad_agent_tools.runtime.tasks import (
     DRAFT_SCHEDULE_TOOL,
     GET_TASK_TOOL,
     LIST_SCHEDULES_TOOL,
     PAUSE_SCHEDULE_TOOL,
-    BackgroundTaskToolSet,
 )
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory

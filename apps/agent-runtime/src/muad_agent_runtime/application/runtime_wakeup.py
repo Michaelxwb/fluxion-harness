@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
@@ -72,9 +73,11 @@ class RuntimeWakeupHint:
     ) -> None:
         self._client = client
         self._channel = channel
+        self._origin = uuid.uuid4().hex
         self._waiters: dict[str, set[asyncio.Event]] = {
             topic: set() for topic in WAKEUP_TOPICS
         }
+        self._generations = dict.fromkeys(WAKEUP_TOPICS, 0)
         self._pending_topics: set[str] = set()
         self._listener: asyncio.Task[None] | None = None
         self._publish_task: asyncio.Task[None] | None = None
@@ -86,34 +89,29 @@ class RuntimeWakeupHint:
     def enabled(self) -> bool:
         return self._client is not None
 
+    def generation(self, topic: str) -> int:
+        return self._generations[_require_topic(topic)]
+
     def wake_local(self, topic: str) -> None:
-        for waiter in tuple(self._waiters[_require_topic(topic)]):
+        self._generations[_require_topic(topic)] += 1
+        for waiter in tuple(self._waiters[topic]):
             waiter.set()
 
-    async def notify(self, topic: str) -> None:
-        """显式发布单个 topic 提示；发布失败只降级为本地/PG 兜底。"""
-        self._require_topics((topic,))
-        record_wakeup_hint(cast(WakeupTopic, topic), "notify")
-        self.wake_local(topic)
-        if self._client is None:
-            return
-        try:
-            await self._client.publish(self._channel, json.dumps([topic]))
-        except (RedisError, RedisClusterException, OSError) as exc:
-            self.degraded = True
-            logger.warning(
-                "runtime_wakeup_publish_failed", extra={"error_type": type(exc).__name__}
-            )
-
-    def notify_from_commit(self, topics: Iterable[str]) -> None:
-        """事务最外层提交后的同步入口：本地按 topic 唤醒并合并一次跨进程发布。"""
-        validated = self._require_topics(topics)
-        if not validated:
-            return
+    def _notify_local(self, topics: Iterable[str]) -> tuple[str, ...]:
+        validated = _require_topics(topics)
         for topic in validated:
             record_wakeup_hint(cast(WakeupTopic, topic), "notify")
             self.wake_local(topic)
-        if self._client is None:
+        return validated
+
+    async def notify(self, topic: str) -> None:
+        """显式发布单个 topic 提示，发布失败时降级为本地唤醒和 PG 补查。"""
+        await self._publish(self._notify_local((topic,)))
+
+    def notify_from_commit(self, topics: Iterable[str]) -> None:
+        """事务最外层提交后按 topic 唤醒本地，并合并跨进程发布。"""
+        validated = self._notify_local(topics)
+        if not validated or self._client is None:
             return
         self._pending_topics.update(validated)
         try:
@@ -125,24 +123,23 @@ class RuntimeWakeupHint:
                 self._publish_remote(), name="runtime-wakeup-publish"
             )
 
-    @staticmethod
-    def _require_topics(topics: Iterable[str]) -> tuple[str, ...]:
-        values = tuple(dict.fromkeys(_require_topic(topic) for topic in topics))
-        return values
-
     async def _publish_remote(self) -> None:
-        if self._client is None:
-            return
         while self._pending_topics:
             topics = sorted(self._pending_topics)
             self._pending_topics.clear()
-            try:
-                await self._client.publish(self._channel, json.dumps(topics))
-            except (RedisError, RedisClusterException, OSError) as exc:
-                self.degraded = True
-                logger.warning(
-                    "runtime_wakeup_publish_failed", extra={"error_type": type(exc).__name__}
-                )
+            await self._publish(topics)
+
+    async def _publish(self, topics: Sequence[str]) -> None:
+        if self._client is None:
+            return
+        # 发送端已在本地唤醒。来源标识不属于任何 topic，其它实例按白名单读取。
+        try:
+            await self._client.publish(self._channel, json.dumps([*topics, self._origin]))
+        except (RedisError, RedisClusterException, OSError) as exc:
+            self.degraded = True
+            logger.warning(
+                "runtime_wakeup_publish_failed", extra={"error_type": type(exc).__name__}
+            )
 
     async def _listen(self) -> None:
         assert self._client is not None
@@ -167,8 +164,7 @@ class RuntimeWakeupHint:
                 )
             await asyncio.sleep(LISTEN_RETRY_SEC)
 
-    @staticmethod
-    def _decode_topics(raw: object) -> tuple[str, ...]:
+    def _decode_topics(self, raw: object) -> tuple[str, ...]:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
         if not isinstance(raw, str):
@@ -178,6 +174,8 @@ class RuntimeWakeupHint:
         except ValueError:
             return ()
         if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
+            return ()
+        if self._origin in decoded:
             return ()
         result = []
         for item in decoded:

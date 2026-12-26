@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.agent.continuation import ExecutionEventBatch, RunnerCheckpoint
+from muad_agent_core.model import ModelRole
 from muad_agent_runtime.application.async_tools.continuation_service import (
     ExecutionLeaseLost,
     checkpoint_execution,
@@ -14,6 +17,8 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     renew_execution,
     try_wait,
 )
+from muad_agent_runtime.application.async_tools.event_port import DurableRuntimeEventPort
+from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 
@@ -113,6 +118,42 @@ async def test_checkpoint_folds_max_event_seq_into_insert_and_update(async_tool_
         assert saved.context_upto_seq == 3 and saved.turns == 2
 
 
+async def test_checkpoint_reads_only_current_round_answers_in_one_query(
+    async_tool_database: sa.ext.asyncio.AsyncEngine,
+) -> None:
+    factory, _, _, run, identity = await running_source(async_tool_database)
+
+    def turn(seq: int) -> CanonicalEvent:
+        return CanonicalEvent(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+            seq=seq, event_type="ASSISTANT_TURN", payload_json={"tool_calls": [{"id": "reused"}]},
+        )
+
+    def answer(seq: int) -> CanonicalEvent:
+        return CanonicalEvent(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+            seq=seq, event_type="TOOL_CALL", payload_json={"tool_call_id": "reused"},
+        )
+
+    deleted, other_run, other_tenant = answer(4), answer(5), answer(6)
+    deleted.is_deleted = True
+    other_run.run_id = uuid4()
+    other_tenant.tenant_id = "other"
+    async with factory.begin() as session:
+        session.add_all([turn(1), answer(2), turn(3), deleted, other_run, other_tenant])
+    progress = RunnerCheckpoint(turns=2, tool_calls=2)
+    with pytest.raises(ValueError, match="complete tool round"):
+        await checkpoint_execution(factory, identity, progress)
+
+    async with factory.begin() as session:
+        session.add(answer(7))
+    with _capture_sql(async_tool_database) as statements:
+        await checkpoint_execution(factory, identity, progress)
+    reads = [sql for sql in statements if "runtime.canonical_event" in sql
+             and sql.lstrip().upper().startswith(("SELECT", "WITH"))]
+    assert len(reads) == 1, reads
+
+
 async def test_wait_and_resume_allocate_one_range_and_write_checkpoint_once(async_tool_database) -> None:
     factory, context, skill, run, identity = await running_source(async_tool_database)
     op = await operation(factory, context, skill)
@@ -135,8 +176,6 @@ async def test_wait_and_resume_allocate_one_range_and_write_checkpoint_once(asyn
 
 
 async def test_empty_inbox_checks_execution_in_one_statement(async_tool_database) -> None:
-    from dataclasses import replace
-
     from muad_agent_runtime.application.async_tools.materialization import materialize_results
 
     factory, _, _, _, identity = await running_source(async_tool_database)
@@ -146,3 +185,47 @@ async def test_empty_inbox_checks_execution_in_one_statement(async_tool_database
     assert "policy_json" not in statements[0]
     with pytest.raises(ExecutionLeaseLost):
         await materialize_results(factory, replace(identity, epoch=identity.epoch + 1))
+
+
+async def test_empty_drain_fences_execution_and_checks_cursor_in_one_statement(async_tool_database) -> None:
+    factory, _, _, run, identity = await running_source(async_tool_database)
+    port = DurableRuntimeEventPort(factory, identity)
+    with _capture_sql(async_tool_database) as statements:
+        assert await port.drain_ready(0, 1) == ExecutionEventBatch((), 0)
+    assert len(statements) == 1
+    assert "policy_json" not in statements[0]
+    for stale in (replace(identity, epoch=2), replace(identity, tenant_id="other")):
+        with pytest.raises(ExecutionLeaseLost):
+            await DurableRuntimeEventPort(factory, stale).drain_ready(0, 1)
+
+    async with factory.begin() as session:
+        writer = EventWriter(session)
+        for kind in ("TOOL_TASK_ACCEPTED", "USER_MESSAGE", "TOOL_SUBMISSION_FAILED"):
+            await writer.append(
+                tenant_id=run.tenant_id, conversation_id=run.conversation_id,
+                run_id=run.id, event_type=kind, payload={"kind": kind},
+            )
+    first = await port.drain_ready(0, 1)
+    assert first.cursor == 1 and first.has_more
+    assert first.messages[0].role == ModelRole.USER
+    assert "TOOL_TASK_ACCEPTED" in first.messages[0].content
+    last = await port.drain_ready(first.cursor, 1)
+    assert last.cursor == 3 and not last.has_more
+    assert "TOOL_SUBMISSION_FAILED" in last.messages[0].content
+    with _capture_sql(async_tool_database) as statements:
+        assert await port.drain_ready(last.cursor, 1) == ExecutionEventBatch((), 3)
+    assert len(statements) == 1
+
+
+async def test_drain_reads_after_publish_and_preserves_full_batch_hint(async_tool_database) -> None:
+    factory, context, skill, run, identity = await running_source(async_tool_database)
+    port = DurableRuntimeEventPort(factory, identity)
+    op = await operation(factory, context, skill)
+    request = await receipt(factory, run, op, {"result": "ready"})
+    with _capture_sql(async_tool_database) as statements:
+        batch = await port.drain_ready(0, 1)
+    assert batch.has_more and len(batch.messages) == 1
+    assert "BACKGROUND_RESULT" in batch.messages[0].content
+    assert str(request.event_id) in batch.messages[0].content
+    assert sum("tool_result_inbox" in sql and "statement_timestamp()" in sql for sql in statements) == 1
+    assert await port.drain_ready(batch.cursor, 1) == ExecutionEventBatch((), batch.cursor)

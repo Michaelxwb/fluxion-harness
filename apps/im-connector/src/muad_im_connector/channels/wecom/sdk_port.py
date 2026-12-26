@@ -97,6 +97,7 @@ class WeComInboundMessage:
     media: tuple[WeComMediaRef, ...] = ()
     unsupported_media: UnsupportedMedia | None = None
     received_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    wait_for_media: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -49,7 +50,13 @@ from ..attachments.tool_results import (
 from ..context_settings import compaction_settings_of
 from ..run_events import EventWriter
 from ..tool_result_receipts import lock_run_source
-from .continuation_service import ExecutionIdentity, ExecutionLeaseLost, ensure_execution, lock_execution
+from .continuation_service import (
+    CONSUMABLE_TYPES,
+    ExecutionIdentity,
+    ExecutionLeaseLost,
+    ensure_execution,
+    lock_execution,
+)
 
 logger = get_logger(__name__)
 
@@ -68,17 +75,27 @@ def external_data(event_type: str, payload: Mapping[str, object]) -> str:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _InboxBatch:
+    run: RunRecord
+    rows: tuple[ToolResultInbox, ...]
+    budget: ToolResultBudget
+
+
 async def _read_batch(
-    factory: SessionFactory, identity: ExecutionIdentity, limit: int
-) -> tuple[RunRecord, tuple[ToolResultInbox, ...], ToolResultBudget] | None:
-    # Empty drains still validate the lease and frozen snapshot, without fetching policy JSON.
+    factory: SessionFactory, identity: ExecutionIdentity, limit: int, ready: sa.ColumnElement[bool],
+) -> tuple[_InboxBatch | None, bool]:
+    if isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise ValueError("batch limit must be in 1..100")
+    # Probe the cursor only on the empty side of the join. A publish always requires a fresh read.
+    needs_read = sa.case((ToolResultInbox.id.is_(None), ready), else_=sa.true())
     statement = (
-        select(RunRecord, ToolResultInbox, sa.func.statement_timestamp())
+        select(RunRecord, ToolResultInbox, sa.func.statement_timestamp(), needs_read)
         .options(load_only(
             RunRecord.tenant_id, RunRecord.conversation_id, RunRecord.snapshot_id,
             RunRecord.status, RunRecord.lease_owner, RunRecord.execution_epoch,
             RunRecord.lease_until, RunRecord.deadline_at,
-        ))
+        ), load_only(ToolResultInbox.operation_id, ToolResultInbox.payload_json))
         .join(RuntimeSnapshot, sa.and_(
             RuntimeSnapshot.id == RunRecord.snapshot_id,
             RuntimeSnapshot.tenant_id == RunRecord.tenant_id,
@@ -87,9 +104,9 @@ async def _read_batch(
         .outerjoin(ToolResultInbox, sa.and_(
             ToolResultInbox.tenant_id == RunRecord.tenant_id,
             ToolResultInbox.run_id == RunRecord.id,
-            ToolResultInbox.materialized.is_(False),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
+            ToolResultInbox.materialized == sa.false(),
+            ToolResultInbox.late == sa.false(),
+            ToolResultInbox.is_deleted == sa.false(),
         ))
         .where(
             RunRecord.id == identity.run_id,
@@ -103,22 +120,26 @@ async def _read_batch(
         batch = (await session.execute(statement)).all()
         if not batch:
             raise ExecutionLeaseLost("materialization source or snapshot missing")
-        run, first, instant = batch[0]
+        run, first, instant, has_events = batch[0]
         ensure_execution(run, identity, instant)
         if first is None:
-            return None
+            return None, bool(has_events)
         rows = tuple(row[1] for row in batch)
-        try:
-            policy_row = await RuntimeSnapshotStore(session).load_columns(
-                run.snapshot_id, identity.tenant_id, ("policy_json",)
-            )
-        except RuntimeSnapshotUnavailable as exc:
-            raise ExecutionLeaseLost("materialization snapshot missing") from exc
-        if policy_row is None:
-            raise ExecutionLeaseLost("materialization snapshot missing")
-        policy_json = policy_row["policy_json"]
-        frozen = compaction_settings_of(policy_json)
-    return run, rows, derive_tool_result_budget(frozen)
+        return _InboxBatch(run, rows, await _frozen_budget(session, run)), True
+
+
+async def _frozen_budget(session: AsyncSession, run: RunRecord) -> ToolResultBudget:
+    if run.snapshot_id is None:
+        raise ExecutionLeaseLost("materialization snapshot missing")
+    try:
+        policy_row = await RuntimeSnapshotStore(session).load_columns(
+            run.snapshot_id, run.tenant_id, ("policy_json",)
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise ExecutionLeaseLost("materialization snapshot missing") from exc
+    if policy_row is None:
+        raise ExecutionLeaseLost("materialization snapshot missing")
+    return derive_tool_result_budget(compaction_settings_of(policy_row["policy_json"]))
 
 
 async def materialize_results(
@@ -129,13 +150,49 @@ async def materialize_results(
     settings: ToolResultBudget | None = None,
     batch_limit: int = 16,
 ) -> tuple[CanonicalEvent, ...]:
-    if isinstance(batch_limit, bool) or not 1 <= batch_limit <= 100:
-        raise ValueError("batch limit must be in 1..100")
-    batch = await _read_batch(factory, identity, batch_limit)
+    batch, _ = await _read_batch(factory, identity, batch_limit, sa.false())
     if batch is None:
         return ()
-    run, rows, frozen = batch
-    budget, publisher = settings or frozen, writer or ArtifactResultWriter(process_settings().artifact_root)
+    return await _materialize_batch(factory, identity, batch, writer, settings)
+
+
+async def drain_results(
+    factory: SessionFactory, identity: ExecutionIdentity, cursor: int,
+    *, writer: ArtifactResultWriter | None, limit: int,
+) -> tuple[tuple[CanonicalEvent, ...], bool]:
+    events = select(CanonicalEvent).where(
+        CanonicalEvent.tenant_id == identity.tenant_id,
+        CanonicalEvent.run_id == identity.run_id,
+        CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
+        CanonicalEvent.seq > cursor,
+        CanonicalEvent.is_deleted.is_(False),
+    )
+    ready = events.with_only_columns(CanonicalEvent.id).exists()
+    batch, needs_read = await _read_batch(factory, identity, limit, ready)
+    if not needs_read:
+        return (), False
+    full = False
+    if batch is not None:
+        full = len(await _materialize_batch(factory, identity, batch, writer)) == limit
+    async with factory() as session:
+        statement = (
+            events.options(load_only(
+                CanonicalEvent.seq, CanonicalEvent.event_type, CanonicalEvent.payload_json,
+            ))
+            .order_by(CanonicalEvent.seq)
+            .limit(limit + 1)
+        )
+        rows = tuple(await session.scalars(statement))
+    return rows[:limit], full or len(rows) > limit
+
+
+async def _materialize_batch(
+    factory: SessionFactory, identity: ExecutionIdentity, batch: _InboxBatch,
+    writer: ArtifactResultWriter | None, settings: ToolResultBudget | None = None,
+) -> tuple[CanonicalEvent, ...]:
+    run, rows = batch.run, batch.rows
+    budget = settings or batch.budget
+    publisher = writer or ArtifactResultWriter(process_settings().artifact_root)
     prepared = PreparedToolResults()
     try:
         prepared = await _prepare(publisher, run, rows, budget)

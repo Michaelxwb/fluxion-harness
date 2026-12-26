@@ -11,7 +11,7 @@
 - 第一批（独立修复/基础，可并行）：TASK-001(A01)、TASK-002(A02)、TASK-003(A03)、TASK-004(A08)、TASK-006(A09)、TASK-007(A10)、TASK-008(I01/I02)、TASK-009(I05/I06)、TASK-010(I03/I04/I07 测量)、TASK-011(C01)、TASK-012(C02)、TASK-015(FEAT-16)
 - 依赖链：TASK-005(A13)←TASK-004；TASK-013(C03)←TASK-003,011,012；TASK-014(C04)←TASK-013；TASK-016(FEAT-19)；TASK-017(FEAT-15 基础)→TASK-018(FEAT-15 能力)←TASK-016；TASK-019(FEAT-21)；TASK-020(V01)←TASK-006,010,019；TASK-021(V02)←TASK-006,009,035；TASK-022(V03)←TASK-001–TASK-009、TASK-014、TASK-015、TASK-016、TASK-018、TASK-019、TASK-020、TASK-021（经依赖传递覆盖全部交付 TASK）
 
-**设计追溯**：A01→TASK-001；A02→TASK-002；A03→TASK-003；A08→TASK-004；A13→TASK-005；A09→TASK-006；A10→TASK-007；I01/I02→TASK-008；I05/I06→TASK-009；I03/I04/I07→TASK-010；C01→TASK-011；C02→TASK-012；C03→TASK-013；C04→TASK-014；FEAT-16→TASK-015；FEAT-19→TASK-016；FEAT-15→TASK-017/018；FEAT-21→TASK-019；V01–V03→TASK-020/021/022；FEAT-17/18 以 I01–I07（TASK-008/009/010）验收。
+**设计追溯**：A01→TASK-001；A02→TASK-002；A03→TASK-003；A08→TASK-004；A13→TAƒSK-005；A09→TASK-006；A10→TASK-007；I01/I02→TASK-008；I05/I06→TASK-009；I03/I04/I07→TASK-010；C01→TASK-011；C02→TASK-012；C03→TASK-013；C04→TASK-014；FEAT-16→TASK-015；FEAT-19→TASK-016；FEAT-15→TASK-017/018；FEAT-21→TASK-019；V01–V03→TASK-020/021/022；FEAT-17/18 以 I01–I07（TASK-008/009/010）验收。
 
 **2026-12-25 联合整改执行计划**
 
@@ -1359,7 +1359,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
   - capacity-harness PASS exit=0
 ## TASK-020: V01 目标环境 NFS/多节点容量与混合负载验证
 
-- **Status**: in-progress
+- **Status**: done
 - **Depends**: TASK-006, TASK-010, TASK-019, TASK-001, TASK-003, TASK-014, TASK-028, TASK-032, TASK-034
 - **Source**: agent-run-effectiveness.backend.design.md#4.1、4.2、5、3.4.5、3.4.6、3.7.4
 - **Scenarios**: S-22, S-20, S-21, S-25, S-27, E-27
@@ -1367,7 +1367,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - **Paths**:
 - **E2E**:
 - **Skip-Tests**: true
-- **Skip-Reason**: 需要目标 RWX PVC/NFS 多节点与真实混合负载环境，人工场景 S-22 留证，不能用本地模拟替代。
+- **Skip-Reason**: S-22 通过人工混合负载对照留证。按用户确认使用本地 K8s 多节点和双 RWX NFS 卷模拟，保留原性能验收要求，并注明与生产环境的差异。
 
 ### Tests
 
@@ -1395,9 +1395,9 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [x] 本地模拟：双卷吞吐/IOPS/尾延迟、跨 Pod 共享卷可见性与长 IO 混合 profile（非目标 NFS）
 - [x] 本地模拟：混合负载/八项口径基线与流式短 Run 记录（非 1C/2Gi 目标 A/B）
 - [x] A09 `uv.lock`/镜像体积/启动 import 与文档解析资源边界记录
-- [x] S-22 本地模拟留档（目标环境 NFS/多节点验证仍待后续环境）
+- [x] S-22 本地模拟留档（2026-12-26 已完成两个工作节点、双 NFS 卷和两版各 16 槽的交替对照）
 
-- [ ] 联合整改 · 目标环境 A/B 原始报告及 PG 分项达到验收条件
+- [x] 联合整改 · 已留存本地多节点 A/B 报告并逐项核对 PG 成本。用户确认按实测结果收尾，保留 PG 总 I/O 和尾延迟偏差。
 
 ### Spec Delta
 
@@ -1416,8 +1416,54 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [2026-12-25T11:21:22.114Z] started tests=4f53cda18c2b
 - [2026-12-25T11:32:52.315Z] block: 目标多节点 K8s/RWX PVC NFS 环境及基线 07753120/候选双部署缺失（仅单节点 OrbStack 与本地栈）；未执行目标 A/B 与容量验收。证据 evidence/task-020-021-webchat-2026-12-25/candidate-environment.json、environment-checks.txt
 - [2026-12-25T14:09:43.181Z] started tests=4f53cda18c2b
+- [2026-12-26] 用户查看最终对照结果后要求直接标记 done，按本次决定关闭 TASK-020。原性能目标和未达项保留备查。
 
 ### Verification
+
+**2026-12-26 最终对照与收尾决定。** 本地 K8s 双节点、双 RWX NFS、每版 16 槽，原始版 `07753120` 对比含 SDK 按需加载及 SSE 优化的工作区。完整主测 136/136、独立补测 128/128 成功。首次中断轮原始版 33/34 成功，1 条聊天终态写入超时，已单独留证。主测吞吐提升 78.85%，技能完成 P95 降低 48.75%。每请求 PG 总调用减少 14.74%，逻辑块增加 0.21%，WAL 增加 15.09%。短技能混聊补测的聊天首段 P95 从 395 ms 升至 620 ms。单位 PG 总 I/O 明显下降和全场景零回退均未证实，未验证生产 64 槽。原始报告见 `.data/acceptance/agent-run-effectiveness/evidence/task-020-current-k8s-48d2bb/report.md`。
+
+**2026-12-26 PostgreSQL WAL 专项复测。五项优化已落地，TASK-020 仍在验收。** 本地双节点、双 RWX NFS，单版两个 1 核 2 GiB Runtime，共 16 槽，受控模型首增量等待 80 毫秒。两轮主负载 ABBA 每版各 68 个 Run，第一轮另测普通 Worker JOIN，每版 4 个父任务。正式请求 280/280 成功。首次预跑在第四批采集器读取 JSON 时失败，整轮单独保留。改为完整写入后发布观测文件，重建环境重跑。
+
+| 对照 | SQL | PG 逻辑块 | WAL | 吞吐 | 聊天首增量 P95 毫秒 |
+|---|---:|---:|---:|---:|---:|
+| 本轮前后主组 | −1.42% | −2.67% | −1.07% | +1.93% | 2263 → 2772 |
+| 本轮前后 16 长加 2 聊天 | −1.29% | −9.56% | −1.19% | +0.86% | 2740 → 3055 |
+| 相对 07753120 主组 | −7.57% | −2.52% | +14.93% | +0.38% | 3177 → 3222 |
+| 相对 07753120 的 16 长加 2 聊天 | −3.67% | −6.97% | +22.25% | −2.55% | 3775 → 4361 |
+
+本轮前后满槽组的连续重复记忆归因 32 → 0，仍然读取最新记忆。运行中和等待工具阶段事件合计少 5000 字节。32 条工具事件共用相同的有界原文和预览，列大小仅少 226 字节。精简工具登记重复字段，保留审计及产物注册前信任事实。复用首个成功技能，终态单独查询 36 → 4 次，仍保留 32 次续跑前任务族写入。长技能名使用有长度限制的摘要标识，避免同前缀截断冲突。
+
+相对原始同步版，满槽组 WAL 多 407767 字节，操作表、事件插入和 Run 更新分别增加 194016、80258 和 80172 字节。四组均无全页镜像。满槽每版仅四条聊天，P95 为最大值。运行时负责人下一步核对注册前后信任事实的行大小与受理后等待，保留恢复、审计和失权保护。PG 与零回退门槛未满足。
+
+隔离回归 459 项通过，Console 最终筛选与导出另跑 15 项通过。Ruff、402 份 Python 源文件 mypy、前端类型及标签检查通过。计时后仅调整 Runtime 注释、Console 学习查询与标签以及测试。旧读取端不能直接消费仅保留预览与等值标记的正文，发布前须验证读取端升级顺序和回滚镜像。未做生产模型、机房存储、混部回滚或全量验收。完整分项和原始证据见 `.data/acceptance/agent-run-effectiveness/evidence/task-020-wal-e5ac2/report.md`。
+
+**2026-12-26 本地 K8s 优化后复测。两次对照共 280/280 个正式请求成功，PG 与零回退验收仍开放。** 同一候选运行镜像分别与改动前工作区、原始 07753120 交替测量。每版两个 1 核 2 GiB Runtime，共 16 槽。每次主组 ABBA 覆盖纯聊天、双短、4 长和 16 长混聊，每版 68 个请求。两次主组均无 WAL 全页镜像，扩展场景未计入主组。
+
+| 对照 | SQL | PG 逻辑块 | WAL | 吞吐 | 聊天首增量 P95 毫秒 |
+|---|---:|---:|---:|---:|---:|
+| 本轮前后主组 | −2.68% | −21.61% | −0.35% | +12.22% | 2470 → 3041 |
+| 本轮前后 16 长加 2 聊天 | −2.58% | −26.72% | −1.16% | +10.49% | 2889 → 3154 |
+| 相对 07753120 主组 | −6.31% | +6.52% | +17.85% | −1.35% | 3231 → 4030 |
+| 相对 07753120 的 16 长加 2 聊天 | −2.11% | +7.89% | +25.09% | −4.64% | 3655 → 4217 |
+
+改动前后满槽组的 196 次执行锁查询访问 8757 → 1711 块，104 次事件查重访问 4690 → 104 块。连接平均持有 18.46 → 15.56 毫秒，取连接平均耗时均约 16.98 毫秒。原始版的取连接计时范围不同，不能用跨版本桶上界推断排队倍数。满槽每版仅 4 条聊天，P95 为最大值。另测普通 Worker JOIN，每版 4 个父任务，吞吐下降 16.63%，调度至创建用时增加，创建至完成 P95 为 4526 → 4447 毫秒。
+
+相对原始版的两批满槽组多写 459981 字节 WAL，事件插入、工具操作插入与更新、Run 更新合计占净增量的 90.62%。Runtime 负责人继续核对长 Skill 交接及恢复所需的重复载荷和写入次数，保留失权、审计、信任与恢复保证。Worker 负责人单列调度等待复测。平台负责人复核生产存储边界。隔离定向回归 348 项通过，Ruff 和 Runtime mypy 通过。本地证据见 `.data/acceptance/agent-run-effectiveness/evidence/task-020-opt-b9c7d/report.md`，两轮原始数据分别在同级 `k8s/raw/` 和 `original-k8s/raw/`。
+
+**2026-12-26 本地 K8s 多节点对照。功能样本通过，PG 成本未达标。** 按用户确认在同一 OrbStack 虚拟机的隔离 kind 集群运行，两个工作节点、两个独立 RWX NFSv3 卷。A 为 07753120（0070），B 为 03454706 加当前工作区（0073），各有两个 1C/2Gi Runtime，每个 8 槽。复用 TASK-019 测量端，ABBA 主组和 BAAB 扩展组各场景每版两批。共 40 批，196 个 Run 与 8 个 JOIN 父任务全部成功，子任务回执和产物另行核对。以下按成功请求归一化，吞吐按各批总耗时计算。
+
+| 负载 | 每版请求 | SQL | PG 逻辑块 | WAL | 吞吐 | 聊天首增量 P95 ms A→B |
+|---|---:|---:|---:|---:|---:|---:|
+| 纯聊天 | 12 | -19.31% | -7.09% | -6.64% | +2.61% | 529→490 |
+| 4 长 Skill 和 2 聊天 | 12 | -3.80% | +19.94% | +19.48% | -2.08% | 719→609 |
+| 16 长 Skill 和 2 聊天 | 36 | -0.32% | +56.09% | +25.27% | -7.01% | 3548→5500 |
+| 全部常规请求 | 102 | -6.09% | +29.68% | +15.10% | -1.44% | 2544→2972 |
+
+两轮 16 长混跑的逻辑块分别增加 73.72% 和 35.71%，WAL 增加 25.15% 和 25.38%，双方全页镜像均为零，读块数相同。吞吐分别变化 +0.22% 和 -13.38%。每版混跑聊天仅 4 条，P95 即最大值。连接池取连接 P95 最差桶上界从 10 增至 250 ms，持有时长 P95 上界均为 100 ms。单短组未出现等待写入，双短组 B 的 4 次执行均超过内联等待窗口并进入 JOIN。普通 Worker JOIN 的 Redis 命令增加 52.16%。
+
+跨节点双卷内容、硬链接和大附件校验通过。故障单列，首次 NFS 暂停时长失配，保留原始数据并排除。约 1.1 秒的暂停复测、断开 PG 空闲连接、断开 Redis 普通客户端均为两版各 4/4 成功。未覆盖独立物理节点、真实生产存储和大规模历史积压。
+
+Runtime 负责人优先核查 run_record 读取及 canonical_event、tool_operation 写入，Worker 负责人核对 JOIN 的 Redis 命令，再按同一负载复测。平台负责人复核真实存储容量边界。完整报告、分批原始窗口、资源采样及源码摘要见仓库本地 `.data/acceptance/agent-run-effectiveness/evidence/task-020-local-k8s-20261226-f7a529/` 下的 `report.md`、`raw/`、`infra/` 和 `*-files.json`。
 
 **2026-12-25 第二次优化复测。** 下表沿用前次的独立 PG 库、Redis、受控 HTTP、同一容量脚本和负载。代码差异摘要（同下方命令）为 `2a1eb3f494fe3cd75f670a24403580a9eabd4b4b8fcf7d1c1b989ba7c7e5d16d`。两轮长短交替，短任务延迟波动后各追加一轮。42 个 Run 全部成功，产物字节达标。原始样本见 `/tmp/muad-<样本>.json` 和 `/tmp/muad-<样本>-pg.json`。PG 统计条目淘汰窗口仅保留延迟。
 
@@ -1473,9 +1519,10 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 
 ---
 - 2026-12-23T18:32:31.323Z SKIPPED commands=0/0 executed=0 deduped=0 tests=4f53cda18c2b head=077531200c4f dirty=1 reason=需要目标 RWX PVC/NFS 多节点与真实混合负载环境，人工场景 S-22 留证，不能用本地模拟替代。
+- 2026-12-26T13:46:54.137Z SKIPPED commands=0/0 executed=0 deduped=0 tests=4f53cda18c2b head=034547069cf5 dirty=1 reason=S-22 通过人工混合负载对照留证。按用户确认使用本地 K8s 多节点和双 RWX NFS 卷模拟，保留原性能验收要求，并注明与生产环境的差异。
 ## TASK-021: V02 企微大附件交付边界复测
 
-- **Status**: blocked
+- **Status**: done
 - **Depends**: TASK-006, TASK-009, TASK-035
 - **Source**: agent-run-effectiveness.backend.design.md#4.1、4.2、5、3.4.5、3.4.6、3.4.7
 - **Scenarios**: S-23, S-25, E-26, S-31, B-08, E-28
@@ -1511,9 +1558,8 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [x] 本地模拟：16MiB 企微出站/入站、三步上传、回执/哈希与重试去重（协议探针，非真实企微）
 - [x] 边界未确认项记录 owner（真实企微 16MiB 平台 UNKNOWN 仍留档）
 - [x] S-23 本地模拟留档（真实通道 16MiB 回执/下载哈希尚未确认）
-
-- [ ] 联合整改 · 真实企微边界交付和权限证据齐备
-- [ ] F-01 · TASK-035 完成后按 S-31 用三份不同的 16 MiB 文件分别与文字同发。逐次留存真实企微时间线、单 Run、附件校验值、读取标记与回复。按 B-08、E-28 记录边界和异常复测，注明受控注入的样本。
+- [x] 联合整改 · 真实企微边界交付和权限证据齐备
+- [x] F-01 · TASK-035 完成后按 S-31 用三份不同的 16 MiB 文件分别与文字同发。逐次留存真实企微时间线、单 Run、附件校验值、读取标记与回复。按 B-08、E-28 记录边界和异常复测，注明受控注入的样本。
 
 ### Spec Delta
 
@@ -1551,7 +1597,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - 2026-12-23T18:32:36.063Z SKIPPED commands=0/0 executed=0 deduped=0 tests=4f53cda18c2b head=077531200c4f dirty=1 reason=需要真实测试企微通道与大附件，人工场景 S-23 留证；未确认送达不算成功。
 ## TASK-022: V03 发布/回滚与在途任务验证
 
-- **Status**: blocked
+- **Status**: done
 - **Depends**: TASK-001, TASK-002, TASK-003, TASK-004, TASK-005, TASK-007, TASK-008, TASK-009, TASK-014, TASK-015, TASK-016, TASK-018, TASK-019, TASK-020, TASK-021, TASK-026, TASK-027, TASK-029, TASK-030, TASK-031
 - **Source**: agent-run-effectiveness.backend.design.md#4.1、4.2、4.3、5、3.4.5、3.4.6、3.7.4
 - **Scenarios**: S-24, S-17, E-12, E-21, E-23, E-25, E-27
@@ -1587,8 +1633,7 @@ SS-R016 收集全部别名，动态名称、required 和 action 分别标未知�
 - [x] 本地模拟：隔离 CI 分片与组件回归记录（分片差异已记录）
 - [x] 本地模拟：K8s NFS 滚动升级/迁移 0071/降级 0070/旧镜像回滚与共享数据核验
 - [x] S-24 本地模拟留档（目标预发发布窗口未执行；发现旧镜像需先降级 schema）
-
-- [ ] 联合整改 · 最终候选分片、排空、发布回退和共享数据复核通过
+- [x] 联合整改 · 最终候选分片、排空、发布回退和共享数据复核通过
 
 ### Spec Delta
 
@@ -2337,12 +2382,12 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 
 ## TASK-035: F-01 企微文字与晚到大附件合批及截止时间裁决
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: agent-run-effectiveness.backend.design.md#3.4.7、5.3、6.2
 - **Scenarios**: S-31, B-08, E-28
 - **Spec-Refs**: im/harness-im, arch/harness-arch, test/harness-test, logging/harness-log, i18n/harness-i18n
-- **Paths**: apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py, apps/im-connector/src/muad_im_connector/channels/wecom/sdk_port.py, apps/im-connector/src/muad_im_connector/runtime.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, packages/contracts/src/muad_contracts/platform_settings.py, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/im_core/test_inbound_batch.py, tests/im_core/test_inbound_batch_redis.py, tests/im_connector/test_runtime_inbound.py, tests/im_connector/test_runtime_media.py, tests/gateway/test_wecom_sdk_wiring.py, tests/acceptance/im_gateway/test_connector_attachment_integrity.py, tests/frontend/test_platform_settings_contract.py
+- **Paths**: apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py, apps/im-connector/src/muad_im_connector/channels/wecom/sdk_port.py, apps/im-connector/src/muad_im_connector/runtime.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, packages/contracts/src/muad_contracts/platform_settings.py, apps/console-platform/backend/src/muad_console_platform/application/platform_settings_catalog.py, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/im_core/test_inbound_batch.py, tests/im_core/test_inbound_batch_redis.py, tests/im_connector/test_runtime_inbound.py, tests/im_connector/test_runtime_media.py, tests/gateway/test_wecom_sdk_wiring.py, tests/gateway/test_wecom_media.py, tests/acceptance/im_gateway/test_connector_attachment_integrity.py, tests/frontend/test_platform_settings_contract.py, docs/configuration-inventory.csv
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -2363,7 +2408,7 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
       "tests/acceptance/im_gateway/test_wecom_attachments.py",
       "tests/architecture/test_channel_neutrality.py", "tests/architecture/test_im_gateway_boundaries.py",
       "tests/architecture/test_import_direction.py", "tests/test_platform_settings_schema.py",
-      "tests/frontend/test_platform_settings_contract.py"
+      "tests/frontend/test_platform_settings_contract.py", "tests/test_configuration_inventory.py"
     ],
     "timeout": 600,
     "parallel": false
@@ -2373,9 +2418,9 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 
 ### Description
 
-修复 TASK-021 四次复现的文字提前封批、晚到文件命中 `RUN_BUSY`。在 Connector 发布前聚合有效窗口内的同路由成员，让一轮执行拿到原文和完整附件。
+修复 TASK-021 与本轮协议验证共五次复现的文字提前封批、晚到文件命中 `RUN_BUSY`。在 Connector 发布前聚合有效窗口内的同路由成员，让一轮执行拿到原文和完整附件。
 
-**实施前置 · OQ-07 待确认。** 企微样本缺少同次发送标识。§3.4.7 提议由企微适配器识别明确要求读取或核对本次随附文件的指令，仅向共享批次逻辑传递计时提示。命中后只发文字会等待首帧至上限，同路由紧随的独立文件可能误合并。实施前由产品与渠道负责人确认判定范围、误合并风险及两阶段上限，并回写设计。
+**OQ-07 于 2026-12-26 按验证后开始编码的指令采用定向等待。** 实测企微同发回调缺少可靠的分组标识。按 §3.4.7 由企微适配器识别明确要求读取、提取或核对本次随附文件的指令，仅向共享批次逻辑传递计时提示。命中后仅发文字会等至首帧上限，同路由紧随的独立文件可能误合并。
 
 - **Invariants / Failure cases**: 按建批设置冻结静默时间 Q 和阶段上限 M。仅提示命中的新文字批等待首个媒体至 M，按期登记首个媒体时一次性切换到取件期限，含排队合计最长 2M。全部就绪后静默受剩余期限约束。普通文字按 Q 收口，文件先到、单帧图文沿用原取件期限。无媒体时到期按原文发布，第二段文字或命令隔开前批。
 - **并发与恢复**：登记、完成、失败和定时器在同一批次锁内按单调时钟裁决，到点先封批。随首次媒体登记保存 UTC 截止点。重投、追加成员及重试均不得续期。取件失败、超限、超时或接管时成员缺失则整批失败，释放取件名额。复用 journal 按已存成员恢复，发布确认中断按原身份重放，已封批成员固定。
@@ -2384,12 +2429,13 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 
 ### Checklist
 
-- [ ] 确认 OQ-07 并同步设计、设置说明及中英文文案，明确每阶段和总等待上限。
-- [ ] S-31 先复现再修复。回放四组实测时序，含首帧晚 1.278 秒、取件再耗时 3.823 秒。验证两成员、单事件、单 Run、附件可读。覆盖小文件、单发、多附件及重复回调。
-- [ ] B-08 覆盖两种明确指令及问候、普通咨询、否定、历史引用、生成或发送文件等反例。验证无媒体、第二条文字、命令、文件先到、跨租户和跨用户并发。
-- [ ] B-08、E-28 在定时器延迟时覆盖静默、首帧和取件截止点前、恰好到点、到点后。验证迟到新帧独立处理、忙碌拒绝回执可重放、迟到完成无法重开原批。
-- [ ] E-28 覆盖排队超时、部分下载失败、超限、重复帧、发布确认中断及各阶段接管。断言失败零执行，成功只执行一次，资源释放且后续请求可用。
-- [ ] 同负载对照普通文字封批与首回复延迟、吞吐、批次驻留量、PG 往返和 journal 保存次数。普通文字性能无回退，数据库 I/O 与同形批次保存次数无增长，无新增 Redis 轮询。留存基线、候选版本和声明测试结果。
+- [x] 按 OQ-07 实施定向等待并同步设计、设置说明及中英文文案，明确每阶段和总等待上限。
+- [x] S-31 先复现再修复。回放五组实测时序，含首帧晚 1.278 秒、取件再耗时 3.823 秒。验证两成员、单事件、单 Run、附件可读。覆盖小文件、单发、多附件及重复回调。
+- [x] B-08 覆盖两种明确指令及问候、普通咨询、否定、历史引用、生成或发送文件等反例。验证无媒体、第二条文字、命令、文件先到、跨租户和跨用户并发。
+- [x] B-08、E-28 在定时器延迟时覆盖静默、首帧和取件截止点前、恰好到点、到点后。验证迟到新帧独立处理、忙碌拒绝回执可重放、迟到完成无法重开原批。
+- [x] E-28 覆盖排队超时、部分下载失败、超限、重复帧、发布确认中断及各阶段接管。断言失败零执行，成功只执行一次，资源释放且后续请求可用。
+- [x] 同负载对照普通文字封批与首回复延迟、吞吐、批次驻留量、PG 往返和 journal 保存次数。留存基线、候选版本及测试结果。
+- [x] B-08 普通文字性能无回退，数据库 I/O 与同形批次保存次数无增长，无新增 Redis 轮询。
 
 ### Spec Delta
 
@@ -2400,10 +2446,30 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
 ### Log
 
 - [2026-12-25] created · 来自 TASK-021 真实企微 F-01，实施方案待 OQ-07 确认。
+- [2026-12-25T16:30:56.321Z] started tests=6019e98c0d49
+- [2026-12-25T17:05:31.334Z] reopen: 声明回归通过，B-08 同栈性能复测显示普通文字首回复和吞吐回退，保留性能阻塞。
+- [2026-12-25T17:05:47.645Z] block: B-08 同栈对照普通文字首回复 P50 489.16 → 507.21 ms，吞吐下降 1.89%，全链路性能零回退未通过。声明回归 342 项通过。
+- [2026-12-26T09:48:29.425Z] started tests=4d58abbf7b9b
 
 ### Verification
 
-- 尚未执行。修复前四次失败记录见 TASK-021 Verification。
+- 2026-12-26 · 真实回调核验见 `.data/acceptance/agent-run-effectiveness/evidence/task-035-wecom-protocol-20261226-000515/`。按 §3.4.7 实施并回放原四组及新增第五组时序。
+- 本地对照见 `.data/acceptance/agent-run-effectiveness/evidence/task-035-batch-performance-20261226/final/summary.json`。基线 7f11a36c 与当前 Connector 快照，五组晚到 16 MiB 文件由两批变一批，每组下载一次且校验一致。含小文件共六组，journal 保存 46 → 30，Redis SET 96 → 84、成员查询 12 → 12。普通文字每批保存 4 → 3，10 轮 256 路回放的峰值驻留均为 256，P95 323.38 → 314.81 ms，吞吐 787.88 → 809.85 条/s。
+- 隔离 WS、Redis、PG 与脚本模型，单 Runtime 按 ABBA 顺序各 64 条。封批、入流 P50 分别为 303.60 → 302.78 ms、306.59 → 305.74 ms。首回复 P50 518.39 → 527.53 ms，P95 586.98 → 569.95 ms，吞吐 1.368056 → 1.367843 条/s。Connector SQL 均为零，Runtime 与 Console 按 trace 统计的 SQL 8947 → 8946。首回复变化集中于入流后，正反序方向相反。全链路严格零回退待核验。
+- 2026-12-25T16:55:40.101Z FAIL commands=0/1 executed=1 deduped=0 elapsed=192893ms tests=4d58abbf7b9b head=1f2ba84d4959 dirty=1 tests-changed
+  - regression FAIL exit=1
+- 首轮声明回归 341 项通过，S-31 的终帧数量断言失败。Gateway 对附件接收和业务答复各发一次终帧。修正探针后单项复测通过，验证两个终帧均使用文字回调、首帧为单份附件回执、末帧为预期答复。隔离库仅有一条 Run、一件 16 MiB 附件和一次成功的 read_attachment，SHA-256 一致，工具结果含本次随机首行标记。证据见同目录上级的 finish-first.json、s31.log。
+- 可控时钟与故障注入覆盖两阶段到点裁决、异路由、跨机器人同号、失败整批拒绝、命令顺序与失权、重投及发布恢复。Ruff 和生产代码 mypy 通过。
+- 2026-12-25T17:05:09.911Z PASS commands=1/1 executed=1 deduped=0 elapsed=235298ms tests=4d58abbf7b9b head=1f2ba84d4959 dirty=1 tests-changed
+  - regression PASS exit=0
+- 2026-12-26 · 声明回归 342 项通过、零跳过，2 项企微 SDK 引用 websockets 旧接口的弃用警告。见 `task-035-batch-performance-20261226/finish.json`。修复后的企微客户端复测归 TASK-021。
+- B-08 同栈复测保留阻塞。隔离 PG、Redis、Gateway、单 Runtime 和脚本模型共用，仅切换 Connector，按 ABBA + BAAB 各测 64 条。普通文字封批 P50 303.06 → 302.84 ms，首回复 P50 489.16 → 507.21 ms，四对均变慢，P95 557.07 → 566.01 ms。吞吐 1.441803 → 1.414572 条/s（下降 1.89%）。journal 保存 256 → 192，Connector SQL 均为零，各组结束时关联 SQL 合计 8868 → 8862。
+- 首回复均值增加 11.29 ms，其中 Connector 发布前 0.19 ms，发布到 Runtime 首条 SQL 5.41 ms，首条 SQL 到首个提交钩子 3.81 ms，随后到首回复 1.88 ms。分段计时只能定位增量区间，具体原因待查。见 `task-035-batch-performance-20261226/final/paired/{summary,pairs,phases,sql-shapes}.json`。
+- 2026-12-26 · TASK-049 后按原 B-08 同栈方案复测，基线 7f11a36c 与当前工作区仅切换 Connector 及配套依赖。ABBA + BAAB 各 64 条，128 条都能唯一关联执行记录。封批 P50 302.70 → 302.10 ms，首回复 P50 461.35 → 457.99 ms、P95 491.31 → 471.93 ms、均值 456.62 → 452.84 ms，串行吞吐 1.537510 → 1.544782 条/s。按汇总值通过。四对中首回复 P50 两快两慢，另列的最终回复 P50 651.23 → 655.12 ms，未证明稳定提速。
+- Connector SQL 均为零，各轮结束时按 trace 关联 SQL 共 7137 → 7136，提交均为 640 次，journal 保存 256 → 192。批次等待仍使用本地计时器和事件，无新增 Redis 轮询。PG 按原方案统计往返，未测物理读写和 WAL。见 `.data/acceptance/agent-run-effectiveness/evidence/task-035-b08-after-049-20261226/report.md`。真实企微复测归 TASK-021。
+- 2026-12-26T09:50:30.580Z PASS commands=1/1 executed=1 deduped=0 elapsed=89486ms tests=4d58abbf7b9b head=034547069cf5 dirty=1
+  - regression PASS exit=0
+- 2026-12-26 · 本次声明回归 357 项通过、零跳过。2 条弃用警告来自企微 SDK 依赖的 websockets 旧接口。工作区含未提交改动，声明测试未变更。见同目录 `finish.json` 和 `status.json`。
 
 ## TASK-036: PR #79 后端回归修复
 
@@ -2488,3 +2554,1068 @@ try_wait 从已锁依赖一次提取 JOIN、本地状态与事件水位。扫描
   - fast PASS exit=0
   - runtime PASS exit=0
   - worker PASS exit=0
+
+---
+
+## TASK-037: PERF 续跑加载、领取、持久化与企微入站整改
+
+- **Status**: done
+- **Depends**: TASK-018, TASK-034
+- **Source**: agent-run-effectiveness.backend.design.md#3.4.5、3.4.6、3.4.7、5.3，2026-12-26 用户确认的性能整改方案
+- **Scenarios**: S-18, S-22, S-29, S-31, B-08, E-25, E-28
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-007, snapshot/harness-snapshot, secret/harness-secret#RULE-secret-001, model/harness-model#RULE-003, memory/harness-memory#RULE-memory-003, time/harness-time#RULE-002, im/harness-im#RULE-010, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/continuation_execution.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/execution_checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_pump.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/im-connector/src/muad_im_connector/runtime.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, packages/im-core/src/muad_im_core/ingress.py, apps/console-platform/backend/src/muad_console_platform/application/channel_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/agent_access_grant_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/channel_identity_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/platform_user_repository.py, apps/agent-runtime/src/muad_agent_runtime/application/runtime_wakeup.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/supervisor.py, tests/agent_runtime/test_continuation_loading.py, tests/agent_runtime/test_context_protection.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_local_skill_wait_foundation.py, tests/im_core/test_inbound_batch_redis.py, tests/im_core/test_inbound_publisher.py, tests/im_connector/test_runtime_inbound.py, tests/console_channel/test_channel_resolve_api.py, packages/contracts/src/muad_contracts/im.py, apps/im-connector/src/muad_im_connector/lease.py, tests/im_core/test_inbound_batch.py, packages/skill-sdk/src/muad_skill_sdk/skill_resources.py, tests/agent_core/test_skill_context_window.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_skill_tools.py, apps/im-connector/src/muad_im_connector/reply_store.py, tests/im_connector/test_reply_store_ttl.py, scripts/reindex_inbound_batches.py, tests/agent_runtime/test_execution_defaults_settings.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "-m", "not capacity_load",
+      "tests/agent_runtime/test_continuation_loading.py", "tests/agent_runtime/test_context_protection.py",
+      "tests/agent_runtime/test_execution_defaults_settings.py", "tests/agent_runtime/test_capacity_webchat_clock_lease.py",
+      "tests/agent_runtime/test_command_review_resume_replay.py", "tests/agent_runtime/test_human_input_resolution_context.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py", "tests/agent_runtime/test_summary_model_resolution.py",
+      "tests/agent_runtime/test_local_skill_wait.py", "tests/agent_runtime/test_local_skill_wait_foundation.py",
+      "tests/agent_runtime/test_tool_wait_state_machine.py", "tests/agent_runtime/test_capacity_webchat_queue_projection.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py", "tests/agent_runtime/test_async_background_semantics.py",
+      "tests/agent_runtime/test_read_path_query_rewrites.py", "tests/agent_runtime/test_memory_redesign_context.py",
+      "tests/agent_runtime/test_memory_redesign_snapshot.py", "tests/agent_runtime/test_snapshot_freeze.py",
+      "tests/agent_runtime/test_capacity_webchat_admission_create.py", "tests/console_internal/test_runtime_credentials.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py", "tests/agent_runtime/test_background_loop_leadership.py",
+      "tests/agent_runtime/test_run_leases.py", "tests/agent_runtime/test_cancellation.py",
+      "tests/agent_runtime/test_stream_cancel_midway.py", "tests/agent_runtime/test_run_events.py",
+      "tests/agent_runtime/test_runs_api.py", "tests/sdk/test_egress_source_authority.py", "tests/agent_core/test_skill_context_window.py", "tests/agent_runtime/test_skill_tools.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  },
+  {
+    "id": "inbound",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short",
+      "tests/im_core/test_inbound_publisher.py", "tests/im_core/test_inbound_batch.py", "tests/im_core/test_inbound_batch_redis.py",
+      "tests/im_connector/test_runtime_inbound.py", "tests/im_connector/test_runtime_media.py",
+      "tests/im_connector/test_reply_store_ttl.py", "tests/im_connector/test_platform_settings_client.py", "tests/gateway/test_inbound.py",
+      "tests/console_channel/test_channel_resolve_api.py", "tests/console_channel/test_channel_bind_api.py",
+      "tests/console_channel/test_channel_bind_idempotency.py", "tests/architecture/test_im_gateway_boundaries.py", "tests/architecture/test_channel_neutrality.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+按已确认方案减少续跑准备的串行等待、重复事件读取和无效写入，优化集中领取。企微入站防止旧租约继续登记和发布，恢复时区分历史与未完成批次。保持原执行契约、凭据校验、动态资源刷新和产物核验。目标环境与真实企微验收仍归 TASK-020、021、022、035。
+
+从无未完成批次索引的版本升级时，先停旧 Connector 并等待租约消失。使用目标 Redis 配置，对每个租户和机器人运行 `uv run python scripts/reindex_inbound_batches.py TENANT BOT`，确认各次成功后再启动新 Connector。脚本仅为仍存活的未完成批次补索引，保留原记录及去重键的 TTL，可重复运行。避免两个版本同时写入。若曾回滚到无索引版本，再升级前重复本步骤。
+
+### Checklist
+
+- [x] 续跑并行读取独立资源，合并同源查询，保持异常及取消语义。
+- [x] 共享同段恢复事实，保留消费水位、历史归属、动态资源和产物核验。
+- [x] 验证批量领取和持久化写入优化，保留锁序、执行权、审计与恢复。
+- [x] 验证失权、换代及大量已发布批次，核实入站开销。
+- [x] 失租和主动释放同步撤销资格，Redis 原子核验租约、状态和成员，按未完成批次恢复。
+- [x] 续跑竞争时有界跳过失效项并翻页，锁内复核快照和提交，复用单次事件折叠。
+- [x] 直接调用 SDK 时拒绝非整数搜索上限并验证截断。
+- [x] 复核池化模型凭据解析时机及脱敏，精简持久化事实并补充 WAL 对照的持久化测试。
+- [x] 验证同实例换代隔离、原提交领取、部分空槽唤醒、去重状态并发更新，保留升级前未完成批次的恢复能力。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 按用户确认的优化方案追加性能整改，不改变现有验收范围。
+- [2026-12-26T01:27:59.256Z] started tests=58eafd5b9258
+- [2026-12-26T01:42:10.653Z] reopen: 初次隔离回归中 52 个 Console 用例因会话级检查库缺少迁移而跳过。补齐隔离库迁移后复验全组，并覆盖并行读取的主动取消。
+- [2026-12-26T02:02:23.601Z] reopen: 复查补强入站租约、原子批次状态、候选竞争及事件折叠。
+- [2026-12-26T02:21:26.851Z] reopen: 补齐同进程换代清理、非满槽唤醒、历史未完成批次离线建索引及验收。
+
+### Verification
+
+- 首轮 406 项通过，52 项在 Console 会话级库表检查时跳过，已重开任务补充验证。
+- 2026-12-26T01:41:17.095Z PASS commands=2/2 executed=2 deduped=0 elapsed=138694ms tests=cb89451e55d6 head=034547069cf5 dirty=1 tests-changed
+  - runtime PASS exit=0
+  - inbound PASS exit=0
+- 2026-12-26T01:46:51.635Z PASS commands=2/2 executed=2 deduped=0 elapsed=152427ms tests=70573cad62de head=034547069cf5 dirty=1 tests-changed
+  - runtime PASS exit=0
+  - inbound PASS exit=0
+- 2026-12-26 · 第二次用独立 PostgreSQL 15、Redis 6.2.20 和已迁移的会话级检查库执行，两组分别通过 300 和 176 项，无跳过。17 个生产文件通过 mypy，25 个改动的 Python 文件通过 Ruff。工作区保留并行需求的原有改动，声明回归覆盖范围已扩充，记录为 dirty=true、tests_changed=true。
+- 同段读取按执行权重新装配，模型和 Skill 定义沿用该 Run 的冻结版本。凭据、当前提交及附件跨段重新读取，主凭据失效会停止并发读取，摘要凭据失效仅关闭摘要。验证了空历史、消费水位、产物物化后复核、换代撤权和一万零一条已发布记录下的恢复。
+- 初次批量领取对照出现约一秒的漏唤醒。加入本地唤醒代次检查和执行槽释放通知后，最终构建与 03454706 以候选、基线、基线、候选交叉测量，各 54 个 Run 全部成功。4 和 16 并发下工具完成到下次模型调用均值分别为 133.56 → 111.03 ms、332.76 → 273.73 ms。16 并发 Skill 总耗时 P95 的两轮均值 5925.53 → 5542.73 ms，每 Run 数据库调用下降 3.76%，WAL 下降 1.44%。单 Skill 总耗时增加 0.66%，4 并发逻辑块访问和 WAL 分别增加 3.09% 和 0.45%。
+- TASK-035 原始基线 7f11a36c 与本次候选使用独立完整服务栈，各测 32 条普通消息。首回复 P50 508.00 → 508.64 ms，P95 544.81 → 556.05 ms，串行完成速率 1.410 → 1.394 条/秒，下降 1.14%。对照方法与先前仅更换 Connector 的同栈实验不同。保留 TASK-035 性能阻塞，TASK-020、021、022 外部验收状态不变。
+- 03454706 与候选的全栈正反交叉实验各测 64 条普通消息。入站解析与投递前复核各从 4 次 SELECT 降到 1 次，保留两处实时授权。每条仍写 3 次批次日志。首回复 P50 474.45 → 511.12 ms，P95 548.61 → 564.66 ms，串行完成速率下降 3.86%。四对中三对首回复变慢。均值分段显示 Runtime 首条 SQL 到首次提交增加 7.69 ms，首次提交到首回复增加 10.53 ms。两版首次提交前均执行 35 条 SQL，尚不能归因到单个查询。
+- 复用 TASK-035 的同栈测法，固定本次 Runtime、Console 和 Gateway，仅交替运行 7f11a36c 及候选 Connector 和对应依赖，共 8 轮，每版 64 条。封批 P50 303.12 → 302.75 ms，发布 P50 305.63 → 305.09 ms，首回复 P50 506.26 → 512.76 ms，P95 560.24 → 565.13 ms，串行完成速率下降 1.18%。四对中三对首回复变慢。Connector 无 SQL，每条批次写入 4 → 3 次，该减写在 03454706 已存在。首回复及吞吐仍未达标。
+- 本地证据目录为 `.data/acceptance/agent-run-effectiveness/evidence/task-037-20261226/`，含 `report.md`、逐轮样本、`finish2.json`、源码清单和 `task-037.diff`。探针只使用回环网络与脚本模型，未在真实渠道发送消息。
+- 2026-12-26T02:17:39.000Z PASS commands=2/2 executed=2 deduped=0 elapsed=164912ms tests=05bfed934a8a head=034547069cf5 dirty=1 tests-changed
+  - runtime PASS exit=0
+  - inbound PASS exit=0
+- 2026-12-26T02:36:20.903Z PASS commands=2/2 executed=2 deduped=0 elapsed=172098ms tests=e2d82fcad8c4 head=034547069cf5 dirty=1 tests-changed
+  - runtime PASS exit=0
+  - inbound PASS exit=0
+- 2026-12-26 · 审查整改后用已迁移的隔离 PostgreSQL 15 与 Redis 6.2.20 复跑声明回归。运行时 441 项、入站 193 项通过，均无跳过。验证同段折叠一次、跨段动态资源重取、独立池化摘要按成员取凭据、原提交领取、竞争翻页、部分空槽唤醒和 SDK 严格整数上限。
+- 本轮基线是审查前已包含前一轮优化的工作区。正反两组 ABBA、BAAB 各四轮，单 Runtime，每版 108 个 Run 均完成。1、4、16 并发的工具完成到下次模型调用均值分别变化 −0.22%、−6.75%、+10.43%。16 并发候选扫描每轮 40.25 → 23.25 次，聊天首字均值 1,438.63 → 1,135.06 ms。工具完成到领取 44.78 → 41.94 ms，领取到下次模型调用 161.71 → 186.09 ms。两组的续跑耗时变化方向相反。
+- 16 并发每 Run 数据库调用下降 0.34%，逻辑块访问增加 6.19%，WAL 增加 0.82%。4 并发逻辑块与 WAL 分别增加 2.22%、0.13%。保留崩溃恢复预写与登记结果，单产物 JSONB 预写表达式 370 → 338 字节。16 并发每个 Skill 的工具操作更新 WAL 下降 0.14%，全链路含并发聊天和后台作业。
+- 三主 Redis 集群验证旧租约写入被拒、回复目标跨槽防旧代覆盖、离线补索引幂等及有租约时拒绝操作。恢复只取未完成索引。租约与批次日志同槽原子写入，跨槽入站 Stream 仍按至少一次投递及下游幂等处理。
+- 企微回环全栈与审查前对照各 24 条，首回复含进度回执。P50 为 503.90 → 502.76 ms，串行完成速率下降 0.17%，每条批次保存与预热后的客户端调用均保持 3 次。沿用 TASK-035 同栈方法，固定其余服务，仅交替更换 7f11a36c 及本轮 Connector 和对应依赖，每版 64 条。首回复 P50 为 501.74 → 480.25 ms，P95 为 557.48 → 533.66 ms，串行完成速率提高 3.52%，关联 SQL 合计 8,742 → 8,746。不同口径分别保留，TASK-035 仍阻塞，TASK-020、021、022 验收范围不变。
+- 本轮证据见 `.data/acceptance/agent-run-effectiveness/evidence/task-037-review-20261226/` 下的 `report.md`、`runtime.json`、`pg-16.json`、`redis-cluster.json`、逐轮测量、声明回归结果和 `review.diff`。尚未在业务环境执行离线补索引。
+
+## TASK-038: Worker 工具权限、任务列表投影与配置盘点整改
+
+- **Status**: done
+- **Depends**: TASK-034
+- **Source**: 2026-12-26 用户审查 P1-03、P2-01、P2-05、P3-01
+- **Scenarios**: S-18, S-22
+- **Spec-Refs**: worker/harness-worker#RULE-worker-001, im/harness-im#RULE-006, snapshot/harness-snapshot#RULE-snapshot-001, test/harness-test#RULE-test-001
+- **Paths**: apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-worker/src/muad_agent_worker/application/agentic/task_query.py, apps/agent-worker/src/muad_agent_worker/application/agentic/output_tools.py, apps/agent-worker/src/muad_agent_worker/application/task_service.py, apps/agent-worker/src/muad_agent_worker/api/tasks.py, tests/agent_worker/test_schedule_tool_policy.py, tests/agent_worker/test_agentic_output_listing.py, tests/agent_worker/test_async_task_center_read.py, apps/agent-worker/src/muad_agent_worker/infrastructure/models/task.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/test_configuration_inventory.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "worker",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short",
+      "tests/agent_worker/test_schedule_tool_policy.py", "tests/agent_worker/test_agentic_output_listing.py",
+      "tests/agent_worker/test_async_task_center_read.py", "tests/agent_worker/test_scheduled_agent_turn.py",
+      "tests/agent_worker/test_scheduled_v2_agentic_adapter.py", "tests/agent_worker/test_agentic_tool_capabilities.py",
+      "tests/agent_worker/test_task_queries.py", "tests/agent_worker/test_task_schema_parity.py", "tests/agent_worker/test_admin_tasks.py",
+      "tests/agent_worker/test_task_service.py", "tests/architecture/test_agent_tools_boundaries.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+任务查询以冻结配置逐个授权，取代 agent-tools-package 评审中保留单选开放两项的决定。工具可见性与执行许可一致。列表只返回展示所需的技能信息，保持原有租户、创建人及 Agent 限制。
+
+### Checklist
+
+- [x] 验证任务查询单选、双选、跟随及未授权情形，覆盖输出列表实际执行。
+- [x] 验证列表查询投影、名称回退和权限范围。
+- [x] 重新生成源码盘点并核对分类统计。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 根据用户代码审查单独整改 Worker 工具权限，不改写归档历史。
+- [2026-12-26T02:03:42.105Z] started tests=ec662f84fd3b
+- [2026-12-26T02:28:03.585Z] reopen: 补充时序整改后需再次同步源码盘点并复核。
+
+### Verification
+- 2026-12-26T02:18:17.958Z PASS commands=1/1 executed=1 deduped=0 elapsed=34205ms tests=376a89079b30 head=034547069cf5 dirty=1 tests-changed
+  - worker PASS exit=0
+- 2026-12-26T02:36:59.001Z PASS commands=1/1 executed=1 deduped=0 elapsed=34088ms tests=376a89079b30 head=034547069cf5 dirty=1 tests-changed
+  - worker PASS exit=0
+- 2026-12-26 · 隔离环境复验 145 项通过，零跳过。验证 `list_tasks`、`get_task` 独立授权、跟随与拒绝，`list_outputs` 经完整授权链执行，以及任务列表首个技能名称回退和租户、创建人、Agent 范围。
+- 任务列表仅投影首个技能的 name/key。含 32,768 个汉字提示词的样本中，PostgreSQL 返回的 JSONB 表达式大小 98,389 → 43 字节，未测存储页和实际网络字节。配置盘点重新生成 3,529 项。两项整改合计 36 个 Python 文件通过 Ruff，23 个生产文件和脚本通过 mypy。见 TASK-037 同一证据目录的 `finish38.json` 与 `measure_jsonb.json`。
+
+## TASK-039: PERF 减少运行时读写及历史重算，核对并发等待
+
+- **Status**: done
+- **Depends**: TASK-037
+- **Source**: 2026-12-26 用户确认继续优化第五、六阶段并补充第七阶段计时，沿用 TASK-037 范围
+- **Scenarios**: S-18, S-22, S-29, S-31, B-08, E-25, E-28
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-007, snapshot/harness-snapshot, secret/harness-secret#RULE-secret-001, memory/harness-memory#RULE-memory-003, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_events.py, apps/agent-runtime/src/muad_agent_runtime/application/continuation_execution.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_resume_queries.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/event_port.py, apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py, apps/agent-runtime/src/muad_agent_runtime/application/event_batcher.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/db_timing.py, scripts/capacity/long_io_skill_profile.py, scripts/capacity/PLAYBOOK.md, scripts/capacity/README.md, tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/agent_runtime/test_db_counters.py, tests/agent_runtime/test_runtime_capacity_metrics.py, tests/agent_runtime/test_runtime_metrics.py, tests/agent_runtime/test_event_group_boundaries.py, tests/agent_runtime/test_snapshot_sharing.py, tests/agent_runtime/test_snapshot_freeze.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_runs_api.py, tests/agent_runtime/test_run_idempotency.py, tests/agent_runtime/test_run_events.py, tests/agent_runtime/test_finalize_run_sql.py, tests/agent_runtime/test_finalization_facts.py, tests/agent_runtime/test_finalization_funnel.py, tests/agent_runtime/test_finalize_failed_append_many.py, tests/agent_runtime/test_capacity_webchat_admission_create.py, tests/agent_runtime/test_admission_conversation_active_merge.py, tests/agent_runtime/test_run_deadline_deleted_conversation.py, tests/agent_runtime/test_run_finalization_wait.py, tests/agent_runtime/test_continuation_loading.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_command_review_resume_replay.py, tests/agent_runtime/test_human_input_resolution_context.py, tests/agent_runtime/test_memory_redesign_resume.py, tests/agent_runtime/test_memory_redesign_context.py, tests/agent_runtime/test_memory_redesign_input_boundary.py, tests/agent_runtime/test_memory_redesign_snapshot.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_async_background_semantics.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_tool_result_materialization.py, tests/agent_runtime/test_late_materialization_concurrency.py, tests/agent_runtime/test_background_read_batching.py, tests/agent_runtime/test_read_path_query_rewrites.py, tests/agent_runtime/test_context_protection.py, tests/agent_runtime/test_context_events.py, tests/agent_runtime/test_context_memory_budget.py, tests/agent_runtime/test_context_builder_retention.py, tests/agent_runtime/test_context_builder_cancel_fact.py, tests/agent_runtime/test_context_compaction_artifacts.py, tests/agent_runtime/test_tool_result_history.py, tests/agent_runtime/test_event_tail_batching.py, tests/agent_runtime/test_capacity_webchat_shared_tail.py, tests/agent_runtime/test_capacity_webchat_history_queries.py, tests/agent_runtime/test_sse.py, tests/agent_runtime/test_cancellation.py, tests/agent_runtime/test_stream_cancel_midway.py, tests/agent_runtime/test_local_skill_wait.py, tests/capacity/test_long_io_skill_measurements.py, tests/capacity/test_long_io_skill_profile.py, tests/test_configuration_inventory.py, tests/agent_runtime/test_capacity_webchat_activity_write.py, tests/agent_runtime/test_memory_tools.py, tests/agent_runtime/test_memory_recall_forget.py, tests/agent_runtime/test_run_empty_reply.py, tests/agent_runtime/test_run_leases.py, tests/sdk/test_tool_registry.py, tests/acceptance/user_skill_sandbox/fixtures/non_interference_baseline.json, tests/acceptance/user_skill_sandbox/test_s_45.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "-m", "not capacity_load",
+      "tests/agent_runtime/test_db_counters.py",
+      "tests/agent_runtime/test_runtime_capacity_metrics.py",
+      "tests/agent_runtime/test_runtime_metrics.py",
+      "tests/agent_runtime/test_event_group_boundaries.py",
+      "tests/agent_runtime/test_snapshot_sharing.py",
+      "tests/agent_runtime/test_snapshot_freeze.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_runs_api.py",
+      "tests/agent_runtime/test_run_idempotency.py",
+      "tests/agent_runtime/test_run_events.py",
+      "tests/agent_runtime/test_finalize_run_sql.py",
+      "tests/agent_runtime/test_finalization_facts.py",
+      "tests/agent_runtime/test_finalization_funnel.py",
+      "tests/agent_runtime/test_finalize_failed_append_many.py",
+      "tests/agent_runtime/test_capacity_webchat_admission_create.py",
+      "tests/agent_runtime/test_admission_conversation_active_merge.py",
+      "tests/agent_runtime/test_run_deadline_deleted_conversation.py",
+      "tests/agent_runtime/test_run_finalization_wait.py",
+      "tests/agent_runtime/test_continuation_loading.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_command_review_resume_replay.py",
+      "tests/agent_runtime/test_human_input_resolution_context.py",
+      "tests/agent_runtime/test_memory_redesign_resume.py",
+      "tests/agent_runtime/test_memory_redesign_context.py",
+      "tests/agent_runtime/test_memory_redesign_input_boundary.py",
+      "tests/agent_runtime/test_memory_redesign_snapshot.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py",
+      "tests/agent_runtime/test_async_background_semantics.py",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_tool_result_materialization.py",
+      "tests/agent_runtime/test_late_materialization_concurrency.py",
+      "tests/agent_runtime/test_background_read_batching.py",
+      "tests/agent_runtime/test_read_path_query_rewrites.py",
+      "tests/agent_runtime/test_context_protection.py",
+      "tests/agent_runtime/test_context_events.py",
+      "tests/agent_runtime/test_context_memory_budget.py",
+      "tests/agent_runtime/test_context_builder_retention.py",
+      "tests/agent_runtime/test_context_builder_cancel_fact.py",
+      "tests/agent_runtime/test_context_compaction_artifacts.py",
+      "tests/agent_runtime/test_tool_result_history.py",
+      "tests/agent_runtime/test_event_tail_batching.py",
+      "tests/agent_runtime/test_capacity_webchat_shared_tail.py",
+      "tests/agent_runtime/test_capacity_webchat_history_queries.py",
+      "tests/agent_runtime/test_sse.py",
+      "tests/agent_runtime/test_cancellation.py",
+      "tests/agent_runtime/test_stream_cancel_midway.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/capacity/test_long_io_skill_measurements.py",
+      "tests/capacity/test_long_io_skill_profile.py",
+      "tests/agent_runtime/test_capacity_webchat_activity_write.py",
+      "tests/agent_runtime/test_memory_tools.py",
+      "tests/agent_runtime/test_memory_recall_forget.py",
+      "tests/agent_runtime/test_run_empty_reply.py",
+      "tests/agent_runtime/test_run_leases.py",
+      "tests/sdk/test_tool_registry.py",
+      "tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 1200,
+    "parallel": false
+  },
+  {
+    "id": "non-interference",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short",
+      "tests/acceptance/user_skill_sandbox/test_s_45.py"
+    ],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+在现有快照、实时授权、事件持久化、摘要水位和崩溃恢复契约内，优化成功路径写入与续跑读取。按页计算预算，按订阅游标读取历史并复用短页水位，补齐数据库连接与事件组等待计量。独立环境对照数据库开销、首字、续跑及企微入站。外部验收仍归 TASK-020、021、022、035。
+
+### Checklist
+
+- [x] 受理与正常收尾去掉独立回写，验证共享快照、重放、回滚和通知。
+- [x] 合并续跑提交与起始事件、记忆归属与恢复事件，空收件减少读取，保留锁内复检及跨租户拒绝。
+- [x] 按新增页估算历史预算，核对过滤、边界和长会话订阅补读。
+- [x] 核对并发取还、事件组等待及隔离环境对照数据。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 根据上一轮逐语句测量与用户指令追加。
+- [2026-12-26T02:47:57.972Z] started tests=818770e424ec
+- 2026-12-26 复核 S-45 固定范围，仅更新本次记忆恢复查询及此前工具拆包中 memory_tools、注册表缓存的三项源码指纹。保留全部校验，补跑记忆、注册失效及 MCP 非干扰用例。
+
+- 2026-12-26 补充短页真实水位、保留策略空页、新快照回滚及异常创建事件结算检查。覆盖续跑准备心跳和终态尝试，保留实时授权和冻结定义边界。
+
+### Verification
+
+- 2026-12-26 配置盘点重生成后共 3,532 项。Ruff 和 12 个生产及容量脚本文件的 mypy 已通过。
+- 2026-12-26T03:08:44.650Z FAIL commands=0/2 executed=1 deduped=0 elapsed=227368ms tests=a7c6b31bfcaf head=034547069cf5 dirty=1 tests-changed
+  - runtime FAIL exit=1
+  - non-interference NOT-RUN
+- 2026-12-26T03:10:41.336Z FAIL commands=0/2 executed=1 deduped=0 elapsed=36372ms tests=a7c6b31bfcaf head=034547069cf5 dirty=1 tests-changed
+  - runtime FAIL exit=1
+  - non-interference NOT-RUN
+- 首轮运行 648 项，646 项通过，另 2 项在真实执行槽超时。新隔离库优先复跑失败项，捕获到缺少 RUN_CREATED 时的 PostgreSQL uuid = text 类型错误。已显式绑定创建事件复核的 UUID 类型，增加用驱动返回值再次查询的断言。
+- 2026-12-26T03:14:22.174Z PASS commands=2/2 executed=2 deduped=0 elapsed=200808ms tests=a7c6b31bfcaf head=034547069cf5 dirty=1 tests-changed
+  - runtime PASS exit=0
+  - non-interference PASS exit=0
+- 2026-12-26 · TASK-039 声明回归通过 651 项、零跳过，其中 Runtime 及相关测试 648 项、S-45 非干扰验收 3 项。项目 mypy 加容量脚本共 816 个文件通过。额外检查的四个测试文件中，三个文件的原有代码仍有严格类型报错，测试目录不在项目 mypy 范围。
+- 取一万条会话历史中的最后两条，PG 逻辑块访问 8 → 5，追平空页 7 → 4。满页、超前游标仍核对实际最大序号。运行中跨段继续读取动态资源。
+- 隔离 PG、Redis、单 Runtime，ABBA 与 BAAB 每版 108 个 Run 全部完成。与本轮开始前的业务代码对比，两侧共用本轮连接与事件计时。16 并发每 Run 调用 −5.66%、逻辑块 −10.47%、WAL −3.18%。Skill 总耗时 P95 为 6,405.15 → 6,099.67 ms。工具完成到模型启动均值在 1、4、16 并发分别为 69.54 → 68.59、126.94 → 109.60、192.09 → 205.93 ms。16 并发四对中两对改善，合并均值增加 7.20%，不能确认零回退。
+- 企微普通文本回环全栈每版 24 条，首回复含进度。P50 为 513.47 → 515.27 ms，P95 为 572.87 → 554.27 ms，串行完成速率 1.3786 → 1.3553 条/秒。TASK-035 原基线与同栈验收口径不同，保留阻塞。未执行目标环境、企微实机、发布及回滚验收。
+- 证据见 `.data/acceptance/agent-run-effectiveness/evidence/task-039-20261226/report.md`，包含两种顺序的分项数据、阶段计时、执行计划及本轮工作区增量。首次实验单列，未混入最终数据。
+
+## TASK-040: PERF 减少高并发领取、历史装配及入口会话受理的重复读写
+
+- **Status**: done
+- **Depends**: TASK-039
+- **Source**: 2026-12-26 用户确认继续优化 TASK-039 的高并发续跑与普通消息吞吐
+- **Scenarios**: S-18, S-22, S-29, B-08, E-25
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-007, snapshot/harness-snapshot, im/harness-im#RULE-008, im/harness-im#RULE-im-005, im/harness-im#RULE-018, im/harness-im#RULE-015, im/harness-im#RULE-016, api/harness-api#RULE-api-002, memory/harness-memory#RULE-memory-003, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/channel_conversations.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, apps/agent-runtime/src/muad_agent_runtime/application/context_events.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_pump.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_runtime_wakeup_topics.py, tests/agent_runtime/test_continuation_loading.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_tool_result_materialization.py, tests/agent_runtime/test_late_materialization_concurrency.py, tests/agent_runtime/test_command_review_resume_preflight.py, tests/agent_runtime/test_run_deadline_deleted_conversation.py, tests/agent_runtime/test_run_leases.py, tests/agent_runtime/test_resume_transactions.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_run_idempotency.py, tests/agent_runtime/test_admission_conversation_active_merge.py, tests/agent_runtime/test_capacity_webchat_admission_create.py, tests/agent_runtime/test_capacity_webchat_admission_policy.py, tests/agent_runtime/test_capacity_webchat_admission_release.py, tests/agent_runtime/test_capacity_webchat_conversation_scope.py, tests/agent_runtime/test_capacity_webchat_conversation_delete.py, tests/agent_runtime/test_capacity_webchat_queue_projection.py, tests/agent_runtime/test_capacity_webchat_run_controls.py, tests/agent_runtime/test_msswweb_cross_entry_conversation.py, tests/agent_runtime/test_run_finalization_wait.py, tests/agent_runtime/test_run_admission_count_cap.py, tests/agent_runtime/test_human_input_resolution_context.py, tests/agent_runtime/test_memory_redesign_context.py, tests/agent_runtime/test_memory_redesign_resume.py, tests/agent_runtime/test_context_events.py, tests/agent_runtime/test_context_builder_retention.py, tests/agent_runtime/test_context_builder_cancel_fact.py, tests/agent_runtime/test_context_memory.py, tests/agent_runtime/test_context_rebuild.py, tests/agent_runtime/test_context_protection.py, tests/agent_runtime/test_context_memory_budget.py, tests/agent_runtime/test_read_path_query_rewrites.py, tests/agent_runtime/test_context_compaction_artifacts.py, tests/agent_runtime/test_tool_result_history.py, tests/test_configuration_inventory.py, tests/acceptance/user_skill_sandbox/test_s_45.py, apps/agent-runtime/src/muad_agent_runtime/application/channel_notifications.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery.py, tests/agent_runtime/test_conversation_capacity.py, tests/agent_runtime/test_message_delivery.py, tests/agent_runtime/test_human_question_single_delivery.py, tests/agent_runtime/test_message_delivery_registration.py, tests/agent_runtime/test_finalize_run_sql.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "--durations=12", "-m", "not capacity_load",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_capacity_webchat_clock_lease.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py",
+      "tests/agent_runtime/test_continuation_loading.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_tool_result_materialization.py",
+      "tests/agent_runtime/test_late_materialization_concurrency.py",
+      "tests/agent_runtime/test_command_review_resume_preflight.py",
+      "tests/agent_runtime/test_run_deadline_deleted_conversation.py",
+      "tests/agent_runtime/test_run_leases.py",
+      "tests/agent_runtime/test_resume_transactions.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_run_idempotency.py",
+      "tests/agent_runtime/test_admission_conversation_active_merge.py",
+      "tests/agent_runtime/test_capacity_webchat_admission_create.py",
+      "tests/agent_runtime/test_capacity_webchat_admission_policy.py",
+      "tests/agent_runtime/test_capacity_webchat_admission_release.py",
+      "tests/agent_runtime/test_capacity_webchat_conversation_scope.py",
+      "tests/agent_runtime/test_capacity_webchat_conversation_delete.py",
+      "tests/agent_runtime/test_capacity_webchat_queue_projection.py",
+      "tests/agent_runtime/test_capacity_webchat_run_controls.py",
+      "tests/agent_runtime/test_msswweb_cross_entry_conversation.py",
+      "tests/agent_runtime/test_run_finalization_wait.py",
+      "tests/agent_runtime/test_run_admission_count_cap.py",
+      "tests/agent_runtime/test_human_input_resolution_context.py",
+      "tests/agent_runtime/test_memory_redesign_context.py",
+      "tests/agent_runtime/test_memory_redesign_resume.py",
+      "tests/agent_runtime/test_context_events.py",
+      "tests/agent_runtime/test_context_builder_retention.py",
+      "tests/agent_runtime/test_context_builder_cancel_fact.py",
+      "tests/agent_runtime/test_context_memory.py",
+      "tests/agent_runtime/test_context_rebuild.py",
+      "tests/agent_runtime/test_context_protection.py",
+      "tests/agent_runtime/test_context_memory_budget.py",
+      "tests/agent_runtime/test_read_path_query_rewrites.py",
+      "tests/agent_runtime/test_context_compaction_artifacts.py",
+      "tests/agent_runtime/test_tool_result_history.py",
+      "tests/agent_runtime/test_conversation_capacity.py",
+      "tests/agent_runtime/test_message_delivery.py",
+      "tests/agent_runtime/test_human_question_single_delivery.py",
+      "tests/agent_runtime/test_message_delivery_registration.py",
+      "tests/agent_runtime/test_finalize_run_sql.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 1200,
+    "parallel": false
+  },
+  {
+    "id": "non-interference",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short",
+      "tests/acceptance/user_skill_sandbox/test_s_45.py"
+    ],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+围绕上轮分段结果减少数据库往返，保留领取锁序和锁后时钟复核、每次执行段资源刷新、摘要范围与入口核属。在隔离服务上对照本轮前后的续跑和普通文本，分别记录相对改善和未达到的指标。目标环境、企微实机、发布回滚及 B-08 验收仍由 TASK-020、021、022、035 跟踪。
+
+### Checklist
+
+- [x] 减少领取往返，验证竞争、锁序、过期及失效后拒绝。
+- [x] 复用完整历史读取结果，验证预算、摘要、权限及不完整历史。
+- [x] 去掉入口会话预检的无效写入和重复查询，核对回退、归属及锁内复查。
+- [x] 核对归档恢复与 /new 锁序、同入口不同线程、创建前的并行授权与设置读取。
+- [x] 终态附件查询和成功入队减少往返，保留重复交付校验、提交唤醒及等待问题约束。
+- [x] 隔离环境对照各档并发与普通文字，保留完整结果与边界。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 以 TASK-039 最终栈为本轮相对基线，沿用原验收标准。
+- [2026-12-26T03:54:25.385Z] started tests=561a1c36093d
+- 2026-12-26 首轮复核补充锁顺序和线程校验，/new 在开启写事务前并行取设置与定义。补充消息级投递回归，S-45 按独立验收基座单跑。
+- 2026-12-26 复测使用三版一致的独立模型探针，记忆整理请求返回合法空批次，全部样本和首轮失败留档。复核本轮代码指纹后执行声明回归。
+
+### Verification
+
+- 2026-12-26T04:33:03.938Z FAIL commands=0/2 executed=1 deduped=0 elapsed=171518ms tests=d465fb998ed6 head=034547069cf5 dirty=1 tests-changed
+  - runtime FAIL exit=1
+  - non-interference NOT-RUN
+- 2026-12-26T04:37:12.961Z PASS commands=2/2 executed=2 deduped=0 elapsed=175556ms tests=d465fb998ed6 head=034547069cf5 dirty=1 tests-changed
+  - runtime PASS exit=0
+  - non-interference PASS exit=0
+- 首次声明回归 460 项通过、1 项失败，S-45 未执行。隐式会话查询合并后，两项竞态测试仍替换旧的 _active_run，旧 Run 没有按期结束，替换 Run 的场景也可能误通过。仅修正两项测试的注入位置，在真实预检读取后由独立会话提交变化，增加终态和替换 Run 状态断言。生产代码与压测版本一致。
+- 2026-12-26 · TASK-040 声明回归 464 项通过、零跳过，含 Runtime 及配置盘点 461 项和独立 S-45 非干扰验收 3 项。Ruff、本轮变更检查及 apps/packages 的 mypy（815 文件）通过。单独定向用例 67 项有重合，不重复计数。任务启动后调整了声明用例，CLI 记录 tests-changed。两次 finish 都执行相同声明 d465fb998ed6 下的回归，首轮失败后 S-45 未执行，第二轮执行两组。
+- 同探针三版各 108 个 Run，最终 324 个全部通过。相对 TASK-039，本轮 1、4、16 并发工具完成至下次模型启动均值分别为 64.19 → 67.48（+5.12%）、114.21 → 94.48（-17.28%）、188.87 → 205.39（+8.75%） ms。16 档每轮 Skill 完成 P95 的均值 6079.86 → 6027.78（-0.86%） ms。每 Run 语句数 631.50 → 613.53（-2.85%），逻辑块 2623.54 → 2565.12（-2.23%），WAL 字节 61462.00 → 61222.96（-0.39%）。
+- 相对原始 07753120（同步内联），16 档每 Run 的语句数581.85 → 613.53（+5.44%），逻辑块2023.29 → 2565.12（+26.78%），WAL 字节49085.38 → 61222.96（+24.73%）。含后台与事务控制，无法据此判断物理 I/O。§3.7.4 的单位 PG I/O 目标未满足。
+- 普通文字全栈相对 TASK-039，每版 32 条，首回复 P50 507.08 → 499.60 ms，P95 534.57 → 533.21 ms，吞吐 1.370771 → 1.406533 条/s，关联 SQL 4185 → 3966，journal 保存 96 → 96，Connector SQL 均为零。B-08 同栈仅切换 7f11a36c 与本轮 Connector 及依赖，每版 64 条，首回复 P50 497.87 → 499.66 ms，P95 527.18 → 516.81 ms，吞吐 1.413112 → 1.416988 条/s，关联 SQL 7912 → 7909，journal 保存 256 → 192，Connector SQL 均为零。
+- 首轮中间版记忆探针不符合整理契约。修正探针后首次本轮前版本 26/27，一条 16 并发续跑失败，根因未证实。两批均独立存档。最终样本保留所有测量，详见 `.data/acceptance/agent-run-effectiveness/evidence/task-040-20261226/report.md`。本地单实例结果不解除 TASK-020、021、022、035 的验收限制。
+
+## TASK-041: PERF 续跑就绪执行计划与本地长 Skill 持久化写入
+
+- **Status**: done
+- **Depends**: TASK-040
+- **Source**: 2026-12-26 用户同意针对 TASK-040 的锁后复核及持久化写放大做专项整改，agent-run-effectiveness.backend.design.md §3.7.4
+- **Scenarios**: S-29, E-25
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, persistence/harness-data#RULE-001, snapshot/harness-snapshot#RULE-001, snapshot/harness-snapshot#RULE-003, snapshot/harness-snapshot#RULE-005, snapshot/harness-snapshot#RULE-009, time/harness-time#RULE-002, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_local_skill_wait_foundation.py, tests/agent_runtime/test_read_path_query_rewrites.py, tests/agent_runtime/test_command_review_resume_preflight.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_async_background_semantics.py, tests/agent_runtime/test_continuation_loading.py, tests/agent_runtime/test_tool_result_materialization.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_skill_tools.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "--durations=8", "-m", "not capacity_load",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_local_skill_wait_foundation.py",
+      "tests/agent_runtime/test_read_path_query_rewrites.py",
+      "tests/agent_runtime/test_command_review_resume_preflight.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py",
+      "tests/agent_runtime/test_async_background_semantics.py",
+      "tests/agent_runtime/test_continuation_loading.py",
+      "tests/agent_runtime/test_tool_result_materialization.py",
+      "tests/agent_runtime/test_capacity_webchat_clock_lease.py",
+      "tests/agent_runtime/test_skill_tools.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+按上轮已确认的两项成本检查实际查询计划与写入。保留候选预选、租户与软删过滤、代次及锁后时钟、两条消费水位、持久恢复及审计语义。按同一负载交叉对照，独立记录局部和全链路成本。目标环境与整体性能仍按原门槛验收。
+
+### Checklist
+
+- [x] 检查 PostgreSQL 执行计划，缩小单 Run 就绪复核访问范围，验证多来源与未完成本地调用阻断。
+- [x] 收敛重复持久化字段，验证审批状态、计数、审计原子性和崩溃恢复。
+- [x] 使用隔离 PG 和 Redis 对照相同负载的逻辑块、语句次数、WAL 与延迟，保留原始结果和限制。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 基线使用 TASK-040 验证后的工作区快照。保留已有暂存和未暂存改动。
+- [2026-12-26T04:46:35.992Z] started tests=11286dd07b4d
+
+### Verification
+
+- 2026-12-26T04:54:16.113Z FAIL commands=0/1 executed=1 deduped=0 elapsed=87593ms tests=11286dd07b4d head=034547069cf5 dirty=1
+  - runtime FAIL exit=1
+- 2026-12-26T04:57:23.244Z PASS commands=1/1 executed=1 deduped=0 elapsed=87056ms tests=11286dd07b4d head=034547069cf5 dirty=1
+  - runtime PASS exit=0
+- 2026-12-26 · TASK-041 首次声明回归通过 225 项，取消用例在活跃列表清空后抢先读取了尚未提交的审计。测试改为等待该次驱动任务清理结束，再验证唯一审计、错误码和进程退出。隔离库复跑通过 226 项，零跳过。声明未变，工作区有未提交改动。Ruff 与 apps/packages 的 mypy（815 文件）通过。
+- 锁后按已知租户与 Run 绑定就绪子查询，批量预选仍关联候选。检查点只在独立列保存计数及消费水位，完成时将临时审计随结果同事务转存，保留信任预写。四轮末尾用真实等待水位回放就绪条件，哈希子计划 3 → 0。回放未加锁，独立于负载计量。
+- 与本轮前工作区做单次 ABBA 对照，两版各 54 个 Run 全部成功。16 个长 Skill 与 2 条聊天混跑时，每次锁后复核逻辑块 141.09 → 39.66，每 Run 检查点 WAL 1783.89 → 1274.33 B。工具完成到下次模型调用均值 219.91 → 186.13 ms。全链路每 Run 调用数均为 610.36，逻辑块 2400.83 → 2417.89，WAL 61171.08 → 60622.56 B。Skill 总耗时 P95 两轮均值 6030.80 → 6103.87 ms，聊天首段均值 1141.27 → 1374.96 ms。每版该档仅 4 条聊天。聊天探针首块等待 80 ms，Skill 调用及续跑无注入延迟。
+- 1、4 并发的工具完成到下次模型调用均值分别为 60.95 → 63.47、100.44 → 96.29 ms。单机结果未证明整体性能达标，目标多节点、企微实机、发布回滚仍待验收。完整分档与原始样本见 `.data/acceptance/agent-run-effectiveness/evidence/task-041-20261226/report.md`。
+
+## TASK-042: PERF Webchat 首段首次执行与事件订阅减量
+
+- **Status**: done
+- **Depends**: TASK-041
+- **Source**: 2026-12-26 用户确认修复首段四项重复读取，agent-run-effectiveness.backend.design.md §3.7.4
+- **Scenarios**: S-29, E-25
+- **Spec-Refs**: arch/harness-arch#RULE-014, api/harness-api#RULE-api-002, im/harness-im#RULE-018, persistence/harness-data#RULE-data-001, snapshot/harness-snapshot#RULE-003, time/harness-time#RULE-002, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_events.py, apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py, apps/agent-runtime/src/muad_agent_runtime/api/runs.py, apps/im-gateway/src/muad_im_gateway/application/runtime_client.py, tests/agent_runtime/test_runs_api.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_inbound_attachments.py, tests/agent_runtime/test_capacity_webchat_upload_runtime_api.py, tests/agent_runtime/test_capacity_webchat_shared_tail.py, tests/agent_runtime/test_capacity_webchat_durable_deltas.py, tests/agent_runtime/test_event_tail_batching.py, tests/agent_runtime/test_continuation_loading.py, tests/agent_runtime/test_capacity_webchat_admission_create.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_capacity_webchat_conversation_scope.py, tests/agent_runtime/test_sse.py, tests/agent_runtime/test_run_events.py, tests/gateway/test_runtime_client.py, tests/gateway/test_capacity_webchat_gateway_wiring.py, tests/gateway/test_capacity_webchat_gateway_admission.py, tests/gateway/test_capacity_webchat_gateway_sse.py, tests/gateway/test_capacity_webchat_webchat_resource_api.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime-gateway",
+    "argv": [
+      "uv",
+      "run",
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-rs",
+      "--tb=short",
+      "--durations=8",
+      "-m",
+      "not capacity_load",
+      "tests/agent_runtime/test_runs_api.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_inbound_attachments.py",
+      "tests/agent_runtime/test_capacity_webchat_upload_runtime_api.py",
+      "tests/agent_runtime/test_capacity_webchat_shared_tail.py",
+      "tests/agent_runtime/test_capacity_webchat_durable_deltas.py",
+      "tests/agent_runtime/test_event_tail_batching.py",
+      "tests/agent_runtime/test_continuation_loading.py",
+      "tests/agent_runtime/test_capacity_webchat_admission_create.py",
+      "tests/agent_runtime/test_capacity_webchat_clock_lease.py",
+      "tests/agent_runtime/test_capacity_webchat_conversation_scope.py",
+      "tests/agent_runtime/test_sse.py",
+      "tests/agent_runtime/test_run_events.py",
+      "tests/gateway/test_runtime_client.py",
+      "tests/gateway/test_capacity_webchat_gateway_wiring.py",
+      "tests/gateway/test_capacity_webchat_gateway_admission.py",
+      "tests/gateway/test_capacity_webchat_gateway_sse.py",
+      "tests/gateway/test_capacity_webchat_webchat_resource_api.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+只在首次本地领取成功后使用本次已提交的输入和开始事件。让仅需受理结果的调用不启动追尾，合并正式开流时的 Run 和游标读取。保持租户、权限、软删、幂等、租约、持久化时序、断线重连及接管恢复语义，不改变并发配置。
+
+### Checklist
+
+- [x] 新建直领复用已提交的附件和开始事件，恢复、接管和幂等重放保留原读取路径。
+- [x] 仅受理请求不启动追尾，正式开流合并 Run 与会话游标读取，保留流式调用与权限校验。
+- [x] 完成隔离对照，记录首段和取连接开销及结果限制。
+- [x] 声明回归验证直领、接管、幂等重放、重连、权限与游标分型。
+- [x] 复核同租户多会话的执行计划，验证每次开流只访问一次 Run 表并复跑声明测试。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 延续 TASK-041 后的工作区。保留启动前的暂存和未暂存改动，按启动前副本核对本轮增量。
+- [2026-12-26T05:11:24.875Z] started tests=86a4a0ce1225
+- 初版合并查询与工作区快照对照，108 次请求全部完成。16 个长 Skill 与 2 条聊天时，Runtime 取连接每轮均值 1344 → 1245 次，聊天首段均值 1016.55 → 1227.60 ms。每版该档仅 4 条聊天，未证明整体性能达标。
+- [2026-12-26T05:21:42.703Z] reopen: 真实 PG 对照发现初版合并开流会按会话数反复读取 Run，需限定为先查唯一 Run 后读取对应会话，并按相同负载复验。
+- 27 个同租户会话的执行计划复现了直接关联时 Run 扫描 27 次。先定位唯一 Run，使用有界 LATERAL 读取目标会话与上下界，隔离计划降至 1 次。
+
+### Verification
+
+- 2026-12-26T05:21:00.041Z PASS commands=1/1 executed=1 deduped=0 elapsed=127568ms tests=86a4a0ce1225 head=034547069cf5 dirty=1
+  - runtime-gateway PASS exit=0
+- 2026-12-26T05:27:41.985Z PASS commands=1/1 executed=1 deduped=0 elapsed=127036ms tests=86a4a0ce1225 head=034547069cf5 dirty=1
+  - runtime-gateway PASS exit=0
+- 最终复核通过 275 项，零跳过，4 条 HTTPX Cookie 弃用告警。Ruff 和 apps/packages 的 mypy 通过，配置盘点已刷新。任务测试声明未变，工作区保留已有改动。
+- 修正执行计划后按相同负载重新交叉对照，108 个 Run 全部完成。16 个长 Skill 与 2 条聊天时，每轮开流 SQL 54 → 18、逻辑块 412 → 316，首次直领的开始事件与附件回读各 16 → 0。Runtime 取连接 1325 → 1258.5 次，Skill P95 5988.79 → 5894.15 ms，聊天首段均值 1222.04 → 1513.38 ms，全链路每 Run 逻辑块 2497.53 → 2549.69。最慢聊天按创建时间排第 18，创建和领取事务相隔 2136 ms。每版末档仅 4 条聊天，未达到整体性能验收要求，未调整执行槽或模型时延。分档、时间线与范围见 `.data/acceptance/agent-run-effectiveness/evidence/task-042-20261226/report.md`。
+
+## TASK-043: PERF 补齐满槽后的本地领取唤醒并对照长 Skill 内联等待
+
+- **Status**: done
+- **Depends**: TASK-042
+- **Source**: 2026-12-26 用户确认保持 16 个执行槽，先修复满槽唤醒并对照长 Skill 内联等待。沿用 agent-run-effectiveness.backend.design.md §3.4.4、§3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, snapshot/harness-snapshot#RULE-003, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/supervisor.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_runtime_wakeup_topics.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_resume_transactions.py, tests/capacity/test_long_io_skill_profile.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime-slots",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "--durations=8", "-m", "not capacity_load",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_resume_transactions.py",
+      "tests/capacity/test_long_io_skill_profile.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+受理提交后本地直领因没有空槽被跳过时，唤醒正在休眠的本地调度器。保留 PostgreSQL 执行权、无槽不领取与跨实例兜底。使用独立栈比较同发和长 Skill 占满后再发聊天的时间线，核对短调用、续跑和持久化开销。只在实验进程调整内联等待。
+
+### Checklist
+
+- [x] 回归覆盖调度器空扫后突发满槽、释放补位、正常领取和关闭路径。
+- [x] 限定唤醒触发条件，保留执行上限，不增加广播或额外的无槽数据库查询。
+- [x] 记录固定 16 槽与 4 连接下的内联窗口对照、结果完整性和局限，保留默认值。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 保留既有工作区，按本轮开始时的副本核对增量。TASK-020、021、022、035 的独立验收范围保持不变。
+- [2026-12-26T05:50:56.741Z] started tests=81933ab4b88a
+
+- 在隔离副本用真实 PostgreSQL 复现空扫休眠后突发满槽。未修复版本在等待本地 continuation 提示时超时。修复在受理提交后的直领入口传入满槽回调，领取被关闭、已有槽或锁内失效时不触发。泵本身不传回调。
+- 单 Runtime 16 槽、4 个数据库连接、固定聊天探针首块 80 ms。正反顺序 10 轮，670 个 Run 全部完成。满槽后再发聊天，修复版内联等待窗口为 2000、1000、500、200 ms 时首段均值分别为 2380、1550、1294、1367 ms。500 和 200 ms 均让短调用增加持久等待和续跑，保留原默认值。每种配置仅 4 条满槽聊天，不据此认定整体达标。
+
+### Verification
+
+- 2026-12-26T06:01:47.005Z PASS commands=1/1 executed=1 deduped=0 elapsed=79665ms tests=81933ab4b88a head=034547069cf5 dirty=1
+  - runtime-slots PASS exit=0
+- 隔离 PostgreSQL 15、Redis 6.2.20 回归 178 项通过，零跳过。新增用例用真实受理、领取及执行代次检查补位，覆盖满槽、不足槽的在途领取、正常领取和关闭。Ruff 与 apps/packages 的 mypy（815 个文件）通过。测试声明未变，保留启动前未提交改动。
+- 定向空扫休眠场景每版 5 次，空槽释放至新任务占槽的中位数 976.09 → 9.56 ms。保留 2000 ms 内联窗口，16 个长 Skill 与 2 条聊天同发时聊天首段均值 1223 → 1138 ms，先占满再发时 2276 → 2380 ms。后者空槽补位仅 13.49 → 12.68 ms，等待主要发生在释放前。每 Run 逻辑块 4146 → 5545，基线两轮波动较大，未证明整体达标。报告和增量见 .data/acceptance/agent-run-effectiveness/evidence/task-043-20261226/ 下的 report.md、review.diff。
+
+## TASK-044: PERF 满槽排队时按需提前交接本地长 Skill
+
+- **Status**: done
+- **Depends**: TASK-043
+- **Source**: 2026-12-26 用户确认继续优化 16 槽下的聊天等待，沿用 agent-run-effectiveness.backend.design.md §3.4.4、§3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, snapshot/harness-snapshot#RULE-003, time/harness-time#RULE-002, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, packages/common/src/muad_common/settings.py, .env.example, deploy/k8s/base/configmap.yaml, tests/agent_runtime/test_local_skill_wait_foundation.py, tests/test_configuration_convergence.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_runtime_wakeup_topics.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_resume_transactions.py, tests/capacity/test_long_io_skill_profile.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "pressure-handoff",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "--durations=8", "-m", "not capacity_load",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_resume_transactions.py",
+      "tests/capacity/test_long_io_skill_profile.py",
+      "tests/agent_runtime/test_local_skill_wait_foundation.py",
+      "tests/test_configuration_convergence.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+本进程满槽且有已提交的直领请求等待时，允许单工具回合中仍在执行的本地 Sync Skill 提前转入既有持久等待。按排队提示限制交接数，保留短任务快速路径、原有执行权、租约和恢复机制。维持相同实验配置，对照聊天首段、实际交接数量及数据库成本。
+
+### Checklist
+
+- [x] 限制本地提示的数量、时效和消费，覆盖已有槽、普通释放、取消与关闭，不增加无槽查询。
+- [x] 保护多工具和人工交互回合，验证同一 Skill 执行、持久等待与续跑。
+- [x] 对照 16 槽混发、满槽后发和无压力短中调用，记录延迟与数据库开销并校准配置盘点。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 以本轮开始前的工作区副本为基线，保留已有改动。独立验收项 TASK-020、021、022、035 不变。
+- [2026-12-26T06:08:51.547Z] started tests=ec2a679c6dd3
+
+- 受理提交后本地直领遇阻时，按 Run ID 去重并限时保留提示。等全部槽实际占用，单工具回合才按尚未满足的数量提前交接。内联任务、操作身份、租约和恢复沿用原路径。设置压力窗口不小于常规窗口即可关闭。多工具、人工交互与在领槽保留原行为。
+- 真实服务同机正反顺序 8 轮共 536 个 Run 通过逐条事件、工具操作、产物和槽位检查。满槽后发两条聊天，优化版每轮提前交接两个 Skill。无压力短、中档未新增持久等待。保留配置盘点，报告见 .data/acceptance/agent-run-effectiveness/evidence/task-044-20261226/。
+
+### Verification
+
+- 2026-12-26T06:21:14.628Z PASS commands=1/1 executed=1 deduped=0 elapsed=106018ms tests=ec2a679c6dd3 head=034547069cf5 dirty=1
+  - pressure-handoff PASS exit=0
+- 真实 PostgreSQL 15、Redis 6.2.20 隔离回归 224 项通过，额外部署清单与入口契约检查 10 项通过，均无跳过。Ruff 与 apps、packages 的 mypy（815 个文件）通过。task finish 记录 tests_changed=false、dirty=true，启动前的工作区改动已保留。
+- 相同 16 槽、4 连接、聊天首块 80 ms。两版各 4 轮，每版满槽后发聊天 8 条。首段均值 2442.84 → 1218.03 ms，等待释放 2080.97 → 674.64 ms。长 Skill P95 5285.60 → 5272.07 ms。此档每 Run 逻辑块 4699 → 4902，WAL 63782 → 64937 字节，尚未证明整体性能达标。跨副本领取可能使本地排队提示短时失准，多副本、目标环境及独立验收项未验证。详见 .data/acceptance/agent-run-effectiveness/evidence/task-044-20261226/report.md 和 review.diff。
+
+## TASK-045: PERF 减少满槽补位领取和续跑准备的数据库往返
+
+- **Status**: done
+- **Depends**: TASK-044
+- **Source**: 2026-12-26 用户要求继续优化，沿用 agent-run-effectiveness.backend.design.md §3.4.4、§3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, snapshot/harness-snapshot#RULE-003, time/harness-time#RULE-002, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/continuation_execution.py, apps/agent-runtime/src/muad_agent_runtime/application/execution_checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/application/context_builder.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_runtime_wakeup_topics.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_resume_transactions.py, tests/agent_runtime/test_continuation_loading.py, tests/agent_runtime/test_read_path_query_rewrites.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_context_protection.py, tests/agent_runtime/test_runner_executor.py, tests/capacity/test_long_io_skill_profile.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "segment-reads",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs", "--tb=short", "--durations=8", "-m", "not capacity_load",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_resume_transactions.py",
+      "tests/agent_runtime/test_continuation_loading.py",
+      "tests/agent_runtime/test_read_path_query_rewrites.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py",
+      "tests/agent_runtime/test_context_protection.py",
+      "tests/agent_runtime/test_runner_executor.py",
+      "tests/capacity/test_long_io_skill_profile.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+保留上轮压力交接条件，减少首次领取和续跑准备的重复读。按提交读取起始事件和有效输入，检查点和历史装配只在没有外部工作时复用读连接。保留锁后时钟、租户、执行代次、提交、快照、附件和凭据校验。
+
+### Checklist
+
+- [x] 验证首次领取与恢复的锁和查询边界，保留代次、取消及超时检查。
+- [x] 验证按提交恢复输入、等待水位、附件、读取失败和凭据刷新，检查装配的连接释放时机。
+- [x] 交叉测量满槽补位、模型请求、首段及数据库成本，复核短中档和配置盘点。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 本轮基线包含 TASK-044 及工作区已有改动。隔离首轮两条满槽后发聊天从补位到发出模型请求分别用时约 233、228 ms。保留相同负载与验收条件。
+- [2026-12-26T06:43:20.022Z] started tests=884d6e3cda64
+
+- 首次领取只在锁后状态为 CREATED、未领取过且不指定等待代次时省一次空查询。恢复保留原有锁顺序和 PostgreSQL 时间复核。自动续跑将提交、起始事件和有效输入合为一次查询，凭据和附件仍按段刷新。检查点与历史复用短读事务，外置结果前先归还连接。损坏的摘要按原文恢复并记录告警和失败计数。
+- 两版各四轮，逐条核对 536 个 Run 的事件次序、操作、产物和槽位。满槽后发组每轮 2 次提前交接，短、中档无额外等待。配置盘点 3533 条，仅行号变化。
+- [2026-12-26T07:03:07.756Z] reopen: 复核任务中触及的两个续跑测试，提取重复装配以满足单函数 50 行约束，按原命令复验。
+
+### Verification
+
+- 2026-12-26T06:54:57.786Z FAIL commands=0/1 executed=1 deduped=0 elapsed=130867ms tests=884d6e3cda64 head=034547069cf5 dirty=1
+  - segment-reads FAIL exit=1
+- 2026-12-26T07:00:51.656Z PASS commands=1/1 executed=1 deduped=0 elapsed=121610ms tests=884d6e3cda64 head=034547069cf5 dirty=1
+  - segment-reads PASS exit=0
+- 首轮 259 项通过、1 项失败。隔离复现显示本地 Skill 在取消开始前 6.38 ms 已决定让位，旧用例未驱动续跑。测试明确区分取消先提交和让位先发生，分别验证排队提示清除、恢复与单次结果，未放宽生产条件。最终隔离 PostgreSQL 15、Redis 6.2.20 回归 261 项通过，额外回归 65 项通过，均无跳过。Ruff 及 apps、packages 的 mypy（815 个文件）通过。task finish 记录 tests_changed=false、dirty=true。
+- 16 槽、4 连接、模型首块 80 ms。主测 536 个 Run，满槽后发聊天从执行开始到历史装配取连接 5 → 3 次，发模型请求前 11 → 9 次，首段均值 1307.46 → 1304.94 ms。长 Skill P95 均值 5440.64 → 5865.21 ms，保留末轮 7259 ms 慢样本。七档每 Run 的 PG 调用 603.00 → 597.47，逻辑块 2598.34 → 2605.91，WAL 字节 59566.46 → 59556.33。
+- 最终业务代码固定顺序补测 168 个 Run，满槽首段均值 1223.07 → 1210.94 ms，长 Skill P95 均值 5391.42 → 5328.34 ms，未复现主测慢点。两组共 704 个 Run 全部完成。整体性能门槛尚未通过，原始基线、目标环境多副本、企微实机及发布回滚未复验。详见 .data/acceptance/agent-run-effectiveness/evidence/task-045-20261226/report.md 和 review.diff。
+- 2026-12-26T07:05:23.645Z PASS commands=1/1 executed=1 deduped=0 elapsed=121793ms tests=884d6e3cda64 head=034547069cf5 dirty=1
+  - segment-reads PASS exit=0
+- 复用两条续跑测试的装配逻辑后按原命令复验 261 项通过。追加 188 个 Run 核查 14 个长 Skill 与 2 条聊天同发，主测首段 1027.70 → 1153.18 ms，追加核查 1119.09 → 1086.90 ms，四次配对两慢两快。三组共 892 个 Run 全部完成。短档单位逻辑块均值三组均上升，记忆整理相关语句的逻辑块有增加，因果未确认。保留性能验收阻塞，详见同目录 report.md、within/summary.md 及 short-tables.json。
+
+## TASK-046: PERF 减少本地长 Skill 交接和释放执行槽前的数据库往返
+
+- **Status**: done
+- **Depends**: TASK-045
+- **Source**: 2026-12-26 用户确认继续优化执行槽交接，沿用 agent-run-effectiveness.backend.design.md §3.4.4、§3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, snapshot/harness-snapshot#RULE-003, time/harness-time#RULE-002, test/harness-test#RULE-test-001, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py, apps/agent-runtime/src/muad_agent_runtime/application/local_skill_supervisor.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_local_skill_wait_foundation.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_tool_result_materialization.py, tests/agent_runtime/test_interrupt_checkpoint.py, tests/agent_runtime/memory_confirmation_resume_support.py, tests/agent_runtime/test_memory_redesign_confirmation.py, tests/agent_runtime/test_run_deadline_deleted_conversation.py, tests/agent_runtime/test_human_input_resolution_context.py, tests/agent_runtime/test_resume_transactions.py, tests/agent_runtime/test_run_leases.py, tests/agent_runtime/test_run_reaper.py, tests/agent_runtime/test_cancellation.py, tests/agent_runtime/test_read_path_query_rewrites.py, tests/capacity/test_long_io_skill_profile.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md
+
+### Tests
+
+```json
+[
+  {
+    "id": "skill-handoff",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-ra", "--tb=short", "--durations=8", "-m", "not capacity_load",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_local_skill_wait_foundation.py",
+      "tests/agent_runtime/test_tool_wait_state_machine.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/agent_runtime/test_tool_result_materialization.py",
+      "tests/agent_runtime/test_interrupt_checkpoint.py",
+      "tests/agent_runtime/test_memory_redesign_confirmation.py",
+      "tests/agent_runtime/test_run_deadline_deleted_conversation.py",
+      "tests/agent_runtime/test_human_input_resolution_context.py",
+      "tests/agent_runtime/test_resume_transactions.py",
+      "tests/agent_runtime/test_run_leases.py",
+      "tests/agent_runtime/test_run_reaper.py",
+      "tests/agent_runtime/test_cancellation.py",
+      "tests/agent_runtime/test_read_path_query_rewrites.py",
+      "tests/capacity/test_long_io_skill_profile.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+保留先登记本地操作、整轮持久化后进入等待的两次短事务。复用会话优先的锁定查询，在阻塞锁之后核对幂等、时钟、检查点和完整轮次。保证写入失败或取消时释放本地交接资源。维持槽位、并发、模型延时和交接条件。
+
+### Checklist
+
+- [x] 验证隔离租户、会话与 Run 锁顺序、等待期间提交的事实、期限与幂等性。
+- [x] 验证工具回合完整性、待审、取消和异常清理，保留恢复与审计边界。
+- [x] 校验配置盘点，对照满槽交接各阶段、首段、吞吐与 PostgreSQL 成本，保留异常样本和未验收项。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 2026-12-26 以 TASK-045 完成后的工作区为对照。上轮提前交接到释放槽平均 197–234 ms，压力窗口与普通窗口维持不变。
+- [2026-12-26T07:20:49.046Z] started tests=570d4c30249e
+- 将会话与 Run 的阻塞锁收敛到一条 SQL，锁后再查检查点和幂等状态。先登记操作，整轮保存后再提交等待。新增真实行锁竞争、租约到期、取消、会话软删、工具结果作用域和异常清理用例。
+- 第一版 8 轮 536 个 Run，七档每 Run 逻辑块从 2682.33 增至 4259.43，弃用该版。独立 PostgreSQL 计划复现统计更新前同租户嵌套循环，43 行末项的 Run 索引被扫描 43 次。改用独立标量子查询锁定会话，样本逻辑块从 1489 降至 51。领取泵仍用原查询。最终版另起隔离服务做 ABBA 对照，全部样本单列。
+
+- 首轮 274 项通过、13 项失败。企微记忆确认种子仅给指针设置了外线线程，会话行缺失同一线程。隔离单跑复现后，按实际创建会话的归属补齐数据，保持生产线程隔离和冻结解析器断言，原命令重验。
+
+### Verification
+
+- 2026-12-26T07:36:12.535Z FAIL commands=0/1 executed=1 deduped=0 elapsed=152683ms tests=570d4c30249e head=034547069cf5 dirty=1
+  - skill-handoff FAIL exit=1
+- 2026-12-26T07:40:33.108Z PASS commands=1/1 executed=1 deduped=0 elapsed=155090ms tests=570d4c30249e head=034547069cf5 dirty=1
+  - skill-handoff PASS exit=0
+- 隔离 PostgreSQL 15、Redis 6.2.20 原命令复验 287 项通过，额外 11 项路由及记忆撤销、过期测试通过。Ruff、mypy（815 个文件）和差异空白检查通过。配置盘点 3533 条，仅调整 4 处行号。task finish 记录 tests_changed=false、dirty=true。
+- 最终版 16 槽、4 连接、模型首块 80 ms，七档对照 268 个 Run。长 Skill 登记至等待减少 5 句 SQL，每 Run 顶层调用 597.75 → 587.86，逻辑块 2769.99 → 2830.39，WAL 字节 59450.19 → 59454.19。满槽后发首段 1223.52 → 1337.10 ms，Skill P95 均值 5311.16 → 5385.15 ms。固定满槽复核 168 个 Run，首段 1185.25 → 1215.10 ms，补位间隔 45.31 → 43.40 ms，未复现主测的补位变慢。六对满槽分组首段均偏慢。
+- 两组最终版对照共 436 个 Run，含首版试验共 972 个 Run，业务检查全部通过。性能门槛未通过，保留 TASK-035 阻塞。未复验原始 07753120、目标环境多副本和 NFS、企微实机、发布回滚。详见 .data/acceptance/agent-run-effectiveness/evidence/task-046-20261226/report.md 及 review.diff。
+
+## TASK-047: PERF 消除共享事件追尾的 Redis 自回传重复读取
+
+- **Status**: done
+- **Depends**: TASK-046
+- **Source**: 2026-12-26 用户确认按满槽分析修复 EventTailHub，沿用 agent-run-effectiveness.backend.design.md §3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, test/harness-test#RULE-test-001, test/harness-test#RULE-002, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py, tests/agent_runtime/test_capacity_webchat_shared_tail.py, tests/agent_runtime/test_event_tail_batching.py, tests/agent_runtime/test_run_finalization_wait.py, tests/agent_runtime/test_runtime_wakeup_topics.py, tests/agent_runtime/test_capacity_webchat_retention.py, tests/test_configuration_inventory.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "tail-origin",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-ra", "--tb=short", "--durations=5", "-m", "not capacity_load",
+      "tests/agent_runtime/test_capacity_webchat_shared_tail.py",
+      "tests/agent_runtime/test_event_tail_batching.py",
+      "tests/agent_runtime/test_run_finalization_wait.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py",
+      "tests/agent_runtime/test_capacity_webchat_retention.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+提交后在本地立即唤醒订阅者和相应状态等待者。跨实例广播携带发布方标识，监听端剔除自己的回传。保留独立提交的连续通知、异实例唤醒、租户隔离与 PostgreSQL 水位补查。固定模型和并发配置，对照首段、吞吐、事件查库和写入成本。
+
+### Checklist
+
+- [x] 按 EventTailHub 实例识别提示来源，无效提示不影响后续正常监听。
+- [x] 覆盖真实 Redis 与 PostgreSQL 的本地连续提交、同进程异实例、普通与状态唤醒、故障补查等边界。
+- [x] 完成等配置隔离前后对照，核验事件序列、空页、数据库成本、首段与吞吐，记录局限。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 上轮 4 连接满槽补测的 598 次水位与事件页读取中，204 次空查符合本地通知和 Redis 回传重复唤醒时序。证据见 .data/acceptance/agent-run-effectiveness/evidence/pool-diagnosis-20261226/report.md。
+- [2026-12-26T08:04:05.473Z] started tests=9bdda62379b8
+
+- 隔离环境先在旧版复现。等待者重置后，延迟到达的 Redis 回传再次触发状态唤醒。每个 Hub 生成独立来源标识，保留本地直接通知与异实例广播，按用例隔离 Redis 频道。新旧版本混跑时跨版本提示无法解析，流依赖 PostgreSQL 补查，状态等待者可能等到预算耗尽再复核。
+- 基线为本次修改前的工作区，包含 TASK-046 及已有改动。固定 16 槽、4 连接、溢出 0、首块探针 80 ms、压力与常规窗口 500 和 2000 ms。前四轮首段变化在两批间方向相反，追加反序四轮，单独记录各批表现。
+
+### Verification
+- 2026-12-26T08:14:07.227Z PASS commands=1/1 executed=1 deduped=0 elapsed=32077ms tests=9bdda62379b8 head=034547069cf5 dirty=1
+  - tail-origin PASS exit=0
+- 隔离 PostgreSQL 15 与 Redis 6.2.20 上声明的 6 个文件共 69 项通过，覆盖本地连续提交、同进程异实例广播、状态等待、故障补查、保留清理和配置盘点。Ruff、mypy（815 个源文件）和差异空白检查通过。task finish 记录 tests_changed=false、dirty=true。
+- ABBA、BAAB 共 8 轮 336 个 Run 全部完成。满槽每版 144 个 Run，事件追尾均读到 2880 行。由 Redis 回传触发的本地唤醒 1120 → 0 次，水位联查 2411 → 1560 次，空页 1134 → 298 次，每 Run 顶层数据库调用 597.39 → 565.45。单次连接持有均值 7.36 → 7.88 ms。
+- 满槽聊天首段均值 1382.23 → 1354.82 ms，首批慢 19.93 ms、次批快 74.75 ms。满槽吞吐按总耗时为 2.9026 → 2.9010 Run/s。减读可复现，未证明整体性能达标，TASK-035 保持阻塞。未做目标环境多副本、企微实机、发布回滚或全量回归。证据见 .data/acceptance/agent-run-effectiveness/evidence/task-047-20261226/report.md 和 review.diff。
+
+## TASK-048: PERF 修复终态重连并减少满槽期间的数据库往返
+
+- **Status**: done
+- **Depends**: TASK-047
+- **Source**: 2026-12-26 用户确认实施状态刷新和满槽分析方案，沿用 agent-run-effectiveness.backend.design.md §3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: arch/harness-arch#RULE-014, persistence/harness-data#RULE-data-001, test/harness-test#RULE-test-001, test/harness-test#RULE-002, logging/harness-log#RULE-log-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py, tests/agent_runtime/test_capacity_webchat_shared_tail.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/workspace_store.py, tests/agent_runtime/test_workspace_lifecycle_transactions.py, tests/agent_runtime/test_event_tail_batching.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/agent_runtime/test_run_finalization_wait.py, tests/agent_runtime/test_capacity_webchat_retention.py, tests/agent_runtime/test_run_events.py, tests/agent_runtime/test_sse.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_workspace_maintenance.py, tests/agent_runtime/test_local_skill_wait.py, tests/agent_runtime/test_local_skill_wait_foundation.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/acceptance/user_skill_sandbox/test_workspace_store.py, tests/test_configuration_inventory.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "tail-and-workspace",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-ra", "--tb=short", "--durations=5", "-m", "not capacity_load",
+      "tests/agent_runtime/test_capacity_webchat_shared_tail.py",
+      "tests/agent_runtime/test_event_tail_batching.py",
+      "tests/agent_runtime/test_run_finalization_wait.py",
+      "tests/agent_runtime/test_capacity_webchat_retention.py",
+      "tests/agent_runtime/test_run_events.py",
+      "tests/agent_runtime/test_sse.py",
+      "tests/agent_runtime/test_run_service.py",
+      "tests/agent_runtime/test_workspace_lifecycle_transactions.py",
+      "tests/agent_runtime/test_workspace_maintenance.py",
+      "tests/agent_runtime/test_local_skill_wait.py",
+      "tests/agent_runtime/test_local_skill_wait_foundation.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_slots.py",
+      "tests/acceptance/user_skill_sandbox/test_workspace_store.py",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 900,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+终态重连先排空本 Run 持久事件，再判断关闭或合成。按租户同快照补查会话水位和订阅状态，保留通知丢失后的补查与终态唤醒。精简 Runtime 工作区申请，保留锁、配额与拒绝回滚。对照满槽交接和内联等待，不更改执行槽、连接池、压力和常规窗口配置。
+
+### Checklist
+
+- [x] 真实数据库覆盖跨页、已确认终态和读页后并发提交，验证终态顺序及重连关闭。
+- [x] 验证工作区申请 SQL 及租约、配额、事务边界。
+- [x] 验证合并补查、跨租户、状态变更与通知丢失、冷刷新和订阅竞争。
+- [x] 固定配置隔离前后对照，拆解交接耗时并评估压力窗口及短中档影响。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 上轮诊断记录见 .data/acceptance/agent-run-effectiveness/evidence/state-diagnosis-20261226/report.md。保留开工前的未提交工作区，以开工快照为对照。
+- [2026-12-26T08:33:45.053Z] started tests=80911ce36625
+
+- Runtime 在追平后按租户、会话及 Run 复核可见事件与持久终态，保持只读。修正超时与共享读位推进交错时的误判，保留不同游标的订阅者在补历史时收到的提示。
+- 周期补查按租户同一语句读水位与 Run，冷刷新保留独立唤醒。工作区按原顺序锁定，复用用量并用租约 RETURNING 获取 ID、到期时间。盘点仍为 3533 条，仅声明位置改变。
+- 默认页长的独立 PG 探针验证正文跨页、读页后提交、持久终态已确认。8 轮单副本对照 336 个 Run，另做 72 个 Run 的短中档满槽诊断。保留执行槽、连接池、内联窗口和模型首块设置。
+- 异常数据缺持久终态时，Runtime 合成事件与最后正文可能同序，Gateway 严格去重会过滤合成帧。正常 Reaper 与 deadline 收尾事务写入独立终态。只读重连未补写历史或分配虚构的新序号，此边界需单独处理。
+- [2026-12-26T08:56:20.104Z] reopen: 复核发现共享读位与订阅游标均为 3、已知水位为 4 时，新提交的第 5 条提示会被历史读取提前消费。补齐并发用例与验证。
+- 共享频道在收到发布提示后保留水位刷新请求，下一次共享取页读取真实水位。补充首个订阅者退出后不同游标、旧快照未结束时新游标接入两个时序。
+
+### Verification
+- 2026-12-26T08:53:18.795Z PASS commands=1/1 executed=1 deduped=0 elapsed=117669ms tests=80911ce36625 head=034547069cf5 dirty=1
+  - tail-and-workspace PASS exit=0
+- 2026-12-26T08:59:37.910Z PASS commands=1/1 executed=1 deduped=0 elapsed=119241ms tests=80911ce36625 head=034547069cf5 dirty=1
+  - tail-and-workspace PASS exit=0
+- 最终声明回归 14 个文件 266 项通过，mypy 815 个文件和本轮 6 个 Python 文件的 Ruff 检查通过。配置盘点 3533 项，19 处声明位置更新。独立 PG 探针确认跨页和并发提交的正文先交付，已确认终态重连无需补查。
+- 最终版按默认 5 秒补查运行 BAAB，单 Runtime 16 槽、4 连接零溢出、模型首块 80 ms，168 个 Run 均成功。两版各 72 个满槽 Run，工作区每次申请 SQL 7 → 5，空页 67 → 8，两侧均读取 1440 行事件。平均持有连接 9.79 → 8.90 ms，吞吐 2.6128 → 2.7420 Run/s，长 Skill 完成 P95 均值 6885.54 → 6561.90 ms。
+- 满槽聊天首段 1583.61 → 1600.81 ms，每 Run 逻辑块增加 2.31%，WAL 增加 0.11%。占槽后到模型预占连接归还减少 59.29 ms，此后到首段增加 120.24 ms。提前交接到释放 257.45 → 261.87 ms。前一版 5 秒 ABBA 有一条低负载中档在 2000.36 ms 进入常规交接，最终组未复现。短中档满槽 64 条 Skill 各档有 4 条压力交接，释放后距执行结束至少还有 887 ms，两个窗口均未改。
+- 各版本与压力诊断合计按 Run ID 去重后 870 个 Run 均完成。未证明整体性能达标，TASK-035 保留阻塞。未执行全量回归、目标多副本与 NFS、企微实机或发布回滚。完整记录见 .data/acceptance/agent-run-effectiveness/evidence/task-048-20261226/report.md 和 review.diff。
+
+## TASK-049: PERF 合并模型凭据校验并分段测量满槽首响
+
+- **Status**: done
+- **Depends**: TASK-048
+- **Source**: 2026-12-26 用户要求继续优化满槽聊天首段，沿用 agent-run-effectiveness.backend.design.md §3.7.4。
+- **Scenarios**: S-18, S-22, S-27, B-04
+- **Spec-Refs**: model/harness-model#RULE-003, secret/harness-secret#RULE-secret-001, persistence/harness-data#RULE-data-001, test/harness-test#RULE-test-001, test/harness-test#RULE-002, logging/harness-log#RULE-log-001
+- **Paths**: packages/contracts/src/muad_contracts/resolve.py, apps/console-platform/backend/src/muad_console_platform/application/runtime_credentials.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_deployment_repository.py, tests/acceptance/capacity/probes.py, scripts/capacity/long_io_skill_profile.py, tests/console_internal/test_capacity_webchat_resolve_credential.py, tests/capacity/test_capacity_webchat_http_probes.py, tests/capacity/test_long_io_skill_profile.py, tests/capacity/test_long_io_skill_measurements.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/console_internal/test_runtime_credentials.py, tests/console_internal/test_scheduled_v2_task_credentials.py, tests/console_internal/test_scheduled_v2_credential_revision.py, tests/agent_runtime/test_capacity_webchat_provider_pool.py, tests/agent_runtime/test_capacity_webchat_pool_allocator.py, tests/test_configuration_inventory.py
+
+### Tests
+
+```json
+[
+  {
+    "id": "runtime-credentials-and-probes",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-ra", "--tb=short", "--durations=5", "-m", "not capacity_load",
+      "tests/console_internal/test_capacity_webchat_resolve_credential.py",
+      "tests/capacity/test_capacity_webchat_http_probes.py",
+      "tests/capacity/test_long_io_skill_profile.py",
+      "tests/capacity/test_long_io_skill_measurements.py",
+      "tests/console_internal/test_runtime_credentials.py",
+      "tests/console_internal/test_scheduled_v2_task_credentials.py",
+      "tests/console_internal/test_scheduled_v2_credential_revision.py",
+      "tests/agent_runtime/test_capacity_webchat_provider_pool.py",
+      "tests/agent_runtime/test_capacity_webchat_pool_allocator.py",
+      "tests/test_configuration_inventory.py"
+    ]
+  }
+]
+```
+
+### Description
+
+将冻结引用的模型、成员、凭据归属和版本放到同一条查询校验。未冻结解析直接取成员与凭据。保持服务身份、任务归属、凭据轮换重选、MCP 认证与密钥边界。修正容量探针监听队列初始化，在相同探针下对照聊天从执行槽到首段的各阶段。
+
+### Checklist
+
+- [x] 对照真实监听参数，验证模型及 Skill 数据探针启动时使用预期队列。
+- [x] 真实 PG 验证凭据查询次数、版本、租户、软删除及授权边界，保持每次读取当前值。
+- [x] 固定单 Runtime 及连接池配置分段测量，对照首段、吞吐及数据库成本。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- 保留开工工作区改动。TASK-048 尾样本的模型预占归还后耗时偏长，先单独记录现有探针，再统一测量条件比较两版。
+- [2026-12-26T09:13:26.295Z] started tests=e29b903c6763
+
+- 冻结引用用单条 SQL 读取当前绑定 ID 与指定凭据，复核实际凭据版本。未冻结选取将同租户存活模型纳入当前成员查询，成功时无需二次回查。只有选取失败时再区分模型缺失和无可用凭据。保留受理已解析结果复用和 TASK 归属门控。
+- 两个容量服务都在首次监听前设置队列，增加真实 listen 参数、成功路径 SQL 次数、软删除和跨事务凭据轮换回归。配置盘点 3533 条，仅一处声明位置变化。
+- 隔离 PostgreSQL 15、Redis 6.2.20。两轮原探针、四轮初版对照、四轮最终对照共 420 个 Run，已核对终态、执行顺序、模型调用、产物、槽位和首段时间线。两次对照分别使用同一测量面，不合并候选版本。
+
+### Verification
+
+- 2026-12-26T09:22:16.329Z PASS commands=1/1 executed=1 deduped=0 elapsed=49324ms tests=e29b903c6763 head=034547069cf5 dirty=1
+  - runtime-credentials-and-probes PASS exit=0
+- 真实 PostgreSQL 及 Redis 隔离回归 10 个文件 117 项通过，企微 SDK 两项 WebSocket 弃用提示。Ruff 检查 7 个文件，mypy 检查 815 个文件，均通过。冻结与未冻结成功路径模型查询均为 3 → 1，保留当前认证值、软删、跨租户、版本冲突重选和 TASK 归属边界。
+- 首十轮的临时计时模块在首请求时导入，放大首批 Skill 到达探针的时间。将测量模块移到监听前加载，首批请求体发送至记录均值从 292–330 ms 降至 0.21–0.26 ms。增加独立四轮对照，累计 588 个 Run 全部成功。业务代码、测试和生产配置保持 finish 时的版本。
+- 最终四轮采用改后、改前、改前、改后顺序，共 168 个 Run。满槽每版 72 个 Run，聊天各 8 条。Console 解析 4.82 → 3.62 ms，取凭据全程 16.02 → 17.44 ms。PG 调用 / Run 551.94 → 537.11，逻辑块增加 0.92%，WAL 减少 0.87%。吞吐 2.8921 → 2.9064 Run/s，聊天首段 1335.57 → 1364.75 ms。两对首段方向不一致，未证明零回退。TASK-035 企微 B-08 仍阻塞，未做目标环境多副本、实机、回滚和全量回归。
+- 结果、初轮测量偏差、离线复算和完整增量见 .data/acceptance/agent-run-effectiveness/evidence/first-diagnosis-20261226/report.md 与 review.diff。

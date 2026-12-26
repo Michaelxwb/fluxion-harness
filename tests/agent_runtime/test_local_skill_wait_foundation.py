@@ -11,9 +11,11 @@ import json
 import subprocess
 import sys
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import sqlalchemy as sa
@@ -24,9 +26,12 @@ from muad_agent_runtime.application.async_tools.local_skill_wait import (
     claim_local_skill_operation,
     commit_local_skill_result,
     local_skill_result_payload,
+    persist_local_skill_trust,
     verify_local_skill_owner,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.application.audit_batcher import AuditWriteError
+from muad_agent_runtime.application.task_family import skill_family
+from muad_agent_runtime.infrastructure.db import SessionFactory, get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.async_tools import ToolOperation
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -43,11 +48,15 @@ from muad_contracts import (
     ToolCompletedEvent,
     ToolEventArtifact,
     ToolEventOutcome,
+    canonical_json,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from agent_runtime.conftest import TenantContext
+from agent_runtime.test_capacity_webchat_clock_lease import _wait_for_lock_waiter
+from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,14 +126,14 @@ async def _seed_run(
 async def _claim(
     run: RunRecord,
     *,
+    factory: SessionFactory | None = None,
     call_id: str = "call-1",
     input_hash: str = INPUT_HASH,
     now: datetime | None = None,
     lease_sec: float = 60.0,
 ) -> ToolOperation:
-    factory = get_session_factory()
     return await claim_local_skill_operation(
-        factory,
+        factory or get_session_factory(),
         ExecutionIdentity.of(run),
         actor_user_id=run.user_id,
         source_tool_call_id=call_id,
@@ -172,6 +181,145 @@ async def _set_run_state(
 
 async def _waiting(run: RunRecord) -> None:
     await _set_run_state(run.id, status=RunStatus.WAITING_TOOL)
+
+
+async def test_local_submission_stores_execution_identity_once_and_preserves_inputs(
+    tenant: TenantContext,
+) -> None:
+    run = await _seed_run(tenant)
+    identity = {"execution_id": "exec-1", "workspace_relative_dir": "outputs/exec-1"}
+    frozen = {
+        "tool_name": "execute", "skill_key": "weather",
+        "skill": {"skill_id": "s", "artifact_id": "a", "version": "v1", "checksum": "hash"},
+        "input": {"region": "north"}, "argv": ["report"], "timeout_sec": 30,
+        "source_run_epoch": run.execution_epoch, "audit": {"prepared_args_hash": INPUT_HASH},
+        "trust": {**identity, "registerable": None, "outputs": []},
+    }
+    audit = {"tool_name": "execute", "tool_kind": "SKILL", "prepared_args_hash": INPUT_HASH}
+    submission = {**frozen, **identity, "tool_call_id": "call-1", "audit": dict(audit)}
+    operation = await claim_local_skill_operation(
+        get_session_factory(), ExecutionIdentity.of(run), actor_user_id=run.user_id,
+        source_tool_call_id="call-1", input_hash=INPUT_HASH, submission_json=submission, lease_sec=60,
+    )
+    stored = await _fetch_operation(operation.id)
+    assert stored.submission_json == frozen
+    assert stored.source_tool_call_id == "call-1" and stored.input_hash == INPUT_HASH
+    assert submission == {**frozen, **identity, "tool_call_id": "call-1", "audit": audit}
+    assert stored.task_snapshot_hash == "sha256:" + sha256(canonical_json(frozen).encode()).hexdigest()
+    async with get_session_factory()() as session:
+        compact, original = (await session.execute(
+            sa.select(
+                sa.func.pg_column_size(ToolOperation.submission_json),
+                sa.func.pg_column_size(sa.literal(submission, type_=JSONB)),
+            ).where(ToolOperation.tenant_id == tenant.tenant_id, ToolOperation.id == operation.id)
+        )).one()
+    assert compact < original
+
+
+async def test_local_submission_rejects_conflicts_and_uses_frozen_audit(tenant: TenantContext) -> None:
+    run = await _seed_run(tenant)
+    audit = {"tool_name": "execute", "tool_kind": "SKILL", "started_at": datetime.now(UTC).isoformat()}
+
+    async def claim(call_id: str) -> ToolOperation:
+        return await claim_local_skill_operation(
+            get_session_factory(), ExecutionIdentity.of(run), actor_user_id=run.user_id,
+            source_tool_call_id="call-1", input_hash=INPUT_HASH, lease_sec=60,
+            submission_json={"tool_call_id": call_id, "tool_name": "execute", "audit": audit},
+        )
+
+    operation = await claim("call-1")
+    with pytest.raises(AppError) as conflict:
+        await claim("other")
+    assert conflict.value.code == ErrorCode.TOOL_RESULT_BINDING_MISMATCH
+    await _waiting(run)
+    completed = _completed("call-1")
+    with pytest.raises(AppError) as wrong_name:
+        await commit_local_skill_result(
+            get_session_factory(), _owner(operation), completed.model_copy(update={"tool_name": "other"}),
+        )
+    assert wrong_name.value.code == ErrorCode.TOOL_RESULT_BINDING_MISMATCH
+    await commit_local_skill_result(get_session_factory(), _owner(operation), completed)
+    async with get_session_factory()() as session:
+        stored = await session.scalar(sa.select(ToolCallAudit).where(
+            ToolCallAudit.tenant_id == run.tenant_id, ToolCallAudit.run_id == run.id,
+        ))
+        assert stored is not None and stored.tool_name == "execute" and stored.tool_kind == "SKILL"
+
+
+@pytest.mark.parametrize("winner", ["second", "s" * 128])
+async def test_second_completed_skill_preserves_first_family_without_run_update(
+    tenant: TenantContext, winner: str,
+) -> None:
+    run = await _seed_run(tenant)
+
+    async def claim(key: str) -> LocalSkillOwner:
+        operation = await claim_local_skill_operation(
+            get_session_factory(), ExecutionIdentity.of(run), actor_user_id=run.user_id,
+            source_tool_call_id=key, input_hash=INPUT_HASH, lease_sec=60,
+            submission_json={"tool_name": "execute", "skill_key": key},
+        )
+        return _owner(operation)
+
+    first, second = await claim("first"), await claim(winner)
+    await _waiting(run)
+    with _capture_sql(get_engine()) as statements:
+        await commit_local_skill_result(get_session_factory(), second, _completed(winner))
+        await commit_local_skill_result(get_session_factory(), first, _completed("first"))
+    assert len([sql for sql in statements if "UPDATE runtime.run_record SET task_family" in sql]) == 1
+    async with get_session_factory()() as session:
+        family = await session.scalar(sa.select(RunRecord.task_family).where(
+            RunRecord.tenant_id == run.tenant_id, RunRecord.id == run.id,
+        ))
+    assert family == skill_family(winner)
+
+
+async def test_repeated_trust_checks_fence_without_rewriting_operation(tenant: TenantContext) -> None:
+    now = datetime.now(UTC)
+    run = await _seed_run(tenant, start=now)
+    operation = await _claim(run, now=now)
+    await _waiting(run)
+    factory, owner = get_session_factory(), _owner(operation)
+    trust = {
+        "execution_id": "exec-1", "workspace_relative_dir": "outputs/exec-1",
+        "registerable": True, "outputs": [{"relative_path": "result.txt", "size": 1}],
+    }
+    await persist_local_skill_trust(factory, owner, trust, now=now)
+    later = now + timedelta(seconds=1)
+    with _capture_sql(get_engine()) as statements:
+        await persist_local_skill_trust(factory, owner, dict(reversed(trust.items())), now=later)
+    assert any("FROM runtime.tool_operation" in sql and "FOR UPDATE" in sql for sql in statements)
+    assert not any("UPDATE runtime.tool_operation" in sql for sql in statements)
+    assert (await _fetch_operation(operation.id)).update_time == now
+    with pytest.raises(LocalSkillFenceRejected):
+        await persist_local_skill_trust(factory, replace(owner, epoch=owner.epoch + 1), trust, now=later)
+    with pytest.raises(AppError) as mismatch:
+        await persist_local_skill_trust(factory, owner, {**trust, "execution_id": "other"}, now=later)
+    assert mismatch.value.code == ErrorCode.TOOL_RESULT_BINDING_MISMATCH
+    with _capture_sql(get_engine()) as statements:
+        await commit_local_skill_result(factory, owner, _completed("call-1"), trust_facts=trust, now=later)
+    updates = [sql for sql in statements if "UPDATE runtime.tool_operation" in sql]
+    assert len(updates) == 1 and "submission_json" not in updates[0]
+    stored = await _fetch_operation(operation.id)
+    assert stored.submission_json["trust"] == trust and stored.result_event_id is not None
+
+
+async def test_trust_changes_preserve_json_types_and_final_registration(tenant: TenantContext) -> None:
+    run = await _seed_run(tenant)
+    operation = await _claim(run)
+    await _waiting(run)
+    factory, owner = get_session_factory(), _owner(operation)
+    initial = {"execution_id": "exec-1", "workspace_relative_dir": "outputs/exec-1", "registerable": 1}
+    await persist_local_skill_trust(factory, owner, initial)
+    verified = {**initial, "registerable": True}
+    await persist_local_skill_trust(factory, owner, verified)
+    stored = (await _fetch_operation(operation.id)).submission_json["trust"]
+    assert isinstance(stored, dict) and stored["registerable"] is True
+    final = {**verified, "outputs": [{"relative_path": "result.txt", "artifact_id": str(uuid.uuid4())}]}
+    with _capture_sql(get_engine()) as statements:
+        await commit_local_skill_result(factory, owner, _completed("call-1"), trust_facts=final)
+    updates = [sql for sql in statements if "UPDATE runtime.tool_operation" in sql]
+    assert len(updates) == 1 and "submission_json" in updates[0] and "result_event_id" in updates[0]
+    assert (await _fetch_operation(operation.id)).submission_json["trust"] == final
 
 
 async def _event_count(tenant_id: str, event_type: str = "TOOL_CALL") -> int:
@@ -481,6 +629,95 @@ async def test_0073_migration_legacy_defaults_constraints_and_rollback(
         await engine.dispose()
 
 
+async def test_claim_reads_clock_and_duplicate_together_after_locking_run(tenant: TenantContext) -> None:
+    run = await _seed_run(tenant)
+    with _capture_sql(get_engine()) as statements:
+        first = await _claim(run)
+        duplicate = await _claim(run)
+    assert first.id == duplicate.id
+    lock, lookup, insert, retry_lock, retry_lookup = statements
+    assert lock == retry_lock and lookup == retry_lookup
+    assert lock.index("FOR UPDATE OF conversation") < lock.index("FOR UPDATE OF run_record")
+    assert lock.count("FROM runtime.run_record") == 1
+    assert "runtime.conversation.id = runtime.run_record.conversation_id" in lock
+    assert "SKIP LOCKED" not in lock and "runtime.tool_operation" not in lock
+    assert "statement_timestamp()" in lookup and "LEFT OUTER JOIN runtime.tool_operation" in lookup
+    assert insert.startswith("INSERT INTO runtime.tool_operation")
+
+
+@pytest.mark.parametrize("change", ["duplicate", "expire", "cancel"])
+async def test_claim_rechecks_facts_committed_while_waiting_for_conversation(
+    tenant: TenantContext, change: Literal["duplicate", "expire", "cancel"],
+) -> None:
+    run = await _seed_run(tenant)
+    engine = get_engine()
+    async with engine.begin() as holder:
+        if change == "cancel":
+            await holder.execute(sa.select(Conversation.id).where(
+                Conversation.tenant_id == tenant.tenant_id, Conversation.id == run.conversation_id,
+            ).with_for_update())
+        else:
+            # 用外层事务延迟首次登记的提交，直到 PostgreSQL 确认第二次领取已在等锁。
+            operation = await _claim(run, factory=async_sessionmaker(holder, expire_on_commit=False))
+        pid = await holder.scalar(sa.select(sa.func.pg_backend_pid()))
+        assert isinstance(pid, int)
+        claim = asyncio.create_task(_claim(run))
+        try:
+            await _wait_for_lock_waiter(engine, holder_pid=pid)
+            scope = (RunRecord.tenant_id == tenant.tenant_id, RunRecord.id == run.id)
+            if change == "cancel":
+                # 持会话锁的一方必须仍能获得 Run 行锁并提交取消。
+                free_run = sa.select(RunRecord.id).where(*scope).with_for_update(nowait=True)
+                assert await holder.scalar(free_run) == run.id
+                await holder.execute(sa.update(RunRecord).where(*scope).values(cancel_requested=True))
+            if change == "expire":
+                await holder.execute(sa.update(RunRecord).where(*scope).values(
+                    lease_until=sa.func.statement_timestamp(),
+                ))
+            await holder.commit()
+            if change == "duplicate":
+                assert (await asyncio.wait_for(claim, timeout=5)).id == operation.id
+            else:
+                reason = "lease" if change == "expire" else "cancelled"
+                with pytest.raises(LocalSkillFenceRejected, match=reason):
+                    await asyncio.wait_for(claim, timeout=5)
+        finally:
+            if not claim.done():
+                claim.cancel()
+                await asyncio.gather(claim, return_exceptions=True)
+
+
+async def test_operation_fence_uses_database_time_after_operation_lock(tenant: TenantContext) -> None:
+    run = await _seed_run(tenant)
+    operation = await _claim(run)
+    await _waiting(run)
+    owner = replace(_owner(operation), run_id=run.id)
+    factory, engine = get_session_factory(), get_engine()
+    with _capture_sql(engine) as statements:
+        await verify_local_skill_owner(factory, owner)
+    assert len(statements) == 2
+    assert "FOR UPDATE" in statements[1] and "clock_timestamp()" in statements[1]
+    async with engine.begin() as holder:
+        scope = (ToolOperation.tenant_id == run.tenant_id, ToolOperation.id == operation.id)
+        await holder.execute(sa.select(ToolOperation.id).where(*scope).with_for_update())
+        pid = await holder.scalar(sa.select(sa.func.pg_backend_pid()))
+        assert isinstance(pid, int)
+        check = asyncio.create_task(verify_local_skill_owner(factory, owner))
+        try:
+            await _wait_for_lock_waiter(engine, holder_pid=pid)
+            # 此时校验语句已启动。把租约截止设为此刻，使用语句开始时间会误放行。
+            await holder.execute(sa.update(ToolOperation).where(*scope).values(
+                execution_lease_until=sa.func.clock_timestamp(),
+            ))
+            await holder.commit()
+            with pytest.raises(LocalSkillFenceRejected, match="lease"):
+                await asyncio.wait_for(check, timeout=5)
+        finally:
+            if not check.done():
+                check.cancel()
+                await asyncio.gather(check, return_exceptions=True)
+
+
 async def test_claim_local_skill_operation_fences_run_and_is_idempotent(
     tenant: TenantContext,
 ) -> None:
@@ -495,7 +732,7 @@ async def test_claim_local_skill_operation_fences_run_and_is_idempotent(
     assert operation.execution_lease_until == now + timedelta(seconds=60)
     assert operation.result_event_id is None
     assert operation.task_snapshot_hash.startswith("sha256:")
-    assert operation.submission_json["tool_call_id"] == "call-1"
+    assert operation.source_tool_call_id == "call-1" and "tool_call_id" not in operation.submission_json
 
     duplicate = await _claim(run, now=now)
     assert duplicate.id == operation.id
@@ -606,21 +843,60 @@ async def test_claim_constraints_reject_missing_ownership_and_duplicate_calls(
 async def test_bad_deferred_audit_timestamp_does_not_block_result(tenant: TenantContext) -> None:
     now = datetime.now(UTC)
     run = await _seed_run(tenant, start=now)
+    frozen = {
+        "source_run_epoch": run.execution_epoch, "skill_key": "demo",
+        "trust": {"execution_id": "exec-1", "registerable": True, "outputs": []},
+    }
+    pending = {
+        "started_at": "2026-12-20T08:15:00", "prepared_args_hash": INPUT_HASH,
+        "args_preview_json": {"region": "north"},
+    }
     operation = await claim_local_skill_operation(
         get_session_factory(), ExecutionIdentity.of(run), actor_user_id=run.user_id,
         source_tool_call_id="call-1", input_hash=INPUT_HASH, lease_sec=60, now=now,
-        submission_json={"audit": {"started_at": "2026-12-20T08:15:00"}},
+        submission_json={**frozen, "audit": pending},
     )
     await _waiting(run)
-    event_id = await commit_local_skill_result(
-        get_session_factory(), _owner(operation), _completed("call-1"), now=now,
-    )
+    with _capture_sql(get_engine()) as statements:
+        event_id = await commit_local_skill_result(
+            get_session_factory(), _owner(operation), _completed("call-1"), now=now,
+        )
+    updates = [sql for sql in statements if "UPDATE runtime.tool_operation SET" in sql]
+    assert len(updates) == 1 and "submission_json" in updates[0] and "result_event_id" in updates[0]
+    stored = await _fetch_operation(operation.id)
+    assert stored.result_event_id == event_id and stored.submission_json == frozen
     async with get_session_factory()() as session:
         audit = await session.scalar(sa.select(ToolCallAudit).where(
             ToolCallAudit.tenant_id == run.tenant_id, ToolCallAudit.run_id == run.id,
         ))
         assert audit is not None and audit.latency_ms == 0 and audit.start_time == now
-        assert (await _fetch_operation(operation.id)).result_event_id == event_id
+        assert audit.prepared_args_hash == INPUT_HASH
+        assert audit.args_preview_json == pending["args_preview_json"]
+
+
+async def test_failed_audit_rolls_back_local_result_and_keeps_audit(tenant: TenantContext) -> None:
+    now = datetime.now(UTC)
+    run = await _seed_run(tenant, start=now)
+    # 超长工具种类由 PostgreSQL 在审计 INSERT 时拒绝，覆盖保存点回退后的外层事务。
+    submission = {"audit": {"started_at": now.isoformat(), "tool_kind": "x" * 256}}
+    operation = await claim_local_skill_operation(
+        get_session_factory(), ExecutionIdentity.of(run), actor_user_id=run.user_id,
+        source_tool_call_id="call-1", input_hash=INPUT_HASH, lease_sec=60, now=now,
+        submission_json=submission,
+    )
+    await _waiting(run)
+    with pytest.raises(AuditWriteError, match="tool_call_audit"):
+        await commit_local_skill_result(
+            get_session_factory(), _owner(operation), _completed("call-1"), now=now,
+        )
+    stored = await _fetch_operation(operation.id)
+    assert stored.status is OperationStatus.RUNNING and stored.result_event_id is None
+    assert stored.submission_json == submission
+    assert await _event_count(tenant.tenant_id) == 0
+    async with get_session_factory()() as session:
+        assert await session.scalar(sa.select(ToolCallAudit.id).where(
+            ToolCallAudit.tenant_id == run.tenant_id, ToolCallAudit.run_id == run.id,
+        )) is None
 
 
 async def test_commit_local_skill_result_writes_canonical_tool_call_once(
@@ -634,16 +910,10 @@ async def test_commit_local_skill_result_writes_canonical_tool_call_once(
     await verify_local_skill_owner(get_session_factory(), owner, now=now + timedelta(seconds=1))
     completed = _completed("call-1")
     event_id = await commit_local_skill_result(
-        get_session_factory(),
-        owner,
-        completed,
-        now=now + timedelta(seconds=1),
+        get_session_factory(), owner, completed, now=now + timedelta(seconds=1),
     )
     duplicate = await commit_local_skill_result(
-        get_session_factory(),
-        owner,
-        completed,
-        now=now + timedelta(seconds=2),
+        get_session_factory(), owner, completed, now=now + timedelta(seconds=2),
     )
     assert duplicate == event_id
     assert await _event_count(tenant.tenant_id) == 1
@@ -661,6 +931,19 @@ async def test_commit_local_skill_result_writes_canonical_tool_call_once(
         assert payload["outcome"]["business_status"] == "SUCCEEDED"
         assert payload["preview"] == completed.content
         assert "artifact_id" not in payload
+        stored, projected, size, full_size = (await session.execute(
+            sa.select(
+                sa.type_coerce(CanonicalEvent.payload_json, JSONB),
+                CanonicalEvent.payload_json,
+                sa.func.pg_column_size(CanonicalEvent.payload_json),
+                sa.func.pg_column_size(sa.literal(payload, type_=JSONB)),
+            ).where(
+                CanonicalEvent.tenant_id == tenant.tenant_id,
+                CanonicalEvent.payload_json["tool_call_id"].astext == "call-1",
+            )
+        )).one()
+        assert stored["content_is_preview"] is True and "content" not in stored and size < full_size
+        assert projected == payload and "content_is_preview" not in projected
     row = await _fetch_operation(operation.id)
     assert row.status is OperationStatus.COMPLETED
     assert row.result_event_id == event_id
@@ -702,6 +985,10 @@ async def test_commit_local_skill_result_validates_payload_binding_and_artifact_
     )
     payload = local_skill_result_payload(completed)
     assert payload["artifact_id"] == str(artifact) and "preview" not in payload
+    assert "error_code" not in payload["outcome"] and "filename" not in payload["artifacts"][0]
+    assert ToolCompletedEvent.model_validate({
+        key: value for key, value in payload.items() if key in ToolCompletedEvent.model_fields
+    }) == completed
     event_id = await commit_local_skill_result(
         get_session_factory(),
         owner,
@@ -715,6 +1002,8 @@ async def test_commit_local_skill_result_validates_payload_binding_and_artifact_
         assert event.payload_json["artifacts"][0]["artifact_id"] == str(artifact)
         assert "preview" not in event.payload_json
 
+
+def test_local_skill_result_preview_is_bounded_unless_provided() -> None:
     long_text = "x" * 9000
     long_payload = local_skill_result_payload(_completed("call-long", content=long_text))
     assert "已省略" in str(long_payload["preview"])

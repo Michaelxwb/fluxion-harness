@@ -9,11 +9,11 @@ from uuid import UUID
 
 from muad_contracts import ResolvedAgent, ResolvedMcpServer, ResolvedModel, ResolvedSkill
 from muad_logging import get_logger
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import get_session_factory
-from ..infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission
+from ..infrastructure.model_config_reader import MemberRef
+from ..infrastructure.models.runtime import RunRecord
 from .async_tools.continuation_service import (
     ExecutionLeaseLost,
     ExecutionLifecycle,
@@ -22,15 +22,17 @@ from .async_tools.continuation_service import (
 )
 from .async_tools.supervisor import ExecutionSupervisor
 from .attachments.inbound import PersistedAttachment, attachments_from_payload
-from .context_settings import compaction_settings_of, pool_execution_policy_of
-from .executor import ExecutorFactory
+from .context_settings import PoolExecutionPolicy, compaction_settings_of, pool_execution_policy_of
+from .executor import ExecutorEvent, ExecutorFactory
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_service import (
     RunService,
+    _parallel_reads,
     adjudication_settings_of,
     execution_defaults_of,
     frozen_model_members_of,
     frozen_summary_members_of,
+    read_segment_start,
     summary_model_of,
 )
 
@@ -45,9 +47,10 @@ class _ContinuationInputs:
     mcp_servers: tuple[ResolvedMcpServer, ...]
     mcp_secrets: dict[str, str]
     summary: ResolvedModel | None
+    pool: PoolExecutionPolicy | None
+    summary_members: tuple[MemberRef, ...] | None
     current_text: str
     current_attachments: tuple[PersistedAttachment, ...]
-    resumed: bool
     policy: Mapping[str, Any]
 
 
@@ -114,11 +117,13 @@ async def _execute_service(
     heartbeat: asyncio.Task[None] = asyncio.create_task(_heartbeat_loop())
     submission_id: UUID | None = None
     try:
-        submission_id = await _submission_id(session, run)
+        submission_id, start_event, payload = await read_segment_start(session, run)
         await _restore_and_run(
             service,
             run,
             submission_id,
+            start_event=start_event,
+            input_payload=payload,
             heartbeat_task=heartbeat,
             lifecycle=lifecycle,
         )
@@ -133,22 +138,6 @@ async def _execute_service(
             await lifecycle.stop_heartbeat(heartbeat)
         finally:
             reset_execution_lifecycle(token)
-
-
-async def _submission_id(session: AsyncSession, run: RunRecord) -> UUID:
-    submission = (
-        await session.scalars(
-            select(RunSubmission)
-            .where(
-                RunSubmission.run_id == run.id,
-                RunSubmission.tenant_id == run.tenant_id,
-                RunSubmission.is_deleted.is_(False),
-            )
-            .order_by(RunSubmission.create_time.desc(), RunSubmission.id)
-            .limit(1)
-        )
-    ).one()
-    return submission.id
 
 
 async def _handle_continuation_failure(
@@ -184,10 +173,12 @@ async def _restore_and_run(
     run: RunRecord,
     submission_id: UUID,
     *,
+    start_event: ExecutorEvent | None,
+    input_payload: Mapping[str, object] | None,
     heartbeat_task: asyncio.Task[None] | None = None,
     lifecycle: ExecutionLifecycle | None = None,
 ) -> None:
-    inputs = await _prepare_continuation(service, run, submission_id)
+    inputs = await _prepare_continuation(service, run, input_payload)
     stream = service._stream_run(
         run=run,
         agent=inputs.agent,
@@ -195,17 +186,18 @@ async def _restore_and_run(
         skills=inputs.skills,
         mcp_servers=inputs.mcp_servers,
         mcp_secrets=inputs.mcp_secrets,
-        history=(),
         submission_id=submission_id,
-        resumed=inputs.resumed,
+        resumed=True,
+        start_event=start_event,
+        policy_json=inputs.policy,
         compaction=compaction_settings_of(inputs.policy),
         execution=execution_defaults_of(inputs.policy),
         summary_model=inputs.summary,
         current_text=inputs.current_text,
         current_attachments=inputs.current_attachments,
-        pool=pool_execution_policy_of(inputs.policy),
+        pool=inputs.pool,
         members=frozen_model_members_of(inputs.policy),
-        summary_members=frozen_summary_members_of(inputs.policy),
+        summary_members=inputs.summary_members,
         # 续跑段沿用 Run 快照里的审核档位（不回溯），不在这里回退 from_env。
         adjudication=adjudication_settings_of(inputs.policy),
         heartbeat_task=heartbeat_task,
@@ -216,78 +208,55 @@ async def _restore_and_run(
 
 
 async def _prepare_continuation(
-    service: RunService, run: RunRecord, submission_id: UUID
+    service: RunService, run: RunRecord, input_payload: Mapping[str, object] | None,
 ) -> _ContinuationInputs:
     snapshot = await service._load_snapshot(run)
     # 快照已读进内存；后续是凭据网络调用 + 整段模型流。连接必须先归还池，
     # 否则 continuation 执行期间会留下 idle-in-tx（100 用户实测 40 条）。
     service.detach(snapshot)
     await service.release_session()
-    agent = ResolvedAgent.model_validate(snapshot.agent_json)
-    model = ResolvedModel.model_validate(snapshot.model_json)
-    skills = tuple(
-        ResolvedSkill.model_validate(item) for item in snapshot.skill_catalog_json
+    agent, model, skills, servers = service._frozen_definitions(snapshot)
+    pool = pool_execution_policy_of(snapshot.policy_json)
+    summary = summary_model_of(snapshot.policy_json)
+    summary_members = frozen_summary_members_of(snapshot.policy_json)
+    # 自动续跑总会装配 Run 上下文。池化摘要只在预占后按选中成员取钥匙，
+    # 空成员也由分配器明确拒绝。直连摘要仍在这里取凭据并处理缺失。
+    defer_summary = (
+        summary is not None
+        and summary.id != model.id
+        and pool is not None
+        and summary_members is not None
+        and run.lease_owner is not None
+        and run.deadline_at is not None
+        and service._credentials_client is not None
     )
-    servers = tuple(
-        ResolvedMcpServer.model_validate(item) for item in snapshot.mcp_catalog_json
+    (model, resolved_summary, secrets), (text, attachments) = await _parallel_reads(
+        service._runtime_credentials(
+            run.id, run.tenant_id, run.user_id, model, servers,
+            summary_model=None if defer_summary else summary,
+        ),
+        _current_input(service, run, input_payload),
     )
-    model, summary, secrets = await service._runtime_credentials(
-        run.id,
-        run.tenant_id,
-        run.user_id,
-        model,
-        servers,
-        summary_model=summary_model_of(snapshot.policy_json),
-    )
-    text, attachments = await _current_input(service, run, submission_id)
-    persisted_resumed = await _persisted_resumed(run, submission_id)
     return _ContinuationInputs(
         agent=agent,
         model=model,
         skills=skills,
         mcp_servers=servers,
         mcp_secrets=secrets,
-        summary=summary,
+        summary=summary if defer_summary else resolved_summary,
+        pool=pool,
+        summary_members=summary_members,
         current_text=text,
         current_attachments=attachments,
-        resumed=True if persisted_resumed is None else persisted_resumed,
         policy=snapshot.policy_json,
     )
 
 
-async def _persisted_resumed(run: RunRecord, submission_id: UUID) -> bool | None:
-    """受理时写入的段起点事实；缺失或形状不对都返回 None，不猜。"""
-    async with get_session_factory()() as session:
-        payload = await session.scalar(
-            select(CanonicalEvent.payload_json)
-            .where(
-                CanonicalEvent.tenant_id == run.tenant_id,
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.submission_id == submission_id,
-                CanonicalEvent.event_type == "RUN_CREATED",
-                CanonicalEvent.is_deleted.is_(False),
-            )
-            .order_by(CanonicalEvent.seq)
-            .limit(1)
-        )
-    value = payload.get("resumed") if isinstance(payload, dict) else None
-    return value if isinstance(value, bool) else None
-
-
 async def _current_input(
-    service: RunService, run: RunRecord, submission_id: UUID
+    service: RunService, run: RunRecord, payload: Mapping[str, object] | None,
 ) -> tuple[str, tuple[PersistedAttachment, ...]]:
-    async with get_session_factory()() as session:
-        user = await session.scalar(select(CanonicalEvent).where(
-            CanonicalEvent.tenant_id == run.tenant_id, CanonicalEvent.run_id == run.id,
-            CanonicalEvent.submission_id == submission_id, CanonicalEvent.event_type == "USER_MESSAGE",
-            CanonicalEvent.is_deleted.is_(False)).order_by(CanonicalEvent.seq.desc()).limit(1))
-        waiting = await session.scalar(select(func.max(CanonicalEvent.seq)).where(
-            CanonicalEvent.tenant_id == run.tenant_id, CanonicalEvent.run_id == run.id,
-            CanonicalEvent.event_type == "RUN_WAITING_TOOL", CanonicalEvent.is_deleted.is_(False)))
-    if user is None or user.seq <= (waiting or 0):
+    if payload is None:
         return "", ()
-    ids = {item.artifact_id for item in attachments_from_payload(user.payload_json.get("attachments"))}
-    attachments = await service._load_inbound_attachments(run) if ids else ()
-    selected = tuple(item for item in attachments if item.artifact_id in ids)
-    return str(user.payload_json.get("text", "")), selected
+    ids = {item.artifact_id for item in attachments_from_payload(payload.get("attachments"))}
+    attachments = await service._load_inbound_attachments(run, ids) if ids else ()
+    return str(payload.get("text", "")), attachments

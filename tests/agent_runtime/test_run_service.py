@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from muad_agent_core.agent.termination import (
@@ -17,11 +18,19 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     ExecutionLifecycle,
     ExecutionStopReason,
     bind_execution_lifecycle,
+    claim_continuation,
     reset_execution_lifecycle,
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.executor import ExecutionDefaults, ExecutorEvent, ExecutorFactory
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+from muad_agent_runtime.application.continuation_execution import continuation_executor
+from muad_agent_runtime.application.executor import (
+    ExecutionDefaults,
+    ExecutorEvent,
+    ExecutorFactory,
+    ExecutorRequest,
+    RunExecutor,
+)
+from muad_agent_runtime.application.ports import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale
 from muad_agent_runtime.application.run_deadline import expire_run
 from muad_agent_runtime.application.run_events import EventWriter
@@ -45,6 +54,8 @@ from muad_contracts import (
     AttachmentRef,
     ChannelContext,
     MessageInput,
+    ResolveDefinitionRequest,
+    ResolveDefinitionResponse,
     RunRequest,
     RunStatus,
 )
@@ -401,7 +412,6 @@ async def test_continuation_uses_api09_credentials_in_memory(
     fake_resolve: FakeResolveClient,
 ) -> None:
     """普通消息续接等待中的 Run：凭据按冻结主键走 API-09，密钥只进内存。"""
-    from muad_agent_runtime.application.executor import ExecutorRequest, RunExecutor
     from muad_agent_runtime.infrastructure.models.runtime import RuntimeSnapshot
 
     from agent_runtime.conftest import FakeExecutor
@@ -680,6 +690,76 @@ async def test_finalize_rejects_owner_or_epoch_switched_before_lock(
     assert [e.event_type for e in events if e.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
 
 
+async def _take_over_created_run(
+    run_id: uuid.UUID, resolver: FakeResolveClient, factory: ExecutorFactory,
+) -> None:
+    claimed = await claim_continuation(
+        get_session_factory(), run_id=run_id, instance_id="instance-b", lease_sec=60,
+    )
+    assert claimed is not None
+    credentials = RecordingCredentialsClient()
+    execute = continuation_executor(
+        resolver, credentials, NullPlatformSettingsClient(), ExecutionSupervisor(), factory,
+        instance_id="instance-b",
+    )
+    await execute(claimed)
+    assert credentials.payloads
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("attached", "takeover"), [(False, False), (True, False), (True, True)])
+async def test_first_claim_keeps_committed_input_and_replays_one_start(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, executor_factory: ExecutorFactory,
+    monkeypatch: pytest.MonkeyPatch, execution_supervisor_boundary: ExecutionSupervisor,
+    attached: bool, takeover: bool,
+) -> None:
+    request = _request(tenant)
+    if attached:
+        request.message.type = "attachment"
+        request.message.attachments.append(AttachmentRef(
+            storage_key="inbound/first/0", kind="DOCUMENT", media_type="text/plain",
+            size=12, filename="首轮.txt", checksum="sha256:" + "c" * 64, source_channel="WECOM",
+        ))
+    seen: list[ExecutorRequest] = []
+
+    async def capture(item: ExecutorRequest) -> RunExecutor:
+        seen.append(item)
+        return await executor_factory(item)
+
+    supervisor = execution_supervisor_boundary
+    if takeover:
+        await supervisor.close()  # 让本地无法领取，另一实例从 PG 恢复。
+    async with get_session_factory()() as session, asyncio.timeout(10):
+        service = RunService(
+            session, fake_resolve, "instance-a", NullPlatformSettingsClient(),
+            executor_factory=capture, supervisor=supervisor,
+        )
+        read_start = AsyncMock(wraps=run_service_module.read_segment_start)
+        read_attachments = AsyncMock(wraps=service._load_inbound_attachments)
+        monkeypatch.setattr(run_service_module, "read_segment_start", read_start)
+        monkeypatch.setattr(service, "_load_inbound_attachments", read_attachments)
+        started = await service.start(request, tenant.tenant_id)
+        if takeover:
+            await _take_over_created_run(started.run_id, fake_resolve, capture)
+        events = [item async for item in started.events]
+        replay = await service.start(request, tenant.tenant_id)
+        assert [item async for item in replay.events] == events
+        artifact_id = await session.scalar(select(Artifact.id).where(
+            Artifact.tenant_id == tenant.tenant_id, Artifact.run_id == started.run_id,
+        ))
+
+    if not takeover:
+        read_start.assert_not_awaited()
+        read_attachments.assert_not_awaited()
+    assert len(seen) == 1 and replay.run_id == started.run_id
+    assert [item for item in events if item.type == "run.created"] == [events[0]]
+    assert events[0].data["resumed"] is False and events[-1].data["status"] == "COMPLETED"
+    if attached:
+        assert artifact_id is not None and str(artifact_id) in str(seen[0].input_content)
+    else:
+        assert seen[0].input_content == request.message.text
+
+
 async def test_auto_resume_keeps_attachments_of_the_new_message(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -815,6 +895,40 @@ def _resolution_service(session: AsyncSession, fake_resolve: FakeResolveClient) 
     )
 
 
+async def test_new_conversation_resolves_in_parallel_outside_transaction_and_skips_replay(
+    tenant: TenantContext, fake_resolve: FakeResolveClient,
+) -> None:
+    barrier = asyncio.Barrier(2)
+
+    class Settings(NullPlatformSettingsClient):
+        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+            assert not session.in_transaction()
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            return await super().fetch_snapshot(tenant_id=tenant_id, trace_id=trace_id)
+
+    class Resolver(FakeResolveClient):
+        async def resolve(
+            self, request: ResolveDefinitionRequest, *, tenant_id: str, trace_id: str = ""
+        ) -> ResolveDefinitionResponse:
+            assert not session.in_transaction()
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            return await super().resolve(request, tenant_id=tenant_id, trace_id=trace_id)
+
+    resolver = Resolver(fake_resolve.response)
+    channel = ChannelContext(type="WECOM", entry_id=ENTRY_ID, bot_id="bot-1")
+    ids = []
+    for _ in range(2):
+        async with get_session_factory()() as session:
+            service = RunService(
+                session, resolver, "instance-a", Settings(), supervisor=ExecutionSupervisor()
+            )
+            row = await service.create_conversation(
+                tenant.agent_id, tenant.platform_user_id, tenant.tenant_id, "new-parallel", channel=channel
+            )
+            ids.append(row.id)
+    assert ids[0] == ids[1] and len(resolver.calls) == 1
+
+
 async def test_resolve_conversation_keeps_new_conversation_when_background_event_bumps_old(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -843,7 +957,7 @@ async def test_resolve_conversation_keeps_new_conversation_when_background_event
         fresh = await session.get(Conversation, b_id)
         assert old is not None and fresh is not None
         assert old.update_time > fresh.create_time, "前提：后台事件 bump 的 update_time 已越过新会话"
-        resolved = await _resolution_service(session, fake_resolve)._resolve_conversation(
+        resolved, _ = await _resolution_service(session, fake_resolve)._resolve_conversation(
             _request(tenant, "下一条"), tenant.tenant_id
         )
     assert resolved.id == b_id
@@ -860,7 +974,7 @@ async def test_resolve_conversation_falls_back_to_create_time_without_user_messa
     """
     conversation_a = await _seed_conversation(tenant)
     async with get_session_factory()() as session:
-        resolved = await _resolution_service(session, fake_resolve)._resolve_conversation(
+        resolved, _ = await _resolution_service(session, fake_resolve)._resolve_conversation(
             _request(tenant, "下一条"), tenant.tenant_id
         )
         assert resolved.id == conversation_a, "无用户发言时回落 create_time：既有会话不得被替换成新行"
@@ -877,7 +991,7 @@ async def test_resolve_conversation_falls_back_to_create_time_without_user_messa
     await _append_event(tenant, conversation_a, "RUN_FAILED", {"error_code": "RUN_ABANDONED"})
 
     async with get_session_factory()() as session:
-        resolved = await _resolution_service(session, fake_resolve)._resolve_conversation(
+        resolved, _ = await _resolution_service(session, fake_resolve)._resolve_conversation(
             _request(tenant, "下一条"), tenant.tenant_id
         )
     assert resolved.id == b_id
@@ -903,7 +1017,7 @@ async def test_resolve_conversation_sticks_to_conversation_that_received_user_me
     await _append_event(tenant, b_id, "USER_MESSAGE", {"text": "第二句"})
 
     async with get_session_factory()() as session:
-        resolved = await _resolution_service(session, fake_resolve)._resolve_conversation(
+        resolved, _ = await _resolution_service(session, fake_resolve)._resolve_conversation(
             _request(tenant, "下一条"), tenant.tenant_id
         )
         assert resolved.id == b_id
@@ -911,7 +1025,7 @@ async def test_resolve_conversation_sticks_to_conversation_that_received_user_me
     # 旧会话再被后台事件 bump：解析仍取「用户最近发言」的 B
     await _append_event(tenant, conversation_a, "MEMORY_CONSOLIDATED", {"summary": "二次收尾"})
     async with get_session_factory()() as session:
-        resolved = await _resolution_service(session, fake_resolve)._resolve_conversation(
+        resolved, _ = await _resolution_service(session, fake_resolve)._resolve_conversation(
             _request(tenant, "再下一条"), tenant.tenant_id
         )
         assert resolved.id == b_id
@@ -995,11 +1109,15 @@ async def test_published_draft_only_appends_run_terminal(
             session, fake_resolve, "instance-a", NullPlatformSettingsClient(),
             supervisor=ExecutionSupervisor(),
         )
+        completed_at = datetime.now(UTC)
         await service._append_success_terminal(
-            session, row=run, target=RunStatus.COMPLETED, cancelled=False,
+            session, row=run, target=RunStatus.COMPLETED, now=completed_at,
             locale=None, final_text=None, submission_id=submission.id,
         )
         await session.flush()
+        assert await session.scalar(
+            select(Conversation.last_message_at).where(Conversation.id == run.conversation_id)
+        ) == completed_at
         types = await session.scalars(
             select(CanonicalEvent.event_type)
             .where(CanonicalEvent.run_id == run_id)

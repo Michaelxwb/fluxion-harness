@@ -4,9 +4,11 @@ from typing import Any
 
 import sqlalchemy as sa
 from muad_contracts.enums import RunStatus
+from muad_contracts.tool_events import restore_tool_content
 from pydantic import JsonValue
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql.operators import OperatorType
 
 from .base import Base, StandardColumnsMixin
 
@@ -536,6 +538,20 @@ class RuntimeSnapshot(StandardColumnsMixin, Base):
     content_hash: Mapped[str] = mapped_column(sa.String(128), nullable=False)
 
 
+class _EventPayload(sa.TypeDecorator[JsonValue]):
+    """Expand compact results for both entity loads and projected replay rows."""
+
+    impl = JSONB
+    cache_ok = True
+
+    def coerce_compared_value(self, op: OperatorType | None, value: object) -> sa.types.TypeEngine[object]:
+        # Keep JSONB key/index parameters typed by the underlying PostgreSQL dialect.
+        return self.impl_instance.coerce_compared_value(op, value)
+
+    def process_result_value(self, value: JsonValue, dialect: sa.engine.Dialect) -> JsonValue:
+        return restore_tool_content(value) if isinstance(value, dict) else value
+
+
 class CanonicalEvent(StandardColumnsMixin, Base):
     __tablename__ = "canonical_event"
     __table_args__ = (
@@ -641,7 +657,7 @@ class CanonicalEvent(StandardColumnsMixin, Base):
     )
     stream_type: Mapped[str | None] = mapped_column(sa.String(64))
     event_type: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    payload_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_EventPayload, nullable=False)
     artifact_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
 
 

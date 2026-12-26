@@ -136,6 +136,30 @@ def _with_example(message: str, name: str, schema: object, upper: bool = False) 
     return result if len(result.encode()) <= 1024 else message
 
 
+def _argument_validator(schema: Mapping[str, Any]) -> jsonschema.protocols.Validator:
+    cls = jsonschema.validators.validator_for(schema)
+    cls.check_schema(cast(dict[str, Any], schema))
+    return cls(schema)
+
+
+def _validate_arguments(
+    validator: jsonschema.protocols.Validator, arguments: Mapping[str, JsonValue]
+) -> None:
+    # 与 jsonschema.validate 一致，多错时须选 best_match，不能只取首错。
+    error = jsonschema.exceptions.best_match(validator.iter_errors(arguments))
+    if error is not None:
+        raise error
+
+
+def _schema_snapshot(schema: Mapping[str, Any]) -> str | None:
+    # 嵌套定义仍可变。必须保留关键字次序（影响选错）及布尔值与数字的区别。
+    try:
+        return json.dumps(schema, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        # 扩展类型无法比较时，第二次按原流程重新准备。
+        return None
+
+
 def schema_problem(error: jsonschema.ValidationError) -> str:
     """Describe the constraint without rendering the supplied values."""
     schema = error.schema if isinstance(error.schema, Mapping) else {}
@@ -406,13 +430,7 @@ class ToolExecutionPipeline:
         gate: DispatchGate | None = None,
         skip_policy: bool = False,
     ) -> RunnableToolCall | ToolExecutionResult:
-        """校验/授权（不含 handler IO）；未通过时返回终态结果并写审计。
-
-        并发编排用：按原调用序先跑完这一段，TaskGroup 里只放 `run_prepared` 的 handler IO。
-        `gate` 在 policy 之前执行，保证 policy deny 不会绕过 blocked attempt / unknown write。
-        `skip_policy=True` 用于"命令已被人工批准"的再次执行：跳过审核卡点（不再二次送审）但
-        仍完整走 schema 校验、钩子与 gate，命令按本次真实入参执行。
-        """
+        """按序校验和授权。人工批准后只跳过 policy，仍须校验和执行 gate。"""
         started_at, started = datetime.now(UTC), monotonic()
         if self._audit is not None:
             self._audit.prepare(prepared)
@@ -421,11 +439,16 @@ class ToolExecutionPipeline:
         audit: Mapping[str, JsonValue] | None = None
         try:
             definition = self._registry.get(prepared.tool_name)
-            jsonschema.validate(instance=prepared.arguments, schema=definition.input_schema)
+            schema = definition.input_schema
+            validator = _argument_validator(schema)
+            _validate_arguments(validator, prepared.arguments)
+            snapshot = _schema_snapshot(schema)
             prepared = await self._validate_and_hook(prepared, definition)
             if self._audit is not None:
                 self._audit.prepare(prepared)
-            jsonschema.validate(instance=prepared.arguments, schema=definition.input_schema)
+            if snapshot is None or snapshot != _schema_snapshot(schema):
+                validator = _argument_validator(schema)
+            _validate_arguments(validator, prepared.arguments)
             if definition.read_operation is not None:
                 read_operation = await definition.read_operation(prepared.arguments)
                 prepared = replace(prepared, read_operation=read_operation)
@@ -434,77 +457,77 @@ class ToolExecutionPipeline:
                 execution, audit = await self._blocked(
                     prepared, definition, skip_policy=skip_policy
                 )
-        except ToolNotFoundError:
-            execution = self._failure(
-                prepared,
-                ToolError(
-                    "TOOL_NOT_FOUND",
-                    f"unknown tool: {prepared.tool_name}",
-                    retryable=True,
-                ),
-                status="NOT_FOUND",
-            )
-        except jsonschema.ValidationError as exc:
-            # 实例可能含私有输入：只回字段与期望，不回显任何值。
-            execution = self._failure(
-                prepared, ToolError("SCHEMA_INVALID", schema_problem(exc), retryable=True)
-            )
-        except ToolError as exc:
-            execution = failure_result(self._call(prepared), exc)
-        except ValueError:
-            execution = self._failure(
-                prepared,
-                ToolError("SCHEMA_INVALID", "invalid tool arguments", retryable=True),
-            )
-        except ReviewRequired as review:
-            # 审核判需人工确认：不是执行失败，审计落 PENDING_REVIEW + 裁决（design §438），
-            # 供"事件轮廓"显示审核标签；随后交回 `_prepare_call` 收成 PENDING_REVIEW 终态挂起。
-            await self._record_audit(
-                prepared,
-                definition,
-                "PENDING_REVIEW",
-                "COMMAND_REVIEW_REQUIRED",
-                started_at,
-                started,
-                tool_exception_outcome(
-                    code="COMMAND_REVIEW_REQUIRED",
-                    message=review.reason or "command requires human review",
-                    retryable=False,
-                ),
-                cast("Mapping[str, JsonValue] | None", review.audit),
-            )
-            raise
+        except (ToolNotFoundError, jsonschema.ValidationError, ToolError, ValueError) as exc:
+            execution = self._preparation_failure(prepared, exc)
         except Exception as exc:
-            error = str(getattr(exc, "code", "COMMON_INTERNAL_ERROR"))
-            await self._record_audit(
-                prepared,
-                definition,
-                "FAILED",
-                error,
-                started_at,
-                started,
-                tool_exception_outcome(
-                    code=error,
-                    message=str(exc),
-                    retryable=getattr(exc, "retryable", None),
-                    retry_after=getattr(exc, "retry_after", None),
-                ),
-            )
+            await self._audit_preparation_exception(prepared, definition, started_at, started, exc)
             raise
         if execution is not None:
             await self._record_audit(
-                prepared,
-                definition,
-                execution.status,
-                execution.result.outcome.error_code,
-                started_at,
-                started,
-                execution.result.outcome,
-                audit,
+                prepared, definition, execution.status, execution.result.outcome.error_code,
+                started_at, started, execution.result.outcome, audit,
             )
             return execution
         assert definition is not None  # 校验通过 ⇒ registry.get 已成功
         return RunnableToolCall(prepared, definition, audit)
+
+    def _preparation_failure(
+        self,
+        prepared: PreparedToolCall,
+        error: ToolNotFoundError | jsonschema.ValidationError | ToolError | ValueError,
+    ) -> ToolExecutionResult:
+        if isinstance(error, ToolNotFoundError):
+            unknown = ToolError("TOOL_NOT_FOUND", f"unknown tool: {prepared.tool_name}", retryable=True)
+            return self._failure(prepared, unknown, status="NOT_FOUND")
+        if isinstance(error, ToolError):
+            return failure_result(self._call(prepared), error)
+        # 实例可能含私有输入，只回字段与期望，不回显任何值。
+        message = (
+            schema_problem(error)
+            if isinstance(error, jsonschema.ValidationError)
+            else "invalid tool arguments"
+        )
+        return self._failure(prepared, ToolError("SCHEMA_INVALID", message, retryable=True))
+
+    async def _audit_preparation_exception(
+        self,
+        prepared: PreparedToolCall,
+        definition: ToolDefinition | None,
+        started_at: datetime,
+        started: float,
+        exc: Exception,
+    ) -> None:
+        if isinstance(exc, ReviewRequired):
+            # 待人工确认时交回 Runner 挂起，不记成执行失败。
+            code = "COMMAND_REVIEW_REQUIRED"
+            await self._record_audit(
+                prepared,
+                definition,
+                "PENDING_REVIEW",
+                code,
+                started_at,
+                started,
+                tool_exception_outcome(
+                    code=code, message=exc.reason or "command requires human review", retryable=False
+                ),
+                cast("Mapping[str, JsonValue] | None", exc.audit),
+            )
+            return
+        code = str(getattr(exc, "code", "COMMON_INTERNAL_ERROR"))
+        await self._record_audit(
+            prepared,
+            definition,
+            "FAILED",
+            code,
+            started_at,
+            started,
+            tool_exception_outcome(
+                code=code,
+                message=str(exc),
+                retryable=getattr(exc, "retryable", None),
+                retry_after=getattr(exc, "retry_after", None),
+            ),
+        )
 
     async def run_prepared(self, runnable: RunnableToolCall) -> ToolExecutionResult:
         """handler IO + POST hook（可并发调用）；审计在本方法内完成。"""

@@ -8,7 +8,7 @@
   uvicorn（真实 socket），按 API-12/API-19 的内部端点应答（chat-principal / bots /
   platform-settings）；
 - **真实 Runtime HTTP/SSE（Owner）**：`RuntimeClient` 打真实本地 uvicorn；受理裁决在
-  `text/event-stream` 响应头里一次带回（Run/会话/状态/阶段），公开 SSE 是真实持久帧流
+  空 202 响应头里一次带回（Run/会话/状态/阶段），公开 SSE 是真实持久帧流
   （含心跳与保持打开），游标按真实窗口裁决；
 - **真实企微协议探针**：官方 SDK 经真实 WSS 连接本地探针（`WeComProbe`），单机器人连接的
   建立/替换/回收都是真实 socket 事实；
@@ -396,10 +396,10 @@ class _RuntimeProbe:
 
         @runtime_app.post("/v1/runs")
         async def _create_run(request: Request) -> Response:
+            assert request.headers.get("prefer") == "return=minimal"
             self.run_posts.append(json.loads((await request.body()) or b"{}"))
-            return StreamingResponse(
-                _admission_stream(),
-                media_type="text/event-stream",
+            return Response(
+                status_code=202,
                 headers={
                     ADMISSION_RUN_ID_HEADER: str(RUN_ID),
                     ADMISSION_CONVERSATION_ID_HEADER: str(CONVERSATION_ID),
@@ -509,15 +509,6 @@ class _RuntimeProbe:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=5)
-
-
-async def _admission_stream() -> AsyncIterator[str]:
-    """受理帧：真实 SSE（受理裁决已在响应头，Gateway 读到响应头即返回 202，不持长流）。"""
-    yield _canonical_frame(
-        "run.created",
-        {"run_id": str(RUN_ID), "conversation_id": str(CONVERSATION_ID), "resumed": False},
-        run_id=RUN_ID,
-    )
 
 
 # --------------------------------------------------------------------------------------

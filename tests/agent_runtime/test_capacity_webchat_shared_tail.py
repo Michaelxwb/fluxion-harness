@@ -56,14 +56,15 @@ from muad_agent_core.agent import AgentRunner
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import OpenAICompatibleProvider
 from muad_agent_core.tools import ToolRegistry
+from muad_agent_runtime.application import event_tail_hub
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.event_tail_hub import (
-    WAKEUP_CHANNEL,
     CanonicalEventView,
     EventTailHub,
     NullWakeupHint,
     RedisWakeupHint,
     TailBatch,
+    _Channel,
 )
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
@@ -815,12 +816,23 @@ async def test_b260_tail_reads_persisted_watermark_and_checks_tenant(tail_tenant
 
     hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC)
     try:
-        async with aclosing(
-            hub.tail(tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id)
-        ) as tail:
-            batch = await asyncio.wait_for(anext(tail), timeout=WAIT_TIMEOUT_SEC)
-            assert [(row.seq, row.payload_json["delta"]) for row in batch.rows] == [(7, "已提交")]
-            assert batch.caught_up and batch.through_seq == 7
+        for cursor in (0, 6, 7):
+            async with aclosing(hub.tail(
+                tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id, after_seq=cursor,
+            )) as tail:
+                batch = await asyncio.wait_for(anext(tail), timeout=WAIT_TIMEOUT_SEC)
+                expected = [(7, "已提交")] if cursor < 7 else []
+                assert [(row.seq, row.payload_json["delta"]) for row in batch.rows] == expected
+                assert batch.caught_up and batch.through_seq == 7
+
+        for cursor in (8, 1 << 63):
+            async with aclosing(hub.tail(
+                tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id, after_seq=cursor,
+            )) as tail:
+                with pytest.raises(AppError) as ahead:
+                    await asyncio.wait_for(anext(tail), timeout=WAIT_TIMEOUT_SEC)
+                assert ahead.value.code == ErrorCode.CURSOR_AHEAD
+                assert ahead.value.data == {"after_seq": cursor, "through_seq": 7}
 
         foreign_tenant = f"other-{uuid.uuid4().hex}"
         async with aclosing(hub.tail(tenant_id=foreign_tenant, conversation_id=conversation_id)) as tail:
@@ -828,6 +840,81 @@ async def test_b260_tail_reads_persisted_watermark_and_checks_tenant(tail_tenant
                 await asyncio.wait_for(anext(tail), timeout=WAIT_TIMEOUT_SEC)
         assert error.value.code == ErrorCode.COMMON_NOT_FOUND
     finally:
+        await hub.aclose()
+
+
+async def test_retained_empty_page_stops_at_its_own_watermark(
+    tail_tenant: TailTenant, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversation_id, run_id = await _seed_conversation(tail_tenant)
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, page_size=1)
+    row = (DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "内容"})
+    await _append_rows(tail_tenant, conversation_id, run_id, [row] * 2)
+    try:
+        async with asyncio.timeout(5), aclosing(hub.tail(
+            tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id,
+        )) as tail:
+            first = await anext(tail)
+            assert [item.seq for item in first.rows] == [1] and first.through_seq == 2
+            await _soft_delete_through(conversation_id, 2)
+            original = hub._page_in
+
+            async def read_then_advance(
+                session: AsyncSession, channel: _Channel, *, after_seq: int,
+            ) -> list[CanonicalEventView]:
+                page = await original(session, channel, after_seq=after_seq)
+                if after_seq == 1:
+                    assert not page
+                    await _append_rows(tail_tenant, conversation_id, run_id, [row])
+                    await hub._poll_channels()
+                else:
+                    assert after_seq == 2
+                return page
+
+            monkeypatch.setattr(hub, "_page_in", read_then_advance)
+            following = await anext(tail)
+            assert following.caught_up and [item.seq for item in following.rows] == [3]
+            assert hub.stats().upstream_rounds == 3
+        await _soft_delete_through(conversation_id, 3)
+        async with asyncio.timeout(5), aclosing(hub.tail(
+            tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id, after_seq=1,
+        )) as tail:
+            empty = await anext(tail)
+            assert empty.caught_up and empty.through_seq == 3 and not empty.rows
+            assert hub.stats().upstream_rounds == 4
+    finally:
+        await hub.aclose()
+
+
+async def test_earlier_subscriber_backfills_while_the_shared_window_advances(
+    tail_tenant: TailTenant,
+) -> None:
+    conversation_id, run_id = await _seed_conversation(tail_tenant)
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, page_size=2, window_rows=2)
+    row = (DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "内容"})
+    await _append_rows(tail_tenant, conversation_id, run_id, [row] * 6)
+    gate = asyncio.Event()
+    latest = TailRecorder(hub, tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id, after_seq=4)
+    try:
+        await latest.wait_caught_up()
+        assert latest.seqs == [5, 6] and hub.stats().upstream_rounds == 1
+        earlier = TailRecorder(
+            hub, tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id, gate=gate,
+        )
+        try:
+            await earlier.wait_rows(2)
+            assert earlier.seqs == [1, 2] and earlier.lagged_batches == 1
+            await _append_rows(tail_tenant, conversation_id, run_id, [row] * 4)
+            await hub.publish(tenant_id=tail_tenant.tenant_id, conversation_id=conversation_id)
+            await latest.wait_through_seq(10)
+            gate.set()
+            await earlier.wait_through_seq(10)
+            assert latest.seqs == list(range(5, 11))
+            _assert_complete_and_unique(earlier, 10)
+        finally:
+            await earlier.close()
+    finally:
+        await latest.close()
         await hub.aclose()
 
 
@@ -978,56 +1065,166 @@ async def test_b260_lost_hint_falls_back_to_bounded_pg_catch_up(
     )
 
 
-async def test_b260_redis_hint_wakes_subscriber_published_from_another_connection(
-    tail_tenant: TailTenant, async_tool_datastore: dict[str, str]
-) -> None:
-    """契约：Redis Pub/Sub 只作通知——另一连接（等价另一个进程）发布提示即可唤醒。"""
+@pytest.fixture
+def redis_hint_channel(monkeypatch: pytest.MonkeyPatch) -> str:
+    # Redis Pub/Sub 跨逻辑库共享频道，按用例隔离订阅就绪检查和回传顺序。
+    channel = f"{event_tail_hub.WAKEUP_CHANNEL}:{uuid.uuid4().hex}"
+    monkeypatch.setattr(event_tail_hub, "WAKEUP_CHANNEL", channel)
+    return channel
+
+
+async def _wait_for_redis_subscription(url: str, channel: str) -> None:
     from redis.asyncio import Redis
 
-    hub = EventTailHub(
-        fallback_poll_sec=FAR_FALLBACK_SEC,
-        hint=RedisWakeupHint(async_tool_datastore["redis_url"]),
-    )
-    publisher = Redis.from_url(async_tool_datastore["redis_url"], decode_responses=True)
-    conversation_id, run_id = await _seed_conversation(tail_tenant)
-    try:
-        recorder = TailRecorder(
-            hub,
-            tenant_id=tail_tenant.tenant_id,
+    async with Redis.from_url(url, decode_responses=True) as client:
+
+        async def subscribed() -> bool:
+            counts = await client.pubsub_numsub(channel)
+            return any(int(count) > 0 for _, count in counts)
+
+        await _wait_until(subscribed, what="真实 Redis 订阅已就绪")
+
+
+class _DelayedRedisHint(RedisWakeupHint):
+    """收到真实广播后等测试放行，等监听端消费完才返回。"""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self._release = asyncio.Event()
+        self._handled = asyncio.Event()
+
+    async def listen(self) -> AsyncIterator[str]:
+        async with aclosing(super().listen()) as messages:
+            async for payload in messages:
+                await self._release.wait()
+                self._release.clear()
+                yield payload
+                self._handled.set()
+
+    async def deliver_next(self) -> None:
+        self._handled.clear()
+        self._release.set()
+        await asyncio.wait_for(self._handled.wait(), WAKEUP_BUDGET_SEC)
+
+
+async def test_redis_hint_rejects_invalid_and_unrelated_messages(
+    async_tool_datastore: dict[str, str],
+    redis_hint_channel: str,
+) -> None:
+    url = async_tool_datastore["redis_url"]
+    hint = _DelayedRedisHint(url)
+    hub = EventTailHub(hint=hint)
+    peer = EventTailHub(hint=RedisWakeupHint(url))
+    tenant_id = "tail|tenant"
+    conversation_id = uuid.uuid4()
+    async with (
+        aclosing(hub),
+        aclosing(peer),
+        hub.change_waiter(
+            tenant_id=tenant_id,
             conversation_id=conversation_id,
-            after_seq=0,
-        )
+        ) as waiter,
+    ):
+        await _wait_for_redis_subscription(url, redis_hint_channel)
+        await hint.publish(f"{tenant_id}|{conversation_id}|1|invalid")
+        await hint.deliver_next()
+        assert not await waiter.wait(0)
+        await hint.publish(f"{tenant_id}|{conversation_id}|invalid|{uuid.uuid4().hex}")
+        await hint.deliver_next()
+        assert not await waiter.wait(0)
+        await peer.publish(tenant_id="tenant", conversation_id=conversation_id, state_change=True)
+        await hint.deliver_next()
+        assert not await waiter.wait(0)
+        await peer.publish(tenant_id=tenant_id, conversation_id=conversation_id, state_change=True)
+        await hint.deliver_next()
+        assert await waiter.wait(0)
+        assert not hub.stats().hint_failures
+
+
+async def test_local_redis_echo_after_read_does_not_wake_again(
+    tail_tenant: TailTenant, async_tool_datastore: dict[str, str], redis_hint_channel: str
+) -> None:
+    """先追平 PG，再放行 Redis 回传。下一次真实提交仍应立即唤醒。"""
+    url = async_tool_datastore["redis_url"]
+    hint = _DelayedRedisHint(url)
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, hint=hint)
+    tenant_id = tail_tenant.tenant_id
+    conversation_id, run_id = await _seed_conversation(tail_tenant)
+    async with (
+        aclosing(hub),
+        hub.change_waiter(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+        ) as waiter,
+    ):
+        recorder = TailRecorder(hub, tenant_id=tenant_id, conversation_id=conversation_id)
         try:
             await recorder.wait_caught_up()
-            # 监听订阅就绪后才发布：真实 Redis 订阅者计数是确定性前提。
-            for _ in range(200):
-                counts = await publisher.pubsub_numsub(WAKEUP_CHANNEL)
-                if sum(int(count) for _, count in counts) >= 1:
-                    break
-                await asyncio.sleep(POLL_SEC)
-            counts = await publisher.pubsub_numsub(WAKEUP_CHANNEL)
-            assert sum(int(count) for _, count in counts) >= 1, "hub 必须真实订阅唤醒通道"
+            await _wait_for_redis_subscription(url, redis_hint_channel)
+            baseline = hub.stats()
+            expected: list[int] = []
+            for i, state_change in enumerate((True, False), start=1):
+                expected.extend(
+                    await _append_rows(
+                        tail_tenant,
+                        conversation_id,
+                        run_id,
+                        [(DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": str(i)})],
+                    )
+                )
+                await hub.publish(
+                    tenant_id=tenant_id,
+                    conversation_id=conversation_id,
+                    state_change=state_change,
+                )
+                await recorder.wait_rows(i, timeout=WAKEUP_BUDGET_SEC)
+                assert await waiter.wait(0) is state_change
+                waiter.reset()
+                await hint.deliver_next()
+                assert not await waiter.wait(0)
+                assert hub.stats().wakeups == baseline.wakeups + i
+                assert hub.stats().upstream_rounds == baseline.upstream_rounds + i
+                assert recorder.seqs == expected
+        finally:
+            await recorder.close()
 
+
+async def test_b260_redis_hint_wakes_subscriber_published_from_another_connection(
+    tail_tenant: TailTenant, async_tool_datastore: dict[str, str], redis_hint_channel: str
+) -> None:
+    """同进程的另一 Hub 通过独立连接发送提示，普通事件只唤醒流。"""
+    url = async_tool_datastore["redis_url"]
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, hint=RedisWakeupHint(url))
+    peer = EventTailHub(hint=RedisWakeupHint(url))
+    tenant_id = tail_tenant.tenant_id
+    conversation_id, run_id = await _seed_conversation(tail_tenant)
+    async with (
+        aclosing(hub),
+        aclosing(peer),
+        hub.change_waiter(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+        ) as waiter,
+    ):
+        recorder = TailRecorder(hub, tenant_id=tenant_id, conversation_id=conversation_id)
+        try:
+            await recorder.wait_caught_up()
+            await _wait_for_redis_subscription(url, redis_hint_channel)
             seqs = await _append_rows(
                 tail_tenant,
                 conversation_id,
                 run_id,
                 [(DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "远端提交", "reply_generation": 0})],
             )
-            started = time.monotonic()
-            await publisher.publish(WAKEUP_CHANNEL, f"{tail_tenant.tenant_id}|{conversation_id}")
-            await recorder.wait_rows(len(seqs))
-            elapsed = time.monotonic() - started
+            await peer.publish(tenant_id=tenant_id, conversation_id=conversation_id)
+            await recorder.wait_rows(len(seqs), timeout=WAKEUP_BUDGET_SEC)
+            assert recorder.seqs == seqs
+            assert not await waiter.wait(0)
+            await peer.publish(tenant_id=tenant_id, conversation_id=conversation_id, state_change=True)
+            assert await waiter.wait(WAKEUP_BUDGET_SEC)
+            assert not hub.stats().fallback_polls
         finally:
             await recorder.close()
-    finally:
-        await publisher.aclose()
-        await hub.aclose()
-
-    assert elapsed < WAKEUP_BUDGET_SEC, (
-        f"跨进程提示必须唤醒等待中的订阅者（{elapsed:.2f}s < {FAR_FALLBACK_SEC}s）"
-    )
-    assert recorder.seqs == seqs, "唤醒后读水位追平：拿到的是已提交事实"
 
 
 # --------------------------------------------------------------------------- #
@@ -1210,6 +1407,108 @@ def _business_seqs(frames: list[str]) -> list[int]:
 # --------------------------------------------------------------------------- #
 # 场景 5：过滤跳号 / 重复 seq / checkpoint / 游标分型
 # --------------------------------------------------------------------------- #
+
+
+async def _assert_single_run_scan(statement: str, params: tuple[object, ...]) -> None:
+    async with get_engine().connect() as connection:
+        result = await connection.exec_driver_sql("EXPLAIN (ANALYZE, FORMAT JSON) " + statement, params)
+        nodes = [result.scalar_one()[0]["Plan"]]
+    loops: list[int] = []
+    while nodes:
+        node = nodes.pop()
+        if node.get("Relation Name") == "run_record":
+            loops.append(node["Actual Loops"])
+        nodes.extend(node.get("Plans", []))
+    assert loops == [1], "同租户的其他会话不能导致重复扫描 Run"
+
+
+async def test_open_run_stream_reads_scope_and_bounds_once(tail_tenant: TailTenant) -> None:
+    conversation_id, run_id = await _seed_conversation(tail_tenant)
+    async with get_session_factory()() as db, db.begin():
+        sibling = dict(
+            tenant_id=tail_tenant.tenant_id, user_id=tail_tenant.user_id, agent_id=tail_tenant.agent_id,
+        )
+        await db.execute(sa.insert(Conversation).values([sibling] * 26))
+    hub = EventTailHub()
+    service, session, supervisor = _run_service(tail_tenant, hub, base_url="http://127.0.0.1:9/v1")
+    engine = get_engine().sync_engine
+    checkouts = 0
+    statements: list[tuple[str, tuple[object, ...]]] = []
+
+    def checkout(*_args: object) -> None:
+        nonlocal checkouts
+        checkouts += 1
+
+    def capture(
+        _conn: Connection, _cursor: object, statement: str, params: tuple[object, ...], *_args: object
+    ) -> None:
+        statements.append((statement, params))
+
+    sa.event.listen(engine, "checkout", checkout)
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        tail = await service.tail_run_events(run_id, tail_tenant.tenant_id)
+        assert (tail.run_id, tail.conversation_id) == (run_id, conversation_id)
+        assert tail.resumed and tail.status is RunStatus.RUNNING
+        assert len(statements) == checkouts == 1
+        statement, params = statements[0]
+        assert "input_text" not in statement and "payload_json" not in statement
+        assert _checked_out_connections() == 0
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+        sa.event.remove(engine, "checkout", checkout)
+        await supervisor.close()
+        await session.close()
+        await hub.aclose()
+    await _assert_single_run_scan(statement, params)
+
+
+async def test_run_cursor_uses_whole_live_conversation(tail_tenant: TailTenant) -> None:
+    tenant = tail_tenant.tenant_id
+    conversation, first = await _seed_conversation(tail_tenant, status="COMPLETED")
+    _, run_id = await _seed_conversation(tail_tenant, conversation_id=conversation)
+    await _append_rows(tail_tenant, conversation, first, [("USER_MESSAGE", None, {})])
+    await _soft_delete_through(conversation, 1)
+    # 其它 Run 的内部行可能晚于会话计数器，两端都应按未删的持久行校验。
+    async with get_session_factory()() as session, session.begin():
+        session.add(
+            CanonicalEvent(
+                tenant_id=tenant, conversation_id=conversation, run_id=first,
+                seq=7, event_type="USER_MESSAGE", payload_json={},
+            )
+        )
+    hub = EventTailHub()
+    try:
+        scope = await hub.check_run_cursor(tenant_id=tenant, run_id=run_id, after_seq=6)
+        assert scope == (conversation, RunStatus.RUNNING)
+        with pytest.raises(AppError) as ahead:
+            await hub.check_run_cursor(tenant_id=tenant, run_id=run_id, after_seq=1 << 63)
+        assert ahead.value.code == ErrorCode.CURSOR_AHEAD
+        assert ahead.value.data == {"after_seq": 1 << 63, "through_seq": 7}
+        with pytest.raises(AppError) as expired:
+            await hub.check_run_cursor(tenant_id=tenant, run_id=run_id, after_seq=0)
+        assert expired.value.code == ErrorCode.CURSOR_EXPIRED
+        assert expired.value.data == {"after_seq": 0, "earliest_seq": 7}
+        assert hub.stats().cursor_ahead == hub.stats().cursor_expired == 1
+        await _soft_delete_through(conversation, 7)
+        await hub.check_run_cursor(tenant_id=tenant, run_id=run_id, after_seq=1)
+        with pytest.raises(AppError) as foreign:
+            await hub.check_run_cursor(tenant_id="foreign", run_id=run_id, after_seq=0)
+        assert foreign.value.code == ErrorCode.COMMON_NOT_FOUND
+        async with get_session_factory()() as session, session.begin():
+            await session.execute(sa.update(RunRecord).where(RunRecord.id == first).values(is_deleted=True))
+        with pytest.raises(AppError) as deleted_run:
+            await hub.check_run_cursor(tenant_id=tenant, run_id=first, after_seq=0)
+        assert deleted_run.value.code == ErrorCode.COMMON_NOT_FOUND
+        async with get_session_factory()() as session, session.begin():
+            await session.execute(
+                sa.update(Conversation).where(Conversation.id == conversation).values(is_deleted=True)
+            )
+        with pytest.raises(AppError) as deleted_conversation:
+            await hub.check_run_cursor(tenant_id=tenant, run_id=run_id, after_seq=0)
+        assert deleted_conversation.value.code == ErrorCode.COMMON_NOT_FOUND
+    finally:
+        await hub.aclose()
 
 
 async def test_b06_filtered_gaps_duplicate_cursor_and_checkpoint_are_distinct(
@@ -1404,3 +1703,169 @@ async def test_b06_rebuilt_stream_keeps_runs_separate_and_terminal_after_body(
     assert body_seqs, "崩溃前已提交的正文必须全部先送达"
     assert terminal.type == "run.failed", f"缺终态行时按 Run 记录合成终态：{terminal.type}"
     assert (terminal.seq or 0) >= max(body_seqs), "合成终态不得先于最后持久正文"
+
+
+async def test_missing_terminal_drains_later_page_for_each_run_subscriber(
+    tail_tenant: TailTenant,
+) -> None:
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, page_size=2)
+    cid, rid = await _seed_conversation(tail_tenant)
+    await _append_rows(
+        tail_tenant,
+        cid,
+        rid,
+        [
+            ("USER_MESSAGE", None, {}),
+            ("INTERNAL", None, {}),
+            (DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "最后一段"}),
+        ],
+    )
+    await _set_run_status(rid, "FAILED")
+    service, session, supervisor = _run_service(tail_tenant, hub, base_url="http://127.0.0.1:9/v1")
+    try:
+        starts = [
+            await service.tail_run_events(rid, tail_tenant.tenant_id, after_seq=cursor) for cursor in (0, 2)
+        ]
+        async with asyncio.timeout(WAKEUP_BUDGET_SEC):
+            results = await asyncio.gather(*(_drain_run(start) for start in starts))
+        for events in results:
+            assert [(e.type, e.seq) for e in events] == [(DELTA_STREAM_TYPE, 3), ("run.failed", 3)]
+            assert events[-1].data["error_code"] == "RUN_ABANDONED"
+        assert hub.stats().fallback_polls == 0
+    finally:
+        await supervisor.close()
+        await session.close()
+        await hub.aclose()
+
+
+async def test_confirmed_terminal_cursor_closes_without_replay_or_poll(tail_tenant: TailTenant) -> None:
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC)
+    cid, rid = await _seed_conversation(tail_tenant, status="COMPLETED")
+    await _append_rows(tail_tenant, cid, rid, [("RUN_COMPLETED", "run.completed", {"final_text": "a"})])
+    _, other = await _seed_conversation(tail_tenant, conversation_id=cid)
+    await _append_rows(tail_tenant, cid, other, [(DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "b"})])
+    service, session, supervisor = _run_service(tail_tenant, hub, base_url="http://127.0.0.1:9/v1")
+    try:
+        async with asyncio.timeout(WAKEUP_BUDGET_SEC):
+            for cursor in (1, 2):
+                start = await service.tail_run_events(rid, tail_tenant.tenant_id, after_seq=cursor)
+                assert await _drain_run(start) == []
+        assert hub.stats().fallback_polls == 0
+    finally:
+        await supervisor.close()
+        await session.close()
+        await hub.aclose()
+
+
+@pytest.mark.parametrize("persist_terminal", [False, True])
+async def test_tail_rechecks_events_committed_after_page_without_hint(
+    tail_tenant: TailTenant,
+    monkeypatch: pytest.MonkeyPatch,
+    persist_terminal: bool,
+) -> None:
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC)
+    cid, rid = await _seed_conversation(tail_tenant)
+    await _append_rows(tail_tenant, cid, rid, [("USER_MESSAGE", None, {})])
+    query_states = hub._query_run_states
+
+    async def commit_before_state_read(
+        watched: dict[str, set[uuid.UUID]],
+    ) -> dict[tuple[str, uuid.UUID], str]:
+        assert hub.stats().pages_read == 1
+        rows: list[tuple[str, str | None, dict[str, Any]]] = [
+            (DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "事务提交在读页之后"}),
+        ]
+        if persist_terminal:
+            rows.append(("RUN_FAILED", "run.failed", {"error_code": "PERSISTED"}))
+        await _append_rows(tail_tenant, cid, rid, rows)
+        await _set_run_status(rid, "FAILED")
+        return await query_states(watched)
+
+    monkeypatch.setattr(hub, "_query_run_states", commit_before_state_read)
+    service, session, supervisor = _run_service(tail_tenant, hub, base_url="http://127.0.0.1:9/v1")
+    try:
+        start = await service.tail_run_events(rid, tail_tenant.tenant_id, after_seq=0)
+        events = await asyncio.wait_for(_drain_run(start), timeout=WAKEUP_BUDGET_SEC)
+        assert [(e.type, e.seq) for e in events] == [
+            (DELTA_STREAM_TYPE, 2),
+            ("run.failed", 3 if persist_terminal else 2),
+        ]
+        assert events[-1].data["error_code"] == ("PERSISTED" if persist_terminal else "RUN_ABANDONED")
+        assert hub.stats().fallback_polls == 0
+    finally:
+        await supervisor.close()
+        await session.close()
+        await hub.aclose()
+
+
+@pytest.mark.parametrize("cursor", [2, 4])
+async def test_latest_subscriber_keeps_hint_while_shared_reader_catches_up(
+    tail_tenant: TailTenant, cursor: int,
+) -> None:
+    cid, rid = await _seed_conversation(tail_tenant)
+    row = (DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "正文"})
+    await _append_rows(tail_tenant, cid, rid, [row] * 4)
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, page_size=1)
+    async with (
+        asyncio.timeout(WAKEUP_BUDGET_SEC),
+        aclosing(hub),
+        aclosing(hub.tail(tenant_id=tail_tenant.tenant_id, conversation_id=cid)) as early,
+        aclosing(hub.tail(tenant_id=tail_tenant.tenant_id, conversation_id=cid, after_seq=cursor)) as latest,
+    ):
+        assert [r.seq for r in (await anext(early)).rows] == [1]
+        first = await anext(latest)
+        assert first.caught_up == (cursor == 4)
+        seen = [r.seq for r in first.rows]
+        await early.aclose()
+        await _append_rows(tail_tenant, cid, rid, [row])
+        await hub.publish(tenant_id=tail_tenant.tenant_id, conversation_id=cid)
+        async for batch in latest:
+            seen.extend(r.seq for r in batch.rows)
+            if batch.caught_up:
+                assert batch.through_seq == 5
+                break
+        else:
+            pytest.fail("高游标订阅未收到已提交正文")
+        assert seen == list(range(cursor + 1, 6))
+        assert hub.stats().fallback_polls == 0
+
+
+async def test_new_cursor_joins_shared_read_started_before_publish(
+    tail_tenant: TailTenant, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = tail_tenant.tenant_id
+    cid, rid = await _seed_conversation(tail_tenant)
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC)
+    read, resume = asyncio.Event(), asyncio.Event()
+    original = hub._page_with_watermark_in
+
+    async def pause_first_read(
+        session: AsyncSession, channel: _Channel, *, after_seq: int,
+    ) -> tuple[int, list[CanonicalEventView]]:
+        result = await original(session, channel, after_seq=after_seq)
+        if not read.is_set():
+            read.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(hub, "_page_with_watermark_in", pause_first_read)
+    async with (
+        asyncio.timeout(WAKEUP_BUDGET_SEC), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as early,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=1)) as latest,
+        asyncio.TaskGroup() as tasks,
+    ):
+        before = tasks.create_task(anext(early))
+        await read.wait()
+        row = (DELTA_STREAM_TYPE, DELTA_STREAM_TYPE, {"delta": "正文"})
+        await _append_rows(tail_tenant, cid, rid, [row])
+        await hub.publish(tenant_id=tid, conversation_id=cid)
+        joined = tasks.create_task(anext(latest))
+        await asyncio.sleep(0)
+        assert len(hub._channels[tid, cid].subscribers) == 2
+        resume.set()
+        assert not (await before).rows
+        batch = await joined
+        assert not batch.rows and batch.caught_up and batch.through_seq == 1
+        assert [r.seq for r in (await anext(early)).rows] == [1]
+        assert hub.stats().fallback_polls == 0

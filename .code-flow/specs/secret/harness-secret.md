@@ -9,7 +9,7 @@
 
 ## Rules
 
-- [RULE-secret-001] 密钥明文存于各 Owner 表（模型 `control.model_credential.api_key`、Bot `secret`、MCP `auth_secret`、用户/共享凭据 `credential_json`；平台侧只有历史休眠列 `project_platform.auth_secret`，不得读写），跨表以主键引用，不再使用 `secret_ref`/SecretProvider；**平台 Owner 密钥**不得进入日志、`config_audit_log`、Snapshot、LLM Prompt 或 API 响应（对外以 `*_configured` 表达）；Console 凭据编辑弹窗的**按需回显**是下文列出的受控例外，只允许那一条显式路径回明文；**Skill 自带业务配置/密钥不在此禁令范围**，允许随 Skill 包、草稿、`SKILL_DATA_DIR` 上传、保存、读取、执行，平台文件链路不因业务密钥拒绝或强制脱敏；平台全局日志/事件/导出仍按既有 `muad_logging.redaction` 脱敏。
+- [RULE-secret-001] 密钥明文存于各 Owner 表（模型 `control.model_credential.api_key`、Bot `secret`、MCP `auth_secret`、用户/共享凭据 `credential_json`；平台侧只有历史休眠列 `project_platform.auth_secret`，不得读写），跨表以主键引用，不再使用 `secret_ref`/SecretProvider；**平台 Owner 密钥**不得进入日志、`config_audit_log`、Snapshot、LLM Prompt 或 API 响应（对外以 `*_configured` 表达）；仅允许以下受控明文例外：内部 bot 快照（仅带 `X-Internal-Service` 的内部调用可见，匿名/越权必须 403）、`POST /internal/runtime/resolve-definition` 内部门控解析响应（`require_service_identity` 门控，调用方 Worker/Runtime 必须发 `X-Internal-Service`，与 API-08/09 并列）、Console 平台用户凭据编辑弹窗的按需回显（`GET /api/v1/project-platforms/{platform_id}/users/{user_id}/credential?include_secret=true`，ADMIN 组 + 登录租户 + 响应 `no-store`，默认读取/列表/保存/审计仍不回明文）、以及模型凭据 ADMIN 编辑回显（既有 `GET /api/v1/model-credentials/{credential_id}?include_secret=true`，ADMIN 组 + 登录租户 + 响应 `no-store`，列表/默认读取仍只返回 `configured`/`*_configured`，审计/日志不落明文）；Conventions 中旧的『唯一受控例外』『第三条』『第四条』标签口径以本条完整例外清单为准；第三方响应回传前的 Cookie 值擦除按 RULE-003 执行；日志/审计/Snapshot 在全部路径均不得落明文；**Skill 自带业务配置/密钥不在此禁令范围**，允许随 Skill 包、草稿、`SKILL_DATA_DIR` 上传、保存、读取、执行，平台文件链路不因业务密钥拒绝或强制脱敏；平台全局日志/事件/导出仍按既有 `muad_logging.redaction` 脱敏。
 
 - [RULE-001] 平台 Owner 密钥不得进入 CanonicalEvent、`tool_call_audit`、`egress_audit`、`model_invocation_audit`、IM 出站消息；Skill 自带业务配置/密钥允许随 Skill 包、草稿及 `SKILL_DATA_DIR` 上传、保存、读取、执行，不因业务凭据被平台或 `self-skill-review` 按凭据拒绝；平台全局日志/事件/导出仍按既有 redaction 脱敏；验收以 canary 反查的实际表范围为准。
 
@@ -104,3 +104,5 @@ api_key = model.api_key or os.environ.get("MODEL_API_KEY")   # 密钥清空时�
 - {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-001","op":"update","rule":"RULE-secret-001","payload_sha256":"cbfa45a3bc85030a1fa3273c9bd0560e1fb2f29139f522e0fb3a077f68016960","at":"2026-12-23T12:56:55.550Z"}
 
 - {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-002","op":"update","rule":"RULE-001","payload_sha256":"2931b2a82b6115e91887de860207c57732dd19c9200c0300e15b4fecec9b71c0","at":"2026-12-23T12:56:55.551Z"}
+
+- {"source":"2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md#TASK-005#DELTA-001","op":"update","rule":"RULE-secret-001","payload_sha256":"26ce908e644bfc17e11c3654b4381d5811d770cf865fbcaac5812b1306f518ee","at":"2026-12-26T13:49:28.843Z"}

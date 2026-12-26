@@ -7,13 +7,13 @@
   订阅者各自持有游标，从共享窗口按 `seq > 游标` 取行。
 - **注册唤醒→读水位→按页追到水位→等待或批量补查**（design §3.2）：订阅者**先注册唤醒再读
   水位**，提交后的唤醒不会掉进"读取之后、等待之前"的缝隙；进程级补查任务每
-  `run_event_fallback_poll_sec` 用**一条批量水位查询**覆盖全部活跃会话，唤醒丢失只退化为
+  `run_event_fallback_poll_sec` 按租户**一条 SQL**补查活跃会话水位和 Run 状态，唤醒丢失只退化为
   低频补查，不丢事件，也不随会话数线性增加查询。
-- **提交后唤醒**：写入方在**事务提交之后**调用 `publish`（轻量提示，不携带事实）；Redis
+- **提交后唤醒**：写入方在**事务提交之后**调用 `publish`（仅本进程复用已提交的连续正文）；Redis
   Pub/Sub 只作跨进程通知，连不上即降级为 PG 补查（`degraded` 可见，绝不抛回写入路径）。
 - **补查**：断线重连按水位补拉缺失区间；共享窗口淘汰（慢消费者）后按持久水位分页重建，
   每次重建计数可见（`lagged_rebuilds`）。
-- **退出事务才 yield**：所有行在读取会话内物化为 `CanonicalEventView`，会话关闭后才交给
+- **退出事务才 yield**：所有行在交付前物化为 `CanonicalEventView`，会话关闭后才交给
   订阅者（慢 SSE 不占数据库连接；design §3.6）。
 - **去重与合法跳号**：`seq <= 游标` 一律不再产出（重复 seq 不重复投递）；内部事件被过滤造成
   的 canonical 跳号是合法事实，不判丢包、不触发补拉循环。
@@ -30,7 +30,7 @@ import asyncio
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -41,6 +41,7 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common.db_counters import db_stage_scope
 from muad_common.redis_client import create_pubsub_client_sync
+from muad_contracts.enums import RunStatus
 from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -330,12 +331,13 @@ class _Channel:
     floor_seq: int = 0
     read_seq: int = 0
     through_seq: int = 0
-    idle: bool = True
+    refresh_watermark: bool = False
     subscribers: list[_Subscriber] = field(default_factory=list)
     inflight: asyncio.Task[None] | None = None
 
 
 MISSING_RUN_STATUS = "MISSING_RUN_STATUS"
+TERMINAL_RUN_STATUSES = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
 
 
 def _default_session_factory() -> async_sessionmaker[AsyncSession]:
@@ -352,30 +354,88 @@ def _consume_task_exception(task: asyncio.Task[None]) -> None:
 
 
 def _hint_payload(
-    tenant_id: str, conversation_id: uuid.UUID, *, state_change: bool
+    tenant_id: str, conversation_id: uuid.UUID, *, state_change: bool, origin: uuid.UUID
 ) -> str:
-    return f"{tenant_id}|{conversation_id}|{'1' if state_change else '0'}"
+    return f"{tenant_id}|{conversation_id}|{int(state_change)}|{origin.hex}"
 
 
-def _parse_hint(payload: str) -> tuple[str, uuid.UUID, bool] | None:
-    """解析提示；缺失状态标记的旧发布方按“状态变化”处理（宁可多唤醒，不丢终态）。"""
-    tenant_id, _, rest = payload.partition("|")
-    if not tenant_id or not rest:
-        return None
-    raw, _, flag = rest.rpartition("|")
-    if not raw:
-        raw, flag = rest, ""
+def _parse_remote_hint(payload: str, local_origin: uuid.UUID) -> tuple[str, uuid.UUID, bool] | None:
+    """本 Hub 已在发布前唤醒本地订阅者和状态等待者，忽略 Redis 回传。"""
     try:
-        conversation_id = uuid.UUID(raw)
+        tenant_id, raw, flag, origin = payload.rsplit("|", 3)
+        if not tenant_id or flag not in ("0", "1") or uuid.UUID(origin) == local_origin:
+            return None
+        return tenant_id, uuid.UUID(raw), flag == "1"
     except ValueError:
         return None
-    return tenant_id, conversation_id, flag != "0"
 
 
-def _tail_queries(
+def _poll_queries() -> tuple[
+    sa.Select[tuple[uuid.UUID, int | None, str | None]],
+    sa.CompoundSelect[tuple[uuid.UUID, int | None, str | None]],
+]:
+    """共享一个语句快照，两组主键独立查找，不按会话展开其下的 Run。"""
+    tenant = sa.bindparam("tenant_id", type_=sa.String())
+    watermarks = sa.select(
+        Conversation.id,
+        sa.Nullable(Conversation.last_seq),
+        sa.Nullable(sa.type_coerce(sa.null(), sa.String())),
+    ).where(
+        Conversation.tenant_id == tenant,
+        Conversation.id.in_(sa.bindparam("conversation_ids", expanding=True)),
+        Conversation.is_deleted.is_(False),
+    )
+    states = sa.select(
+        RunRecord.id,
+        sa.Nullable(sa.type_coerce(sa.null(), sa.BigInteger())),
+        sa.Nullable(sa.type_coerce(RunRecord.status, sa.String())),
+    ).where(
+        RunRecord.tenant_id == tenant,
+        RunRecord.id.in_(sa.bindparam("run_ids", expanding=True)),
+        RunRecord.is_deleted.is_(False),
+    )
+    return watermarks, watermarks.union_all(states)
+
+
+def _cursor_queries() -> tuple[
+    sa.Select[tuple[int]],
+    sa.Select[tuple[int, int | None]],
+    sa.Select[tuple[uuid.UUID, RunStatus, int, int | None]],
+]:
+    tenant = sa.bindparam("tenant_id", type_=sa.String())
+    events = sa.select(CanonicalEvent.seq).where(
+        CanonicalEvent.tenant_id == tenant,
+        CanonicalEvent.conversation_id == Conversation.id,
+        CanonicalEvent.is_deleted.is_(False),
+    )
+    # 计数器可能落后于已持久行，游标上下界均覆盖整个会话（含其它 Run 和内部事件）。
+    last = events.with_only_columns(sa.func.max(CanonicalEvent.seq)).scalar_subquery()
+    floor = sa.Nullable(events.with_only_columns(sa.func.min(CanonicalEvent.seq)).scalar_subquery())
+    through = sa.func.greatest(Conversation.last_seq, sa.func.coalesce(last, 0), type_=sa.BigInteger())
+    scope = (Conversation.tenant_id == tenant, Conversation.is_deleted.is_(False))
+    by_id = Conversation.id == sa.bindparam("conversation_id", type_=sa.Uuid())
+    bounds = sa.select(through.label("through_seq"), floor.label("floor")).where(*scope)
+    # 先固定唯一 Run。直接 JOIN 在统计信息不足时会按租户的每个会话重扫 Run。
+    run_bounds = bounds.where(Conversation.id == RunRecord.conversation_id).limit(1).lateral()
+    run_cursor = (
+        sa.select(RunRecord.conversation_id, RunRecord.status, run_bounds.c.through_seq, run_bounds.c.floor)
+        .join_from(RunRecord, run_bounds, sa.true())
+        .where(
+            RunRecord.id == sa.bindparam("run_id", type_=sa.Uuid()),
+            RunRecord.tenant_id == tenant,
+            RunRecord.is_deleted.is_(False),
+        )
+    )
+    return (
+        sa.select(through).where(*scope, by_id),
+        bounds.where(by_id),
+        run_cursor,
+    )
+
+
+def _page_queries(
     page_size: int,
 ) -> tuple[
-    sa.Select[tuple[int]],
     sa.Select[tuple[CanonicalEvent]],
     sa.Select[tuple[int, CanonicalEvent]],
 ]:
@@ -388,30 +448,32 @@ def _tail_queries(
     )
     # 持久行可能由其他写入方直接追加，水位同时考虑会话计数器和实际事件。
     persisted_seq = events.with_only_columns(sa.func.max(CanonicalEvent.seq)).scalar_subquery()
-    watermark = sa.select(
-        sa.func.greatest(
-            Conversation.last_seq, sa.func.coalesce(persisted_seq, 0), type_=sa.BigInteger()
-        ).label("through_seq")
-    ).where(
+    scope = (
         Conversation.tenant_id == tenant,
         Conversation.id == conversation,
         Conversation.is_deleted.is_(False),
     )
-    page = (
-        events.where(CanonicalEvent.seq > sa.bindparam("after_seq", type_=sa.BigInteger()))
-        .order_by(CanonicalEvent.seq)
-        .limit(page_size)
-    )
-    watermark_row = watermark.subquery("watermark")
+    after = sa.bindparam("after_seq", type_=sa.BigInteger())
+    page = events.where(CanonicalEvent.seq > after).order_by(CanonicalEvent.seq).limit(page_size)
     event_page = page.subquery("event_page")
     event_row = sa.orm.aliased(CanonicalEvent, event_page)
+    # 短页已含游标后的所有行。满页或游标超过计数器时，仍在同一快照核对全会话最大序号。
+    need_max = sa.or_(Conversation.last_seq < after, sa.func.count(event_row.seq).over() >= page_size)
+    tail_seq = sa.case(
+        (need_max, persisted_seq),
+        else_=sa.func.max(event_row.seq).over(),
+    )
     page_with_watermark = (
-        sa.select(watermark_row.c.through_seq, event_row)
-        .select_from(watermark_row)
+        sa.select(
+            sa.func.greatest(Conversation.last_seq, sa.func.coalesce(tail_seq, 0), type_=sa.BigInteger()),
+            event_row,
+        )
+        .select_from(Conversation)
         .outerjoin(event_page, sa.true())
+        .where(*scope)
         .order_by(event_row.seq)
     )
-    return watermark, page, page_with_watermark
+    return page, page_with_watermark
 
 
 @dataclass(eq=False)
@@ -454,9 +516,12 @@ class EventTailHub:
             raise ValueError("shared window must hold at least one page")
         self._session_factory = session_factory or _default_session_factory
         self._fallback_poll_sec = fallback_poll_sec
-        self._watermark_query, self._page_query, self._page_with_watermark_query = _tail_queries(page_size)
+        self._poll_watermarks, self._poll_with_runs = _poll_queries()
+        self._watermark_query, self._cursor_query, self._run_cursor_query = _cursor_queries()
+        self._page_query, self._page_with_watermark_query = _page_queries(page_size)
         self._window_rows = window_rows
         self._hint: WakeupHint = hint or NullWakeupHint()
+        self._origin = uuid.uuid4()
         self._channels: dict[tuple[str, uuid.UUID], _Channel] = {}
         #: 一次性状态等待者（受理边界等终态）：只等状态变化提示，不建立 SSE 订阅。
         self._waiters: dict[tuple[str, uuid.UUID], set[ChangeWaiter]] = {}
@@ -486,6 +551,7 @@ class EventTailHub:
         tenant_id: str,
         conversation_id: uuid.UUID,
         state_change: bool = False,
+        committed_delta: CanonicalEvent | None = None,
     ) -> None:
         """提交后唤醒（调用点必须在事务提交之后）：先本地唤醒，再尽力发跨进程提示。
 
@@ -497,7 +563,8 @@ class EventTailHub:
         """
         channel = self._channels.get((tenant_id, conversation_id))
         if channel is not None:
-            self._wake(channel)
+            appended = self._append_committed_delta(channel, committed_delta)
+            self._wake(channel, refresh_watermark=not appended)
         if state_change:
             self._wake_waiters((tenant_id, conversation_id))
         if not self._hint.enabled:
@@ -505,7 +572,7 @@ class EventTailHub:
         try:
             await self._hint.publish(
                 _hint_payload(
-                    tenant_id, conversation_id, state_change=state_change
+                    tenant_id, conversation_id, state_change=state_change, origin=self._origin
                 )
             )
         except Exception:  # noqa: BLE001 —— hint 只影响唤醒时延，不影响事实与结果
@@ -515,11 +582,39 @@ class EventTailHub:
                 "event_tail_hint_publish_failed", extra={"conversation_id": str(conversation_id)}
             )
 
-    def _wake(self, channel: _Channel) -> None:
+    def _append_committed_delta(self, channel: _Channel, delta: CanonicalEvent | None) -> bool:
+        """只复用刚提交且紧接已读窗口的本地行，其他情况仍按 PG 快照追尾。"""
+        if (
+            delta is None
+            or delta.tenant_id != channel.tenant_id
+            or delta.conversation_id != channel.conversation_id
+            or delta.stream_type != "message.delta"
+            or channel.inflight is None
+            or not channel.inflight.done()
+            or channel.inflight.cancelled()
+            or channel.inflight.exception() is not None
+            or channel.refresh_watermark
+            or channel.read_seq != channel.through_seq
+            or delta.seq != channel.read_seq + 1
+        ):
+            return False
+        self._append_window(channel, [event_view(delta)])
+        return True
+
+    def _wake(self, channel: _Channel, *, refresh_watermark: bool = False) -> None:
+        # 发布提示不带序号。补历史时也要在下一次共享读取中核对最新水位。
+        channel.refresh_watermark |= refresh_watermark
         self._stats.wakeups += 1
         record_tail_outcome("wakeup")
         for subscriber in channel.subscribers:
             subscriber.waiter.set()
+
+    def advance_watermark(self, tenant_id: str, conversation_id: uuid.UUID, through_seq: int) -> None:
+        """读到已提交新序号后唤醒当前频道，不重建已经关闭的订阅。"""
+        channel = self._channels.get((tenant_id, conversation_id))
+        if channel is not None and through_seq > channel.through_seq:
+            channel.through_seq = through_seq
+            self._wake(channel)
 
     def _wake_waiters(self, key: tuple[str, uuid.UUID]) -> None:
         for waiter in self._waiters.get(key, ()):
@@ -587,29 +682,32 @@ class EventTailHub:
         下一次真正的水位变化由 `_poll_channels` 批量发现后 set waiter。
         """
         first_round = True
-        skip_read = False
         while True:
-            # ① 先注册：读取期间到达的唤醒留在 waiter 上，不会掉进读取/等待之间的缝隙。
-            woken = subscriber.waiter.is_set()
             subscriber.waiter.clear()
-            if not skip_read or woken:
-                await self._shared_read(channel)  # ② 读水位 + 至多一页（同会话共享）
-                if first_round:
-                    self._assert_cursor_in_range(channel, subscriber.cursor)
-                    first_round = False
-                skip_read = False
-                async for batch in self._drain(channel, subscriber):
-                    yield batch
-            if channel.read_seq < channel.through_seq or subscriber.cursor < channel.read_seq:
-                continue  # 上游还有未读页，或本订阅者还落后于已读入的行：立刻继续追（不等待）
-            if not await self._wait(subscriber):
-                # 补查节拍到点但没有新水位：给调用方一个空批评估终态，绝不在这里查库。
-                yield TailBatch(
-                    rows=(),
-                    through_seq=channel.through_seq,
-                    caught_up=True,
-                )
-                skip_read = True
+            # 在途读取已消费本次唤醒，须等它更新窗口，否则慢订阅者可能漏掉新页。
+            if (
+                first_round
+                or channel.refresh_watermark
+                or subscriber.cursor >= channel.read_seq
+                or (channel.inflight is not None and not channel.inflight.done())
+            ):
+                await self._shared_read(channel)
+            if first_round:
+                if subscriber.cursor > channel.through_seq and channel.refresh_watermark:
+                    # 加入旧快照的读取时，新游标可能来自刚提交的一页。
+                    await self._shared_read(channel)
+                self._assert_cursor_in_range(channel, subscriber.cursor)
+                first_round = False
+            async for batch in self._drain(channel, subscriber):
+                yield batch
+            # 其他读者可能在等待或交付空批期间推进水位，两个挂起点返回时都要复核。
+            while (
+                not channel.refresh_watermark
+                and min(channel.read_seq, subscriber.cursor) >= channel.through_seq
+            ):
+                if await self._wait(subscriber) or subscriber.cursor < channel.through_seq:
+                    break
+                yield TailBatch(rows=(), through_seq=channel.through_seq, caught_up=True)
 
     def _assert_cursor_in_range(self, channel: _Channel, cursor: int) -> None:
         if cursor > channel.through_seq:
@@ -635,20 +733,29 @@ class EventTailHub:
         """已知水位内读后续页，追平后用同一查询读取水位和新一页。"""
         self._stats.upstream_rounds += 1
         async with self._session_factory()() as session:
-            if channel.read_seq >= channel.through_seq:
-                through_seq, page = await self._page_with_watermark_in(session, channel)
+            if channel.refresh_watermark or not channel.read_seq or channel.read_seq >= channel.through_seq:
+                channel.refresh_watermark = False
+                # 首查从同轮最早的订阅游标开始。只有 PG 确认后，才可将跳过的前缀设为窗口下界。
+                after = channel.read_seq or min((s.cursor for s in channel.subscribers), default=0)
+                through_seq, page = await self._page_with_watermark_in(session, channel, after_seq=after)
+                if not channel.read_seq and after <= through_seq:
+                    channel.floor_seq = channel.read_seq = after
                 channel.through_seq = max(channel.through_seq, through_seq)
             else:
-                page = await self._page_in(session, channel, after_seq=channel.read_seq)
+                after, through_seq = channel.read_seq, channel.through_seq
+                page = await self._page_in(session, channel, after_seq=after)
             if channel.read_seq < channel.through_seq:
                 self._stats.pages_read += 1
-        channel.idle = not page
+        # 保留策略可能淘汰整页。只越过本次查询确认的空区间，不能跳到并发补查的新水位。
+        if not page and after <= through_seq:
+            channel.read_seq = through_seq
         self._append_window(channel, page)
 
     def _append_window(self, channel: _Channel, page: list[CanonicalEventView]) -> None:
         channel.rows.extend(page)
         if page:
             channel.read_seq = page[-1].seq
+            channel.through_seq = max(channel.through_seq, channel.read_seq)
         while len(channel.rows) > self._window_rows:
             channel.floor_seq = channel.rows.popleft().seq
 
@@ -665,8 +772,10 @@ class EventTailHub:
                 caught_up=subscriber.cursor >= channel.through_seq,
             )
             return
-        if channel.idle and subscriber.cursor >= channel.through_seq:
-            # 追平水位且本轮无新行：交给调用方判定终态/等待（心跳不经过这里，不推进游标）。
+        # 已排空共享窗口，剩余已扫描区间没有可投递行。
+        subscriber.cursor = max(subscriber.cursor, channel.read_seq)
+        if subscriber.cursor >= channel.through_seq:
+            # 同轮可能只读到了其他订阅者的历史，本订阅者仍应立即评估终态。
             yield TailBatch(rows=(), through_seq=channel.through_seq, caught_up=True)
 
     async def _rebuild(self, channel: _Channel, subscriber: _Subscriber) -> AsyncIterator[TailBatch]:
@@ -681,15 +790,16 @@ class EventTailHub:
                 "floor_seq": channel.floor_seq,
             },
         )
-        target = channel.floor_seq
-        while subscriber.cursor < target:
+        # 补查期间其他订阅者可能推进窗口，每次 yield 后都要重新检查下界。
+        while subscriber.cursor < channel.floor_seq:
+            target = channel.floor_seq
             async with self._session_factory()() as session:
-                page = await self._page_in(session, channel, after_seq=subscriber.cursor)
+                page = await self._page_in(session, channel, after_seq=subscriber.cursor, through_seq=target)
                 self._stats.pages_read += 1
             if not page:
                 # 缺失区间的行已不在（保留策略淘汰）：游标推进到窗口地板，绝不空转重查。
                 subscriber.cursor = target
-                return
+                continue
             subscriber.cursor = page[-1].seq
             yield TailBatch(
                 rows=tuple(page),
@@ -729,34 +839,41 @@ class EventTailHub:
 
     @db_stage_scope("bg:tail")
     async def _poll_channels(self) -> None:
-        """批量补查水位：按租户一次 `IN (...)` 查询，不为每个会话各发一条语句。"""
-        channels = [channel for channel in self._channels.values() if channel.subscribers]
-        if not channels:
-            return
-        by_tenant: dict[str, list[_Channel]] = {}
-        for channel in channels:
-            by_tenant.setdefault(channel.tenant_id, []).append(channel)
-        for tenant_id, group in by_tenant.items():
-            self._stats.fallback_polls += 1
-            by_id = {channel.conversation_id: channel for channel in group}
-            async with self._session_factory()() as session:
-                rows = (
-                    await session.execute(
-                        sa.select(Conversation.id, Conversation.last_seq).where(
-                            Conversation.tenant_id == tenant_id,
-                            Conversation.id.in_(tuple(by_id)),
-                            Conversation.is_deleted.is_(False),
-                        )
-                    )
-                ).all()
-            for conversation_id, last_seq in rows:
-                target = by_id.get(conversation_id)
-                if target is None:
-                    continue
-                if int(last_seq) > target.through_seq:
-                    target.through_seq = int(last_seq)
-                    self._wake(target)
-        await self.refresh_run_states()
+        """与冷填充串行，避免旧查询结果覆盖后一次刷新。每租户一个快照。"""
+        async with self._run_state_lock:
+            revision = self._watch_revision
+            by_tenant: dict[str, list[_Channel]] = {}
+            for channel in self._channels.values():
+                if channel.subscribers:
+                    by_tenant.setdefault(channel.tenant_id, []).append(channel)
+            watched = self._watched_runs()
+            for tenant_id, group in by_tenant.items():
+                await self._poll_tenant(tenant_id, group, watched.get(tenant_id, set()))
+            self._last_refresh_revision = revision
+
+    async def _poll_tenant(
+        self, tenant_id: str, channels: list[_Channel], run_ids: set[uuid.UUID]
+    ) -> None:
+        params: dict[str, object] = {
+            "tenant_id": tenant_id,
+            "conversation_ids": [channel.conversation_id for channel in channels],
+        }
+        if run_ids:
+            params["run_ids"] = tuple(run_ids)
+        self._stats.fallback_polls += 1
+        query = self._poll_with_runs if run_ids else self._poll_watermarks
+        async with self._session_factory()() as session:
+            rows = (await session.execute(query, params)).tuples().all()
+        if run_ids:
+            self._stats.run_state_queries += 1
+        watermarks: dict[uuid.UUID, int] = {}
+        observed = {(tenant_id, run_id): MISSING_RUN_STATUS for run_id in run_ids}
+        for row_id, last_seq, status in rows:
+            if last_seq is not None:
+                watermarks[row_id] = last_seq
+            elif status is not None:
+                observed[tenant_id, row_id] = status
+        self._apply_run_states(observed, channels, watermarks)
 
     def _release_run_watch(self, tenant_id: str, run_id: uuid.UUID | None) -> None:
         if run_id is None:
@@ -810,7 +927,7 @@ class EventTailHub:
                 if not watched:
                     return
             observed = await self._query_run_states(watched)
-            self._apply_run_states(observed)
+            self._apply_run_states(observed, self._channels.values())
             self._last_refresh_revision = revision
 
     async def _query_run_states(
@@ -834,23 +951,35 @@ class EventTailHub:
                 observed[(tenant_id, run_id)] = found.get(run_id, MISSING_RUN_STATUS)
         return observed
 
-    def _apply_run_states(self, observed: dict[tuple[str, uuid.UUID], str]) -> None:
+    def _apply_run_states(
+        self,
+        observed: dict[tuple[str, uuid.UUID], str],
+        channels: Iterable[_Channel],
+        watermarks: dict[uuid.UUID, int] | None = None,
+    ) -> None:
         changed: set[tuple[str, uuid.UUID]] = set()
         for key, status in observed.items():
             if key not in self._run_watch_counts:
                 continue  # 订阅在查询期间关闭：不回填已无人观察的状态
-            if self._run_states.get(key) != status:
+            if self._run_states.get(key) != status and (
+                watermarks is None or status == MISSING_RUN_STATUS or status in TERMINAL_RUN_STATUSES
+            ):
                 changed.add(key)
             self._run_states[key] = status
-        if changed:
-            for channel in self._channels.values():
-                for subscriber in channel.subscribers:
-                    if (
-                        subscriber.run_id is not None
-                        and (channel.tenant_id, subscriber.run_id) in changed
-                    ):
-                        self._wake(channel)
-                        break
+        if not changed and not watermarks:
+            return
+        # 周期补查水位和终态同时变化只唤醒一次。独立刷新未查水位，保留状态变化唤醒。
+        for channel in channels:
+            if not channel.subscribers:
+                continue
+            through = watermarks.get(channel.conversation_id, 0) if watermarks else 0
+            if through > channel.through_seq:
+                self.advance_watermark(channel.tenant_id, channel.conversation_id, through)
+            elif changed and any(
+                sub.run_id is not None and (channel.tenant_id, sub.run_id) in changed
+                for sub in channel.subscribers
+            ):
+                self._wake(channel)
 
     def _missing_runs(
         self, watched: dict[str, set[uuid.UUID]]
@@ -878,17 +1007,21 @@ class EventTailHub:
                 session, tenant_id=tenant_id, conversation_id=conversation_id
             )
 
-    async def earliest_available(self, *, tenant_id: str, conversation_id: uuid.UUID) -> int | None:
-        """最早可用行 seq（保留策略淘汰后前移）；无行返回 None。"""
+    async def check_run_cursor(
+        self, *, tenant_id: str, run_id: uuid.UUID, after_seq: int
+    ) -> tuple[uuid.UUID, RunStatus]:
+        """开流前在同一 PG 快照读取 Run 和会话游标边界，返回后已归还连接。"""
         async with self._session_factory()() as session:
-            value = await session.scalar(
-                sa.select(sa.func.min(CanonicalEvent.seq)).where(
-                    CanonicalEvent.tenant_id == tenant_id,
-                    CanonicalEvent.conversation_id == conversation_id,
-                    CanonicalEvent.is_deleted.is_(False),
-                )
+            result = await session.execute(
+                self._run_cursor_query, {"tenant_id": tenant_id, "run_id": run_id}
             )
-        return int(value) if value is not None else None
+            row = result.tuples().one_or_none()
+        if row is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        conversation_id, status, through, floor = row
+        self._validate_cursor(after_seq, through, floor)
+        self.advance_watermark(tenant_id, conversation_id, through)
+        return conversation_id, status
 
     async def check_cursor(
         self, *, tenant_id: str, conversation_id: uuid.UUID, after_seq: int
@@ -897,23 +1030,30 @@ class EventTailHub:
 
         保留期内的普通跳号（内部事件被过滤）不是过期：过期只看最早可用行是否已被淘汰。
         """
-        through = await self.watermark(tenant_id=tenant_id, conversation_id=conversation_id)
+        async with self._session_factory()() as session:
+            result = await session.execute(
+                self._cursor_query, {"tenant_id": tenant_id, "conversation_id": conversation_id}
+            )
+            row = result.tuples().one_or_none()
+        if row is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        through, floor = row
+        self._validate_cursor(after_seq, through, floor)
+        return through
+
+    def _validate_cursor(self, after_seq: int, through: int, floor: int | None) -> None:
         if after_seq > through:
             self._stats.cursor_ahead += 1
             record_tail_outcome("cursor_ahead")
             raise AppError(
                 ErrorCode.CURSOR_AHEAD, data={"after_seq": after_seq, "through_seq": through}
             )
-        floor = await self.earliest_available(
-            tenant_id=tenant_id, conversation_id=conversation_id
-        )
         if floor is not None and after_seq + 1 < floor:
             self._stats.cursor_expired += 1
             record_tail_outcome("cursor_expired")
             raise AppError(
                 ErrorCode.CURSOR_EXPIRED, data={"after_seq": after_seq, "earliest_seq": floor}
             )
-        return through
 
     async def checkpoint(self, *, tenant_id: str, conversation_id: uuid.UUID) -> int:
         """安全 checkpoint：只回真实持久水位，不另分配 canonical seq（design §3.6）。"""
@@ -933,7 +1073,7 @@ class EventTailHub:
         return through_seq
 
     async def _page_with_watermark_in(
-        self, session: AsyncSession, channel: _Channel
+        self, session: AsyncSession, channel: _Channel, *, after_seq: int
     ) -> tuple[int, list[CanonicalEventView]]:
         """同一 PG 快照内读水位和有界事件页，空页也返回会话水位。"""
         result = await session.execute(
@@ -941,7 +1081,8 @@ class EventTailHub:
             {
                 "tenant_id": channel.tenant_id,
                 "conversation_id": channel.conversation_id,
-                "after_seq": channel.read_seq,
+                # SQL 参数限于 BIGINT，超前判定仍使用原始游标和真实水位。
+                "after_seq": min(after_seq, (1 << 63) - 1),
             },
         )
         rows = result.tuples().all()
@@ -950,11 +1091,14 @@ class EventTailHub:
         return rows[0][0], [event_view(row) for _, row in rows if row is not None]
 
     async def _page_in(
-        self, session: AsyncSession, channel: _Channel, *, after_seq: int
+        self, session: AsyncSession, channel: _Channel, *, after_seq: int, through_seq: int | None = None
     ) -> list[CanonicalEventView]:
         """按 seq 升序读一页已提交行：退出会话后才由调用方 yield（不占数据库连接）。"""
+        query = self._page_query
+        if through_seq is not None:
+            query = query.where(CanonicalEvent.seq <= through_seq)
         rows = await session.execute(
-            self._page_query,
+            query,
             {
                 "tenant_id": channel.tenant_id,
                 "conversation_id": channel.conversation_id,
@@ -975,14 +1119,14 @@ class EventTailHub:
         while True:
             try:
                 async for payload in self._hint.listen():
-                    parsed = _parse_hint(payload)
+                    parsed = _parse_remote_hint(payload, self._origin)
                     if parsed is None:
                         continue
                     tenant_id, conversation_id, state_change = parsed
                     key = (tenant_id, conversation_id)
                     channel = self._channels.get(key)
                     if channel is not None:
-                        self._wake(channel)
+                        self._wake(channel, refresh_watermark=True)
                     if state_change:
                         self._wake_waiters(key)
             except asyncio.CancelledError:

@@ -326,6 +326,11 @@ class WebchatExecutionStatus(WebchatContract):
     deadline_at: AwareDatetime | None = None
     started_at: AwareDatetime | None = None
 
+    @classmethod
+    def restore_fields(cls, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """Expand compact stage events without masking malformed fields from validation."""
+        return {key: None for key, field in cls.model_fields.items() if not field.is_required()} | payload
+
     @model_validator(mode="after")
     def _queue_deadline(self) -> Self:
         waiting = self.stage in {"WAITING_RUNTIME", "WAITING_MODEL"}

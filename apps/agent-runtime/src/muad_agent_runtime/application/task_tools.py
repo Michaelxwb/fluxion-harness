@@ -32,17 +32,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from muad_agent_core.failures import failure_hint
 from muad_agent_core.tools import (
     ToolCall,
-    ToolCapability,
-    ToolConcurrency,
     ToolDefinition,
-    ToolEffect,
     ToolError,
     ToolHandler,
     ToolRegistry,
     ToolResult,
-    static_write_targets,
 )
 from muad_agent_core.tools.outcome import AgentDisposition, ExecutionOutcome
+from muad_agent_tools.runtime import tasks
 from muad_api import AppError
 from muad_api.activity_messages import ActivityMessages, activity_messages
 from muad_api.error_codes import ErrorCode
@@ -93,22 +90,6 @@ from .worker_errors import WorkerResponseError, public_message
 
 logger = get_logger(__name__)
 
-DRAFT_SCHEDULE_TOOL = "draft_schedule"
-DRAFT_SCHEDULE_UPDATE_TOOL = "draft_schedule_update"
-LIST_DELIVERY_TARGETS_TOOL = "list_delivery_targets"
-PROMOTE_RUN_TOOL = "promote_run"
-LIST_SCHEDULES_TOOL = "list_schedules"
-GET_SCHEDULE_TOOL = "get_schedule"
-PAUSE_SCHEDULE_TOOL = "pause_schedule"
-RESUME_SCHEDULE_TOOL = "resume_schedule"
-CANCEL_SCHEDULE_TOOL = "cancel_schedule"
-DELETE_SCHEDULE_TOOL = "delete_schedule"
-GET_TASK_TOOL = "get_task"
-LIST_TASKS_TOOL = "list_tasks"
-CANCEL_TASK_TOOL = "cancel_task"
-ANSWER_TASK_TOOL = "answer_task"
-CONFIRM_SCHEDULE_DRAFT_TOOL = "confirm_schedule_draft"
-REJECT_SCHEDULE_DRAFT_TOOL = "reject_schedule_draft"
 DRAFT_STATUS_PENDING = "PENDING"
 
 #: 模型可见状态码 → `activity_messages.fixed` 词条；用户只看到本地化标签。
@@ -157,190 +138,6 @@ TASK_SUMMARY_KEYS = (
     "finished_at",
 )
 
-_STRING: Mapping[str, Any] = {"type": "string"}
-_OBJECT: Mapping[str, Any] = {"type": "object"}
-_PAGE: Mapping[str, Any] = {"type": "integer", "minimum": 1}
-_RECURRENCE: Mapping[str, Any] = {
-    "type": "object",
-    "properties": {
-        "kind": {"type": "string", "enum": ["CRON", "ONCE"]},
-        "cron": {**_STRING, "description": "5-field cron, interpreted in the schedule timezone"},
-        "run_at": {**_STRING, "description": "ISO8601 with offset (ONCE only)"},
-    },
-    "required": ["kind"],
-    "additionalProperties": False,
-}
-_PAYLOAD_KIND = {
-    "type": "string",
-    "enum": ["REMINDER", "SKILL_PLAN", "AGENT_TURN"],
-    "description": (
-        "Optional. When omitted, the platform derives it from the fields present. Never ask "
-        "the user to choose a kind."
-    ),
-}
-_PAYLOAD: Mapping[str, Any] = {
-    "type": "object",
-    "description": (
-        "SKILL_PLAN: follow load_skill manifest.invocation_contract over examples. "
-        "argv: omit input. stdin: omit argv."
-    ),
-    "properties": {
-        "kind": _PAYLOAD_KIND,
-        # REMINDER
-        "text": {**_STRING, "description": "REMINDER only: the fixed text to deliver."},
-        # SKILL_PLAN：input 只走 stdin，argv 追加到脚本。
-        "skill_key": {**_STRING, "description": "Effective Skill key for this run."},
-        "skill_id": {**_STRING, "description": "SKILL_PLAN only: skill UUID when already known."},
-        "input": {
-            "type": "object",
-            "description": "stdin only: use declared JSON keys.",
-        },
-        "argv": {
-            "type": "array",
-            "items": _STRING,
-            "description": (
-                "argv only: separate declared --options and values. "
-                "For a rolling previous date use {{previous_day}}."
-            ),
-        },
-        "window": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string", "enum": ["DAY"]},
-                "offset": {"type": "integer", "minimum": -31, "maximum": 31},
-            },
-            "additionalProperties": False,
-        },
-        # AGENT_TURN
-        "prompt": {
-            **_STRING,
-            "description": (
-                "AGENT_TURN only: the complete, self-contained business prompt. Carry every "
-                "constraint the user stated in this conversation (columns, filters, file name, "
-                "working-day rules); nobody can answer questions during a scheduled run, so "
-                "state the expected deliverable. Preserve the business interval and timezone, "
-                "derive epoch milliseconds at execution, never hand-write timestamps. "
-                "The host delivers registered outputs. Do not prescribe deliver_artifact or a chat route."
-            ),
-        },
-        "model_ref": {**_STRING, "description": "AGENT_TURN only: optional model reference."},
-        "tools_allow": {
-            "type": "array",
-            "items": _STRING,
-            "description": (
-                "AGENT_TURN only: tool policy such as SKILL:<skill_key>:<tool>, "
-                "MCP:<server>:<tool>, PLATFORM:current_time. Empty means follow the owner."
-            ),
-        },
-        "budget_ref": {
-            **_STRING,
-            "description": "AGENT_TURN only: budget source; the platform is the only source.",
-        },
-    },
-    "required": [],
-    "additionalProperties": False,
-}
-_DRAFT_ARGS: Mapping[str, Any] = {
-    "instruction": {
-        **_STRING,
-        "description": "The user's original request, verbatim (max 4000 chars).",
-    },
-    "payload": _PAYLOAD,
-    "session_target": {
-        **_STRING,
-        "description": (
-            "Context target: isolated (default), current (creator conversation tail), "
-            "session:<id> (persistent session) or main. Delivery is a separate choice."
-        ),
-    },
-    "delivery": {
-        "type": "object",
-        "properties": {
-            "intent": {"type": "string", "enum": ["NONE", "PUSH"]},
-            "target": {
-                **_STRING,
-                "description": (
-                    "PUSH only: a safe target label returned by list_delivery_targets. "
-                    "Omit to use the source chat route when it is already an outbound channel."
-                ),
-            },
-        },
-        "required": ["intent"],
-        "additionalProperties": False,
-        "description": (
-            "Use NONE without target for no push or task-center-only. Omit on update to keep delivery. "
-            "Normally OMIT: the platform derives delivery from "
-            "the source conversation and the configured route. Never ask the user to choose "
-            "a channel or target. Only set PUSH when the user explicitly asks to send to an "
-            "external channel; never expose channel names or target labels in the question."
-        ),
-    },
-    "timezone": {
-        **_STRING,
-        "description": "IANA time zone confirmed by the user, e.g. Asia/Shanghai. Never guess.",
-    },
-    "recurrence": _RECURRENCE,
-    "workday_only": {
-        "type": "boolean",
-        "description": (
-            "Set true only when the user asks for weekdays/workdays. Non-workdays are skipped "
-            "by the platform calendar (weekends and public holidays). On update, omit this field "
-            "to keep the current schedule policy."
-        ),
-    },
-    "name": _STRING,
-    "context": {
-        "type": "object",
-        "properties": {"parameters": _OBJECT, "output": _OBJECT},
-        "additionalProperties": False,
-    },
-    "confidence": {
-        "type": "number",
-        "minimum": 0,
-        "maximum": 1,
-        "description": (
-            "0..1 confidence that this plan matches the business request. The platform asks "
-            "one business question instead of drafting when confidence is low."
-        ),
-    },
-    "reason": {
-        **_STRING,
-        "description": (
-            "One sentence in the user's language explaining why this plan matches the "
-            "request; shown on the confirmation card."
-        ),
-    },
-}
-
-
-_PROMOTE_ARGS: Mapping[str, Any] = {
-    "run_id": {
-        **_STRING,
-        "description": "The id of a completed Run whose successful skill call is reused.",
-    },
-    "instruction": {
-        **_STRING,
-        "description": "The user's original request for turning the run into a schedule.",
-    },
-    "timezone": _DRAFT_ARGS["timezone"],
-    "recurrence": _RECURRENCE,
-    "name": _STRING,
-    "session_target": _DRAFT_ARGS["session_target"],
-    "delivery": _DRAFT_ARGS["delivery"],
-    "window": {
-        "type": "object",
-        "properties": {
-            "kind": {"type": "string", "enum": ["DAY"]},
-            "offset": {"type": "integer", "minimum": -31, "maximum": 31},
-        },
-        "additionalProperties": False,
-        "description": (
-            "Optional data window. Defaults to the bound date: previous_day -> offset -1, "
-            "otherwise 0."
-        ),
-    },
-    "reason": _DRAFT_ARGS["reason"],
-}
 
 
 class TaskToolError(ToolError):
@@ -397,15 +194,6 @@ def _invocation_contract(skill: ResolvedSkill | None) -> SkillInvocationContract
         return SkillInvocationContract.model_validate(raw)
     except ValidationError:
         return None
-
-
-def _schema(properties: Mapping[str, Any], required: Sequence[str]) -> dict[str, Any]:
-    return {
-        "type": "object",
-        "properties": dict(properties),
-        "required": list(required),
-        "additionalProperties": False,
-    }
 
 
 def _uuid_arg(arguments: Mapping[str, Any], key: str) -> uuid.UUID:
@@ -466,29 +254,6 @@ def _task_detail(data: Mapping[str, Any], activity: ActivityMessages) -> dict[st
 
 
 Handler = Callable[..., Awaitable[Any]]
-ResourceKey = Callable[[Mapping[str, Any]], str | None]
-#: name / description / schema / effect / handler / concurrency / resource_key
-ToolSpec = tuple[str, str, dict[str, Any], ToolEffect, Handler, ToolConcurrency, ResourceKey | None]
-
-
-def _task_resource_key(arguments: Mapping[str, Any]) -> str | None:
-    task_id = arguments.get("task_id")
-    return f"task:{task_id}" if isinstance(task_id, str) and task_id else None
-
-
-def _schedule_resource_key(arguments: Mapping[str, Any]) -> str | None:
-    schedule_id = arguments.get("schedule_id")
-    return f"schedule:{schedule_id}" if isinstance(schedule_id, str) and schedule_id else None
-
-
-def _task_list_resource_key(arguments: Mapping[str, Any]) -> str:
-    """任务列表读取锁在「本用户的任务列表」这一资源上（同键串行）。"""
-    return "tasks:list"
-
-
-def _schedule_list_resource_key(arguments: Mapping[str, Any]) -> str:
-    """按名字/目标定位要读全量列表：锁在「本用户的 Schedule 列表」上避免并发错位。"""
-    return "schedules:list"
 
 
 def _instruction_arg(arguments: Mapping[str, Any]) -> str:
@@ -586,9 +351,7 @@ class BackgroundTaskToolSet:
                 raise
             except WorkerResponseError as exc:
                 data = await self._validated_worker_detail(exc, arguments)
-                hint = failure_hint(
-                    exc.code, locale=self._context.locale, tool=call.name, detail=data
-                )
+                hint = failure_hint(exc.code, locale=self._context.locale, tool=call.name, detail=data)
                 raise TaskToolError(
                     exc.code,
                     exc.public_message,
@@ -596,7 +359,7 @@ class BackgroundTaskToolSet:
                     # A read-only lookup miss is a normal tool failure, not a reason to
                     # hard-stop the run; only action-owning tools need an external owner.
                     needs_external_action=(
-                        call.name != GET_TASK_TOOL
+                        call.name != tasks.GET_TASK_TOOL
                         and (hint.action_owner == "ADMIN" or (not data and exc.retryable is not True))
                     ),
                     retryable=exc.retryable,
@@ -719,253 +482,31 @@ class BackgroundTaskToolSet:
         return None
 
     def _definitions(self) -> tuple[ToolDefinition, ...]:
-        return tuple(
-            ToolDefinition(
-                name=name,
-                description=description,
-                input_schema=schema,
-                effect=effect,
-                write_targets=static_write_targets("task"),
-                handler=self._wrap(handler),
-                capabilities=frozenset({ToolCapability.TASK_QUERY}),
-                concurrency=concurrency,
-                resource_key=resource_key,
-            )
-            for name, description, schema, effect, handler, concurrency, resource_key in (
-                *self._schedule_specs(),
-                *self._task_specs(),
-            )
+        return (
+            tasks.list_delivery_targets(self._wrap(self._list_delivery_targets)),
+            tasks.draft_schedule(self._wrap(self._draft_schedule)),
+            tasks.draft_schedule_update(self._wrap(self._draft_schedule_update)),
+            tasks.promote_run(self._wrap(self._promote_run)),
+            tasks.list_schedules(self._wrap(self._list_schedules)),
+            tasks.get_schedule(self._wrap(self._get_schedule)),
+            tasks.pause_schedule(self._wrap(self._pause_schedule)),
+            tasks.resume_schedule(self._wrap(self._resume_schedule)),
+            tasks.cancel_schedule(self._wrap(self._cancel_schedule)),
+            tasks.delete_schedule(self._wrap(self._delete_schedule)),
+            *self._draft_actions(),
+            tasks.get_task(self._wrap(self._get_task)),
+            tasks.list_tasks(self._wrap(self._list_tasks)),
+            tasks.cancel_task(self._wrap(self._cancel_task)),
+            tasks.answer_task(self._wrap(self._answer_task)),
         )
 
-    def _schedule_specs(self) -> tuple[ToolSpec, ...]:
-        draft_schema = _schema(_DRAFT_ARGS, ("instruction", "payload", "recurrence"))
-        update_schema = _schema(
-            {**_DRAFT_ARGS, "schedule_id": _STRING, "query": _STRING},
-            (
-                "instruction",
-                "payload",
-                "timezone",
-                "recurrence",
-                "schedule_id|query",
-            ),
-        )
-        update_schema["required"] = ["instruction", "payload", "timezone", "recurrence"]
-        specs: list[ToolSpec] = [
-            (
-                LIST_DELIVERY_TARGETS_TOOL,
-                "List the user's safe outbound push targets. Each item has a `display` for "
-                "user-facing text and an opaque `label` for the delivery.target argument; never "
-                "print `label` or any external identifier. Call it only when the user "
-                "explicitly asks to send to an external channel; never call it for ordinary "
-                "schedule creation and never invent a target label. Normal tasks omit delivery "
-                "and let the platform use the source conversation / configured route.",
-                _schema({}, ()),
-                ToolEffect.READ,
-                self._list_delivery_targets,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                DRAFT_SCHEDULE_TOOL,
-                "Draft a NEW schedule. For creation, changes and run promotion, Runtime supplies "
-                "the preview. Explain only business requirements. Nothing runs or changes until "
-                "the user confirms the latest preview in a later turn. Never confirm it yourself. "
-                "Choose from the request without exposing internal options. "
-                "pure notification -> REMINDER, fixed skill and fixed parameters -> SKILL_PLAN, "
-                "runtime judgment, multiple tools or context -> AGENT_TURN. "
-                "For unclear intent or missing required values, ask ONE business question. "
-                "Never guess or switch to AGENT_TURN to bypass missing values. "
-                "Draft once per independent customer or target. Omit timezone for the platform "
-                "default. Ask only if the request depends on a different IANA timezone.",
-                draft_schema,
-                ToolEffect.WRITE,
-                self._draft_schedule,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                DRAFT_SCHEDULE_UPDATE_TOOL,
-                f"Draft a CHANGE using {DRAFT_SCHEDULE_TOOL} fields plus schedule_id or query. "
-                "Provide the complete new configuration including timezone. Omit delivery to "
-                "keep the existing intent and target. The preview shows the diff.",
-                update_schema,
-                ToolEffect.WRITE,
-                self._draft_schedule_update,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                PROMOTE_RUN_TOOL,
-                "Draft a NEW schedule from a completed Run. Reuse the exact skill, stdin input "
-                "and argv from its successful execute(target=skill) call, binding dates to "
-                "variables such as {{previous_day}}. Never infer parameters from prose or ask "
-                "the user to repeat them. Supply the time and original instruction. Omit timezone "
-                "for the platform default.",
-                _schema(_PROMOTE_ARGS, ("run_id", "instruction", "recurrence")),
-                ToolEffect.WRITE,
-                self._promote_run,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                LIST_SCHEDULES_TOOL,
-                "List the current user's schedules, newest first.",
-                _schema({"status": _STRING, "page": _PAGE}, ()),
-                ToolEffect.READ,
-                self._list_schedules,
-                ToolConcurrency.PARALLEL_READ,
-                _schedule_list_resource_key,
-            ),
-            (
-                GET_SCHEDULE_TOOL,
-                "Get one of the user's schedules by schedule_id, or by name/target text. "
-                "Ambiguous text returns the candidates instead of guessing.",
-                _schema({"schedule_id": _STRING, "query": _STRING}, ()),
-                ToolEffect.READ,
-                self._get_schedule,
-                ToolConcurrency.PARALLEL_READ,
-                _schedule_resource_key,
-            ),
-            (
-                PAUSE_SCHEDULE_TOOL,
-                "Pause one of the user's schedules: stop future fires, keep running executions.",
-                _schema({"schedule_id": _STRING, "query": _STRING, "reason": _STRING}, ()),
-                ToolEffect.WRITE,
-                self._pause_schedule,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                RESUME_SCHEDULE_TOOL,
-                "Resume a paused schedule from now on; misses during the pause are not replayed.",
-                _schema({"schedule_id": _STRING, "query": _STRING, "reason": _STRING}, ()),
-                ToolEffect.WRITE,
-                self._resume_schedule,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                CANCEL_SCHEDULE_TOOL,
-                "Cancel one of the user's schedules. scope FUTURE_ONLY (default) keeps running "
-                "executions; ALL_ACTIVE also ends them. A finished (ENDED) schedule cannot be "
-                "restarted — create a new one instead.",
-                _schema(
-                    {
-                        "schedule_id": _STRING,
-                        "query": _STRING,
-                        "scope": {"type": "string", "enum": ["FUTURE_ONLY", "ALL_ACTIVE"]},
-                        "reason": _STRING,
-                    },
-                    (),
-                ),
-                ToolEffect.WRITE,
-                self._cancel_schedule,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                DELETE_SCHEDULE_TOOL,
-                "Delete one of the user's schedules in any status. It is a soft delete from "
-                "the user's list; Fire/Execution/event history is kept. Use it only when the "
-                "user explicitly asks to delete that schedule.",
-                _schema({"schedule_id": _STRING, "query": _STRING}, ()),
-                ToolEffect.WRITE,
-                self._delete_schedule,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-        ]
+    def _draft_actions(self) -> tuple[ToolDefinition, ...]:
         authorization = getattr(self._context, "draft_action", None)
         if authorization is not None and authorization.action == "CONFIRM":
-            specs.append(
-                (
-                    CONFIRM_SCHEDULE_DRAFT_TOOL,
-                    "Apply the scheduled-task draft the user just saw. Only available when the "
-                    "user's current message is exactly the confirmation word. The server binds "
-                    "this action to the exact preview and draft hash admitted with that message; "
-                    "it takes no draft id. Call it once, then tell the user the result using the localized "
-                    "message and display labels; do not print the schedule ID, draft ID or raw "
-                    "status codes.",
-                    _schema({}, ()),
-                    ToolEffect.WRITE,
-                    self._confirm_schedule_draft,
-                    ToolConcurrency.SERIAL,
-                    None,
-                )
-            )
+            return (tasks.confirm_schedule_draft(self._wrap(self._confirm_schedule_draft)),)
         if authorization is not None and authorization.action == "REJECT":
-            specs.append(
-                (
-                    REJECT_SCHEDULE_DRAFT_TOOL,
-                    "Discard the scheduled-task draft the user just saw. Only available when the "
-                    "user's current message is exactly the rejection word. The server binds this "
-                    "action to the exact preview admitted with that message and immediately "
-                    "invalidates it. It takes no draft id. Call it once, then tell the user the "
-                    "result using the localized message and display labels; do not print the "
-                    "schedule ID, draft ID or raw status codes.",
-                    _schema({}, ()),
-                    ToolEffect.WRITE,
-                    self._reject_schedule_draft,
-                    ToolConcurrency.SERIAL,
-                    None,
-                )
-            )
-        return tuple(specs)
-
-    def _task_specs(self) -> tuple[ToolSpec, ...]:
-        return (
-            (
-                GET_TASK_TOOL,
-                "Get status and result of one of the user's background tasks. When the user "
-                "asks to relay a completed task's result, copy result.text verbatim into your "
-                "reply: do not summarize, condense, or paraphrase it unless the user explicitly "
-                "asks for a summary. Its output files can be listed with "
-                "list_attachments(scope=task, task_id=...).",
-                _schema({"task_id": _STRING}, ("task_id",)),
-                ToolEffect.READ,
-                self._get_task,
-                ToolConcurrency.PARALLEL_READ,
-                _task_resource_key,
-            ),
-            (
-                LIST_TASKS_TOOL,
-                "List the current user's background tasks, newest first.",
-                _schema({"status": _STRING, "page": _PAGE}, ()),
-                ToolEffect.READ,
-                self._list_tasks,
-                ToolConcurrency.PARALLEL_READ,
-                _task_list_resource_key,
-            ),
-            (
-                CANCEL_TASK_TOOL,
-                "Cancel one of the user's background tasks that has not finished yet.",
-                _schema({"task_id": _STRING}, ("task_id",)),
-                ToolEffect.WRITE,
-                self._cancel_task,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-            (
-                ANSWER_TASK_TOOL,
-                "Answer the human question of a WAITING_HUMAN background task. First call "
-                "get_task; pass its task_id and pending_human.interaction_id, plus a response "
-                "object that matches pending_human.input_schema. If the schema is empty, use "
-                '{"answer": "<free text>"}. The task_id is cross-checked before any task state '
-                "changes, so a wrong id is rejected without resuming another task.",
-                _schema(
-                    {
-                        "interaction_id": _STRING,
-                        "response": _OBJECT,
-                        "task_id": _STRING,
-                    },
-                    ("interaction_id", "response", "task_id"),
-                ),
-                ToolEffect.WRITE,
-                self._answer_task,
-                ToolConcurrency.SERIAL,
-                None,
-            ),
-        )
+            return (tasks.reject_schedule_draft(self._wrap(self._reject_schedule_draft)),)
+        return ()
 
     # ---------------------------------------------------------------- Draft
 
@@ -1697,17 +1238,5 @@ def _editable_target(target: Mapping[str, Any]) -> None:
 
 
 __all__ = [
-    "ANSWER_TASK_TOOL",
-    "CANCEL_SCHEDULE_TOOL",
-    "CANCEL_TASK_TOOL",
-    "DRAFT_SCHEDULE_TOOL",
-    "DRAFT_SCHEDULE_UPDATE_TOOL",
-    "GET_SCHEDULE_TOOL",
-    "GET_TASK_TOOL",
-    "LIST_SCHEDULES_TOOL",
-    "LIST_TASKS_TOOL",
-    "PAUSE_SCHEDULE_TOOL",
-    "PROMOTE_RUN_TOOL",
-    "RESUME_SCHEDULE_TOOL",
     "BackgroundTaskToolSet",
 ]

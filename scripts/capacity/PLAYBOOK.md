@@ -69,8 +69,12 @@ Runtime `/metrics` 里的分段计时（`apps/agent-runtime/src/muad_agent_runti
 
 | 族 | label | 含义 | 判读 |
 |---|---|---|---|
-| `db_pool_checkout_seconds` | — | 从池取连接的等待 | P95 ≫1ms 才是连接池排队 |
-| `db_connection_hold_seconds` | — | checkout→checkin 持有时间 | 远大于语句时间 ⇒ 连接在手但没跑 SQL |
+| `db_pool_checkout_seconds` | — | 每次取连接的总耗时，含排队、建连、探活和内部重试 | 结合连接持有时长和池占用判断排队 |
+| `db_connection_hold_seconds` | — | 取连接成功到归还或分离的持有时间 | 远大于语句时间 ⇒ 连接在手但没跑 SQL |
+| `db_pool_checkout_total` | `status` | 取连接的成功、超时、取消和失败次数 | 区分建连失败和池超时 |
+| `event_batch_wait_seconds` | `status` | 每组从尝试入队到返回结果、失败或取消 | 含入队阻塞及排队，按组计数 |
+| `event_batch_enqueue_seconds` / `event_batch_queue_seconds` | — | 尝试入队耗时 / 成功入队到开始处理 | 取消时可能未入队 |
+| `event_batch_flush_seconds` / `event_batch_wake_seconds` | — / `status` | 每批写入耗时 / 提交后每次通知耗时 | 一批可能含多组、多个会话 |
 | `run_persist_event_seconds` | — | 单条 canonical 事件写入（含 commit） | 单个事件 P95 与均值 |
 | `run_checkpoint_seconds` | — | 完整回合 checkpoint | |
 | `run_finalize_seconds` | — | 终态收尾事务 | |
@@ -274,7 +278,7 @@ rm .venv/lib/python3.12/site-packages/sitecustomize.py   # 每次采完必须删
 1. **每进程 CPU** 是否在负载窗口内贴近 100%？
    - 是 ⇒ 先做 CPU 归因（§7），再谈其他；此时 DB 指标基本没有解释力。
    - 否 ⇒ 进入 2。
-2. **`db_pool_checkout_seconds` P95** 是否 ≫1ms（或出现 pool timeout）？是 ⇒ 连接预算/闸门问题。
+2. **取连接耗时升高时**，先查建连、探活及超时，再对照连接池占用和持有时间判断是否排队。
 3. **`synchronous_commit=off` A/B** 是否有差异？有 ⇒ 提交/fsync 才值得优化。
 4. 以上都排除后，再看 `run_persist_event_seconds`、`run_admission_stage_seconds`、
    `model_call_seconds` 的分段占比，决定改哪一段。

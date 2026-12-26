@@ -32,7 +32,7 @@ from muad_agent_runtime.application.schedule_promotion import (
     date_bindings,
 )
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
-from muad_agent_runtime.application.task_tools import PROMOTE_RUN_TOOL, BackgroundTaskToolSet
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
 from muad_agent_runtime.infrastructure.db import get_session_factory as runtime_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -40,6 +40,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
     ToolCallAudit,
 )
+from muad_agent_tools.runtime.tasks import PROMOTE_RUN_TOOL
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.main import app as worker_app

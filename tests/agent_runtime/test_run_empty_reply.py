@@ -21,8 +21,8 @@ from muad_agent_runtime.application.run_submission import (
     ENDPOINT_CREATE_RUN,
     RunSubmissionService,
 )
-from muad_agent_runtime.application.task_tools import CONFIRM_SCHEDULE_DRAFT_TOOL
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, RunRecord
+from muad_agent_tools.runtime.tasks import CONFIRM_SCHEDULE_DRAFT_TOOL
 from muad_api.activity_messages import activity_messages
 from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus
 from sqlalchemy import select

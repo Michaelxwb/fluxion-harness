@@ -15,28 +15,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from muad_agent_core.prompt import strip_internal_tokens
-from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolRegistry, ToolResult
+from muad_agent_core.tools import ToolCall, ToolRegistry, ToolResult
+from muad_agent_tools.worker.execution import RESULT_STATUSES, record_result_definition
 
-RECORD_RESULT_TOOL = "record_result"
-RECORD_RESULT_ALLOWLIST_KEY = f"PLATFORM:{RECORD_RESULT_TOOL}"
 NO_CHANGE = "no_change"
-RESULT_STATUSES = ("no_change", "progress", "done", "blocked", "needs_attention")
-
-RECORD_RESULT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["status"],
-    "properties": {
-        "status": {
-            "type": "string",
-            "enum": list(RESULT_STATUSES),
-            "description": (
-                "Outcome of this unattended run. Use no_change when nothing changed; the "
-                "platform then suppresses the text message but still delivers attachments."
-            ),
-        }
-    },
-    "additionalProperties": False,
-}
 
 
 class ResultRecorder:
@@ -64,15 +46,7 @@ class ResultRecorder:
             self.record(raw)
             return ToolResult(f'{{"status":"RECORDED","result_status":"{raw}"}}')
 
-        registry.register(
-            ToolDefinition(
-                name=RECORD_RESULT_TOOL,
-                description="Record the outcome of this unattended run.",
-                input_schema=RECORD_RESULT_SCHEMA,
-                effect=ToolEffect.READ,
-                handler=record,
-            )
-        )
+        registry.register(record_result_definition(record))
 
 
 def user_visible_text(text: str, *, status: str | None) -> str:
@@ -82,12 +56,4 @@ def user_visible_text(text: str, *, status: str | None) -> str:
     return strip_internal_tokens(text)
 
 
-__all__ = [
-    "NO_CHANGE",
-    "RECORD_RESULT_ALLOWLIST_KEY",
-    "RECORD_RESULT_SCHEMA",
-    "RECORD_RESULT_TOOL",
-    "RESULT_STATUSES",
-    "ResultRecorder",
-    "user_visible_text",
-]
+__all__ = ["NO_CHANGE", "ResultRecorder", "user_visible_text"]

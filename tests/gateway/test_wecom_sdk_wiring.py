@@ -104,6 +104,61 @@ def test_sdk_message_frame_maps_to_inbound_message() -> None:
     )
 
 
+@pytest.mark.unit
+def test_sdk_waits_only_for_explicit_attachment_requests() -> None:
+    raw = StubRawClient()
+    received: list[WeComInboundMessage] = []
+    build_port(raw).on_message(received.append)
+    cases = {
+        "请读取本条消息附件的前 64 个字符，告诉我文件名、文件大小和第一行内容，不要读取全文": True,
+        "请确认附件文件名和大小，并只读取前 10 个字符告诉我": True,
+        "B35 请核对本次随附文件的大小是否一致": True,
+        "请读取本条消息附带的文件": True,
+        "请分别读取附件的前 64 个字符": True,
+        "请读取附件并说明内容": True,
+        "提取本次消息的附件内容": True,
+        "不要读取全文，只提取附件第一行": True,
+        "读取这次发送的全部附件": True,
+        "请从附件中提取订单号": True,
+        "文件、附件": False,
+        "附件大小限制是多少": False,
+        "请确认附件大小限制": False,
+        "如何读取附件": False,
+        "读取附件的工具怎么用": False,
+        "工具说明：读取附件第一行": False,
+        "上次读取附件出错了": False,
+        "不要读取附件": False,
+        "请别读取附件": False,
+        "请勿核对附件文件名": False,
+        "请读取上一条消息的附件": False,
+        "请读取刚才上传的文件": False,
+        "请生成文件并发送附件": False,
+        "请读取报表，生成附件": False,
+    }
+    for text, expected in cases.items():
+        body = {"msgid": "m-1", "from": {"userid": "ext-1"}, "msgtype": "text", "text": {"content": text}}
+        raw.handlers["message"]({"body": body})
+        message = received.pop()
+        assert message.text == text
+        assert message.wait_for_media is expected, text
+
+
+@pytest.mark.unit
+def test_sdk_does_not_wait_for_media_on_quotes_or_mixed_messages() -> None:
+    raw = StubRawClient()
+    received: list[WeComInboundMessage] = []
+    build_port(raw).on_message(received.append)
+    identity = {"msgid": "m-1", "from": {"userid": "ext-1"}}
+    text = {"msgtype": "text", "text": {"content": "请读取附件"}}
+    image = {"msgtype": "image", "image": {"url": "media"}}
+    raw.handlers["message"]({"body": {**identity, **text, "quote": image}})
+    raw.handlers["message"]({"body": {**identity, "msgtype": "mixed", "mixed": {"msg_item": [text, image]}}})
+
+    quoted, mixed = received
+    assert not quoted.wait_for_media
+    assert mixed.media and not mixed.wait_for_media
+
+
 @pytest.mark.parametrize(
     "frame",
     [

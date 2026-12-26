@@ -281,3 +281,45 @@ async def test_remember_rejects_invented_predicate_with_taxonomy_code(async_tool
     assert exc.value.detail["predicate"] == "name"
     assert "role" in exc.value.detail["allowed_by_kind"]["FACT"]
     assert "NOTE" in exc.value.detail["hint"]
+
+
+async def test_memory_definitions_isolate_nested_schemas_and_handlers(async_tool_database):
+    first, second, third = ToolRegistry(), ToolRegistry(), ToolRegistry()
+    tools(async_tool_database, context()).register(first)
+    baseline = [json.dumps(tool.input_schema) for tool in first.list()]
+    for tool in first.list():
+        tool.input_schema["properties"].clear()
+    disabled = context(settings=MemoryPolicySettings(write_enabled=False))
+    tools(async_tool_database, disabled).register(second)
+    tools(async_tool_database, context()).register(third)
+    assert [json.dumps(tool.input_schema) for tool in second.list()] == baseline[:2]
+    assert [json.dumps(tool.input_schema) for tool in third.list()] == baseline
+    for tool in first.list():
+        assert third.get(tool.name).handler != tool.handler
+
+
+async def test_recall_preserves_utf8_item_and_envelope_budget(async_tool_database):
+    from muad_agent_runtime.application.memory_tools import _recall_payload, _recall_selection, _record
+
+    from tests.agent_runtime.memory_cache_support import cache, queries, query_counts
+
+    ctx = context()
+    await seed_v2_notes(async_tool_database, ctx, 3, value='中文"转义\n\\')
+    with query_counts(async_tool_database) as counts:
+        snapshot = await queries(async_tool_database).read_snapshot(cache(async_tool_database, ctx).scope)
+    assert counts == {"full": 1, "head": 0}
+    rows = {row.memory_key: row for row in snapshot.rows}
+    selected = _recall_selection([_record(row) for row in rows.values()], None, "LIST", 3, snapshot.as_of)
+    del rows[selected[1].record.memory_key]
+    text = _recall_payload(selected, rows, max_bytes=8192)
+    items = json.loads(text)["items"]
+    assert [item["memory_key"] for item in items] == [selected[i].record.memory_key for i in (0, 2)]
+    assert text == json.dumps({"items": items, "truncated": False}, ensure_ascii=False)
+    assert text == _recall_payload(selected, rows, max_bytes=len(text.encode()))
+    boundary = len(json.dumps({"items": items}, ensure_ascii=False).encode())
+    with pytest.raises(ValueError, match="recall envelope exceeds"):
+        _recall_payload(selected, rows, max_bytes=boundary)
+    assert _recall_payload(selected, rows, max_bytes=boundary - 1) == json.dumps(
+        {"items": items[:1], "truncated": True}, ensure_ascii=False
+    )
+    assert _recall_payload((), {}, max_bytes=100) == '{"items": [], "truncated": false}'

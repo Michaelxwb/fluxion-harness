@@ -11,9 +11,11 @@ import httpx
 import pytest
 from muad_agent_core.skill.draft_shell import DraftShellChange, DraftShellError
 from muad_agent_core.tools import ToolCall, ToolError
-from muad_agent_runtime.application.draft_tools import DRAFT_TOOL_NAMES, SkillDraftTools
+from muad_agent_runtime.application.draft_tools import SkillDraftTools
 from muad_agent_runtime.application.skill_draft_client import ConsoleSkillDraftClient
 from muad_agent_tools.ports import PackageArchive
+from muad_agent_tools.runtime.drafts import draft_definition
+from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES
 
 
 @dataclass(frozen=True)
@@ -76,9 +78,13 @@ def _tools(client: Any) -> SkillDraftTools:
 
 
 def test_definitions_expose_one_action_tool() -> None:
-    definitions = _tools(_FakeClient()).definitions()
-    assert {item.name for item in definitions} == DRAFT_TOOL_NAMES == {"skill_draft"}
-    schema = definitions[0].input_schema
+    tools = _tools(_FakeClient())
+    definition = draft_definition(tools.dispatch, max_page_lines=MAX_RESOURCE_PAGE_LINES)
+    assert definition.name == "skill_draft"
+    assert definition.handler == tools.dispatch
+    assert definition.write_targets is not None
+    assert definition.write_targets({"draft_id": "d", "key": "k"}) == {"draft:d"}
+    schema = definition.input_schema
     assert schema["required"] == ["action"]
     assert set(schema["properties"]["action"]["enum"]) == {
         "create",
@@ -207,7 +213,9 @@ async def test_missing_draft_id_and_key_names_both_options() -> None:
 
 
 def test_description_states_path_base_and_submit_keeps_the_draft() -> None:
-    description = _tools(_FakeClient()).definitions()[0].description
+    description = draft_definition(
+        _tools(_FakeClient()).dispatch, max_page_lines=MAX_RESOURCE_PAGE_LINES,
+    ).description
     assert "relative to the draft root" in description
     assert 'path=""' in description
     assert "does not release or delete" in description
@@ -221,7 +229,9 @@ def test_description_states_path_base_and_submit_keeps_the_draft() -> None:
     )
     assert "required when addressing a draft by draft_id" in description
     assert "only when the draft is addressed by key" in description
-    schema = _tools(_FakeClient()).definitions()[0].input_schema
+    schema = draft_definition(
+        _tools(_FakeClient()).dispatch, max_page_lines=MAX_RESOURCE_PAGE_LINES,
+    ).input_schema
     assert "required for write/delete/import/submit with draft_id".lower() in schema[
         "properties"
     ]["expected_revision"]["description"].lower()
@@ -725,6 +735,18 @@ async def test_import_from_missing_effective_skill_reports_not_effective() -> No
 
     assert payload["error"]["code"] == "SKILL_NOT_EFFECTIVE"
     assert not [call for call in client.calls if call[0] == "apply"]
+
+
+async def test_import_requires_a_nonempty_source_before_reading_or_writing() -> None:
+    client = _FakeClient()
+    packages = _FakePackages(b"")
+    tools = _import_tools(client, packages)
+    payload = await _payload(
+        tools.import_package({"key": "copy", "skill_key": " ", "artifact_id": " "}, call_id="c1")
+    )
+    assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert "one of artifact_id or skill_key is required" in payload["error"]["message"]
+    assert packages.calls == client.calls == []
 
 
 async def test_import_rejects_artifact_id_and_skill_key_together() -> None:

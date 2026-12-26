@@ -399,20 +399,31 @@ class AttachmentExtractor:
         return text, (monotonic() - started) * 1000
 
 
-def _require_int(arguments: Mapping[str, Any], name: str, default: int, code: str) -> int:
+def require_int(arguments: Mapping[str, object], name: str, default: int, code: str) -> int:
     value = arguments.get(name, default)
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     raise AttachmentToolError(code, f"{name} 必须是整数：{value!r}")
 
 
-def _cursor_arg(arguments: Mapping[str, Any]) -> TextCursor | None:
+def _cursor_arg(arguments: Mapping[str, object]) -> TextCursor | None:
     raw = arguments.get("cursor")
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw:
         raise AttachmentToolError("COMMON_VALIDATION_ERROR", "cursor must be a non-empty string")
     return decode_cursor(raw)
+
+
+def read_window(arguments: Mapping[str, object]) -> tuple[int, int, TextCursor | None]:
+    offset = require_int(arguments, "offset", DEFAULT_OFFSET, ATTACHMENT_OFFSET_INVALID)
+    limit = require_int(arguments, "limit", MAX_TEXT_CHARS, ATTACHMENT_LIMIT_INVALID)
+    cursor = _cursor_arg(arguments)
+    if cursor is not None and offset:
+        raise AttachmentToolError(
+            "COMMON_VALIDATION_ERROR", "offset and cursor cannot be used together"
+        )
+    return offset, limit, cursor
 
 
 def _artifact_id(arguments: Mapping[str, Any]) -> str:
@@ -527,13 +538,7 @@ class AttachmentReadTools:
         self, arguments: Mapping[str, Any], *, call: ToolCall
     ) -> ToolResult:
         artifact_id = _artifact_id(arguments)
-        offset = _require_int(arguments, "offset", DEFAULT_OFFSET, ATTACHMENT_OFFSET_INVALID)
-        limit = _require_int(arguments, "limit", MAX_TEXT_CHARS, ATTACHMENT_LIMIT_INVALID)
-        cursor = _cursor_arg(arguments)
-        if cursor is not None and offset:
-            raise AttachmentToolError(
-                "COMMON_VALIDATION_ERROR", "offset and cursor cannot be used together"
-            )
+        offset, limit, cursor = read_window(arguments)
         row = await self._resolve(artifact_id, offset, limit, cursor)
         filename = row.filename or "(未命名)"
         if _is_image(row):
@@ -649,6 +654,8 @@ __all__ = [
     "is_plain_text_media_type",
     "load_attachment_bytes",
     "read_text_segment",
+    "read_window",
+    "require_int",
     "resolve_file_attachment",
     "segment_note",
     "slice_text",

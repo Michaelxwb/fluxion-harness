@@ -40,6 +40,18 @@ def test_builder_includes_instructions_and_skill_catalog() -> None:
     assert "- device-audit: Device Audit [example-platform] - audits devices" in prompt
 
 
+def test_catalog_preserves_utf8_lines_and_version_in_model_input() -> None:
+    skill = PromptSkill(key="check", name="检查", description="甲\n乙", platform_label="平台")
+    prompt = DefaultPromptBuilder(prompt_template_version="v1").build(
+        instructions="协助", skills=(skill,)
+    )
+    assert prompt.encode() == (
+        "协助\n\n## Available skills\n"
+        "Load one with load_skill only when its instructions are relevant.\n"
+        "- check: 检查 [平台] - 甲\n乙\n\n<!-- prompt_template_version: v1 -->"
+    ).encode()
+
+
 def test_reply_language_is_optional() -> None:
     prompt = DefaultPromptBuilder().build(instructions="be helpful", skills=_skills())
 
@@ -238,3 +250,23 @@ def test_prompt_projection_keeps_no_artifact_details() -> None:
     assert resolved.version not in rendered
     assert str(resolved.artifact_id) not in rendered
     assert projected.key in rendered and projected.name in rendered
+
+
+@pytest.mark.parametrize("overflow", [0, 1])
+def test_prepared_catalog_preserves_exact_byte_boundary_and_full_sequence(overflow: int) -> None:
+    from muad_agent_core.prompt.builder import SkillCatalog
+
+    entry = PromptSkill("技能", "名称", "")
+    remaining = MAX_CATALOG_BYTES - len(render_skill_entry(entry).encode()) - 1
+    exact = dataclasses.replace(entry, description="x" * (remaining + overflow))
+    skills = (exact, *_skills())
+    catalog = SkillCatalog(iter(skills))
+    assert catalog == skills
+    assert catalog.lines == (() if overflow else (render_skill_entry(exact),))
+    builder = DefaultPromptBuilder(prompt_template_version="test")
+    assert builder.build(instructions="说明", skills=catalog) == builder.build(
+        instructions="说明", skills=skills
+    )
+    assert builder.build(instructions="", skills=SkillCatalog(())) == builder.build(
+        instructions="", skills=()
+    )

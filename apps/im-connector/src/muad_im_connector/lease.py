@@ -63,6 +63,9 @@ if decoded['owner_id'] ~= owner or tonumber(decoded['epoch']) ~= epoch then
 end
 local now_parts = redis.call('TIME')
 local now = tonumber(now_parts[1]) + tonumber(now_parts[2]) / 1000000
+if (tonumber(decoded['expires_at']) or 0) <= now then
+  return {0, epoch, 0}
+end
 local record = cjson.encode({owner_id=owner, epoch=epoch, expires_at=now + ttl_sec})
 redis.call('SET', lease_key, record, 'PX', ttl_ms)
 return {1, epoch, now + ttl_sec}

@@ -22,6 +22,8 @@ from muad_agent_runtime.application.capacity_metrics import (
     read_capacity_gauges,
 )
 from muad_agent_runtime.application.runtime_wakeup import (
+    RUNTIME_WAKEUP_CHANNEL,
+    RuntimeWakeupHint,
     arm_runtime_wakeup_on_commit,
     configure_runtime_wakeup,
     create_runtime_wakeup_hint,
@@ -385,6 +387,39 @@ async def test_runtime_wakeup_hint_broadcasts_by_topic_and_outer_commit(
         assert not unrelated_local.done()
         await unrelated_local
         del conversation_id, run_id
+    finally:
+        configure_runtime_wakeup(None)
+        await first.aclose()
+        await second.aclose()
+
+
+async def test_runtime_wakeup_redis_echo_does_not_trigger_another_scan() -> None:
+    channel = f"{RUNTIME_WAKEUP_CHANNEL}:{uuid.uuid4().hex}"
+    sender = await _redis()
+    first = RuntimeWakeupHint(sender, channel=channel)
+    second = RuntimeWakeupHint(await _redis(), channel=channel)
+    configure_runtime_wakeup(first)
+    try:
+        async with asyncio.timeout(5):
+            while (await sender.pubsub_numsub(channel))[0][1] != 2:
+                await asyncio.sleep(0.05)
+            await first.notify("delivery")
+            async with get_session_factory().begin() as session:
+                arm_runtime_wakeup_on_commit(session, "continuation", "control")
+            if not second.generation("control"):
+                await second.wait(3, topic="control")
+            assert second.generation("control") == 1
+            # 同频道后发的无来源消息被双方消费时，前两次发布的回声也都已处理。
+            await sender.publish(channel, '["late_results", 1]')
+            await sender.publish(channel, '["unknown", "memory", "memory"]')
+            for hint in (first, second):
+                if not hint.generation("memory"):
+                    await hint.wait(3, topic="memory")
+                assert hint.generation("memory") == 1
+                assert hint.generation("late_results") == 0
+                assert hint.generation("delivery") == 1
+                assert hint.generation("continuation") == 1
+                assert hint.generation("control") == 1
     finally:
         configure_runtime_wakeup(None)
         await first.aclose()

@@ -143,7 +143,6 @@ class MemoryContextLoader:
         self._query_scope: QueryScope | None = None
         self._on_attribution = on_attribution
         self._allowed_experience_keys: frozenset[str] | None = None
-        self._last_attribution_hash: str | None = None
         self._pending_attribution: InjectionAttribution | None = None
         self._component: MemoryComponent | None = None
         self._resolution: MemoryResolution | None = None
@@ -173,8 +172,9 @@ class MemoryContextLoader:
         return self._resolution
 
     def set_task_family(self, task_family: str | None) -> None:
-        """skill 执行后由执行层更新：下一次请求按新任务族注入经验。"""
-        self._task_family = task_family
+        """与终态派生一致，首个成功 Skill 确定本 Run 的任务族。"""
+        if not (self._task_family or "").startswith(("skill:", "skill-hash:")):
+            self._task_family = task_family
 
     def invalidate(self) -> None:
         self._generation += 1
@@ -406,11 +406,5 @@ class MemoryContextLoader:
     async def _emit_attribution(self) -> None:
         attribution = self._pending_attribution
         self._pending_attribution = None
-        if (
-            attribution is None
-            or self._on_attribution is None
-            or attribution.selection_hash == self._last_attribution_hash
-        ):
-            return
-        self._last_attribution_hash = attribution.selection_hash
-        await self._on_attribution(attribution)
+        if attribution is not None and self._on_attribution is not None:
+            await self._on_attribution(attribution)

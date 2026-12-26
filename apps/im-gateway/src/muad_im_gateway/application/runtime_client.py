@@ -80,7 +80,7 @@ CALLER_SERVICE = "muad-im-gateway"
 
 @dataclass(frozen=True, slots=True)
 class RunAdmission:
-    """一次提交的**受理裁决**（Owner 首帧）：Run 身份 + 会话 + 状态/阶段投影。
+    """一次提交的**受理裁决**（Owner 响应头）：Run 身份 + 会话 + 状态/阶段投影。
 
     长流不在这里等待终态（RULE-01/02）：拿到它就是"已持久受理"，网关据此返回 202/回执。
     新 Run、幂等重放与自动续跑都返回同一套完整投影，调用方**不再**为回执回读 Run。
@@ -423,18 +423,37 @@ class RuntimeClient:
         tenant_id: str,
         idempotency_key: str,
     ) -> RunAdmission:
-        """API-06 提交：等到**受理裁决**（Owner 首帧）即返回，不持有长流（RULE-01/02）。
-
-        执行由 Runtime 的监督槽驱动（HTTP 断开不取消执行）；后续正文/阶段由公开 SSE
-        （API-07）按 Run 身份另订，网关不在这里订阅整段流。
-        """
-        return await self._admit_stream(
-            "POST",
-            RUNS_PATH,
-            request.model_dump(mode="json"),
-            tenant_id=tenant_id,
-            idempotency_key=idempotency_key,
+        """API-06 只取受理响应头。执行由 Runtime 监督，正文由 API-07 按 Run 另订。"""
+        headers = build_headers(
+            tenant_id, "", idempotency_key=idempotency_key, service_token=self._service_token
         )
+        headers["Prefer"] = "return=minimal"
+        try:
+            async with self._stream_client.stream(
+                "POST",
+                self._url(RUNS_PATH),
+                json=request.model_dump(mode="json"),
+                headers=headers,
+                timeout=httpx.Timeout(STREAM_TIMEOUT_SEC, connect=REQUEST_TIMEOUT_SEC),
+            ) as response:
+                if response.status_code >= 400:
+                    error_payload = await decode_error_payload(response)
+                    raise AppError(
+                        error_code_from_payload(error_payload),
+                        rendered_message=rendered_message_from_payload(error_payload),
+                    )
+                if response.status_code == 202:
+                    # 读完空响应，连接才能归还池中复用。
+                    await response.aread()
+                admission = _admission_from_headers(response.headers)
+                if admission is None:
+                    # 受理裁决必须完整（Run/会话/状态/阶段）：缺失就是坏封套，显式失败——
+                    # 不读首帧兜底、不为一枚 202 再发 get_run（部署同版本，无兼容层）。
+                    logger.warning("gateway_admission_header_missing")
+                    raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+                return admission
+        except httpx.HTTPError as exc:
+            raise _transport_failure(exc, "stream") from exc
 
     async def get_run(self, run_id: UUID, *, tenant_id: str) -> dict[str, Any]:
         """Run 详情（状态 + 持久阶段投影 + 归属）：取消/恢复的归属核验与受理回执共用。"""
@@ -677,46 +696,6 @@ class RuntimeClient:
             tenant_id,
             params={"user_id": str(user_id)},
         )
-
-    async def _admit_stream(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any],
-        *,
-        tenant_id: str,
-        idempotency_key: str,
-    ) -> RunAdmission:
-        """受理流：读到**首帧**（受理裁决）即返回并关闭读取流；非 2xx 按 Owner 错误码上抛。"""
-        headers = build_headers(
-            tenant_id, "", idempotency_key=idempotency_key, service_token=self._service_token
-        )
-        headers["Accept"] = "text/event-stream"
-        try:
-            async with self._stream_client.stream(
-                method,
-                self._url(path),
-                json=payload,
-                headers=headers,
-                timeout=httpx.Timeout(STREAM_TIMEOUT_SEC, connect=REQUEST_TIMEOUT_SEC),
-            ) as response:
-                if response.status_code >= 400:
-                    error_payload = await decode_error_payload(response)
-                    raise AppError(
-                        error_code_from_payload(error_payload),
-                        rendered_message=rendered_message_from_payload(error_payload),
-                    )
-                admission = _admission_from_headers(response.headers)
-                if admission is None:
-                    # 受理裁决必须完整（Run/会话/状态/阶段）：缺失就是坏封套，显式失败——
-                    # 不读首帧兜底、不为一枚 202 再发 get_run（部署同版本，无兼容层）。
-                    logger.warning("gateway_admission_header_missing")
-                    raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-                return admission
-        except httpx.HTTPError as exc:
-            raise _transport_failure(exc, "stream") from exc
-        # 流已结束却没有受理帧：没有可证实的受理事实，显式失败（不编造 run_id）。
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
 
     async def _get_json(
         self,

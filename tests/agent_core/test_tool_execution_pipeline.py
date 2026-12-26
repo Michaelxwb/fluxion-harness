@@ -535,3 +535,67 @@ def test_schema_examples_are_bounded_valid_and_private() -> None:
     schema = {"type": "integer", "minimum": 1, "multipleOf": 5, "default": -2}
     error = next(jsonschema.Draft202012Validator(schema).iter_errors(0))
     jsonschema.validate(json.loads(schema_problem(error).split(" = ")[1]), schema)
+
+
+async def test_each_call_reuses_only_its_own_validator(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import Mock
+
+    from muad_agent_core.tools import pipeline as module
+
+    prepare = Mock(wraps=module._argument_validator)
+    validate = Mock(wraps=module._validate_arguments)
+    monkeypatch.setattr(module, "_argument_validator", prepare)
+    monkeypatch.setattr(module, "_validate_arguments", validate)
+    pipeline = ToolExecutionPipeline(registry=_registry())
+    call = pipeline.prepare(call_id="a", tool_name="echo", arguments={"text": "ok"})
+    await asyncio.gather(pipeline.prepare_execution(call), pipeline.prepare_execution(call, skip_policy=True))
+    assert prepare.call_count == 2
+    first, second, third, fourth = [c.args[0] for c in validate.call_args_list]
+    assert first is second and third is fourth and first is not third
+
+
+async def test_schema_change_in_hook_is_rechecked_before_dispatch() -> None:
+    from muad_agent_core.hooks import HookContext, HookEvent, HookPipeline
+
+    registry, hooks = _registry(), HookPipeline()
+    schema = registry.get("echo").input_schema
+
+    async def change(_context: HookContext) -> None:
+        schema["properties"]["text"]["type"] = "integer"
+
+    hooks.register(HookEvent.PRE_TOOL_USE, change)
+    pipeline = ToolExecutionPipeline(registry=registry, hooks=hooks)
+    result = await pipeline.execute(
+        pipeline.prepare(call_id="change", tool_name="echo", arguments={"text": "sensitive"})
+    )
+    assert result.result.outcome.error_code == "SCHEMA_INVALID"
+    assert "text must be integer" in result.result.content and "sensitive" not in result.result.content
+    assert not CALLS
+
+
+async def test_validation_dialect_error_selection_and_schema_failure() -> None:
+    import jsonschema
+    from muad_agent_core.tools.pipeline import schema_problem
+
+    schema = {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "properties": {"text": {"format": "email"}, "n": {"minimum": 2, "exclusiveMinimum": True}},
+        "anyOf": [{"required": ["text"]}, {"required": ["n"]}],
+    }
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("echo", "echo", schema, ToolEffect.READ, _echo_handler))
+    audit = RecordingAudit()
+    pipeline = ToolExecutionPipeline(registry=registry, audit=audit)
+    good = pipeline.prepare(call_id="ok", tool_name="echo", arguments={"text": "plain"})
+    assert (await pipeline.execute(good)).status == "SUCCEEDED"
+    arguments = {"n": 2, "text": "sensitive"}
+    with pytest.raises(jsonschema.ValidationError) as error:
+        jsonschema.validate(arguments, schema)
+    bad = pipeline.prepare(call_id="bad", tool_name="echo", arguments=arguments)
+    assert schema_problem(error.value) in (await pipeline.execute(bad)).result.content
+    schema["type"] = "invalid-type"
+    with pytest.raises(jsonschema.SchemaError):
+        await pipeline.execute(good)
+    assert [event["status"] for event in audit.events] == ["SUCCEEDED", "FAILED", "FAILED"]
+    assert CALLS == [{"text": "plain"}]

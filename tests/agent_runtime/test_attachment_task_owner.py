@@ -10,17 +10,16 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall, ToolRegistry
-from muad_agent_runtime.application.attachments.tools import (
-    ATTACHMENT_NOT_FOUND,
-    ATTACHMENT_SCOPE_INVALID,
-    DELIVER_ARTIFACT_TOOL,
-    LIST_ATTACHMENTS_TOOL,
-    AttachmentToolError,
-    AttachmentToolSet,
-)
+from muad_agent_runtime.application.attachments.tools import AttachmentToolSet
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
-from muad_agent_tools.shared.attachments import READ_ATTACHMENT_TOOL
+from muad_agent_tools.runtime.attachments import DELIVER_ARTIFACT_TOOL, LIST_ATTACHMENTS_TOOL
+from muad_agent_tools.shared.attachments import (
+    ATTACHMENT_NOT_FOUND,
+    ATTACHMENT_SCOPE_INVALID,
+    READ_ATTACHMENT_TOOL,
+    AttachmentToolError,
+)
 from muad_contracts import DeliveryResponse, DeliveryRouteInput, delivery_target_key
 
 from .conftest import TenantContext

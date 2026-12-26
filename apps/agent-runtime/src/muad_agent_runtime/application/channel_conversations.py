@@ -34,7 +34,7 @@ from muad_contracts import (
 from muad_contracts.platform_settings import parse_platform_settings
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..infrastructure.db_clock import database_now
@@ -425,10 +425,23 @@ async def load_explicit_conversation_with_active_run(
     活跃 Run 用标量子查询取一行；`uq_run_record_active_conversation` 保证至多一个。
     入口核属仍走 `assert_entry_attribution`，缺失/越权仍抛 `COMMON_NOT_FOUND`。
     """
+    statement = _conversation_with_active_run(scope, active_statuses)
+    row = (await session.execute(statement.where(Conversation.id == conversation_id))).first()
+    if row is None:
+        raise AppError(ErrorCode.COMMON_NOT_FOUND)
+    conversation, active_run = row
+    assert_entry_attribution(conversation, scope)
+    return conversation, active_run
+
+
+def _conversation_with_active_run(
+    scope: ConversationScope, active_statuses: Sequence[RunStatus]
+) -> sa.Select[tuple[Conversation, RunRecord | None]]:
     active = aliased(RunRecord)
     active_id = (
         sa.select(active.id)
         .where(
+            active.tenant_id == Conversation.tenant_id,
             active.conversation_id == Conversation.id,
             active.status.in_(active_statuses),
             ((active.is_deleted) == sa.false()),
@@ -436,18 +449,11 @@ async def load_explicit_conversation_with_active_run(
         .limit(1)
         .scalar_subquery()
     )
-    row = (
-        await session.execute(
-            sa.select(Conversation, RunRecord)
-            .outerjoin(RunRecord, RunRecord.id == active_id)
-            .where(Conversation.id == conversation_id, *_scope_conditions(scope))
-        )
-    ).first()
-    if row is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    conversation, active_run = row
-    assert_entry_attribution(conversation, scope)
-    return conversation, active_run
+    return (
+        sa.select(Conversation, sa.Nullable(RunRecord))
+        .outerjoin(RunRecord, RunRecord.id == active_id)
+        .where(*_scope_conditions(scope))
+    )
 
 
 async def load_explicit_conversation(
@@ -552,35 +558,30 @@ def record_user_message(
         conversation.title = derive_title(text, has_attachments=has_attachments, locale=locale)
 
 
-async def _latest_entry_thread_conversation(
-    session: AsyncSession, scope: ConversationScope
-) -> Conversation | None:
-    """同一入口/线程的最近会话（指针缺失或指向已不可用会话时的升级/恢复候选）。"""
-    conversation: Conversation | None = await session.scalar(
-        sa.select(Conversation)
-        .where(
-            *_scope_conditions(scope),
-            Conversation.channel_account_id == scope.entry_id,
-            sa.func.coalesce(Conversation.external_thread_id, "") == scope.external_thread_id,
-        )
+def _entry_thread_condition(scope: ConversationScope) -> ColumnElement[bool]:
+    return sa.and_(
+        _entry_condition(scope),
+        sa.func.coalesce(Conversation.external_thread_id, "") == scope.external_thread_id,
+    )
+
+
+def _current_pointer_condition(scope: ConversationScope) -> ColumnElement[bool]:
+    pointer_id = (
+        sa.select(ChannelConversation.conversation_id)
+        .where(*_pointer_conditions(scope))
+        .scalar_subquery()
+    )
+    return sa.and_(Conversation.id == pointer_id, _entry_thread_condition(scope))
+
+
+def _latest_entry_thread[Row: tuple[object, ...]](
+    statement: sa.Select[Row], scope: ConversationScope
+) -> sa.Select[Row]:
+    return (
+        statement.where(_entry_thread_condition(scope))
         .order_by(conversation_recency_key().desc(), Conversation.create_time.desc())
         .limit(1)
     )
-    return conversation
-
-
-async def _load_pointer_target(
-    session: AsyncSession, scope: ConversationScope, conversation_id: uuid.UUID
-) -> Conversation | None:
-    """指针目标必须是本核属维度下、归属本入口的活跃会话；否则视为不可用（待改指）。"""
-    conversation = await session.scalar(
-        sa.select(Conversation).where(
-            Conversation.id == conversation_id, *_scope_conditions(scope)
-        )
-    )
-    if conversation is None or conversation.channel_account_id != scope.entry_id:
-        return None
-    return conversation
 
 
 async def resolve_source_conversation(
@@ -602,32 +603,50 @@ async def resolve_source_conversation(
     """
     if conversation_id is not None:
         return await load_explicit_conversation(session, scope, conversation_id)
-    pointer = await session.scalar(
-        sa.select(ChannelConversation).where(*_pointer_conditions(scope))
+    statement = sa.select(Conversation).where(*_scope_conditions(scope))
+    target = await session.scalar(statement.where(_current_pointer_condition(scope)))
+    if target is not None:
+        return target
+    return (await session.scalars(_latest_entry_thread(statement, scope))).first()
+
+
+async def precheck_pointer_active_run(
+    session: AsyncSession, scope: ConversationScope
+) -> RunRecord | None:
+    """预检只观察当前会话及活跃 Run，指针缺失时也不创建即将回滚的行。"""
+    statement = _conversation_with_active_run(scope, _ACTIVE_RUN_STATUSES).options(
+        load_only(Conversation.id),
+        load_only(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id, RunRecord.status),
     )
-    if pointer is not None:
-        target = await _load_pointer_target(session, scope, pointer.conversation_id)
-        if target is not None:
-            return target
-    return await _latest_entry_thread_conversation(session, scope)
+    pointed = statement.where(_current_pointer_condition(scope))
+    row = (await session.execute(pointed)).first()
+    if row is None:
+        row = (await session.execute(_latest_entry_thread(statement, scope))).first()
+    return None if row is None else row[1]
 
 
 async def resolve_pointer_conversation(
     session: AsyncSession, scope: ConversationScope
-) -> Conversation:
-    """无显式会话的入口：按五元组**锁内切换当前指针**并返回其会话。
-
-    指针缺失时按同一五元组取最近会话（升级连续性）；无候选才新建（与消息同事务）。
-    """
+) -> tuple[Conversation, RunRecord | None]:
+    """锁定当前指针后用新语句复核会话及活跃 Run，避免读到等待行锁前的快照。"""
+    # 与 /new 同序，避免恢复归档会话时持指针行锁反向等待 scope 锁。
+    await lock_conversation_scope(session, scope)
     pointer = await lock_pointer(session, scope)
+    statement = _conversation_with_active_run(scope, _ACTIVE_RUN_STATUSES)
     if pointer is not None:
-        target = await _load_pointer_target(session, scope, pointer.conversation_id)
-        if target is not None:
-            return target
-    candidate = await _latest_entry_thread_conversation(session, scope)
-    if candidate is None:
+        pointed = statement.where(
+            Conversation.id == pointer.conversation_id, _entry_thread_condition(scope)
+        )
+        row = (await session.execute(pointed)).first()
+        if row is not None:
+            return row[0], row[1]
+    row = (await session.execute(_latest_entry_thread(statement, scope))).first()
+    if row is None:
         candidate = await create_entry_conversation(
             session, scope, last_message_at=await database_now(session)
         )
+        active = None
+    else:
+        candidate, active = row
     await register_pointer(session, scope, candidate.id)
-    return candidate
+    return candidate, active

@@ -77,7 +77,7 @@ async def test_slow_download_registers_next_frame_and_does_not_block_commands() 
         assert batch.require_complete_attachments
         assert batch.attachment_failures
     finally:
-        await runtime._cancel_tasks((consumer, *runtime._media_tasks))
+        await runtime._cancel_tasks((consumer, *runtime._media_tasks.values()))
         await runtime._batch_coordinator.flush_all()
 
 
@@ -96,7 +96,7 @@ async def test_waiting_for_download_slot_is_included_in_batch_timeout() -> None:
         assert adapter.active == 0
         assert all(e.attachment_failures[0].code == "ATTACHMENT_FETCH_TIMEOUT" for e in publisher.events)
     finally:
-        await runtime._cancel_tasks(tuple(runtime._media_tasks))
+        await runtime._cancel_tasks(tuple(runtime._media_tasks.values()))
         await runtime._batch_coordinator.flush_all()
 
 
@@ -109,10 +109,41 @@ async def test_media_task_capacity_rejects_excess_instead_of_building_unbounded_
     try:
         assert len(runtime._media_tasks) == 1
     finally:
-        await runtime._cancel_tasks(tuple(runtime._media_tasks))
+        await runtime._cancel_tasks(tuple(runtime._media_tasks.values()))
         await runtime._batch_coordinator.flush_all()
     assert len(publisher.events) == 1
     assert any(f.key == "f2#0" for f in publisher.events[0].attachment_failures)
+
+
+async def test_stop_seals_only_its_batch_and_releases_the_download_slot() -> None:
+    journal = _MemoryJournal()
+    runtime, _, publisher = _runtime(batch_journal=journal, attachment_concurrency=1)
+    adapter = _SlowMedia()
+    runtime._adapter, runtime._attachment_store = adapter, object()
+    coordinator = runtime._batch_coordinator
+    assert coordinator is not None
+    runtime._platform_settings = _Settings()
+    try:
+        text = replace(_message("t", "请读取附件"), wait_for_media=True)
+        await runtime._publish_inbound(text)
+        await runtime._publish_inbound(_media("f"))
+        await asyncio.wait_for(adapter.started.wait(), timeout=1)
+        adapter.started.clear()
+        await runtime._publish_inbound(_media("other", "other-user"))
+        await runtime._publish_inbound(_message("stop", "/stop"))
+        await asyncio.wait_for(adapter.started.wait(), timeout=1)
+        assert [e.external_message_id for e in publisher.events] == ["t", "stop"]
+        assert publisher.events[0].attachment_failures[0].code == "ATTACHMENT_FETCH_FAILED"
+        assert publisher.events[0].require_complete_attachments
+        assert adapter.active == 1 and adapter.peak == 1
+        adapter.release.set()
+        async with asyncio.timeout(1):
+            while runtime._media_tasks:
+                await asyncio.sleep(0.001)
+        assert adapter.active == 0
+    finally:
+        await runtime._cancel_tasks(tuple(runtime._media_tasks.values()))
+        await coordinator.flush_all()
 
 
 async def test_dead_inbound_task_is_not_reported_ready() -> None:

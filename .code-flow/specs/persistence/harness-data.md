@@ -11,7 +11,7 @@
 
 - [RULE-data-001] 产品表统一 id/is_deleted/create_time/update_time，时间统一 timestamptz，JSON 配置使用 jsonb；普通软删除实体以未删除行建立部分唯一，稳定身份注册表及不可变历史、回执按身份完整唯一。业务归属在同 Owner Schema 内使用物理外键，跨 Owner Schema、操作者及需独立保留的审计来源使用逻辑 UUID；多态审计引用由写入方校验实体归属。同 Owner 的结果发件引用实际事件身份，不能依赖已经失效的任务与事件序号复合关系。关键查询字段、互斥 owner 和业务唯一性必须由共享契约对应的物理列、约束及索引承载。
 
-- [RULE-001] 共享执行基础设施必须使用显式 owner 联合与互斥归属约束；调用方携带服务身份，由资源所有者复核租户、操作者和 Agent，不能把提交结果的 Task 标识复用为 operation owner。Runtime 持有其容量、异步操作、结果收件箱及产物的写入权，Worker 经所有者内部 API 使用 Task 能力；跨 Owner 引用为逻辑身份，禁止直接写入其它 Owner 表。
+- [RULE-001] 共享执行基础设施必须使用显式 owner 联合与互斥归属约束；调用方携带服务身份，由资源所有者复核租户、操作者和 Agent，不能把提交结果的 Task 标识复用为 operation owner。Runtime 持有其容量、异步操作、结果收件箱及产物的写入权，Worker 经所有者内部 API 使用 Task 能力；跨 Owner 引用为逻辑身份，禁止直接写入其它 Owner 表。本地长执行 Sync Skill 的等待操作在 `runtime.tool_operation` 上以显式物理列承载 `operation_kind/execution_owner/execution_epoch/execution_lease_until/result_event_id` 与过期扫描/唯一调用约束（不得将所有权隐藏于 JSON 或复用 task 身份），提交/恢复须校验 owner/epoch/lease fencing 与 Run 状态 CAS。
 
 - [RULE-002] 稳定 key 不因软删除重置：`user_memory(tenant_id,user_id,memory_key)`、`memory_scope(tenant_id,user_id)` 使用完整唯一；历史/receipt/job 的 `is_deleted` 恒为 false；同族新注册表同样使用包含 tombstone 的完整唯一。
 
@@ -107,3 +107,5 @@
 - {"source":"2026-12-14/high-risk-skill-scoped-adjudication/high-risk-skill-scoped-adjudication.md#TASK-003#DELTA-001","op":"update","rule":"RULE-009","payload_sha256":"0a46577304f84724165c78791ea935f9549f19efed7a7c4a188e02e39e86a51b","at":"2026-12-23T07:40:04.944Z"}
 
 - {"source":"2026-12-14/high-risk-skill-scoped-adjudication/high-risk-skill-scoped-adjudication.md#TASK-003#DELTA-002","op":"add","rule":"RULE-010","payload_sha256":"5301a89978a45c14e7282ca8d2a086f9f06537adab4020f300eb907370204e85","at":"2026-12-23T07:40:04.945Z"}
+
+- {"source":"2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md#TASK-017#DELTA-002","op":"update","rule":"RULE-001","payload_sha256":"2ad470d2a719db366365024f29a5c716d2d4b036e33e169b0db1c02453069930","at":"2026-12-26T13:49:28.845Z"}

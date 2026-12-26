@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from uuid import UUID
 
 from muad_api import AppError
+from muad_contracts.canonical import NonCanonicalJsonError, canonical_json
 from muad_logging import get_logger
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -25,11 +27,13 @@ class MemoryInjectionLog:
         tenant_id: str,
         conversation_id: UUID,
         run_id: UUID,
+        previous: Mapping[str, object] | None = None,
     ) -> None:
         self._factory = factory
         self._tenant_id = tenant_id
         self._conversation_id = conversation_id
         self._run_id = run_id
+        self._previous = canonical_json(dict(previous)) if previous is not None else None
 
     async def record(self, attribution: InjectionAttribution) -> None:
         payload = {
@@ -52,6 +56,10 @@ class MemoryInjectionLog:
             "diagnostics": attribution.diagnostics,
         }
         try:
+            # Compare an immutable snapshot, including diagnostics and JSON scalar types.
+            serialized = canonical_json(payload)
+            if serialized == self._previous:
+                return
             async with self._factory() as session:
                 await EventWriter(session).append(
                     tenant_id=self._tenant_id,
@@ -61,7 +69,9 @@ class MemoryInjectionLog:
                     payload=payload,
                 )
                 await session.commit()
-        except (SQLAlchemyError, AppError) as exc:
+                self._previous = serialized
+        except (SQLAlchemyError, AppError, NonCanonicalJsonError) as exc:
+            self._previous = None
             logger.warning(
                 "memory_injection_attribution_failed",
                 extra={

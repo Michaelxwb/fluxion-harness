@@ -19,11 +19,11 @@ from typing import Any, cast
 import pytest
 from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
 from muad_agent_runtime.application.task_client import TaskSubmissionContext
-from muad_agent_runtime.application.task_tools import (
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
+from muad_agent_tools.runtime.tasks import (
     DRAFT_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_UPDATE_TOOL,
     PROMOTE_RUN_TOOL,
-    BackgroundTaskToolSet,
 )
 from muad_contracts import (
     ResolvedAgent,

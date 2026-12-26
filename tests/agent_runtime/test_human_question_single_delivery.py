@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from muad_agent_runtime.application.human_question import _parse_options, _question_with_options
+from muad_agent_runtime.application.human_question import _question_with_options
 from muad_agent_runtime.application.message_delivery import (
     MESSAGE_KIND_HUMAN_QUESTION,
     MessageDeliveryPayload,
@@ -22,6 +22,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     RunRecord,
 )
+from muad_agent_tools.runtime.questions import parse_options
 from muad_api.activity_messages import activity_messages
 from muad_contracts import DeliveryRouteInput, delivery_target_key
 from muad_message_delivery import run_message_key, run_waiting_message_key
@@ -74,7 +75,7 @@ def test_question_text_is_numbered_and_has_no_raw_option_ids() -> None:
 
 
 def test_rendering_adds_positions_without_rewriting_answer_labels() -> None:
-    parsed = _parse_options(
+    parsed = parse_options(
         [
             {"id": "1", "label": "1."},
             {"id": "2", "label": "2、创建后台任务"},

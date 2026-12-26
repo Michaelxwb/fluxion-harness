@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import cast
 
 from muad_contracts.im import InboundEvent, inbound_dedupe_key, inbound_stream_key
 from muad_logging import get_logger
@@ -32,10 +33,20 @@ STATE_LOST = "LOST"
 DEDUPE_TTL_SEC = 86_400
 SWEEP_SCAN_LIMIT = 10_000
 
+_MARK_LOST = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'XX', 'KEEPTTL')
+return 1
+"""
+
 
 class PublishOutcome(StrEnum):
     PUBLISHED = "PUBLISHED"
     DUPLICATE = "DUPLICATE"
+
+
+class InboundLeaseLost(RuntimeError):
+    """The connector no longer owns this inbound attempt."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +83,7 @@ class InboundPublisher:
         *,
         dedupe_id: str | None = None,
         dedupe_ids: Sequence[str] | None = None,
+        lease_valid: Callable[[], bool] | None = None,
     ) -> PublishOutcome:
         """发布一条入站事实；支持一次标记多个成员身份。
 
@@ -80,6 +92,8 @@ class InboundPublisher:
         因此不会出现同一次重试的第二条记录。批次合并时传 `dedupe_ids`，任一成员重投
         都会看到同一条 `PUBLISHED` 标记。
         """
+        if lease_valid is not None and not lease_valid():
+            raise InboundLeaseLost
         identities = tuple(dict.fromkeys(dedupe_ids or ((dedupe_id or event.external_message_id),)))
         keys = [
             inbound_dedupe_key(event.tenant_id, event.bot_id, identity)
@@ -87,12 +101,22 @@ class InboundPublisher:
         ]
         for key in keys:
             published = await self._begin(key)
+            if lease_valid is not None and not lease_valid():
+                raise InboundLeaseLost
             if published is not None:
                 await self._mark_published(keys, published)
                 return PublishOutcome.DUPLICATE
         if self._pause > 0:
             # 确定性故障注入：测试在标记写入后、XADD 前 kill 进程（生产默认 0）。
             await asyncio.sleep(self._pause)
+            if lease_valid is not None and not lease_valid():
+                raise InboundLeaseLost
+        # XADD 发出后结果可能未知，已收到确认时仍按原身份补齐去重标记。
+        published = await self._xadd(event)
+        await self._mark_published(keys, published)
+        return PublishOutcome.PUBLISHED
+
+    async def _xadd(self, event: InboundEvent) -> str:
         stream = inbound_stream_key(event, shards=self._shards)
         entry_id = await self._redis.xadd(
             stream,
@@ -107,9 +131,7 @@ class InboundPublisher:
             maxlen=self._maxlen,
             approximate=True,
         )
-        published = f"{STATE_PUBLISHED}:{_text(entry_id)}"
-        await self._mark_published(keys, published)
-        return PublishOutcome.PUBLISHED
+        return f"{STATE_PUBLISHED}:{_text(entry_id)}"
 
     async def _mark_published(self, keys: Sequence[str], published: str) -> None:
         if len(keys) == 1:
@@ -167,10 +189,12 @@ class InboundPublisher:
                 continue
             if received_at > cutoff:
                 continue
-            ttl = await self._redis.ttl(key)
-            await self._redis.set(
-                key, f"{STATE_LOST}:{time.time()}", keepttl=ttl > 0
+            # Another owner may have published or the marker may have expired since GET.
+            marked = await cast(
+                Awaitable[int], self._redis.eval(_MARK_LOST, 1, key, value, f"{STATE_LOST}:{time.time()}")
             )
+            if not marked:
+                continue
             lost += 1
             logger.error(
                 "connector_inbound_lost key=%s received_at=%.0f threshold_sec=%s",

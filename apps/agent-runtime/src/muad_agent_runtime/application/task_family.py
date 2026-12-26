@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from hashlib import sha256
 from typing import Any
 
 import sqlalchemy as sa
@@ -26,8 +27,21 @@ def skill_key_for_call(name: object, arguments: object) -> str | None:
     return key.strip() if isinstance(key, str) and key.strip() else None
 
 
+def skill_family(key: str) -> str:
+    """Fit the 64-character family columns without merging skills with a common prefix."""
+    family = f"skill:{key.strip()}"
+    if len(family) <= 64:
+        return family
+    # A digest identifies a family but must never be suggested as a callable skill key.
+    return "skill-hash:" + sha256(family.encode()).hexdigest()[:48]
+
+
 def derive_task_family(events: Iterable[Mapping[str, Any]], *, agent_id: str) -> str:
-    """按事件顺序取首个成功执行的 skill key；没有 skill 时回退 agent 族。
+    return first_skill_family(events) or f"agent:{agent_id}"
+
+
+def first_skill_family(events: Iterable[Mapping[str, Any]]) -> str | None:
+    """按事件顺序取首个成功执行的 skill key。续跑时还没有成功调用就不能确定终态族。
 
     `TOOL_CALL` 事件本身不带参数（只有 tool_call_id/status），skill_key 从同一 Run 的
     `ASSISTANT_TURN.tool_calls[].arguments` 关联；失败调用不参与族判定。
@@ -51,8 +65,8 @@ def derive_task_family(events: Iterable[Mapping[str, Any]], *, agent_id: str) ->
                 continue
             key = skill_key_for_call(call.get("name"), call.get("arguments"))
             if key is not None:
-                return f"skill:{key}"
-    return f"agent:{agent_id}"
+                return skill_family(key)
+    return None
 
 
 async def read_run_task_family(session: AsyncSession, run: RunRecord) -> str:

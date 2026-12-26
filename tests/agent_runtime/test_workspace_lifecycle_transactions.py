@@ -14,9 +14,11 @@ from muad_agent_core.sandbox import (
     WorkspaceUsage,
 )
 from muad_agent_core.sandbox.workspace import WorkspaceLayout, WorkspaceStore
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.workspace import Workspace, WorkspaceLease
 from muad_agent_runtime.infrastructure.workspace_store import SqlWorkspaceMetadataStore
+
+from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -107,6 +109,33 @@ async def test_acquire_quota_and_finish_usage_release_are_single_short_transacti
     workspace = await _workspace(factory, tenant, lease2.workspace_id)
     assert workspace.size_bytes == 3 and workspace.file_count == 1
     assert (await _lease(factory, lease2.id)).is_deleted is True
+
+
+async def test_acquire_and_renew_reuse_locked_usage_and_return_the_persisted_lease(tmp_path: Path) -> None:
+    store, metadata, factory, _ = _store(tmp_path, quota_bytes=10)
+    tenant, user, agent = _ids()
+    with _capture_sql(get_engine()) as statements:
+        first = await metadata.acquire(
+            tenant_id=tenant, user_id=user, agent_id=agent, execution_id="renew",
+            run_id="initial", task_id="", lease_sec=30,
+        )
+    assert len(statements) == 4
+    usage = WorkspaceUsage(size_bytes=8, file_count=2)
+    await metadata.record_usage(first.workspace_id, usage)
+    with _capture_sql(get_engine()) as statements:
+        renewed = await store.acquire(
+            tenant_id=tenant, user_id=user, agent_id=agent, execution_id="renew",
+            run_id="next", task_id="task", lease_sec=90,
+        )
+    assert len(statements) == 5
+    assert any("FOR UPDATE" in sql for sql in statements)
+    assert renewed.quota_warning is not None
+    assert renewed.quota_warning.workspace == renewed.quota_warning.user == usage
+    assert renewed.id == first.id
+    lease = await _lease(factory, first.id)
+    assert (lease.run_id, lease.task_id) == ("next", "task")
+    assert renewed.lease_until == lease.lease_until > first.lease_until
+    await store.release(renewed)
 
 
 async def test_quota_rejection_rolls_back_lease_upsert(tmp_path: Path) -> None:
