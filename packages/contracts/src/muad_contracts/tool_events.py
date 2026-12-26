@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 TOOL_EVENT_SCHEMA_VERSION = 2
 
@@ -142,6 +142,33 @@ class ToolCompletedEvent(_ToolEventModel):
     read_scope: str | None = None
 
 
+def is_inline_tool_result(payload: dict[str, JsonValue]) -> bool:
+    artifacts = payload.get("artifacts", [])
+    return (
+        payload.get("state") == "COMPLETED"
+        and isinstance(payload.get("tool_call_id"), str)
+        and isinstance(payload.get("tool_name"), str)
+        and "artifact_id" not in payload
+        and isinstance(artifacts, list)
+        and all(isinstance(item, dict) and item.get("role") != "RESULT" for item in artifacts)
+    )
+
+
+def restore_tool_content(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Restore only explicitly shared text. A preview on its own can be partial or redacted."""
+    if (
+        payload.get("content_is_preview") is not True
+        or not is_inline_tool_result(payload)
+        or "content" in payload
+        or not isinstance(payload.get("preview"), str)
+    ):
+        return payload
+    result = payload.copy()
+    del result["content_is_preview"]
+    result["content"] = payload["preview"]
+    return result
+
+
 __all__ = [
     "TOOL_EVENT_SCHEMA_VERSION",
     "AssistantToolCallEvent",
@@ -154,4 +181,6 @@ __all__ = [
     "ToolEventRegistrationFailure",
     "ToolEventFollowUp",
     "ToolEventOutcome",
+    "is_inline_tool_result",
+    "restore_tool_content",
 ]

@@ -40,6 +40,7 @@ from muad_agent_runtime.application.message_delivery import (
     MESSAGE_PENDING,
     MESSAGE_UNKNOWN,
     MessageDeliveryPayload,
+    MessageDeliveryReceipt,
     MessageDeliveryService,
     TenantMessageDelivery,
     delivery_target_key,
@@ -53,6 +54,7 @@ from muad_agent_runtime.application.message_delivery_pump import (
     MessageDeliveryPump,
     MessageSendOutcome,
 )
+from muad_agent_runtime.application.message_delivery_wake import message_delivery_wake_hub
 from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.gateway_delivery_client import GatewayDeliveryClient
@@ -76,6 +78,8 @@ from muad_contracts import (
 )
 from muad_message_delivery import run_terminal_key, run_waiting_delivery_key
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -401,36 +405,39 @@ async def _seed_run(
 async def test_enqueue_is_idempotent_for_the_same_message_and_target(
     delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
 ) -> None:
-    message_key = f"run:{uuid.uuid4()}:terminal"
-    first = await _enqueue(delivery_runtime, tenant, key=message_key)
-    async with delivery_runtime() as session, session.begin():
-        second = await enqueue_message_delivery(
-            session,
-            tenant_id=tenant.tenant_id,
-            owner_type="RUN",
-            owner_id=first.owner_id,
-            message_key=message_key,
-            kind="TERMINAL",
-            target_key=first.target_key,
-            route=_route(),
-            payload=MessageDeliveryPayload(text="正文", status="COMPLETED"),
-            agent_id=tenant.agent_id,
-            platform_user_id=tenant.user_id,
+    owner_id = uuid.uuid4()
+    message_key = run_terminal_key(owner_id)
+    target_key = delivery_target_key(_route())
+    wake = message_delivery_wake_hub().register()
+
+    async def enqueue(session: AsyncSession, text: str) -> MessageDeliveryReceipt:
+        return await enqueue_message_delivery(
+            session, tenant_id=tenant.tenant_id, owner_type="RUN", owner_id=owner_id,
+            message_key=message_key, kind="TERMINAL", target_key=target_key, route=_route(),
+            payload=MessageDeliveryPayload(text=text, status="COMPLETED"),
+            agent_id=tenant.agent_id, platform_user_id=tenant.user_id,
         )
-    assert second.id == first.id and second.created is False
-    async with delivery_runtime() as session, session.begin():
+
+    async with delivery_runtime.begin() as session:
+        with _capture_sql(runtime_db.get_engine()) as sql:
+            first = await enqueue(session, "正文")
+        assert len(sql) == 1 and "INSERT INTO runtime.message_delivery" in sql[0]
+        assert first.created and first.status == MESSAGE_PENDING and not wake.is_set()
+        assert (first.message_key, first.target_key) == (message_key, target_key)
+    assert wake.is_set()
+    wake.clear()
+    async with delivery_runtime.begin() as session:
+        await session.execute(
+            sa.update(MessageDelivery).where(MessageDelivery.id == first.id).values(status=MESSAGE_DELIVERED)
+        )
+        with _capture_sql(runtime_db.get_engine()) as sql:
+            second = await enqueue(session, "正文")
+        assert len(sql) == 2 and "FROM runtime.message_delivery" in sql[1]
+        assert second.id == first.id and not second.created and second.status == MESSAGE_DELIVERED
+    assert not wake.is_set()
+    async with delivery_runtime.begin() as session:
         with pytest.raises(AppError) as conflict:
-            await enqueue_message_delivery(
-                session,
-                tenant_id=tenant.tenant_id,
-                owner_type="RUN",
-                owner_id=first.owner_id,
-                message_key=message_key,
-                kind="TERMINAL",
-                target_key=first.target_key,
-                route=_route(),
-                payload=MessageDeliveryPayload(text="另一份正文", status="COMPLETED"),
-            )
+            await enqueue(session, "另一份正文")
     assert conflict.value.code == ErrorCode.COMMON_CONFLICT
     async with delivery_runtime() as session:
         count = await session.scalar(
@@ -442,7 +449,6 @@ async def test_enqueue_is_idempotent_for_the_same_message_and_target(
             )
         )
     assert count == 1
-    assert delivery_target_key(_route()) == first.target_key
 
 
 # --------------------------------------------------------------------------------------
@@ -904,6 +910,54 @@ async def test_run_terminal_push_is_written_to_message_delivery_not_channel_push
     assert count == 1
 
 
+async def test_terminal_push_reads_only_latest_visible_attachments_in_one_statement(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
+) -> None:
+    seed = await _seed_run(delivery_runtime, tenant, attachments=(_attachment("old.txt"),))
+    current = _attachment("current.txt").model_dump(mode="json")
+    async with delivery_runtime.begin() as session:
+        for seq, run_id, deleted, item in (
+            (1001, seed.run.id, False, current),
+            (1002, seed.run.id, True, _attachment("deleted.txt").model_dump(mode="json")),
+            (1003, uuid.uuid4(), False, _attachment("other.txt").model_dump(mode="json")),
+        ):
+            session.add(CanonicalEvent(
+                tenant_id=tenant.tenant_id, conversation_id=seed.conversation_id, run_id=run_id,
+                seq=seq, event_type="ASSISTANT_MESSAGE", is_deleted=deleted,
+                payload_json={"text": "其他正文", "attachments": [{}, item]},
+            ))
+        await session.flush()
+        with _capture_sql(runtime_db.get_engine()) as sql:
+            await write_run_notification(
+                session, run=seed.run, kind=KIND_RUN_COMPLETED,
+                delivery_key=run_terminal_key(seed.run.id), event_id=seed.terminal_event_id,
+            )
+        assert len([s for s in sql if "FROM runtime.canonical_event" in s]) == 1
+        payload = await session.scalar(sa.select(MessageDelivery.payload_json).where(
+            MessageDelivery.tenant_id == tenant.tenant_id, MessageDelivery.owner_id == seed.run.id,
+        ))
+        assert payload is not None and payload["text"] == FINAL_TEXT
+        assert payload["attachments"] == [current]
+
+
+async def test_waiting_question_rejects_a_different_run_event(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
+) -> None:
+    seed = await _seed_run(delivery_runtime, tenant)
+    other = await _seed_run(delivery_runtime, tenant)
+    async with delivery_runtime.begin() as session:
+        with pytest.raises(AppError) as failed:
+            await write_run_notification(
+                session, run=seed.run, kind=KIND_RUN_WAITING_INPUT,
+                delivery_key=run_waiting_delivery_key(seed.run.id, seed.interrupt_id),
+                event_id=other.terminal_event_id,
+            )
+        assert failed.value.code == ErrorCode.COMMON_INTERNAL_ERROR
+        assert await session.scalar(sa.select(MessageDelivery.id).where(
+            MessageDelivery.tenant_id == tenant.tenant_id, MessageDelivery.owner_id == seed.run.id,
+        )) is None
+
+
 async def test_waiting_question_on_deleted_conversation_does_not_raise(
     delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
 ) -> None:
@@ -929,16 +983,18 @@ async def test_waiting_question_on_deleted_conversation_does_not_raise(
 async def test_run_waiting_push_is_human_question_with_stable_key(
     delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
 ) -> None:
-    seed = await _seed_run(delivery_runtime, tenant)
+    seed = await _seed_run(delivery_runtime, tenant, attachments=(_attachment(),))
     async with delivery_runtime() as session, session.begin():
-        await write_run_notification(
-            session,
-            run=seed.run,
-            kind=KIND_RUN_WAITING_INPUT,
-            delivery_key=run_waiting_delivery_key(seed.run.id, seed.interrupt_id),
-            event_id=seed.terminal_event_id,
-            push_messages=True,
-        )
+        with _capture_sql(runtime_db.get_engine()) as sql:
+            await write_run_notification(
+                session,
+                run=seed.run,
+                kind=KIND_RUN_WAITING_INPUT,
+                delivery_key=run_waiting_delivery_key(seed.run.id, seed.interrupt_id),
+                event_id=seed.terminal_event_id,
+                push_messages=True,
+            )
+        assert sum(s.count("FROM runtime.canonical_event") for s in sql) == 1
         row = await session.scalar(
             sa.select(MessageDelivery).where(
                 MessageDelivery.tenant_id == tenant.tenant_id,
@@ -949,6 +1005,8 @@ async def test_run_waiting_push_is_human_question_with_stable_key(
     assert row is not None
     assert row.message_key == f"run:{seed.run.id}:message:{seed.interrupt_id}"
     assert row.status == MESSAGE_PENDING
+    assert row.payload_json["attachments"] == []
+    assert row.payload_json["interrupt_id"] == str(seed.interrupt_id)
 
 
 async def test_human_question_finishes_the_original_reply_stream() -> None:

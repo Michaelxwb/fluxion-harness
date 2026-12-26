@@ -71,11 +71,7 @@ class SqlWorkspaceMetadataStore:
         tenant_id: str,
         user_id: str,
         agent_id: str,
-        execution_id: str,
-        run_id: str,
-        task_id: str,
-        lease_sec: float,
-    ) -> WorkspaceLeaseRecord:
+    ) -> Workspace:
         user_uuid = _uuid(user_id, "user_id")
         agent_uuid = _uuid(agent_id, "agent_id")
         await session.execute(
@@ -102,10 +98,22 @@ class SqlWorkspaceMetadataStore:
             raise WorkspaceDeleting(f"workspace is not active: {workspace.state}")
         workspace.last_access_time = sa.func.now()
         workspace.update_time = sa.func.now()
-        await session.execute(
+        return workspace
+
+    @staticmethod
+    async def _upsert_lease(
+        session: AsyncSession,
+        *,
+        workspace_id: uuid.UUID,
+        execution_id: str,
+        run_id: str,
+        task_id: str,
+        lease_sec: float,
+    ) -> WorkspaceLeaseRecord:
+        result = await session.execute(
             pg_insert(WorkspaceLease)
             .values(
-                workspace_id=workspace.id,
+                workspace_id=workspace_id,
                 run_id=run_id,
                 task_id=task_id,
                 execution_id=execution_id,
@@ -121,20 +129,15 @@ class SqlWorkspaceMetadataStore:
                     "update_time": sa.func.now(),
                 },
             )
+            .returning(WorkspaceLease.id, WorkspaceLease.lease_until)
         )
-        lease = await session.scalar(
-            sa.select(WorkspaceLease).where(
-                WorkspaceLease.workspace_id == workspace.id,
-                WorkspaceLease.execution_id == execution_id,
-                WorkspaceLease.is_deleted.is_(False),
-            )
-        )
+        lease = result.one_or_none()
         if lease is None:
             raise WorkspaceUnavailable("workspace lease is unavailable after upsert")
         return WorkspaceLeaseRecord(
             id=lease.id,
-            workspace_id=workspace.id,
-            execution_id=lease.execution_id,
+            workspace_id=workspace_id,
+            execution_id=execution_id,
             lease_until=lease.lease_until,
         )
 
@@ -149,22 +152,18 @@ class SqlWorkspaceMetadataStore:
         task_id: str,
         lease_sec: float,
     ) -> WorkspaceLeaseRecord:
-        self._validate_acquire(
-            tenant_id=tenant_id, execution_id=execution_id, lease_sec=lease_sec
+        record, _ = await self.acquire_with_quota(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            execution_id=execution_id,
+            run_id=run_id,
+            task_id=task_id,
+            lease_sec=lease_sec,
+            quota=None,
+            quota_exempt=False,
         )
-        factory = self._session_factory_provider()
-        async with factory() as session:
-            async with session.begin():
-                return await self._acquire_in_session(
-                    session,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    execution_id=execution_id,
-                    run_id=run_id,
-                    task_id=task_id,
-                    lease_sec=lease_sec,
-                )
+        return record
 
     async def acquire_with_quota(
         self,
@@ -182,26 +181,25 @@ class SqlWorkspaceMetadataStore:
         self._validate_acquire(
             tenant_id=tenant_id, execution_id=execution_id, lease_sec=lease_sec
         )
-        user_uuid = _uuid(user_id, "user_id")
         factory = self._session_factory_provider()
-        async with factory() as session:
-            async with session.begin():
-                record = await self._acquire_in_session(
-                    session,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    execution_id=execution_id,
-                    run_id=run_id,
-                    task_id=task_id,
-                    lease_sec=lease_sec,
-                )
-                if quota is None or quota_exempt:
-                    return record, None
-                workspace_usage = await self._workspace_usage_query(session, record.workspace_id)
-                user_usage = await self._user_usage_query(session, tenant_id, user_uuid)
-                quota.ensure_allowed(workspace_usage, user_usage)
-                return record, quota.warning(workspace_usage, user_usage)
+        async with factory.begin() as session:
+            workspace = await self._acquire_in_session(
+                session, tenant_id=tenant_id, user_id=user_id, agent_id=agent_id
+            )
+            record = await self._upsert_lease(
+                session,
+                workspace_id=workspace.id,
+                execution_id=execution_id,
+                run_id=run_id,
+                task_id=task_id,
+                lease_sec=lease_sec,
+            )
+            if quota is None or quota_exempt:
+                return record, None
+            workspace_usage = WorkspaceUsage(size_bytes=workspace.size_bytes, file_count=workspace.file_count)
+            user_usage = await self._user_usage_query(session, tenant_id, workspace.user_id)
+            quota.ensure_allowed(workspace_usage, user_usage)
+            return record, quota.warning(workspace_usage, user_usage)
 
     async def _workspace_usage_query(
         self, session: AsyncSession, workspace_id: uuid.UUID

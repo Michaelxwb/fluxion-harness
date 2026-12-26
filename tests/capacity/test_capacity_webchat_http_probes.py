@@ -18,6 +18,7 @@ import asyncio
 import importlib
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -41,6 +42,7 @@ from muad_agent_core.model import (
     OpenAICompatibleProvider,
 )
 
+from scripts.capacity import long_io_skill_profile
 from tests.acceptance.capacity.probes import (
     FaultProxy,
     FaultProxyMode,
@@ -173,6 +175,20 @@ def _payloads_of(lines: list[str]) -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------------------
 # 模型 HTTP 探针：延迟 / 增量 / usage / 429 / 5xx / 断流 / 应答丢失 / Key 计数
 # --------------------------------------------------------------------------------------
+
+
+def test_model_and_skill_probes_set_backlog_before_listening(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile, _ = long_io_skill_profile.load_profile(long_io_skill_profile.DEFAULT_PROFILE_PATH)
+    backlogs: list[int] = []
+    listen = socket.socket.listen
+
+    def record_listen(sock: socket.socket, backlog: int) -> None:
+        listen(sock, backlog)
+        backlogs.append(backlog)
+
+    monkeypatch.setattr(socket.socket, "listen", record_listen)
+    with ModelProbeServer(), long_io_skill_profile._DataServer(("127.0.0.1", 0), profile):
+        assert backlogs == [512, 512]
 
 
 async def test_b306_model_probe_streams_deltas_usage_and_records_real_calls() -> None:

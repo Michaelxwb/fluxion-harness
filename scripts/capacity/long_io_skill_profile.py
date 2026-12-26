@@ -265,6 +265,7 @@ def build_skill_script() -> str:
 class _DataServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 512
 
     def __init__(self, address: tuple[str, int], profile: LongIoProfile) -> None:
         super().__init__(address, _DataHandler)
@@ -1036,12 +1037,30 @@ def _tool_metrics(
     }
 
 
+def _event_batch_metrics(delta_samples: Sequence[Sample]) -> dict[str, Any]:
+    phases = (
+        "enqueue", "queue", "wait", "flush", "lock", "conversation_lock", "run_lock",
+        "continuation_lock", "clock", "seq", "insert", "commit", "wake",
+    )
+    return {
+        "groups": _counter_groups(delta_samples, "event_batch_wait_seconds_count", ("status",)),
+        "events": _counter_sum(delta_samples, "event_batch_events_total"),
+        "flushes": _counter_sum(delta_samples, "event_batch_flushes_total"),
+        **{
+            f"{phase}_ms": _histogram_summaries(delta_samples, f"event_batch_{phase}_seconds")
+            for phase in phases
+        },
+    }
+
+
 def _runtime_metrics(
     delta_samples: Sequence[Sample], after_metrics: Mapping[str, Sequence[Sample]],
     elapsed: float, commands: int, processes: dict[str, Any], results: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     admissions = _counter_groups(delta_samples, "run_admission_total", ("status",))
     commits_count = _counter_sum(delta_samples, "db_commit_seconds_count")
+    checkouts = _counter_groups(delta_samples, "db_pool_checkout_total", ("status",))
+    returns = _counter_sum(delta_samples, "db_connection_hold_seconds_count")
     return {
         "admission_total": admissions,
         "queue_timeout_total": _counter_sum(delta_samples, "run_queue_timeout_total"),
@@ -1053,12 +1072,18 @@ def _runtime_metrics(
         "queue_depth_max": _gauge_max(after_metrics, "runtime_queue_depth"),
         "oldest_queue_age_sec_max": _gauge_max(after_metrics, "runtime_oldest_queue_age_seconds"),
         "db_pool": {
+            "checkouts": checkouts,
+            "returns": returns,
+            # A connection can cross either edge of the measurement window.
+            "checked_out_delta": checkouts.get("status=ok", 0) - returns,
             "checkout_ms": _histogram_summaries(delta_samples, "db_pool_checkout_seconds"),
+            "hold_ms": _histogram_summaries(delta_samples, "db_connection_hold_seconds"),
             "commit_ms": _histogram_summaries(delta_samples, "db_commit_seconds"),
             "commits_per_sec": round(commits_count / elapsed, 3) if elapsed > 0 else 0.0,
             "size_max": _gauge_max(after_metrics, "db_pool_size"),
             "checked_out_max": _gauge_max(after_metrics, "db_pool_checked_out"),
         },
+        "event_batch": _event_batch_metrics(delta_samples),
         "redis": {
             "commands": commands,
             "commands_per_sec": round(commands / elapsed, 3) if elapsed > 0 else 0.0,
@@ -1368,6 +1393,7 @@ def report_schema_errors(report: Mapping[str, Any]) -> list[str]:
                 "admission_total",
                 "first_delta_ms",
                 "db_pool",
+                "event_batch",
                 "redis",
                 "event_loop_lag_ms",
                 "processes",
@@ -1375,6 +1401,41 @@ def report_schema_errors(report: Mapping[str, Any]) -> list[str]:
                 if key not in runtime:
                     errors.append(f"step[{index}].runtime missing {key}")
     return errors
+
+
+def _timing_rows(steps: Sequence[Mapping[str, Any]]) -> list[str]:
+    rows = [
+        "", "## Database connections and event groups", "",
+        "A connection held across a measurement boundary can leave a nonzero net change.", "",
+        "| N | acquired | timeout | cancelled | failed | returned | net change |",
+        "|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for step in steps:
+        pool = step["runtime"]["db_pool"]
+        checkouts = pool.get("checkouts", {})
+        rows.append(
+            f"| {step['n']} | {checkouts.get('status=ok', 0):g} | {checkouts.get('status=timeout', 0):g} "
+            f"| {checkouts.get('status=cancelled', 0):g} | {checkouts.get('status=failed', 0):g} "
+            f"| {pool.get('returns', 0):g} | {pool.get('checked_out_delta', 0):g} |"
+        )
+    rows.extend([
+        "",
+        "Group wait includes enqueue and queue time. Flush and commit are per batch. "
+        "Wake counts post-commit callbacks.", "",
+        "| N | scope | phase | outcome | samples | mean ms | p95 ms |",
+        "|---:|---|---|---|---:|---:|---:|",
+    ])
+    for step in steps:
+        for scope in ("db_pool", "event_batch"):
+            for phase, dimensions in step["runtime"][scope].items():
+                if not phase.endswith("_ms"):
+                    continue
+                for outcome, sample in dimensions.items():
+                    rows.append(
+                        f"| {step['n']} | {scope} | {phase.removesuffix('_ms')} | {outcome} "
+                        f"| {sample['count']} | {sample['mean_ms']} | {sample['p95_ms']} |"
+                    )
+    return rows
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
@@ -1402,6 +1463,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"| {processes.get('cpu_percent_max', 0)} "
             f"| {round(processes.get('rss_bytes_max', 0) / 1048576, 1)} |"
         )
+    lines.extend(_timing_rows(report["steps"]))
     lines.extend(
         [
             "",

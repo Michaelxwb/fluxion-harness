@@ -1,33 +1,531 @@
 """B-04/B-05: real PostgreSQL generations, checkpoints and execution guards."""
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.runner import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunStatus
 from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole
 from muad_agent_core.tools import ToolCall, ToolRegistry, ToolResult
+from muad_agent_runtime.application.async_tools.continuation_pump import ContinuationPump
 from muad_agent_runtime.application.async_tools.continuation_service import (
+    CANDIDATE_PAGE_SIZE,
     ExecutionLeaseLost,
+    LaunchCandidate,
     checkpoint_execution,
+    claim_candidate,
     claim_continuation,
+    continuation_candidates,
     renew_execution,
     try_wait,
 )
 from muad_agent_runtime.application.async_tools.materialization import materialize_results
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.execution_checkpoint import checkpoint_of
+from muad_agent_runtime.application.runtime_wakeup import RuntimeWakeupHint
 from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation
-from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
-from muad_contracts import RunStatus
+from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
+    Conversation,
+    RunRecord,
+    RunSubmission,
+    RuntimeSnapshot,
+)
+from muad_contracts import OperationWatermark, RunStatus
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from tests.async_tool_continuations import operation, receipt, running_source
 
 
+async def _ready_waiter(engine: AsyncEngine) -> RunRecord:
+    factory, context, skill, run, identity = await running_source(engine)
+    op = await operation(factory, context, skill)
+    assert await try_wait(factory, identity, RunnerCheckpoint()) == WaitDecision.WAIT
+    await receipt(factory, run, op, {"ready": True})
+    return run
+
+
+async def _queued_runs(engine: AsyncEngine, count: int) -> list[UUID]:
+    factory, _, _, source, _ = await running_source(engine)
+    ids = sorted(uuid4() for _ in range(count))
+    conversations = {key: uuid4() for key in ids}
+    timestamp = datetime.now(UTC)
+    async with factory.begin() as session:
+        await session.execute(sa.insert(Conversation), [
+            dict(id=value, tenant_id=source.tenant_id, user_id=source.user_id, agent_id=source.agent_id)
+            for value in conversations.values()
+        ])
+        await session.execute(sa.insert(RunRecord), [
+            dict(id=key, conversation_id=conversations[key], tenant_id=source.tenant_id,
+                 user_id=source.user_id, agent_id=source.agent_id, snapshot_id=source.snapshot_id,
+                 trace_id=source.trace_id, status=RunStatus.CREATED, input_text="queued",
+                 update_time=timestamp, start_time=timestamp)
+            for key in ids
+        ])
+        await session.execute(sa.insert(RunSubmission), [
+            dict(tenant_id=source.tenant_id, run_id=key, conversation_id=conversations[key],
+                 idempotency_key=str(key), endpoint="create-run",
+                 request_fingerprint="sha256:" + "e" * 64, actor_user_id=source.user_id)
+            for key in ids
+        ])
+    return ids
+
+
+@contextmanager
+def _watch_claim_sql(engine: AsyncEngine, waiting: asyncio.Event) -> Iterator[list[str]]:
+    statements: list[str] = []
+
+    def capture(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        statements.append(sql)
+        if "FROM runtime.run_record" in sql and "input_text" in sql and "FOR UPDATE" in sql:
+            waiting.set()
+
+    sa.event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        yield statements
+    finally:
+        sa.event.remove(engine.sync_engine, "before_cursor_execute", capture)
+
+
+async def _hold_run(_run: RunRecord) -> None:
+    await asyncio.Event().wait()
+
+
+async def test_scan_and_claim_share_checkout_and_lock_only_checkpoint_fields(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ready = await _ready_waiter(async_tool_database)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="local", lease_sec=30)
+    checkouts = 0
+
+    def count(*_args: object) -> None:
+        nonlocal checkouts
+        checkouts += 1
+
+    sa.event.listen(async_tool_database.sync_engine, "checkout", count)
+    try:
+        with _watch_claim_sql(async_tool_database, asyncio.Event()) as statements:
+            assert await pump.run_once() == 1
+        assert supervisor.active_runs() == {ready.id}
+        assert checkouts == 1
+        locks = [q for q in statements if "FOR UPDATE" in q]
+        assert len(locks) == 2
+        assert "FOR UPDATE OF conversation SKIP LOCKED" in locks[0]
+        assert "FOR UPDATE OF run_record" in locks[0]
+        assert locks[0].count("FROM runtime.run_record") == 1
+        assert "JOIN runtime.run_record" not in locks[0]
+        assert "wait_generation" in locks[1] and "runner_state_json" not in locks[1]
+        assert "consumed_event_seq" in locks[1] and "context_upto_seq" in locks[1]
+        checks = statements[statements.index(locks[1]) + 1:]
+        recheck = next(q for q in checks if "statement_timestamp()" in q)
+        assert "runtime.runtime_snapshot" in recheck and "runtime.tool_operation" in recheck
+        assert "runtime.run_record" not in recheck
+        assert "runtime.run_continuation.is_deleted = false" in locks[1]
+        assert "runtime.run_continuation" not in recheck and "runtime.run_submission" not in recheck
+        scan = next(q for q in statements if "ORDER BY runtime.run_record.update_time" in q)
+        for table in ("tool_operation", "tool_result_inbox", "canonical_event"):
+            for column, outer in (("run_id", "id"), ("tenant_id", "tenant_id")):
+                predicate = f"runtime.{table}.{column} = "
+                correlated = predicate + f"runtime.run_record.{outer}"
+                assert correlated in scan and correlated not in recheck
+                assert predicate + "$" in recheck
+    finally:
+        sa.event.remove(async_tool_database.sync_engine, "checkout", count)
+        await supervisor.close()
+
+
+async def test_pump_skips_stolen_page_with_bounded_queries_and_claims_next_tied_run(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ids = await _queued_runs(async_tool_database, CANDIDATE_PAGE_SIZE + 1)
+    supervisor = ExecutionSupervisor(max_concurrency=2)
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="batch", lease_sec=30)
+    waiting = asyncio.Event()
+    try:
+        with _watch_claim_sql(async_tool_database, waiting) as statements:
+            async with factory.begin() as peer:
+                await peer.execute(select(RunRecord.id).where(RunRecord.id == ids[0]).with_for_update())
+                task = asyncio.create_task(pump.run_once())
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                await peer.execute(sa.update(RunRecord).where(RunRecord.id.in_(ids[1:-1])).values(
+                    status=RunStatus.RUNNING, lease_owner="peer", execution_epoch=1,
+                    lease_until=datetime.now(UTC) + timedelta(minutes=1),
+                ))
+            assert await asyncio.wait_for(task, timeout=5) == 2
+        assert supervisor.active_runs() == {ids[0], ids[-1]}
+        scans = [q for q in statements if "ORDER BY runtime.run_record.update_time" in q
+                 and "FOR UPDATE" not in q]
+        assert len(scans) == 2
+        assert "(runtime.run_record.update_time, runtime.run_record.id) >" in scans[1]
+        assert sum("SKIP LOCKED" in q for q in statements) <= 4
+        # 两个首次领取的 Run 都无需单独锁检查点，仍要在锁后复核当前提交。
+        assert not any("FROM runtime.run_continuation" in q and "FOR UPDATE" in q
+                       and "SKIP LOCKED" not in q for q in statements)
+        assert sum("statement_timestamp()" in q and "runtime.run_submission" in q
+                   for q in statements) == 2
+    finally:
+        await supervisor.close()
+
+
+async def test_locked_pages_advance_without_wake_then_sleep_and_revisit_head(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ids = await _queued_runs(async_tool_database, 2 * CANDIDATE_PAGE_SIZE + 1)
+    supervisor = ExecutionSupervisor(max_concurrency=2)
+    sleeping = asyncio.Event()
+
+    class ObservedHint(RuntimeWakeupHint):
+        async def wait(self, timeout: float, *, topic: str) -> None:
+            sleeping.set()
+            await super().wait(timeout, topic=topic)
+
+    hint = ObservedHint()
+    pump = ContinuationPump(
+        factory, supervisor, _hold_run, instance_id="batch", lease_sec=30, poll_sec=60, wakeup=hint,
+    )
+    async with factory.begin() as peer:
+        await peer.execute(select(Conversation.id).where(Conversation.id.in_(
+            select(RunRecord.conversation_id).where(RunRecord.id.in_(ids[:-1])),
+        )).with_for_update())
+        with _watch_claim_sql(async_tool_database, asyncio.Event()) as statements:
+            task = asyncio.create_task(pump.run_forever())
+            try:
+                await asyncio.wait_for(sleeping.wait(), timeout=5)
+                assert supervisor.active_runs() == {ids[-1]}
+                assert sum("SKIP LOCKED" in q for q in statements) <= 5
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    try:
+        assert await pump.run_once() == 1
+        assert supervisor.active_runs() == {ids[0], ids[-1]}
+    finally:
+        await supervisor.close()
+        await hint.aclose()
+
+
+@pytest.mark.parametrize("invalidate", ["snapshot", "submission"])
+async def test_claim_rechecks_snapshot_and_open_submission_after_waiting_for_run_lock(
+    async_tool_database: AsyncEngine, invalidate: str,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    [run_id] = await _queued_runs(async_tool_database, 1)
+    waiting = asyncio.Event()
+    async with factory.begin() as peer:
+        row = await peer.get(RunRecord, run_id, with_for_update=True)
+        assert row is not None
+        with _watch_claim_sql(async_tool_database, waiting):
+            task = asyncio.create_task(
+                claim_continuation(factory, instance_id="local", lease_sec=30, run_id=run_id),
+            )
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            if invalidate == "snapshot":
+                await peer.execute(sa.update(RuntimeSnapshot).where(
+                    RuntimeSnapshot.id == row.snapshot_id,
+                ).values(is_deleted=True))
+            else:
+                await peer.execute(sa.update(RunSubmission).where(
+                    RunSubmission.run_id == run_id,
+                ).values(status="CLOSED"))
+    assert await asyncio.wait_for(task, timeout=5) is None
+    async with factory() as session:
+        saved = await session.get(RunRecord, run_id)
+        assert saved is not None and saved.execution_epoch == 0 and saved.status == RunStatus.CREATED
+        assert await session.scalar(select(CanonicalEvent.id).where(CanonicalEvent.run_id == run_id)) is None
+
+
+@pytest.mark.parametrize(("epoch", "generation"), [(0, None), (0, 0), (1, None)])
+async def test_local_launch_skips_checkpoint_only_on_first_claim_without_generation(
+    async_tool_database: AsyncEngine, epoch: int, generation: int | None,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    [run_id] = await _queued_runs(async_tool_database, 1)
+    async with factory.begin() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None and run.snapshot_id is not None
+        submission = await session.scalar(select(RunSubmission.id).where(RunSubmission.run_id == run_id))
+        assert submission is not None
+        run.execution_epoch = epoch
+        if epoch:
+            session.add(RunContinuation(
+                tenant_id=run.tenant_id, run_id=run_id, snapshot_id=run.snapshot_id,
+                context_upto_seq=0, runner_state_json={}, ready=True,
+            ))
+        candidate = LaunchCandidate.of(run, submission)
+    with _watch_claim_sql(async_tool_database, asyncio.Event()) as statements:
+        claimed = await claim_candidate(factory, candidate, "local", 30, generation=generation)
+    reads = [q for q in statements if "FROM runtime.run_continuation" in q]
+    if epoch or generation is not None:
+        assert len(reads) == 1 and "FOR UPDATE" in reads[0]
+    else:
+        assert not reads
+    if generation is not None:
+        assert claimed is None  # 首次领取没有可匹配的等待代次，零也必须复核。
+        return
+    assert claimed is not None and claimed.execution_epoch == epoch + 1
+    recheck = next(q for q in statements if "statement_timestamp()" in q)
+    assert "runtime.runtime_snapshot" in recheck and "runtime.run_submission" in recheck
+    assert "runtime.run_record" not in recheck
+    if epoch:
+        async with factory() as session:
+            assert await session.scalar(select(RunContinuation.ready).where(
+                RunContinuation.run_id == run_id,
+            )) is False
+
+
+@pytest.mark.parametrize("changed", ["epoch", "submission"])
+async def test_local_launch_rechecks_its_own_submission_and_epoch_under_lock(
+    async_tool_database: AsyncEngine, changed: str,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    [run_id] = await _queued_runs(async_tool_database, 1)
+    waiting = asyncio.Event()
+    async with factory.begin() as setup:
+        run = await setup.get(RunRecord, run_id)
+        assert run is not None
+        # 预先写入替代行，避免持有 Run 锁时反向请求会话外键锁。
+        replacement = RunSubmission(
+            id=uuid4(), tenant_id=run.tenant_id, run_id=run_id, conversation_id=run.conversation_id,
+            idempotency_key=str(uuid4()), endpoint="resume", request_fingerprint="new",
+            actor_user_id=run.user_id, status="CLOSED",
+        )
+        setup.add(replacement)
+    async with factory.begin() as peer:
+        run = await peer.get(RunRecord, run_id, with_for_update=True)
+        assert run is not None
+        submission = await peer.scalar(select(RunSubmission).where(
+            RunSubmission.tenant_id == run.tenant_id, RunSubmission.run_id == run_id,
+            RunSubmission.status == "OPEN",
+        ))
+        assert submission is not None
+        peer.add(replacement)
+        original = LaunchCandidate.of(run, submission.id)
+        with _watch_claim_sql(async_tool_database, waiting) as statements:
+            task = asyncio.create_task(claim_candidate(factory, original, "local", 30))
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            if changed == "epoch":
+                run.execution_epoch += 1
+            else:
+                submission.status, replacement.status = "CLOSED", "OPEN"
+                submission = replacement
+            current = LaunchCandidate.of(run, submission.id)
+    assert await asyncio.wait_for(task, timeout=5) is None
+    assert not any("ORDER BY runtime.run_record.update_time" in query for query in statements)
+    claimed = await claim_candidate(factory, current, "current", 30)
+    assert claimed is not None and claimed.execution_epoch == current.execution_epoch + 1
+    assert claimed.lease_owner == "current"
+
+
+async def test_local_launch_never_consumes_ready_tool_wait(async_tool_database: AsyncEngine) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ready = await _ready_waiter(async_tool_database)
+    async with factory.begin() as session:
+        run = await session.get(RunRecord, ready.id)
+        assert run is not None and run.status == RunStatus.WAITING_TOOL
+        launch = LaunchCandidate.of(run, uuid4())
+        session.add(RunSubmission(
+            id=launch.submission_id, tenant_id=run.tenant_id, run_id=run.id,
+            conversation_id=run.conversation_id, idempotency_key=str(uuid4()), endpoint="create-run",
+            request_fingerprint="original", actor_user_id=run.user_id,
+        ))
+    assert await claim_candidate(factory, launch, "local", 30) is None
+    restored = await claim_continuation(factory, instance_id="pump", lease_sec=30, run_id=ready.id)
+    assert restored is not None and restored.execution_epoch == launch.execution_epoch + 1
+
+
+async def test_pump_keeps_wake_during_scan_and_rechecks_after_full_slot(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    for _ in range(2):
+        await _ready_waiter(async_tool_database)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    hint = RuntimeWakeupHint()
+    executed: set[object] = set()
+    scans = 0
+    rescanned = asyncio.Event()
+
+    def capture(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        nonlocal scans
+        if "ORDER BY runtime.run_record.update_time" in sql:
+            scans += 1
+            if scans == 3:
+                hint.wake_local("continuation")
+            if scans == 4:
+                rescanned.set()
+
+    async def execute(run: RunRecord) -> None:
+        executed.add(run.id)
+
+    pump = ContinuationPump(
+        factory, supervisor, execute, instance_id="wake", lease_sec=30, poll_sec=60, wakeup=hint,
+    )
+    sa.event.listen(async_tool_database.sync_engine, "before_cursor_execute", capture)
+    task = asyncio.create_task(pump.run_forever())
+    try:
+        await asyncio.wait_for(rescanned.wait(), timeout=5)
+        assert len(executed) == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        sa.event.remove(async_tool_database.sync_engine, "before_cursor_execute", capture)
+        await supervisor.close()
+        await hint.aclose()
+
+
+async def test_pump_waits_for_same_run_cleanup_with_free_slots(async_tool_database: AsyncEngine) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ready = await _ready_waiter(async_tool_database)
+    supervisor = ExecutionSupervisor(max_concurrency=3)
+    release, unrelated = asyncio.Event(), asyncio.Event()
+    sleeping, started = asyncio.Event(), asyncio.Event()
+
+    class ObservedHint(RuntimeWakeupHint):
+        async def wait(self, timeout: float, *, topic: str) -> None:
+            sleeping.set()
+            await super().wait(timeout, topic=topic)
+
+    async def execute(run: RunRecord) -> None:
+        assert run.id == ready.id and run.execution_epoch == 2
+        started.set()
+
+    hint = ObservedHint()
+    pump = ContinuationPump(
+        factory, supervisor, execute, instance_id="cleanup", lease_sec=30, poll_sec=60, wakeup=hint,
+    )
+    assert await supervisor.submit(ready.id, release.wait)
+    assert await supervisor.submit(uuid4(), unrelated.wait)
+    task = asyncio.create_task(pump.run_forever())
+    try:
+        await asyncio.wait_for(sleeping.wait(), timeout=5)
+        assert not started.is_set() and hint.generation("continuation") == 0
+        sleeping.clear()
+        unrelated.set()
+        hint.wake_local("continuation")
+        await asyncio.wait_for(sleeping.wait(), timeout=5)
+        assert not started.is_set() and hint.generation("continuation") == 1
+        release.set()
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert hint.generation("continuation") == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await supervisor.close()
+        await hint.aclose()
+
+
+async def test_pump_skips_full_page_of_locally_active_runs(async_tool_database: AsyncEngine) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ids = await _queued_runs(async_tool_database, CANDIDATE_PAGE_SIZE + 1)
+    supervisor = ExecutionSupervisor(max_concurrency=len(ids))
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="local", lease_sec=30)
+    hold = asyncio.Event()
+    try:
+        for run_id in ids[:-1]:
+            assert await supervisor.submit(run_id, hold.wait)
+        assert await pump.run_once() == 1
+        assert ids[-1] in supervisor.active_runs()
+    finally:
+        await supervisor.close()
+
+
+async def test_pump_scans_one_narrow_page_only_when_a_slot_is_free(async_tool_database: AsyncEngine) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    expected = {(await _ready_waiter(async_tool_database)).id for _ in range(3)}
+    supervisor = ExecutionSupervisor(max_concurrency=3)
+    scans: list[str] = []
+
+    def capture(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        if "ORDER BY runtime.run_record.update_time" in sql:
+            scans.append(sql)
+
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="batch", lease_sec=30)
+    sa.event.listen(async_tool_database.sync_engine, "before_cursor_execute", capture)
+    try:
+        assert await pump.run_once() == 3
+        assert supervisor.active_runs() == expected
+        assert await pump.run_once() == 0
+        assert len(scans) == 1
+        assert "input_text" not in scans[0] and "conversation_id" in scans[0]
+        assert "run_record.is_deleted = false" in scans[0]  # ix_run_record_claimable
+    finally:
+        sa.event.remove(async_tool_database.sync_engine, "before_cursor_execute", capture)
+        await supervisor.close()
+
+
+async def test_prefetched_candidates_recheck_owner_and_cancellation_under_lock(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    for _ in range(3):
+        await _ready_waiter(async_tool_database)
+    async with factory() as session:
+        stolen, cancelled, ready = await continuation_candidates(session, frozenset())
+    winner = await claim_continuation(factory, instance_id="peer", lease_sec=30, run_id=stolen.id)
+    assert winner is not None and winner.id == stolen.id
+    async with factory.begin() as session:
+        row = await session.get(RunRecord, cancelled.id)
+        assert row is not None
+        row.cancel_requested = True
+    assert await claim_candidate(factory, stolen, "local", 30) is None
+    assert await claim_candidate(factory, cancelled, "local", 30) is None
+    claimed = await claim_candidate(factory, ready, "local", 30)
+    assert claimed is not None and claimed.id == ready.id and claimed.execution_epoch == 2
+
+
+async def test_generation_filter_precedes_bounded_claim_attempts(async_tool_database: AsyncEngine) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    for _ in range(3):
+        await _ready_waiter(async_tool_database)
+    async with factory() as session:
+        first, second, tail = await continuation_candidates(session, frozenset())
+    async with factory.begin() as session:
+        await session.execute(sa.update(RunContinuation).where(
+            RunContinuation.run_id.in_((first.id, second.id)),
+        ).values(wait_generation=2))
+    assert await claim_candidate(factory, first, "local", 30, generation=1) is None
+    assert await claim_continuation(
+        factory, instance_id="local", lease_sec=30, run_id=first.id, wait_generation=1,
+    ) is None
+    claimed = await claim_continuation(factory, instance_id="local", lease_sec=30, wait_generation=1)
+    assert claimed is not None and claimed.id == tail.id
+
+
+@pytest.mark.parametrize("epoch", [0, 1])
+async def test_candidate_scan_only_enforces_queue_deadline_before_first_claim(
+    async_tool_database: AsyncEngine, epoch: int,
+) -> None:
+    factory, _, _, run, _ = await running_source(async_tool_database)
+    async with factory.begin() as session:
+        saved = await session.get(RunRecord, run.id)
+        assert saved is not None
+        saved.status, saved.execution_epoch = RunStatus.CREATED, epoch
+        saved.lease_owner = saved.lease_until = None
+        saved.queue_stage = "WAITING_RUNTIME"
+        saved.queued_at = datetime.now(UTC) - timedelta(minutes=2)
+        saved.queue_deadline_at = datetime.now(UTC) - timedelta(minutes=1)
+        session.add(RunSubmission(
+            tenant_id=run.tenant_id, run_id=run.id, conversation_id=run.conversation_id,
+            idempotency_key=str(uuid4()), endpoint="create-run",
+            request_fingerprint="sha256:" + "e" * 64, actor_user_id=run.user_id,
+        ))
+    async with factory() as session:
+        candidates = await continuation_candidates(session, frozenset())
+    assert [row.id for row in candidates] == ([run.id] if epoch else [])
+
+
 async def test_b04_durable_created_start_can_be_claimed_without_request_generator(async_tool_database):
-    from muad_agent_runtime.infrastructure.models.runtime import RunSubmission
     factory, context, skill, run, identity = await running_source(async_tool_database)
     async with factory() as session, session.begin():
         saved = await session.get(RunRecord, run.id)
@@ -49,7 +547,7 @@ async def test_b04_durable_created_start_can_be_claimed_without_request_generato
 async def test_b05_absolute_deadline_closes_wait_and_late_success_cannot_resume(async_tool_database, status):
     from muad_agent_runtime.application.run_deadline import expire_runs
     from muad_agent_runtime.infrastructure.models.async_tools import ToolControlOutbox, ToolResultInbox
-    from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt, RunSubmission
+    from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
     factory, context, skill, run, identity = await running_source(async_tool_database)
     op = await operation(factory, context, skill)
     await try_wait(factory, identity, RunnerCheckpoint(turns=1))
@@ -110,6 +608,46 @@ async def test_b04_ready_run_is_not_starved_by_older_unready_waiters(async_tool_
         saved.ready = False  # The wake-up hint is not the authoritative queue.
     claimed = await claim_continuation(factory, instance_id="fair-owner", lease_sec=30)
     assert claimed is not None and claimed.id == run.id
+
+
+async def test_checkpoint_stores_only_extra_state_and_restores_counters_and_reviews(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory, context, skill, run, identity = await running_source(async_tool_database)
+    op = await operation(factory, context, skill)
+    watermark = OperationWatermark(
+        operation_id=op.id, call_id=op.source_tool_call_id, status=op.status,
+    )
+    progress = RunnerCheckpoint(
+        turns=2, tool_calls=3, input_tokens=12, output_tokens=None,
+        pending_tool_calls=(watermark,), failure_state={"blocked_attempts": ["old"]},
+        pending_reviews=({"tool_call_id": "review", "frozen_args": {"command": "pwd"}},),
+        approved_command_hashes=("approved",),
+    )
+    await checkpoint_execution(factory, identity, progress)
+    query = select(RunContinuation).where(RunContinuation.run_id == run.id)
+    async with factory() as session:
+        saved = (await session.scalars(query)).one()
+        assert saved.runner_state_json == {
+            "pending_tool_calls": [watermark.model_dump(mode="json")],
+            "failure_state": progress.failure_state,
+            "pending_reviews": list(progress.pending_reviews),
+            "approved_command_hashes": ["approved"],
+        }
+        restored = checkpoint_of(saved)
+        assert restored.pending_reviews == progress.pending_reviews
+        assert restored.approved_command_hashes == progress.approved_command_hashes
+
+    await receipt(factory, run, op, {"done": True})
+    [event] = await materialize_results(factory, identity)
+    cleared = RunnerCheckpoint(
+        turns=3, tool_calls=3, input_tokens=19, output_tokens=None, consumed_event_seq=event.seq,
+    )
+    await checkpoint_execution(factory, identity, cleared)
+    async with factory() as session:
+        updated = (await session.scalars(query)).one()
+        assert updated.runner_state_json == {}
+        assert checkpoint_of(updated) == cleared
 
 
 async def test_b04_single_claim_generation_epoch_and_expired_owner(async_tool_database):

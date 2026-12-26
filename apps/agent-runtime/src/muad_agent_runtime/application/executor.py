@@ -27,6 +27,7 @@ from muad_agent_core.agent import (
     AgentRunRequest,
     RunnerCancelled,
     RunnerEmptyReply,
+    ToolSuspensionPort,
 )
 from muad_agent_core.agent.continuation import ExecutionEventPort, RunnerCheckpoint
 from muad_agent_core.agent.runner import AgentRunResult, AgentRunStatus
@@ -57,10 +58,11 @@ from muad_agent_core.model.model_images import (
     input_tokens_for_reservation,
     prepared_images,
 )
-from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill
+from muad_agent_core.prompt import PromptSkill, prompt_skill
+from muad_agent_core.prompt.builder import SkillCatalog
+from muad_agent_core.prompt.unattended import resolve_zone
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore, workspace_layout_from_settings
 from muad_agent_core.skill import DraftShellRunner
-from muad_agent_core.time_tools import TimeToolSet, resolve_zone
 from muad_agent_core.tools import (
     DEFAULT_PARALLEL_LIMIT,
     ArtifactRef,
@@ -77,7 +79,7 @@ from muad_agent_core.tools import (
     ToolRegistry,
     ToolResult,
 )
-from muad_agent_core.tools.outcome import strip_nul, tool_event_outcome
+from muad_agent_core.tools.outcome import strip_nul
 from muad_agent_core.tools.pipeline import (
     PreparedToolCall,
     ToolExecutionAudit,
@@ -85,6 +87,7 @@ from muad_agent_core.tools.pipeline import (
     ToolPolicyDecision,
 )
 from muad_agent_core.tools.registry import ToolHandler
+from muad_agent_core.tools.result import completed_event
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
@@ -95,7 +98,16 @@ from muad_agent_tools.runtime.exports import (
     register_execution_export_tool,
     register_skill_package_export_tool,
 )
+from muad_agent_tools.runtime.questions import ask_user_definition
+from muad_agent_tools.runtime.tasks import (
+    CONFIRM_SCHEDULE_DRAFT_TOOL,
+    DRAFT_SCHEDULE_TOOL,
+    DRAFT_SCHEDULE_UPDATE_TOOL,
+    PROMOTE_RUN_TOOL,
+    REJECT_SCHEDULE_DRAFT_TOOL,
+)
 from muad_agent_tools.shared.execute import SESSION_MANAGER_LIST_COMMAND
+from muad_agent_tools.shared.time_tools import TimeToolSet
 from muad_api import AppError
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
@@ -112,9 +124,6 @@ from muad_contracts import (
     ResolvedModel,
     ResolvedSkill,
     RuntimeExecutionRef,
-    ToolCompletedEvent,
-    ToolEventArtifact,
-    ToolEventFollowUp,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget
 from muad_contracts.memory import MemoryResumeRef
@@ -203,6 +212,7 @@ from .export_ports import (
 )
 from .human_question import HumanQuestion
 from .local_skill_supervisor import (
+    InlineSkillWindow,
     LocalSkillSuspension,
     LocalSkillWaitConfig,
     RuntimeToolSuspension,
@@ -241,15 +251,8 @@ from .skill_tools import (
 )
 from .suspension_slot import SuspensionSlot
 from .task_client import TaskSubmissionContext, WorkerTaskClient
-from .task_family import SKILL_TOOLS, skill_key_for_call
-from .task_tools import (
-    CONFIRM_SCHEDULE_DRAFT_TOOL,
-    DRAFT_SCHEDULE_TOOL,
-    DRAFT_SCHEDULE_UPDATE_TOOL,
-    PROMOTE_RUN_TOOL,
-    REJECT_SCHEDULE_DRAFT_TOOL,
-    BackgroundTaskToolSet,
-)
+from .task_family import SKILL_TOOLS, skill_family, skill_key_for_call
+from .task_tools import BackgroundTaskToolSet
 from .workspace_shell import build_workspace_shell_runner, build_workspace_store
 
 logger = get_logger(__name__)
@@ -413,7 +416,7 @@ class ExecutorRequest:
     effective_risk: str | None = None
     #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
     unattended: bool = False
-    #: 摘要模型（`compaction.summary.model_ref` 解析后的那条模型定义 + API-09 实时凭据）。None =
+    #: 冻结的摘要模型定义。直连需要携带实时凭据，池化调用按预占的成员经 API-09 取凭据。None =
     #: 摘要层本轮不跑；**没有"退回主模型"这个分支**（ADR-06）。
     summary_model: ResolvedModel | None = None
     #: 摘要模型的**冻结**非密钥成员引用（`policy_json.summary_model_members`）。None = 旧行/直构
@@ -432,6 +435,7 @@ class ExecutorRequest:
     context_cursor: int | None = None
     inline_calls: set[str] = field(default_factory=set)
     execution_identity: ExecutionIdentity | None = None
+    inline_window: InlineSkillWindow | None = None
     #: 本次 Run 冻结的模型池执行策略（`policy_json` 的 `model_pool` + `capacity` 段）。
     #: None = 旧行/直构路径：不启用资源池链路，也不补新默认（TASK-024 的读回口径）。
     pool: PoolExecutionPolicy | None = None
@@ -445,6 +449,7 @@ class ExecutorRequest:
     #: 消费者退出后仍把队列中已确认事件落成事实的宿主端口（Runtime→canonical_event；直构单测可为 None）。
     persist_drained_events: Callable[[Sequence[ExecutorEvent]], Awaitable[None]] | None = None
     freeze_reply_locale: Callable[[str | None], Awaitable[str | None]] | None = None
+    previous_attribution: Mapping[str, object] | None = field(default=None, repr=False)
 
 
 def execution_defaults_for(request: ExecutorRequest) -> ExecutionDefaults:
@@ -638,6 +643,9 @@ class _ExecutorEventEmitter:
         所以纯文本回合的思维链不必存。
         """
         message = turn.message
+        # 多工具回合须等所有调用结束才释放槽，提前交接还会抢占后续人工提问。
+        if (window := self._request.inline_window) is not None:
+            window.single_call_id = turn.calls[0].call_id if len(turn.calls) == 1 else None
         if not message.tool_calls:
             return
         self._request.draft_reply.standalone = len(turn.calls) == 1 and turn.calls[0].name in {
@@ -681,7 +689,7 @@ class _ExecutorEventEmitter:
                     "nul_count": completed.nul_count,
                 },
             )
-        data = _completed_event(completed).model_dump(mode="json")
+        data = completed_event(completed).model_dump(mode="json", exclude_none=True)
         if completed.tool_call_id in self._request.inline_calls:
             data["inline_only"] = True
             self._request.inline_calls.discard(completed.tool_call_id)
@@ -703,11 +711,9 @@ class _ExecutorEventEmitter:
             and completed.status == "OK"
             and self._memory is not None
         ):
-            self._memory.loader.set_task_family(f"skill:{skill_key}")
+            self._memory.loader.set_task_family(skill_family(skill_key))
         if reference_id is None and completed.content:
-            # 未外置的结果：正文在这里留一份**有界预览**（沿用引用预览的同一组字节上限）。
-            # 不留就只有工具名进 canonical 行，下一 Run 重建历史时这条结果净丢（2026-10-06
-            # review）。外置过的结果不带这个键——它有 artifact_id，重建按引用还原。
+            # 跨 Run 历史只读有界预览或外置引用，预览与正文相同时由存储层去重。
             settings = tool_result_budget(self._request)
             data["preview"] = preview_head_tail(
                 completed.content,
@@ -720,39 +726,6 @@ class _ExecutorEventEmitter:
         ):
             self.receipt_text = _receipt_message(completed.content)
         await self.emit(ExecutorEvent(type=TOOL_COMPLETED_EVENT, data=data))
-
-
-def _completed_event(completed: ToolCompleted) -> ToolCompletedEvent:
-    return ToolCompletedEvent(
-        tool_call_id=completed.tool_call_id,
-        tool_name=completed.tool_name,
-        status=completed.status,
-        handler_entered=completed.handler_entered,
-        attempt=completed.attempt,
-        read_scope=completed.read_scope,
-        outcome=tool_event_outcome(completed.outcome),
-        content=completed.content,
-        artifacts=[
-            ToolEventArtifact(
-                artifact_id=item.artifact_id,
-                role=str(item.role),
-                media_type=item.media_type,
-                filename=item.filename,
-                checksum=item.checksum,
-                size=item.size,
-            )
-            for item in completed.artifacts
-        ],
-        follow_ups=[
-            ToolEventFollowUp(
-                kind=item.kind,
-                artifact_id=item.artifact_id,
-                media_type=item.media_type,
-                text=item.text,
-            )
-            for item in completed.follow_ups
-        ],
-    )
 
 
 def _receipt_message(content: str) -> str:
@@ -1280,24 +1253,22 @@ class AgentRunnerExecutor:
         )
 
     def _catalog_skills(self) -> tuple[PromptSkill, ...]:
-        """生效技能 → 目录条目，并给被上限丢掉的那些**留痕**。
-
-        上限本身在 `DefaultPromptBuilder.build` 里收口（提示词唯一的装配点）；这里再算一次只为
-        拿到 `dropped` —— agent-core 里没有 metrics 设施，而静默丢弃正是这一族里最难查的故障：
-        被丢的技能模型看不见 key，对模型等于不存在。两处调的是同一个纯函数、同一组常量。
-        """
-        catalog = tuple(prompt_skill(skill) for skill in self._request.skills)
-        _, dropped = bounded_catalog(catalog)
+        """在装配请求时报告首个被截断的条目，保留完整的检索范围。"""
+        if not self._request.skills:
+            return ()
+        catalog = SkillCatalog(prompt_skill(skill) for skill in self._request.skills)
+        visible = len(catalog.lines)
+        dropped = len(catalog) - visible
         if dropped:
-            record_counter(SKILL_CATALOG_TRUNCATED_METRIC, len(dropped))
+            record_counter(SKILL_CATALOG_TRUNCATED_METRIC, dropped)
             logger.warning(
                 "skill_catalog_truncated",
                 extra={
                     "agent_key": self._request.agent.key,
-                    "dropped_count": len(dropped),
+                    "dropped_count": dropped,
                     # 丢弃规则是"取前缀"，所以第一个被丢的就是边界：报它一条即可定位，
                     # 不必把可能上百个 key 全打进日志。
-                    "first_dropped_skill": dropped[0].key,
+                    "first_dropped_skill": catalog[visible].key,
                 },
             )
         return catalog
@@ -2011,6 +1982,12 @@ class PooledModelProvider:
                 allocation, reason="RESOLVE_INVALID", error_code=str(ErrorCode.COMMON_INTERNAL_ERROR)
             )
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        except Exception:
+            # API-09 连接中断等异常发生在发送模型请求前，释放预占后保留原始异常语义。
+            await self._release_unsent(
+                allocation, reason="RESOLVE_FAILED", error_code=str(ErrorCode.COMMON_INTERNAL_ERROR)
+            )
+            raise
         if (
             credential.deployment_id != member.deployment_id
             or credential.credential_id != member.credential_id
@@ -3187,19 +3164,12 @@ def build_registry(
     return registry
 
 
-SKILL_FAMILY_TOOLS = frozenset({"execute"})
-
-
 def skill_family_from_tool_calls(tool_calls: Sequence[ModelToolCall]) -> str | None:
     """assistant 回合里首个带 skill_key 的 skill 工具调用 → 任务族键。"""
     for call in tool_calls or ():
-        if call.name not in SKILL_FAMILY_TOOLS:
-            continue
-        if call.name == "execute" and call.arguments.get("target") != "skill":
-            continue
-        key = call.arguments.get("skill_key") if isinstance(call.arguments, dict) else None
-        if isinstance(key, str) and key.strip():
-            return f"skill:{key.strip()}"
+        key = skill_key_for_call(call.name, call.arguments)
+        if key is not None:
+            return skill_family(key)
     return None
 
 
@@ -3232,6 +3202,7 @@ def _memory_runtime_for(
         credential_canaries=canaries,
         resume_ref=context.memory_resume_ref,
         conversation_id=context.conversation_id,
+        previous_attribution=request.previous_attribution,
         min_score=learning.min_score,
         preference_items=learning.preference_items,
         preference_bytes=learning.preference_bytes,
@@ -3657,6 +3628,42 @@ def _adjudication_policy(
     return _wrap(McpAdjudicationBackend(resolved, mcp_adapter))
 
 
+def _register_tool_suspension(
+    request: ExecutorRequest,
+    registry: ToolRegistry,
+    memory: RunMemory | None,
+    *,
+    suspension_slot: SuspensionSlot | None,
+    runtime_events: _FlushableEventPort | None,
+    local_suspension: LocalSkillSuspension | None,
+    local_wait: LocalSkillWaitConfig | None,
+) -> ToolSuspensionPort | None:
+    memory_confirmation = memory.confirmation if memory is not None else None
+    context = request.run_context
+    question = None
+    if request.execution_identity is not None and context is not None and context.submission_id is not None:
+        question = HumanQuestion(
+            get_session_factory(),
+            request.execution_identity,
+            context.submission_id,
+            memory_confirmation,
+            flush_pending=runtime_events.flush_pending if runtime_events is not None else None,
+            suspension_slot=suspension_slot,
+            locale=execution_defaults_for(request).locale or "zh-CN",
+            reserve_human=local_suspension.try_reserve_human if local_suspension is not None else None,
+            release_human=local_suspension.release_human if local_suspension is not None else None,
+        )
+        registry.register(ask_user_definition(question.ask))
+    human = question or memory_confirmation
+    if local_suspension is None:
+        return human
+    if local_wait is not None:
+        local_wait.human_pending = lambda: local_suspension.human_reserved or (
+            human is not None and human.suspend_request is not None
+        )
+    return RuntimeToolSuspension(local=local_suspension, human=human)
+
+
 def _agent_runner(
     request: ExecutorRequest,
     models: _ModelResources,
@@ -3671,44 +3678,11 @@ def _agent_runner(
     local_wait: LocalSkillWaitConfig | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
-    memory_confirmation = memory.confirmation if memory is not None else None
+    tool_suspension = _register_tool_suspension(
+        request, registry, memory, suspension_slot=suspension_slot, runtime_events=runtime_events,
+        local_suspension=local_suspension, local_wait=local_wait,
+    )
     context = request.run_context
-    question = None
-    if request.execution_identity is not None and context is not None and context.submission_id is not None:
-        question = HumanQuestion(
-            get_session_factory(),
-            request.execution_identity,
-            context.submission_id,
-            memory_confirmation,
-            flush_pending=runtime_events.flush_pending if runtime_events is not None else None,
-            suspension_slot=suspension_slot,
-            locale=execution_defaults_for(request).locale or "zh-CN",
-            reserve_human=(
-                (lambda owner: local_suspension.try_reserve_human(owner))
-                if local_suspension is not None
-                else None
-            ),
-            release_human=(
-                (lambda owner: local_suspension.release_human(owner))
-                if local_suspension is not None
-                else None
-            ),
-        )
-        registry.register(question.definition())
-    human_suspension = question or memory_confirmation
-    tool_suspension: Any = human_suspension
-    if local_suspension is not None:
-        tool_suspension = RuntimeToolSuspension(
-            local=local_suspension, human=human_suspension
-        )
-    if local_wait is not None and local_suspension is not None:
-        local_wait.human_pending = (
-            lambda: local_suspension.human_reserved
-            or (
-                human_suspension is not None
-                and human_suspension.suspend_request is not None
-            )
-        )
     workspace_sessions = bool(context and process_settings().internal_service_token) and any(
         ToolCapability.WORKSPACE in tool.capabilities for tool in registry.list()
     )
@@ -3759,6 +3733,7 @@ def _local_skill_wait_config(
         conversation_id=context.conversation_id,
         user_id=context.user_id,
         grace_sec=settings.local_skill_inline_grace_ms / 1000.0,
+        window=request.inline_window,
         lease_sec=float(settings.run_lease_sec),
         suspension=suspension,
         supervisor=local_skill_supervisor(),

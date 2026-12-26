@@ -1,10 +1,31 @@
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from ..models.control import AgentAccessGrant, AgentDefinition, PlatformUser
+
+
+def active_grant_query(
+    tenant_id: str,
+    user_id: uuid.UUID | InstrumentedAttribute[uuid.UUID],
+    agent_id: uuid.UUID | InstrumentedAttribute[uuid.UUID],
+) -> Select[tuple[uuid.UUID]]:
+    """单独校验和渠道解析的关联子查询共用同一组授权条件。"""
+    return (
+        select(AgentAccessGrant.id)
+        .join(AgentDefinition, AgentDefinition.id == AgentAccessGrant.agent_id)
+        .where(
+            AgentAccessGrant.user_id == user_id,
+            AgentAccessGrant.agent_id == agent_id,
+            AgentAccessGrant.is_deleted.is_(False),
+            AgentDefinition.tenant_id == tenant_id,
+            AgentDefinition.is_deleted.is_(False),
+            AgentDefinition.enabled.is_(True),
+        )
+    )
 
 
 class AgentAccessGrantRepository:
@@ -37,17 +58,7 @@ class AgentAccessGrantRepository:
         agent_id: uuid.UUID,
     ) -> bool:
         grant_id: uuid.UUID | None = await self._session.scalar(
-            select(AgentAccessGrant.id)
-            .join(AgentDefinition, AgentDefinition.id == AgentAccessGrant.agent_id)
-            .where(
-                AgentAccessGrant.user_id == user_id,
-                AgentAccessGrant.agent_id == agent_id,
-                AgentAccessGrant.is_deleted.is_(False),
-                AgentDefinition.tenant_id == tenant_id,
-                AgentDefinition.is_deleted.is_(False),
-                AgentDefinition.enabled.is_(True),
-            )
-            .limit(1)
+            active_grant_query(tenant_id, user_id, agent_id).limit(1)
         )
         return grant_id is not None
 

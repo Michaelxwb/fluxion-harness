@@ -147,13 +147,14 @@ async def _attribute_conversation(factory, run) -> None:
     async with factory.begin() as session:
         conversation = await session.get(Conversation, run.conversation_id)
         conversation.channel_account_id = ENTRY_ID
+        conversation.external_thread_id = "fixture"
         session.add(
             ChannelConversation(
                 tenant_id=run.tenant_id,
                 user_id=run.user_id,
                 agent_id=run.agent_id,
                 channel_account_id=ENTRY_ID,
-                external_thread_id="fixture",
+                external_thread_id=conversation.external_thread_id,
                 conversation_id=run.conversation_id,
             )
         )

@@ -232,13 +232,14 @@ def search_literal(
 ) -> tuple[list[dict[str, object]], bool]:
     if not query:
         raise ValueError("query must not be empty")
-    if not 1 <= max_hits <= MAX_SEARCH_HITS:
+    if type(max_hits) is not int or not 1 <= max_hits <= MAX_SEARCH_HITS:
         raise ValueError(f"max_hits must be in 1..{MAX_SEARCH_HITS}")
-    if not 0 <= context_lines <= MAX_CONTEXT_LINES:
+    if type(context_lines) is not int or not 0 <= context_lines <= MAX_CONTEXT_LINES:
         raise ValueError(f"context_lines must be in 0..{MAX_CONTEXT_LINES}")
     needle = query.casefold()
     hits: list[dict[str, object]] = []
-    total_hits = 0
+    truncated = False
+    window_size = max(context_lines + 1, 2)
     window: list[str] = []
     context_after = 0
     with path.open("rb") as stream:
@@ -248,26 +249,30 @@ def search_literal(
                 line = decoder.decode(raw)
             except UnicodeDecodeError as exc:
                 raise ResourceNotTextError(str(path)) from exc
+            if truncated:
+                # 仍须逐行解码，让尾部坏字节走同一错误路径。
+                continue
             window.append(line)
             if context_after > 0:
                 context_after -= 1
                 if context_after == 0:
                     window.clear()
             if needle in line.casefold():
-                total_hits += 1
-                if len(hits) < max_hits:
-                    before = window[-(context_lines + 1):-1]
-                    hits.append(
-                        {
-                            "line": number,
-                            "text": line.rstrip("\r\n"),
-                            "before": [item.rstrip("\r\n") for item in before],
-                        }
-                    )
-                    context_after = context_lines
-            if len(window) > max(context_lines + 1, 2):
+                if len(hits) >= max_hits:
+                    truncated = True
+                    continue
+                before = window[-(context_lines + 1):-1]
+                hits.append(
+                    {
+                        "line": number,
+                        "text": line.rstrip("\r\n"),
+                        "before": [item.rstrip("\r\n") for item in before],
+                    }
+                )
+                context_after = context_lines
+            if len(window) > window_size:
                 window.pop(0)
-    return hits, total_hits > len(hits)
+    return hits, truncated
 
 
 __all__ = [

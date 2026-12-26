@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
+from muad_agent_runtime.application import run_service
+from muad_agent_runtime.application.channel_conversations import ConversationScope
 from muad_agent_runtime.application.event_tail_hub import EventTailHub
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.db import get_session_factory
@@ -21,6 +23,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RuntimeSnapshot,
 )
 from muad_contracts import ResolveDefinitionResponse, RunStatus
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import TenantContext, parse_sse
 
@@ -449,6 +452,27 @@ async def test_rejection_persistence_failure_keeps_the_business_error(
     assert await _run_ids(tenant) == [run_id]
 
 
+def _finish_after_precheck(
+    monkeypatch: pytest.MonkeyPatch,
+    previous_run_id: uuid.UUID,
+    replacement: RunRecord | None = None,
+) -> None:
+    original = run_service.precheck_pointer_active_run
+
+    async def precheck(session: AsyncSession, scope: ConversationScope) -> RunRecord:
+        active = await original(session, scope)
+        assert active is not None and active.id == previous_run_id
+        # 预检返回旧状态，受理事务必须从数据库重新读取已提交的变化。
+        await _set_status(previous_run_id, "COMPLETED")
+        if replacement is not None:
+            async with get_session_factory()() as writer:
+                writer.add(replacement)
+                await writer.commit()
+        return active
+
+    monkeypatch.setattr(run_service, "precheck_pointer_active_run", precheck)
+
+
 async def test_old_run_ending_between_precheck_and_admission_still_creates_a_run(
     client: AsyncClient,
     tenant: TenantContext,
@@ -456,22 +480,7 @@ async def test_old_run_ending_between_precheck_and_admission_still_creates_a_run
 ) -> None:
     """预检看到活跃 Run、进入受理循环前它就终态：不能把 None 材料带进建 Run。"""
     _conversation_id, previous_run_id = await _insert_running(tenant)
-    from muad_agent_runtime.application.run_service import RunService
-
-    original_active = RunService._active_run
-    calls = 0
-
-    async def ending_between(self, conversation_id):  # type: ignore[no-untyped-def]
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return await original_active(self, conversation_id)
-        if calls == 2:
-            # 模拟旧 Run 在预检之后、受理循环首轮读之前提交终态（真实状态，不只是替身）。
-            await _set_status(previous_run_id, "COMPLETED")
-        return None
-
-    monkeypatch.setattr(RunService, "_active_run", ending_between)
+    _finish_after_precheck(monkeypatch, previous_run_id)
     response = await client.post(
         "/v1/runs",
         json=_payload(tenant, "old run ended in between"),
@@ -483,6 +492,7 @@ async def test_old_run_ending_between_precheck_and_admission_still_creates_a_run
     assert events[0]["data"]["resumed"] is False
     new_run_id = uuid.UUID(events[0]["run_id"])
     assert new_run_id != previous_run_id
+    assert await _status(previous_run_id) == "COMPLETED"
     assert await _user_messages(tenant, new_run_id) == ["old run ended in between"]
 
 
@@ -494,39 +504,20 @@ async def test_run_created_after_precheck_is_not_answered_by_the_earlier_message
     """预检看到 A RUNNING，写事务首轮却读到 B WAITING_INPUT：这条消息不是 B 的答案。"""
     conversation_id, previous_run_id = await _insert_running(tenant)
     new_run_id = uuid.uuid4()
-    from muad_agent_runtime.application.run_service import RunService
-
-    original_active = RunService._active_run
-    calls = 0
-
-    async def active_then_replaced(self, conversation_id):  # type: ignore[no-untyped-def]
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return await original_active(self, conversation_id)
-        if calls == 2:
-            await _set_status(previous_run_id, "COMPLETED")
-            async with get_session_factory()() as session:
-                session.add(
-                    RunRecord(
-                        id=new_run_id,
-                        tenant_id=tenant.tenant_id,
-                        conversation_id=conversation_id,
-                        user_id=tenant.platform_user_id,
-                        agent_id=tenant.agent_id,
-                        status="WAITING_INPUT",
-                        input_text="new question",
-                        start_time=datetime.now(UTC),
-                        deadline_at=datetime.now(UTC) + timedelta(minutes=2),
-                        trace_id=uuid.uuid4().hex,
-                        cancel_requested=False,
-                    )
-                )
-                await session.commit()
-            return await original_active(self, conversation_id)
-        return await original_active(self, conversation_id)
-
-    monkeypatch.setattr(RunService, "_active_run", active_then_replaced)
+    replacement = RunRecord(
+        id=new_run_id,
+        tenant_id=tenant.tenant_id,
+        conversation_id=conversation_id,
+        user_id=tenant.platform_user_id,
+        agent_id=tenant.agent_id,
+        status="WAITING_INPUT",
+        input_text="new question",
+        start_time=datetime.now(UTC),
+        deadline_at=datetime.now(UTC) + timedelta(minutes=2),
+        trace_id=uuid.uuid4().hex,
+        cancel_requested=False,
+    )
+    _finish_after_precheck(monkeypatch, previous_run_id, replacement)
     response = await client.post(
         "/v1/runs",
         json=_payload(tenant, "message sent before the new question"),
@@ -535,6 +526,8 @@ async def test_run_created_after_precheck_is_not_answered_by_the_earlier_message
 
     assert response.status_code == 409
     assert response.json()["code"] == "RUN_BUSY"
+    assert await _status(previous_run_id) == "COMPLETED"
+    assert await _status(new_run_id) == "WAITING_INPUT"
     assert await _user_messages(tenant, new_run_id) == []
 
 

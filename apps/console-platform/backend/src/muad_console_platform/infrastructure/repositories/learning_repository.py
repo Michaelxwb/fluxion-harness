@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 EXPERIENCE_CATEGORIES = "('PROCEDURE','FAILURE_PATTERN','VERIFICATION')"
@@ -56,7 +56,7 @@ _UNKNOWN_REPORT = """
 
 
 def _source(family: str) -> str:
-    if family.startswith("skill:"):
+    if family.startswith(("skill:", "skill-hash:")):
         return "skill"
     if family.startswith("agent:"):
         return "agent"
@@ -103,6 +103,96 @@ def _item(row: dict[str, Any]) -> dict[str, Any]:
         "report_owner": (
             "OWNED" if report else "UNKNOWN" if row.get("has_unknown_report") else "ABSENT"
         ),
+    }
+
+
+def _family_set(source: str | None, search: bool) -> str:
+    """Share the tenant, time window and source predicates between the count and the page."""
+    filters = " AND f.family ILIKE :q" if search else ""
+    skill = "(f.family LIKE 'skill:%' OR f.family LIKE 'skill-hash:%')"
+    if source == "skill":
+        filters += f" AND {skill}"
+    elif source == "agent":
+        filters += " AND f.family LIKE 'agent:%'"
+    elif source == "unknown":
+        filters += f" AND NOT {skill} AND f.family NOT LIKE 'agent:%'"
+    return f"""
+        SELECT f.family FROM (
+            SELECT family FROM runtime.family_run_stat
+             WHERE tenant_id=:tenant_id AND is_deleted=false
+               AND day >= current_date - CAST(:days AS integer)
+            UNION
+            SELECT task_signature FROM runtime.user_memory
+             WHERE tenant_id=:tenant_id AND is_deleted=false
+               AND task_signature IS NOT NULL AND category IN {EXPERIENCE_CATEGORIES}
+        ) f WHERE 1=1 {filters}
+    """
+
+
+def _family_page(families: str) -> str:
+    return f"""
+        WITH picked AS ({families} ORDER BY family OFFSET :offset LIMIT :limit)
+        SELECT p.family,
+               COALESCE(run.run_count, 0) AS run_count,
+               run.last_run_at,
+               COALESCE(exp.experience_count, 0) AS experience_count,
+               COALESCE(exp.proposed, 0) AS proposed,
+               COALESCE(exp.trial, 0) AS trial,
+               COALESCE(exp.active, 0) AS active,
+               COALESCE(exp.retired, 0) AS retired,
+               rep.latest_report_at, rep.passed, rep.total, rep.last_decision
+          FROM picked p
+          LEFT JOIN LATERAL (
+              SELECT sum(run_count)::bigint AS run_count, max(last_run_at) AS last_run_at
+                FROM runtime.family_run_stat s
+               WHERE s.tenant_id=:tenant_id AND s.family=p.family
+                 AND s.is_deleted=false AND s.day >= current_date - CAST(:days AS integer)
+          ) run ON true
+          LEFT JOIN LATERAL (
+              SELECT count(*) AS experience_count,
+                     count(*) FILTER (WHERE activation_state='PROPOSED') AS proposed,
+                     count(*) FILTER (WHERE activation_state='TRIAL') AS trial,
+                     count(*) FILTER (WHERE activation_state='ACTIVE') AS active,
+                     count(*) FILTER (WHERE activation_state='RETIRED') AS retired
+                FROM runtime.user_memory m
+               WHERE m.tenant_id=:tenant_id AND m.task_signature=p.family
+                 AND m.is_deleted=false AND m.category IN {EXPERIENCE_CATEGORIES}
+          ) exp ON true
+          LEFT JOIN LATERAL (
+              SELECT max(create_time) AS latest_report_at,
+                     count(*) FILTER (WHERE decision_json->>'status'='PASSED') AS passed,
+                     count(*) AS total,
+                     (array_agg(
+                         decision_json->>'status' ORDER BY version DESC
+                     ))[1] AS last_decision
+                FROM runtime.eval_report r
+               WHERE r.tenant_id=:tenant_id AND r.task_family=p.family
+                 AND r.is_deleted=false
+          ) rep ON true
+         ORDER BY p.family
+    """
+
+
+def _family_item(row: RowMapping) -> dict[str, Any]:
+    run_count = int(row["run_count"] or 0)
+    passed, total_reports = int(row["passed"] or 0), int(row["total"] or 0)
+    return {
+        "family": row["family"],
+        "source": _source(row["family"]),
+        "run_count": min(run_count, CAP),
+        "run_count_capped": run_count > CAP,
+        "last_run_at": row["last_run_at"],
+        "experience_count": int(row["experience_count"] or 0),
+        "states": {
+            "PROPOSED": int(row["proposed"] or 0),
+            "TRIAL": int(row["trial"] or 0),
+            "ACTIVE": int(row["active"] or 0),
+            "RETIRED": int(row["retired"] or 0),
+            "total": int(row["experience_count"] or 0),
+        },
+        "latest_report_at": row["latest_report_at"],
+        "pass_rate": {"passed": passed, "total": total_reports},
+        "last_decision": row["last_decision"],
     }
 
 
@@ -329,127 +419,16 @@ class LearningRepository:
         page: int,
         page_size: int,
     ) -> tuple[list[dict[str, Any]], int, int]:
-        params: dict[str, Any] = {"tenant_id": tenant_id, "days": window_days}
-        family_filter = ""
+        params: dict[str, str | int] = {"tenant_id": tenant_id, "days": window_days}
         if query:
-            family_filter = " AND f.family ILIKE :q"
             params["q"] = f"%{query}%"
-        source_filter = ""
-        if source == "skill":
-            source_filter = " AND f.family LIKE 'skill:%'"
-        elif source == "agent":
-            source_filter = " AND f.family LIKE 'agent:%'"
-        elif source == "unknown":
-            source_filter = (
-                " AND f.family NOT LIKE 'skill:%' AND f.family NOT LIKE 'agent:%'"
-            )
-        cte = f"""
-            WITH fam AS (
-                SELECT DISTINCT family FROM runtime.family_run_stat
-                 WHERE tenant_id=:tenant_id AND is_deleted=false
-                   AND day >= current_date - CAST(:days AS integer)
-                UNION
-                SELECT DISTINCT task_signature FROM runtime.user_memory
-                 WHERE tenant_id=:tenant_id AND is_deleted=false
-                   AND task_signature IS NOT NULL
-                   AND category IN {EXPERIENCE_CATEGORIES}
-            ), picked AS (
-                SELECT f.family FROM fam f WHERE 1=1 {family_filter} {source_filter}
-                ORDER BY f.family OFFSET :offset LIMIT :limit
-            )
-        """
-        total = await self._session.scalar(
-            text(
-                f"""
-                WITH fam AS (
-                    SELECT DISTINCT family FROM runtime.family_run_stat
-                     WHERE tenant_id=:tenant_id AND is_deleted=false
-                       AND day >= current_date - CAST(:days AS integer)
-                    UNION
-                    SELECT DISTINCT task_signature FROM runtime.user_memory
-                     WHERE tenant_id=:tenant_id AND is_deleted=false
-                       AND task_signature IS NOT NULL
-                       AND category IN {EXPERIENCE_CATEGORIES}
-                )
-                SELECT count(*) FROM fam f WHERE 1=1 {family_filter} {source_filter}
-                """
-            ),
-            params,
+        families = _family_set(source, bool(query))
+        total = await self._session.scalar(text(f"SELECT count(*) FROM ({families}) matched"), params)
+        rows = await self._session.execute(
+            text(_family_page(families)),
+            {**params, "offset": (page - 1) * page_size, "limit": page_size},
         )
-        rows = (
-            await self._session.execute(
-                text(
-                    cte
-                    + """
-                    SELECT p.family,
-                           COALESCE(run.run_count, 0) AS run_count,
-                           run.last_run_at,
-                           COALESCE(exp.experience_count, 0) AS experience_count,
-                           COALESCE(exp.proposed, 0) AS proposed,
-                           COALESCE(exp.trial, 0) AS trial,
-                           COALESCE(exp.active, 0) AS active,
-                           COALESCE(exp.retired, 0) AS retired,
-                           rep.latest_report_at, rep.passed, rep.total, rep.last_decision
-                      FROM picked p
-                      LEFT JOIN LATERAL (
-                          SELECT sum(run_count)::bigint AS run_count, max(last_run_at) AS last_run_at
-                            FROM runtime.family_run_stat s
-                           WHERE s.tenant_id=:tenant_id AND s.family=p.family
-                             AND s.is_deleted=false AND s.day >= current_date - CAST(:days AS integer)
-                      ) run ON true
-                      LEFT JOIN LATERAL (
-                          SELECT count(*) AS experience_count,
-                                 count(*) FILTER (WHERE activation_state='PROPOSED') AS proposed,
-                                 count(*) FILTER (WHERE activation_state='TRIAL') AS trial,
-                                 count(*) FILTER (WHERE activation_state='ACTIVE') AS active,
-                                 count(*) FILTER (WHERE activation_state='RETIRED') AS retired
-                            FROM runtime.user_memory m
-                           WHERE m.tenant_id=:tenant_id AND m.task_signature=p.family
-                             AND m.is_deleted=false AND m.category IN """
-                    + EXPERIENCE_CATEGORIES
-                    + """
-                      ) exp ON true
-                      LEFT JOIN LATERAL (
-                          SELECT max(create_time) AS latest_report_at,
-                                 count(*) FILTER (WHERE decision_json->>'status'='PASSED') AS passed,
-                                 count(*) AS total,
-                                 (array_agg(
-                                     decision_json->>'status' ORDER BY version DESC
-                                 ))[1] AS last_decision
-                            FROM runtime.eval_report r
-                           WHERE r.tenant_id=:tenant_id AND r.task_family=p.family
-                             AND r.is_deleted=false
-                      ) rep ON true
-                     ORDER BY p.family
-                    """
-                ),
-                {**params, "offset": (page - 1) * page_size, "limit": page_size},
-            )
-        ).mappings()
-        items = []
-        for row in rows:
-            run_count = int(row["run_count"] or 0)
-            passed, total_reports = int(row["passed"] or 0), int(row["total"] or 0)
-            items.append(
-                {
-                    "family": row["family"],
-                    "source": _source(row["family"]),
-                    "run_count": min(run_count, CAP),
-                    "run_count_capped": run_count > CAP,
-                    "last_run_at": row["last_run_at"],
-                    "experience_count": int(row["experience_count"] or 0),
-                    "states": {
-                        "PROPOSED": int(row["proposed"] or 0),
-                        "TRIAL": int(row["trial"] or 0),
-                        "ACTIVE": int(row["active"] or 0),
-                        "RETIRED": int(row["retired"] or 0),
-                        "total": int(row["experience_count"] or 0),
-                    },
-                    "latest_report_at": row["latest_report_at"],
-                    "pass_rate": {"passed": passed, "total": total_reports},
-                    "last_decision": row["last_decision"],
-                }
-            )
+        items = [_family_item(row) for row in rows.mappings()]
         unclassified = await self._session.scalar(
             text(
                 "SELECT count(*) FROM runtime.run_record"

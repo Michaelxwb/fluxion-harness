@@ -19,7 +19,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..infrastructure.models.runtime import CanonicalEvent
+from ..infrastructure.models.runtime import CanonicalEvent, Conversation
 from .run_events import EventWriter
 
 CONTEXT_SUMMARY_EVENT = "CONTEXT_SUMMARY"
@@ -96,29 +96,43 @@ def _summary_event(row: Any) -> CanonicalEvent:
 
 
 async def latest_summary(
-    session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID
-) -> CanonicalEvent | None:
-    """最新一份摘要事件——重建时的前缀来源（按 `seq` 取最大，不是按时间戳）。"""
-    row = (
-        await session.execute(
-            sa.select(
-                CanonicalEvent.id,
-                CanonicalEvent.tenant_id,
-                CanonicalEvent.conversation_id,
-                CanonicalEvent.seq,
-                CanonicalEvent.payload_json,
-            )
-            .where(
-                CanonicalEvent.tenant_id == tenant_id,
-                CanonicalEvent.conversation_id == conversation_id,
-                CanonicalEvent.event_type == CONTEXT_SUMMARY_EVENT,
-                ((CanonicalEvent.is_deleted) == sa.false()),
-            )
-            .order_by(CanonicalEvent.seq.desc())
-            .limit(1)
+    session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID, *, user_id: uuid.UUID | None,
+) -> tuple[bool, CanonicalEvent | None]:
+    """核属与读取最新摘要共用一次查询，区分无权读取和有权但尚无摘要。"""
+    latest = (
+        sa.select(
+            CanonicalEvent.id, CanonicalEvent.tenant_id, CanonicalEvent.conversation_id,
+            CanonicalEvent.seq, CanonicalEvent.payload_json,
         )
-    ).first()
-    return None if row is None else _summary_event(row)
+        .where(
+            CanonicalEvent.tenant_id == tenant_id,
+            CanonicalEvent.conversation_id == conversation_id,
+            CanonicalEvent.event_type == CONTEXT_SUMMARY_EVENT,
+            CanonicalEvent.is_deleted == sa.false(),
+        )
+        .order_by(CanonicalEvent.seq.desc())
+        .limit(1)
+    )
+    if user_id is None:
+        row = (await session.execute(latest)).first()
+        return True, None if row is None else _summary_event(row)
+
+    summary = latest.subquery()
+    owned = (
+        sa.select(summary)
+        .select_from(Conversation)
+        .outerjoin(summary, sa.and_(
+            summary.c.conversation_id == Conversation.id, summary.c.tenant_id == Conversation.tenant_id,
+        ))
+        .where(
+            Conversation.id == conversation_id, Conversation.tenant_id == tenant_id,
+            Conversation.user_id == user_id, Conversation.is_deleted == sa.false(),
+        )
+    )
+    result = (await session.execute(owned)).first()
+    if result is None:
+        return False, None
+    return True, None if result.id is None else _summary_event(result)
 
 
 async def summary_through(

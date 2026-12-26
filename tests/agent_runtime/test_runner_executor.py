@@ -19,6 +19,8 @@ from muad_agent_core.prompt import (
     CATALOG_TRUNCATED_NOTE,
     MAX_CATALOG_ENTRIES,
     DefaultPromptBuilder,
+    PromptSkill,
+    builder,
     prompt_skill,
     render_skill_entry,
 )
@@ -35,6 +37,7 @@ from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord
 from muad_agent_runtime.main import app
+from muad_agent_tools.runtime.questions import ask_user_definition
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel, ResolvedSkill
@@ -190,7 +193,7 @@ def _question_executor(
         get_session_factory(), request.execution_identity, ctx.submission_id, None,
         flush_pending=flushable_event_port(request.runtime_events).flush_pending,
     )
-    registry.register(question.definition())
+    registry.register(ask_user_definition(question.ask))
     runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
     return AgentRunnerExecutor(runner=runner, request=request)
 
@@ -487,13 +490,7 @@ def test_effective_skills_enter_the_model_prompt() -> None:
     assert "demo-skill" in system and "做演示用" in system
 
 
-def test_skill_catalog_is_bounded_and_the_drop_is_reported(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """生效技能再多，系统提示里的目录也**有界**——它是上下文里唯一只增不减的部分。
-
-    被丢掉的必须留痕：模型看不见 key 就等于那个技能不存在（仍可 `search_skills` 找到）。
-    """
+def _oversized_catalog_executor() -> tuple[AgentRunnerExecutor, tuple[ResolvedSkill, ...]]:
     skills = tuple(
         ResolvedSkill(
             skill_id=uuid.uuid4(),
@@ -529,8 +526,33 @@ def test_skill_catalog_is_bounded_and_the_drop_is_reported(
         request=request,
     )
 
+    return executor, skills
+
+
+def test_skill_catalog_is_bounded_and_the_drop_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """生效技能再多，系统提示里的目录也**有界**——它是上下文里唯一只增不减的部分。
+
+    被丢掉的必须留痕：模型看不见 key 就等于那个技能不存在（仍可 `search_skills` 找到）。
+    """
+    executor, skills = _oversized_catalog_executor()
+    rendered: list[str] = []
+
+    def track(skill: PromptSkill) -> str:
+        rendered.append(skill.key)
+        return render_skill_entry(skill)
+
+    monkeypatch.setattr(builder, "render_skill_entry", track)
     with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
         run_request = executor._build_run_request()
+
+    [warning] = [r for r in caplog.records if r.getMessage() == "skill_catalog_truncated"]
+    visible = len(skills) - vars(warning)["dropped_count"]
+    assert vars(warning)["first_dropped_skill"] == skills[visible].key
+    expected = [skill.key for skill in skills[: visible + 1]]
+    assert rendered == expected
 
     # 装配点仍拿到**全量**（`load_skill` / `search_skills` 靠它才对所有技能有效）
     assert len(run_request.skills) == MAX_CATALOG_ENTRIES + 5
@@ -543,7 +565,8 @@ def test_skill_catalog_is_bounded_and_the_drop_is_reported(
     assert CATALOG_TRUNCATED_NOTE in system
     # 全量渲染约 20 KiB，收口后必须落在目录预算内
     assert len(system.encode("utf-8")) < 9000
-    assert "skill_catalog_truncated" in caplog.text
+    assert rendered == expected
+    assert run_request.skills == tuple(map(prompt_skill, skills))
 
 
 class WindowLimitProvider:

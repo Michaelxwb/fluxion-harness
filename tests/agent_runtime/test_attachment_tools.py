@@ -12,33 +12,14 @@ import io
 import re
 import uuid
 import zipfile
+from pathlib import Path
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from muad_agent_core.tools import ToolCall, ToolRegistry
-from muad_agent_runtime.application.attachments.tools import (
-    AGENT_OUTPUT_ARTIFACT_TYPE,
-    APPEND_ARTIFACT_TOOL,
-    ATTACHMENT_DIRECTION_INVALID,
-    ATTACHMENT_LIMIT_INVALID,
-    ATTACHMENT_NOT_FOUND,
-    ATTACHMENT_OFFSET_INVALID,
-    ATTACHMENT_SCOPE_INVALID,
-    ATTACHMENT_TOO_LARGE,
-    ATTACHMENT_WRITE_UNAVAILABLE,
-    DELIVER_ARTIFACT_TOOL,
-    LIST_ATTACHMENTS_TOOL,
-    MAX_READ_BYTES,
-    MAX_TEXT_CHARS,
-    READ_WORKSPACE_FILE_TOOL,
-    SEARCH_ATTACHMENT_TOOL,
-    WRITE_ARTIFACT_RESULT_PREFIX,
-    WRITE_ARTIFACT_TOOL,
-    AttachmentToolError,
-    AttachmentToolSet,
-    list_window,
-)
+from muad_agent_core.tools import ToolCall, ToolCapability, ToolEffect, ToolRegistry
+from muad_agent_runtime.application.attachments.output_service import AGENT_OUTPUT_ARTIFACT_TYPE
+from muad_agent_runtime.application.attachments.tools import WRITE_ARTIFACT_RESULT_PREFIX, AttachmentToolSet
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.gateway_delivery_client import (
     DeliveryUnavailableError,
@@ -49,10 +30,29 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     RunRecord,
 )
+from muad_agent_tools.runtime.attachments import (
+    APPEND_ARTIFACT_TOOL,
+    DELIVER_ARTIFACT_TOOL,
+    LIST_ATTACHMENTS_TOOL,
+    READ_WORKSPACE_FILE_TOOL,
+    SEARCH_ATTACHMENT_TOOL,
+    WRITE_ARTIFACT_TOOL,
+    list_window,
+)
 from muad_agent_tools.shared.attachments import (
+    ATTACHMENT_DIRECTION_INVALID,
     ATTACHMENT_EXTRACT_FAILED,
+    ATTACHMENT_LIMIT_INVALID,
+    ATTACHMENT_NOT_FOUND,
+    ATTACHMENT_OFFSET_INVALID,
+    ATTACHMENT_SCOPE_INVALID,
+    ATTACHMENT_TOO_LARGE,
+    ATTACHMENT_WRITE_UNAVAILABLE,
+    MAX_READ_BYTES,
+    MAX_TEXT_CHARS,
     READ_ATTACHMENT_TOOL,
     VIEW_IMAGE_TOOL,
+    AttachmentToolError,
     slice_text,
 )
 from muad_artifact_store import NfsArtifactStore
@@ -163,6 +163,43 @@ async def _call(tool_set: AttachmentToolSet, name: str, arguments: dict) -> str:
         call=ToolCall(call_id="call-1", name=name, arguments=arguments),
     )
     return result.content
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_attachment_registration_keeps_read_order_and_delivery_keys(tmp_path: Path, workspace: bool) -> None:
+    registry = ToolRegistry()
+    tools = AttachmentToolSet(
+        session_factory=get_session_factory, artifact_root=str(tmp_path), tenant_id="tenant",
+        workspace_dir=tmp_path if workspace else None,
+    )
+    tools.register(registry)
+    read = [READ_ATTACHMENT_TOOL, SEARCH_ATTACHMENT_TOOL, LIST_ATTACHMENTS_TOOL]
+    if workspace:
+        read.insert(1, READ_WORKSPACE_FILE_TOOL)
+    assert [tool.name for tool in registry.list()] == [
+        *read, APPEND_ARTIFACT_TOOL, DELIVER_ARTIFACT_TOOL, VIEW_IMAGE_TOOL, WRITE_ARTIFACT_TOOL,
+    ]
+    for name in (*read, VIEW_IMAGE_TOOL):
+        definition = registry.get(name)
+        assert definition.effect is ToolEffect.READ
+        assert definition.capabilities == {ToolCapability.ATTACHMENT_READ}
+        assert definition.externalizable_result == (name in (LIST_ATTACHMENTS_TOOL, VIEW_IMAGE_TOOL))
+    append = registry.get(APPEND_ARTIFACT_TOOL)
+    assert append.handler == tools.append_artifact
+    assert append.write_targets is not None
+    assert append.write_targets({"artifact_id": "ref"}) == {"artifact:ref"}
+    assert append.write_targets({}) == {"artifact"}
+    delivery = registry.get(DELIVER_ARTIFACT_TOOL)
+    assert delivery.handler == tools.deliver_artifact
+    assert delivery.capabilities == {ToolCapability.ATTACHMENT_DELIVER}
+    assert delivery.write_targets is not None and delivery.write_operation_key is not None
+    for arguments, key in (
+        ({"artifact_id": "ref", "force": True}, "delivery:ref"),
+        ({"path": "a/报告.md"}, "delivery:path:a/报告.md"),
+        ({}, None),
+    ):
+        assert delivery.write_targets(arguments) == {key or "delivery"}
+        assert delivery.write_operation_key(arguments) == key
 
 
 async def test_reads_text_from_a_real_pdf(tenant: TenantContext, artifact_root) -> None:

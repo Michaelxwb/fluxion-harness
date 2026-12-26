@@ -6,13 +6,12 @@ from pathlib import Path
 
 import pytest
 from muad_agent_core.tools import ToolRegistry
-from muad_agent_runtime.application.attachments.tools import (
+from muad_agent_runtime.application.attachments.tools import AttachmentToolSet, resolve_workspace_file
+from muad_agent_tools.runtime.attachments import DELIVER_ARTIFACT_TOOL
+from muad_agent_tools.shared.attachments import (
     ATTACHMENT_NOT_FOUND,
     ATTACHMENT_PATH_INVALID,
-    DELIVER_ARTIFACT_TOOL,
     AttachmentToolError,
-    AttachmentToolSet,
-    resolve_workspace_file,
 )
 
 

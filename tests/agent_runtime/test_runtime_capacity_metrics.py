@@ -21,6 +21,7 @@ from muad_agent_runtime.application.run_service import (
     BoundedAdmissionGate,
 )
 from muad_agent_runtime.infrastructure import db as runtime_db
+from muad_agent_runtime.infrastructure import db_timing
 from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     MemoryConsolidationJob,
@@ -28,6 +29,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunStatus,
 )
 from muad_api import render_metrics
+from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
 
@@ -47,6 +49,24 @@ async def capacity_db(
         yield async_tool_datastore
     finally:
         await runtime_db.dispose_engine()
+
+
+async def test_runtime_pool_timing_failure_does_not_change_checkout_or_return(
+    capacity_db: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts: list[str] = []
+
+    def fail_recording(name: str, elapsed: float) -> None:
+        attempts.append(name)
+        raise ValueError("metrics unavailable")
+
+    monkeypatch.setattr(db_timing, "record_latency", fail_recording)
+    engine = runtime_db.get_engine()
+    async with engine.connect() as connection:
+        assert await connection.scalar(text("SELECT 1")) == 1
+    assert attempts == ["db_pool_checkout_seconds", "db_connection_hold_seconds"]
+    assert isinstance(engine.pool, db_timing.TimedAsyncAdaptedQueuePool)
+    assert engine.pool.checkedout() == 0
 
 
 def _run(

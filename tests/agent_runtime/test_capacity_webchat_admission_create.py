@@ -715,6 +715,12 @@ async def test_b230_capacity_exceeded_rolls_back_without_fake_run(
                 tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
             )
             conversations_before = await _count_rows("conversation", tenant.tenant_id)
+            snapshots_before = await _count_rows("runtime_snapshot", tenant.tenant_id)
+            # 更新定义，确保本次需要新建快照，不能命中已提交的共享行。
+            agent = fake_resolve.response.agent
+            fake_resolve.response = fake_resolve.response.model_copy(
+                update={"agent": agent.model_copy(update={"revision": agent.revision + 1})}
+            )
             with pytest.raises(AppError) as denied:
                 await _start(
                     tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
@@ -723,6 +729,7 @@ async def test_b230_capacity_exceeded_rolls_back_without_fake_run(
             assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
             # 整事务回滚：无 Run、无提交记录、无事件，计数不变
             assert await _count_rows("run_record", tenant.tenant_id) == runs_before == 2
+            assert await _count_rows("runtime_snapshot", tenant.tenant_id) == snapshots_before
             assert await _count_rows("conversation", tenant.tenant_id) == conversations_before
             assert await _count_rows("canonical_event", tenant.tenant_id, conversation_id=third_conv) == 0
             assert await _count_rows("run_submission", tenant.tenant_id) == 2

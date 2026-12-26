@@ -11,7 +11,6 @@ from muad_agent_runtime.application.context_builder import DbBackedContextBuilde
 from muad_agent_runtime.application.context_settings import frozen_learning_payload
 from muad_agent_runtime.application.executor import build_registry
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
-from muad_agent_runtime.application.memory_tools import FORGET_TOOL
 from muad_agent_runtime.application.run_service import execution_defaults_of, snapshot_policy
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -19,6 +18,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     MemoryConsolidationJob,
 )
+from muad_agent_tools.runtime.memory import FORGET_TOOL
 from muad_console_platform.application.platform_settings_service import (
     MemoryQuotaReductionRequiresMaintenance,
 )

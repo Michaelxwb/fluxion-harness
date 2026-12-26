@@ -32,23 +32,27 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.agent import AgentRunner
 from muad_agent_core.model import ModelRequest, ModelResponse, ModelToolCall
-from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_core.tools import ToolCall, ToolConcurrency, ToolEffect, ToolError, ToolRegistry
 from muad_agent_runtime.application.draft_authorization import DraftActionAuthorization
 from muad_agent_runtime.application.executor import AgentRunnerExecutor, ExecutorEvent, ExecutorRequest
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
-from muad_agent_runtime.application.task_tools import (
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
+from muad_agent_runtime.infrastructure.db import get_session_factory as runtime_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation
+from muad_agent_tools.runtime.tasks import (
+    ANSWER_TASK_TOOL,
+    CANCEL_TASK_TOOL,
     CONFIRM_SCHEDULE_DRAFT_TOOL,
     DELETE_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_UPDATE_TOOL,
+    GET_SCHEDULE_TOOL,
     LIST_DELIVERY_TARGETS_TOOL,
+    LIST_SCHEDULES_TOOL,
     PAUSE_SCHEDULE_TOOL,
     REJECT_SCHEDULE_DRAFT_TOOL,
     RESUME_SCHEDULE_TOOL,
-    BackgroundTaskToolSet,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory as runtime_session_factory
-from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.main import app as worker_app
@@ -932,6 +936,32 @@ async def _invoke_action(
 
 def _dummy_draft() -> dict[str, Any]:
     return {"draft_id": str(uuid.uuid4()), "draft_hash": "sha256:" + "d" * 64}
+
+
+async def test_schedule_tools_preserve_read_keys_and_serial_actions(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation), client)
+    finally:
+        await client.aclose()
+
+    listing = registry.get(LIST_SCHEDULES_TOOL)
+    detail = registry.get(GET_SCHEDULE_TOOL)
+    assert listing.concurrency == detail.concurrency == ToolConcurrency.PARALLEL_READ
+    assert listing.resource_key and listing.resource_key({"page": 2}) == "schedules:list"
+    assert detail.resource_key and detail.resource_key({"schedule_id": "abc"}) == "schedule:abc"
+    assert detail.resource_key({"query": "周报"}) is None
+    targets = registry.get(LIST_DELIVERY_TARGETS_TOOL)
+    assert targets.effect == ToolEffect.READ
+    assert targets.concurrency == ToolConcurrency.SERIAL
+    for name in (DRAFT_SCHEDULE_UPDATE_TOOL, CANCEL_TASK_TOOL, ANSWER_TASK_TOOL):
+        action = registry.get(name)
+        assert action.effect == ToolEffect.WRITE
+        assert action.concurrency == ToolConcurrency.SERIAL
+        assert action.resource_key is None
+        assert action.write_targets and action.write_targets({}) == {"task"}
 
 
 async def test_confirm_and_reject_tools_exist_only_for_the_matching_intent(

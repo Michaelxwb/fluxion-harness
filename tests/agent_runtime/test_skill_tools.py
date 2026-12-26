@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
+import httpx
 import pytest
 import yaml
 from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunStatus
@@ -18,6 +20,7 @@ from muad_agent_core.model import (
     ModelRole,
     ModelToolCall,
 )
+from muad_agent_core.model.openai_provider import OpenAICompatibleProvider
 from muad_agent_core.prompt import MAX_CATALOG_ENTRIES
 from muad_agent_core.sandbox import DevUnsafeRunner
 from muad_agent_core.skill import (
@@ -30,6 +33,7 @@ from muad_agent_core.tools import (
     FailureLayer,
     ToolCall,
     ToolCapability,
+    ToolConcurrency,
     ToolDefinition,
     ToolEffect,
     ToolError,
@@ -37,30 +41,28 @@ from muad_agent_core.tools import (
     ToolResult,
 )
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
+from muad_agent_runtime.application.draft_authorization import DraftAction, DraftActionAuthorization
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     ExecutorRequest,
     ExecutorRunContext,
     ToolCallRecorder,
+    build_registry,
 )
-from muad_agent_runtime.application.skill_tools import (
-    EXECUTE_SKILL_TOOL,
-    EXECUTE_TOOL,
-    LOAD_SKILL_TOOL,
-    READ_SKILL_RESOURCE_TOOL,
-    SEARCH_SKILL_RESOURCE_TOOL,
-    SEARCH_SKILLS_TOOL,
-    build_skill_registry,
-)
+from muad_agent_runtime.application.skill_tools import EXECUTE_SKILL_TOOL, EXECUTE_TOOL, build_skill_registry
+from muad_agent_tools.runtime.skills import SEARCH_SKILL_RESOURCE_TOOL
+from muad_agent_tools.shared.skills import LOAD_SKILL_TOOL, READ_SKILL_RESOURCE_TOOL, SEARCH_SKILLS_TOOL
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
-from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill
+from muad_contracts import DeliveryRouteInput, ResolvedAgent, ResolvedModel, ResolvedSkill, ToolRetrySafety
 from muad_contracts.platform_settings import ToolResultSettings
+from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
 from muad_skill_sdk.skill_resources import (
     MAX_CONTEXT_LINES,
     RESOURCE_PAGE_BYTES,
     RESOURCE_PAGE_LINES,
 )
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 #: 外置阈值只从 schema 取（TASK-011 收敛：源码里不再有第二套默认常量）。
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
@@ -881,6 +883,112 @@ def _executor_request(skill: ResolvedSkill) -> ExecutorRequest:
     )
 
 
+def _chat_registry(
+    env: SkillEnv, monkeypatch: pytest.MonkeyPatch, action: DraftAction | None = None,
+) -> tuple[ExecutorRequest, ToolRegistry]:
+    from muad_agent_runtime.application import executor
+
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-internal-token")
+    monkeypatch.setattr(executor, "get_session_factory", async_sessionmaker)
+    context = ExecutorRunContext(
+        "tenant", uuid.uuid4(), uuid.uuid4(), uuid.uuid4(),
+        delivery_route=DeliveryRouteInput(channel="WECOM", bot_id="bot", external_user_id="user"),
+        submission_id=uuid.uuid4(),
+    )
+    skill = env.skill.model_copy(update={"key": EXECUTION_EXPORT_SKILL_KEY})
+    request = replace(
+        _executor_request(skill),
+        run_context=context,
+        execution_identity=executor.ExecutionIdentity(context.tenant_id, context.run_id, "owner", 1),
+        draft_action=DraftActionAuthorization(action, uuid.uuid4(), "hash", "ref", 1) if action else None,
+    )
+    registry = build_registry(
+        request=request, cache=env.cache, audit_writer=None, mcp_adapter=None,
+        task_client=Mock(spec=executor.WorkerTaskClient),
+        export_client=Mock(spec=executor.ConsoleExecutionExportClient),
+        delivery_client=Mock(spec=executor.GatewayDeliveryClient),
+    )
+    return request, registry
+
+
+async def test_chat_provider_receives_ordered_tools_and_unchanged_request_bytes(
+    skill_env: SkillEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application.executor import _agent_runner, _ModelResources
+    from muad_agent_runtime.application.model_call_trace import ModelCallTrace
+
+    request, registry = _chat_registry(skill_env, monkeypatch)
+    assert "ask_user" not in {tool.name for tool in registry.list()}
+    bodies: list[bytes] = []
+
+    def capture(post: httpx.Request) -> httpx.Response:
+        bodies.append(post.content)
+        choice = {"message": {"content": "ok"}, "finish_reason": "stop"}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as client:
+        provider = OpenAICompatibleProvider(
+            base_url=request.model.base_url, model=request.model.model_id, api_key=None, client=client,
+        )
+        models = _ModelResources(provider, None, None, ModelCallTrace(audit_enabled=False), False)
+        runner = _agent_runner(request, models, registry, None, None)
+        executor = AgentRunnerExecutor(runner=runner, request=request)
+        events = [event async for event in executor.run()]
+    assert "".join(str(event.data.get("delta", "")) for event in events) == "ok"
+    (body,) = bodies
+    names = [tool["function"]["name"] for tool in json.loads(body)["tools"]]
+    assert names == [tool.name for tool in registry.list()] == [
+        "execute", "skill_draft", "search_skills", "load_skill", "read_skill_resource",
+        "search_skill_resource", "read_attachment", "read_workspace_file", "search_attachment",
+        "list_attachments", "append_artifact", "deliver_artifact", "view_image", "write_artifact",
+        "create_archive", "export_skill_package", "export_execution_record", "list_delivery_targets",
+        "draft_schedule", "draft_schedule_update", "promote_run", "list_schedules", "get_schedule",
+        "pause_schedule", "resume_schedule", "cancel_schedule", "delete_schedule", "get_task",
+        "list_tasks", "cancel_task", "answer_task", "current_time", "recall", "forget", "remember",
+        "ask_user",
+    ]
+    # 按原始 HTTP 请求体核对提示、示例、Schema 键序及空白，不对 JSON 排序或重编码。
+    assert hashlib.sha256(body).hexdigest() == (
+        "2655fe7f6eea743b40946e7c5f6f8c4c623b14375ede174df9a923cdb6c939ac"
+    )
+
+
+def test_chat_tool_execution_contracts(skill_env: SkillEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, registry = _chat_registry(skill_env, monkeypatch)
+    tools = registry.list()
+    parallel = [tool for tool in tools if tool.concurrency is ToolConcurrency.PARALLEL_READ]
+    assert [tool.name for tool in parallel] == [
+        "search_skills", "read_skill_resource", "search_skill_resource",
+        "list_schedules", "get_schedule", "get_task", "list_tasks",
+    ]
+    assert all(tool.effect is ToolEffect.READ and tool.resource_key is not None for tool in parallel)
+    assert [tool.name for tool in tools if tool.retry_safety is ToolRetrySafety.IDEMPOTENT] == [
+        "deliver_artifact", "export_skill_package", "export_execution_record",
+    ]
+    assert [tool.name for tool in tools if tool.write_operation_key is not None] == ["deliver_artifact"]
+    assert [tool.name for tool in tools if not tool.externalizable_result] == [
+        "search_skills", "load_skill", "read_skill_resource", "search_skill_resource",
+        "read_attachment", "read_workspace_file", "search_attachment", "export_skill_package",
+        "export_execution_record", "recall", "forget", "remember",
+    ]
+    assert registry.get("execute").capabilities == {
+        ToolCapability.SKILL_EXECUTE, ToolCapability.WORKSPACE, ToolCapability.DRAFT,
+    }
+
+
+@pytest.mark.parametrize(("action", "bound"), [
+    ("CONFIRM", "confirm_schedule_draft"),
+    ("REJECT", "reject_schedule_draft"),
+])
+def test_chat_only_registers_the_authorized_draft_action(
+    skill_env: SkillEnv, monkeypatch: pytest.MonkeyPatch, action: DraftAction, bound: str,
+) -> None:
+    _, registry = _chat_registry(skill_env, monkeypatch, action)
+    names = [tool.name for tool in registry.list()]
+    assert names[names.index("delete_schedule") + 1:names.index("get_task")] == [bound]
+    assert set(names) & {"confirm_schedule_draft", "reject_schedule_draft"} == {bound}
+
+
 async def test_full_run_executes_skill_tool_and_feeds_result_to_model(skill_env: SkillEnv) -> None:
     provider = ScriptedProvider()
     runner = AgentRunner(
@@ -947,6 +1055,7 @@ async def test_misrouted_session_manager_can_use_workspace_in_same_run(
     )
     models = _ModelResources(provider, None, None, ModelCallTrace(audit_enabled=False), False)
     runner = _agent_runner(request, models, registry, None, None)
+    assert "ask_user" not in {tool.name for tool in registry.list()}
     result = await runner.run(AgentRunRequest(request.model.model_id, request.agent.instructions))
     assert result.status is AgentRunStatus.COMPLETED
     assert executed == [workspace]
@@ -1057,12 +1166,18 @@ async def test_search_skills_bounds_its_own_result(tmp_path: Path) -> None:
     assert payload["truncated"] is True
 
 
-async def test_search_skills_without_a_query_lists_the_catalog(tmp_path: Path) -> None:
+async def test_search_skills_without_a_query_lists_the_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """问「我有哪些技能」时模型没有关键词：省略/空 query 就是列全部，不是校验失败。"""
     registry = _registry_with_keys(tmp_path, "weather-query", "policy-check")
 
+    def unexpected_match(*_args: object) -> bool:
+        pytest.fail("Empty search should reuse the full catalog")
+
+    monkeypatch.setattr("muad_agent_runtime.application.skill_tools._matches", unexpected_match)
     omitted = await _call(registry, SEARCH_SKILLS_TOOL, {})
-    blank = await _call(registry, SEARCH_SKILLS_TOOL, {"query": "   "})
+    blank = await _call(registry, SEARCH_SKILLS_TOOL, {"query": " \t\u3000 "})
 
     expected = [
         "- weather-query: Name weather-query - description for weather-query",
@@ -1456,3 +1571,14 @@ async def test_missing_contract_pipeline_audit_and_finalization(tmp_path: Path) 
     for locale, expected in (("zh-CN", "技能缺少调用契约"), ("en-US", "lacks an invocation contract")):
         body = render_finalization(facts, locale=locale, include_technical=False)
         assert expected in body and "private" not in body
+
+
+async def test_search_resource_reports_invalid_utf8_after_hit_limit(tmp_path: Path) -> None:
+    path = "references/invalid.txt"
+    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD, path: b"hit\nhit\n" + b"line\n" * 3000 + b"\xff"})
+    payload = await _call(
+        env.registry,
+        SEARCH_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": path, "query": "hit", "max_hits": 1},
+    )
+    assert _error_code(payload) == "SKILL_RESOURCE_NOT_TEXT"

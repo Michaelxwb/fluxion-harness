@@ -12,6 +12,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from itertools import islice
 from uuid import UUID
 
 from muad_contracts import RunStatus
@@ -41,8 +42,13 @@ class ExecutionSupervisor:
         self._lock = asyncio.Lock()
         self._closing = False
         self._tasks: dict[UUID, asyncio.Task[object]] = {}
+        self._release_hints: dict[UUID, Callable[[], None]] = {}
+        self._queued: dict[UUID, asyncio.TimerHandle] = {}
+        self._waiters: dict[UUID, asyncio.Future[None]] = {}
+        self._yielding: set[UUID] = set()
         #: 已占槽但仍在锁外做 claim 的数量：槽预算 = 运行中 + 在领，防止并发领取超发
         self._pending = 0
+        self._slot_released = asyncio.Event()
         self._timeout = close_timeout_sec
 
     @property
@@ -57,12 +63,97 @@ class ExecutionSupervisor:
     def free_slots(self) -> int:
         return max(self._limit - len(self._tasks) - self._pending, 0)
 
+    async def wait_for_slot(self) -> None:
+        while not self.free_slots and not self._closing:
+            self._slot_released.clear()
+            await self._slot_released.wait()
+
     def active_runs(self) -> frozenset[UUID]:
         """当前占槽的 Run 只读快照（独立监督回收据此核验 PG 归属）。"""
         return frozenset(self._tasks)
 
+    def defer_if_active(self, run_id: UUID, wake: Callable[[], None]) -> bool:
+        """上一片段还在收尾时，合并同一 Run 的重查提示，释放槽后只唤醒一次。"""
+        if run_id not in self._tasks:
+            return False
+        self._release_hints[run_id] = wake
+        return True
+
     def _has_free_slot(self) -> bool:
         return not self._closing and len(self._tasks) + self._pending < self._limit
+
+    def note_queued(self, run_id: UUID, *, ttl_sec: float) -> None:
+        """直领遇阻只是本地提示。其他副本可能已领取，最多保留一个内联窗口。"""
+        if self._closing or self.free_slots or run_id in self._tasks or run_id in self._queued:
+            return
+        if len(self._queued) < self._limit:
+            self._queued[run_id] = asyncio.get_running_loop().call_later(
+                ttl_sec, self.forget_queued, run_id
+            )
+            self._wake_waiters()
+
+    def forget_queued(self, run_id: UUID) -> None:
+        expiry = self._queued.pop(run_id, None)
+        if expiry is not None:
+            expiry.cancel()
+
+    def _clear_queued(self) -> None:
+        for expiry in self._queued.values():
+            expiry.cancel()
+        self._queued.clear()
+
+    def _needs_slot(self) -> bool:
+        # 在途领取可能正好命中排队的 Run，等实际占满后才让位。
+        return (
+            not self._closing and len(self._tasks) == self._limit
+            and len(self._queued) > len(self._yielding)
+        )
+
+    def _wake_waiters(self) -> None:
+        if not self._waiters or not self._needs_slot():
+            return
+        for signal in islice(self._waiters.values(), len(self._queued) - len(self._yielding)):
+            if not signal.done():
+                signal.set_result(None)
+
+    async def wait_for_pressure(
+        self, run_id: UUID, task: asyncio.Task[object], *, deadline: float,
+        can_yield: Callable[[], bool],
+    ) -> None:
+        """只有已占槽的片段能让位。唤醒后与消费提示之间不再挂起。"""
+        loop = asyncio.get_running_loop()
+        while not task.done() and loop.time() < deadline:
+            owner = self._tasks.get(run_id)
+            if owner is None or run_id in self._waiters or run_id in self._yielding:
+                break
+            signal = loop.create_future()
+            self._waiters[run_id] = signal
+            self._wake_waiters()
+            try:
+                await asyncio.wait(
+                    (task, signal), timeout=deadline - loop.time(), return_when=asyncio.FIRST_COMPLETED
+                )
+                if task.done() or not signal.done() or self._closing or owner.cancelling():
+                    break
+                if not can_yield() or owner.done() or owner is not self._tasks.get(run_id):
+                    break
+                if self._needs_slot():
+                    self._yielding.add(run_id)
+                    return
+            finally:
+                signal.cancel()
+                del self._waiters[run_id]
+                self._wake_waiters()
+        if not task.done() and loop.time() < deadline:
+            await asyncio.wait((task,), timeout=deadline - loop.time())
+
+    def _release_slot(self, run_id: UUID | None = None) -> None:
+        if run_id is not None:
+            self._yielding.discard(run_id)
+        # 可能跳锁乱序补位。空槽足够才清空，否则由 _start 按实际领取的 ID 消除提示。
+        if self._queued and len(self._queued) <= self.free_slots:
+            self._clear_queued()
+        self._slot_released.set()
 
     async def submit(self, run_id: UUID, execution: Callable[[], Awaitable[object]]) -> bool:
         async with self._lock:
@@ -71,7 +162,9 @@ class ExecutionSupervisor:
             self._start(run_id, execution)
             return True
 
-    async def claim_and_submit(self, claim: Claim) -> bool:
+    async def claim_and_submit(
+        self, claim: Claim, *, on_full: Callable[[], None] | None = None
+    ) -> bool:
         """本地有槽才 claim：没有空闲槽时不触碰 PG（`claim` 不会被调用）。
 
         **claim 在锁外执行**：DB 往返（扫描 + 行锁 + 提交）在 800 用户下可达数十毫秒，
@@ -80,6 +173,9 @@ class ExecutionSupervisor:
         """
         async with self._lock:
             if not self._has_free_slot():
+                # 直领可提示空扫后休眠的泵转去等槽。泵自身不传回调，避免自唤醒。
+                if not self._closing and on_full is not None:
+                    on_full()
                 return False
             self._pending += 1
         admitted: tuple[UUID, Callable[[], Awaitable[object]]] | None = None
@@ -94,6 +190,8 @@ class ExecutionSupervisor:
                     if run_id not in self._tasks:
                         self._start(run_id, execution)
                         submitted = True
+                if not submitted:
+                    self._release_slot()
         return submitted
 
     def reclaim(self, run_id: UUID) -> bool:
@@ -110,11 +208,17 @@ class ExecutionSupervisor:
 
         task: asyncio.Task[object] = asyncio.create_task(invoke(), name=f"run:{run_id}")
         self._tasks[run_id] = task
+        self.forget_queued(run_id)
+        self._wake_waiters()
         task.add_done_callback(lambda completed: self._finished(run_id, completed))
 
     def _finished(self, run_id: UUID, task: asyncio.Task[object]) -> None:
         """单槽独立回收：成功/异常/取消都只释放本槽，不触碰其它槽。"""
         self._tasks.pop(run_id, None)
+        self._release_slot(run_id)
+        wake = self._release_hints.pop(run_id, None)
+        if wake is not None and not self._closing:
+            wake()
         if task.cancelled():
             return
         error = task.exception()
@@ -128,6 +232,8 @@ class ExecutionSupervisor:
     async def close(self) -> None:
         async with self._lock:
             self._closing = True
+            self._clear_queued()
+            self._slot_released.set()
             tasks = tuple(self._tasks.values())
             for task in tasks:
                 task.cancel()

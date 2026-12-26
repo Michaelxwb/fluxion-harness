@@ -10,6 +10,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,11 +23,18 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_builder import HISTORY_EVENT_TYPES
-from muad_agent_runtime.application.event_tail_hub import EventTailHub, NullWakeupHint, TailBatch
+from muad_agent_runtime.application.event_tail_hub import (
+    MISSING_RUN_STATUS,
+    CanonicalEventView,
+    EventTailHub,
+    NullWakeupHint,
+    TailBatch,
+    _Channel,
+)
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.public_events import project_public_fact
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale, read_reply_locale
-from muad_agent_runtime.application.run_events import EventWriter
+from muad_agent_runtime.application.run_events import EventAppend, EventWriter
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.db import get_session_factory
@@ -36,9 +44,12 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
     RunSubmission,
 )
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
 
@@ -228,17 +239,282 @@ async def test_run_terminal_refresh_is_one_batched_query_for_all_watched_runs(
         await hub.aclose()
 
 
+@pytest.mark.parametrize(
+    ("page_size", "after", "expected"),
+    [(4, 0, [1, 3, 5]), (2, 0, [1, 3]), (4, 3, [5]), (4, 5, [])],
+)
+async def test_tail_watermark_accounts_for_rows_ahead_of_counter(
+    tenant: TenantContext, page_size: int, after: int, expected: list[int],
+) -> None:
+    conversation_id, run_id = await _seed_run(tenant)
+    async with get_session_factory().begin() as session:
+        session.add_all([
+            CanonicalEvent(
+                tenant_id=tenant.tenant_id, conversation_id=conversation_id, run_id=run_id,
+                seq=seq, event_type="USER_MESSAGE", payload_json={"text": str(seq)},
+                is_deleted=seq == 7,
+            )
+            for seq in (1, 3, 5, 7)
+        ])
+    hub = EventTailHub(fallback_poll_sec=30, page_size=page_size)
+    reads, stop = _capture_sql("FROM runtime.canonical_event")
+    try:
+        async with asyncio.timeout(5), aclosing(hub.tail(
+            tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=after,
+        )) as tail:
+            first = await anext(tail)
+            assert [row.seq for row in first.rows] == expected
+            assert first.through_seq == 5
+            assert first.caught_up is (page_size > 2)
+            assert len(reads) == 1
+    finally:
+        stop()
+        await hub.aclose()
+
+
+async def test_new_tail_shares_one_page_from_earliest_concurrent_cursor(tenant: TenantContext) -> None:
+    conversation_id, run_id = await _seed_run(tenant)
+    async with get_session_factory().begin() as session:
+        await EventWriter(session).append_many([
+            EventAppend(tenant.tenant_id, conversation_id, run_id, "USER_MESSAGE", {"text": str(i)})
+            for i in range(42)
+        ])
+    hub = EventTailHub(fallback_poll_sec=30, page_size=2, window_rows=2)
+    reads, stop = _capture_sql("FROM runtime.canonical_event")
+    try:
+        async with (
+            asyncio.timeout(5),
+            aclosing(hub.tail(
+                tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=42,
+            )) as current,
+            aclosing(hub.tail(
+                tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=40,
+            )) as behind,
+        ):
+            latest, earlier = await asyncio.gather(anext(current), anext(behind))
+            assert latest.caught_up and not latest.rows
+            assert earlier.caught_up and [row.seq for row in earlier.rows] == [41, 42]
+            assert latest.through_seq == earlier.through_seq == 42
+            assert len(reads) == 1 and hub.stats().lagged_rebuilds == 0
+    finally:
+        stop()
+        await hub.aclose()
+
+
+async def _append_message(session: AsyncSession, tid: str, cid: uuid.UUID, rid: uuid.UUID) -> None:
+    await EventWriter(session).append_many([EventAppend(tid, cid, rid, "USER_MESSAGE", {"text": "x"})])
+
+
+async def test_poll_shares_one_snapshot_and_skips_nonterminal_wakes(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    other_cid, other_rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, run_id=rid)) as first,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=other_cid, run_id=other_rid)) as second,
+    ):
+        await asyncio.gather(anext(first), anext(second))
+        hits, stop = _capture_sql("SELECT")
+        try:
+            await hub._poll_channels()
+            await hub.refresh_run_states(force=False, tenant_id=tid, run_id=rid)
+        finally:
+            stop()
+        assert len(hits) == 1 and "runtime.conversation" in hits[0] and "runtime.run_record" in hits[0]
+        assert hub.stats().fallback_polls == hub.stats().run_state_queries == 1
+        assert hub.cached_run_status(tid, rid) == hub.cached_run_status(tid, other_rid) == "RUNNING"
+        assert hub.stats().wakeups == 0
+        async with get_session_factory().begin() as session:
+            await session.execute(
+                sa.update(RunRecord).where(RunRecord.id == rid).values(status="WAITING_TOOL")
+            )
+        await hub._poll_channels()
+        assert hub.cached_run_status(tid, rid) == "WAITING_TOOL"
+        assert hub.stats().wakeups == 0
+        # 没有 publish。即使终态和水位同时变化，同一个会话也只唤醒一次。
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+            await session.execute(sa.update(RunRecord).where(RunRecord.id == rid).values(status="COMPLETED"))
+        await hub._poll_channels()
+        assert hub.cached_run_status(tid, rid) == "COMPLETED"
+        assert hub.stats().wakeups == 1
+        assert [row.seq for row in (await anext(first)).rows] == [1]
+
+
+async def test_poll_wakes_on_first_terminal_and_missing_per_tenant(tenant: TenantContext) -> None:
+    tid, foreign = tenant.tenant_id, f"test-{uuid.uuid4()}"
+    cid, rid = await _seed_run(tenant, status="CANCELLED")
+    other_cid = uuid.uuid4()
+    async with get_session_factory().begin() as session:
+        session.add(Conversation(
+            id=other_cid, tenant_id=foreign, user_id=tenant.platform_user_id,
+            agent_id=tenant.agent_id, status="ACTIVE",
+        ))
+    hub = EventTailHub(fallback_poll_sec=30)
+    try:
+        async with (
+            asyncio.timeout(5), aclosing(hub),
+            aclosing(hub.tail(tenant_id=tid, conversation_id=cid, run_id=rid)) as local,
+            aclosing(hub.tail(tenant_id=foreign, conversation_id=other_cid, run_id=rid)) as other,
+        ):
+            await asyncio.gather(anext(local), anext(other))
+            hits, stop = _capture_sql("SELECT")
+            try:
+                await hub._poll_channels()
+            finally:
+                stop()
+            assert len(hits) == 2
+            assert hub.cached_run_status(tid, rid) == "CANCELLED"
+            assert hub.cached_run_status(foreign, rid) == MISSING_RUN_STATUS
+            assert hub.stats().wakeups == 2
+            await asyncio.gather(anext(local), anext(other))
+            await hub._poll_channels()
+            assert hub.stats().wakeups == 2
+    finally:
+        async with get_session_factory().begin() as session:
+            await session.execute(sa.delete(Conversation).where(Conversation.tenant_id == foreign))
+
+
+async def test_poll_conversation_only_recovers_lost_hint_without_querying_runs(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as stream,
+    ):
+        await anext(stream)
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        hits, stop = _capture_sql("SELECT")
+        try:
+            await hub._poll_channels()
+        finally:
+            stop()
+        assert len(hits) == 1 and "runtime.run_record" not in hits[0]
+        assert hub.stats().run_state_queries == 0 and hub.stats().wakeups == 1
+        assert [row.seq for row in (await anext(stream)).rows] == [1]
+
+
+async def test_poll_does_not_restore_released_watches_or_hide_new_subscribers(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant, status="COMPLETED")
+    new_cid, new_rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    read, resume = asyncio.Event(), asyncio.Event()
+
+    class PausedSession(AsyncSession):
+        async def close(self) -> None:
+            await super().close()
+            read.set()
+            await resume.wait()
+
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, run_id=rid)) as old,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=new_cid, run_id=new_rid)) as new,
+        asyncio.TaskGroup() as tasks,
+    ):
+        await anext(old)
+        hub.bind_session_factory(lambda: async_sessionmaker(runtime_db.get_engine(), class_=PausedSession))
+        tasks.create_task(hub._poll_channels())
+        await read.wait()
+        hub.bind_session_factory(get_session_factory)
+        await old.aclose()
+        await anext(new)
+        cold = tasks.create_task(hub.refresh_run_states(force=False))
+        await asyncio.sleep(0)
+        assert not cold.done()
+        resume.set()
+        await cold
+        assert hub.cached_run_status(tid, rid) is None
+        assert hub.cached_run_status(tid, new_rid) == "RUNNING"
+        assert hub.stats().wakeups == 1  # 独立冷填充未联查水位，仍应唤醒。
+
+
+async def test_timeout_cannot_skip_a_concurrent_shared_read(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as stream,
+    ):
+        await anext(stream)
+        channel = hub._channels[tid, cid]
+
+        async def timeout(_subscriber: object) -> bool:
+            if channel.read_seq == 0:
+                await hub._shared_read(channel)
+            return False
+
+        monkeypatch.setattr(hub, "_wait", timeout)
+        assert not (await anext(stream)).rows  # 超时空批使下一轮跳过主动读取。
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        batch = await anext(stream)
+        assert batch.caught_up and [row.seq for row in batch.rows] == [1]
+
+        # 另一个读者在超时空批已交给调用方、生成器尚未恢复时推进，不会设置 waiter。
+        assert not (await anext(stream)).rows
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        await hub._shared_read(channel)
+
+        class GuardedWaiter(asyncio.Event):
+            clears = 0
+
+            def clear(self) -> None:
+                # 同步空转会阻塞事件循环，单靠 asyncio.timeout 无法让失败用例退出。
+                self.clears += 1
+                assert self.clears <= 2, "追尾循环没有交付已读入的行"
+                super().clear()
+
+        channel.subscribers[0].waiter = GuardedWaiter()
+        batch = await anext(stream)
+        assert batch.caught_up and [row.seq for row in batch.rows] == [2]
+
+
+async def test_read_page_advances_past_old_watermark_without_reopening_closed_channels(
+    tenant: TenantContext,
+) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as stream,
+    ):
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        assert (await anext(stream)).through_seq == 1
+        async with get_session_factory().begin() as session:
+            await EventWriter(session).append_many([
+                EventAppend(tid, cid, rid, "USER_MESSAGE", {"text": str(i)}) for i in (2, 3)
+            ])
+        hub.advance_watermark(tid, cid, 2)
+        hub.advance_watermark(tid, cid, 1)
+        batch = await anext(stream)
+        assert [row.seq for row in batch.rows] == [2, 3]
+        assert batch.through_seq == 3 and batch.caught_up
+    hub.advance_watermark(tid, cid, 4)
+    assert hub.stats().wakeups == 1 and hub.stats().active_channels == 0
+
+
 async def test_terminal_status_refresh_wakes_subscribers_and_synthesizes_stop(
     tenant: TenantContext,
 ) -> None:
     conversation_id, run_id = await _seed_run(tenant)
-    hub = EventTailHub(fallback_poll_sec=0.05, hint=NullWakeupHint())
+    hub = EventTailHub(fallback_poll_sec=30, hint=NullWakeupHint())
     consumer = _Consumer(hub, tenant.tenant_id, conversation_id, run_id)
     try:
-        await _wait_until(
-            lambda: hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING",
-            what="initial batch run state",
-        )
+        await _wait_until(lambda: bool(consumer.batches), what="initial batch")
+        await hub._poll_channels()
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING"
         initial_batches = len(consumer.batches)
         async with get_session_factory()() as session:
             await session.execute(
@@ -247,10 +523,9 @@ async def test_terminal_status_refresh_wakes_subscribers_and_synthesizes_stop(
                 .values(status="FAILED", error_code="RUN_ABANDONED", update_time=sa.func.now())
             )
             await session.commit()
-        await _wait_until(
-            lambda: hub.cached_run_status(tenant.tenant_id, run_id) == "FAILED",
-            what="terminal status observed by batch poll",
-        )
+        await hub._poll_channels()
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "FAILED"
+        assert hub.stats().wakeups == 1
         await _wait_until(
             lambda: len(consumer.batches) > initial_batches,
             what="terminal status wakes tail subscriber",
@@ -681,3 +956,205 @@ async def test_reply_locale_replays_internally_without_entering_public_or_model_
     finally:
         await session.close()
         await hub.aclose()
+
+
+async def test_committed_local_deltas_reuse_window_and_match_replay(
+    locale_source: tuple[RunRecord, uuid.UUID],
+) -> None:
+    run, submission_id = locale_source
+    tid, cid = run.tenant_id, run.conversation_id
+    hub = EventTailHub(fallback_poll_sec=30)
+    service, session = _service(hub)
+    async with (
+        asyncio.timeout(5), aclosing(hub), aclosing(session),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as first,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as second,
+    ):
+        await asyncio.gather(anext(first), anext(second))
+        hits, stop = _capture_sql("FROM runtime.canonical_event")
+        try:
+            delivered = []
+            for text in ("首\x00段", "后续"):
+                payload = {"delta": text, "reply_generation": 1}
+                await service._persist_event(run, submission_id, "message.delta", payload, flush_now=True)
+                payload["delta"] = "changed by caller"
+                batch = await anext(first)
+                assert batch.caught_up and len(batch.rows) == 1
+                delivered.extend(batch.rows)
+            assert list((await anext(second)).rows) == delivered
+            assert not hits, "已提交的连续本地增量不应再次查询事件表"
+        finally:
+            stop()
+        async with aclosing(EventTailHub()) as remote, aclosing(
+            remote.tail(tenant_id=tid, conversation_id=cid)
+        ) as replay:
+            assert list((await anext(replay)).rows) == delivered
+        assert [r.payload_json["delta"] for r in delivered] == ["首␀段", "后续"]
+
+
+async def test_lagging_subscriber_reuses_read_page(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as reader,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as slow,
+    ):
+        await asyncio.gather(anext(reader), anext(slow))
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        await hub.publish(tenant_id=tid, conversation_id=cid)
+        page = await anext(reader)
+        before = hub.stats().upstream_rounds
+        assert [r.seq for r in page.rows] == [1]
+        assert await anext(slow) == page
+        assert hub.stats().upstream_rounds == before
+
+
+async def test_reconnect_while_shared_reader_is_behind_without_hint(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30, page_size=1)
+    async with get_session_factory().begin() as session:
+        for _ in range(4):
+            await _append_message(session, tid, cid, rid)
+    async with asyncio.timeout(5), aclosing(hub), aclosing(
+        hub.tail(tenant_id=tid, conversation_id=cid)
+    ) as reader:
+        assert [r.seq for r in (await anext(reader)).rows] == [1]
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        await hub.check_run_cursor(tenant_id=tid, run_id=rid, after_seq=5)
+        async with aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=5)) as latest:
+            batch = await anext(latest)
+            assert batch.caught_up and not batch.rows and batch.through_seq == 5
+        assert [(await anext(reader)).rows[0].seq for _ in range(4)] == [2, 3, 4, 5]
+
+
+def _pause_tail_page(
+    hub: EventTailHub, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    reading, resume = asyncio.Event(), asyncio.Event()
+    original = hub._page_with_watermark_in
+
+    async def pause(
+        session: AsyncSession, channel: _Channel, *, after_seq: int,
+    ) -> tuple[int, list[CanonicalEventView]]:
+        result = await original(session, channel, after_seq=after_seq)
+        reading.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(hub, "_page_with_watermark_in", pause)
+    return reading, resume
+
+
+async def test_lagging_subscriber_joins_inflight_page_instead_of_losing_wakeup(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as reader,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as slow,
+        asyncio.TaskGroup() as tasks,
+    ):
+        await asyncio.gather(anext(reader), anext(slow))
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        await hub.publish(tenant_id=tid, conversation_id=cid)
+        assert [r.seq for r in (await anext(reader)).rows] == [1]
+        async with get_session_factory().begin() as session:
+            await _append_message(session, tid, cid, rid)
+        await hub.publish(tenant_id=tid, conversation_id=cid)
+        reading, resume = _pause_tail_page(hub, monkeypatch)
+        before = hub.stats().upstream_rounds
+        current = tasks.create_task(anext(reader))
+        await reading.wait()
+        lagged = tasks.create_task(anext(slow))
+        await asyncio.sleep(0)
+        resume.set()
+        assert [r.seq for r in (await current).rows] == [2]
+        assert [r.seq for r in (await lagged).rows] == [1, 2]
+        assert hub.stats().upstream_rounds == before + 1
+
+
+async def test_local_delta_with_missing_predecessor_or_extra_fields_reads_pg(
+    locale_source: tuple[RunRecord, uuid.UUID],
+) -> None:
+    run, submission_id = locale_source
+    tid, cid = run.tenant_id, run.conversation_id
+    hub = EventTailHub(fallback_poll_sec=30)
+    service, session = _service(hub)
+    async with (
+        asyncio.timeout(5), aclosing(hub), aclosing(session),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as stream,
+    ):
+        await anext(stream)
+        before = hub.stats().upstream_rounds
+        async with get_session_factory().begin() as other:
+            await _append_message(other, tid, cid, run.id)
+        data = {"delta": "两行", "reply_generation": 0}
+        await service._persist_event(run, submission_id, "message.delta", data)
+        assert [r.seq for r in (await anext(stream)).rows] == [1, 2]
+        await service._persist_event(run, submission_id, "message.delta", {**data, "extra": ("a", "b")})
+        (row,) = (await anext(stream)).rows
+        assert row.seq == 3 and row.payload_json["extra"] == ["a", "b"]
+        assert hub.stats().upstream_rounds == before + 2
+
+
+async def test_rolled_back_delta_never_wakes_or_advances_local_tail(
+    locale_source: tuple[RunRecord, uuid.UUID], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run, submission_id = locale_source
+    tid, cid = run.tenant_id, run.conversation_id
+    hub = EventTailHub(fallback_poll_sec=30)
+    service, session = _service(hub)
+
+    async def fail_commit(writing: AsyncSession) -> None:
+        assert await writing.scalar(sa.select(CanonicalEvent.seq).where(CanonicalEvent.run_id == run.id)) == 1
+        assert not hub.stats().wakeups
+        raise sa.exc.SQLAlchemyError("commit failed")
+
+    async with (
+        asyncio.timeout(5), aclosing(hub), aclosing(session),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as stream,
+    ):
+        await anext(stream)
+        data = {"delta": "未提交", "reply_generation": 0}
+        with monkeypatch.context() as patch, pytest.raises(AppError) as error:
+            patch.setattr(AsyncSession, "commit", fail_commit)
+            await service._persist_event(run, submission_id, "message.delta", data)
+        assert error.value.code == ErrorCode.RUN_EVENT_PERSISTENCE_FAILED
+        assert hub.stats().wakeups == 0 and hub._channels[tid, cid].read_seq == 0
+        assert await hub.watermark(tenant_id=tid, conversation_id=cid) == 0
+        await service._persist_event(run, submission_id, "message.delta", {**data, "delta": "已提交"})
+        (row,) = (await anext(stream)).rows
+        assert row.seq == 1 and row.payload_json["delta"] == "已提交"
+
+
+async def test_local_commit_during_initial_read_preserves_snapshot_then_reads_delta(
+    locale_source: tuple[RunRecord, uuid.UUID], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run, submission_id = locale_source
+    tid, cid = run.tenant_id, run.conversation_id
+    hub = EventTailHub(fallback_poll_sec=30)
+    service, session = _service(hub)
+    reading, resume = _pause_tail_page(hub, monkeypatch)
+    async with (
+        asyncio.timeout(5), aclosing(hub), aclosing(session),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as stream,
+        asyncio.TaskGroup() as tasks,
+    ):
+        first = tasks.create_task(anext(stream))
+        await reading.wait()
+        data = {"delta": "提交", "reply_generation": 1}
+        await service._persist_event(run, submission_id, "message.delta", data)
+        resume.set()
+        assert await first == TailBatch(rows=(), through_seq=0, caught_up=True)
+        (row,) = (await anext(stream)).rows
+        assert row.seq == 1 and row.payload_json == data
+        assert hub.stats().upstream_rounds == 2 and not hub.stats().fallback_polls

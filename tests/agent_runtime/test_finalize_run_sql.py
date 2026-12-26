@@ -16,7 +16,8 @@ from muad_agent_runtime.application.channel_notifications import (
     KIND_RUN_COMPLETED,
     write_run_notification,
 )
-from muad_agent_runtime.application.executor import ExecutionDefaults
+from muad_agent_runtime.application.context_builder import SkillRecovery
+from muad_agent_runtime.application.executor import ExecutionDefaults, ExecutorRunContext
 from muad_agent_runtime.application.memory_job_enqueue import enqueue_completed
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
@@ -211,12 +212,9 @@ async def test_finalize_run_merges_lock_admission_notification_sql(
     assert len(feed_statements) == 1 and "last_seq" in feed_statements[0]
     assert "FOR UPDATE" not in feed_statements[0]
     assert not any("channel_notification_feed" in s and "FOR UPDATE" in s for s in statements)
-    sequence_updates = [
-        s
-        for s in statements
-        if "UPDATE runtime.conversation SET" in s and "last_seq" in s
-    ]
-    assert len(sequence_updates) == 1
+    updates = [s for s in statements if "UPDATE runtime.conversation SET" in s]
+    assert len(updates) == 1
+    assert "last_seq" in updates[0] and "last_message_at" in updates[0]
 
     factory = get_session_factory()
     async with factory() as session:
@@ -285,6 +283,37 @@ async def test_finalize_run_merges_lock_admission_notification_sql(
         assert feed is not None and feed.last_seq == 1
 
 
+async def test_finalize_run_ignores_replayed_family_from_previous_epoch(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    seed = await _seed_run(tenant, fake_resolve)
+    factory = get_session_factory()
+    async with factory() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
+        service = _service(session, fake_resolve)
+        context = ExecutorRunContext(
+            tenant_id=tenant.tenant_id,
+            run_id=seed.run_id,
+            conversation_id=seed.conversation_id,
+            user_id=seed.user_id,
+            submission_id=seed.submission_id,
+        )
+        restored = service._restored_run_context(
+            run, context, SkillRecovery(first_family="skill:report")
+        )
+        assert restored is not None and restored.task_family == "skill:report"
+        # Keep the same owner and Run so only the epoch invalidates the replay.
+        run.execution_epoch += 1
+        await session.commit()
+        await service._finalize_run(run, seed.submission_id, "done", agent_key="agent")
+
+    async with factory() as session:
+        settled = await session.get(RunRecord, seed.run_id)
+        assert settled is not None and settled.status == RunStatus.COMPLETED
+        assert settled.task_family == f"agent:{tenant.agent_id}"
+
+
 async def test_finalize_run_cancelled_path_keeps_events_and_release_consistent(
     tenant: TenantContext, fake_resolve: FakeResolveClient
 ) -> None:
@@ -301,6 +330,8 @@ async def test_finalize_run_cancelled_path_keeps_events_and_release_consistent(
         )
     assert event.data["status"] == "CANCELLED"
     async with get_session_factory()() as session:
+        conversation = await session.get(Conversation, seed.conversation_id)
+        assert conversation is not None and conversation.last_message_at is None
         run = await session.get(RunRecord, seed.run_id)
         assert run is not None and run.status == "CANCELLED"
         assert run.admission_released_at is not None

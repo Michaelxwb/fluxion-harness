@@ -21,6 +21,7 @@ from muad_agent_runtime.application.memory_context import MemoryContextLoader
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
 from muad_agent_runtime.application.run_events import DeltaWindow
 from muad_agent_runtime.application.run_service import build_snapshot
+from muad_agent_runtime.application.task_family import derive_task_family
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import MemoryScope, UserMemory
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
@@ -41,6 +42,26 @@ def test_skill_family_from_tool_calls() -> None:
     assert skill_family_from_tool_calls([unrelated, alias]) is None
     assert skill_family_from_tool_calls([unrelated]) is None
     assert skill_family_from_tool_calls([]) is None
+
+
+def test_long_skill_keys_have_distinct_bounded_families_on_call_and_replay() -> None:
+    def family(key: str) -> str:
+        arguments = {"target": "skill", "skill_key": key}
+        call = ModelToolCall(id="c1", name="execute", arguments=arguments)
+        result = skill_family_from_tool_calls([call])
+        events = [
+            {"event_type": "ASSISTANT_TURN", "payload": {"tool_calls": [
+                {"id": "c1", "name": "execute", "arguments": arguments},
+            ]}},
+            {"event_type": "TOOL_CALL", "payload": {"tool_call_id": "c1", "status": "OK"}},
+        ]
+        assert result == derive_task_family(events, agent_id="a")
+        assert result is not None and len(result) <= 64
+        return result
+
+    assert family("s" * 58) == "skill:" + "s" * 58
+    assert family("s" * 59).startswith("skill-hash:")
+    assert family("s" * 127 + "a") != family("s" * 127 + "b")
 
 
 async def _seed(tenant: str, user: uuid.UUID) -> None:
@@ -72,7 +93,9 @@ async def _seed(tenant: str, user: uuid.UUID) -> None:
         await session.commit()
 
 
-async def _keys(tenant: str, user: uuid.UUID, family: str | None, *, enabled: bool) -> list[str]:
+async def _keys(
+    tenant: str, user: uuid.UUID, family: str | None, *, enabled: bool, next_family: str | None = None,
+) -> list[str]:
     factory = get_session_factory()
     cache = MemoryCandidateCache(
         MemoryQueries(factory),
@@ -87,6 +110,8 @@ async def _keys(tenant: str, user: uuid.UUID, family: str | None, *, enabled: bo
     )
     if family is not None:
         loader.set_task_family(family)
+    if next_family is not None:
+        loader.set_task_family(next_family)
     component = await loader.refresh()
     assert component is not None
     return [item.record.memory_key for item in component.block.items]
@@ -107,6 +132,9 @@ async def test_s01_family_lane_follows_skill_and_agent_fallback(database_guard: 
         assert "exp.skill" in skill_keys
         assert "exp.agent" not in skill_keys
         assert "exp.proposed" not in skill_keys
+        assert await _keys(tenant, user, "skill:demo", enabled=True, next_family="skill:later") == skill_keys
+        switched = await _keys(tenant, user, f"agent:{AGENT_ID}", enabled=True, next_family="skill:demo")
+        assert switched == skill_keys
 
         agent_keys = await _keys(tenant, user, f"agent:{AGENT_ID}", enabled=True)
         assert "exp.agent" in agent_keys

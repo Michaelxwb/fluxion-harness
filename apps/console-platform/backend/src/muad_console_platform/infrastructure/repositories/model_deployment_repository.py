@@ -14,7 +14,7 @@ from typing import Any, cast
 from sqlalchemy import CursorResult, and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models.control import ModelCredential, ModelDeployment
+from ..models.control import ModelCredential, ModelDefinition, ModelDeployment
 
 
 def _execution_member_predicates(tenant_id: str) -> tuple[Any, ...]:
@@ -152,47 +152,48 @@ class ModelDeploymentRepository:
         )
         return bool(exists)
 
-    def _execution_credential_query(self, tenant_id: str) -> Any:
-        return (
-            select(ModelCredential)
-            .select_from(_member_join())
-            .where(*_execution_member_predicates(tenant_id))
+    async def find_frozen_binding(
+        self, tenant_id: str, model_id: uuid.UUID, deployment_id: uuid.UUID, credential_id: uuid.UUID
+    ) -> tuple[uuid.UUID, ModelCredential] | None:
+        """同一快照读取成员实际绑定和请求的凭据，区分换绑（409）与缺失（404）。"""
+        rows = await self._session.execute(
+            select(ModelDeployment.credential_id, ModelCredential)
+            .select_from(ModelDeployment)
+            .join(ModelDefinition, ModelDefinition.id == ModelDeployment.model_id)
+            .join(ModelCredential, ModelCredential.tenant_id == ModelDeployment.tenant_id)
+            .where(
+                ModelDefinition.tenant_id == tenant_id,
+                ModelDefinition.is_deleted.is_(False),
+                ModelDeployment.tenant_id == tenant_id,
+                ModelDeployment.model_id == model_id,
+                ModelDeployment.id == deployment_id,
+                ModelDeployment.is_deleted.is_(False),
+                ModelCredential.id == credential_id,
+                ModelCredential.is_deleted.is_(False),
+            )
+            .execution_options(populate_existing=True)
         )
-
-    async def find_execution_credential(
-        self, tenant_id: str, model_id: uuid.UUID
-    ) -> ModelCredential | None:
-        """该模型当前可执行成员的凭据（按成员名稳定排序取第一条）。
-
-        这是成员选取落地（按 Run 冻结）之前的**过渡解析口径**：只回答"当前有哪些成员可以
-        执行"，不做加权均衡；没有可用成员即"没有执行入口"（调用方按 CREDENTIAL_MISSING
-        报错，不退回任何旧列或环境变量）。
-        """
-        credential: ModelCredential | None = await self._session.scalar(
-            self._execution_credential_query(tenant_id)
-            .where(ModelDeployment.model_id == model_id)
-            .order_by(ModelDeployment.key, ModelDeployment.id)
-            .limit(1)
-        )
-        return credential
+        return rows.tuples().one_or_none()
 
     async def find_execution_selection(
         self, tenant_id: str, model_id: uuid.UUID
     ) -> tuple[ModelDeployment, ModelCredential] | None:
         """取首个可执行成员及其凭据（一次 JOIN）；供受理材料一次解析复用。"""
-        row = (
-            await self._session.execute(
-                self._execution_credential_query(tenant_id)
-                .add_columns(ModelDeployment)
-                .where(ModelDeployment.model_id == model_id)
-                .order_by(ModelDeployment.key, ModelDeployment.id)
-                .limit(1)
+        rows = await self._session.execute(
+            select(ModelDeployment, ModelCredential)
+            .select_from(_member_join())
+            .join(ModelDefinition, ModelDefinition.id == ModelDeployment.model_id)
+            .where(
+                *_execution_member_predicates(tenant_id),
+                ModelDeployment.model_id == model_id,
+                ModelDefinition.tenant_id == tenant_id,
+                ModelDefinition.is_deleted.is_(False),
             )
-        ).first()
-        if row is None:
-            return None
-        credential, deployment = row
-        return deployment, credential
+            .order_by(ModelDeployment.key, ModelDeployment.id)
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        return rows.tuples().one_or_none()
 
     async def find_execution_credentials(
         self, tenant_id: str, model_ids: list[uuid.UUID]

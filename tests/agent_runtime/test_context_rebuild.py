@@ -146,10 +146,12 @@ async def test_e01_rebuild_is_deterministic_and_matches_the_independent_oracle(
     second = await _builder().load_history(
         tenant_id=tenant.tenant_id,
         conversation_id=conversation_id,
-        user_id=None,
+        user_id=tenant.platform_user_id,
         budget_tokens=100_000,
     )
 
+    assert first.covered_seq == second.covered_seq == 3
+    assert first.head_end_seq is second.head_end_seq is None
     # 同一份库、两个独立实例（换 Pod 的等价物）⇒ 逐字节相同。
     assert [message.content for message in first.messages] == [
         message.content for message in second.messages

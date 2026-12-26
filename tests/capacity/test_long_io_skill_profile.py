@@ -189,6 +189,7 @@ def _minimal_report() -> dict[str, Any]:
             "admission_total": {},
             "first_delta_ms": {},
             "db_pool": {},
+            "event_batch": {},
             "redis": {"commands": 1},
             "event_loop_lag_ms": {},
             "processes": {"units": {}},
@@ -220,6 +221,51 @@ def test_report_schema_and_markdown_render_complete_sections() -> None:
     broken = json.loads(json.dumps(report))
     del broken["steps"][0]["runtime"]["redis"]
     assert any("runtime missing redis" in error for error in profile_module.report_schema_errors(broken))
+
+
+def test_runtime_report_reconciles_pool_window_and_groups_by_outcome() -> None:
+    phases = (
+        "enqueue", "queue", "flush", "lock", "conversation_lock", "run_lock",
+        "continuation_lock", "clock", "seq", "insert", "commit",
+    )
+    rows = [
+        'db_pool_checkout_total{status="ok"} 3',
+        'db_pool_checkout_total{status="timeout"} 1',
+        "event_batch_events_total 5",
+        "event_batch_flushes_total 2",
+    ]
+    for name, labels, count in (
+        ("db_pool_checkout", "", 4),
+        ("db_connection_hold", "", 2),
+        ("event_batch_wait", '{status="ok"}', 3),
+        ("event_batch_wait", '{status="failed"}', 1),
+        ("event_batch_wake", '{status="failed"}', 1),
+        *((f"event_batch_{phase}", "", 2) for phase in phases),
+    ):
+        rows.extend((
+            f"{name}_seconds_count{labels} {count}",
+            f"{name}_seconds_sum{labels} {count * 0.002}",
+            f"{name}_seconds_le_10ms{labels} {count}",
+        ))
+    samples = diag.parse_metrics("\n".join(rows))
+    runtime = profile_module._runtime_metrics(samples, {}, 1.0, 0, {}, [])
+    pool, batch = runtime["db_pool"], runtime["event_batch"]
+    assert pool["checkouts"] == {"status=ok": 3, "status=timeout": 1}
+    assert pool["returns"] == 2 and pool["checked_out_delta"] == 1
+    assert pool["checkout_ms"]["all"]["count"] == 4
+    assert pool["hold_ms"]["all"]["count"] == 2
+    assert batch["groups"] == {"status=ok": 3, "status=failed": 1}
+    assert batch["events"] == 5 and batch["flushes"] == 2
+    assert batch["wait_ms"]["status=ok"]["count"] == 3
+    assert batch["wake_ms"]["status=failed"]["count"] == 1
+    for phase in phases:
+        assert batch[f"{phase}_ms"]["all"]["mean_ms"] == 2.0
+    report = _minimal_report()
+    report["steps"][0]["runtime"] = runtime
+    markdown = profile_module.render_markdown(report)
+    assert "| 1 | 3 | 1 | 0 | 0 | 2 | 1 |" in markdown
+    assert "| db_pool | hold | all | 2 |" in markdown
+    assert "| event_batch | wait | status=failed | 1 |" in markdown
 
 
 # --------------------------------------------------------------------------------------

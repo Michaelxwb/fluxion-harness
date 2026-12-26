@@ -152,6 +152,8 @@ uv run python scripts/capacity/long_io_skill_profile.py \
   --ladder 1,2 --json-out /tmp/longio-profile.json --report-out /tmp/longio-profile.md
 ```
 
+每个阶梯的 `runtime.db_pool` 按结果统计取连接次数，并记录归还次数和持有时长。连接可能跨越采样窗口，单次取还差值不能证明泄漏。`runtime.event_batch` 分别统计事件组排队、整批写入和提交后通知。不同计数单位的均值不可直接相加。详见 `PLAYBOOK.md`。
+
 ## diag.py — 诊断子命令
 
 ```bash

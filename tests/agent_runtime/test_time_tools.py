@@ -12,12 +12,12 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
-from muad_agent_core.time_tools import (
+from muad_agent_core.prompt.unattended import resolve_zone
+from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_tools.shared.time_tools import (
     CURRENT_TIME_TOOL,
     TimeToolSet,
-    resolve_zone,
 )
-from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
 
 #: 注入的固定时刻（UTC 01:30 == 亚洲/上海 09:30）
 FIXED_INSTANT = datetime(2026, 10, 2, 1, 30, 0, tzinfo=UTC)

@@ -197,18 +197,18 @@ def test_short_confirmation_without_pending_is_a_normal_message() -> None:
 
 def test_parse_options_validates_and_normalizes() -> None:
     from muad_agent_core.tools import ToolError
-    from muad_agent_runtime.application.human_question import _parse_options
+    from muad_agent_tools.runtime.questions import parse_options
 
-    assert _parse_options(None) == []
-    assert _parse_options([{"id": "approve", "label": "批准"}]) == [
+    assert parse_options(None) == []
+    assert parse_options([{"id": "approve", "label": "批准"}]) == [
         {"id": "approve", "label": "批准"}
     ]
     with pytest.raises(ToolError):
-        _parse_options([{"id": "dup", "label": "a"}, {"id": "dup", "label": "b"}])
+        parse_options([{"id": "dup", "label": "a"}, {"id": "dup", "label": "b"}])
     with pytest.raises(ToolError):
-        _parse_options([{"id": "", "label": "a"}])
+        parse_options([{"id": "", "label": "a"}])
     with pytest.raises(ToolError):
-        _parse_options([])
+        parse_options([])
 
 
 def test_memory_confirmation_prompt_formats_expiry_in_user_timezone() -> None:

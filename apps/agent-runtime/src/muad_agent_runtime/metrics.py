@@ -179,9 +179,9 @@ WEBCHAT_RETENTION_METRIC: Final = "webchat_retention_total"
 WEBCHAT_RETENTION_REMOVED_METRIC: Final = "webchat_retention_removed_total"
 
 # --- 诊断分段计时（1000 用户容量瓶颈定位） -----------------------------------------------
-#: 从连接池取连接的等待时长。SQLAlchemy 公开的 `checkout` 事件在连接**已取到**之后才触发，
-#: 排队时长只能在池的取连接处测（`db_timing.TimedAsyncAdaptedQueuePool`）。
+#: Pool.connect 从调用到返回或抛错的耗时，含排队、建连、探活和池内重试。
 DB_POOL_CHECKOUT_SECONDS: Final = "db_pool_checkout_seconds"
+DB_POOL_CHECKOUT_TOTAL: Final = "db_pool_checkout_total"
 #: 连接从 checkout 到 checkin 的持有时间（事务 + 事务间空闲都在内）。
 DB_CONNECTION_HOLD_SECONDS: Final = "db_connection_hold_seconds"
 #: SQLAlchemy 会话 commit 的墙钟（含 flush；用于拆分 select/capacity 的 commit 尾巴）。
@@ -207,9 +207,11 @@ RUN_FINALIZE_SECONDS: Final = "run_finalize_seconds"
 RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL: Final = "run_post_commit_notice_failures_total"
 #: 终态事务分段：lock/cancel/run_cas/release/events/submission/notification/activity/memory/commit。
 RUN_FINALIZE_STAGE_SECONDS: Final = "run_finalize_stage_seconds"
-#: 事件批量化：flush 时长、从 submit 到 commit 的等待、最近一批大小、累计提交事件数。
+#: 每批一次 flush，每组一次入队和提交方等待，每次实际通知一次唤醒。
 EVENT_BATCH_FLUSH_SECONDS: Final = "event_batch_flush_seconds"
+EVENT_BATCH_ENQUEUE_SECONDS: Final = "event_batch_enqueue_seconds"
 EVENT_BATCH_WAIT_SECONDS: Final = "event_batch_wait_seconds"
+EVENT_BATCH_WAKE_SECONDS: Final = "event_batch_wake_seconds"
 EVENT_BATCH_SIZE: Final = "event_batch_size"
 MODEL_IMAGES_TOTAL: Final = "model_images_total"
 NUL_REPLACEMENTS_TOTAL: Final = "nul_replacements_total"
@@ -265,7 +267,7 @@ LATENCY_BUCKETS_SECONDS: Final = (
 #: 指标名里，如 `..._le_50ms`）+ `<族名>_sum` + `<族名>_count`。桶上界不进 label：label 名
 #: 是跨单元的封闭白名单（`tests/architecture/...` 机检），把上界编进名字同样可枚举、可复算。
 _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
-    (DB_POOL_CHECKOUT_SECONDS, (), "Time spent waiting for a pooled database connection"),
+    (DB_POOL_CHECKOUT_SECONDS, (), "Pool connection acquisition duration including retries and failures"),
     (DB_CONNECTION_HOLD_SECONDS, (), "Time a pooled database connection was checked out"),
     (DB_COMMIT_SECONDS, (), "SQLAlchemy session commit duration (incl. flush)"),
     (DB_PROBE_SECONDS, (), "Per-process SELECT 1 probe latency"),
@@ -289,11 +291,9 @@ _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
         (),
         "Event batcher flush duration (lock + insert + commit)",
     ),
-    (
-        EVENT_BATCH_WAIT_SECONDS,
-        (),
-        "Event batcher time from submit to committed",
-    ),
+    (EVENT_BATCH_ENQUEUE_SECONDS, (), "Time spent entering the bounded event group queue"),
+    (EVENT_BATCH_WAIT_SECONDS, ("status",), "Event group caller wait including enqueue and result delivery"),
+    (EVENT_BATCH_WAKE_SECONDS, ("status",), "Post-commit notification duration per conversation callback"),
     (EVENT_BATCH_LOCK_SECONDS, (), "Event batcher source lock wait (total)"),
     (EVENT_BATCH_CONVERSATION_LOCK_SECONDS, (), "Event batcher conversation row lock wait"),
     (EVENT_BATCH_RUN_LOCK_SECONDS, (), "Event batcher run row lock wait"),
@@ -302,7 +302,7 @@ _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
     (EVENT_BATCH_SEQ_SECONDS, (), "Event batcher sequence allocation"),
     (EVENT_BATCH_INSERT_SECONDS, (), "Event batcher INSERT/flush"),
     (EVENT_BATCH_COMMIT_SECONDS, (), "Event batcher COMMIT"),
-    (EVENT_BATCH_QUEUE_SECONDS, (), "Event batcher queue wait before flush"),
+    (EVENT_BATCH_QUEUE_SECONDS, (), "Event group time in the queue after admission"),
     (RUN_LEASE_RENEW_SECONDS, (), "Execution lease renew duration"),
     (
         RUN_ADMISSION_STAGE_SECONDS,
@@ -382,6 +382,7 @@ _LATENCY_CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = tup
 CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (AGENT_RUNS_METRIC, COUNTER, ("agent", "status"), "Agent runs by agent key and outcome"),
     (GC_COLLECTIONS_TOTAL, COUNTER, ("generation",), "GC collections by generation"),
+    (DB_POOL_CHECKOUT_TOTAL, COUNTER, ("status",), "Pool attempts by ok/timeout/cancelled/failed"),
     (EVENT_BATCH_SIZE, GAUGE, (), "Last event batch size (events per flush)"),
     (MODEL_IMAGES_TOTAL, COUNTER, ("outcome",), "Model image processing by outcome"),
     (NUL_REPLACEMENTS_TOTAL, COUNTER, ("layer",), "NUL characters replaced in runtime text"),

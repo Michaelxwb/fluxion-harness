@@ -7,13 +7,17 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
+from muad_agent_core.tools.result_budget import PREVIEW_CAP_BYTES, PREVIEW_SHARE
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import canonical_json
+from muad_contracts.tool_events import is_inline_tool_result
 from muad_contracts.webchat import WebchatExecutionStatus
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.runtime import CanonicalEvent, Conversation
@@ -27,6 +31,32 @@ RUN_STAGE_STREAM_TYPE = "run.stage"
 #: 首次生成的回复代号（design §3.6「reply generation」）：多代替换由 TASK-062 由此递增；
 #: 增量行因此**总是显式携带**生成代号，不靠投影侧的缺省兜底。
 FIRST_REPLY_GENERATION = 0
+
+
+def stored_event_payload(
+    event_type: str, payload: dict[str, JsonValue], artifact_id: uuid.UUID | None,
+) -> dict[str, JsonValue]:
+    """Keep the bounded preview directly queryable and store identical inline text once."""
+    if event_type != "TOOL_CALL" or artifact_id is not None:
+        return payload
+    content = payload.get("content")
+    max_bytes = 2 * (PREVIEW_CAP_BYTES // PREVIEW_SHARE)
+    if (
+        not is_inline_tool_result(payload)
+        or not isinstance(content, str)
+        or len(content) > max_bytes
+        or content != payload.get("preview")
+        or "content_is_preview" in payload
+    ):
+        return payload
+    # Do not spend more bytes on the marker than the duplicate text saves.
+    size = len(content.encode())
+    if not len("content_is_preview") - len("content") < size <= max_bytes:
+        return payload
+    stored = payload.copy()
+    del stored["content"]
+    stored["content_is_preview"] = True
+    return stored
 
 
 def delta_payload(text: str, *, reply_generation: int = FIRST_REPLY_GENERATION) -> dict[str, Any]:
@@ -132,7 +162,8 @@ class EventAppend:
     ) -> EventAppend:
         return cls(
             tenant_id, conversation_id, run_id, RUN_STAGE_EVENT,
-            status.model_dump(mode="json"), stream_type=RUN_STAGE_STREAM_TYPE,
+            status.model_dump(mode="json", exclude_none=status.stage in ("RUNNING", "WAITING_TOOL")),
+            stream_type=RUN_STAGE_STREAM_TYPE,
         )
 
 
@@ -143,11 +174,11 @@ class EventWriter:
         self._session = session
         self._allow_deleted_conversation = allow_deleted_conversation
 
-    async def append_many(self, entries: Sequence[EventAppend]) -> tuple[int, ...]:
-        """批量追加同一会话的事件：一次 `last_seq` 分配 + 每事件一行 INSERT。
-
-        调用方保证全部条目属于同一租户/会话/事务（受理在一个事务内追加多条系统事件）。
-        `source_event_id` 的去重与冲突判定与 `append` 完全一致。
+    async def append_many(
+        self, entries: Sequence[EventAppend], *, last_message_at: datetime | None = None
+    ) -> tuple[int, ...]:
+        """同事务内为同一租户和会话批量分配序号，按 append 的规则去重和检查冲突。
+        仅在实际分配新序号时同步更新传入的会话活跃时间。
         """
         if not entries:
             return ()
@@ -172,7 +203,7 @@ class EventWriter:
             seqs[index] = int(existing.seq)
         if missing:
             allocated = await self._next_seq_range(
-                entries[0].tenant_id, entries[0].conversation_id, len(missing)
+                entries[0].tenant_id, entries[0].conversation_id, len(missing), last_message_at
             )
             for index, seq in zip(missing, allocated, strict=True):
                 entry = entries[index]
@@ -186,7 +217,7 @@ class EventWriter:
                         submission_id=entry.submission_id,
                         stream_type=entry.stream_type,
                         event_type=entry.event_type,
-                        payload_json=entry.payload,
+                        payload_json=stored_event_payload(entry.event_type, entry.payload, entry.artifact_id),
                         artifact_id=entry.artifact_id,
                         source_event_id=entry.source_event_id,
                     )
@@ -195,14 +226,17 @@ class EventWriter:
         return tuple(int(seq) for seq in seqs if seq is not None)
 
     async def _next_seq_range(
-        self, tenant_id: str, conversation_id: uuid.UUID, count: int
+        self, tenant_id: str, conversation_id: uuid.UUID, count: int, last_message_at: datetime | None
     ) -> tuple[int, ...]:
+        # 主键定位后复核租户，收尾事件仍允许在已软删的会话上分配序号。
         statement = sa.update(Conversation).where(
             Conversation.id == conversation_id,
-            Conversation.tenant_id == tenant_id,
+            Conversation.tenant_id.is_not_distinct_from(tenant_id),
         )
         if not self._allow_deleted_conversation:
             statement = statement.where(Conversation.is_deleted.is_(False))
+        if last_message_at is not None:
+            statement = statement.values(last_message_at=last_message_at)
         last = await self._session.scalar(
             statement
             .values(last_seq=Conversation.last_seq + count, update_time=sa.func.now())
@@ -226,51 +260,14 @@ class EventWriter:
         source_event_id: uuid.UUID | None = None,
         event_id: uuid.UUID | None = None,
     ) -> int:
-        if source_event_id is not None:
-            existing = await self._source_event(tenant_id, conversation_id, source_event_id)
-            if existing is not None:
-                if (
-                    existing.run_id != run_id
-                    or existing.event_type != event_type
-                    or canonical_json(existing.payload_json) != canonical_json(payload)
-                ):
-                    raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-                return int(existing.seq)
-        seq = await self._next_seq(tenant_id, conversation_id)
-        self._session.add(
-            CanonicalEvent(
-                id=event_id or uuid.uuid4(),
-                tenant_id=tenant_id,
-                conversation_id=conversation_id,
-                run_id=run_id,
-                seq=seq,
-                submission_id=submission_id,
-                stream_type=stream_type,
-                event_type=event_type,
-                payload_json=payload,
-                artifact_id=artifact_id,
-                source_event_id=source_event_id,
-            )
+        entry = EventAppend(
+            tenant_id=tenant_id, conversation_id=conversation_id, run_id=run_id,
+            event_type=event_type, payload=payload, submission_id=submission_id,
+            stream_type=stream_type, artifact_id=artifact_id, source_event_id=source_event_id,
+            event_id=event_id,
         )
-        return int(seq)
-
-    async def _next_seq(self, tenant_id: str, conversation_id: uuid.UUID) -> int:
-        statement = sa.update(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.tenant_id == tenant_id,
-        )
-        # 与 `_next_seq_range` 同一口径：收尾类写入方要能把「会话在写入前被删」的 Run 正常结束；
-        # 会话可见性由读路径的 `is_deleted` 判定，不由 seq 分配拦。
-        if not self._allow_deleted_conversation:
-            statement = statement.where(Conversation.is_deleted.is_(False))
-        seq = await self._session.scalar(
-            statement.values(
-                last_seq=Conversation.last_seq + 1, update_time=sa.func.now()
-            ).returning(Conversation.last_seq)
-        )
-        if seq is None:
-            raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        return int(seq)
+        (seq,) = await self.append_many((entry,))
+        return seq
 
     async def _source_event(
         self, tenant: str, conversation_id: uuid.UUID, source_id: uuid.UUID
@@ -279,7 +276,7 @@ class EventWriter:
             sa.select(Conversation.id)
             .where(
                 Conversation.id == conversation_id,
-                Conversation.tenant_id == tenant,
+                Conversation.tenant_id.is_not_distinct_from(tenant),
                 Conversation.is_deleted.is_(False),
             )
             .with_for_update()
@@ -288,7 +285,8 @@ class EventWriter:
             sa.select(CanonicalEvent).where(
                 CanonicalEvent.source_event_id == source_id,
                 CanonicalEvent.tenant_id == tenant,
-                CanonicalEvent.is_deleted.is_(False),
+                # 与 uq_canonical_event_source 的部分索引谓词保持一致。
+                CanonicalEvent.is_deleted == sa.false(),
             )
         )
         return event

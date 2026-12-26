@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from muad_agent_core.adjudication.settings import AdjudicationSettings
 from muad_agent_runtime.application.context_settings import frozen_learning_payload
 from muad_agent_runtime.application.run_service import snapshot_policy
@@ -30,6 +30,13 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import CompletionMode, OperationStatus, ResolveDefinitionResponse
 from muad_contracts.egress_budget import EffectiveEgressBudget
+from muad_contracts.webchat import (
+    ADMISSION_CONVERSATION_ID_HEADER,
+    ADMISSION_EXECUTION_STATUS_HEADER,
+    ADMISSION_RESUMED_HEADER,
+    ADMISSION_RUN_ID_HEADER,
+    ADMISSION_RUN_STATUS_HEADER,
+)
 from sqlalchemy import event, select
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext, parse_sse
@@ -260,6 +267,46 @@ async def test_create_run_streams_events_and_persists_records(
         assert conversation is not None
         assert conversation.last_seq == len(rows)
         assert conversation.last_run_id == run_id
+
+
+async def test_minimal_admission_skips_sse_and_preserves_execution_and_replay(
+    client: AsyncClient,
+    anonymous_client: AsyncClient,
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _payload(tenant)
+    payload["channel"] = {"type": "WEBCHAT", "entry_id": str(ENTRY_ID), "bot_id": "bot-1"}
+    headers = {**_headers(tenant), "Idempotency-Key": "minimal-1", "Prefer": "return=minimal"}
+    denied = await anonymous_client.post("/v1/runs", json=payload, headers=headers)
+    assert denied.status_code == 403
+    with monkeypatch.context() as patch:
+        patch.delattr("muad_agent_runtime.api.runs.iter_sse_frames")
+        accepted = await client.post("/v1/runs", json=payload, headers=headers)
+    assert accepted.status_code == 202, accepted.text
+    assert accepted.content == b"" and "content-type" not in accepted.headers
+    run_id = accepted.headers[ADMISSION_RUN_ID_HEADER]
+    assert accepted.headers[ADMISSION_RESUMED_HEADER] == "0"
+    assert accepted.headers[ADMISSION_RUN_STATUS_HEADER] == "CREATED"
+    assert json.loads(accepted.headers[ADMISSION_EXECUTION_STATUS_HEADER])["stage"] == "WAITING_RUNTIME"
+
+    # 即使带有同一偏好，GET 仍重放完整事件，后台执行不依赖 POST 订阅。
+    stream = await client.get(f"/v1/runs/{run_id}/events", headers=headers)
+    assert stream.status_code == 200, stream.text
+    events = parse_sse(stream.text)
+    assert events[0]["type"] == "run.created"
+    assert events[0]["data"]["conversation_id"] == accepted.headers[ADMISSION_CONVERSATION_ID_HEADER]
+    assert events[-1]["type"] == "run.completed"
+
+    replay = await client.post("/v1/runs", json=payload, headers=headers)
+    assert replay.status_code == 202 and replay.content == b""
+    assert replay.headers[ADMISSION_RUN_ID_HEADER] == run_id
+    assert replay.headers[ADMISSION_RUN_STATUS_HEADER] == "COMPLETED"
+    payload["message"]["text"] = "changed"
+    conflict = await client.post("/v1/runs", json=payload, headers=headers)
+    assert conflict.status_code == 409 and conflict.json()["code"] == "IDEMPOTENCY_MISMATCH"
+    assert len(fake_resolve.calls) == 1
 
 
 async def test_create_run_returns_busy_when_active_run_exists(
@@ -676,11 +723,20 @@ async def test_create_run_idempotency_key_replays_persisted_stream(
     """[B-01] 同 key 同指纹：200 重放已持久化事件，不创建新 Run/不二次执行。"""
     payload = _payload(tenant)
     headers = {**_headers(tenant), "Idempotency-Key": "create-idem-1"}
-    first = await client.post("/v1/runs", json=payload, headers=headers)
+    statements: list[str] = []
+
+    async def submit() -> Response:
+        return await client.post("/v1/runs", json=payload, headers=headers)
+
+    first = await _capture_sql(statements, submit)
     assert first.status_code == 200
     first_events = parse_sse(first.text)
-
-    second = await client.post("/v1/runs", json=payload, headers=headers)
+    inserts = [s for s in statements if "INSERT INTO runtime.run_record " in s]
+    assert len(inserts) == 1 and "snapshot_id" in inserts[0]
+    assert not any("UPDATE runtime.run_record SET snapshot_id" in s for s in statements)
+    statements.clear()
+    second = await _capture_sql(statements, submit)
+    assert not any("INSERT INTO runtime.runtime_snapshot" in s for s in statements)
     assert second.status_code == 200
     second_events = parse_sse(second.text)
     assert [event["seq"] for event in second_events] == [event["seq"] for event in first_events]
@@ -693,7 +749,7 @@ async def test_create_run_idempotency_key_replays_persisted_stream(
         )
         assert count == 1
         run = await session.get(RunRecord, run_id)
-        assert run is not None
+        assert run is not None and run.snapshot_id is not None
 
 
 async def test_create_run_same_key_different_fingerprint_conflicts(

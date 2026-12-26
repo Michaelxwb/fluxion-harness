@@ -37,28 +37,31 @@ from muad_contracts import (
 from muad_contracts.canonical import ensure_strict_json
 from muad_logging import get_logger
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import DateTime, false, func, literal, select, text, tuple_
+from sqlalchemy import DateTime, and_, false, func, literal, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
+from sqlalchemy.orm.attributes import flag_modified
 
 from ...infrastructure.audit_writer import RuntimeAuditWriter
 from ...infrastructure.db import SessionFactory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation
-from ...infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
+from ...infrastructure.models.runtime import CanonicalEvent, RunRecord
 from ...metrics import TOOL_CALLS_METRIC, record_outcome
 from ..attachments.output_service import OutputArtifactWriter, OutputScope, register_verified_skill_outputs
 from ..attachments.tool_results import preview_head_tail
 from ..run_events import EventWriter
 from ..runtime_wakeup import arm_runtime_wakeup_on_commit
+from ..task_family import skill_family
 from ..tool_result_receipts import lock_run_source
-from .continuation_service import ExecutionIdentity, ExecutionLeaseLost, ensure_execution
+from .continuation_service import ExecutionIdentity, ExecutionLeaseLost, ensure_execution, lock_execution_run
 
 logger = get_logger(__name__)
 
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 RESULT_EVENT_TYPE = "TOOL_CALL"
 RESULT_STREAM_TYPE = "tool.completed"
+_TRUST_IDENTITY = ("execution_id", "workspace_relative_dir")
 
 
 class LocalSkillFenceRejected(RuntimeError):
@@ -92,44 +95,57 @@ def _validate_claim(
         raise ValueError("lease_sec must be a finite positive number")
 
 
-async def _lock_local_run(
-    session: AsyncSession, tenant_id: str, run_id: UUID | None,
-) -> RunRecord | None:
-    # Resolve identity and lock only the Conversation here, then refresh the Run under its own lock.
-    source = (await session.execute(
-        select(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id)
-        .join(Conversation, Conversation.id == RunRecord.conversation_id)
-        .where(
-            RunRecord.id == run_id, RunRecord.tenant_id == tenant_id, RunRecord.is_deleted.is_(False),
-            Conversation.tenant_id == tenant_id, Conversation.is_deleted.is_(False),
-        )
-        .with_for_update(of=Conversation)
-    )).one_or_none()
-    if source is None:
-        return None
-    run, _ = await lock_run_source(
-        session, tenant_id, source, conversation_locked=True, with_continuation=False,
-    )
-    return run
-
-
 async def _lock_run_for_claim(
     session: AsyncSession,
     identity: ExecutionIdentity,
     actor_user_id: UUID,
+    source_tool_call_id: str,
     now: datetime | None,
-) -> tuple[RunRecord, datetime]:
-    run = await _lock_local_run(session, identity.tenant_id, identity.run_id)
+) -> tuple[RunRecord, datetime, ToolOperation | None]:
+    run = await lock_execution_run(session, identity.tenant_id, identity.run_id)
     if run is None:
         raise LocalSkillFenceRejected("Run source missing")
-    instant = now if now is not None else await database_now(session)
+    # 锁后另起语句，才能看到等待期间提交的同一调用。首次登记也要返回 PG 时钟。
+    clock = select(func.statement_timestamp().label("instant")).subquery()
+    db_now, existing = (await session.execute(
+        select(clock.c.instant, ToolOperation).select_from(clock).outerjoin(ToolOperation, and_(
+            ToolOperation.tenant_id == run.tenant_id,
+            ToolOperation.run_id == run.id,
+            ToolOperation.source_tool_call_id == source_tool_call_id,
+            ToolOperation.is_deleted == false(),
+        ))
+    )).one()
+    instant = now if now is not None else db_now
+    if not isinstance(instant, datetime):
+        raise RuntimeError("database clock missing")
     try:
         ensure_execution(run, identity, instant)
     except ExecutionLeaseLost as exc:
         raise LocalSkillFenceRejected(str(exc)) from exc
     if run.cancel_requested or run.user_id != actor_user_id:
         raise LocalSkillFenceRejected("Run cancelled or actor mismatch")
-    return run, instant
+    return run, instant, existing
+
+
+def _local_submission(raw: Mapping[str, object], source_tool_call_id: str) -> dict[str, JsonValue]:
+    """Keep the call ID in its column and execution identity in the recovery trust record."""
+    submission = JSON_OBJECT.validate_python(ensure_strict_json(dict(raw)))
+    if submission.pop("tool_call_id", source_tool_call_id) != source_tool_call_id:
+        raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+    audit = submission.get("audit")
+    if isinstance(audit, dict):
+        name = submission.get("tool_name")
+        if isinstance(name, str) and name and audit.get("tool_name") == name:
+            del audit["tool_name"]
+        if audit.get("tool_kind") == "SKILL":
+            del audit["tool_kind"]
+    trust = submission.get("trust")
+    if isinstance(trust, dict):
+        for key in _TRUST_IDENTITY:
+            value = submission.get(key)
+            if isinstance(value, str) and value and value == trust.get(key):
+                del submission[key]
+    return submission
 
 
 def _new_local_skill_operation(
@@ -204,16 +220,10 @@ async def claim_local_skill_operation(
 ) -> ToolOperation:
     """Claim a local operation or reuse the live one with the same owner and input hash."""
     _validate_claim(identity, source_tool_call_id, input_hash, lease_sec)
-    submission = JSON_OBJECT.validate_python(ensure_strict_json(dict(submission_json)))
+    submission = _local_submission(submission_json, source_tool_call_id)
     async with factory() as session, session.begin():
-        run, instant = await _lock_run_for_claim(session, identity, actor_user_id, now)
-        existing = await session.scalar(
-            select(ToolOperation).where(
-                ToolOperation.tenant_id == run.tenant_id,
-                ToolOperation.run_id == run.id,
-                ToolOperation.source_tool_call_id == source_tool_call_id,
-                ToolOperation.is_deleted.is_(False),
-            )
+        run, instant, existing = await _lock_run_for_claim(
+            session, identity, actor_user_id, source_tool_call_id, now,
         )
         if existing is not None:
             _validate_existing_claim(existing, identity, input_hash, instant)
@@ -253,22 +263,26 @@ async def _lock_fenced_operation(
         )
         if run_id is None:
             raise LocalSkillFenceRejected("local Skill operation missing")
-    run = await _lock_local_run(session, owner.tenant_id, run_id)
+    run = await lock_execution_run(session, owner.tenant_id, run_id)
     if run is None:
         raise LocalSkillFenceRejected("Run source missing")
-    operation = await session.scalar(
-        select(ToolOperation)
-        .where(
-            ToolOperation.id == owner.operation_id,
-            ToolOperation.tenant_id == owner.tenant_id,
-            ToolOperation.is_deleted.is_(False),
-        )
-        .with_for_update()
+    # PG 可能在等待行锁前计算同层的时钟。只在外层读取已锁定的操作及此刻的数据库时间。
+    locked = select(ToolOperation).where(
+        ToolOperation.id == owner.operation_id,
+        ToolOperation.tenant_id == owner.tenant_id,
+        ToolOperation.run_id == run_id,
+        ToolOperation.is_deleted.is_(False),
+    ).with_for_update().cte("locked_operation").prefix_with("MATERIALIZED")
+    row = (await session.execute(
+        select(aliased(ToolOperation, locked), func.clock_timestamp())
         .execution_options(populate_existing=True)
-    )
-    if operation is None:
+    )).one_or_none()
+    if row is None:
         raise LocalSkillFenceRejected("local Skill operation missing")
-    instant = now if now is not None else await database_now(session)
+    operation, db_now = row
+    instant = now if now is not None else db_now
+    if not isinstance(instant, datetime):
+        raise RuntimeError("database clock missing")
     _check_owner_fence(run, operation, owner, instant)
     return run, operation, instant
 
@@ -320,7 +334,7 @@ def local_skill_result_payload(
     artifact_id: UUID | None = None,
 ) -> dict[str, JsonValue]:
     """Build the inline-shaped canonical `TOOL_CALL` payload for a local Skill result."""
-    data = JSON_OBJECT.validate_python(completed.model_dump(mode="json"))
+    data = JSON_OBJECT.validate_python(completed.model_dump(mode="json", exclude_none=True))
     data["local_skill"] = True
     reference = artifact_id or _result_artifact_id(completed)
     if reference is not None:
@@ -402,7 +416,7 @@ async def verify_local_skill_commit(factory: SessionFactory, owner: LocalSkillOw
                     CanonicalEvent.tenant_id == owner.tenant_id,
                     CanonicalEvent.run_id == run.id,
                     CanonicalEvent.event_type == RESULT_EVENT_TYPE,
-                    CanonicalEvent.is_deleted.is_(False),
+                    CanonicalEvent.is_deleted == false(),
                 )
             )).one_or_none()
             if event is None:
@@ -413,6 +427,23 @@ async def verify_local_skill_commit(factory: SessionFactory, owner: LocalSkillOw
             "local_skill_commit_verification_failed", extra={"operation_id": str(owner.operation_id)},
         )
         return "UNKNOWN"
+
+
+def _update_local_trust(operation: ToolOperation, facts: Mapping[str, object]) -> bool:
+    trust = JSON_OBJECT.validate_python(dict(facts))
+    previous = operation.submission_json.get("trust")
+    if isinstance(previous, dict):
+        for key in _TRUST_IDENTITY:
+            value = previous.get(key)
+            if isinstance(value, str) and value and trust.get(key) != value:
+                raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+        if previous == trust:
+            # Python equality conflates JSON true and 1. Only skip identical JSON facts.
+            if canonical_json(previous) == canonical_json(trust):
+                return False
+            flag_modified(operation, "submission_json")
+    operation.submission_json = {**operation.submission_json, "trust": trust}
+    return True
 
 
 async def persist_local_skill_trust(
@@ -427,10 +458,8 @@ async def persist_local_skill_trust(
         _run, operation, instant = await _lock_fenced_operation(session, owner, now)
         if operation.result_event_id is not None:
             return
-        submission = dict(operation.submission_json)
-        submission["trust"] = JSON_OBJECT.validate_python(dict(trust_facts))
-        operation.submission_json = submission
-        operation.update_time = instant
+        if _update_local_trust(operation, trust_facts):
+            operation.update_time = instant
 
 
 async def _append_local_result(
@@ -467,7 +496,10 @@ async def commit_local_skill_result(
     )
     async with factory() as session, session.begin():
         run, operation, instant = await _lock_fenced_operation(session, owner, now)
-        if completed.tool_call_id != operation.source_tool_call_id:
+        name = operation.submission_json.get("tool_name")
+        if completed.tool_call_id != operation.source_tool_call_id or (
+            isinstance(name, str) and name and name != completed.tool_name
+        ):
             raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
         if operation.result_event_id is not None:
             return operation.result_event_id
@@ -476,19 +508,13 @@ async def commit_local_skill_result(
         event_id = await _append_local_result(session, run, operation, payload)
         # Keep final trust and completion in one UPDATE after event allocation has flushed.
         if trust_facts is not None:
-            submission = dict(operation.submission_json)
-            submission["trust"] = JSON_OBJECT.validate_python(dict(trust_facts))
-            operation.submission_json = submission
+            _update_local_trust(operation, trust_facts)
         operation.result_event_id = event_id
-        operation.status = OperationStatus.COMPLETED
-        operation.completed_at = operation.update_time = instant
-        if completed.status == "OK":
+        if completed.status == "OK" and not (run.task_family or "").startswith(("skill:", "skill-hash:")):
             skill_key = operation.submission_json.get("skill_key")
             if isinstance(skill_key, str) and skill_key.strip():
-                run.task_family = f"skill:{skill_key.strip()}"[:64]
-        await session.flush()
-        await _record_deferred_audit(session, run, operation, completed, instant)
-        arm_runtime_wakeup_on_commit(session, "continuation")
+                run.task_family = skill_family(skill_key)
+        await _finish_local_result(session, run, operation, completed, instant)
     return event_id
 
 
@@ -503,14 +529,28 @@ def _audit_started_at(raw: object, instant: datetime) -> datetime:
         return instant
 
 
+async def _finish_local_result(
+    session: AsyncSession, run: RunRecord, operation: ToolOperation, completed: ToolCompletedEvent,
+    instant: datetime,
+) -> None:
+    operation.status = OperationStatus.COMPLETED
+    operation.completed_at = operation.update_time = instant
+    # 暂存数据与完成指针一次更新。审计与结果同事务，失败时仍可恢复。
+    raw = operation.submission_json.get("audit")
+    if isinstance(raw, Mapping):
+        operation.submission_json = {k: v for k, v in operation.submission_json.items() if k != "audit"}
+    await session.flush()
+    await _record_deferred_audit(session, run, raw, completed, instant)
+    arm_runtime_wakeup_on_commit(session, "continuation")
+
+
 async def _record_deferred_audit(
     session: AsyncSession,
     run: RunRecord,
-    operation: ToolOperation,
+    raw: JsonValue,
     completed: ToolCompletedEvent,
     instant: datetime,
 ) -> None:
-    raw = operation.submission_json.get("audit")
     if not isinstance(raw, Mapping):
         return
     audit = raw.get("adjudication")
@@ -655,52 +695,23 @@ async def probe_local_skills_batch(
     """Batch-read cancellation/ownership facts for active local executions (one query)."""
     if not owners:
         return {}
-    payload = json.dumps(
-        [
-            {
-                "tenant_id": owner.tenant_id,
-                "operation_id": str(owner.operation_id),
-                "owner": owner.owner,
-                "epoch": owner.epoch,
-            }
-            for owner in owners
-        ]
-    )
-    async with factory() as session:
-        rows = (
-            await session.execute(_PROBE_LOCAL_SKILLS_SQL, {"payload": payload})
-        ).all()
-    by_key = {
-        (row.tenant_id, row.operation_id, row.owner, int(row.epoch)): (
-            row.cancel_reason if row.cancel_reason is not None else None
-        )
-        for row in rows
+    params = {
+        "tenants": [o.tenant_id for o in owners],
+        "operations": [o.operation_id for o in owners],
+        "owners": [o.owner for o in owners],
+        "epochs": [o.epoch for o in owners],
     }
+    async with factory() as session:
+        rows = (await session.execute(_PROBE_LOCAL_SKILLS_SQL, params)).all()
     return {
-        owner.operation_id: LocalSkillProbe(
-            cancel=(
-                by_key.get((owner.tenant_id, owner.operation_id, owner.owner, owner.epoch), "LEASE_LOST")
-                is not None
-            ),
-            reason=by_key.get(
-                (owner.tenant_id, owner.operation_id, owner.owner, owner.epoch), "LEASE_LOST"
-            ),
-        )
-        for owner in owners
+        row.operation_id: LocalSkillProbe(cancel=row.cancel_reason is not None, reason=row.cancel_reason)
+        for row in rows
     }
 
 
 _PROBE_LOCAL_SKILLS_SQL = text(
     """
-    WITH active AS (
-        SELECT item ->> 'tenant_id' AS tenant_id,
-               (item ->> 'operation_id')::uuid AS operation_id,
-               item ->> 'owner' AS owner,
-               (item ->> 'epoch')::integer AS epoch
-        FROM jsonb_array_elements(CAST(:payload AS jsonb)) AS item
-    )
-    SELECT a.tenant_id AS tenant_id, a.operation_id AS operation_id,
-           a.owner AS owner, a.epoch AS epoch,
+    SELECT a.operation_id,
            CASE
              WHEN o.id IS NOT NULL
                AND o.status = 'COMPLETED'
@@ -727,7 +738,9 @@ _PROBE_LOCAL_SKILLS_SQL = text(
                THEN 'DEADLINE'
              ELSE NULL
            END AS cancel_reason
-    FROM active a
+    FROM unnest(CAST(:tenants AS varchar[]), CAST(:operations AS uuid[]),
+                CAST(:owners AS varchar[]), CAST(:epochs AS bigint[]))
+        AS a(tenant_id, operation_id, owner, epoch)
     LEFT JOIN runtime.tool_operation o
       ON o.tenant_id = a.tenant_id AND o.id = a.operation_id
     LEFT JOIN runtime.run_record r
@@ -785,7 +798,9 @@ async def record_local_skill_aborted(factory: SessionFactory, owner: LocalSkillO
         )).one_or_none()
         if row is not None:
             run, operation, instant = row
-            await _record_deferred_audit(session, run, operation, _interruption(operation), instant)
+            await _record_deferred_audit(
+                session, run, operation.submission_json.get("audit"), _interruption(operation), instant,
+            )
 
 
 def _can_recover(run: RunRecord, operation: ToolOperation, instant: datetime) -> bool:
@@ -881,7 +896,7 @@ async def recover_expired_local_skills(
 async def _lock_recovery(
     session: AsyncSession, candidate: ToolOperation, now: datetime | None,
 ) -> tuple[RunRecord | None, ToolOperation | None, datetime]:
-    run = await _lock_local_run(session, candidate.tenant_id, candidate.run_id)
+    run = await lock_execution_run(session, candidate.tenant_id, candidate.run_id)
     operation = await session.scalar(select(ToolOperation).where(
         ToolOperation.id == candidate.id, ToolOperation.tenant_id == candidate.tenant_id,
         ToolOperation.run_id == candidate.run_id,
@@ -921,7 +936,9 @@ async def _recover_expired_one(
             operation.completed_at = operation.update_time = instant
             await session.flush()
             if operation.result_event_id is None:
-                await _record_deferred_audit(session, run, operation, _interruption(operation), instant)
+                await _record_deferred_audit(
+                    session, run, operation.submission_json.get("audit"), _interruption(operation), instant,
+                )
             return 1
         trust = operation.submission_json.get("trust")
         if not isinstance(trust, Mapping) or not trust.get("outputs"):
@@ -968,9 +985,5 @@ async def _recover_interrupted(
     operation.result_event_id = await _append_local_result(
         session, run, operation, local_skill_result_payload(completed),
     )
-    operation.status = OperationStatus.COMPLETED
-    operation.completed_at = operation.update_time = instant
-    await session.flush()
-    await _record_deferred_audit(session, run, operation, completed, instant)
-    arm_runtime_wakeup_on_commit(session, "continuation")
+    await _finish_local_result(session, run, operation, completed, instant)
     return 1

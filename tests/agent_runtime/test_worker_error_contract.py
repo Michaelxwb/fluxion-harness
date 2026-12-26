@@ -16,12 +16,9 @@ import pytest
 from muad_agent_core.tools import AgentDisposition, ToolExecutionPipeline, ToolRegistry
 from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
-from muad_agent_runtime.application.task_tools import (
-    DRAFT_SCHEDULE_TOOL,
-    GET_TASK_TOOL,
-    BackgroundTaskToolSet,
-)
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
 from muad_agent_runtime.application.worker_errors import WorkerResponseError
+from muad_agent_tools.runtime.tasks import DRAFT_SCHEDULE_TOOL, GET_TASK_TOOL
 from muad_contracts import (
     DeliveryRouteInput,
     ResolvedAgent,

@@ -60,6 +60,7 @@ from muad_contracts.enums import ScheduleStatus
 from muad_contracts.scheduling import BusinessStatus, DeliverySummary, ScheduleDestination
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import (
@@ -296,6 +297,39 @@ def _duration_ms(scheduled_at: datetime, facts: ExecutionRunFacts | None) -> int
     return max(0, int(round((end - scheduled_at).total_seconds() * 1000)))
 
 
+def _list_item(
+    schedule: TaskSchedule,
+    revision: TaskScheduleRevision,
+    last_fire: LastFireSummary | None,
+    pending_human: bool,
+) -> ScheduleListItem:
+    return ScheduleListItem(
+        schedule_id=schedule.id,
+        agent_id=schedule.agent_id,
+        actor_user_id=schedule.owner_user_id,
+        name=schedule.name,
+        mode=ScheduleMode(revision.mode),
+        status=ScheduleStatus(schedule.status),
+        timezone=revision.timezone,
+        config_version=schedule.config_version,
+        next_fire_at=schedule.next_fire_at,
+        last_fire=last_fire,
+        needs_attention=schedule.status == ScheduleStatus.NEEDS_ATTENTION.value,
+        pending_human=pending_human,
+    )
+
+
+_LIST_COLUMNS = (
+    load_only(
+        TaskSchedule.id, TaskSchedule.agent_id, TaskSchedule.owner_user_id, TaskSchedule.name,
+        TaskSchedule.status, TaskSchedule.config_version, TaskSchedule.next_fire_at, raiseload=True,
+    ),
+    load_only(
+        TaskScheduleRevision.id, TaskScheduleRevision.mode, TaskScheduleRevision.timezone, raiseload=True
+    ),
+)
+
+
 class ScheduleReadService:
     """读面查询集合；每个方法自我限定在调用方给出的可见范围内。"""
 
@@ -344,50 +378,30 @@ class ScheduleReadService:
         if status is not None:
             conditions.append(TaskSchedule.status == str(status))
 
-        total = int(
-            await self._session.scalar(
-                select(func.count()).select_from(TaskSchedule).where(*conditions)
+        count = select(func.count()).select_from(TaskSchedule).where(*conditions)
+        total = int(await self._session.scalar(count) or 0)
+        stmt = (
+            select(TaskSchedule, TaskScheduleRevision)
+            .options(*_LIST_COLUMNS)
+            .outerjoin(
+                TaskScheduleRevision,
+                TaskScheduleRevision.id == TaskSchedule.current_revision_id,
             )
-            or 0
+            .where(*conditions)
+            .order_by(TaskSchedule.update_time.desc(), TaskSchedule.id)
+            .limit(page_size)
+            .offset((page - 1) * page_size)
         )
-        rows = (
-            await self._session.execute(
-                select(TaskSchedule, TaskScheduleRevision)
-                .outerjoin(
-                    TaskScheduleRevision,
-                    TaskScheduleRevision.id == TaskSchedule.current_revision_id,
-                )
-                .where(*conditions)
-                .order_by(TaskSchedule.update_time.desc(), TaskSchedule.id)
-                .limit(page_size)
-                .offset((page - 1) * page_size)
-            )
-        ).all()
+        rows = (await self._session.execute(stmt)).all()
         schedule_ids = [schedule.id for schedule, _ in rows]
         last_fires = await self._last_fires(schedule_ids, tenant_id=tenant_id)
         waiting = await self._pending_human_schedule_ids(schedule_ids)
-        items: list[ScheduleListItem] = []
-        for schedule, revision in rows:
-            # 没有当前 Revision 的 Schedule 是中间态（确认事务提交前后），不伪造配置。
-            if revision is None:
-                continue
-            items.append(
-                ScheduleListItem(
-                    schedule_id=schedule.id,
-                    agent_id=schedule.agent_id,
-                    actor_user_id=schedule.owner_user_id,
-                    name=schedule.name,
-                    mode=ScheduleMode(revision.mode),
-                    status=ScheduleStatus(schedule.status),
-                    timezone=revision.timezone,
-                    config_version=schedule.config_version,
-                    next_fire_at=schedule.next_fire_at,
-                    last_fire=last_fires.get(schedule.id),
-                    needs_attention=schedule.status == ScheduleStatus.NEEDS_ATTENTION.value,
-                    pending_human=schedule.id in waiting,
-                )
-            )
-        return items, total
+        # 缺修订的计划仍占当前页和总数，不补行。
+        return [
+            _list_item(schedule, revision, last_fires.get(schedule.id), schedule.id in waiting)
+            for schedule, revision in rows
+            if revision is not None
+        ], total
 
     async def _final_messages(
         self, tenant_id: str, ids: Sequence[uuid.UUID]

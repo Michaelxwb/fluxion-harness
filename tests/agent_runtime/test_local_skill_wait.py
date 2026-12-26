@@ -15,7 +15,8 @@ import os
 import time
 import uuid
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -25,11 +26,15 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.adjudication.policy import AdjudicationPolicy
+from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.skill import OutputFile
 from muad_agent_core.tools.pipeline import PreparedToolCall, ReviewRequired, ToolPolicyDecision
 from muad_agent_runtime.application.async_tools.continuation_service import (
     ExecutionIdentity,
+    ExecutionLeaseLost,
     claim_continuation,
     has_ready,
+    try_wait,
 )
 from muad_agent_runtime.application.async_tools.local_skill_wait import (
     LocalSkillOwner,
@@ -46,6 +51,8 @@ from muad_agent_runtime.application.attachments.output_service import (
     OutputArtifactError,
     OutputArtifactWriter,
     OutputScope,
+    RegistrationGuard,
+    SkillOutputArtifactRegistrar,
     register_verified_skill_outputs,
 )
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
@@ -54,6 +61,7 @@ from muad_agent_runtime.application.executor import default_executor_factory
 from muad_agent_runtime.application.local_skill_supervisor import (
     LocalSkillEntry,
     LocalSkillSupervisor,
+    LocalSkillSuspension,
     close_local_skill_supervisor,
     local_skill_supervisor,
 )
@@ -92,6 +100,7 @@ from agent_runtime.model_control_support import (
     seed_member,
     seed_model,
 )
+from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -160,11 +169,11 @@ class _Credentials:
         }
 
 
-def _payload(tenant: TenantContext) -> dict[str, Any]:
+def _payload(tenant: TenantContext, entry_id: uuid.UUID) -> dict[str, Any]:
     return {
         "agent_id": str(tenant.agent_id),
         "platform_user_id": str(tenant.platform_user_id),
-        "channel": {"type": "WECOM", "entry_id": str(ENTRY_ID), "bot_id": "bot-local-wait"},
+        "channel": {"type": "WECOM", "entry_id": str(entry_id), "bot_id": "bot-local-wait"},
         "message": {"id": f"msg-{uuid.uuid4()}", "type": "text", "text": "run local wait skill"},
     }
 
@@ -267,6 +276,7 @@ async def local_env(
     monkeypatch.setenv("SKILL_CACHE_ROOT", str(tmp_path / "skill-cache"))
     monkeypatch.setenv("CONSOLE_PLATFORM_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("LOCAL_SKILL_INLINE_GRACE_MS", "5000")
+    monkeypatch.setenv("LOCAL_SKILL_PRESSURE_GRACE_MS", "500")
     reset_settings_cache()
     model_id = await seed_model(tenant.tenant_id)
     member = await seed_member(tenant.tenant_id, model_id)
@@ -384,9 +394,11 @@ async def _wait_until(predicate, *, timeout: float = 10.0) -> None:
     raise AssertionError("condition was not reached in time")
 
 
-async def _start_run(env: dict[str, Any], *, reply: str | None = None) -> uuid.UUID:
+async def _start_run(
+    env: dict[str, Any], *, reply: str | None = None, entry_id: uuid.UUID = ENTRY_ID,
+) -> uuid.UUID:
     tenant = env["tenant"]
-    payload = _payload(tenant)
+    payload = _payload(tenant, entry_id)
     if reply:
         payload["message"]["text"] = reply
     request = RunRequest.model_validate(payload)
@@ -452,6 +464,11 @@ def _script_tool_rounds(env: dict[str, Any], rounds: list[list[str]]) -> None:
     reset_settings_cache()
 
     def tool_call(key: str) -> dict[str, object]:
+        if key == "ask_user":
+            return {
+                "id": key, "type": "function",
+                "function": {"name": key, "arguments": json.dumps({"question": "确认继续吗？"})},
+            }
         arguments = {
             "target": "skill",
             "skill_key": SKILL_KEY,
@@ -557,6 +574,111 @@ async def test_review_waits_for_local_skill_before_model(
     assert len(await _operation_rows(local_env["tenant"].tenant_id)) == (2 if review_first else 1)
 
 
+async def _occupy_other_slots(supervisor: ExecutionSupervisor) -> None:
+    for _ in range(supervisor.slot_limit - 1):
+        assert await supervisor.submit(uuid.uuid4(), asyncio.Event().wait)
+
+
+def _hold_pressure_check(supervisor: ExecutionSupervisor, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    # 子进程写 PID 时可能已过压力窗口，显式控制取消提交与让位判断的顺序。
+    cancelled = asyncio.Event()
+    check = supervisor.wait_for_pressure
+
+    async def after_cancel(
+        run_id: uuid.UUID, task: asyncio.Task[object], *, deadline: float, can_yield: Callable[[], bool],
+    ) -> None:
+        await cancelled.wait()
+        await check(run_id, task, deadline=deadline, can_yield=can_yield)
+
+    monkeypatch.setattr(supervisor, "wait_for_pressure", after_cancel)
+    return cancelled
+
+
+@pytest.mark.parametrize("pressure", ["none", "queued", "cancelled", "cancel_after_handoff", "disabled"])
+async def test_full_slots_only_handoff_for_a_queued_run(
+    local_env: dict[str, Any], pressure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = local_env["tenant"]
+    supervisor: ExecutionSupervisor = local_env["supervisor"]
+    cancelled = _hold_pressure_check(supervisor, monkeypatch) if pressure == "cancelled" else None
+    handoff = pressure in ("queued", "cancel_after_handoff")
+    if pressure == "disabled":
+        monkeypatch.setenv("LOCAL_SKILL_PRESSURE_GRACE_MS", "5000")
+        reset_settings_cache()
+    await _occupy_other_slots(supervisor)
+    pid_dir: Path = local_env["tmp_path"]
+    call_id = local_env["configure"](
+        tool_input={"seconds": 1.3, "write_output": True, "pid_dir": str(pid_dir)}
+    )
+    run_id = await _start_run(local_env)
+    await _wait_until(lambda: _file_exists(pid_dir / "main.pid"))
+    assert supervisor.free_slots == 0
+    if pressure != "none":
+        queued = await _start_run(local_env, entry_id=uuid.uuid4())
+        assert queued != run_id and (await _run_row(queued)).status == RunStatus.CREATED
+        if cancelled is not None:
+            assert queued in supervisor._queued
+            await _cancel_run(local_env, queued)
+            assert (await _run_row(queued)).status == RunStatus.CANCELLED
+            assert queued not in supervisor._queued
+            cancelled.set()
+    if handoff:
+        await _wait_until(lambda: _status_is(run_id, RunStatus.WAITING_TOOL))
+        if pressure == "cancel_after_handoff":
+            await _cancel_run(local_env, queued)
+            assert (await _run_row(queued)).status == RunStatus.CANCELLED
+        waiting = await _run_row(run_id)
+        assert waiting.lease_owner is None and waiting.lease_until is None
+        await _resume_after_skills(local_env, run_id, 1)
+        operation, = await _operation_rows(tenant.tenant_id)
+        assert operation.source_tool_call_id == call_id and operation.execution_epoch == 1
+    else:
+        await _wait_until(lambda: _status_is(run_id, RunStatus.COMPLETED))
+        assert await _operation_rows(tenant.tenant_id) == []
+    assert (await _run_row(run_id)).status == RunStatus.COMPLETED
+    events = await _event_types(tenant.tenant_id)
+    assert events.count("RUN_WAITING_TOOL") == events.count("RUN_RESUMED") == int(handoff)
+    assert events.count("TOOL_CALL_STARTED") == events.count("TOOL_CALL") == 1
+    assert len(await _artifact_rows(tenant.tenant_id, run_id)) == 1
+
+
+@pytest.mark.parametrize("second", ["ask_user", "another_skill"])
+async def test_pressure_preserves_multi_tool_rounds(
+    local_env: dict[str, Any], second: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from muad_agent_runtime.application import human_question
+
+    monkeypatch.setattr(human_question, "_notify_waiting_confirmation", AsyncMock())
+    _script_tool_rounds(local_env, [["first", second]])
+    monkeypatch.setenv("LOCAL_SKILL_INLINE_GRACE_MS", "5000")
+    reset_settings_cache()
+    supervisor: ExecutionSupervisor = local_env["supervisor"]
+    await _occupy_other_slots(supervisor)
+    run_id = await _start_run(local_env)
+    await _wait_until(lambda: _status_is(run_id, RunStatus.RUNNING))
+    queued = await _start_run(local_env, entry_id=uuid.uuid4())
+    assert (await _run_row(queued)).status == RunStatus.CREATED
+    status = RunStatus.WAITING_INPUT if second == "ask_user" else RunStatus.COMPLETED
+    await _wait_until(lambda: _status_is(run_id, status))
+    assert await _operation_rows(local_env["tenant"].tenant_id) == []
+    assert "RUN_WAITING_TOOL" not in await _event_types(local_env["tenant"].tenant_id)
+
+
+async def test_zero_grace_keeps_immediate_local_wait(
+    local_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOCAL_SKILL_INLINE_GRACE_MS", "0")
+    reset_settings_cache()
+    local_env["configure"](tool_input={"seconds": 0.1})
+    run_id = await _start_run(local_env)
+    await _resume_after_skills(local_env, run_id, 1)
+    assert (await _run_row(run_id)).status == RunStatus.COMPLETED
+    events = await _event_types(local_env["tenant"].tenant_id)
+    assert events.count("RUN_WAITING_TOOL") == events.count("RUN_RESUMED") == 1
+
+
 async def test_short_sync_skill_stays_inline_without_tool_operation_or_wait_event(
     local_env: dict[str, Any],
 ) -> None:
@@ -580,7 +702,6 @@ async def test_long_sync_skill_waits_releases_lease_and_resumes_same_round(
     local_env: dict[str, Any], pad: int,
 ) -> None:
     tenant = local_env["tenant"]
-    requests = local_env["requests"]
     local_env["monkeypatch"].setenv("LOCAL_SKILL_INLINE_GRACE_MS", "120")
     reset_settings_cache()
     waiting_before = _metric_value("local_skill_wait_total", {"state": "WAITING", "reason": "ENTERED"})
@@ -625,7 +746,14 @@ async def test_long_sync_skill_waits_releases_lease_and_resumes_same_round(
         _metric_value("local_skill_wait_total", {"state": "EXITED", "reason": "COMPLETED"})
         == exited_before + 1
     )
-    event_types = await _event_types(tenant.tenant_id)
+    await _assert_committed_skill(tenant.tenant_id, run_id, call_id, operation)
+    await _assert_resumed_skill(local_env, run_id, operation, pad)
+
+
+async def _assert_committed_skill(
+    tenant_id: str, run_id: uuid.UUID, call_id: str, operation: ToolOperation,
+) -> None:
+    event_types = await _event_types(tenant_id)
     assert event_types.count("TOOL_CALL") == 1
     assert "BACKGROUND_RESULT" not in event_types
     async with get_session_factory()() as session:
@@ -643,11 +771,26 @@ async def test_long_sync_skill_waits_releases_lease_and_resumes_same_round(
     assert isinstance(trust, dict) and trust["registerable"] is True
     assert trust["outputs"][0]["relative_path"] == "report.txt"
     assert trust["outputs"][0]["artifact_id"]
-    assert len(await _artifact_rows(tenant.tenant_id, run_id)) == 1
+    assert len(await _artifact_rows(tenant_id, run_id)) == 1
 
-    await _resume_run(local_env, run_id)
+
+async def _assert_resumed_skill(
+    local_env: dict[str, Any], run_id: uuid.UUID, operation: ToolOperation, pad: int,
+) -> None:
+    with _capture_sql(get_engine()) as statements:
+        await _resume_run(local_env, run_id)
     run = await _run_row(run_id)
     assert run.status is RunStatus.COMPLETED
+    assert run.task_family == f"skill:{SKILL_KEY}"
+    assert not any("UPDATE runtime.run_record SET" in sql and "task_family=" in sql for sql in statements)
+    assert not any(
+        " ".join(sql.split()).startswith(
+            "SELECT runtime.canonical_event.event_type, runtime.canonical_event.payload_json "
+            "FROM runtime.canonical_event"
+        )
+        for sql in statements
+    )
+    requests = local_env["requests"]
     assert len(requests) == 2, "same round must not duplicate model calls"
     tool_messages = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
     assert len(tool_messages) == 1
@@ -656,7 +799,7 @@ async def test_long_sync_skill_waits_releases_lease_and_resumes_same_round(
         assert 4096 < len(tool_messages[0]["content"].encode()) <= 8192
         assert "MIDDLE_OK" in tool_messages[0]["content"]
     else:
-        artifacts = await _artifact_rows(tenant.tenant_id, run_id)
+        artifacts = await _artifact_rows(local_env["tenant"].tenant_id, run_id)
         refs = [row for row in artifacts if row.artifact_type == "TOOL_RESULT"]
         assert len(refs) == 1
         assert refs[0].metadata_json["source_event_id"] == str(operation.result_event_id)
@@ -682,16 +825,17 @@ async def test_cancelled_waiting_skill_kills_process_group_and_never_commits_res
     )
     run_id = await _start_run(local_env)
 
-    async def waiting() -> bool:
-        return (await _run_row(run_id)).status is RunStatus.WAITING_TOOL
-
-    await _wait_until(waiting, timeout=10)
+    await _wait_until(partial(_status_is, run_id, RunStatus.WAITING_TOOL))
     await _wait_until(lambda: _file_exists(pid_dir / "main.pid"), timeout=5)
     await _wait_until(lambda: _file_exists(pid_dir / "child.pid"), timeout=5)
     main_pid = int((pid_dir / "main.pid").read_text())
     child_pid = int((pid_dir / "child.pid").read_text())
+    # 退出活跃列表后才写取消审计，等本次驱动任务收尾再读库。
+    [entry] = local_skill_supervisor().active_entries()
+    assert entry.owner.run_id == run_id and entry.drive is not None
     await _cancel_run(local_env, run_id)
-    await _wait_until(_supervisor_idle, timeout=10)
+    await asyncio.wait_for(asyncio.shield(entry.drive), timeout=10)
+    assert await _supervisor_idle()
     assert (await _run_row(run_id)).status is RunStatus.CANCELLED
     operations = await _operation_rows(tenant.tenant_id)
     assert len(operations) == 1 and operations[0].status is OperationStatus.CANCELLED
@@ -699,27 +843,16 @@ async def test_cancelled_waiting_skill_kills_process_group_and_never_commits_res
     assert "TOOL_CALL" not in await _event_types(tenant.tenant_id)
     assert await _artifact_rows(tenant.tenant_id, run_id) == []
     async with get_session_factory()() as session:
-        audits = list(
-            await session.scalars(
-                sa.select(ToolCallAudit).where(
-                    ToolCallAudit.tenant_id == tenant.tenant_id,
-                    ToolCallAudit.run_id == run_id,
-                )
-            )
-        )
-    assert len(audits) == 1
-    assert audits[0].status == "ERROR"
-    assert audits[0].error_code == "SKILL_EXECUTION_FAILED"
-    assert (
-        _metric_value(
-            "skill_execution_total", {"source": "ADMIN", "status": "CANCELLED"}
-        )
-        == cancelled_before + 1
-    )
-    assert (
-        _metric_value("skill_execution_duration_seconds_count", {"source": "ADMIN"})
-        == duration_before + 1
-    )
+        audit = (await session.scalars(sa.select(ToolCallAudit).where(
+            ToolCallAudit.tenant_id == tenant.tenant_id, ToolCallAudit.run_id == run_id,
+        ))).one()
+        assert audit.status == "ERROR" and audit.error_code == "SKILL_EXECUTION_FAILED"
+    assert _metric_value(
+        "skill_execution_total", {"source": "ADMIN", "status": "CANCELLED"}
+    ) == cancelled_before + 1
+    assert _metric_value(
+        "skill_execution_duration_seconds_count", {"source": "ADMIN"}
+    ) == duration_before + 1
     await _wait_until(partial(_processes_dead, main_pid, child_pid), timeout=8)
 
 
@@ -991,10 +1124,7 @@ async def _seed_run(
         return run
 
 
-async def test_local_skill_probe_and_renew_batches_are_single_statement_and_fenced(
-    local_env: dict[str, Any],
-) -> None:
-    tenant = local_env["tenant"]
+async def _claim_pair(tenant: TenantContext) -> list[LocalSkillOwner]:
     runs = [await _seed_run(tenant, suffix=str(index)) for index in range(2)]
     owners: list[LocalSkillOwner] = []
     for index, run in enumerate(runs):
@@ -1008,11 +1138,30 @@ async def test_local_skill_probe_and_renew_batches_are_single_statement_and_fenc
             lease_sec=60,
         )
         owners.append(LocalSkillOwner(op.tenant_id, op.id, "owner-a", 1))
-    probes = await probe_local_skills_batch(get_session_factory(), owners)
+    return owners
+
+
+async def test_local_skill_probe_and_renew_batches_are_single_statement_and_fenced(
+    tenant: TenantContext,
+) -> None:
+    owners = await _claim_pair(tenant)
+    with _capture_sql(get_engine()) as statements:
+        probes = await probe_local_skills_batch(get_session_factory(), owners)
+    assert len(statements) == 1 and "unnest(" in statements[0]
     assert len(probes) == 2 and all(not p.cancel for p in probes.values())
-    renewed = await renew_local_skills_batch(
-        get_session_factory(), [(owner, 60.0) for owner in owners]
-    )
+    invalid = [
+        replace(owners[0], tenant_id="other-tenant"),
+        replace(owners[1], epoch=2),
+        replace(owners[0], operation_id=uuid.uuid4()),
+    ]
+    rejected = await probe_local_skills_batch(get_session_factory(), invalid)
+    assert set(rejected) == {owner.operation_id for owner in invalid}
+    assert all(probe.cancel and probe.reason == "CANCELLED" for probe in rejected.values())
+    with _capture_sql(get_engine()) as statements:
+        renewed = await renew_local_skills_batch(
+            get_session_factory(), [(owner, 60.0) for owner in owners]
+        )
+    assert len(statements) == 1
     assert all(renewed.values())
     async with get_session_factory().begin() as locker:
         await locker.scalar(sa.select(ToolOperation).where(
@@ -1032,6 +1181,12 @@ async def test_local_skill_probe_and_renew_batches_are_single_statement_and_fenc
         ],
     )
     assert not any(stale.values())
+
+
+async def test_local_skill_probe_distinguishes_cancellation_completion_and_expiry(
+    tenant: TenantContext,
+) -> None:
+    owners = await _claim_pair(tenant)
     async with get_session_factory()() as session, session.begin():
         await session.execute(
             sa.update(ToolOperation)
@@ -1584,8 +1739,6 @@ async def test_recovery_revalidates_persisted_trust_before_treating_result_final
 
 
 def test_local_skill_suspension_reservations_are_exclusive_and_released() -> None:
-    from muad_agent_runtime.application.local_skill_supervisor import LocalSkillSuspension
-
     suspension = LocalSkillSuspension(None, None)  # type: ignore[arg-type]
     assert suspension.try_reserve_human("human_question") is True
     assert suspension.human_reserved is True
@@ -1601,6 +1754,43 @@ def test_local_skill_suspension_reservations_are_exclusive_and_released() -> Non
     suspension.release_local()
     assert suspension.has_staged is False
     assert suspension.try_reserve_human("memory_confirmation") is True
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_failed_flush_releases_every_staged_skill(failure: type[BaseException]) -> None:
+    async def fail_flush() -> None:
+        raise failure("flush failed")
+
+    identity = ExecutionIdentity("tenant-a", uuid.uuid4(), "owner-a", 1)
+    suspension = LocalSkillSuspension(get_session_factory(), identity, flush_pending=fail_flush)
+    ready = [asyncio.Event(), asyncio.Event()]
+    aborted: list[str] = []
+    for index, signal in enumerate(ready):
+        assert suspension.try_reserve_local()
+        owner = LocalSkillOwner(identity.tenant_id, uuid.uuid4(), identity.owner, 1, identity.run_id)
+        suspension.stage(owner=owner, call_id=str(index), ready=signal, abort=aborted.append)
+    assert suspension.suspend_request is not None
+    with pytest.raises(failure, match="flush failed"):
+        await suspension.suspend(RunnerCheckpoint())
+    assert all(signal.is_set() for signal in ready)
+    assert aborted == ["LEASE_LOST", "LEASE_LOST"]
+    assert suspension.suspend_request is None and not suspension.has_staged
+    assert suspension.try_reserve_human("human_question")
+
+
+async def test_wait_rejects_deleted_conversation_before_checkpoint(tenant: TenantContext) -> None:
+    run = await _seed_run(tenant, suffix="deleted-wait")
+    factory = get_session_factory()
+    async with factory.begin() as session:
+        await session.execute(sa.update(Conversation).where(
+            Conversation.tenant_id == tenant.tenant_id, Conversation.id == run.conversation_id,
+        ).values(is_deleted=True))
+    with pytest.raises(ExecutionLeaseLost, match="source missing"):
+        await try_wait(factory, ExecutionIdentity.of(run), RunnerCheckpoint())
+    async with factory() as session:
+        assert await session.scalar(sa.select(RunContinuation.id).where(
+            RunContinuation.tenant_id == tenant.tenant_id, RunContinuation.run_id == run.id,
+        )) is None
 
 
 async def test_recovery_stale_result_event_id_does_not_trust_revalidate_outputs(
@@ -1670,13 +1860,9 @@ async def test_recovery_stale_result_event_id_does_not_trust_revalidate_outputs(
     assert await _artifact_rows(tenant.tenant_id, run.id) == []
 
 
-async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
-    local_env: dict[str, Any],
-) -> None:
+def _precommit_trust(tenant: TenantContext) -> dict[str, object]:
     from muad_agent_core.sandbox import workspace_layout_from_settings
 
-    tenant = local_env["tenant"]
-    run = await _seed_run(tenant, suffix="pre-commit-trust", with_continuation=True)
     settings = process_settings()
     workspace = workspace_layout_from_settings(settings).workspace_dir(
         tenant_id=tenant.tenant_id,
@@ -1687,7 +1873,7 @@ async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
     out_dir.mkdir(parents=True, exist_ok=True)
     data = b"precommit-output"
     (out_dir / "report.txt").write_bytes(data)
-    trust = {
+    return {
         "execution_id": "exec-precommit",
         "workspace_relative_dir": "outputs/exec-precommit",
         "registerable": True,
@@ -1703,6 +1889,14 @@ async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
             }
         ],
     }
+
+
+async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
+    local_env: dict[str, Any],
+) -> None:
+    tenant = local_env["tenant"]
+    run = await _seed_run(tenant, suffix="pre-commit-trust", with_continuation=True)
+    trust = _precommit_trust(tenant)
     op = await claim_local_skill_operation(
         get_session_factory(),
         ExecutionIdentity(tenant.tenant_id, run.id, "owner-a", 1),
@@ -1723,8 +1917,6 @@ async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
             .where(ToolOperation.id == op.id)
             .values(execution_lease_until=sa.func.now() - sa.text("interval '1 second'"))
         )
-    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
-
     with _capture_sql(get_engine()) as statements:
         assert await recover_expired_local_skills(get_session_factory()) == 1
     artifacts = await _artifact_rows(tenant.tenant_id, run.id)
@@ -1732,9 +1924,10 @@ async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
     assert artifacts[0].metadata_json["workspace_relative_path"] == "outputs/exec-precommit/report.txt"
     # Recovery selection, publication guard and finalization each lock Conversation before Run.
     reads = [sql for sql in statements if "FROM runtime.run_record" in sql]
-    assert len(reads) == 6
-    assert all("FOR UPDATE OF conversation" in sql for sql in reads[::2])
-    assert all("FOR UPDATE" in sql for sql in reads[1::2])
+    assert len(reads) == 3
+    for sql in reads:
+        assert sql.index("FOR UPDATE OF conversation") < sql.index("FOR UPDATE OF run_record")
+        assert "SKIP LOCKED" not in sql
     assert not any("FROM runtime.run_continuation" in sql for sql in statements)
 
 
@@ -2556,6 +2749,52 @@ async def test_expired_during_publish_never_commits_output(
     assert not observed
     assert not await _artifact_rows(tenant.tenant_id, run_id)
     assert not any(path.is_file() for path in (local_env["artifact_root"] / "outbound").rglob("*"))
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["registered", "changed-before-registration"])
+async def test_local_skill_persists_recovery_facts_before_registration_and_only_actual_outcome(
+    local_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    tenant_id = local_env["tenant"].tenant_id
+    monkeypatch.setenv("LOCAL_SKILL_INLINE_GRACE_MS", "120")
+    reset_settings_cache()
+    local_env["configure"](tool_input={"seconds": 0.6, "write_output": True})
+    register = SkillOutputArtifactRegistrar.register_skill_output
+    observed: list[ToolOperation] = []
+
+    async def observe(
+        registrar: SkillOutputArtifactRegistrar, output: OutputFile, *, workspace_relative_path: str,
+        guard: RegistrationGuard | None = None,
+    ) -> str:
+        observed.extend(await _operation_rows(tenant_id))
+        if changed:
+            output.path.write_bytes(b"report-BODY")
+        return await register(registrar, output, workspace_relative_path=workspace_relative_path, guard=guard)
+
+    monkeypatch.setattr(SkillOutputArtifactRegistrar, "register_skill_output", observe)
+    with _capture_sql(get_engine()) as statements:
+        run_id = await _start_run(local_env)
+        await _wait_until(lambda: _operation_completed(tenant_id))
+    writes = [
+        sql for sql in statements if "UPDATE runtime.tool_operation SET" in sql and "submission_json" in sql
+    ]
+    assert len(writes) == 2 and "result_event_id" not in writes[0] and "result_event_id" in writes[1]
+    before, = observed
+    after, = await _operation_rows(tenant_id)
+    assert before.id == after.id and before.result_event_id is None and after.result_event_id is not None
+    trust = before.submission_json["trust"]
+    assert isinstance(trust, dict) and trust["registerable"] is True
+    facts = {
+        "relative_path": "report.txt",
+        "workspace_relative_path": f"outputs/{trust['execution_id']}/report.txt",
+        "size": len(b"report-body"),
+        "checksum": "sha256:" + hashlib.sha256(b"report-body").hexdigest(),
+    }
+    assert trust["outputs"] == [facts]
+    artifacts = await _artifact_rows(tenant_id, run_id)
+    assert len(artifacts) == (0 if changed else 1)
+    outcome = {"error": "ARTIFACT_WRITE_FAILED"} if changed else {"artifact_id": str(artifacts[0].id)}
+    assert after.submission_json["trust"] == {**trust, "outputs": [{**facts, **outcome}]}
 
 
 async def test_local_skill_without_outputs_uses_only_final_trust_write(

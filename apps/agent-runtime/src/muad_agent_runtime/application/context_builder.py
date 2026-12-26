@@ -5,23 +5,27 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import sqlalchemy as sa
-from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE, fold_events
+from muad_agent_core.agent import recovery
+from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE
 from muad_agent_core.context.compactor import Group, split_groups, split_protected_prefix
 from muad_agent_core.context.plan import MessageOrigin
 from muad_agent_core.context.summary import summary_from_payload, summary_message
 from muad_agent_core.model.budget import MESSAGE_PROTOCOL_OVERHEAD_BYTES
 from muad_agent_core.model.provider import ModelMessage, ModelRole, ModelToolCall, text_of
+from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import select, true
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
-from ..infrastructure.models.runtime import Artifact, CanonicalEvent, Conversation
+from ..infrastructure.models.runtime import Artifact, CanonicalEvent
+from ..metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 from .attachments.inbound import attachments_from_payload, render_attachment_reference
 from .attachments.tool_results import TOOL_RESULT_ARTIFACT_TYPE, reference_payload
 from .context_events import covered_up_to, latest_summary, protected_event_ids
@@ -106,6 +110,32 @@ class ActiveSkillContext:
         return (*prefix, *(message for group in groups for message in group))
 
 
+@dataclass(frozen=True, slots=True)
+class SkillExchangeEvent:
+    """Read-only fields needed for pairing sibling tools and resolving their artifact references."""
+
+    tenant_id: str
+    conversation_id: uuid.UUID
+    run_id: uuid.UUID
+    id: uuid.UUID
+    seq: int
+    event_type: str
+    payload_json: Mapping[str, JsonValue]
+    artifact_id: uuid.UUID | None
+
+
+type _ToolEvent = CanonicalEvent | SkillExchangeEvent
+
+
+@dataclass(slots=True)
+class SkillRecovery:
+    """Active instructions and their exchanges for a single checkpoint read."""
+
+    loads: dict[str, tuple[str, str]] = field(default_factory=dict)
+    events: tuple[SkillExchangeEvent, ...] = ()
+    first_family: str | None = None
+
+
 class DbBackedContextBuilder:
     def __init__(self, *, session_factory: SessionFactoryProvider) -> None:
         self._session_factory = session_factory
@@ -113,165 +143,130 @@ class DbBackedContextBuilder:
     async def load_skill_context(
         self, *, tenant_id: str, conversation_id: uuid.UUID, run_id: uuid.UUID,
         restoring: Collection[uuid.UUID] = (),
+        skills: SkillRecovery | None = None,
     ) -> ActiveSkillContext:
-        """Read this Run's completed Skill loads independently of the recent-history window."""
-        async with self._session_factory()() as session:
-            events = _events_from_mappings(
-                _event_mappings(
-                    await session.execute(
-                        _select_events()
-                        .where(
-                            CanonicalEvent.tenant_id == tenant_id,
-                            CanonicalEvent.conversation_id == conversation_id,
-                            CanonicalEvent.run_id == run_id,
-                            CanonicalEvent.event_type.in_(("ASSISTANT_TURN", "TOOL_CALL")),
-                            ((CanonicalEvent.is_deleted) == sa.false()),
-                        )
-                        .order_by(CanonicalEvent.seq)
-                    )
-                )
-            )
-            loads = _active_skill_loads(events)
-            if not loads:
+        """Reuse the segment fold and check references after result materialization."""
+        events: Sequence[_ToolEvent]
+        if skills is not None:
+            if not skills.loads:
                 return ActiveSkillContext()
+            events, loads = skills.events, skills.loads
+            if any(
+                event.tenant_id != tenant_id or event.conversation_id != conversation_id
+                or event.run_id != run_id or event.event_type not in ("ASSISTANT_TURN", "TOOL_CALL")
+                for event in events
+            ):
+                raise ValueError("Skill recovery events do not belong to the requested Run")
+        async with self._session_factory()() as session:
+            if skills is None:
+                rows = await session.execute(
+                    _select_events()
+                    .where(
+                        CanonicalEvent.tenant_id == tenant_id,
+                        CanonicalEvent.conversation_id == conversation_id,
+                        CanonicalEvent.run_id == run_id,
+                        CanonicalEvent.event_type.in_(("ASSISTANT_TURN", "TOOL_CALL")),
+                        CanonicalEvent.is_deleted == sa.false(),
+                    )
+                    .order_by(CanonicalEvent.seq)
+                )
+                events = _events_from_mappings(_event_mappings(rows))
+                loads = active_skill_loads(recovery.fold_events([
+                    {"event_type": event.event_type, "payload": event.payload_json}
+                    for event in events
+                ]))
+                if not loads:
+                    return ActiveSkillContext()
             references = await self._artifact_references(session, tenant_id, events, restoring)
         return _active_skill_context(events, references, loads)
 
     async def load_history(
-        self,
-        *,
-        tenant_id: str,
-        conversation_id: uuid.UUID,
-        user_id: uuid.UUID | None,
-        budget_tokens: int,
-        current_message_id: str | None = None,
-        through_seq: int | None = None,
-        unconsumed_run_id: uuid.UUID | None = None,
-        consumed_event_seq: int = 0,
-        restoring: Collection[uuid.UUID] = (),
+        self, *, tenant_id: str, conversation_id: uuid.UUID, user_id: uuid.UUID | None,
+        budget_tokens: int, current_message_id: str | None = None, through_seq: int | None = None,
+        unconsumed_run_id: uuid.UUID | None = None, consumed_event_seq: int = 0,
+        restoring: Collection[uuid.UUID] = (), read_session: AsyncSession | None = None,
     ) -> LoadedHistory:
         """Read owned canonical history within the token read budget; never trim or write."""
         if isinstance(budget_tokens, bool) or budget_tokens < 1:
             raise ValueError("history budget must be a positive integer")
-        async with self._session_factory()() as session:
-            if user_id is not None:
-                owned = await session.scalar(
-                    select(Conversation.id).where(
-                        Conversation.id == conversation_id,
-                        Conversation.tenant_id == tenant_id,
-                        Conversation.user_id == user_id,
-                        ((Conversation.is_deleted) == sa.false()),
-                    )
+        source = nullcontext(read_session) if read_session is not None else self._session_factory()()
+        async with source as session:
+            allowed, summary_row = await latest_summary(session, tenant_id, conversation_id, user_id=user_id)
+            if not allowed:
+                return LoadedHistory()
+            payload = summary_row.payload_json if summary_row is not None else None
+            if not isinstance(payload, Mapping):
+                payload = None
+            summary = summary_from_payload(payload.get("summary")) if payload is not None else None
+            if summary_row is not None and summary is None:
+                record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "summary"})
+                get_logger(__name__).warning(
+                    "context_summary_restore_failed", extra={"conversation_id": str(conversation_id)},
                 )
-                if owned is None:
-                    return LoadedHistory()
-
-            summary_row = await latest_summary(session, tenant_id, conversation_id)
-            summary_payload = summary_row.payload_json if summary_row is not None else None
-            summary_fields = (
-                summary_from_payload((summary_payload or {}).get("summary"))
-                if summary_row is not None
-                else None
-            )
-            covered = covered_up_to(summary_payload) if summary_fields is not None else 0
-            protected = protected_event_ids(summary_payload)
-
-            tail_events, tail_reached_boundary = await self._read_tail(
-                session,
-                tenant_id,
-                conversation_id,
-                budget_tokens,
-                covered=covered,
-                through_seq=through_seq,
-                unconsumed_run_id=unconsumed_run_id,
-                consumed_event_seq=consumed_event_seq,
-            )
-            material_events, material_scan_end = await self._read_material(
-                session,
-                tenant_id,
-                conversation_id,
-                budget_tokens,
-                covered=covered,
-                tail_events=tail_events,
-                tail_reached_boundary=tail_reached_boundary,
-                current_message_id=current_message_id,
-                through_seq=through_seq,
-                unconsumed_run_id=unconsumed_run_id,
-                consumed_event_seq=consumed_event_seq,
-            )
-            head_events, head_end = await self._read_head_anchor(
-                session,
-                tenant_id,
-                conversation_id,
-                budget_tokens,
-                covered=covered,
-                current_message_id=current_message_id,
-                through_seq=through_seq,
-                unconsumed_run_id=unconsumed_run_id,
-                consumed_event_seq=consumed_event_seq,
-            )
-            protected_events = await self._read_protected(
-                session,
-                tenant_id,
-                conversation_id,
-                protected,
-                through_seq=through_seq,
-            )
-            previous_exchange = await self._read_previous_exchange(
-                session,
-                tenant_id,
-                conversation_id,
-                current_message_id,
-                through_seq,
-                budget_tokens,
-                covered=covered,
-            )
-            exchange_ids = {str(event.id) for event in previous_exchange}
-            events = _merge_events(
-                head_events, material_events, tail_events, protected_events, previous_exchange,
-            )
-            events = await self._attach_terminal_tool_facts(
-                session,
-                tenant_id,
-                conversation_id,
-                events,
-                through_seq=through_seq,
-            )
-            references = await self._artifact_references(session, tenant_id, events, restoring)
-            earlier = await self._earlier_records(
-                session,
-                tenant_id,
-                conversation_id,
-                gap_start=max(material_scan_end, head_end or 0),
-                tail_start=min((event.seq for event in tail_events), default=None),
-                protected=(*protected, *exchange_ids),
-                through_seq=through_seq,
-                unconsumed_run_id=unconsumed_run_id,
-                consumed_event_seq=consumed_event_seq,
+            covered = covered_up_to(payload) if summary is not None else 0
+            events, exchange_ids, references, history = await self._read_history_events(
+                session, tenant_id, conversation_id, budget_tokens, covered=covered,
+                protected=protected_event_ids(payload), current_message_id=current_message_id,
+                through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
+                consumed_event_seq=consumed_event_seq, restoring=restoring,
             )
 
         messages: list[ModelMessage] = []
-        if summary_row is not None and summary_fields is not None:
-            messages.append(
-                replace(
-                    summary_message(summary_fields),
-                    source_event_id=str(summary_row.id),
-                    source_event_seq=summary_row.seq,
-                    origin="SUMMARY",
-                )
-            )
+        if summary_row is not None and summary is not None:
+            messages.append(replace(
+                summary_message(summary), source_event_id=str(summary_row.id),
+                source_event_seq=summary_row.seq, origin="SUMMARY",
+            ))
         messages.extend(
             replace(message, origin=MessageOrigin.PREVIOUS_EXCHANGE)
             if message.source_event_id in exchange_ids else message
-            for value, message in _history_entries(
-                events, _paired_tool_results(events, references)
-            )
+            for _, message in _history_entries(events, _paired_tool_results(events, references))
         )
-        return LoadedHistory(
-            messages=tuple(messages),
-            covered_seq=covered,
-            material_scan_end_seq=material_scan_end,
-            head_end_seq=head_end,
+        return replace(history, messages=tuple(messages))
+
+    async def _read_history_events(
+        self, session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID, budget_tokens: int,
+        *, covered: int, protected: Sequence[str], current_message_id: str | None,
+        through_seq: int | None, unconsumed_run_id: uuid.UUID | None, consumed_event_seq: int,
+        restoring: Collection[uuid.UUID],
+    ) -> tuple[list[CanonicalEvent], set[str], dict[uuid.UUID, dict[str, JsonValue]], LoadedHistory]:
+        tail, reached = await self._read_tail(
+            session, tenant_id, conversation_id, budget_tokens, covered=covered,
+            through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
+            consumed_event_seq=consumed_event_seq,
+        )
+        material, head_end = await self._read_material(
+            session, tenant_id, conversation_id, budget_tokens, covered=covered,
+            tail_events=tail, tail_reached_boundary=reached, current_message_id=current_message_id,
+            through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
+            consumed_event_seq=consumed_event_seq,
+        )
+        material_end = material[-1].seq if material else 0
+        complete = reached and covered == 0
+        pinned = await self._read_protected(
+            session, tenant_id, conversation_id, protected, through_seq=through_seq,
+        )
+        # 未消费事件过滤不会排除用户消息。完整历史中不足两条用户消息时没有上一轮。
+        has_previous = not complete or sum(e.event_type == "USER_MESSAGE" for e in tail) >= 2
+        previous = await self._read_previous_exchange(
+            session, tenant_id, conversation_id, current_message_id, through_seq, budget_tokens,
+            covered=covered,
+        ) if has_previous else []
+        exchange_ids = {str(event.id) for event in previous}
+        events = await self._attach_terminal_tool_facts(
+            session, tenant_id, conversation_id, _merge_events(material, tail, pinned, previous),
+            through_seq=through_seq,
+        )
+        references = await self._artifact_references(session, tenant_id, events, restoring)
+        earlier = 0 if complete else await self._earlier_records(
+            session, tenant_id, conversation_id, gap_start=max(material_end, head_end or 0),
+            tail_start=min((event.seq for event in tail), default=None),
+            protected=(*protected, *exchange_ids),
+            through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
+            consumed_event_seq=consumed_event_seq,
+        )
+        return events, exchange_ids, references, LoadedHistory(
+            covered_seq=covered, material_scan_end_seq=material_end, head_end_seq=head_end,
             earlier_records=earlier,
         )
 
@@ -393,36 +388,32 @@ class DbBackedContextBuilder:
         unconsumed_run_id: uuid.UUID | None,
         consumed_event_seq: int,
     ) -> tuple[list[CanonicalEvent], bool]:
-        events: list[CanonicalEvent] = []
-        cursor: int | None = None
-        reached_boundary = False
-        while True:
-            statement = _select_events().where(
-                *self._history_conditions(
-                    tenant_id,
-                    conversation_id,
-                    covered=covered,
-                    through_seq=through_seq,
-                    unconsumed_run_id=unconsumed_run_id,
-                    consumed_event_seq=consumed_event_seq,
-                ),
-                CanonicalEvent.seq > covered,
-                CanonicalEvent.seq < cursor if cursor is not None else true(),
-            ).order_by(CanonicalEvent.seq.desc()).limit(READ_PAGE_SIZE)
-            page = _events_from_mappings(
-                _event_mappings(await session.execute(statement))
+        statement = _select_events().where(
+            *self._history_conditions(
+                tenant_id,
+                conversation_id,
+                covered=covered,
+                through_seq=through_seq,
+                unconsumed_run_id=unconsumed_run_id,
+                consumed_event_seq=consumed_event_seq,
             )
+        ).order_by(CanonicalEvent.seq.desc()).limit(READ_PAGE_SIZE)
+        events: list[CanonicalEvent] = []
+        estimated = 0
+        reached_boundary = True
+        while True:
+            query = statement.where(CanonicalEvent.seq < events[-1].seq) if events else statement
+            page = _events_from_mappings(_event_mappings(await session.execute(query)))
             if not page:
-                reached_boundary = True
                 break
             events.extend(page)
-            if _estimate_events_tokens(events) >= budget_tokens * READ_HEADROOM:
+            estimated += _estimate_events_tokens(page)
+            if estimated >= budget_tokens * READ_HEADROOM:
+                reached_boundary = False
                 break
             if len(page) < READ_PAGE_SIZE:
-                reached_boundary = True
                 break
-            cursor = min(event.seq for event in page)
-        events.sort(key=lambda event: event.seq)
+        events.reverse()
         return events, reached_boundary
 
     async def _read_material(
@@ -439,86 +430,51 @@ class DbBackedContextBuilder:
         through_seq: int | None,
         unconsumed_run_id: uuid.UUID | None,
         consumed_event_seq: int,
-    ) -> tuple[list[CanonicalEvent], int]:
-        if tail_reached_boundary:
-            complete = [
-                event
-                for event in tail_events
-                if not _is_current_input(event, current_message_id)
-            ]
-            return complete, max((event.seq for event in complete), default=0)
-
-        material: list[CanonicalEvent] = []
-        cursor: int | None = None
-        while True:
-            statement = _select_events().where(
-                *self._history_conditions(
-                    tenant_id,
-                    conversation_id,
-                    covered=covered,
-                    through_seq=through_seq,
-                    unconsumed_run_id=unconsumed_run_id,
-                    consumed_event_seq=consumed_event_seq,
-                ),
-                CanonicalEvent.seq > covered,
-                CanonicalEvent.seq > cursor if cursor is not None else true(),
-            ).order_by(CanonicalEvent.seq).limit(READ_PAGE_SIZE)
-            page = [
-                event
-                for event in _events_from_mappings(
-                    _event_mappings(await session.execute(statement))
-                )
-                if not _is_current_input(event, current_message_id)
-            ]
-            if not page:
-                break
-            material.extend(page)
-            if _estimate_events_tokens(material) >= budget_tokens:
-                break
-            if len(page) < READ_PAGE_SIZE:
-                break
-            cursor = max(event.seq for event in page)
-        return material, max((event.seq for event in material), default=0)
-
-    async def _read_head_anchor(
-        self,
-        session: AsyncSession,
-        tenant_id: str,
-        conversation_id: uuid.UUID,
-        budget_tokens: int,
-        *,
-        covered: int,
-        current_message_id: str | None,
-        through_seq: int | None,
-        unconsumed_run_id: uuid.UUID | None,
-        consumed_event_seq: int,
     ) -> tuple[list[CanonicalEvent], int | None]:
-        if covered != 0:
-            return [], None
+        if tail_reached_boundary:
+            # 锚点限定在原始首屏，过滤当前输入不能把下一页的事件补进来。
+            first = [e for e in tail_events[:READ_PAGE_SIZE] if not _is_current_input(e, current_message_id)]
+            material = [e for e in tail_events if not _is_current_input(e, current_message_id)]
+            return material, None if covered else self._head_end(first, budget_tokens)
+
         statement = _select_events().where(
             *self._history_conditions(
                 tenant_id,
                 conversation_id,
-                covered=0,
+                covered=covered,
                 through_seq=through_seq,
                 unconsumed_run_id=unconsumed_run_id,
                 consumed_event_seq=consumed_event_seq,
-            ),
-            CanonicalEvent.seq > 0,
-        ).order_by(CanonicalEvent.seq).limit(READ_PAGE_SIZE)
-        rows = [
-            event
-            for event in _events_from_mappings(
-                _event_mappings(await session.execute(statement))
             )
-            if not _is_current_input(event, current_message_id)
-        ]
+        ).order_by(CanonicalEvent.seq).limit(READ_PAGE_SIZE)
+        material = []
+        head_end = None
+        estimated = 0
+        cursor: int | None = None
+        while True:
+            query = statement.where(CanonicalEvent.seq > cursor) if cursor is not None else statement
+            raw = _events_from_mappings(_event_mappings(await session.execute(query)))
+            if not raw:
+                break
+            # 过滤只影响材料预算和覆盖边界，翻页仍按数据库返回的完整页推进。
+            page = [event for event in raw if not _is_current_input(event, current_message_id)]
+            if cursor is None and not covered:
+                head_end = self._head_end(page, budget_tokens)
+            material.extend(page)
+            estimated += _estimate_events_tokens(page)
+            if estimated >= budget_tokens or len(raw) < READ_PAGE_SIZE:
+                break
+            cursor = raw[-1].seq
+        return material, head_end
+
+    @staticmethod
+    def _head_end(rows: Sequence[CanonicalEvent], budget_tokens: int) -> int | None:
         user_index = next(
             (index for index, event in enumerate(rows) if event.event_type == "USER_MESSAGE"),
             None,
         )
         if user_index is None:
-            return [], None
+            return None
         selected = [rows[user_index]]
         for event in rows[user_index + 1 :]:
             if event.event_type in ("ASSISTANT_TURN", "ASSISTANT_MESSAGE"):
@@ -536,7 +492,7 @@ class DbBackedContextBuilder:
             break
         if len(selected) > 1 and _estimate_events_tokens(selected) > (budget_tokens / 2):
             selected = [rows[user_index]]
-        return selected, max(event.seq for event in selected)
+        return selected[-1].seq
 
     async def _read_protected(
         self,
@@ -592,8 +548,6 @@ class DbBackedContextBuilder:
         try:
             return int((await session.scalar(statement)) or 0)
         except SQLAlchemyError as exc:
-            from muad_logging import get_logger
-
             get_logger(__name__).warning(
                 "context_earlier_records_failed",
                 extra={"conversation_id": str(conversation_id), "error_type": type(exc).__name__},
@@ -631,7 +585,7 @@ class DbBackedContextBuilder:
         return tuple(conditions)
 
     async def _artifact_references(
-        self, session: AsyncSession, tenant_id: str, events: Sequence[CanonicalEvent],
+        self, session: AsyncSession, tenant_id: str, events: Sequence[_ToolEvent],
         restoring: Collection[uuid.UUID],
     ) -> dict[uuid.UUID, dict[str, JsonValue]]:
         """同一批查询恢复直接引用和长等待后按来源事件外置的结果（含同轮工具）。"""
@@ -698,11 +652,7 @@ def _merge_events(*groups: Sequence[CanonicalEvent]) -> list[CanonicalEvent]:
     return sorted(unique.values(), key=lambda event: event.seq)
 
 
-def _active_skill_loads(events: Sequence[CanonicalEvent]) -> dict[str, tuple[str, str]]:
-    fold = fold_events([
-        {"event_type": event.event_type, "payload": event.payload_json or {}}
-        for event in events
-    ])
+def active_skill_loads(fold: recovery.RecoveryFold) -> dict[str, tuple[str, str]]:
     latest: dict[str, tuple[str, str]] = {}
     for call in fold.calls:
         key = call.declaration.arguments.get("skill_key")
@@ -713,11 +663,11 @@ def _active_skill_loads(events: Sequence[CanonicalEvent]) -> dict[str, tuple[str
 
 
 def _active_skill_context(
-    events: Sequence[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]],
+    events: Sequence[_ToolEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]],
     latest: Mapping[str, tuple[str, str]],
 ) -> ActiveSkillContext:
     contents = dict(latest.values())
-    results = _paired_tool_results(list(events), references)
+    results = _paired_tool_results(events, references)
     for turn_results in results.values():
         for call_id, message in turn_results.items():
             if call_id in contents:
@@ -733,8 +683,8 @@ def _active_skill_context(
 
 
 def _terminal_tool_fact(
-    events: Sequence[CanonicalEvent], turn: CanonicalEvent
-) -> tuple[str, CanonicalEvent] | None:
+    events: Sequence[_ToolEvent], turn: _ToolEvent
+) -> tuple[str, _ToolEvent] | None:
     """Confirmed terminal fact after an assistant turn: user cancel or execution interruption."""
     for event in events:
         if event.seq <= turn.seq or event.run_id != turn.run_id:
@@ -773,7 +723,7 @@ def _is_pending_review_result(payload: Mapping[str, JsonValue]) -> bool:
 
 
 def _paired_tool_results(
-    events: list[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
+    events: Sequence[_ToolEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
     """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。
 
@@ -782,7 +732,7 @@ def _paired_tool_results(
     """
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
-    declared: dict[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]] = {}
+    declared: dict[int, tuple[_ToolEvent, tuple[ModelToolCall, ...]]] = {}
     synthetic: dict[tuple[int, str], bool] = {}
     for event in events:
         payload = event.payload_json or {}
@@ -822,8 +772,8 @@ def _paired_tool_results(
 
 
 def _fill_interrupted_calls(
-    events: Sequence[CanonicalEvent],
-    declared: Mapping[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]],
+    events: Sequence[_ToolEvent],
+    declared: Mapping[int, tuple[_ToolEvent, tuple[ModelToolCall, ...]]],
     results: dict[int, dict[str, ModelMessage]],
 ) -> None:
     for turn_seq, (turn, calls) in declared.items():
@@ -873,7 +823,7 @@ def _history_entries(
 
 
 def _tool_exchange(
-    event: CanonicalEvent, results: Mapping[str, ModelMessage]
+    event: _ToolEvent, results: Mapping[str, ModelMessage]
 ) -> tuple[ModelMessage, ...]:
     """完整结果紧跟声明展开，交错的入站/确认事件不能拆开工具往返。"""
     payload = event.payload_json or {}
@@ -986,4 +936,7 @@ __all__ = [
     "DbBackedContextBuilder",
     "HISTORY_EVENT_TYPES",
     "LoadedHistory",
+    "SkillExchangeEvent",
+    "SkillRecovery",
+    "active_skill_loads",
 ]

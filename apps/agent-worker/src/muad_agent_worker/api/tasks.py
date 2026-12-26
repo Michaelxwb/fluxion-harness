@@ -28,7 +28,7 @@ from ..application.task_command_preflight import (
     payload_skill_risk,
     scan_task_payload,
 )
-from ..application.task_service import TERMINAL_STATUSES, TaskService
+from ..application.task_service import TERMINAL_STATUSES, TaskProgress, TaskService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
 from .deps import (
@@ -69,14 +69,15 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _skill_name(task: TaskExecution) -> str:
-    snapshot = task.execution_snapshot_json or {}
-    skills = snapshot.get("skills") if isinstance(snapshot, dict) else None
-    if isinstance(skills, list) and skills:
-        first = skills[0]
-        if isinstance(first, dict):
-            value = first.get("name") or first.get("key")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+    first = task.list_skill
+    if first is None:
+        snapshot = task.execution_snapshot_json
+        skills = snapshot.get("skills") if isinstance(snapshot, dict) else None
+        first = skills[0] if isinstance(skills, list) and skills else None
+    if isinstance(first, dict):
+        value = first.get("name") or first.get("key")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return f"{task.task_type} {str(task.id)[:8]}"
 
 
@@ -99,17 +100,7 @@ def _partial_failure(task: TaskExecution, counts: dict[str, int]) -> bool:
     )
 
 
-def _payload(
-    task: TaskExecution,
-    progress: tuple[int, int] | None = None,
-    *,
-    has_artifacts: bool = False,
-) -> dict[str, Any]:
-    """Task 摘要（设计 §3.4「Task 摘要字段」）。
-
-    `progress` 是 `(子任务总数, 已终态数)`；列表接口由 `child_progress()` 一次 GROUP BY
-    取回整页，详情接口直接用已加载的 `children` 长度。缺省 0 表示没有子任务。
-    """
+def _payload(task: TaskExecution, progress: TaskProgress) -> dict[str, Any]:
     counts = _result_counts(task)
     return {
         "task_id": str(task.id),
@@ -130,17 +121,12 @@ def _payload(
         "trigger_type": task.trigger_type,
         "schedule_fire_id": str(task.schedule_fire_id) if task.schedule_fire_id else None,
         "scheduled_at": _iso(task.scheduled_at),
-        # 等待载荷只在真正等待外部结果时对外可见；其余状态下它是内部事实
-        # （Human 续接会把 pending payload 留在行上，但那时它不是"正在等待"）。
+        # Human 续接会保留内部载荷，只有等待外部结果时才对外可见。
         "wait_kind": task.wait_kind,
-        "wait_payload": (
-            task.wait_payload_json if task.status == "WAITING_EXTERNAL" else None
-        ),
+        "wait_payload": task.wait_payload_json if task.status == "WAITING_EXTERNAL" else None,
         "input": task.input_json,
         "result": task.result_json,
-        "result_artifact_id": (
-            str(task.result_artifact_id) if task.result_artifact_id else None
-        ),
+        "result_artifact_id": str(task.result_artifact_id) if task.result_artifact_id else None,
         "error_code": task.error_code,
         "error_message": task.error_message,
         "failure_class": task.failure_class,
@@ -153,11 +139,11 @@ def _payload(
         "update_time": task.update_time.isoformat(),
         "started_at": _iso(task.started_at),
         "finished_at": _iso(task.finished_at),
-        "child_total": progress[0] if progress else 0,
-        "child_finished": progress[1] if progress else 0,
+        "child_total": progress.child_total,
+        "child_finished": progress.child_finished,
         "counts": counts,
         "partial_failure": _partial_failure(task, counts),
-        "has_artifacts": has_artifacts,
+        "has_artifacts": progress.has_artifacts,
     }
 
 
@@ -190,7 +176,7 @@ def detail_payload(
     """Task 详情 = 摘要 + 设计 §3.4「Task 详情额外字段」+ Timeline + 子任务。"""
     statuses = Counter(child.status for child in children)
     done = sum(statuses[status] for status in TERMINAL_STATUSES)
-    payload = _payload(task, (len(children), done))
+    payload = _payload(task, TaskProgress(child_total=len(children), child_finished=done))
     if children and task.task_type == TaskType.BATCH.value and task.status in TERMINAL_STATUSES:
         counts = {
             "total": len(children),
@@ -220,14 +206,8 @@ def detail_payload(
 async def list_payloads(
     service: TaskService, tenant_id: str, items: list[TaskExecution]
 ) -> list[dict[str, Any]]:
-    """整页 Task 摘要，子任务进度/产物存在性各用一次查询（不做逐行查询）。"""
-    ids = [task.id for task in items]
-    progress = await service.child_progress(tenant_id, ids)
-    artifacts = await service.artifact_presence(tenant_id, ids)
-    return [
-        _payload(task, progress.get(task.id), has_artifacts=artifacts.get(task.id, False))
-        for task in items
-    ]
+    progress = await service.page_progress(tenant_id, [task.id for task in items])
+    return [_payload(task, progress[task.id]) for task in items]
 
 
 async def _publish_cancel_hint(

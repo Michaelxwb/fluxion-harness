@@ -3,7 +3,7 @@
 ---
 # Tasks: agent-tools-package
 
-2026-12-26 · v0.8 · 待复核。全部为实施声明，未执行 task start/finish。
+2026-12-26 · v0.8 · 按下列依赖顺序实施，执行记录见各项 Log 和 Verification。
 
 [PRD](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [前端回归](agent-tools-package.frontend.design.md) · [人工场景](agent-tools-package.scenarios.md) · [候选实验](agent-tools-package.review.md#等价优化实测)
 
@@ -14,7 +14,7 @@
 
 ## TASK-001: 固定工具行为、模型请求和性能基线
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: agent-tools-package.backend.design.md#31-现状与边界, agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#34-模型与不变量, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-01
@@ -64,8 +64,8 @@ FEAT-01～04。以实施时的代码、依赖、构建和数据快照固定对�
 
 ### Checklist
 
-- [ ] 对照两端 40 个静态名称的条件并集，覆盖原始请求、钩子改写、拒绝、取消和恢复，补现有测试的缺项。
-- [ ] 留存本人、管理、智能、Gateway 与 Console 的原始查询及耗时样本，记录文件、模型及外部执行次数和整批有效业务基准。
+- [x] 对照两端 40 个静态名称的条件并集，覆盖原始请求、钩子改写、拒绝、取消和恢复，补现有测试的缺项。
+- [x] 留存本人、管理、智能、Gateway 与 Console 的原始查询及耗时样本，记录文件、模型及外部执行次数和整批有效业务基准。
 
 ### Spec Delta
 
@@ -77,14 +77,16 @@ FEAT-01～04。以实施时的代码、依赖、构建和数据快照固定对�
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:16:16.662Z] started tests=3419f306a0cc
 
 ### Verification
 
-- 尚未执行
-
+- 对照 03454706，已记录真实 Provider 请求、互斥授权、失败及副作用边界。隔离库 12 项与消费端 6 项分别完成 1,440 及 720 次调用，完整口径与基线见 review.md「实施基线」。仅使用合成身份与测试端口，不推断线上分布。
+- 2026-12-25T17:25:06.241Z PASS commands=1/1 executed=1 deduped=0 elapsed=112285ms tests=3419f306a0cc head=034547069cf5 dirty=1
+  - registry-baseline PASS exit=0
 ## TASK-002: 收拢时间与技能读取工具定义
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#34-模型与不变量, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-04, B-03, B-04
@@ -128,8 +130,8 @@ FEAT-01。将已有 TimeToolSet 整体迁入 shared，更新所有导入。收�
 
 ### Checklist
 
-- [ ] 更新导入、导出和夹具，补包边界与两端注册差异断言。
-- [ ] 检查多入口、空目录与拒绝顺序，证明无额外读取。
+- [x] 更新导入、导出和夹具，补包边界与两端注册差异断言。
+- [x] 检查多入口、空目录与拒绝顺序，证明无额外读取。
 
 ### Spec Delta
 
@@ -141,14 +143,16 @@ FEAT-01。将已有 TimeToolSet 整体迁入 shared，更新所有导入。收�
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:25:21.789Z] started tests=1c712d8d41ff
 
 ### Verification
 
-- 尚未执行
-
+- 对照 03454706，两端使用同一时间工具，时区解析仍从内核直接导入。三项共享声明保留各端键顺序、必填项、并发、外置及空权限分支。宿主 manifest、路径、日历、命令和全部存储调用未改。已增加内核反向依赖检查。
+- 2026-12-25T17:28:14.082Z PASS commands=1/1 executed=1 deduped=0 elapsed=71324ms tests=1c712d8d41ff head=034547069cf5 dirty=1
+  - skill-definitions PASS exit=0
 ## TASK-003: 整理聊天文件工具并保留交付边界
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#34-模型与不变量, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-05
@@ -192,8 +196,8 @@ FEAT-01。收拢聊天工作区读取、附件检索与枚举、写入、追加�
 
 ### Checklist
 
-- [ ] 核对每个声明、真实 handler 和授予能力，确保无模块顶层解析库。
-- [ ] 验证失败清理和重复交付边界，对比正常及大文件耗时和 I/O。
+- [x] 核对每个声明、真实 handler 和授予能力，确保无模块顶层解析库。
+- [x] 验证失败清理和重复交付边界，对比正常及大文件耗时和 I/O。
 
 ### Spec Delta
 
@@ -205,14 +209,16 @@ FEAT-01。收拢聊天工作区读取、附件检索与枚举、写入、追加�
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:25:22.013Z] started tests=6948c4e9349a
 
 ### Verification
 
-- 尚未执行
-
+- 以 03454706 为对照，启用及禁用工作区的注册次序、声明、处理器和读写键一致。原线程池和存储调用保持原位。1 KiB / 1 MiB 的各 100 次 ZIP 打包解包内容一致，打包 CPU 中位数 25.35→16.33 / 2133.81→1637.04 μs，独立批次的波动不作为搬迁收益。
+- 2026-12-25T17:33:03.982Z PASS commands=1/1 executed=1 deduped=0 elapsed=159136ms tests=6948c4e9349a head=034547069cf5 dirty=1
+  - chat-files PASS exit=0
 ## TASK-004: 保留草稿、记忆和聊天提问的确认流程
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#34-模型与不变量, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-05, S-07, B-03
@@ -255,8 +261,8 @@ FEAT-01。聊天 skill_draft、recall、forget、remember 和 ask_user 的定义
 
 ### Checklist
 
-- [ ] 先验证装配与模型请求等价，再验证状态、权限和待答归属。
-- [ ] 确认失败无额外写入和运行成本，覆盖原读写边界。
+- [x] 先验证装配与模型请求等价，再验证状态、权限和待答归属。
+- [x] 确认失败无额外写入和运行成本，覆盖原读写边界。
 
 ### Spec Delta
 
@@ -268,14 +274,16 @@ FEAT-01。聊天 skill_draft、recall、forget、remember 和 ask_user 的定义
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:28:34.015Z] started tests=ca02acdd2ab6
 
 ### Verification
 
-- 尚未执行
-
+- 对照 03454706，草稿写键优先级和原处理器绑定新增断言。聊天参数校验在占用待答槽前完成，记忆写开关仍由宿主决定。九项 CPU 对照的有序结果摘要一致，数据访问及事务边界未改，记忆的生成开销另在 020 评估。
+- 2026-12-25T17:33:36.254Z PASS commands=1/1 executed=1 deduped=0 elapsed=190890ms tests=ca02acdd2ab6 head=034547069cf5 dirty=1
+  - draft-memory-question PASS exit=0
 ## TASK-005: 收拢聊天中的计划管理和任务答复定义
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#34-模型与不变量, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-01, S-02, E-04
@@ -321,8 +329,8 @@ FEAT-01。按 §3.3 收拢计划预览、目标枚举、创建与更新草稿、
 
 ### Checklist
 
-- [ ] 检查互斥注册、确认来源、各工具说明和模型 Schema。
-- [ ] 验证拒绝无业务提交，确认后只执行原定操作，原有投递与查询成本不增加。
+- [x] 检查互斥注册、确认来源、各工具说明和模型 Schema。
+- [x] 验证拒绝无业务提交，确认后只执行原定操作，原有投递与查询成本不增加。
 
 ### Spec Delta
 
@@ -334,14 +342,16 @@ FEAT-01。按 §3.3 收拢计划预览、目标枚举、创建与更新草稿、
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:25:37.425Z] started tests=d6fcf24a880f
 
 ### Verification
 
-- 尚未执行
-
+- 03454706 普通、允许确认、允许拒绝三类装配的定义及元数据合计 63,871 字节，迁移前后逐字节相同。测试核对只读资源键、写操作串行及互斥动作，宿主保留预检、确认身份、错误映射与投递。
+- 2026-12-25T17:33:51.637Z PASS commands=1/1 executed=1 deduped=0 elapsed=147334ms tests=d6fcf24a880f head=034547069cf5 dirty=1
+  - schedule-management PASS exit=0
 ## TASK-006: 收拢 Worker 专有声明并保留原注册与裁决时机
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#34-模型与不变量, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: B-02
@@ -384,8 +394,8 @@ FEAT-01。将 Worker 的 record_result、list_outputs 和仅内部非定时智�
 
 ### Checklist
 
-- [ ] 对照默认、单选、空材料和测试构造分支的原有可见性及权限。
-- [ ] 核对处理器绑定、取消、超时和审计，记录授权风险与未测项。
+- [x] 对照默认、单选、空材料和测试构造分支的原有可见性及权限。
+- [x] 核对处理器绑定、取消、超时和审计，记录授权风险与未测项。
 
 ### Spec Delta
 
@@ -397,14 +407,16 @@ FEAT-01。将 Worker 的 record_result、list_outputs 和仅内部非定时智�
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:28:34.179Z] started tests=f2236c263252
 
 ### Verification
 
-- 尚未执行
-
+- 在 03454706 基线上仅迁移三项 Worker 声明。record_result 的非法状态不暂存，实例不共享结果。保留原 allowlist 复制时点和单选查询授权风险，定时依旧没有 ask_user。未接企微。
+- 2026-12-25T17:34:33.681Z PASS commands=1/1 executed=1 deduped=0 elapsed=74008ms tests=f2236c263252 head=034547069cf5 dirty=1
+  - worker-definitions PASS exit=0
 ## TASK-007: 让聊天技能空查询跳过逐项匹配
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: agent-tools-package.backend.design.md#技能目录与空查询, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-04
@@ -443,8 +455,8 @@ FEAT-03。聊天 search_skills 先走原 query 类型校验和分词，词表为
 
 ### Checklist
 
-- [ ] 扩展现有搜索样本及失败对照，验证大目录原命中和截断边界。
-- [ ] 证明空查局部成本下降，非空路径不退化，SQL 与存储访问不增加。
+- [x] 扩展现有搜索样本及失败对照，验证大目录原命中和截断边界。
+- [x] 证明空查局部成本下降，非空路径不退化，SQL 与存储访问不增加。
 
 ### Spec Delta
 
@@ -456,14 +468,16 @@ FEAT-03。聊天 search_skills 先走原 query 类型校验和分词，词表为
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:28:34.331Z] started tests=28c26f4a3526
 
 ### Verification
 
-- 尚未执行
-
+- 与 03454706 同设备交替跑三批，各 300 轮。100 个技能空查询的 CPU P50/P95 从 126.33/144.67 降至 85.46/101.67 μs，多词查询从 104.33/122.58 到 102.83/121.96 μs。输出摘要一致，无外部访问。省略与 Unicode 空白输入均断言不调用匹配器。
+- 2026-12-25T17:35:06.280Z PASS commands=1/1 executed=1 deduped=0 elapsed=58596ms tests=28c26f4a3526 head=034547069cf5 dirty=1
+  - skill-search PASS exit=0
 ## TASK-008: 合并任务页关联查询并精简详情子任务投影
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: agent-tools-package.backend.design.md#任务列表与子任务详情, agent-tools-package.backend.design.md#并发与一致性, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能, agent-tools-package.frontend.design.md#31-现状与边界, agent-tools-package.frontend.design.md#39-可访问性与浏览器验证
 - **Scenarios**: S-03, S-06, E-06, B-05
@@ -507,8 +521,8 @@ FEAT-02。保留 TaskService.list 页与总数。在本人及管理共用的 lis
 
 ### Checklist
 
-- [ ] 隔离库中核实非空业务查询 5→3、空页 2→2，原详情查询不增加。核对已结束、等待态和管理端各自边界。
-- [ ] 复测大扇出、存储计划、逻辑读块、WAL、资源及分路径 P50/P95，单列异常波动及复核结论。
+- [x] 隔离库中核实非空业务查询 5→3、空页 2→2，原详情查询不增加。核对已结束、等待态和管理端各自边界。
+- [x] 复测大扇出、存储计划、逻辑读块、WAL、资源及分路径 P50/P95，单列异常波动及复核结论。
 
 ### Spec Delta
 
@@ -520,14 +534,16 @@ FEAT-02。保留 TaskService.list 页与总数。在本人及管理共用的 lis
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:25:37.592Z] started tests=a80071df9f41
 
 ### Verification
 
-- 尚未执行
-
+- 03454706 与候选同库交替，8 条路径三批各 40 轮，双方各 960 次有序结果和事务全等。每轮 34→24 SELECT，6,103→4,365 个共享命中，行体积 2,245,308→785,812 字节，合计 11,414→9,656 ms，CPU 7,102→6,523 ms，峰值 RSS 三批均降。除详情子行外按两端实际消费的 35 列加载列表，禁止延迟补查。后台高扇出 P95 16.47→13.32 ms，小租户 12.68→11.80 ms。空页另测 3×160 次，均 2 条 SELECT、1,124 块，合池 P50/P95 为 10.71/15.86→10.68/15.17 ms，总时长波动 +0.5%。物理读取、临时读写、WAL 均为零。
+- 2026-12-25T17:35:11.996Z PASS commands=1/1 executed=1 deduped=0 elapsed=63791ms tests=a80071df9f41 head=034547069cf5 dirty=1
+  - task-file-queries PASS exit=0
 ## TASK-009: 保留两端任务查询协议并精简定时摘要读取
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-006, TASK-008
 - **Source**: agent-tools-package.backend.design.md#33-架构设计与搬迁清单, agent-tools-package.backend.design.md#智能执行摘要与聊天协议, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-03, E-06, B-02
@@ -571,8 +587,8 @@ FEAT-01、02。分两步验证。先按各自原协议抽离 list_tasks/get_task
 
 ### Checklist
 
-- [ ] 先比对双端定义、权限及成功失败封套，补实际 DbTaskQuery 回归。
-- [ ] 单独证明缩列收益及无延迟补查，保留原聊天和智能计划能力边界。
+- [x] 先比对双端定义、权限及成功失败封套，补实际 DbTaskQuery 回归。
+- [x] 单独证明缩列收益及无延迟补查，保留原聊天和智能计划能力边界。
 
 ### Spec Delta
 
@@ -584,14 +600,16 @@ FEAT-01、02。分两步验证。先按各自原协议抽离 list_tasks/get_task
 
 - [2026-12-25] created
 - [2026-12-26] 按功能等价与性能约束修订范围和验收。
+- [2026-12-25T17:35:32.640Z] started tests=86abe0d3e5c6
 
 ### Verification
 
-- 尚未执行
-
+- 隔离 PostgreSQL，列表、详情分别 360 对，原有结果和事务一致，各 1 条 SQL，行体积 90,912→1,752 B、9,081→169 B。首次仅缩列时单条尾延迟波动，改用共用的参数化查询后，合并样本 P50/P95 分别 2.06/2.99→1.65/2.43 ms、1.55/2.31→1.38/2.05 ms。原工具契约、身份隔离和同时间排序由回归校验。
+- 2026-12-25T17:42:58.420Z PASS commands=1/1 executed=1 deduped=0 elapsed=75314ms tests=86abe0d3e5c6 head=034547069cf5 dirty=1
+  - task-query-contract PASS exit=0
 ## TASK-017: 精简计划列表取数并保留原分页结果
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-008
 - **Source**: agent-tools-package.backend.design.md#计划列表, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能, agent-tools-package.frontend.design.md#31-现状与边界, agent-tools-package.frontend.design.md#39-可访问性与浏览器验证
 - **Scenarios**: S-02, S-06, B-05
@@ -632,8 +650,8 @@ FEAT-02。收窄 ScheduleReadService.list_page 主查询，只取计划展示所
 
 ### Checklist
 
-- [ ] 断言投影列、页序、总数和批量语句边界，验证入口各自的原输出。
-- [ ] 比较大修订传输、解码成本、读块、内存和完整列表延迟。
+- [x] 断言投影列、页序、总数和批量语句边界，验证入口各自的原输出。
+- [x] 比较大修订传输、解码成本、读块、内存和完整列表延迟。
 
 ### Spec Delta
 
@@ -644,14 +662,16 @@ FEAT-02。收窄 ScheduleReadService.list_page 主查询，只取计划展示所
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:35:32.801Z] started tests=67be5dca8d7c
 
 ### Verification
 
-- 尚未执行
-
+- 隔离 PostgreSQL，每路径 360 对。计划列表行体积 182,940→6,280 B，4 条 SQL、82 个命中块不变。空页 2 条、空授权 0 条，缺修订不补页。三批 P50/P95 中位 5.56/7.18→5.02/6.92 ms，合并样本 P95 7.49→7.67 ms 存在波动，留待整批再测。
+- 2026-12-25T17:42:32.419Z PASS commands=1/1 executed=1 deduped=0 elapsed=48802ms tests=67be5dca8d7c head=034547069cf5 dirty=1
+  - schedule-fields PASS exit=0
 ## TASK-018: 复用本次技能目录的预算判定和行文本
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-007
 - **Source**: agent-tools-package.backend.design.md#技能目录与空查询, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-04
@@ -690,8 +710,8 @@ FEAT-03。复用内核目录格式化与预算逻辑，已考察项在本次默�
 
 ### Checklist
 
-- [ ] 用 test_runner_executor 对照告警和调用时点，test_prompt_builder 锁定原文与边界。
-- [ ] 验证重复渲染消除，空及大目录 CPU、内存、完整装配时间和外部访问不退化。
+- [x] 用 test_runner_executor 对照告警和调用时点，test_prompt_builder 锁定原文与边界。
+- [x] 验证重复渲染消除，空及大目录 CPU、内存、完整装配时间和外部访问不退化。
 
 ### Spec Delta
 
@@ -702,14 +722,16 @@ FEAT-03。复用内核目录格式化与预算逻辑，已考察项在本次默�
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:35:32.954Z] started tests=3e2d11027db4
 
 ### Verification
 
-- 尚未执行
-
+- 100 个中文技能，三批各 300 次配对，完整默认装配 CPU P50/P95 79.56/89.58→53.88/66.42 μs，输出摘要一致。共用有界行生成逻辑也用于 Runtime 的技能检索，空查询 P50 109.15→64.83 μs，多词 90.50→89.58 μs。保留全量技能元组，截断时只渲染到首条越界，仍在构造请求时告警。
+- 2026-12-25T17:45:12.886Z PASS commands=1/1 executed=1 deduped=0 elapsed=57603ms tests=3e2d11027db4 head=034547069cf5 dirty=1
+  - prompt-catalog PASS exit=0
 ## TASK-019: 仅在同次工具调用内复用参数校验器
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: agent-tools-package.backend.design.md#参数校验, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: E-04, B-03
@@ -747,8 +769,8 @@ FEAT-04。ToolExecutionPipeline.prepare_execution 为同一次调用只准备一
 
 ### Checklist
 
-- [ ] 对比原始无效、改写无效、成功和重放的调用序列与结果。
-- [ ] 证明正常双校验成本下降，拒绝路径不退化，定义稳定性不可证时保留原实现。
+- [x] 对比原始无效、改写无效、成功和重放的调用序列与结果。
+- [x] 证明正常双校验成本下降，拒绝路径不退化，定义稳定性不可证时保留原实现。
 
 ### Spec Delta
 
@@ -759,14 +781,16 @@ FEAT-04。ToolExecutionPipeline.prepare_execution 为同一次调用只准备一
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:43:04.459Z] started tests=d581a7290aca
 
 ### Verification
 
-- 尚未执行
-
+- 三批各 300 次，同一成功调用保持双校验，CPU P50/P95 628.21/684.25→359.71/500.04 μs。原参不通过不生成快照。钩子前后比较 Schema 的有序 JSON，发生变化或无法比较就重新自检并构建。回归包括方言、格式、错误选择、审计、授权、审批重放和调用间隔离。
+- 2026-12-25T17:46:01.162Z PASS commands=1/1 executed=1 deduped=0 elapsed=4226ms tests=d581a7290aca head=034547069cf5 dirty=1
+  - validator-reuse PASS exit=0
 ## TASK-020: 复用静态记忆定义并减少召回序列化
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: agent-tools-package.backend.design.md#记忆定义和召回, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-07
@@ -805,8 +829,8 @@ FEAT-04。分开验证静态记忆工具 Schema 模板和 _recall_payload 的重
 
 ### Checklist
 
-- [ ] 补记忆样本、最终封套超限失败与拒绝无写入断言。
-- [ ] 分别记录模板生成和召回编码收益，确认 SQL 与完整读写路径不退化。
+- [x] 补记忆样本、最终封套超限失败与拒绝无写入断言。
+- [x] 分别记录模板生成和召回编码收益，确认 SQL 与完整读写路径不退化。
 
 ### Spec Delta
 
@@ -817,14 +841,16 @@ FEAT-04。分开验证静态记忆工具 Schema 模板和 _recall_payload 的重
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:45:27.539Z] started tests=d2da79db7239
 
 ### Verification
 
-- 尚未执行
-
+- 三批各 300 次，三份定义装配 CPU P50 426.04→45.13 μs，15 条中文召回 145.90→40.81 μs，字节摘要一致。只按需持有静态 Schema，逐个注册表深拷贝。测试覆盖可变嵌套、写开关和跨用户隔离、完整候选查询、缺行、截断与最终封套超限。
+- 2026-12-25T17:48:57.005Z PASS commands=1/1 executed=1 deduped=0 elapsed=114592ms tests=d2da79db7239 head=034547069cf5 dirty=1
+  - memory-cost PASS exit=0
 ## TASK-021: 验证并按收益复用注册表内的模型工具定义
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-009, TASK-019
 - **Source**: agent-tools-package.backend.design.md#模型工具定义复用, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: S-05, B-03
@@ -864,8 +890,8 @@ FEAT-04。仅在单个 ToolRegistry 内按需复用原 model_tools 元组。成�
 
 ### Checklist
 
-- [ ] 证明注册后立即生效，旧请求不变且不会复用其他身份权限。
-- [ ] 对照首次请求和多轮，检查内存及回收，记录有依据的取舍。
+- [x] 证明注册后立即生效，旧请求不变且不会复用其他身份权限。
+- [x] 对照首次请求和多轮，检查内存及回收，记录有依据的取舍。
 
 ### Spec Delta
 
@@ -876,14 +902,16 @@ FEAT-04。仅在单个 ToolRegistry 内按需复用原 model_tools 元组。成�
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:47:02.831Z] started tests=c3432b1cb2b2
 
 ### Verification
 
-- 尚未执行
-
+- 三批各 300 次，30 工具含 MCP 冲突，首轮完整请求 CPU P50 89.36→86.88 μs，五轮 413.85→221.17 μs，35,280 字节请求及追加后摘要相同。构造次数 150→30，128 个注册表在途峰值每表约 4,865 B 不变，轮间每表多持有约 4,840 B，回收后无存活处理器和注册表。只在实例内复用，嵌套 Schema 仍引用原定义。
+- 2026-12-25T17:48:13.858Z PASS commands=1/1 executed=1 deduped=0 elapsed=27972ms tests=c3432b1cb2b2 head=034547069cf5 dirty=1
+  - model-tools-reuse PASS exit=0
 ## TASK-022: 减少资源搜索截断后的无效匹配
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: agent-tools-package.backend.design.md#技能资源搜索, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能
 - **Scenarios**: B-04
@@ -920,8 +948,8 @@ FEAT-03。沿用 SDK search_literal 的逐行读取与原 UTF-8 解码，确定�
 
 ### Checklist
 
-- [ ] 补尾段异常和恰满不截断回归，验证真实文件与工具两层。
-- [ ] 证明高命中 CPU 下降、低命中和无命中不退化，存储与 SQL 无额外访问。
+- [x] 补尾段异常和恰满不截断回归，验证真实文件与工具两层。
+- [x] 证明高命中 CPU 下降、低命中和无命中不退化，存储与 SQL 无额外访问。
 
 ### Spec Delta
 
@@ -932,14 +960,16 @@ FEAT-03。沿用 SDK search_literal 的逐行读取与原 UTF-8 解码，确定�
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:47:46.297Z] started tests=a0ffad62d8a6
 
 ### Verification
 
-- 尚未执行
-
+- 2,000 行 168,890 B 中文文本，三批各 300 次，隔行命中 CPU P50 700.13→367.04 μs，无命中 690.06→604.73 μs。处理至 EOF，未增加读取，真实 Skill 和 SDK 校验恰满、额外命中、CRLF、前文、读失败与截断后解码错误。
+- 2026-12-25T17:49:22.760Z PASS commands=1/1 executed=1 deduped=0 elapsed=36347ms tests=a0ffad62d8a6 head=034547069cf5 dirty=1
+  - literal-search PASS exit=0
 ## TASK-023: 验证合并后的行为等价、数据库读量和整链路收益
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003, TASK-017, TASK-018, TASK-020, TASK-021, TASK-022
 - **Source**: agent-tools-package.backend.design.md#25-验收条件, agent-tools-package.backend.design.md#42-发布与回滚, agent-tools-package.backend.design.md#44-存量检查与迁移, agent-tools-package.backend.design.md#失败与副作用, agent-tools-package.backend.design.md#测试与性能, agent-tools-package.frontend.design.md#31-现状与边界, agent-tools-package.frontend.design.md#39-可访问性与浏览器验证
 - **Scenarios**: S-01, S-03, S-04, S-06, B-02, B-05
@@ -986,8 +1016,8 @@ FEAT-01～04、NFR-01～04。集成所有已验证变更，在与 TASK-001 相�
 
 ### Checklist
 
-- [ ] 以固定业务组合证明数据库逻辑读块和整体耗时均下降，关键路径无退化。排查尾延迟异常，证据不足时不得作通过结论。
-- [ ] 逐组列出采用与未采用的候选、原缺陷和回退边界。人工场景状态另记，留待完整验收及审查。
+- [x] 以固定业务组合证明数据库逻辑读块和整体耗时均下降，关键路径无退化。排查尾延迟异常，证据不足时不得作通过结论。
+- [x] 逐组列出采用与未采用的候选、原缺陷和回退边界。人工场景状态另记，留待完整验收及审查。
 
 ### Spec Delta
 
@@ -998,7 +1028,15 @@ FEAT-01～04、NFR-01～04。集成所有已验证变更，在与 TASK-001 相�
 ### Log
 
 - [2026-12-26] created
+- [2026-12-25T17:49:55.008Z] started tests=dc0ad3630111
+- [2026-12-25T18:10:38.796Z] reopen: 合并检查发现三处已切换包调用的存量函数仍超出 50 行，收敛职责并复跑集成和 WebChat 回归。
 
 ### Verification
 
-- 尚未执行
+- 在 03454706 和本次工作区交替复测，12 个入口各 120 对结果和事务一致。每轮 SQL 42→32，命中块 6,208→4,470，行体积下降 68.6%，整批耗时下降 15.8%。消费端每版 720 次，命中块下降 39.2%。六组工具及请求原文相同。各组 P50/P95、空页波动、CPU、内存代价和未测边界见 review.md「合并复测」。真实浏览器与人工验收状态另见 scenarios.md。
+- 2026-12-25T18:03:18.326Z PASS commands=1/1 executed=1 deduped=0 elapsed=141310ms tests=dc0ad3630111 head=034547069cf5 dirty=1
+  - combined-equivalence PASS exit=0
+- 2026-12-25T18:14:55.235Z PASS commands=1/1 executed=1 deduped=0 elapsed=158573ms tests=dc0ad3630111 head=034547069cf5 dirty=1
+  - combined-equivalence PASS exit=0
+- 收尾复查后重新通过 202 项联合回归及 546 项 Runtime 补充回归。核对两端工具原文一致、无身份时不注册聊天提问、空白导入来源无读写。按文件去重共 1,168 项通过，无跳过。
+- 2026-12-26 上海时间，最终工作区完成 5 组 WebChat 浏览器对照，合计 74 次发送。13 个场景中 12 个完成 WebChat 对应步骤，B-05 的助手筛选只在单独挂载的组件中核对。真实企微、外部模型及人工验收未执行。

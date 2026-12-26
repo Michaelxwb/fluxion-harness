@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import time
+import uuid
+from collections.abc import Callable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from muad_contracts import InboundEvent
+from muad_contracts import BotSnapshotItem, InboundEvent
 from muad_im_connector.channels.wecom.sdk_port import WeComInboundMessage
+from muad_im_connector.lease import BotLease
 from muad_im_connector.platform_settings import ConnectorBatchSettings
-from muad_im_connector.runtime import ConnectorRuntime
+from muad_im_connector.runtime import ConnectorRuntime, OwnedBot
+from muad_im_core.inbound_batch_journal import BatchLease, BatchRecord
 from muad_im_core.ingress import PublishOutcome
 
 from tests.im_core.test_inbound_batch import MemoryJournal as _MemoryJournal
@@ -22,18 +26,19 @@ TENANT = "tenant"
 BOT = "bot"
 
 
+def _owned(epoch: int, bot_id: str = BOT, *, ttl: float = 60) -> OwnedBot:
+    return OwnedBot(
+        TENANT, BotSnapshotItem(bot_account_id=uuid.uuid4(), bot_id=bot_id, agent_id=uuid.uuid4()),
+        BotLease(TENANT, bot_id, "connector", epoch, time.time() + ttl), time.monotonic() + ttl,
+    )
 
 
 class _Replies:
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
-        self.routes: list[dict[str, Any]] = []
 
     async def remember_message(self, **kwargs: Any) -> None:
         self.messages.append(kwargs)
-
-    async def remember_route(self, **kwargs: Any) -> None:
-        self.routes.append(kwargs)
 
 
 class _Publisher:
@@ -46,7 +51,9 @@ class _Publisher:
         *,
         dedupe_id: str | None = None,
         dedupe_ids: Any = None,
+        lease_valid: Callable[[], bool] | None = None,
     ) -> PublishOutcome:
+        assert lease_valid is not None and lease_valid()
         self.events.append(event)
         return PublishOutcome.PUBLISHED
 
@@ -68,11 +75,18 @@ def _runtime(
 ) -> tuple[ConnectorRuntime, _Replies, _Publisher]:
     replies = _Replies()
     publisher = _Publisher()
+    class Leases:
+        owner_id = "connector"
+
+        async def read(self, tenant_id: str, bot_id: str) -> BotLease | None:
+            owned = runtime._owned.get((tenant_id, bot_id))
+            return owned.lease if owned else None
+
     runtime = ConnectorRuntime(
         tenant_id=TENANT,
         handled_channels=frozenset({"WECOM"}),
         adapter=_Adapter(),  # type: ignore[arg-type]
-        leases=object(),  # type: ignore[arg-type]
+        leases=Leases(),  # type: ignore[arg-type]
         replies=replies,  # type: ignore[arg-type]
         publisher=publisher,  # type: ignore[arg-type]
         outbound=object(),  # type: ignore[arg-type]
@@ -83,7 +97,7 @@ def _runtime(
         attachment_concurrency=attachment_concurrency,
         inbound_queue_size=inbound_queue_size,
     )
-    runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=1))
+    runtime._owned[(TENANT, BOT)] = _owned(1)
     return runtime, replies, publisher
 
 
@@ -132,11 +146,13 @@ async def test_stop_waits_for_first_publication_under_its_lease(
     entered, release = asyncio.Event(), asyncio.Event()
     publish = publisher.publish
 
-    async def blocked(event: InboundEvent, *, dedupe_ids: Sequence[str] | None) -> PublishOutcome:
+    async def blocked(
+        event: InboundEvent, *, dedupe_ids: Sequence[str] | None, lease_valid: Callable[[], bool],
+    ) -> PublishOutcome:
         if event.external_message_id == "first":
             entered.set()
             await release.wait()
-        return await publish(event, dedupe_ids=dedupe_ids)
+        return await publish(event, dedupe_ids=dedupe_ids, lease_valid=lease_valid)
 
     monkeypatch.setattr(publisher, "publish", blocked)
     await runtime._publish_inbound(_message("first", "hello"))
@@ -146,7 +162,7 @@ async def test_stop_waits_for_first_publication_under_its_lease(
         await asyncio.sleep(0)
         assert not stop.done() and not publisher.events
         if lost_lease:
-            runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+            runtime._owned[(TENANT, BOT)] = _owned(2)
             await runtime._drop_inbound_bot(TENANT, BOT)
         release.set()
         await asyncio.wait_for(stop, timeout=1)
@@ -155,6 +171,76 @@ async def test_stop_waits_for_first_publication_under_its_lease(
     finally:
         release.set()
         await runtime._cancel_tasks((stop,))
+        await runtime._drop_inbound_bot(TENANT, BOT)
+
+
+@pytest.mark.parametrize("replace_lease", [False, True])
+async def test_inbound_lease_change_during_lookup_drops_old_frame_and_queue(
+    replace_lease: bool,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedLookup(_MemoryJournal):
+        async def member_batch(self, *, tenant_id: str, bot_id: str, message_id: str) -> str | None:
+            entered.set()
+            await release.wait()
+            return await super().member_batch(tenant_id=tenant_id, bot_id=bot_id, message_id=message_id)
+
+    journal = DelayedLookup()
+    runtime, replies, publisher = _runtime(batch_journal=journal)
+    consumer = asyncio.create_task(runtime._inbound_loop())
+    try:
+        runtime.raw_sink(_message("blocked", "hello"))
+        runtime.raw_sink(_message("queued", "/new"))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        runtime._owned.pop((TENANT, BOT))
+        await runtime._drop_inbound_bot(TENANT, BOT)
+        if replace_lease:
+            runtime._owned[(TENANT, BOT)] = _owned(2)
+            runtime.raw_sink(_message("fresh", "/new"))
+        release.set()
+        await asyncio.wait_for(runtime._queue.join(), timeout=1)
+        assert not consumer.done()
+        assert not journal.writes and not journal.members
+        assert [e.external_message_id for e in publisher.events] == (["fresh"] if replace_lease else [])
+        assert all(m["message_id"] != "queued" for m in replies.messages)
+    finally:
+        release.set()
+        await runtime._cancel_tasks((consumer,))
+        await runtime._drop_inbound_bot(TENANT, BOT)
+
+
+async def test_changed_epoch_after_journal_write_leaves_batch_for_new_owner() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausedSave(_MemoryJournal):
+        async def save(self, *, tenant_id: str, bot_id: str, lease: BatchLease, payload: BatchRecord) -> None:
+            await super().save(tenant_id=tenant_id, bot_id=bot_id, lease=lease, payload=payload)
+            if payload.state == "PUBLISHING":
+                entered.set()
+                await release.wait()
+
+    journal = PausedSave()
+    runtime, _, publisher = _runtime(batch_journal=journal)
+    coordinator = runtime._batch_coordinator
+    assert coordinator is not None
+    try:
+        await runtime._publish_inbound(_message("stale", "hello"))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        runtime._owned[(TENANT, BOT)] = _owned(2)
+        release.set()
+        async with asyncio.timeout(1):
+            while coordinator.pending_count:
+                await asyncio.sleep(0)
+        assert not publisher.events
+        (record,) = journal.batches.values()
+        assert record.state == "PUBLISHING"
+        await runtime._recover_batches()
+        await asyncio.wait_for(coordinator.flush_all(), timeout=1)
+        assert publisher.events == [record.event]
+        assert journal.batches[record.batch_id].state == "PUBLISHED"
+    finally:
+        release.set()
         await runtime._drop_inbound_bot(TENANT, BOT)
 
 
@@ -202,7 +288,7 @@ async def test_apply_loop_recovers_selected_bots_before_applying_snapshot() -> N
 async def test_recover_batches_uses_only_the_selected_lease_keys() -> None:
     runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
     other = "bot-other"
-    runtime._owned[(TENANT, other)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    runtime._owned[(TENANT, other)] = _owned(2, other)
     coordinator = _RecordingCoordinator()
     runtime._batch_coordinator = coordinator  # type: ignore[assignment]
 
@@ -217,7 +303,7 @@ async def test_recover_batches_uses_only_the_selected_lease_keys() -> None:
 async def test_apply_loop_does_not_gate_recovery_on_other_bot_connection() -> None:
     runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
     other = "bot-backoff"
-    runtime._owned[(TENANT, other)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    runtime._owned[(TENANT, other)] = _owned(2, other)
     runtime._desired_items = (  # type: ignore[assignment]
         SimpleNamespace(bot_id=BOT, enabled=True),
         SimpleNamespace(bot_id=other, enabled=True),
@@ -260,7 +346,7 @@ async def test_recover_batches_retries_under_new_lease_epoch() -> None:
     await runtime._recover_batches([(TENANT, BOT)])
     assert coordinator.recovered == [(TENANT, BOT)]
 
-    runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    runtime._owned[(TENANT, BOT)] = _owned(2)
     await runtime._recover_batches([(TENANT, BOT)])
     assert coordinator.recovered == [(TENANT, BOT), (TENANT, BOT)]
 
@@ -280,7 +366,7 @@ async def test_recover_batches_suspends_if_lease_changes_during_recovery() -> No
     runtime._batch_coordinator = coordinator  # type: ignore[assignment]
     task = asyncio.create_task(runtime._recover_batches([(TENANT, BOT)]))
     await asyncio.wait_for(entered.wait(), timeout=1)
-    runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    runtime._owned[(TENANT, BOT)] = _owned(2)
     release.set()
     await asyncio.wait_for(task, timeout=1)
 
@@ -342,7 +428,7 @@ async def test_apply_loop_skips_bot_whose_epoch_changed_during_recovery() -> Non
     runtime._apply_event.set()
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
-        runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+        runtime._owned[(TENANT, BOT)] = _owned(2)
         release.set()
         async with asyncio.timeout(1):
             while not adapter.events:
@@ -376,3 +462,96 @@ async def test_inbound_loop_keeps_consuming_after_one_bad_message() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.parametrize("action", ["lost", "release"])
+async def test_revoke_before_another_redis_await(action: str) -> None:
+    runtime, replies, publisher = _runtime(batch_journal=_MemoryJournal())
+    entered, unblock = asyncio.Event(), asyncio.Event()
+    runtime._owned[(TENANT, "other")] = _owned(2, "other")
+
+    class BlockedLeases:
+        ttl_sec = 60
+
+        async def renew(self, lease: BotLease) -> BotLease | None:
+            if lease.bot_id == BOT:
+                return None
+            entered.set()
+            await unblock.wait()
+            return lease
+
+        async def release(self, lease: BotLease) -> bool:
+            entered.set()
+            await unblock.wait()
+            return True
+
+    runtime._leases = BlockedLeases()  # type: ignore[assignment]
+    runtime._renew_sec = 0
+    task = asyncio.create_task(runtime._lease_loop() if action == "lost" else runtime.on_snapshot(()))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert (TENANT, BOT) not in runtime.owned_bots
+        if action == "release":
+            assert not runtime.owned_bots
+        runtime.raw_sink(_message("late", "/new"))
+        await runtime._publish_inbound(_message("late", "text"))
+        assert runtime._queue.empty() and not publisher.events and not replies.messages
+    finally:
+        await runtime._cancel_tasks((task,))
+        unblock.set()
+
+
+async def test_local_expiry_blocks_queued_commands_and_recovery_until_renewed() -> None:
+    runtime, replies, publisher = _runtime(batch_journal=_MemoryJournal())
+    runtime._owned[(TENANT, BOT)] = _owned(1, ttl=-1)
+    runtime.raw_sink(_message("late", "/stop"))
+    await runtime._publish_inbound(_message("late", "text"))
+    await runtime._recover_batches()
+    assert runtime._queue.empty() and not replies.messages and not publisher.events
+    assert not runtime._recovered
+
+
+async def test_command_rechecks_redis_when_local_lease_still_looks_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _, publisher = _runtime(batch_journal=_MemoryJournal())
+
+    async def read(tenant_id: str, bot_id: str) -> BotLease:
+        return _owned(2).lease
+
+    monkeypatch.setattr(runtime._leases, "read", read)
+    await runtime._publish_inbound(_message("late", "/new"))
+    assert not publisher.events
+
+
+async def test_snapshot_cannot_reacquire_during_old_connection_cleanup() -> None:
+    runtime, _, _ = _runtime(batch_journal=_MemoryJournal())
+    item = runtime._owned.pop((TENANT, BOT)).item
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class Leases:
+        ttl_sec = 60
+        owner_id = "connector"
+
+        async def acquire(self, tenant_id: str, bot_id: str) -> BotLease:
+            assert bot_id != BOT or resume.is_set()
+            return _owned(2, bot_id).lease
+
+    class Adapter:
+        async def drop_bot(self, bot_id: str) -> None:
+            entered.set()
+            await resume.wait()
+
+    runtime._adapter = Adapter()  # type: ignore[assignment]
+    runtime._leases = Leases()  # type: ignore[assignment]
+    runtime._outbound = SimpleNamespace(set_bots=lambda bots: None)
+    retiring = asyncio.create_task(runtime._retire({(TENANT, BOT)}, disconnect=True))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        await runtime.on_snapshot((item, _owned(1, "other").item))
+        assert runtime.owned_bots == ((TENANT, "other"),)
+    finally:
+        resume.set()
+        await retiring
+    await runtime._reconcile()
+    assert runtime._inbound_epoch(TENANT, BOT) == 2

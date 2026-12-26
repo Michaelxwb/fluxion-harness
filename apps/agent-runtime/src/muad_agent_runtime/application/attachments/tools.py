@@ -22,12 +22,8 @@ from muad_agent_core.sandbox import WORKSPACE_DRAFT_ENTRIES
 from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
     ToolCall,
-    ToolCapability,
-    ToolDefinition,
-    ToolEffect,
     ToolRegistry,
     ToolResult,
-    static_write_targets,
 )
 from muad_agent_core.tools.outcome import (
     DeliveryFact,
@@ -35,29 +31,45 @@ from muad_agent_core.tools.outcome import (
     unconfirmed_delivery_outcome,
 )
 from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt, ExportArtifactSource
+from muad_agent_tools.runtime.attachments import (
+    DELIVER_ARTIFACT_TOOL,
+    DIRECTION_INBOUND,
+    DIRECTION_INTERNAL,
+    DIRECTION_OUTBOUND,
+    SCOPE_AGENT,
+    SCOPE_RUN,
+    SCOPE_TASK,
+    append_arguments,
+    append_artifact_definition,
+    artifact_content,
+    deliver_artifact_definition,
+    delivery_target,
+    list_attachments_definition,
+    list_filters,
+    list_window,
+    read_workspace_file_definition,
+    search_arguments,
+    search_attachment_definition,
+    task_id_argument,
+    write_artifact_definition,
+)
 from muad_agent_tools.shared.attachments import (
-    ATTACHMENT_DIRECTION_INVALID,
-    ATTACHMENT_LIMIT_INVALID,
     ATTACHMENT_NOT_FOUND,
-    ATTACHMENT_OFFSET_INVALID,
     ATTACHMENT_PATH_INVALID,
-    ATTACHMENT_QUERY_INVALID,
     ATTACHMENT_SCOPE_INVALID,
     ATTACHMENT_TOO_LARGE,
     ATTACHMENT_TYPE_UNSUPPORTED,
     ATTACHMENT_WRITE_UNAVAILABLE,
-    DEFAULT_OFFSET,
     MAX_READ_BYTES,
-    MAX_TEXT_CHARS,
     AttachmentExtractor,
     AttachmentReadTools,
     AttachmentToolError,
     ResolvedAttachment,
     TextCursor,
-    decode_cursor,
     encode_cursor,
     load_attachment_bytes,
     read_text_segment,
+    read_window,
     resolve_file_attachment,
     validate_text_window,
 )
@@ -70,7 +82,6 @@ from muad_contracts import (
     web_surface_channels_from_settings,
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS
-from muad_contracts.tool_runtime import ToolRetrySafety
 from muad_logging import get_logger
 from muad_message_delivery import run_artifact_key
 from sqlalchemy.dialects.postgresql import JSONB
@@ -112,41 +123,10 @@ from .reference import artifact_kind, attachment_ref
 from .task_artifacts import task_owner_predicate, task_scope_predicate
 from .tool_results import TOOL_RESULT_ARTIFACT_TYPE
 
-READ_WORKSPACE_FILE_TOOL = "read_workspace_file"
-WRITE_ARTIFACT_TOOL = "write_artifact"
-SEARCH_ATTACHMENT_TOOL = "search_attachment"
-LIST_ATTACHMENTS_TOOL = "list_attachments"
-APPEND_ARTIFACT_TOOL = "append_artifact"
-#: 交付工具的**名字**在本任务就要用到（写出的返回值要告诉模型怎么把产物交出去）。
-#: 工具本身由 TASK-006 注册；名字只在这里定义一次，避免两处各写一个字符串。
-DELIVER_ARTIFACT_TOOL = "deliver_artifact"
-
 #: 入站产物类型（封闭集合，定义在入站落库模块里）。方向判定按**类型**而不是按 run_id 是否存在——
 #: 后台任务的自产产物 `run_id` 为空，用"有没有 run"判方向会把它误判成入站。
 INBOUND_ARTIFACT_TYPES = (INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER)
 
-READ_WORKSPACE_FILE_DESCRIPTION = (
-    "Read a text file from the current workspace by its workspace-relative path. This is a "
-    "read-only check: it never executes a command, so it is the safe way to inspect a file after "
-    "an unknown write before deciding whether another operation is needed. Long files come back "
-    "one segment at a time; pass the returned cursor to continue."
-)
-SEARCH_ATTACHMENT_DESCRIPTION = (
-    "Find where a keyword occurs in a file's extracted text and return the matching fragments "
-    "with their character offsets. Use it to jump straight to the relevant part of a long "
-    "document instead of paging through it."
-)
-LIST_ATTACHMENTS_DESCRIPTION = (
-    "List the files you can currently address: files the user sent, files you produced earlier, "
-    "and internal tool results. Tool results are internal artifacts, not user attachments; use "
-    "direction=inbound when you need the user's attachments. The current user message's "
-    "attachment list is authoritative for that message: if it has no attachment, do not substitute "
-    "a historical one. When the user explicitly asks for files produced by a scheduled or "
-    "background task execution (for example \"send me the last run's result\"), pass scope=task "
-    "with that task_id, then call deliver_artifact for the files the user asked to receive. "
-    "Task outputs are normally delivered by the task delivery pipeline; deliver_artifact will "
-    "not send one again unless force=true."
-)
 #: 交付的三种工具结果（设计 §3.6 原文）。**模型据此决定怎么跟用户说**，所以必须说清
 #: "发出去了 / 换了形态 / 没发出去且可重试"——含糊的措辞会让模型编一个"已发送"。
 #: 契约 `DeliveryResponse.outcome` 的降级取值。只比这一个：其余（含缺省）都按"已交付"看
@@ -165,73 +145,11 @@ DELIVERY_RESULT_UNCONFIRMED = (
     "不要声称未送达或建议用户重发"
 )
 
-def _artifact_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
-    artifact_id = arguments.get("artifact_id")
-    if isinstance(artifact_id, str) and artifact_id:
-        return frozenset({f"artifact:{artifact_id}"})
-    return frozenset({"artifact"})
-
-
-def _delivery_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
-    artifact_id = arguments.get("artifact_id")
-    if isinstance(artifact_id, str) and artifact_id:
-        return frozenset({f"delivery:{artifact_id}"})
-    path = arguments.get("path")
-    if isinstance(path, str) and path:
-        return frozenset({f"delivery:path:{path}"})
-    return frozenset({"delivery"})
-
-
-def _delivery_operation_key(arguments: Mapping[str, Any]) -> str | None:
-    artifact_id = arguments.get("artifact_id")
-    if isinstance(artifact_id, str) and artifact_id:
-        return f"delivery:{artifact_id}"
-    path = arguments.get("path")
-    if isinstance(path, str) and path:
-        return f"delivery:path:{path}"
-    return None
-
-
-DELIVER_ARTIFACT_DESCRIPTION = (
-    "Send a file to the user you are talking to. This covers both files you produced in this run "
-    'and files the user sent into this conversation (you can hand one back, e.g. "send me that '
-    'image again"). Writing a file does NOT send it — call this when the user should actually '
-    "receive it. Internal tool results are refused unless the user explicitly asks for one; "
-    "in that case set allow_internal=true. Honor the user's requested output format. Otherwise "
-    "choose an artifact that suits the actual data and its intended use. Deliver an existing "
-    "artifact_id or the workspace-relative path of a file generated directly from the full result. "
-    "Verify that it opens and matches the requested scope. If you only have a truncated preview, "
-    "recover the original safely or label the result partial. If the complete result fits the "
-    "chat reply and the user did not ask for a file, respond directly in text. If it exceeds the "
-    "reply limit or needs an artifact, deliver the artifact in this run, then give one short final "
-    "reply explaining its contents, scope, and actual delivery status. Do not send a separate preview."
-)
-APPEND_ARTIFACT_DESCRIPTION = (
-    "Append more text to a file you produced earlier in this run. Use it to build a long document "
-    "across several turns, since a single reply has a length limit."
-)
-#: 单次搜索返回的命中条数上限（与 `limit` 的字符语义无关，故另设常量）
-DEFAULT_SEARCH_HITS = 5
-MAX_SEARCH_HITS = 20
 #: 命中片段两侧各取的上下文字符数——够模型判断相关性，又不至于把整篇搬回来
 SEARCH_CONTEXT_CHARS = 80
 
 logger = get_logger(__name__)
 
-#: 枚举范围：本次 Run 内 / 整个会话（缺省会话——历史引用被裁掉的附件靠它找回）
-SCOPE_RUN = "run"
-SCOPE_CONVERSATION = "conversation"
-#: 当前 user + agent 的跨会话历史（历史产出检索）。
-SCOPE_AGENT = "agent"
-#: 指定一次任务执行（含定时执行）的产物；必须同时给 `task_id`。
-SCOPE_TASK = "task"
-SCOPES = frozenset({SCOPE_RUN, SCOPE_CONVERSATION, SCOPE_AGENT, SCOPE_TASK})
-SCOPE_DEFAULT = SCOPE_CONVERSATION
-#: 方向：用户发来的 / Agent 自产（缺省不限）
-DIRECTION_INBOUND = "inbound"
-DIRECTION_OUTBOUND = "outbound"
-DIRECTION_INTERNAL = "internal"
-DIRECTIONS = frozenset({DIRECTION_INBOUND, DIRECTION_OUTBOUND, DIRECTION_INTERNAL})
 #: 呈现给模型的中文标签。**只在这里定义一次**，测试按同一份常量取值。
 DIRECTION_LABELS = {
     DIRECTION_INBOUND: "入站",
@@ -239,52 +157,7 @@ DIRECTION_LABELS = {
     DIRECTION_INTERNAL: "内部产物",
 }
 TOOL_RESULT_LABEL = "工具结果"
-DEFAULT_LIST_LIMIT = 20
-MAX_LIST_LIMIT = 50
-
 WRITE_ARTIFACT_RESULT_PREFIX = "已写出产物（附件 ID "
-
-WRITE_ARTIFACT_DESCRIPTION = (
-    "Write complete Markdown text as a file and return its attachment id. "
-    "For another output type, produce it with an appropriate skill or workspace program and "
-    "use deliver_artifact with its artifact_id or workspace-relative path."
-)
-
-def _require_int(arguments: Mapping[str, Any], name: str, default: int, code: str) -> int:
-    value = arguments.get(name, default)
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    raise AttachmentToolError(code, f"{name} 必须是整数：{value!r}")
-
-
-def list_window(arguments: Mapping[str, Any]) -> tuple[int, int]:
-    """把枚举入参归一成 `(offset, limit)`；越界**一律拒绝**（不夹紧）。
-
-    与 `read_attachment` 的 `limit` 同口径——同一个概念两套行为，模型学不会。
-    """
-    offset = _require_int(arguments, "offset", DEFAULT_OFFSET, ATTACHMENT_OFFSET_INVALID)
-    limit = _require_int(arguments, "limit", DEFAULT_LIST_LIMIT, ATTACHMENT_LIMIT_INVALID)
-    if offset < 0:
-        raise AttachmentToolError(ATTACHMENT_OFFSET_INVALID, f"offset 不能为负：{offset}")
-    if not 1 <= limit <= MAX_LIST_LIMIT:
-        raise AttachmentToolError(ATTACHMENT_LIMIT_INVALID, f"limit 必须在 1..{MAX_LIST_LIMIT} 之间：{limit}")
-    return offset, limit
-
-
-def _task_id_argument(value: object) -> uuid.UUID:
-    """`scope=task` 的 execution 标识：必填且必须是 UUID；非法入参显式拒绝。"""
-    if isinstance(value, uuid.UUID):
-        return value
-    if not isinstance(value, str) or not value.strip():
-        raise AttachmentToolError(
-            ATTACHMENT_SCOPE_INVALID, "task scope requires a task_id"
-        )
-    try:
-        return uuid.UUID(value)
-    except (ValueError, TypeError) as exc:
-        raise AttachmentToolError(
-            ATTACHMENT_SCOPE_INVALID, f"task_id must be a valid UUID：{value!r}"
-        ) from exc
 
 
 _PROTECTED_WORKSPACE_ENTRIES = frozenset((*WORKSPACE_DRAFT_ENTRIES, ".draft-activity"))
@@ -398,146 +271,15 @@ class AttachmentToolSet:
         )
 
     def register(self, registry: ToolRegistry) -> None:
-        string_schema: Mapping[str, Any] = {"type": "string"}
-        integer_schema: Mapping[str, Any] = {"type": "integer"}
         self._read_tools.register_read(registry)
         if self._workspace_dir is not None:
-            registry.register(
-                ToolDefinition(
-                    name=READ_WORKSPACE_FILE_TOOL,
-                    description=READ_WORKSPACE_FILE_DESCRIPTION,
-                    input_schema={
-                        "type": "object",
-                        "properties": {
-                            "path": string_schema,
-                            "offset": {**integer_schema, "minimum": 0},
-                            "cursor": {"type": "string"},
-                            "limit": {**integer_schema, "minimum": 1, "maximum": MAX_TEXT_CHARS},
-                        },
-                        "required": ["path"],
-                        "additionalProperties": False,
-                    },
-                    effect=ToolEffect.READ,
-                    handler=self.read_workspace_file,
-                    capabilities=frozenset({ToolCapability.ATTACHMENT_READ}),
-                    # Same as read_attachment: this content is the answer the model must read.
-                    externalizable_result=False,
-                )
-            )
-        registry.register(
-            ToolDefinition(
-                name=SEARCH_ATTACHMENT_TOOL,
-                description=SEARCH_ATTACHMENT_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "artifact_id": string_schema,
-                        "query": string_schema,
-                        "limit": {**integer_schema, "minimum": 1, "maximum": MAX_SEARCH_HITS},
-                    },
-                    "required": ["artifact_id", "query"],
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.READ,
-                handler=self.search_attachment,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_READ}),
-                # 同 `read_attachment`：命中片段同样是"要给模型读的正文"。被外置的后果更隐蔽——
-                # 模型会以为自己搜到了、只是内容"很短"。
-                externalizable_result=False,
-            )
-        )
-        registry.register(
-            ToolDefinition(
-                name=LIST_ATTACHMENTS_TOOL,
-                description=LIST_ATTACHMENTS_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "scope": {"type": "string", "enum": sorted(SCOPES)},
-                        "task_id": {
-                            "type": "string",
-                            "description": "Task execution id; only valid with scope=task.",
-                        },
-                        "direction": {"type": "string", "enum": sorted(DIRECTIONS)},
-                        "limit": {**integer_schema, "minimum": 1, "maximum": MAX_LIST_LIMIT},
-                        "offset": {**integer_schema, "minimum": 0},
-                    },
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.READ,
-                handler=self.list_attachments,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_READ}),
-            )
-        )
-        registry.register(
-            ToolDefinition(
-                name=APPEND_ARTIFACT_TOOL,
-                description=APPEND_ARTIFACT_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {"artifact_id": string_schema, "content": string_schema},
-                    "required": ["artifact_id", "content"],
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.WRITE,
-                write_targets=_artifact_write_targets,
-                handler=self.append_artifact,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_WRITE}),
-            )
-        )
-        registry.register(
-            ToolDefinition(
-                name=DELIVER_ARTIFACT_TOOL,
-                description=DELIVER_ARTIFACT_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "artifact_id": string_schema,
-                        "path": string_schema,
-                        "allow_internal": {
-                            "type": "boolean",
-                            "default": False,
-                            "description": (
-                                "Set true only when the user explicitly asks to send an internal "
-                                "tool result."
-                            ),
-                        },
-                        "force": {
-                            "type": "boolean",
-                            "default": False,
-                            "description": (
-                                "Set true only when the user explicitly asks to re-send a task "
-                                "file that was already delivered."
-                            ),
-                        },
-                    },
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.WRITE,
-                retry_safety=ToolRetrySafety.IDEMPOTENT,
-                write_targets=_delivery_write_targets,
-                write_operation_key=_delivery_operation_key,
-                handler=self.deliver_artifact,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_DELIVER}),
-            )
-        )
+            registry.register(read_workspace_file_definition(self.read_workspace_file))
+        registry.register(search_attachment_definition(self.search_attachment))
+        registry.register(list_attachments_definition(self.list_attachments))
+        registry.register(append_artifact_definition(self.append_artifact))
+        registry.register(deliver_artifact_definition(self.deliver_artifact))
         self._read_tools.register_view(registry)
-        registry.register(
-            ToolDefinition(
-                name=WRITE_ARTIFACT_TOOL,
-                description=WRITE_ARTIFACT_DESCRIPTION,
-                input_schema={
-                    "type": "object",
-                    "properties": {"content": string_schema, "filename": string_schema},
-                    "required": ["content"],
-                    "additionalProperties": False,
-                },
-                effect=ToolEffect.WRITE,
-                write_targets=static_write_targets("artifact"),
-                handler=self.write_artifact,
-                capabilities=frozenset({ToolCapability.ATTACHMENT_WRITE}),
-            )
-        )
+        registry.register(write_artifact_definition(self.write_artifact))
 
     async def read_attachment(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -561,13 +303,7 @@ class AttachmentToolSet:
                 ATTACHMENT_TOO_LARGE,
                 f"workspace 文件超过可读取上限（{MAX_READ_BYTES} 字节）",
             )
-        offset = _require_int(arguments, "offset", DEFAULT_OFFSET, ATTACHMENT_OFFSET_INVALID)
-        limit = _require_int(arguments, "limit", MAX_TEXT_CHARS, ATTACHMENT_LIMIT_INVALID)
-        cursor = _cursor_arg(arguments)
-        if cursor is not None and offset:
-            raise AttachmentToolError(
-                "COMMON_VALIDATION_ERROR", "offset and cursor cannot be used together"
-            )
+        offset, limit, cursor = read_window(arguments)
         try:
             validate_text_window(offset, limit)
         except AttachmentToolError as exc:
@@ -593,14 +329,7 @@ class AttachmentToolSet:
         于是凭空发挥——不命中就直说没命中。
         """
         row = await self._load(arguments.get("artifact_id"))
-        query = arguments.get("query")
-        if not isinstance(query, str) or not query:
-            raise AttachmentToolError(ATTACHMENT_QUERY_INVALID, "query 必填且为非空字符串")
-        limit = _require_int(arguments, "limit", DEFAULT_SEARCH_HITS, ATTACHMENT_LIMIT_INVALID)
-        if limit < 1 or limit > MAX_SEARCH_HITS:
-            raise AttachmentToolError(
-                ATTACHMENT_LIMIT_INVALID, f"limit 必须在 1..{MAX_SEARCH_HITS} 之间：{limit}"
-            )
+        query, limit = search_arguments(arguments)
         text = await self._extract(row)
         hits: list[int] = []
         cursor = 0
@@ -623,26 +352,8 @@ class AttachmentToolSet:
     async def list_attachments(
         self, arguments: Mapping[str, Any], *, call: ToolCall
     ) -> ToolResult:
-        """列出当前可寻址的附件（入站 + 自产）。**空集不是错误**——报错会让模型以为工具坏了。
-
-        租户与归属过滤从 Run 上下文取，**不进工具 schema**：归属一旦成为模型可填的参数，
-        越权就只剩一层校验（NFR-SEC-01）。单条 SQL 完成，走既有 `ix_artifact_run` /
-        `ix_artifact_conversation`，不做"先查全量再内存过滤"（NFR-PERF-02）。
-        """
-        scope = arguments.get("scope", SCOPE_DEFAULT)
-        if not isinstance(scope, str) or scope not in SCOPES:
-            raise AttachmentToolError(ATTACHMENT_SCOPE_INVALID, f"scope 只能是 {sorted(SCOPES)}：{scope!r}")
-        task_id = arguments.get("task_id")
-        if scope != SCOPE_TASK and task_id is not None:
-            raise AttachmentToolError(
-                ATTACHMENT_SCOPE_INVALID, "task_id is only valid with scope=task"
-            )
-        direction = arguments.get("direction")
-        if direction is not None and (not isinstance(direction, str) or direction not in DIRECTIONS):
-            raise AttachmentToolError(
-                ATTACHMENT_DIRECTION_INVALID,
-                f"direction 只能是 {sorted(DIRECTIONS)}：{direction!r}",
-            )
+        """仅按 Run 的可信归属在一条 SQL 中列出当前可寻址的附件，空集也是成功。"""
+        scope, task_id, direction = list_filters(arguments)
         offset, limit = list_window(arguments)
 
         stmt = (
@@ -652,44 +363,7 @@ class AttachmentToolSet:
             .limit(limit)
             .offset(offset)
         )
-        if scope == SCOPE_RUN:
-            stmt = stmt.where(Artifact.run_id == self._run_id)
-        elif scope == SCOPE_AGENT:
-            if self._agent_id is None or self._user_id is None:
-                raise AttachmentToolError(
-                    ATTACHMENT_SCOPE_INVALID, "agent scope requires a trusted agent/user context"
-                )
-            stmt = stmt.where(
-                Artifact.agent_id == self._agent_id,
-                Artifact.user_id == self._user_id,
-                sa.or_(
-                    Artifact.task_id.is_(None),
-                    task_owner_predicate(
-                        tenant_id=self._tenant_id,
-                        user_id=self._user_id,
-                        agent_id=self._agent_id,
-                    ),
-                ),
-            )
-        elif scope == SCOPE_TASK:
-            if self._agent_id is None or self._user_id is None:
-                raise AttachmentToolError(
-                    ATTACHMENT_SCOPE_INVALID, "task scope requires a trusted agent/user context"
-                )
-            execution_id = _task_id_argument(task_id)
-            stmt = stmt.where(
-                task_scope_predicate(
-                    tenant_id=self._tenant_id,
-                    task_id=execution_id,
-                ),
-                task_owner_predicate(
-                    tenant_id=self._tenant_id,
-                    user_id=self._user_id,
-                    agent_id=self._agent_id,
-                ),
-            )
-        else:
-            stmt = stmt.where(Artifact.conversation_id == self._conversation_id)
+        stmt = self._scope_attachments(stmt, scope, task_id)
         if direction == DIRECTION_INBOUND:
             stmt = stmt.where(Artifact.artifact_type.in_(INBOUND_ARTIFACT_TYPES))
         elif direction == DIRECTION_OUTBOUND:
@@ -724,6 +398,31 @@ class AttachmentToolSet:
             return ToolResult(f"{header} —— 当前范围内没有可寻址的附件")
         return ToolResult("\n".join([header, *(_list_line(row) for row in rows)]))
 
+    def _scope_attachments(
+        self, stmt: sa.Select[tuple[Artifact]], scope: str, task_id: object
+    ) -> sa.Select[tuple[Artifact]]:
+        if scope == SCOPE_RUN:
+            return stmt.where(Artifact.run_id == self._run_id)
+        if scope not in (SCOPE_AGENT, SCOPE_TASK):
+            return stmt.where(Artifact.conversation_id == self._conversation_id)
+        if self._agent_id is None or self._user_id is None:
+            raise AttachmentToolError(
+                ATTACHMENT_SCOPE_INVALID, f"{scope} scope requires a trusted agent/user context"
+            )
+        owner = task_owner_predicate(
+            tenant_id=self._tenant_id, user_id=self._user_id, agent_id=self._agent_id
+        )
+        if scope == SCOPE_AGENT:
+            return stmt.where(
+                Artifact.agent_id == self._agent_id,
+                Artifact.user_id == self._user_id,
+                sa.or_(Artifact.task_id.is_(None), owner),
+            )
+        return stmt.where(
+            task_scope_predicate(tenant_id=self._tenant_id, task_id=task_id_argument(task_id)),
+            owner,
+        )
+
     async def _extract(self, row: Artifact) -> str:
         filename = _filename(row)
         key = row.storage_key
@@ -752,9 +451,7 @@ class AttachmentToolSet:
         """
         if self._run_id is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前运行不支持写出产物")
-        content = arguments.get("content")
-        if not isinstance(content, str) or not content:
-            raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "content 必填且为非空字符串")
+        content = artifact_content(arguments)
         raw_name = arguments.get("filename")
         name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "产出.md"
 
@@ -794,14 +491,7 @@ class AttachmentToolSet:
         """
         if self._run_id is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前运行不支持写出产物")
-        content = arguments.get("content")
-        if not isinstance(content, str) or not content:
-            raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "content 必填且为非空字符串")
-        raw_id = arguments.get("artifact_id")
-        try:
-            artifact_id = uuid.UUID(str(raw_id))
-        except (ValueError, TypeError):
-            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问") from None
+        artifact_id, content = append_arguments(arguments)
         data = content.encode("utf-8")
         writer = OutputArtifactWriter(
             artifact_root=self._artifact_root,
@@ -843,12 +533,7 @@ class AttachmentToolSet:
         """
         if self._delivery_route is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去")
-        artifact_id = arguments.get("artifact_id")
-        path = arguments.get("path")
-        if (artifact_id is None) == (path is None):
-            raise AttachmentToolError(
-                ATTACHMENT_PATH_INVALID, "exactly one of artifact_id or path is required"
-            )
+        artifact_id, path = delivery_target(arguments)
         row = (
             await self._register_workspace_path(path)
             if path is not None
@@ -1275,15 +960,6 @@ class AttachmentToolSet:
 
     def _attachment_path(self, key: str) -> Path:
         return NfsArtifactStore(self._artifact_root).resolve(key)
-
-
-def _cursor_arg(arguments: Mapping[str, Any]) -> TextCursor | None:
-    raw = arguments.get("cursor")
-    if raw is None:
-        return None
-    if not isinstance(raw, str) or not raw:
-        raise AttachmentToolError("COMMON_VALIDATION_ERROR", "cursor must be a non-empty string")
-    return decode_cursor(raw)
 
 
 def _filename(row: Artifact) -> str:

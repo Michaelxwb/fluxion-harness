@@ -11,7 +11,7 @@
   只供调用内存使用：去重指纹 `api_key_digest` 绝不进入响应；
 - 无共享额度组的 Key 其 `quota_group_id` 为 `null`（该 Key 独占自身容量）；
 - MCP 可选鉴权语义保留（有 secret 返回秘密、无鉴权返回 `null`）；
-- 冻结三件套必须同生同灭（部分给齐 = 422），`execution_ref` 只接受 RUN。
+- 冻结三件套必须同生同灭（部分给齐 = 422），本组覆盖 `execution_ref.type=RUN`。
 """
 
 from __future__ import annotations
@@ -22,11 +22,18 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from muad_api import AppError
 from muad_console_platform.application.model_credential_service import derive_key_resource_id
-from muad_console_platform.infrastructure.db import get_session_factory
-from muad_console_platform.infrastructure.models.control import ModelCredential, ModelDeployment
+from muad_console_platform.application.runtime_credentials import resolve_runtime_credentials
+from muad_console_platform.infrastructure.db import get_engine, get_session_factory
+from muad_console_platform.infrastructure.models.control import (
+    ModelCredential,
+    ModelDefinition,
+    ModelDeployment,
+)
 from muad_console_platform.infrastructure.models.mcp import McpServer
-from sqlalchemy import inspect, text, update
+from muad_contracts import ResolveCredentialsRequest
+from sqlalchemy import event, inspect, text, update
 
 from console_internal.conftest import (
     MODEL_API_KEY,
@@ -136,6 +143,34 @@ async def test_b220_credential_revision_mismatch_requires_a_new_reservation(
     )
 
 
+@pytest.mark.parametrize("frozen", [True, False])
+async def test_b220_selection_rechecks_a_loaded_credential_after_rotation(
+    tenant: TenantContext, frozen: bool,
+) -> None:
+    factory = get_session_factory()
+    body = _payload(tenant)
+    if not frozen:
+        body.update(deployment_id=None, credential_id=None, expected_revision=None)
+    payload = ResolveCredentialsRequest.model_validate(body)
+    async with factory() as reader:
+        loaded = await reader.get(ModelCredential, tenant.model_credential_id)
+        assert loaded is not None and loaded.revision == 1
+        async with factory.begin() as writer:
+            await writer.execute(
+                update(ModelCredential)
+                .where(ModelCredential.id == tenant.model_credential_id)
+                .values(revision=2)
+            )
+        if frozen:
+            with pytest.raises(AppError) as stale:
+                await resolve_runtime_credentials(reader, tenant.tenant_id, payload)
+            assert stale.value.code == "MODEL_CREDENTIAL_CHANGED"
+            assert stale.value.data["actual_revision"] == 2
+        else:
+            current = await resolve_runtime_credentials(reader, tenant.tenant_id, payload)
+            assert current["model"]["credential_revision"] == 2
+
+
 async def test_b220_frozen_member_credential_pair_must_still_match(
     client: AsyncClient, tenant: TenantContext
 ) -> None:
@@ -186,6 +221,23 @@ async def test_b220_unknown_or_foreign_references_are_not_found(
     assert foreign.status_code == 404
     assert foreign.json()["code"] == "COMMON_NOT_FOUND"
     assert MODEL_API_KEY not in foreign.text
+
+
+async def test_b220_deleted_model_with_live_member_is_not_found(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    async with get_session_factory().begin() as session:
+        await session.execute(
+            update(ModelDefinition)
+            .where(ModelDefinition.id == tenant.model_id)
+            .values(is_deleted=True)
+        )
+    unfrozen = _payload(tenant, deployment_id=None, credential_id=None, expected_revision=None)
+    for body in (_payload(tenant), unfrozen):
+        response = await client.post(URL, json=body, headers=_headers(tenant))
+        assert response.status_code == 404
+        assert response.json()["code"] == "COMMON_NOT_FOUND"
+        assert MODEL_API_KEY not in response.text
 
 
 async def test_b220_soft_deleted_member_or_credential_is_not_an_entry(
@@ -303,14 +355,30 @@ async def test_b220_mcp_optional_auth_semantics_are_preserved(
 async def test_b220_unfrozen_call_still_returns_the_same_wire_shape(
     client: AsyncClient, tenant: TenantContext
 ) -> None:
-    """过渡分支（尚未冻结成员选择）返回与冻结分支同一投影，调用方无需两套解析。"""
-    frozen = await client.post(URL, json=_payload(tenant), headers=_headers(tenant))
-    interim = await client.post(
-        URL,
-        json=_payload(tenant, deployment_id=None, credential_id=None, expected_revision=None),
-        headers=_headers(tenant),
-    )
-    assert interim.status_code == 200, interim.text
+    """成功解析均在同一条查询内校验模型、成员和凭据，返回相同投影。"""
+    engine = get_engine().sync_engine
+    reads = 0
+
+    def count(_conn: object, _cursor: object, sql: str, *_: object) -> None:
+        nonlocal reads
+        if "control.model_" in sql:
+            reads += 1
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        frozen = await client.post(URL, json=_payload(tenant), headers=_headers(tenant))
+        assert frozen.status_code == 200
+        assert reads == 1
+        reads = 0
+        interim = await client.post(
+            URL,
+            json=_payload(tenant, deployment_id=None, credential_id=None, expected_revision=None),
+            headers=_headers(tenant),
+        )
+        assert interim.status_code == 200
+        assert reads == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
     assert set(interim.json()["data"]["model"]) == set(frozen.json()["data"]["model"])
     assert interim.json()["data"]["model"]["credential_id"] == str(tenant.model_credential_id)
 

@@ -6,12 +6,14 @@
 """
 
 import asyncio
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from typing import NamedTuple
 from uuid import UUID, uuid4, uuid5
 
 import sqlalchemy as sa
@@ -23,7 +25,7 @@ from muad_logging.redaction import redact_text
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import DateTime, func, literal, select, text, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
 from ...infrastructure.db import SessionFactory
@@ -41,7 +43,7 @@ from ..execution_status import project_execution_status
 from ..run_cancellation import finalize_cancelled_run
 from ..run_events import EventAppend, EventWriter
 from ..runtime_wakeup import arm_runtime_wakeup_on_commit
-from ..tool_result_receipts import OP_TERMINAL, lock_run_source
+from ..tool_result_receipts import OP_TERMINAL, locked_continuation
 
 CONSUMABLE_TYPES = ("TOOL_TASK_ACCEPTED", "BACKGROUND_RESULT", "TOOL_SUBMISSION_FAILED")
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
@@ -216,19 +218,48 @@ async def lock_execution(
     return run, checkpoint
 
 
+def _locked_run(
+    tenant_id: str, run_id: UUID | None, *, skip_locked: bool = False,
+) -> sa.Select[tuple[RunRecord]]:
+    # 只用主键定位，非空的租户列作等值复核，避免统计信息滞后时遍历租户索引。
+    # 相关子查询先锁当前行所属会话，外层再锁 Run，无需另查一次 conversation_id。
+    locked = select(Conversation.id).where(
+        Conversation.id == RunRecord.conversation_id,
+        Conversation.tenant_id.is_not_distinct_from(tenant_id),
+        Conversation.is_deleted.is_(False),
+    ).correlate(RunRecord).with_for_update(of=Conversation, skip_locked=skip_locked)
+    return (
+        select(RunRecord).where(
+            RunRecord.id == run_id, RunRecord.tenant_id.is_not_distinct_from(tenant_id),
+            RunRecord.is_deleted.is_(False), RunRecord.conversation_id == locked.scalar_subquery(),
+        )
+        .with_for_update(of=RunRecord)
+        .execution_options(populate_existing=True)
+    )
+
+
+async def lock_execution_run(
+    session: AsyncSession, tenant_id: str, run_id: UUID | None,
+) -> RunRecord | None:
+    return (await session.execute(_locked_run(tenant_id, run_id))).scalar_one_or_none()
+
+
 async def _lock_source(
     session: AsyncSession, identity: ExecutionIdentity,
 ) -> tuple[RunRecord, RunContinuation | None]:
-    run = (await session.execute(
-        select(RunRecord.id, RunRecord.conversation_id, RunRecord.tenant_id).where(
-            RunRecord.id == identity.run_id,
-            RunRecord.tenant_id == identity.tenant_id,
-            ((RunRecord.is_deleted) == sa.false()),
-        )
-    )).one_or_none()
+    run = await lock_execution_run(session, identity.tenant_id, identity.run_id)
     if run is None:
         raise ExecutionLeaseLost("execution source missing")
-    return await lock_run_source(session, identity.tenant_id, run)
+    return run, await session.scalar(locked_continuation(identity.tenant_id, run.id))
+
+
+def _checkpoint_state(progress: RunnerCheckpoint) -> dict[str, JsonValue]:
+    """计数和水位由列持有，JSON 只保存其余恢复事实。"""
+    columns = ("turns", "tool_calls", "input_tokens", "output_tokens", "consumed_event_seq")
+    return JSON_OBJECT.validate_python({
+        key: value for key, value in progress.as_state().items()
+        if key not in columns and value is not None and value != []
+    })
 
 
 async def _write_checkpoint(
@@ -241,15 +272,6 @@ async def _write_checkpoint(
     await _ensure_complete_round(session, run, progress)
     if progress.consumed_event_seq > 0:
         await _complete_consumed(session, run, progress.consumed_event_seq, now)
-    max_seq = (
-        select(func.coalesce(func.max(CanonicalEvent.seq), 0))
-        .where(
-            CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.run_id == run.id,
-            ((CanonicalEvent.is_deleted) == sa.false()),
-        )
-        .scalar_subquery()
-    )
     if saved is None:
         if run.snapshot_id is None:
             raise ValueError("checkpoint requires a frozen snapshot")
@@ -261,34 +283,30 @@ async def _write_checkpoint(
             id=uuid4(),
             is_deleted=False,
             create_time=now,
-            update_time=now,
             tenant_id=run.tenant_id,
             run_id=run.id,
             snapshot_id=run.snapshot_id,
             phase="BEFORE_MODEL",
             ready=False,
-            context_upto_seq=max_seq,
-            consumed_event_seq=0,
-            turns=0,
-            tool_calls=0,
             wait_generation=0,
             checkpoint_schema_version=1,
-            runner_state_json={},
         )
         session.add(saved)
-    if (
+    elif (
         progress.turns < saved.turns
         or progress.tool_calls < saved.tool_calls
         or progress.consumed_event_seq < saved.consumed_event_seq
     ):
         raise ValueError("checkpoint cannot reset persisted counters or consumption cursor")
-    saved.context_upto_seq = max_seq
+    saved.context_upto_seq = select(func.coalesce(func.max(CanonicalEvent.seq), 0)).where(
+        CanonicalEvent.tenant_id == run.tenant_id,
+        CanonicalEvent.run_id == run.id,
+        CanonicalEvent.is_deleted == sa.false(),
+    ).scalar_subquery()
     saved.turns, saved.tool_calls = progress.turns, progress.tool_calls
     saved.input_tokens, saved.output_tokens = progress.input_tokens, progress.output_tokens
     saved.consumed_event_seq, saved.update_time = progress.consumed_event_seq, now
-    saved.runner_state_json = JSON_OBJECT.validate_python(
-        {"schema_version": 1, "phase": "BEFORE_MODEL", **progress.as_state()}
-    )
+    saved.runner_state_json = _checkpoint_state(progress)
     return saved
 
 
@@ -346,32 +364,30 @@ async def _ensure_complete_round(
     session: AsyncSession, run: RunRecord, progress: RunnerCheckpoint,
 ) -> None:
     """每条声明必须有结果、持久待审占位或本 Run 尚在执行的本地 JOIN。"""
-    declared = await session.scalar(
-        select(CanonicalEvent)
+    answer = aliased(CanonicalEvent)
+    answers = select(func.array_agg(answer.payload_json["tool_call_id"].astext)).where(
+        answer.tenant_id == run.tenant_id, answer.run_id == run.id,
+        answer.event_type == "TOOL_CALL", answer.seq > CanonicalEvent.seq,
+        answer.is_deleted.is_(False),
+    ).correlate(CanonicalEvent).scalar_subquery()
+    latest = (await session.execute(
+        select(CanonicalEvent, answers)
+        .options(load_only(
+            CanonicalEvent.id, CanonicalEvent.tenant_id, CanonicalEvent.conversation_id,
+            CanonicalEvent.run_id, CanonicalEvent.submission_id, CanonicalEvent.payload_json,
+            raiseload=True,
+        ))
         .where(
-            CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.run_id == run.id,
-            CanonicalEvent.event_type == "ASSISTANT_TURN",
-            ((CanonicalEvent.is_deleted) == sa.false()),
+            CanonicalEvent.tenant_id == run.tenant_id, CanonicalEvent.run_id == run.id,
+            CanonicalEvent.event_type == "ASSISTANT_TURN", CanonicalEvent.is_deleted.is_(False),
         )
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)
-    )
-    if declared is None:
+    )).one_or_none()
+    if latest is None:
         return
-    ids = _declared_call_ids(declared)
-    if not ids:
-        return
-    answered = await session.scalars(
-        select(CanonicalEvent.payload_json["tool_call_id"].astext).where(
-            CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.run_id == run.id,
-            CanonicalEvent.event_type == "TOOL_CALL",
-            CanonicalEvent.seq > declared.seq,
-            CanonicalEvent.is_deleted.is_(False),
-        )
-    )
-    missing = ids.difference(answered)
+    declared, answered = latest
+    missing = _declared_call_ids(declared).difference(answered or ())
     if missing and progress.pending_reviews:
         events = _pending_review_events(declared, missing, progress)
         await EventWriter(session).append_many(events)
@@ -450,7 +466,7 @@ async def has_ready(
     *,
     context_upto_seq: int = 0,
 ) -> bool:
-    ready = _ready_predicate(literal(cursor), literal(context_upto_seq))
+    ready = _ready_predicate(literal(cursor), literal(context_upto_seq), run)
     return await _check_ready(session, run, ready)
 
 
@@ -470,7 +486,7 @@ async def _pending_kinds(session: AsyncSession, run: RunRecord) -> set[Operation
         select(ToolOperation.operation_kind)
         .where(
             ToolOperation.tenant_id == run.tenant_id, ToolOperation.run_id == run.id,
-            ToolOperation.is_deleted.is_(False),
+            ToolOperation.is_deleted == sa.false(),
             ToolOperation.completion_mode == CompletionMode.JOIN,
             ToolOperation.status.not_in(OP_TERMINAL),
         )
@@ -503,7 +519,7 @@ async def try_wait(
             with session.no_autoflush:
                 pending = await _pending_kinds(session, run)
                 saved.ready = OperationKind.LOCAL_SKILL not in pending and await _check_ready(
-                    session, run, _background_ready(literal(progress.consumed_event_seq)),
+                    session, run, _background_ready(literal(progress.consumed_event_seq), run),
                 )
                 if saved.ready and not prefer_wait:
                     arm_runtime_wakeup_on_commit(session, "continuation")
@@ -590,6 +606,36 @@ async def renew_execution(
     return changed is not None
 
 
+CANDIDATE_PAGE_SIZE = 128
+ClaimCursor = tuple[datetime, UUID]
+
+
+class ContinuationCandidate(NamedTuple):
+    id: UUID
+    tenant_id: str
+    conversation_id: UUID
+    update_time: datetime
+
+    @property
+    def cursor(self) -> ClaimCursor:
+        return self.update_time, self.id
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchCandidate:
+    """受理时已装配的执行流只能领取自己的那次提交。"""
+
+    id: UUID
+    tenant_id: str
+    conversation_id: UUID
+    execution_epoch: int
+    submission_id: UUID
+
+    @classmethod
+    def of(cls, run: RunRecord, submission_id: UUID) -> "LaunchCandidate":
+        return cls(run.id, run.tenant_id, run.conversation_id, run.execution_epoch, submission_id)
+
+
 async def claim_continuation(
     factory: SessionFactory,
     *,
@@ -606,55 +652,95 @@ async def claim_continuation(
     本机墙钟偏差既不能放弃一个 PG 尚未过期的 Run，也不能放行一个 PG 已过期的 Run。
     """
     async with factory() as session:
-        candidates = list(
-            await session.scalars(
-                select(RunRecord)
-                .where(
-                    _claimable_predicate(),
-                    ((RunRecord.cancel_requested) == sa.false()),
-                    ((RunRecord.is_deleted) == sa.false()),
-                    RunRecord.id.not_in(exclude_runs),
-                    (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > func.now())),
-                    RunRecord.id == run_id if run_id is not None else true(),
-                )
-                .order_by(RunRecord.update_time, RunRecord.id)
-                .limit(128)
-            )
+        candidates = await continuation_candidates(
+            session, exclude_runs, run_id=run_id, wait_generation=wait_generation,
         )
-    for candidate in candidates:
-        claimed = await _claim_one(factory, candidate, instance_id, lease_sec, wait_generation, now)
-        if claimed is not None:
-            return claimed
-    return None
+        return await claim_from_page(session, candidates, instance_id, lease_sec, wait_generation, now)
+
+
+def _active_candidate() -> ColumnElement[bool]:
+    return (
+        RunRecord.status.in_((RunStatus.CREATED, RunStatus.WAITING_TOOL))
+        & (RunRecord.cancel_requested == sa.false())
+        & (RunRecord.is_deleted == sa.false())
+        & (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > func.now()))
+    )
+
+
+async def continuation_candidates(
+    session: AsyncSession, exclude_runs: frozenset[UUID], *,
+    run_id: UUID | None = None, after: ClaimCursor | None = None, wait_generation: int | None = None,
+) -> deque[ContinuationCandidate]:
+    """按稳定顺序预选，和首次领取共用连接，锁后独立语句复核。"""
+    query = (
+        select(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id, RunRecord.update_time)
+        .where(
+            _active_candidate(), _claimable_predicate(),
+            RunRecord.id.not_in(exclude_runs),
+            RunRecord.id == run_id if run_id is not None else true(),
+        )
+        .order_by(RunRecord.update_time, RunRecord.id)
+        .limit(CANDIDATE_PAGE_SIZE)
+    )
+    if after is not None:
+        query = query.where(sa.tuple_(RunRecord.update_time, RunRecord.id) > after)
+    if wait_generation is not None:
+        query = query.where(select(RunContinuation.id).where(
+            RunContinuation.run_id == RunRecord.id,
+            RunContinuation.tenant_id == RunRecord.tenant_id,
+            RunContinuation.is_deleted == sa.false(),
+            RunContinuation.wait_generation == wait_generation,
+        ).exists())
+    return deque(ContinuationCandidate(*row) for row in await session.execute(query))
+
+
+def _has_snapshot(run: RunRecord | type[RunRecord]) -> ColumnElement[bool]:
+    return select(RuntimeSnapshot.id).where(
+        RuntimeSnapshot.id == run.snapshot_id,
+        RuntimeSnapshot.tenant_id == run.tenant_id,
+        RuntimeSnapshot.is_deleted == sa.false(),
+    ).exists()
+
+
+def _open_submission(
+    run: RunRecord | type[RunRecord], launch: LaunchCandidate | None = None,
+) -> ColumnElement[bool]:
+    return select(RunSubmission.id).where(
+        RunSubmission.run_id == run.id,
+        RunSubmission.tenant_id == run.tenant_id,
+        RunSubmission.id == launch.submission_id if launch is not None else true(),
+        RunSubmission.status == "OPEN", RunSubmission.is_deleted == sa.false(),
+    ).exists()
+
+
+def _created_predicate() -> ColumnElement[bool]:
+    # 过期的首次排队行由清理循环结算，不能占满整页、阻塞后面的可执行 Run。
+    queued_in_time = (
+        (RunRecord.execution_epoch != 0) | RunRecord.queue_stage.is_(None)
+        | RunRecord.queue_deadline_at.is_(None) | (RunRecord.queue_deadline_at > func.now())
+    )
+    return (RunRecord.status == RunStatus.CREATED) & _open_submission(RunRecord) & queued_in_time
 
 
 def _claimable_predicate() -> ColumnElement[bool]:
-    """可领取谓词：用 EXISTS 半连接替代 outerjoin，命中 run_continuation 唯一/partial 索引。"""
-    frozen = select(RuntimeSnapshot.id).where(
-        RuntimeSnapshot.id == RunRecord.snapshot_id,
-        RuntimeSnapshot.tenant_id == RunRecord.tenant_id,
-        ((RuntimeSnapshot.is_deleted) == sa.false()),
-    ).exists()
-    submitted = select(RunSubmission.id).where(
-        RunSubmission.run_id == RunRecord.id,
-        RunSubmission.tenant_id == RunRecord.tenant_id,
-        RunSubmission.status == "OPEN", ((RunSubmission.is_deleted) == sa.false()),
-    ).exists()
-    continuation = aliased(RunContinuation)
+    """预选覆盖排队与续跑，锁后仅复查对应分支。"""
     waiting = (RunRecord.status == RunStatus.WAITING_TOOL) & select(
-        continuation.id
+        RunContinuation.id
     ).where(
-        continuation.run_id == RunRecord.id,
-        continuation.tenant_id == RunRecord.tenant_id,
-        ((continuation.is_deleted) == sa.false()),
+        RunContinuation.run_id == RunRecord.id,
+        RunContinuation.tenant_id == RunRecord.tenant_id,
+        ((RunContinuation.is_deleted) == sa.false()),
         _ready_predicate(
-            continuation.consumed_event_seq.expression, continuation.context_upto_seq.expression,
+            RunContinuation.consumed_event_seq.expression, RunContinuation.context_upto_seq.expression,
+            RunRecord,
         ),
     ).exists()
-    return frozen & (waiting | ((RunRecord.status == RunStatus.CREATED) & submitted))
+    return _has_snapshot(RunRecord) & (waiting | _created_predicate())
 
 
-def _background_ready(cursor: ColumnElement[int]) -> ColumnElement[bool]:
+def _background_ready(
+    cursor: ColumnElement[int], run: RunRecord | type[RunRecord],
+) -> ColumnElement[bool]:
     inbox = (
         select(ToolResultInbox.id)
         .join(
@@ -663,8 +749,8 @@ def _background_ready(cursor: ColumnElement[int]) -> ColumnElement[bool]:
             & (ToolOperation.tenant_id == ToolResultInbox.tenant_id),
         )
         .where(
-            ToolResultInbox.run_id == RunRecord.id,
-            ToolResultInbox.tenant_id == RunRecord.tenant_id,
+            ToolResultInbox.run_id == run.id,
+            ToolResultInbox.tenant_id == run.tenant_id,
             ((ToolResultInbox.materialized) == sa.false()),
             ((ToolResultInbox.late) == sa.false()),
             ((ToolResultInbox.is_deleted) == sa.false()),
@@ -675,8 +761,8 @@ def _background_ready(cursor: ColumnElement[int]) -> ColumnElement[bool]:
         .exists()
     )
     events = select(CanonicalEvent.id).where(
-        CanonicalEvent.run_id == RunRecord.id,
-        CanonicalEvent.tenant_id == RunRecord.tenant_id,
+        CanonicalEvent.run_id == run.id,
+        CanonicalEvent.tenant_id == run.tenant_id,
         CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
         CanonicalEvent.seq > cursor,
         ((CanonicalEvent.is_deleted) == sa.false()),
@@ -685,11 +771,12 @@ def _background_ready(cursor: ColumnElement[int]) -> ColumnElement[bool]:
 
 
 def _ready_predicate(
-    cursor: ColumnElement[int], context_upto_seq: ColumnElement[int],
+    cursor: ColumnElement[int], context_upto_seq: ColumnElement[int], run: RunRecord | type[RunRecord],
 ) -> ColumnElement[bool]:
+    """预选关联候选行。已知 Run 时直接绑定两键，避免 OR 分支为其他 Run 构建哈希表。"""
     pending_local = select(ToolOperation.id).where(
-        ToolOperation.run_id == RunRecord.id,
-        ToolOperation.tenant_id == RunRecord.tenant_id,
+        ToolOperation.run_id == run.id,
+        ToolOperation.tenant_id == run.tenant_id,
         ToolOperation.operation_kind == OperationKind.LOCAL_SKILL,
         ToolOperation.completion_mode == CompletionMode.JOIN,
         ToolOperation.status.not_in(OP_TERMINAL),
@@ -698,19 +785,19 @@ def _ready_predicate(
     local_result = select(ToolOperation.id).join(
         CanonicalEvent, CanonicalEvent.id == ToolOperation.result_event_id
     ).where(
-        ToolOperation.run_id == RunRecord.id,
-        ToolOperation.tenant_id == RunRecord.tenant_id,
+        ToolOperation.run_id == run.id,
+        ToolOperation.tenant_id == run.tenant_id,
         ToolOperation.operation_kind == OperationKind.LOCAL_SKILL,
         ToolOperation.completion_mode == CompletionMode.JOIN,
         ToolOperation.status == OperationStatus.COMPLETED,
         ToolOperation.result_event_id.is_not(None),
         ((ToolOperation.is_deleted) == sa.false()),
-        CanonicalEvent.run_id == RunRecord.id,
-        CanonicalEvent.tenant_id == RunRecord.tenant_id,
+        CanonicalEvent.run_id == run.id,
+        CanonicalEvent.tenant_id == run.tenant_id,
         CanonicalEvent.seq > context_upto_seq,
         ((CanonicalEvent.is_deleted) == sa.false()),
     ).correlate_except(ToolOperation, CanonicalEvent).exists()
-    return ~pending_local & (_background_ready(cursor) | local_result)
+    return ~pending_local & (_background_ready(cursor, run) | local_result)
 
 
 def _initial_queue_deadline_passed(run: RunRecord, now: datetime) -> bool:
@@ -727,66 +814,143 @@ def _initial_queue_deadline_passed(run: RunRecord, now: datetime) -> bool:
     )
 
 
-async def _claim_one(
+async def claim_from_page(
+    session: AsyncSession, page: deque[ContinuationCandidate], owner: str, lease_sec: int,
+    generation: int | None = None, now: datetime | None = None,
+) -> RunRecord | None:
+    """预选后直接尝试首项。切换到另一会话前必须先释放首项的所有行锁。"""
+    if not page:
+        return None
+    run = await _claim_in_session(session, page.popleft(), owner, lease_sec, generation, now)
+    if run is None and page:
+        await session.rollback()
+        run = await _claim_in_session(
+            session, page.popleft(), owner, lease_sec, generation, now, remaining=page,
+        )
+    if run is not None:
+        await session.commit()
+    return run
+
+
+async def _lock_candidate(
+    session: AsyncSession, candidate: ContinuationCandidate | LaunchCandidate,
+    remaining: deque[ContinuationCandidate] | None,
+) -> RunRecord | None:
+    if remaining is None or isinstance(candidate, LaunchCandidate):
+        query = _locked_run(candidate.tenant_id, candidate.id, skip_locked=True).where(
+            RunRecord.conversation_id == candidate.conversation_id, _active_candidate(),
+        )
+        return (await session.execute(query)).scalar_one_or_none()
+
+    # 同一页仅锁下一条仍然符合条件的会话，不能批量占住其他实例的领取目标。
+    keys = sa.tuple_(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id, RunRecord.update_time)
+    page = (
+        select(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id).select_from(Conversation)
+        .join(RunRecord, RunRecord.conversation_id == Conversation.id)
+        .where(
+            Conversation.tenant_id == RunRecord.tenant_id, Conversation.is_deleted == sa.false(),
+            _active_candidate(), keys.in_([candidate, *remaining]), _claimable_predicate(),
+        )
+        .order_by(RunRecord.update_time, RunRecord.id).limit(1)
+        .with_for_update(of=Conversation, skip_locked=True)
+    )
+    # 先锁会话，外层只锁它返回的 Run。检查点和就绪事实仍在锁后用新语句读取。
+    locked = page.cte("locked_conversation")
+    run = await session.scalar(
+        select(RunRecord)
+        .join(locked, sa.and_(
+            RunRecord.id == locked.c.id, RunRecord.tenant_id == locked.c.tenant_id,
+            RunRecord.conversation_id == locked.c.conversation_id,
+        ))
+        .where(RunRecord.is_deleted.is_(False))
+        .with_for_update(of=RunRecord)
+        .execution_options(populate_existing=True)
+    )
+    while remaining and (run is None or candidate.id != run.id):
+        candidate = remaining.popleft()
+    return run
+
+
+async def claim_candidate(
     factory: SessionFactory,
-    candidate: RunRecord,
+    candidate: ContinuationCandidate | LaunchCandidate,
     owner: str,
     lease_sec: int,
-    generation: int | None,
-    now: datetime | None,
+    generation: int | None = None,
+    now: datetime | None = None,
 ) -> RunRecord | None:
-    """单行领取：行锁之后取 PG 时钟做 fence（租约期限也按 PG 写；`now` 仅测试注入）。"""
-    async with factory() as session, session.begin():
-        conversation = await session.scalar(
-            select(Conversation.id)
-            .where(
-                Conversation.id == candidate.conversation_id,
-                Conversation.tenant_id == candidate.tenant_id,
-                ((Conversation.is_deleted) == sa.false()),
-            )
-            .with_for_update(skip_locked=True)
-        )
-        if conversation is None:
+    async with factory.begin() as session:
+        return await _claim_in_session(session, candidate, owner, lease_sec, generation, now)
+
+
+async def _claim_in_session(
+    session: AsyncSession, candidate: ContinuationCandidate | LaunchCandidate,
+    owner: str, lease_sec: int, generation: int | None, now: datetime | None, *,
+    remaining: deque[ContinuationCandidate] | None = None,
+) -> RunRecord | None:
+    """按会话、Run、所需续跑行的顺序加锁，再用同一 PG 语句复核快照、OPEN/就绪和时钟。"""
+    run = await _lock_candidate(session, candidate, remaining)
+    if run is None or run.cancel_requested:
+        return None
+    # 只有领取后才能写检查点。人工恢复也会回到 CREATED，须按锁后 epoch 区分。
+    initial = run.status == RunStatus.CREATED and run.execution_epoch == 0
+    saved = None
+    if not initial or generation is not None:
+        saved = await session.scalar(locked_continuation(run.tenant_id, run.id).options(
+            load_only(
+                RunContinuation.wait_generation, RunContinuation.ready,
+                RunContinuation.consumed_event_seq, RunContinuation.context_upto_seq, raiseload=True,
+            ),
+        ))
+    if generation is not None and (saved is None or saved.wait_generation != generation):
+        return None
+    if run.status == RunStatus.CREATED:
+        launch = candidate if isinstance(candidate, LaunchCandidate) else None
+        if launch is not None and run.execution_epoch != launch.execution_epoch:
             return None
-        run, saved = await lock_run_source(
-            session, candidate.tenant_id, candidate, conversation_locked=True
-        )
-        instant = now if now is not None else await database_now(session)
-        starting = run.status == RunStatus.CREATED
-        if run.cancel_requested or (not starting and (saved is None or run.status != RunStatus.WAITING_TOOL)):
-            return None
-        if (run.deadline_at is not None and run.deadline_at <= instant) or (
-            generation is not None and (saved is None or saved.wait_generation != generation)
-        ):
-            return None
-        # 初始排队期限只约束**首次领取**前的等待：仍带排队投影（queue_stage 非空）、未被领取过
-        # （epoch=0）且已过期的行不得被领取（超时后不得再调用模型）；终态由 `expire_queued_runs`
-        # 的同一状态 CAS 裁决。续跑/人工恢复（epoch ≥ 1）不受初始排队期限约束。
-        if starting and _initial_queue_deadline_passed(run, instant):
-            return None
-        if not starting and (
-            saved is None
-            or not await has_ready(
-                session, run, saved.consumed_event_seq, context_upto_seq=saved.context_upto_seq
-            )
-        ):
-            return None
-        run.status, run.execution_epoch = RunStatus.RUNNING, run.execution_epoch + 1
-        run.lease_owner, run.lease_until = owner, instant + timedelta(seconds=lease_sec)
-        run.heartbeat_at, run.update_time = instant, instant
-        # 领取成功即离开排队：清空排队投影，旧排队期限不再影响本 Run 的后续续跑。
-        run.queue_stage, run.queue_reason = None, None
-        if saved is not None:
-            saved.ready = False
-        events = []
-        if not starting:
-            events.append(EventAppend(
-                run.tenant_id, run.conversation_id, run.id, "RUN_RESUMED",
-                {"execution_epoch": run.execution_epoch,
-                 "wait_generation": saved.wait_generation if saved is not None else 0},
-                stream_type="run.resumed",
-            ))
-        events.append(_stage_event(run))
-        await EventWriter(session).append_many(events)
-        await session.flush()
+        ready = _open_submission(run, launch)
+    elif (
+        run.status == RunStatus.WAITING_TOOL and saved is not None
+        and not isinstance(candidate, LaunchCandidate)
+    ):
+        ready = _ready_predicate(literal(saved.consumed_event_seq), literal(saved.context_upto_seq), run)
+    else:
+        return None
+    instant = await session.scalar(
+        select(func.statement_timestamp()).where(_has_snapshot(run), ready)
+    )
+    if instant is None:
+        return None
+    if now is not None:
+        instant = now
+    if run.deadline_at is not None and run.deadline_at <= instant:
+        return None
+    if run.status == RunStatus.CREATED and _initial_queue_deadline_passed(run, instant):
+        return None
+    await _start_claimed_run(session, run, saved, owner, instant, lease_sec)
     return run
+
+
+async def _start_claimed_run(
+    session: AsyncSession, run: RunRecord, saved: RunContinuation | None,
+    owner: str, instant: datetime, lease_sec: int,
+) -> None:
+    resuming = run.status == RunStatus.WAITING_TOOL
+    run.status, run.execution_epoch = RunStatus.RUNNING, run.execution_epoch + 1
+    run.lease_owner, run.lease_until = owner, instant + timedelta(seconds=lease_sec)
+    run.heartbeat_at, run.update_time = instant, instant
+    # 领取成功即离开排队：清空排队投影，旧排队期限不再影响本 Run 的后续续跑。
+    run.queue_stage, run.queue_reason = None, None
+    if saved is not None:
+        saved.ready = False
+    events = []
+    if resuming:
+        events.append(EventAppend(
+            run.tenant_id, run.conversation_id, run.id, "RUN_RESUMED",
+            {"execution_epoch": run.execution_epoch,
+             "wait_generation": saved.wait_generation if saved is not None else 0},
+            stream_type="run.resumed",
+        ))
+    events.append(_stage_event(run))
+    await EventWriter(session).append_many(events)
+    await session.flush()

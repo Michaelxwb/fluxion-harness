@@ -1,7 +1,7 @@
 """Process-owned supervisor for long-running local Sync Skill executions (FEAT-15).
 
 A Sync Skill starts inline through the existing sandbox path. If it is still running when the
-configured inline grace expires, the same asyncio task/subprocess is handed to this supervisor
+inline window expires, the same asyncio task/subprocess is handed to this supervisor
 while the Run segment commits a durable LOCAL_SKILL wait and releases its lease/slot. The
 supervisor owns lease renewal, cross-Pod cancellation probing, fencing, result commit and
 bounded shutdown cleanup; short Sync executions never touch it.
@@ -52,6 +52,7 @@ from .async_tools.local_skill_wait import (
     renew_local_skills_batch,
     verify_local_skill_commit,
 )
+from .async_tools.supervisor import ExecutionSupervisor
 from .attachments.output_service import discard_local_completion_artifacts
 
 logger = get_logger(__name__)
@@ -76,6 +77,13 @@ CompletionBuilder = Callable[
 
 
 @dataclass(slots=True)
+class InlineSkillWindow:
+    slots: ExecutionSupervisor
+    pressure_sec: float
+    single_call_id: str | None = None
+
+
+@dataclass(slots=True)
 class LocalSkillWaitConfig:
     """Per-Run runtime wiring for long-running Sync Skill waits."""
 
@@ -89,9 +97,22 @@ class LocalSkillWaitConfig:
     supervisor: LocalSkillSupervisor
     result_budget: ToolResultBudget
     artifact_root: str
+    window: InlineSkillWindow | None = None
     human_pending: Callable[[], bool] = field(default=lambda: False)
     deferred_audit_snapshot: Callable[[str], dict[str, Any] | None] | None = None
     mark_deferred_handed_off: Callable[[str], None] | None = None
+
+    async def wait_inline(self, call_id: str, task: asyncio.Task[SkillExecutionResult]) -> None:
+        window = self.window
+        if window is None or window.single_call_id != call_id or window.pressure_sec >= self.grace_sec:
+            await asyncio.wait((task,), timeout=self.grace_sec)
+            return
+        deadline = asyncio.get_running_loop().time() + self.grace_sec
+        await asyncio.wait((task,), timeout=window.pressure_sec)
+        if not task.done():
+            await window.slots.wait_for_pressure(
+                self.identity.run_id, task, deadline=deadline, can_yield=lambda: not self.human_pending(),
+            )
 
 
 @dataclass(slots=True)
@@ -230,19 +251,18 @@ class LocalSkillSuspension:
         )
 
     async def suspend(self, progress: RunnerCheckpoint) -> WaitDecision:
-        if self._flush_pending is not None:
-            await self._flush_pending()
-        staged = tuple(self._staged)
         decision = WaitDecision.FINISH
         identity = self._identity
         try:
+            if self._flush_pending is not None:
+                await self._flush_pending()
             if identity is None:
                 raise RuntimeError("local Skill wait requires a Run execution identity")
             decision = await try_wait(
                 self._factory, identity, progress, assistant_text="", prefer_wait=True
             )
         finally:
-            self._staged.clear()
+            staged, self._staged = self._staged, []
             self._request = None
             self._local_reservations = 0
             for _watermark, ready, abort in staged:

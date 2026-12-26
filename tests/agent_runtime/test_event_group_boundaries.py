@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,8 +15,8 @@ import sqlalchemy as sa
 from muad_agent_core.agent import AgentRunner
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.hooks import HookPipeline
-from muad_agent_core.model import ModelResponse, ModelToolCall
-from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolRegistry
+from muad_agent_core.model import ModelRequest, ModelResponse, ModelToolCall
+from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolRegistry, ToolResult
 from muad_agent_runtime.application.async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
@@ -37,7 +37,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     RunRecord,
 )
-from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus
+from muad_api import metrics
+from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus, ToolCompletedEvent
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection, ExecutionContext
 
@@ -92,7 +93,7 @@ def _entry(
     source_event_id: uuid.UUID | None = None,
     event_id: uuid.UUID | None = None,
     flush_now: bool = False,
-    on_commit: Callable[[], Any] | None = None,
+    on_commit: Callable[[CanonicalEvent | None], Awaitable[None]] | None = None,
 ) -> EventBatchEntry:
     identity = ExecutionIdentity(seed.tenant_id, seed.run_id, INSTANCE, 1)
     return EventBatchEntry(
@@ -177,13 +178,19 @@ async def test_submit_group_commits_contiguous_seqs_with_one_last_seq_update() -
     ]
 
 
-async def test_submit_group_failure_rolls_back_whole_group() -> None:
+async def test_submit_group_failure_rolls_back_whole_group(monkeypatch: pytest.MonkeyPatch) -> None:
     seed = await _seed_run()
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
     batcher = EventBatcher(get_session_factory, max_batch=8)
     try:
         bad = _entry(seed, "X" * 300)
         with pytest.raises((sa.exc.DBAPIError, sa.exc.StatementError)):
             await batcher.submit_group((_entry(seed, "FIRST"), bad))
+        samples = metrics.render_metrics().splitlines()
+        assert 'event_batch_wait_seconds_count{status="failed"} 1' in samples
+        assert "event_batch_insert_seconds_count 1" in samples
+        assert "event_batch_flush_seconds_count 1" in samples
+        assert not any(line.startswith("event_batch_commit_seconds_count") for line in samples)
         assert await _rows(seed) == []
         assert await _last_seq(seed.conversation_id) == 0
         seqs = await batcher.submit_group((_entry(seed, "FIRST"), _entry(seed, "SECOND")))
@@ -208,7 +215,7 @@ async def test_submit_group_failure_rolls_back_whole_group() -> None:
 
 
 async def test_submit_group_source_event_idempotency_reuses_original_seq() -> None:
-    seed = await _seed_run()
+    seed, peer = await _seed_run(), await _seed_run()
     source_a = uuid.uuid4()
     source_b = uuid.uuid4()
     entries = (
@@ -218,6 +225,8 @@ async def test_submit_group_source_event_idempotency_reuses_original_seq() -> No
     batcher = EventBatcher(get_session_factory, max_batch=8)
     try:
         first = await batcher.submit_group(entries)
+        other = _entry(peer, "OTHER", source_event_id=source_a)
+        assert await batcher.submit_group((other,)) == (1,)
         replay = await batcher.submit_group(entries)
         mixed = await batcher.submit_group(
             (_entry(seed, "B", {"v": 2}, source_event_id=source_b), _entry(seed, "C", {"v": 3}))
@@ -258,30 +267,76 @@ async def test_ready_concurrent_groups_merge_while_serial_groups_do_not_wait() -
 
 async def test_submit_group_dedupes_wake_once_per_conversation_and_flush_now_is_immediate() -> None:
     seed = await _seed_run()
-    wakes = [0]
+    wakes: list[CanonicalEvent | None] = []
 
-    async def wake() -> None:
-        wakes[0] += 1
+    async def wake(delta: CanonicalEvent | None) -> None:
+        wakes.append(delta)
 
     batcher = EventBatcher(get_session_factory, max_batch=8, flush_interval_sec=5.0)
     try:
         started = time.monotonic()
         await batcher.submit_group((_entry(seed, "QUICK", flush_now=True, on_commit=wake),))
         assert time.monotonic() - started < 1.0, "flush_now 不得进入等待窗口"
+        delta = replace(
+            _entry(seed, "ASSISTANT_DELTA", {"delta": "正文", "reply_generation": 0}, on_commit=wake),
+            stream_type="message.delta",
+        )
         groups = await asyncio.gather(
-            batcher.submit_group(
-                (_entry(seed, "G1", on_commit=wake), _entry(seed, "G2", on_commit=wake))
-            ),
+            batcher.submit_group((delta, _entry(seed, "G2", on_commit=wake))),
             batcher.submit_group((_entry(seed, "G3", on_commit=wake),)),
         )
     finally:
         await batcher.aclose()
     assert groups[0] == (2, 3)
     assert groups[1] == (4,)
-    assert wakes[0] == 2, "按会话去重：每批只唤醒一次"
+    assert wakes == [None, None], "同会话多行只唤醒一次，整批从持久页读取"
 
 
-async def test_event_batcher_aclose_fails_uncommitted_group_future() -> None:
+async def test_group_timing_separates_blocked_put_queue_commit_and_failed_wake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed = await _seed_run()
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    batcher = EventBatcher(get_session_factory, queue_size=1, max_batch=1)
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def wake(delta: CanonicalEvent | None) -> None:
+        assert delta is None
+        entered.set()
+        await release.wait()
+        raise RuntimeError("wake unavailable")
+
+    try:
+        first = (_entry(seed, "ONE", on_commit=wake), _entry(seed, "TWO", on_commit=wake))
+        assert await asyncio.wait_for(batcher.submit_group(first), timeout=5) == (1, 2)
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert await _last_seq(seed.conversation_id) == 2
+        queued = asyncio.create_task(batcher.submit_group((_entry(seed, "THREE"),)))
+        blocked = asyncio.create_task(batcher.submit_group((_entry(seed, "FOUR"),)))
+        await asyncio.sleep(0)
+        assert "event_batch_enqueue_seconds_count 2" in metrics.render_metrics().splitlines()
+        await asyncio.sleep(0.02)
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(queued, blocked), timeout=5)
+        assert tuple(results) == ((3,), (4,))
+    finally:
+        release.set()
+        await batcher.aclose()
+    samples = metrics.render_metrics().splitlines()
+    assert "event_batch_events_total 4" in samples
+    assert 'event_batch_wait_seconds_count{status="ok"} 3' in samples
+    assert 'event_batch_wake_seconds_count{status="failed"} 1' in samples
+    for phase in ("enqueue", "queue", "flush", "commit"):
+        assert f"event_batch_{phase}_seconds_count 3" in samples
+    for phase in ("enqueue", "queue", "wake", "wait"):
+        sample = next(line for line in samples if line.startswith(f"event_batch_{phase}_seconds_sum"))
+        assert float(sample.split()[-1]) >= 0.01
+
+
+async def test_event_batcher_aclose_fails_uncommitted_group_future(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     entered = asyncio.Event()
 
     class _BlockingSessionContext:
@@ -298,31 +353,41 @@ async def test_event_batcher_aclose_fails_uncommitted_group_future() -> None:
 
         return session_provider
 
-    batcher = EventBatcher(factory)  # type: ignore[arg-type]
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    batcher = EventBatcher(factory, queue_size=1)  # type: ignore[arg-type]
     seed = await _seed_run()
     task = asyncio.create_task(batcher.submit_group((_entry(seed, "PENDING"),)))
     await asyncio.wait_for(entered.wait(), timeout=2.0)
+    queued = asyncio.create_task(batcher.submit_group((_entry(seed, "QUEUED"),)))
+    blocked = asyncio.create_task(batcher.submit_group((_entry(seed, "BLOCKED"),)))
+    cancelled = asyncio.create_task(batcher.submit_group((_entry(seed, "CANCELLED"),)))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
     await batcher.aclose()
-    with pytest.raises(RuntimeError, match="closed"):
-        await asyncio.wait_for(task, timeout=2.0)
+    for pending in (task, queued, blocked):
+        with pytest.raises(RuntimeError, match="closed"):
+            await asyncio.wait_for(pending, timeout=2.0)
+    samples = metrics.render_metrics().splitlines()
+    assert 'event_batch_wait_seconds_count{status="failed"} 3' in samples
+    assert 'event_batch_wait_seconds_count{status="cancelled"} 1' in samples
+    assert "event_batch_enqueue_seconds_count 4" in samples
+    assert "event_batch_queue_seconds_count 3" in samples
+    assert "event_batch_flush_seconds_count 1" in samples
 
 
-async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> None:
-    seed = await _seed_run()
-    batcher = EventBatcher(get_session_factory, max_batch=32)
-    groups: list[list[str]] = []
-    pending: list[ExecutorEvent] = []
-    side_effect_rows: list[list[str]] = []
-    model_call_rows: list[list[str]] = []
-
+def _boundary_runner(
+    seed: RunSeed, side_effect_rows: list[list[str]], model_call_rows: list[list[str]],
+) -> AgentRunner:
     async def event_types() -> list[str]:
         rows = await _rows(seed)
         return [str(row.event_type) for row in rows]
 
-    async def work(arguments: dict[str, Any], *, call: Any) -> str:
+    async def work(arguments: dict[str, object], *, call: ToolCall) -> ToolResult:
         del arguments, call
         side_effect_rows.append(await event_types())
-        return "worked"
+        return ToolResult("worked")
 
     registry = ToolRegistry()
     registry.register(
@@ -339,7 +404,7 @@ async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> 
         def __init__(self) -> None:
             self.calls = 0
 
-        async def complete(self, request: Any) -> ModelResponse:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
             del request
             self.calls += 1
             model_call_rows.append(await event_types())
@@ -351,7 +416,10 @@ async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> 
                 )
             return ModelResponse(content="done", finish_reason="stop")
 
-    runner = AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline())
+    return AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline())
+
+
+async def _commit_boundary_groups(seed: RunSeed, runner: AgentRunner) -> list[list[str]]:
     request = ExecutorRequest(
         agent=ResolvedAgent(
             id=uuid.uuid4(), key="event-group", revision=1, instructions="", runtime_config={}
@@ -368,6 +436,9 @@ async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> 
         is_cancel_requested=_not_cancelled,
     )
     executor = AgentRunnerExecutor(runner=runner, request=request)
+    batcher = EventBatcher(get_session_factory, max_batch=32)
+    groups: list[list[str]] = []
+    pending: list[ExecutorEvent] = []
     try:
         async for item in executor.run():
             if item.type == "runner.outcome":
@@ -391,6 +462,16 @@ async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> 
     finally:
         await batcher.aclose()
 
+    return groups
+
+
+async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> None:
+    seed = await _seed_run()
+    side_effect_rows: list[list[str]] = []
+    model_call_rows: list[list[str]] = []
+    runner = _boundary_runner(seed, side_effect_rows, model_call_rows)
+    groups = await _commit_boundary_groups(seed, runner)
+
     assert side_effect_rows, "工具副作用应已执行"
     pre_tool = side_effect_rows[0]
     assert ["model.completed", "assistant.turn", "tool.started"] == [
@@ -402,6 +483,13 @@ async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> 
     assert ["model.completed", "assistant.turn", "tool.started"] in groups
     assert ["tool.completed", "model.started"] in groups
     rows = await _rows(seed)
+    payload = next(row.payload_json for row in rows if row.event_type == "tool.completed")
+    assert "error_code" not in payload["outcome"]
+    assert payload["outcome"]["outcome_known"] is True and payload["state"] == "COMPLETED"
+    fact = ToolCompletedEvent.model_validate({
+        k: v for k, v in payload.items() if k in ToolCompletedEvent.model_fields
+    })
+    assert fact.content == payload["preview"] == "worked" and fact.outcome.error_code is None
     assert [int(row.seq) for row in rows] == list(range(1, len(rows) + 1))
     async with get_session_factory()() as session:
         operations = await session.scalar(text("SELECT count(*) FROM runtime.tool_operation"))
@@ -525,7 +613,7 @@ async def _not_cancelled() -> bool:
 
 async def test_drained_tool_completed_event_persists_tool_call_fact() -> None:
     """外层消费者退出后，drainer 仍把已确认的工具完成事件写入 canonical_event。"""
-    from muad_agent_core.tools import ToolConcurrency, ToolResult
+    from muad_agent_core.tools import ToolConcurrency
     from muad_agent_runtime.application.run_service import STREAM_BUSINESS_TYPES
 
     seed = await _seed_run()
@@ -645,7 +733,6 @@ async def test_drained_tool_completed_event_persists_tool_call_fact() -> None:
 
 async def test_drained_remaining_group_after_consumer_took_first_event() -> None:
     """消费者取出事件组首条后退出：drainer 持久化剩余组事件，且不因生产者结束被取消。"""
-    from muad_agent_core.tools import ToolResult
     from muad_agent_runtime.application.run_service import STREAM_BUSINESS_TYPES
 
     seed = await _seed_run()

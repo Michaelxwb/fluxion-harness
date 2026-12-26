@@ -6,14 +6,14 @@ import json
 import uuid
 
 import pytest
-from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_core.tools import ToolExecutionPipeline
 from muad_agent_runtime.infrastructure.models.runtime import Artifact
-from muad_agent_worker.application.agentic.output_tools import (
-    LIST_OUTPUTS_TOOL,
-    OUTPUT_LOOKUP_FAILED,
-    ListOutputsTool,
-)
+from muad_agent_tools.worker.execution import LIST_OUTPUTS_TOOL
+from muad_agent_worker.application.agentic.output_tools import OUTPUT_LOOKUP_FAILED, ListOutputsTool
+from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
+from muad_agent_worker.application.agentic.tools import build_registry
 from muad_agent_worker.application.task_outputs import load_task_outputs
+from muad_agent_worker.infrastructure.models.task import TaskExecution
 
 from agent_worker.conftest import TenantContext
 from agent_worker.test_scheduled_v2_agentic_adapter import agentic_snapshot, insert_task
@@ -51,6 +51,16 @@ async def _add_artifact(
     return artifact_id
 
 
+def _pipeline(tenant: TenantContext, task: TaskExecution) -> ToolExecutionPipeline:
+    built = build_registry(
+        load_frozen_execution(task), mcp=None, skills=None,
+        outputs=ListOutputsTool(tenant.session_factory, task),
+    )
+    assert [tool.name for tool in built.registry.model_tools()] == [LIST_OUTPUTS_TOOL]
+    assert built.allowed[LIST_OUTPUTS_TOOL].allowlist_key == f"PLATFORM:{LIST_OUTPUTS_TOOL}"
+    return ToolExecutionPipeline(registry=built.registry, policy=built.policy)
+
+
 async def test_list_outputs_uses_current_task_scope_only(tenant: TenantContext) -> None:
     task = await insert_task(tenant, agentic_snapshot())
     child = await insert_task(
@@ -63,19 +73,12 @@ async def test_list_outputs_uses_current_task_scope_only(tenant: TenantContext) 
     await _add_artifact(tenant, task_id=task.id, filename="parent.xlsx")
     await _add_artifact(tenant, task_id=child.id, filename="child.xlsx")
 
-    registry = ToolRegistry()
-    ListOutputsTool(tenant.session_factory, task).register(registry)
-    definition = registry.get(LIST_OUTPUTS_TOOL)
-    assert definition is not None and definition.handler is not None
-
-    payload = json.loads(
-        (
-            await definition.handler(
-                {}, call=ToolCall(call_id="call-outputs", name=LIST_OUTPUTS_TOOL)
-            )
-        ).content
+    pipeline = _pipeline(tenant, task)
+    execution = await pipeline.execute(
+        pipeline.prepare(call_id="call-outputs", tool_name=LIST_OUTPUTS_TOOL, arguments={})
     )
-
+    assert execution.status == "SUCCEEDED"
+    payload = json.loads(execution.result.content)
     assert payload["total"] == 1
     assert [item["filename"] for item in payload["outputs"]] == ["parent.xlsx"]
     assert all("storage_key" not in item for item in payload["outputs"])
@@ -131,15 +134,10 @@ async def test_list_outputs_query_failure_is_model_visible(
     monkeypatch.setattr(
         "muad_agent_worker.application.agentic.output_tools.load_task_outputs", boom
     )
-    registry = ToolRegistry()
-    ListOutputsTool(tenant.session_factory, task).register(registry)
-    definition = registry.get(LIST_OUTPUTS_TOOL)
-    assert definition is not None and definition.handler is not None
-
-    with pytest.raises(ToolError) as caught:
-        await definition.handler(
-            {}, call=ToolCall(call_id="call-outputs", name=LIST_OUTPUTS_TOOL)
-        )
-
-    assert caught.value.code == OUTPUT_LOOKUP_FAILED
-    assert caught.value.retryable is True
+    pipeline = _pipeline(tenant, task)
+    execution = await pipeline.execute(
+        pipeline.prepare(call_id="call-outputs", tool_name=LIST_OUTPUTS_TOOL, arguments={})
+    )
+    assert execution.status == "FAILED"
+    assert execution.result.outcome.error_code == OUTPUT_LOOKUP_FAILED
+    assert execution.result.outcome.retryable is True

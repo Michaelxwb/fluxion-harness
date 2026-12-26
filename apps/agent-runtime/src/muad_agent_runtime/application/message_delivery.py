@@ -223,19 +223,10 @@ class MessageDeliveryConfirmation:
 
 
 async def enqueue_message_delivery(
-    session: AsyncSession,
-    *,
-    tenant_id: str,
-    owner_type: MessageOwnerType,
-    owner_id: uuid.UUID,
-    message_key: str,
-    kind: MessageKind,
-    route: DeliveryRouteInput,
-    target_key: str | None = None,
-    payload: MessageDeliveryPayload,
-    message_id: str | None = None,
-    agent_id: uuid.UUID | None = None,
-    platform_user_id: uuid.UUID | None = None,
+    session: AsyncSession, *, tenant_id: str, owner_type: MessageOwnerType, owner_id: uuid.UUID,
+    message_key: str, kind: MessageKind, route: DeliveryRouteInput, target_key: str | None = None,
+    payload: MessageDeliveryPayload, message_id: str | None = None,
+    agent_id: uuid.UUID | None = None, platform_user_id: uuid.UUID | None = None,
 ) -> MessageDeliveryReceipt:
     """同一事务内写一条消息级意图；目标身份只由受信 route 派生。"""
     expected_target = delivery_target_key(route)
@@ -244,24 +235,21 @@ async def enqueue_message_delivery(
     inserted = await session.scalar(
         pg_insert(MessageDelivery)
         .values(
-            tenant_id=tenant_id,
-            owner_type=owner_type,
-            owner_id=owner_id,
-            message_key=message_key,
-            kind=kind,
-            target_key=expected_target,
-            route_json=route.model_dump(mode="json"),
-            payload_json=payload.to_json(),
-            message_id=message_id,
-            agent_id=agent_id,
-            platform_user_id=platform_user_id,
+            tenant_id=tenant_id, owner_type=owner_type, owner_id=owner_id,
+            message_key=message_key, kind=kind, target_key=expected_target,
+            route_json=route.model_dump(mode="json"), payload_json=payload.to_json(),
+            message_id=message_id, agent_id=agent_id, platform_user_id=platform_user_id,
             status=MESSAGE_PENDING,
         )
-        .on_conflict_do_nothing(
-            index_elements=["tenant_id", "message_key", "target_key"]
-        )
+        .on_conflict_do_nothing(index_elements=["tenant_id", "message_key", "target_key"])
         .returning(MessageDelivery.id)
     )
+    if inserted is not None:
+        notify_message_delivery_on_commit(session)
+        return MessageDeliveryReceipt(
+            id=inserted, created=True, status=MESSAGE_PENDING,
+            message_key=message_key, target_key=expected_target,
+        )
     row = await session.scalar(
         sa.select(MessageDelivery).where(
             MessageDelivery.tenant_id == tenant_id,
@@ -271,26 +259,13 @@ async def enqueue_message_delivery(
     )
     if row is None:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-    if inserted is None:
-        _assert_same_delivery(
-            row,
-            owner_type=owner_type,
-            owner_id=owner_id,
-            kind=kind,
-            route=route,
-            payload=payload,
-            message_id=message_id,
-            agent_id=agent_id,
-            platform_user_id=platform_user_id,
-        )
-    else:
-        notify_message_delivery_on_commit(session)
+    _assert_same_delivery(
+        row, owner_type=owner_type, owner_id=owner_id, kind=kind, route=route, payload=payload,
+        message_id=message_id, agent_id=agent_id, platform_user_id=platform_user_id,
+    )
     return MessageDeliveryReceipt(
-        id=row.id,
-        created=inserted is not None,
-        status=row.status,
-        message_key=row.message_key,
-        target_key=row.target_key,
+        id=row.id, created=False, status=row.status,
+        message_key=row.message_key, target_key=row.target_key,
     )
 
 

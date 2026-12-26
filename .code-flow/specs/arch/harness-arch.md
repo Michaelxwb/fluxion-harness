@@ -1,7 +1,7 @@
 ---
 {
   "description": "部署单元、边界与容量",
-  "next_rule": 15
+  "next_rule": 16
 }
 ---
 
@@ -38,6 +38,8 @@
 - [RULE-013] 沙箱启动的进程上限必须有安全默认值并可配置（`SharedSettings.sandbox_max_processes`，按 per-UID `RLIMIT_NPROC` 生效）；不得依赖 kubelet Pod PID 限额，Pod PID 限额只作为后续可选硬化。
 
 - [RULE-014] Redis 模型控制面属于四部署单元共享基础设施，不放宽固定四逻辑部署单元与 Runtime/Worker 无 Pod 绑定约束；纯维护/清理循环可由 Redis leader 租约单实例执行，工作领取/投递/追尾保持多 Pod 竞争 + PG durable 提交后的轻量事件 wake hint + 有界慢兜底（不建持久 token 队列/通用 WakeupBus）；HPA 指标保持每 Pod 发布；Run/Task 执行权与准入仍以 PostgreSQL 唯一权威，Redis 仅存可重建实时控制/提示。
+
+- [RULE-015] 本地长执行 Sync Skill 的持久等待必须复用既有 PG 唯一权威与可恢复等待协议：在 `ToolOperation` 使用显式物理 owner/epoch/lease/result 事实列与唯一调用约束（不得把所有权隐藏在 JSON 或复用 task 身份），启动/提交结果按 owner/epoch/lease fencing 与 Run 状态 CAS 校验，Pod 崩溃由 PG 时钟过期扫描判定未知/恢复，结果按同一 `tool_call_id` 的 canonical 工具完成事实重建为 TOOL 结果而非注入 USER 外部消息；短执行 Sync Skill 保持 inline 快路径，不新增等待/DB 写入。
 
 ## Conventions
 - **限流与失败收尾**（RULE-004、RULE-005）
@@ -139,3 +141,5 @@
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-002","op":"update","rule":"RULE-013","payload_sha256":"6f69cf4ed42b4385bb4421da9e5ef6fc7258c8301e177b8893f90607e1f2fcb5","at":"2026-12-09T16:00:36.491Z"}
 
 - {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-016#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"8f369e8d5c83a5dedd2f2eaec4489175b154ba82c232a186f9b1b5a952619421","at":"2026-12-18T17:59:03.850Z"}
+
+- {"source":"2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md#TASK-017#DELTA-001","op":"add","rule":"RULE-015","payload_sha256":"f61f1378f96e31ae05cd4953baa330984a14b752c7f2ef071eca2a5a6b261307","at":"2026-12-26T13:49:28.845Z"}

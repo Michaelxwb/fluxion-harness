@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -10,6 +11,7 @@ from muad_api import AppError
 from muad_api.audit import SENSITIVE_KEY_MARKERS
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
+from muad_common.task_delivery import CURRENT_TASK_OUTPUT
 from muad_contracts import (
     OUTBOUND_CHANNELS,
     REQUIRED_SNAPSHOT_KEYS,
@@ -26,8 +28,10 @@ from muad_contracts.snapshot import freeze_task_execution_timeout, snapshot_hash
 from muad_message_delivery import execution_final_key
 from pydantic import JsonValue
 from sqlalchemy import String, false, func, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only, with_expression
 
 from ..delivery.records import DeliveryKind, DeliveryState
 from ..infrastructure.models.task import TaskDelivery, TaskEvent, TaskExecution
@@ -36,7 +40,6 @@ from .platform_settings import resolve_platform_settings
 from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .runtime_operations import prepare_submission
 from .task_events import EntityType, TaskEventType, append_event
-from .task_outputs import CURRENT_TASK_OUTPUT
 from .terminal_tasks import TerminalChange, lock_task_tree, write_terminal
 
 INITIAL_PRIORITY = 100
@@ -46,6 +49,84 @@ CANCELABLE_STATUSES = (
     str(TaskStatus.WAITING_EXTERNAL),
     str(TaskStatus.WAITING_HUMAN),
 )
+
+
+# 本人和管理列表共用摘要字段。租约、幂等键等内部字段不参与投影。
+_LIST_COLUMNS = load_only(
+    TaskExecution.id, TaskExecution.tenant_id, TaskExecution.agent_id, TaskExecution.actor_user_id,
+    TaskExecution.schedule_id, TaskExecution.source_run_id, TaskExecution.source_operation_id,
+    TaskExecution.source_tool_call_id, TaskExecution.snapshot_hash, TaskExecution.task_type,
+    TaskExecution.skill_id, TaskExecution.skill_artifact_id,
+    TaskExecution.skill_execution_mode, TaskExecution.status, TaskExecution.trigger_type,
+    TaskExecution.schedule_fire_id, TaskExecution.scheduled_at, TaskExecution.wait_kind,
+    TaskExecution.wait_payload_json, TaskExecution.input_json, TaskExecution.result_json,
+    TaskExecution.result_artifact_id, TaskExecution.error_code, TaskExecution.error_message,
+    TaskExecution.failure_class, TaskExecution.attempt, TaskExecution.max_attempts,
+    TaskExecution.cancel_requested, TaskExecution.deadline_at, TaskExecution.not_before,
+    TaskExecution.create_time, TaskExecution.update_time, TaskExecution.started_at, TaskExecution.finished_at,
+    raiseload=True,
+)
+# 保留 JSON 原始类型，避免把非字符串的 name/key 转成可见文本。
+_FIRST_SKILL = func.jsonb_array_element(TaskExecution.execution_snapshot_json["skills"], 0, type_=JSONB)
+_LIST_SKILL = func.jsonb_build_object("name", _FIRST_SKILL["name"], "key", _FIRST_SKILL["key"], type_=JSONB)
+_TASK_PAGE = (
+    select(TaskExecution)
+    .options(_LIST_COLUMNS, with_expression(TaskExecution.list_skill, _LIST_SKILL))
+    .execution_options(populate_existing=True)
+    .order_by(TaskExecution.create_time.desc())
+)
+_TASK_COUNT = select(func.count()).select_from(TaskExecution)
+_BACKGROUND_ONLY = (
+    TaskExecution.trigger_type == str(TriggerType.IMMEDIATE),
+    TaskExecution.schedule_id.is_(None),
+    TaskExecution.parent_id.is_(None),
+    TaskExecution.source_run_id.is_not(None),
+)
+_CHILD_COLUMNS = load_only(
+    TaskExecution.id, TaskExecution.status, TaskExecution.item_key, TaskExecution.create_time, raiseload=True,
+)
+_PAGE_FACTS = sa.text(f"""
+    SELECT e.id, e.parent_id, e.status,
+           EXISTS (
+               SELECT 1 FROM runtime.artifact a
+               WHERE a.task_id = e.id AND a.logical_file_id IS NOT NULL AND {CURRENT_TASK_OUTPUT}
+           ) AS has_artifacts
+    FROM task.task_execution e
+    WHERE e.tenant_id = :tenant_id AND NOT e.is_deleted
+      AND (e.id = ANY(CAST(:task_ids AS uuid[])) OR e.parent_id = ANY(CAST(:task_ids AS uuid[])))
+""")
+
+
+@dataclass(slots=True)
+class TaskProgress:
+    child_total: int = 0
+    child_finished: int = 0
+    has_artifacts: bool = False
+
+
+def _task_scope(
+    tenant_id: str,
+    status: TaskStatus | None,
+    trigger_type: TriggerType | None,
+    agent_id: uuid.UUID | None,
+    agent_ids: Sequence[uuid.UUID] | None,
+    background_only: bool,
+) -> list[sa.ColumnElement[bool]]:
+    conditions: list[sa.ColumnElement[bool]] = [
+        TaskExecution.tenant_id == tenant_id,
+        TaskExecution.is_deleted.is_(False),
+    ]
+    if status is not None:
+        conditions.append(TaskExecution.status == str(status))
+    if trigger_type is not None:
+        conditions.append(TaskExecution.trigger_type == str(trigger_type))
+    if agent_id is not None:
+        conditions.append(TaskExecution.agent_id == agent_id)
+    if agent_ids is not None:
+        conditions.append(TaskExecution.agent_id.in_(tuple(agent_ids)))
+    if background_only:
+        conditions.extend(_BACKGROUND_ONLY)
+    return conditions
 
 
 def _has_sensitive_key(value: Any) -> bool:
@@ -236,6 +317,7 @@ class TaskService:
             (
                 await self._session.execute(
                     select(TaskExecution)
+                    .options(_CHILD_COLUMNS)
                     .where(
                         TaskExecution.parent_id == task.id,
                         TaskExecution.tenant_id == tenant_id,
@@ -269,27 +351,7 @@ class TaskService:
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[TaskExecution], int]:
-        conditions: list[Any] = [
-            TaskExecution.tenant_id == tenant_id,
-            TaskExecution.is_deleted.is_(False),
-        ]
-        if status is not None:
-            conditions.append(TaskExecution.status == str(status))
-        if trigger_type is not None:
-            conditions.append(TaskExecution.trigger_type == str(trigger_type))
-        if agent_id is not None:
-            conditions.append(TaskExecution.agent_id == agent_id)
-        if agent_ids is not None:
-            conditions.append(TaskExecution.agent_id.in_(tuple(agent_ids)))
-        if background_only:
-            conditions.extend(
-                (
-                    TaskExecution.trigger_type == str(TriggerType.IMMEDIATE),
-                    TaskExecution.schedule_id.is_(None),
-                    TaskExecution.parent_id.is_(None),
-                    TaskExecution.source_run_id.is_not(None),
-                )
-            )
+        conditions = _task_scope(tenant_id, status, trigger_type, agent_id, agent_ids, background_only)
         if actor_user_id is not None:
             conditions.append(TaskExecution.actor_user_id == actor_user_id)
         if skill_id is not None:
@@ -298,9 +360,7 @@ class TaskService:
             conditions.append(TaskExecution.schedule_id == schedule_id)
         if keyword is not None and keyword.strip():
             # 任务没有名称；用户手里通常只有短 id，按 UUID 文本做包含匹配。
-            conditions.append(
-                TaskExecution.id.cast(String).ilike(f"%{keyword.strip()}%")
-            )
+            conditions.append(TaskExecution.id.cast(String).ilike(f"%{keyword.strip()}%"))
         if start_time is not None:
             conditions.append(TaskExecution.create_time >= start_time)
         if end_time is not None:
@@ -309,82 +369,29 @@ class TaskService:
             conditions.append(TaskExecution.deadline_at >= deadline_from)
         if deadline_to is not None:
             conditions.append(TaskExecution.deadline_at <= deadline_to)
-        items = (
-            (
-                await self._session.execute(
-                    select(TaskExecution)
-                    .where(*conditions)
-                    .order_by(TaskExecution.create_time.desc())
-                    .limit(page_size)
-                    .offset((page - 1) * page_size)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        total = (
-            await self._session.execute(select(func.count()).select_from(TaskExecution).where(*conditions))
-        ).scalar_one()
+        stmt = _TASK_PAGE.where(*conditions).limit(page_size).offset((page - 1) * page_size)
+        items = (await self._session.scalars(stmt)).all()
+        count = _TASK_COUNT.where(*conditions)
+        total = (await self._session.execute(count)).scalar_one()
         return list(items), int(total)
 
-    async def child_progress(
-        self, tenant_id: str, parent_ids: Sequence[uuid.UUID]
-    ) -> dict[uuid.UUID, tuple[int, int]]:
-        """本页父任务的子任务进度 `{parent_id: (总数, 已终态数)}`。
-
-        列表页要展示「子任务进度」，逐行查询即 N+1；这里用一次 `GROUP BY parent_id`
-        取回整页（`parent_ids` 最多一页 100 个）。没有子任务的行不出现在结果里。
-        """
-        if not parent_ids:
+    async def page_progress(
+        self, tenant_id: str, task_ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, TaskProgress]:
+        """进度和文件标记共用一次读取。父子同页时仅向上报告本行文件，避免计入孙任务。"""
+        if not task_ids:
             return {}
-        finished = func.count().filter(TaskExecution.status.in_(TERMINAL_STATUSES))
-        rows = (
-            await self._session.execute(
-                select(TaskExecution.parent_id, func.count(), finished)
-                .where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.parent_id.in_(parent_ids),
-                    TaskExecution.is_deleted.is_(False),
-                )
-                .group_by(TaskExecution.parent_id)
-            )
-        ).all()
-        return {row[0]: (int(row[1]), int(row[2])) for row in rows}
-
-    async def artifact_presence(
-        self, tenant_id: str, parent_ids: Sequence[uuid.UUID]
-    ) -> dict[uuid.UUID, bool]:
-        """一页一次批量判断父/直接子任务是否有用户可见 OUTPUT。"""
-        if not parent_ids:
-            return {}
-        children = (
-            await self._session.execute(
-                select(TaskExecution.id, TaskExecution.parent_id).where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.parent_id.in_(tuple(parent_ids)),
-                    TaskExecution.is_deleted.is_(False),
-                )
-            )
-        ).all()
-        task_ids = set(parent_ids) | {row.id for row in children}
-        rows = (
-            await self._session.execute(
-                sa.text(
-                    "SELECT a.task_id, count(DISTINCT a.logical_file_id) AS n "
-                    "FROM runtime.artifact a JOIN task.task_execution e ON e.id = a.task_id "
-                    "WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
-                    f"AND {CURRENT_TASK_OUTPUT} AND a.task_id IN :task_ids "
-                    "GROUP BY a.task_id"
-                ).bindparams(sa.bindparam("task_ids", expanding=True)),
-                {"tenant_id": tenant_id, "task_ids": tuple(task_ids)},
-            )
-        ).all()
-        counts = {row.task_id: int(row.n) for row in rows}
-        result = {task_id: counts.get(task_id, 0) > 0 for task_id in parent_ids}
-        for child in children:
-            if counts.get(child.id, 0) > 0:
-                result[child.parent_id] = True
-        return result
+        progress = {task_id: TaskProgress() for task_id in task_ids}
+        rows = await self._session.execute(_PAGE_FACTS, {"tenant_id": tenant_id, "task_ids": task_ids})
+        for task_id, parent_id, status, has_artifacts in rows:
+            if has_artifacts and task_id in progress:
+                progress[task_id].has_artifacts = True
+            if parent_id in progress:
+                parent = progress[parent_id]
+                parent.child_total += 1
+                parent.child_finished += status in TERMINAL_STATUSES
+                parent.has_artifacts |= has_artifacts
+        return progress
 
     async def cancel(
         self, tenant_id: str, task_id: uuid.UUID, *, actor_user_id: uuid.UUID | None = None

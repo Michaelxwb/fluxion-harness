@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import UTC, datetime
 
 import pytest
 from muad_contracts import InboundEvent
 from muad_contracts.im import inbound_dedupe_key
-from muad_im_core.ingress import InboundPublisher, PublishOutcome
-
-pytestmark = pytest.mark.unit
+from muad_im_core.ingress import InboundLeaseLost, InboundPublisher, PublishOutcome
+from redis.asyncio import Redis
 
 
 class _FakePipeline:
@@ -64,6 +64,7 @@ def _event(message_id: str = "m1") -> InboundEvent:
     )
 
 
+@pytest.mark.unit
 async def test_multi_identity_publish_marks_every_member() -> None:
     redis = _FakeRedis()
     publisher = InboundPublisher(redis, shards=1, stream_maxlen=100, lost_after_sec=60)
@@ -83,6 +84,7 @@ async def test_multi_identity_publish_marks_every_member() -> None:
     assert len(redis.xadds) == 1
 
 
+@pytest.mark.unit
 async def test_single_identity_publish_keeps_existing_shape() -> None:
     redis = _FakeRedis()
     publisher = InboundPublisher(redis, shards=1, stream_maxlen=100, lost_after_sec=60)
@@ -95,6 +97,7 @@ async def test_single_identity_publish_keeps_existing_shape() -> None:
     ) is False
 
 
+@pytest.mark.unit
 async def test_partial_member_marks_are_repaired_on_retry() -> None:
     redis = _FakeRedis()
     publisher = InboundPublisher(redis, shards=1, stream_maxlen=100, lost_after_sec=60)
@@ -103,3 +106,48 @@ async def test_partial_member_marks_are_repaired_on_retry() -> None:
     assert await publisher.publish(_event("t1"), dedupe_ids=("t1", "f1")) is PublishOutcome.DUPLICATE
     assert await publisher.is_published(tenant_id="t", bot_id="b", message_id="f1")
     assert len(redis.xadds) == 1
+
+
+@pytest.mark.unit
+async def test_lease_lost_during_dedupe_stops_before_xadd_and_allows_takeover() -> None:
+    redis = _FakeRedis()
+    publisher = InboundPublisher(redis, shards=1, stream_maxlen=100, lost_after_sec=60)
+    event = _event()
+    key = inbound_dedupe_key("t", "b", "m1")
+    with pytest.raises(InboundLeaseLost):
+        await publisher.publish(event, lease_valid=lambda: key not in redis.values)
+    assert not redis.xadds
+    assert redis.values[key].startswith("RECEIVED:")
+    assert await publisher.publish(event, lease_valid=lambda: True) is PublishOutcome.PUBLISHED
+    assert await publisher.publish(event) is PublishOutcome.DUPLICATE
+    assert len(redis.xadds) == 1
+
+
+@pytest.mark.integration
+async def test_sweep_only_marks_unchanged_received_keys(
+    isolated_datastore: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if isolated_datastore is None:
+        pytest.skip("requires isolated Redis")
+    async with Redis.from_url(os.environ["REDIS_URL"], decode_responses=True) as redis:
+        publisher = InboundPublisher(redis, shards=1, stream_maxlen=100, lost_after_sec=60)
+        published, expired, stale = [inbound_dedupe_key("t", "b", mid) for mid in ("m1", "m2", "m3")]
+        for key in (published, expired, stale):
+            await redis.set(key, "RECEIVED:1", ex=60)
+        get = redis.get
+
+        async def change_after_read(key: str) -> str | None:
+            value = await get(key)
+            if key == published:
+                await redis.set(key, "PUBLISHED:1-0", ex=60)
+            elif key == expired:
+                await redis.delete(key)
+            return value
+
+        monkeypatch.setattr(redis, "get", change_after_read)
+        result = await publisher.sweep_lost()
+        assert result.lost == 1
+        assert await get(published) == "PUBLISHED:1-0"
+        assert await get(expired) is None
+        assert (await get(stale)).startswith("LOST:")
+        assert 0 < await redis.ttl(stale) <= 60

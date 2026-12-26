@@ -246,12 +246,11 @@ class ResolveCredentialsRequest(ContractModel):
     """API-09：按**冻结引用**读取所选成员的当前凭据（只进调用内存，不落盘）。
 
     三个冻结引用（member `deployment_id` / `credential_id` / `expected_revision`）**同生同灭**：
-    给齐 = 按冻结归属解析并核对版本；缺省 = 尚未冻结成员选择的过渡解析（模型级首个可用成员，
-    见 `ModelDeploymentRepository.find_execution_credential`），TASK-024/025 把 Runtime 的冻结
-    引用接上后由那条链路收口。部分给齐是客户端缺陷，契约层直接拒绝。
+    给齐时按冻结归属解析并核对凭据版本，缺省时选取模型首个可用成员及其凭据。
+    部分给齐是客户端缺陷，契约层直接拒绝。
 
-    明文与派生指纹都不出现在响应里；响应只给"当前 Key 身份 + 版本"（`quota_group_id` 可空：
-    无共享额度组的 Key 独占自身容量）。
+    受信内部响应提供当前认证值、计量身份和版本，不返回去重指纹。
+    `quota_group_id` 为空时，Key 独占自身容量。
     """
 
     execution_ref: RuntimeExecutionRef

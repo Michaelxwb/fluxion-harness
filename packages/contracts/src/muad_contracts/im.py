@@ -26,6 +26,9 @@ __all__ = [
     "DeliveryKind",
     "InboundEvent",
     "command_result_key",
+    "inbound_batch_key",
+    "inbound_batch_member_key",
+    "inbound_batch_pending_key",
     "inbound_dedupe_key",
     "inbound_stream_key",
     "inbound_stream_key_for_shard",
@@ -262,6 +265,10 @@ def inbound_batch_key(tenant_id: str, bot_id: str, batch_id: str) -> str:
 
 def inbound_batch_member_key(tenant_id: str, bot_id: str, message_id: str) -> str:
     return f"muad:connector:inbound-batch-member:{{{tenant_id}:{bot_id}}}:{message_id}"
+
+
+def inbound_batch_pending_key(tenant_id: str, bot_id: str) -> str:
+    return f"muad:connector:bot:{{{tenant_id}:{bot_id}}}:inbound-pending"
 
 
 def lease_key(tenant_id: str, bot_id: str) -> str:

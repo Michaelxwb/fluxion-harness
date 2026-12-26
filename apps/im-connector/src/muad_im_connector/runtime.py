@@ -19,7 +19,7 @@ import contextlib
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from muad_contracts import AttachmentFailure, AttachmentRef, BotSnapshotItem, ChannelEnvelope
@@ -33,7 +33,8 @@ from muad_im_core import (
     InboundPublisher,
     PublishOutcome,
 )
-from muad_im_core.inbound_batch import FRAME_MEDIA, FRAME_TEXT
+from muad_im_core.inbound_batch import FRAME_MEDIA, FRAME_TEXT, BatchLease
+from muad_im_core.ingress import InboundLeaseLost
 from muad_im_gateway.application.attachment_gate import (
     ATTACHMENT_COUNT_EXCEEDED,
     MAX_ATTACHMENT_BYTES,
@@ -108,6 +109,7 @@ class OwnedBot:
     tenant_id: str
     item: BotSnapshotItem
     lease: BotLease
+    valid_until: float
 
 
 class ConnectorRuntime:
@@ -158,6 +160,7 @@ class ConnectorRuntime:
         self._desired_items: tuple[BotSnapshotItem, ...] = ()
         #: 抢不到 lease 的 bot 退避到下一窗口再试：稳态下 loser 不应该每秒对每个 bot 打 Redis。
         self._retry_after: dict[tuple[str, str], float] = {}
+        self._retiring: set[tuple[str, str]] = set()
 
     def _configure_inbound(
         self, journal: BatchJournal | None, store: InboundAttachmentStore | None,
@@ -165,7 +168,7 @@ class ConnectorRuntime:
     ) -> None:
         self._batch_coordinator = (
             InboundBatchCoordinator(journal=journal, publish=self._publish_once,
-                                    capacity=capacity)
+                                    capacity=capacity, lease=self._inbound_lease)
             if journal is not None
             else None
         )
@@ -173,7 +176,7 @@ class ConnectorRuntime:
         #: 上行只给 `AttachmentRef`（上层不接触 URL/aes_key）。
         self._attachment_store = store
         self._max_attachment_bytes = max_bytes
-        self._queue: asyncio.Queue[WeComInboundMessage] = asyncio.Queue(
+        self._queue: asyncio.Queue[tuple[WeComInboundMessage, int]] = asyncio.Queue(
             maxsize=capacity
         )
         self._media_slots = asyncio.Semaphore(concurrency)
@@ -216,10 +219,7 @@ class ConnectorRuntime:
             except TimeoutError:
                 record_inbound("failed")
                 logger.warning("connector_batch_shutdown_timeout")
-        for owned in tuple(self._owned.values()):
-            with contextlib.suppress(Exception):
-                await self._leases.release(owned.lease)
-        self._owned.clear()
+        await self._release(tuple(self._owned))
         self._outbound.stop()
         set_owned_bots(0)
         await self._adapter.stop()
@@ -262,10 +262,34 @@ class ConnectorRuntime:
             previous = set(self._owned)
             await self._reconcile_locked()
             removed = previous - self._owned.keys()
-        for tenant_id, bot_id in removed:
-            await self._drop_inbound_bot(tenant_id, bot_id)
+        await self._retire(removed, disconnect=False)
         # 连接建立放到独立 worker：续租循环绝不能被 SDK 握手阻塞。
         self._apply_event.set()
+
+    async def _retire(self, keys: set[tuple[str, str]], *, disconnect: bool) -> None:
+        # 清理可能等待取件任务和连接退出，期间仅阻止同一 bot 重新取租。
+        self._retiring.update(keys)
+        try:
+            for tenant_id, bot_id in keys:
+                await self._drop_inbound_bot(tenant_id, bot_id)
+                if disconnect:
+                    await self._adapter.drop_bot(bot_id)
+        finally:
+            self._retiring.difference_update(keys)
+
+    async def _release(self, keys: Sequence[tuple[str, str]]) -> None:
+        # Revoke the entire snapshot before waiting for the first Redis release.
+        leases = [self._owned.pop(key).lease for key in keys]
+        for lease in leases:
+            try:
+                released = await self._leases.release(lease)
+            except Exception as exc:  # noqa: BLE001 - local ownership is gone, Redis TTL is the fallback
+                logger.warning("connector_lease_release_failed tenant=%s bot=%s epoch=%s error=%s",
+                               lease.tenant_id, lease.bot_id, lease.epoch, type(exc).__name__)
+                continue
+            logger.info("connector_lease_released tenant=%s bot=%s owner=%s epoch=%s released=%s",
+                        lease.tenant_id, lease.bot_id, lease.owner_id, lease.epoch, released)
+            record_lease("released")
 
     async def _reconcile_locked(self) -> None:
         desired = {
@@ -273,16 +297,14 @@ class ConnectorRuntime:
             for item in self._items
             if item.channel in self._channels and item.enabled
         }
-        kept: dict[tuple[str, str], OwnedBot] = {}
+        await self._release(tuple(self._owned.keys() - desired.keys()))
         for key, item in desired.items():
             current = self._owned.get(key)
             if current is not None:
-                kept[key] = OwnedBot(
-                    tenant_id=current.tenant_id, item=item, lease=current.lease
-                )
+                self._owned[key] = replace(current, item=item)
                 continue
             now = time.monotonic()
-            if now < self._retry_after.get(key, 0.0):
+            if key in self._retiring or now < self._retry_after.get(key, 0.0):
                 continue
             lease = await self._leases.acquire(*key)
             if lease is None:
@@ -303,26 +325,10 @@ class ConnectorRuntime:
                 self._leases.owner_id,
                 lease.epoch,
             )
-            kept[key] = OwnedBot(tenant_id=self._tenant_id, item=item, lease=lease)
-        for key, owned in self._owned.items():
-            if key in kept:
-                continue
-            released = False
-            with contextlib.suppress(Exception):
-                released = await self._leases.release(owned.lease)
-            logger.info(
-                "connector_lease_released tenant=%s bot=%s owner=%s epoch=%s released=%s",
-                key[0],
-                key[1],
-                self._leases.owner_id,
-                owned.lease.epoch,
-                released,
-            )
-            record_lease("released")
-        self._owned = kept
-        self._desired_items = tuple(item.item for item in kept.values())
-        self._outbound.set_bots(tuple(kept))
-        set_owned_bots(len(kept))
+            self._owned[key] = OwnedBot(self._tenant_id, item, lease, now + self._leases.ttl_sec)
+        self._desired_items = tuple(self._owned[key].item for key in desired if key in self._owned)
+        self._outbound.set_bots(tuple(self._owned))
+        set_owned_bots(len(self._owned))
 
     async def _lease_loop(self) -> None:
         while not self._stopped.is_set():
@@ -332,8 +338,12 @@ class ConnectorRuntime:
             lost: list[tuple[str, str]] = []
             async with self._state_lock:
                 for key, owned in tuple(self._owned.items()):
+                    # Start the local TTL before the request. Redis TIME remains authoritative.
+                    valid_until = time.monotonic() + self._leases.ttl_sec
                     renewed = await self._leases.renew(owned.lease)
                     if renewed is None:
+                        del self._owned[key]
+                        self._retry_after.pop(key, None)
                         lost.append(key)
                         record_lease("lost")
                         logger.error(
@@ -343,17 +353,12 @@ class ConnectorRuntime:
                             owned.lease.epoch,
                         )
                         continue
-                    self._owned[key] = OwnedBot(
-                        tenant_id=owned.tenant_id, item=owned.item, lease=renewed
-                    )
+                    if time.monotonic() >= owned.valid_until:
+                        self._recovered.pop(key, None)
+                    self._owned[key] = replace(owned, lease=renewed, valid_until=valid_until)
                     record_lease("renewed")
-                for key in lost:
-                    self._owned.pop(key, None)
-                    self._retry_after.pop(key, None)
             # 失权立即断开，不能等下一次 apply（旧连接多活一秒就可能重复入站）。
-            for _tenant_id, bot_id in lost:
-                await self._drop_inbound_bot(_tenant_id, bot_id)
-                await self._adapter.drop_bot(bot_id)
+            await self._retire(set(lost), disconnect=True)
             # 重试获取已过期但未归属的 bot（另一个 Connector 崩溃后的接管路径）。
             await self._reconcile()
             if lost:
@@ -365,28 +370,23 @@ class ConnectorRuntime:
             if self._stopped.is_set():
                 return
             self._apply_event.clear()
-            items = tuple(
-                item for item in self._desired_items
-                if (self._tenant_id, item.bot_id) in self._owned
-            )
-            keys = tuple((self._tenant_id, item.bot_id) for item in items)
             expected_epochs = {
-                (self._tenant_id, item.bot_id): owned.lease.epoch
-                for item in items
-                if (owned := self._owned.get((self._tenant_id, item.bot_id))) is not None
+                (self._tenant_id, item.bot_id): epoch
+                for item in self._desired_items
+                if (epoch := self._inbound_epoch(self._tenant_id, item.bot_id)) is not None
             }
             try:
                 # 恢复先于建连：旧连接已随失权断开，此时不会有新入站；
                 # 恢复发布后的回执由 outbound 在连接未就绪时保持 RETRY。
-                await self._recover_batches(keys)
+                await self._recover_batches(tuple(expected_epochs))
                 if self._stopped.is_set():
                     return
                 # 恢复期间可能失权或换 epoch：只提交仍是当前租约的 bot，避免旧快照重新建连。
                 live_items = tuple(
                     item
                     for item in self._desired_items
-                    if (owned := self._owned.get((self._tenant_id, item.bot_id))) is not None
-                    and expected_epochs.get((self._tenant_id, item.bot_id)) == owned.lease.epoch
+                    if (epoch := self._inbound_epoch(self._tenant_id, item.bot_id)) is not None
+                    and expected_epochs.get((self._tenant_id, item.bot_id)) == epoch
                 )
                 await self._adapter.apply_snapshot(live_items)
             except Exception as exc:  # noqa: BLE001 - 连接失败由适配器退避，下一拍重试
@@ -399,9 +399,10 @@ class ConnectorRuntime:
     # ---- inbound --------------------------------------------------------------
     async def _inbound_loop(self) -> None:
         while not self._stopped.is_set():
-            message = await self._queue.get()
+            message, epoch = await self._queue.get()
             try:
-                await self._publish_inbound(message)
+                if self._has_inbound_lease(message.bot_id, epoch):
+                    await self._publish_inbound(message)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 单条坏消息不能停掉整个入站循环
@@ -418,25 +419,19 @@ class ConnectorRuntime:
                 self._queue.task_done()
 
     async def _publish_inbound(self, message: WeComInboundMessage) -> None:
-        owned = self._owned.get((self._tenant_id, message.bot_id))
-        if owned is None:
+        epoch = self._inbound_epoch(self._tenant_id, message.bot_id)
+        if epoch is None:
             record_inbound("failed")
             logger.warning("connector_inbound_without_lease bot_id=%s message_id=%s",
                            message.bot_id, message.message_id)
             return
-        epoch = owned.lease.epoch
         values = await self._platform_values()
+        if not self._has_inbound_lease(message.bot_id, epoch):
+            return
         await self._replies.remember_message(
             tenant_id=self._tenant_id,
             bot_id=message.bot_id,
             message_id=message.message_id,
-            reply_ref=message.reply_id or None,
-            epoch=epoch,
-            ttl_sec=values.reply_target_ttl_sec,
-        )
-        await self._replies.remember_route(
-            tenant_id=self._tenant_id,
-            bot_id=message.bot_id,
             external_user_id=message.external_user_id,
             external_conversation_id=message.external_conversation_id,
             reply_ref=message.reply_id or None,
@@ -452,20 +447,28 @@ class ConnectorRuntime:
             await self._publish_event(await self._event_for(message), epoch)
             return
         frame = self._batch_frame(message)
-        settings = BatchSettings(
-            quiet_ms=values.quiet_ms,
-            max_wait_ms=values.max_wait_ms,
-            max_attachments=values.max_attachments,
-        )
-        if not await coordinator.register(frame, settings, wait_for_media=message.wait_for_media):
+        settings = BatchSettings(values.quiet_ms, values.max_wait_ms, values.max_attachments)
+        registered = await coordinator.register(frame, settings, wait_for_media=message.wait_for_media)
+        if not self._has_inbound_lease(message.bot_id, epoch):
+            return
+        if not registered:
             record_inbound("duplicate")
             return
         if message.media:
             await self._schedule_media(message, frame)
 
+    def _inbound_lease(self, tenant_id: str, bot_id: str) -> BatchLease | None:
+        owned = self._owned.get((tenant_id, bot_id))
+        if owned is None or time.monotonic() >= owned.valid_until:
+            return None
+        return BatchLease(owned.lease.owner_id, owned.lease.epoch)
+
+    def _inbound_epoch(self, tenant_id: str, bot_id: str) -> int | None:
+        lease = self._inbound_lease(tenant_id, bot_id)
+        return lease.epoch if lease is not None else None
+
     def _has_inbound_lease(self, bot_id: str, epoch: int) -> bool:
-        current = self._owned.get((self._tenant_id, bot_id))
-        if current is not None and current.lease.epoch == epoch:
+        if self._inbound_epoch(self._tenant_id, bot_id) == epoch:
             return True
         record_inbound("failed")
         logger.warning("connector_inbound_lease_changed bot_id=%s epoch=%s", bot_id, epoch)
@@ -534,13 +537,12 @@ class ConnectorRuntime:
             return
         candidates = tuple(self._owned) if keys is None else tuple(keys)
         for key in candidates:
-            owned = self._owned.get(key)
-            if owned is None or self._recovered.get(key) == owned.lease.epoch:
+            epoch = self._inbound_epoch(*key)
+            if epoch is None or self._recovered.get(key) == epoch:
                 continue
             await self._batch_coordinator.recover(*key)
-            current = self._owned.get(key)
-            if current is not None and current.lease.epoch == owned.lease.epoch:
-                self._recovered[key] = owned.lease.epoch
+            if self._inbound_epoch(*key) == epoch:
+                self._recovered[key] = epoch
             else:
                 await self._batch_coordinator.suspend_bot(*key)
 
@@ -589,6 +591,10 @@ class ConnectorRuntime:
                 return
             try:
                 await self._publish_once(event)
+            except InboundLeaseLost:
+                record_inbound("failed")
+                logger.warning("connector_inbound_lease_changed bot_id=%s epoch=%s", event.bot_id, epoch)
+                return
             except Exception as exc:  # noqa: BLE001 - Redis 抖动不能吞消息
                 record_inbound("failed")
                 logger.error(
@@ -602,13 +608,24 @@ class ConnectorRuntime:
         raise asyncio.CancelledError
 
     async def _publish_once(self, event: InboundEvent, member_ids: Sequence[str] | None = None) -> None:
+        epoch = self._inbound_epoch(event.tenant_id, event.bot_id)
+        if epoch is None:
+            raise InboundLeaseLost
+        # Commands bypass the PUBLISHING journal write that fences normal batches.
+        if not member_ids:
+            current = await self._leases.read(event.tenant_id, event.bot_id)
+            if current is None or current.epoch != epoch or current.owner_id != self._leases.owner_id:
+                raise InboundLeaseLost
         if event.attachment_failures and member_ids:
             # 命令、第二段文字或超限可能提前封批，已无归属的取件不能继续占用名额。
             for message_id in member_ids:
                 task = self._media_tasks.get((event.bot_id, message_id))
                 if task is not None:
                     task.cancel()
-        outcome = await self._publisher.publish(event, dedupe_ids=member_ids)
+        outcome = await self._publisher.publish(
+            event, dedupe_ids=member_ids,
+            lease_valid=lambda: self._inbound_epoch(event.tenant_id, event.bot_id) == epoch,
+        )
         record_inbound("published" if outcome is PublishOutcome.PUBLISHED else "duplicate")
 
     async def _materialize_attachments(
@@ -696,8 +713,13 @@ class ConnectorRuntime:
             record_inbound("failed")
             logger.warning("connector_inbound_after_stop message_id=%s", message.message_id)
             return
+        epoch = self._inbound_epoch(self._tenant_id, message.bot_id)
+        if epoch is None:
+            record_inbound("failed")
+            logger.warning("connector_inbound_without_lease bot_id=%s", message.bot_id)
+            return
         try:
-            self._queue.put_nowait(message)
+            self._queue.put_nowait((message, epoch))
         except asyncio.QueueFull:
             logger.critical(
                 "connector_inbound_queue_full bot_id=%s message_id=%s",

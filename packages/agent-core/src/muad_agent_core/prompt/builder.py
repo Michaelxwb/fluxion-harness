@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -62,24 +62,32 @@ def render_skill_entry(skill: PromptSkill) -> str:
     return f"- {skill.key}: {skill.name}{label} - {skill.description}"
 
 
+def catalog_lines(skills: Sequence[PromptSkill]) -> tuple[str, ...]:
+    """按原序渲染可见前缀，含换行计费，首条超限即停。"""
+    lines: list[str] = []
+    used_bytes = 0
+    for skill in skills:
+        line = render_skill_entry(skill)
+        used_bytes += len(line.encode("utf-8")) + _ENTRY_SEPARATOR_BYTES
+        if len(lines) >= MAX_CATALOG_ENTRIES or used_bytes > MAX_CATALOG_BYTES:
+            break
+        lines.append(line)
+    return tuple(lines)
+
+
+class SkillCatalog(tuple[PromptSkill, ...]):
+    """一次请求的完整授权目录，诊断与默认提示共用有界行。"""
+
+    def __init__(self, skills: Iterable[PromptSkill]) -> None:
+        self.lines = catalog_lines(self)
+
+
 def bounded_catalog(
     skills: Sequence[PromptSkill],
 ) -> tuple[tuple[PromptSkill, ...], tuple[PromptSkill, ...]]:
-    """按双上限取前缀，返回 `(kept, dropped)`；超限**整条丢弃并停止**，绝不截半行。
-
-    顺序即调用方给的顺序（生产里是 `sort_order, key`），所以「谁常驻」仍是可控的运营决策。
-    调用方除了把它交给 `DefaultPromptBuilder`，还应当用返回的 `dropped` 留痕：被丢掉的技能
-    模型看不见 key，等于不存在，静默丢弃是这一族里最难查的故障。
-    """
-    kept: list[PromptSkill] = []
-    used_bytes = 0
-    for index, skill in enumerate(skills):
-        size = len(render_skill_entry(skill).encode("utf-8")) + _ENTRY_SEPARATOR_BYTES
-        if len(kept) >= MAX_CATALOG_ENTRIES or used_bytes + size > MAX_CATALOG_BYTES:
-            return tuple(kept), tuple(skills[index:])
-        kept.append(skill)
-        used_bytes += size
-    return tuple(kept), ()
+    """返回预算内的前缀和被丢弃的原条目。"""
+    count = len(catalog_lines(skills))
+    return tuple(skills[:count]), tuple(skills[count:])
 
 
 class PromptBuilder(Protocol):
@@ -131,10 +139,9 @@ class DefaultPromptBuilder:
                 "Do not guess the source time zone of an ambiguous timestamp."
             )
         if skills:
-            kept, dropped = bounded_catalog(skills)
-            lines = [SKILL_CATALOG_HEADER, SKILL_CATALOG_HINT]
-            lines.extend(render_skill_entry(skill) for skill in kept)
-            if dropped:
+            entries = skills.lines if isinstance(skills, SkillCatalog) else catalog_lines(skills)
+            lines = [SKILL_CATALOG_HEADER, SKILL_CATALOG_HINT, *entries]
+            if len(entries) < len(skills):
                 lines.append(CATALOG_TRUNCATED_NOTE)
             sections.append("\n".join(lines))
         if self.prompt_template_version is not None:

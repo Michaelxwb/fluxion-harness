@@ -5,8 +5,7 @@
 - **冻结引用**（`deployment_id` + `credential_id` + `expected_revision` 给齐）：按冻结的
   成员/凭据核对归属与版本，返回**当前**认证值与真实 Key 身份。版本前进或成员-凭据不再是同一对
   → `MODEL_CREDENTIAL_CHANGED`（调用方必须重新选择/预占，不能拿新 Key 消费旧槽位）；
-- **过渡解析**（三件套缺省）：成员选取落地（按调用冻结）之前，取模型首个可用成员——TASK-024/025
-  把 Runtime 的冻结引用接上后由那条链路收口。
+- **未冻结引用**（三件套缺省）：按成员名稳定排序取模型首个可用成员和对应凭据。
 
 密钥只进调用内存：响应给出当前明文与由 tenant/provider/指纹派生的 `key_resource_id`，
 但**去重指纹本身不出现**（RULE-secret-001）；MCP 可选鉴权语义保留（无鉴权 = `null`）。
@@ -40,7 +39,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.control import ModelCredential, ModelDefinition
 from ..infrastructure.models.mcp import McpServer
-from ..infrastructure.repositories.model_credential_repository import ModelCredentialRepository
 from ..infrastructure.repositories.model_deployment_repository import ModelDeploymentRepository
 from .model_credential_service import derive_key_resource_id
 
@@ -126,46 +124,53 @@ def selected_credential(
 async def _frozen_selection(
     session: AsyncSession,
     tenant_id: str,
-    model_id: uuid.UUID,
     payload: ResolveCredentialsRequest,
 ) -> SelectedModelCredential:
     """按冻结引用解析：归属缺失 404；成员-凭据错配或版本前进 409（需要重新预占）。"""
     assert payload.deployment_id is not None
     assert payload.credential_id is not None
     assert payload.expected_revision is not None
-    deployment = await ModelDeploymentRepository(session).get(
-        tenant_id, model_id, payload.deployment_id
+    binding = await ModelDeploymentRepository(session).find_frozen_binding(
+        tenant_id, payload.model_id, payload.deployment_id, payload.credential_id
     )
-    credential = await ModelCredentialRepository(session).get(tenant_id, payload.credential_id)
-    if deployment is None or credential is None:
+    if binding is None:
         raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    if deployment.credential_id != credential.id or credential.revision != payload.expected_revision:
+    bound_id, credential = binding
+    if bound_id != credential.id or credential.revision != payload.expected_revision:
         # 冻结的非密钥引用已经与当前事实不符：重新选择成员/预占，而不是拿新 Key 消费旧槽位。
         # 只回非密钥定位字段，便于 Worker/运维区分版本前进与成员-凭据错配。
         raise AppError(
             ErrorCode.MODEL_CREDENTIAL_CHANGED,
             data={
-                "deployment_id": str(deployment.id),
+                "deployment_id": str(payload.deployment_id),
                 "credential_id": str(credential.id),
                 "expected_revision": payload.expected_revision,
                 "actual_revision": credential.revision,
             },
         )
-    return selected_credential(tenant_id, model_id, deployment.id, credential)
+    return selected_credential(tenant_id, payload.model_id, payload.deployment_id, credential)
 
 
 async def _interim_selection(
     session: AsyncSession, tenant_id: str, model_id: uuid.UUID
 ) -> SelectedModelCredential:
-    """过渡解析：模型级首个可用成员（按成员名稳定排序）。"""
-    deployments = ModelDeploymentRepository(session)
-    credential = await deployments.find_execution_credential(tenant_id, model_id)
-    if credential is None:
-        # 密钥缺失明确失败，不退回环境变量，也不退回逻辑模型自身的旧列
-        raise AppError(ErrorCode.CREDENTIAL_MISSING)
-    deployment = await deployments.find_by_credential(tenant_id, model_id, credential.id)
-    assert deployment is not None  # 与 find_execution_credential 同一谓词
-    return selected_credential(tenant_id, model_id, deployment.id, credential)
+    """未冻结时解析模型的首个可用成员及凭据。"""
+    selection = await ModelDeploymentRepository(session).find_execution_selection(tenant_id, model_id)
+    if selection is not None:
+        deployment, credential = selection
+        return selected_credential(tenant_id, model_id, deployment.id, credential)
+
+    # 只有选取失败时才区分模型不可见和存在但没有可用凭据。
+    visible = await session.scalar(
+        select(ModelDefinition.id).where(
+            ModelDefinition.id == model_id,
+            ModelDefinition.tenant_id == tenant_id,
+            ModelDefinition.is_deleted.is_(False),
+        )
+    )
+    if visible is None:
+        raise AppError(ErrorCode.COMMON_NOT_FOUND)
+    raise AppError(ErrorCode.CREDENTIAL_MISSING)
 
 
 async def _mcp_credentials(
@@ -200,13 +205,10 @@ async def resolve_runtime_credentials(
     if payload.execution_ref.type == "TASK":
         await _require_task_owner(session, tenant_id, payload)
     if selected is None:
-        model = await session.get(ModelDefinition, payload.model_id)
-        if model is None or model.is_deleted or model.tenant_id != tenant_id:
-            raise AppError(ErrorCode.COMMON_NOT_FOUND)
         if payload.deployment_id is None:
             selected = await _interim_selection(session, tenant_id, payload.model_id)
         else:
-            selected = await _frozen_selection(session, tenant_id, payload.model_id, payload)
+            selected = await _frozen_selection(session, tenant_id, payload)
     return {
         "model": selected.to_internal_payload(),
         "mcp_servers": await _mcp_credentials(session, tenant_id, payload.mcp_server_ids),

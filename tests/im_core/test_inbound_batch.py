@@ -12,12 +12,18 @@ from muad_contracts import AttachmentRef, InboundEvent
 from muad_im_core.inbound_batch import (
     BATCH_STATE_PUBLISHED,
     BatchFrame,
+    BatchLease,
     BatchSettings,
     InboundBatchCoordinator,
 )
 from muad_im_core.inbound_batch_journal import BatchRecord
+from muad_im_core.ingress import InboundLeaseLost
 
 pytestmark = pytest.mark.unit
+
+
+def _lease(tenant_id: str, bot_id: str) -> BatchLease:
+    return BatchLease("connector", 1)
 
 
 class MemoryJournal:
@@ -29,8 +35,9 @@ class MemoryJournal:
     async def load(self, *, tenant_id: str, bot_id: str, batch_id: str) -> BatchRecord | None:
         return self.batches.get(batch_id)
 
-    async def save(self, *, tenant_id: str, bot_id: str, batch_id: str, payload: BatchRecord) -> None:
+    async def save(self, *, tenant_id: str, bot_id: str, lease: BatchLease, payload: BatchRecord) -> None:
         await asyncio.sleep(0)
+        batch_id = payload.batch_id
         self.writes += 1
         self.batches[batch_id] = payload.model_copy(deep=True)
         for message_id in payload.members:
@@ -102,6 +109,7 @@ async def _wait_published(publisher: Publisher, count: int = 1) -> None:
 async def test_text_and_multiple_media_merge_into_one_event() -> None:
     journal, publisher = MemoryJournal(), Publisher()
     coordinator = InboundBatchCoordinator(
+        lease=_lease,
         journal=journal,
         publish=publisher,
     )
@@ -123,7 +131,7 @@ async def test_text_and_multiple_media_merge_into_one_event() -> None:
 
 async def test_pending_media_times_out_without_running_text_only() -> None:
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=10, max_wait_ms=40, max_attachments=5)
     await coordinator.register(_frame("t1", text="解析附件"), settings)
     await coordinator.register(_frame("f1", media=True), settings)
@@ -140,7 +148,7 @@ async def test_pending_media_times_out_without_running_text_only() -> None:
 
 async def test_media_caption_is_merged_with_previous_text() -> None:
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=20, max_wait_ms=500, max_attachments=5)
     assert await coordinator.register(_frame("t1", text="hello"), settings)
     assert await coordinator.register(_frame("m1", text="look at this", media=True), settings)
@@ -157,7 +165,7 @@ async def test_media_caption_is_merged_with_previous_text() -> None:
 
 async def test_second_text_flushes_previous_batch() -> None:
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=5)
     await coordinator.register(_frame("t1", text="第一句"), settings)
     await coordinator.register(_frame("t2", text="第二句"), settings)
@@ -171,7 +179,7 @@ async def test_second_text_flushes_previous_batch() -> None:
 
 async def test_count_limit_rejects_whole_batch() -> None:
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=1)
     await coordinator.register(_frame("t1", text="解析"), settings)
     await coordinator.register(_frame("f1", media=True), settings)
@@ -187,7 +195,7 @@ async def test_count_limit_rejects_whole_batch() -> None:
 
 async def test_published_member_is_not_registered_again() -> None:
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     settings = BatchSettings(quiet_ms=10, max_wait_ms=200, max_attachments=5)
     await coordinator.register(_frame("t1", text="解析"), settings)
     await _wait_published(publisher)
@@ -200,7 +208,7 @@ async def test_published_member_is_not_registered_again() -> None:
 
 async def test_recover_and_new_message_on_same_route_both_publish() -> None:
     journal = MemoryJournal()
-    old = InboundBatchCoordinator(journal=journal, publish=Publisher())
+    old = InboundBatchCoordinator(lease=_lease, journal=journal, publish=Publisher())
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=5)
     await old.register(_frame("t1", text="old"), settings)
     await old.suspend_bot("tenant", "bot")
@@ -213,7 +221,7 @@ async def test_recover_and_new_message_on_same_route_both_publish() -> None:
             await gate.wait()
         events.append((event.external_message_id, tuple(members)))
 
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publish)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publish)
     await coordinator.recover("tenant", "bot")
     assert await coordinator.register(_frame("t1", text="old"), settings) is False
     assert await coordinator.register(_frame("t2", text="new"), settings)
@@ -229,6 +237,51 @@ async def test_recover_and_new_message_on_same_route_both_publish() -> None:
     await coordinator.flush_all()
 
 
+async def test_late_registration_failure_preserves_recovered_batch_in_same_coordinator() -> None:
+    old_writing, reject_old = asyncio.Event(), asyncio.Event()
+    recovering, finish_recovery = asyncio.Event(), asyncio.Event()
+
+    class DelayedJournal(MemoryJournal):
+        async def save(self, *, tenant_id: str, bot_id: str, lease: BatchLease, payload: BatchRecord) -> None:
+            if lease.epoch == 1 and len(payload.members) == 2:
+                old_writing.set()
+                await reject_old.wait()
+                raise InboundLeaseLost
+            if lease.epoch == 2 and payload.state == "PUBLISHING":
+                recovering.set()
+                await finish_recovery.wait()
+            await super().save(tenant_id=tenant_id, bot_id=bot_id, lease=lease, payload=payload)
+
+    current = BatchLease("connector", 1)
+    journal, publisher = DelayedJournal(), Publisher()
+    coordinator = InboundBatchCoordinator(
+        lease=lambda tenant, bot: current, journal=journal, publish=publisher,
+    )
+    settings = BatchSettings(1000, 5000, 5)
+    text = _frame("t", text="hello")
+    assert await coordinator.register(text, settings, wait_for_media=True)
+    delayed = asyncio.create_task(coordinator.register(_frame("f", media=True), settings))
+    try:
+        await asyncio.wait_for(old_writing.wait(), timeout=1)
+        await coordinator.suspend_bot("tenant", "bot")
+        current = BatchLease("connector", 2)
+        await coordinator.recover("tenant", "bot")
+        await asyncio.wait_for(recovering.wait(), timeout=1)
+        reject_old.set()
+        assert not await asyncio.wait_for(delayed, timeout=1)
+        assert coordinator.pending_count == 1 and coordinator.healthy
+        assert not await coordinator.register(text, settings)
+        finish_recovery.set()
+        await asyncio.wait_for(coordinator.flush_all(), timeout=1)
+        assert [ids for _, ids in publisher.events] == [("t",)]
+        assert not await journal.unfinished(tenant_id="tenant", bot_id="bot")
+    finally:
+        reject_old.set()
+        finish_recovery.set()
+        await asyncio.gather(delayed, return_exceptions=True)
+        await coordinator.suspend_bot("tenant", "bot")
+
+
 async def test_explicit_flush_is_owned_by_batch_task_and_suspend_unblocks_caller() -> None:
     journal = MemoryJournal()
     entered = asyncio.Event()
@@ -239,7 +292,7 @@ async def test_explicit_flush_is_owned_by_batch_task_and_suspend_unblocks_caller
         entered.set()
         await asyncio.Event().wait()
 
-    coordinator = InboundBatchCoordinator(journal=journal, publish=blocked_publish)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=blocked_publish)
     frame = _frame("t1", text="hello")
     await coordinator.register(frame, BatchSettings(1000, 2000, 5))
     caller = asyncio.create_task(coordinator.flush_route(frame, "command"), name="incoming-command")
@@ -264,7 +317,7 @@ async def test_delayed_file_gets_one_fetch_window(arrival_ms: int, fetch_ms: int
     """回放五次真实同发的相对时序，按登记时刻裁决首帧和取件期限。"""
     now = 0.0
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher, clock=lambda: now)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher, clock=lambda: now)
     settings = BatchSettings(300, 5000, 5)
     text, media = _frame("t", text="请读取本条消息附件"), _frame("f", media=True)
     await coordinator.register(text, settings, wait_for_media=True)
@@ -291,7 +344,9 @@ async def test_delayed_file_gets_one_fetch_window(arrival_ms: int, fetch_ms: int
 async def test_registration_decides_before_a_delayed_timer(hint: bool, cutoff: float, offset: float) -> None:
     now = 0.0
     publisher = Publisher()
-    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher, clock=lambda: now)
+    coordinator = InboundBatchCoordinator(
+        lease=_lease, journal=MemoryJournal(), publish=publisher, clock=lambda: now,
+    )
     settings = BatchSettings(300, 5000, 5)
     await coordinator.register(_frame("t", text="read"), settings, wait_for_media=hint)
     now = cutoff + offset
@@ -308,7 +363,7 @@ async def test_registration_decides_before_a_delayed_timer(hint: bool, cutoff: f
 async def test_fetch_result_at_deadline_cannot_reopen_batch(offset: float, success: bool) -> None:
     now = 0.0
     journal, publisher = MemoryJournal(), Publisher()
-    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher, clock=lambda: now)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher, clock=lambda: now)
     settings = BatchSettings(300, 5000, 5)
     first, second = _frame("f1", media=True), _frame("f2", media=True)
     await coordinator.register(_frame("t", text="read"), settings, wait_for_media=True)
@@ -342,7 +397,9 @@ async def test_fetch_result_at_deadline_cannot_reopen_batch(offset: float, succe
 async def test_file_first_keeps_its_deadline_when_text_joins() -> None:
     now = 0.0
     publisher = Publisher()
-    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher, clock=lambda: now)
+    coordinator = InboundBatchCoordinator(
+        lease=_lease, journal=MemoryJournal(), publish=publisher, clock=lambda: now,
+    )
     settings = BatchSettings(300, 5000, 5)
     media = _frame("file", media=True, text="caption")
     await coordinator.register(media, settings, wait_for_media=True)
@@ -360,7 +417,7 @@ async def test_file_first_keeps_its_deadline_when_text_joins() -> None:
                                          {"bot_id": "other"}, {"external_conversation_id": "other"}])
 async def test_hinted_text_only_joins_its_route(other_route: dict[str, str]) -> None:
     publisher = Publisher()
-    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=MemoryJournal(), publish=publisher)
     settings = BatchSettings(300, 5000, 5)
     await coordinator.register(_frame("t", text="read"), settings, wait_for_media=True)
     other = replace(_frame("other", media=True), **other_route)
@@ -374,7 +431,7 @@ async def test_hinted_text_only_joins_its_route(other_route: dict[str, str]) -> 
 
 async def test_text_without_media_uses_bounded_wait_and_keeps_original_request() -> None:
     publisher = Publisher()
-    coordinator = InboundBatchCoordinator(journal=MemoryJournal(), publish=publisher)
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=MemoryJournal(), publish=publisher)
     text = _frame("t", text="read")
     await coordinator.register(text, BatchSettings(10, 100, 5), wait_for_media=True)
     await _wait_published(publisher)
@@ -387,7 +444,7 @@ async def test_text_without_media_uses_bounded_wait_and_keeps_original_request()
 
 async def test_recover_text_saved_before_media_materialization() -> None:
     journal, publisher = MemoryJournal(), Publisher()
-    first = InboundBatchCoordinator(journal=journal, publish=publisher)
+    first = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     await first.register(_frame("t", text="hello"), BatchSettings(300, 5000, 5), wait_for_media=True)
     await first.suspend_bot("tenant", "bot")
     # 旧的登记快照只有文字，还未写入单独的完成事件。
@@ -398,7 +455,7 @@ async def test_recover_text_saved_before_media_materialization() -> None:
     member["status"] = "PENDING"
     journal.batches[batch_id] = BatchRecord.model_validate(raw)
 
-    second = InboundBatchCoordinator(journal=journal, publish=publisher)
+    second = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
     await second.recover("tenant", "bot")
     await second.flush_all()
     ((event, members),) = publisher.events

@@ -179,6 +179,7 @@ return 1
 
 # Keep the original target after a stream has started, including on redelivery.
 _REMEMBER_MESSAGE = """
+if tonumber(redis.call('HGET', KEYS[1], 'epoch') or 0) > tonumber(ARGV[2]) then return -1 end
 if redis.call('HEXISTS', KEYS[1], 'stream_started_ms') == 1
     or redis.call('HEXISTS', KEYS[1], 'finished') == 1
     or redis.call('HEXISTS', KEYS[1], 'reply_unavailable') == 1 then
@@ -187,6 +188,14 @@ end
 redis.call('HSET', KEYS[1], 'reply_ref', ARGV[1], 'epoch', ARGV[2],
     'expires_at', ARGV[3], 'ttl_sec', ARGV[4])
 redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 1
+"""
+
+# Targets can be in separate cluster slots. Fence each write against a newer owner.
+_REMEMBER_TARGET = """
+if tonumber(redis.call('HGET', KEYS[1], 'epoch') or 0) > tonumber(ARGV[1]) then return 0 end
+redis.call('HSET', KEYS[1], 'epoch', ARGV[1], 'expires_at', ARGV[2], 'ttl_sec', ARGV[3], ARGV[4], ARGV[5])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
 return 1
 """
 
@@ -373,6 +382,8 @@ class ReplyStore:
         reply_ref: str | None,
         epoch: int,
         ttl_sec: int | None = None,
+        external_user_id: str | None = None,
+        external_conversation_id: str | None = None,
     ) -> None:
         if not reply_ref:
             return
@@ -382,15 +393,17 @@ class ReplyStore:
             _REMEMBER_MESSAGE, self.message_key(tenant_id, bot_id, message_id),
             reply_ref, epoch, expires_at, effective,
         )
-        if not stored:
+        if stored < 0 or (not stored and external_user_id is None):
             return
-        key = self.ref_key(tenant_id, bot_id, reply_ref)
+        # The reverse lookup depends on message admission. Send it and the route together.
+        args = (str(epoch), str(expires_at), str(effective))
         async with self._redis.pipeline(transaction=False) as pipe:
-            pipe.hset(key, mapping={
-                "epoch": epoch, "expires_at": expires_at, "message_id": message_id,
-                "ttl_sec": effective,
-            })
-            pipe.expire(key, effective)
+            if stored:
+                key = self.ref_key(tenant_id, bot_id, reply_ref)
+                pipe.execute_command("EVAL", _REMEMBER_TARGET, 1, key, *args, "message_id", message_id)
+            if external_user_id is not None:
+                key = self.route_key(tenant_id, bot_id, external_user_id, external_conversation_id)
+                pipe.execute_command("EVAL", _REMEMBER_TARGET, 1, key, *args, "reply_ref", reply_ref)
             await pipe.execute()
 
     async def mark_reply_unavailable(self, *, tenant_id: str, bot_id: str, message_id: str) -> None:
@@ -655,34 +668,6 @@ class ReplyStore:
             keys=[key],
             args=[owner, str(delivery_epoch), code, detail, str(receipt_ttl_sec)],
         ) == 1
-
-    async def remember_route(
-        self,
-        *,
-        tenant_id: str,
-        bot_id: str,
-        external_user_id: str,
-        external_conversation_id: str | None,
-        reply_ref: str | None,
-        epoch: int,
-        ttl_sec: int | None = None,
-    ) -> None:
-        if not reply_ref:
-            return
-        effective = ttl_sec or self._message_ttl
-        key = self.route_key(tenant_id, bot_id, external_user_id, external_conversation_id)
-        async with self._redis.pipeline(transaction=False) as pipe:
-            pipe.hset(
-                key,
-                mapping={
-                    "reply_ref": reply_ref,
-                    "epoch": epoch,
-                    "expires_at": _now() + effective,
-                    "ttl_sec": effective,
-                },
-            )
-            pipe.expire(key, effective)
-            await pipe.execute()
 
     async def bind_run(
         self,
