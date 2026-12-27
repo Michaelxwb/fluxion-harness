@@ -393,12 +393,7 @@ def _list_scope(tenant: TenantContext) -> dict[str, str]:
 
 
 def _read_scope(tenant: TenantContext) -> dict[str, str]:
-    """详情/消息读取的核属维度（入口与 Agent 都显式；TASK-052 从路由/入口快照解析）。"""
-    return {
-        "user_id": str(tenant.platform_user_id),
-        "agent_id": str(tenant.agent_id),
-        "entry_id": str(ENTRY),
-    }
+    return {"user_id": str(tenant.platform_user_id), "agent_ids": str(tenant.agent_id)}
 
 
 def _list_path(entry_id: uuid.UUID = ENTRY) -> str:
@@ -530,48 +525,18 @@ async def test_web_surface_channel_filter_excludes_wecom(
         assert [item.conversation_id for item in page.items] == [web, mssw]
         assert page.total == 2, "企微来源不得进入 Web 会话列表或总数"
 
-        read_scope = {
-            **_read_scope(tenant),
-            "entry_id": str(entries["WEBCHAT"]),
-            "entry_agnostic": "true",
-            "channel_types": "WEBCHAT,MSSWWEB",
-        }
-        assert (await _get(client, _detail_path(mssw), tenant, **read_scope)).status_code == 200
-        # 网关的公共详情路径先解析会话来源，再把来源 entry_id 交给 Owner；这里必须模拟同一形状：
-        # 来源行存在时按真实 channel 判定，不能因为 entry_id 就是会话自身来源而绕过 allowlist。
-        source_read_scope = {
-            "user_id": str(tenant.platform_user_id),
-            "agent_id": str(tenant.agent_id),
-            "entry_agnostic": "true",
-            "channel_types": "WEBCHAT,MSSWWEB",
-        }
-        assert (
-            await _get(
-                client,
-                _detail_path(web),
-                tenant,
-                **source_read_scope,
-                entry_id=str(entries["WEBCHAT"]),
-            )
-        ).status_code == 200
-        assert (
-            await _get(
-                client,
-                _detail_path(wecom),
-                tenant,
-                **source_read_scope,
-                entry_id=str(entries["WECOM"]),
-            )
-        ).status_code == 404, "来源 entry_id 等于企微来源时也必须拒绝"
-        assert (
-            await _get(
-                client,
-                _messages_path(wecom),
-                tenant,
-                **source_read_scope,
-                entry_id=str(entries["WECOM"]),
-            )
-        ).status_code == 404
+        scope = _read_scope(tenant)
+        for item in (web, mssw):
+            data = await _get(client, _detail_path(item), tenant, **scope)
+            assert data.status_code == 200
+            assert data.json()["data"]["entry_id"] == str(entries["WEBCHAT" if item == web else "MSSWWEB"])
+        for endpoint in (_detail_path, _messages_path):
+            for agents in ("", scope["agent_ids"]):
+                denied = await _get(
+                    client, endpoint(wecom), tenant, **{**scope, "agent_ids": agents},
+                    entry_id=str(entries["WECOM"]), channel_types="WECOM",
+                )
+                assert denied.status_code == 404, "不得用查询参数绕过真实渠道判定"
 
         invalid = await _get(
             client,
@@ -1086,17 +1051,13 @@ async def test_b250_detail_is_attributed_and_exposes_no_internal_snapshot(
         "notification_through_seq",
     }
 
-    # 归属拒绝矩阵（复用 TASK-049 的 tenant/user/agent/入口 核属）：一律 404 不泄露存在性。
     base = _read_scope(tenant)
-    rejections = [
-        {**base, "user_id": str(uuid.uuid4())},
-        {**base, "agent_id": str(uuid.uuid4())},
-        {**base, "entry_id": str(uuid.uuid4())},
-    ]
-    for params in rejections:
-        denied = await _get(client, _detail_path(conversation_id), tenant, **params)
-        assert denied.status_code == 404, denied.text
-        assert denied.json()["code"] == "COMMON_NOT_FOUND"
+    denied = await _get(client, _detail_path(conversation_id), tenant,
+                        **{**base, "user_id": str(uuid.uuid4())})
+    assert denied.status_code == 404 and denied.json()["code"] == "COMMON_NOT_FOUND"
+    for agents in ("", str(uuid.uuid4())):
+        denied = await _get(client, _detail_path(conversation_id), tenant, **{**base, "agent_ids": agents})
+        assert denied.status_code == 403 and denied.json()["code"] == "FORBIDDEN"
 
     # 不可归属入口不得借用已归属会话：未归属会话也不作为网页历史暴露。
     unattributed = await _seed_conversation(tenant, entry_id=None)
@@ -1340,7 +1301,7 @@ async def test_b250_internal_history_endpoints_require_service_identity(
         denied = await anonymous_client.get(path, headers=headers, params=params)
         assert denied.status_code == 403
 
-    # 缺受信主体字段（user_id/agent_id/entry_id）在入口显式拒绝。
+    # 单助手或入口参数不能代替已验证的身份与完整授权范围。
     missing = await _get(client, path, tenant, entry_id=str(ENTRY))
     assert missing.status_code == 422
 
@@ -1481,3 +1442,25 @@ async def test_b250_unpublished_artifacts_are_not_attached(
     page = _page_data(response, WebchatMessagePage)
 
     assert [item.attachments for item in page.items] == [[]]
+
+
+async def test_history_authorization_precedes_content_and_uses_current_grants(
+    client: AsyncClient, history_tenant: TenantContext
+) -> None:
+    tenant = history_tenant
+    item = await _seed_conversation(tenant)
+    await _append_message(tenant.tenant_id, item, text="private")
+    deleted = await _seed_conversation(tenant, is_deleted=True)
+    other = await _seed_conversation(tenant, user_id=uuid.uuid4())
+    owner = str(tenant.platform_user_id)
+    grants = f"{uuid.uuid4()},{tenant.agent_id}"
+    for endpoint in (_detail_path, _messages_path):
+        allowed = await _get(client, endpoint(item), tenant, user_id=owner, agent_ids=grants)
+        assert allowed.status_code == 200
+        for target, code in ((item, 403), (other, 404), (deleted, 404)):
+            result = await _get(client, endpoint(target), tenant, user_id=owner, agent_ids="")
+            assert result.status_code == code and "private" not in result.text
+        for scope in (None, f"{grants},", [grants, ""]):
+            params = {} if scope is None else {"agent_ids": scope}
+            denied = await _get(client, endpoint(item), tenant, user_id=owner, **params)
+            assert denied.status_code in (400, 422)

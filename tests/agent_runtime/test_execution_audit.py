@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC
 from typing import Any
 
@@ -19,6 +20,8 @@ from muad_agent_core.model import (
     ModelRequestError,
     ModelResponse,
 )
+from muad_agent_core.model.attempts import ModelAttempt
+from muad_agent_core.model.errors import ProviderRateLimited
 from muad_agent_core.tools import (
     ToolCall,
     ToolDefinition,
@@ -380,7 +383,7 @@ class _FlakyProvider:
     async def complete(self, request: ModelRequest) -> ModelResponse:
         self.calls += 1
         if self.calls <= self._failures:
-            raise ModelRateLimitedError("limited", retry_after=0.0)
+            raise ProviderRateLimited("limited", retry_after=0.0)
         return ModelResponse(content="ok", finish_reason="stop")
 
 
@@ -426,6 +429,9 @@ async def test_model_events_link_each_retry_to_its_exact_audit_row() -> None:
         "model.completed",
     ]
     ids = [event.data["model_audit_id"] for event in calls]
+    assert [event.data["call_attempt_id"] for event in calls] == ids
+    assert len({event.data["logical_call_id"] for event in calls}) == 1
+    assert [event.data["attempt_no"] for event in calls] == [1, 1, 2, 2]
     assert ids[0] == ids[1] and ids[2] == ids[3] and ids[0] != ids[2]
     async with get_session_factory()() as session:
         rows = (
@@ -450,10 +456,11 @@ async def test_audited_model_provider_records_each_attempt() -> None:
     request = ModelRequest(
         model_id="gpt-4o-mini", messages=(), tools=(), temperature=None, max_tokens=None, params={}
     )
-    for _ in range(2):
+    logical = request.attempt.logical_call_id
+    for ordinal in (1, 2):
         with pytest.raises(ModelRateLimitedError):
-            await provider.complete(request)
-    response = await provider.complete(request)
+            await provider.complete(replace(request, attempt=ModelAttempt(logical, ordinal)))
+    response = await provider.complete(replace(request, attempt=ModelAttempt(logical, 3)))
     assert response.content == "ok"
 
     async with get_session_factory()() as session:

@@ -9,7 +9,7 @@
 `apps/agent-runtime/src/muad_agent_runtime/api/artifacts.py`）：跨租户/不存在一律 404，
 且不泄露存在性。网关不再自己拼一份"看起来像"的存储键。
 
-**两类失败分开**：`ArtifactGoneError`（404——重试不会变好）与 `ArtifactResolveError`
+**两类失败分开**：`ArtifactGoneError`（资源或权限拒绝）与 `ArtifactResolveError`
 （没拿到结论——可重试）。混淆二者会让"产物真的没了"被无限重试，或让一次网络抖动被当成终态。
 """
 
@@ -71,18 +71,19 @@ class HttpArtifactResolver:
             )
         except httpx.HTTPError as exc:
             raise ArtifactResolveError(type(exc).__name__) from exc
-        if response.status_code == 404:
-            raise ArtifactGoneError(str(artifact_id))
-        if response.status_code >= 400:
-            raise ArtifactResolveError(f"http_{response.status_code}")
+        status = response.status_code
+        if 400 <= status < 500 and status not in (408, 425, 429):
+            # Do not disclose whether an inaccessible artifact exists.
+            raise ArtifactGoneError(f"http_{status}")
+        if status != 200:
+            raise ArtifactResolveError(f"http_{status}")
         try:
             payload = response.json()
+            if not isinstance(payload, dict) or payload.get("code") != "0":
+                raise ValueError("invalid artifact envelope")
+            return AttachmentRef.model_validate(payload.get("data"))
         except ValueError as exc:
             raise ArtifactResolveError("malformed_resolve_response") from exc
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(data, dict):
-            raise ArtifactResolveError("malformed_resolve_response")
-        return AttachmentRef.model_validate(data)
 
     async def aclose(self) -> None:
         if self._owns_client:

@@ -18,6 +18,7 @@ from muad_agent_core.model import (
     ModelUnavailableError,
     OpenAICompatibleProvider,
 )
+from muad_agent_core.model.errors import ProviderRateLimited, ProviderRejected
 from muad_agent_core.tools import ToolDefinition, ToolEffect
 
 API_KEY = "sk-secret-value"
@@ -734,3 +735,51 @@ async def test_stream_without_a_completion_signal_is_not_reported_as_stopped() -
 
     finished = await provider.stream(_request(), on_delta)
     assert finished.finish_reason == "stop", "[DONE] 就是收尾信号"
+
+
+async def test_streaming_and_plain_missing_ids_are_assigned_only_by_runner() -> None:
+    provider = _provider(lambda request: httpx.Response(500))
+    try:
+        raw = [{"index": 0, "function": {"name": "echo", "arguments": "{}"}}]
+        accumulator: dict[int, dict[str, Any]] = {}
+        provider._accumulate_tool_calls(accumulator, raw)
+        assert provider._assembled_tool_calls(accumulator)[0].id == provider._tool_calls(raw)[0].id == ""
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [200, 400, 408, 429, 500])
+async def test_transport_separates_rejection_from_unknown_and_omits_identity(
+    status: int, stream: bool,
+) -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert b"call_attempt_id" not in request.content and b"logical_call_id" not in request.content
+        return httpx.Response(status, content=b"invalid")
+
+    async def delta(_: str) -> None:
+        raise AssertionError("malformed body emitted text")
+
+    provider = _provider(respond)
+    try:
+        with pytest.raises((ModelUnavailableError, ModelRateLimitedError, ModelRequestError)) as exc:
+            if stream:
+                await provider.stream(_request(), delta)
+            else:
+                await provider.complete(_request())
+        assert isinstance(exc.value, ProviderRateLimited) == (status == 429)
+        assert isinstance(exc.value, ProviderRejected) == (status == 400)
+    finally:
+        await provider.aclose()
+
+
+async def test_plain_message_needs_explicit_finish_before_settlement() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "incomplete"}}]})
+
+    provider = _provider(respond)
+    try:
+        assert not (await provider.complete(_request())).finish_reason
+        assert provider._retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) is None
+    finally:
+        await provider.aclose()

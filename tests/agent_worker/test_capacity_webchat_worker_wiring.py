@@ -529,6 +529,11 @@ async def test_b295_assembly_root_injects_per_pool_budgets_concurrency_and_loops
             settings.async_tool_dispatch_lease_sec,
         )
         assert policy.timeout_sec < policy.lease_sec
+        assert policy.batch_size == min(
+            settings.async_tool_dispatch_batch_size,
+            settings.worker_execution_concurrency,
+            settings.egress_http_max_connections,
+        )
 
         # 独立循环：领取/维护/调度/投递/结果各自成任务（互不排队尾）
         names = {task.get_name() for task in asyncio.all_tasks() - before}

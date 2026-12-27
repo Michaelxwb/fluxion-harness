@@ -905,7 +905,7 @@ async def test_b269_expired_cursor_is_explicit_and_the_boundary_is_observable(
 
 
 async def test_b269_notification_retention_keeps_pending_receipts_and_feed_watermark(
-    retention_ctx: RetentionContext,
+    retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """通知保留：只隐藏终态回执且超期的行；待投递/待核实/重放期内的回执与 feed 水位不动。
 
@@ -952,6 +952,11 @@ async def test_b269_notification_retention_keeps_pending_receipts_and_feed_water
     await _mark_delivered(tenant.tenant_id, keys["unknown"], outcome="UNKNOWN")
     await _mark_delivered(tenant.tenant_id, keys["recent"], outcome="DELIVERED")
 
+    from muad_agent_runtime.application import channel_notifications
+
+    notices: list[tuple[str, uuid.UUID]] = []
+    monkeypatch.setattr(channel_notifications, "invalidate_notifications",
+                        lambda tenant_id, user_id: notices.append((tenant_id, user_id)))
     async with get_session_factory()() as session:
         feed_before = await session.scalar(
             sa.select(ChannelNotificationFeed.last_seq).where(
@@ -962,7 +967,9 @@ async def test_b269_notification_retention_keeps_pending_receipts_and_feed_water
         removed = await cleanup_notifications(
             session, policy=_policy(), tenant_id=tenant.tenant_id
         )
+        assert notices == []
         await session.commit()
+    assert notices == [(tenant.tenant_id, tenant.platform_user_id)]
     assert feed_before == 5
 
     assert removed == 2, "只有「超期 + 终态回执」的两行可隐藏"
@@ -1423,3 +1430,75 @@ async def test_b269_stream_replay_cleanup_drains_20k_backlog(
             )
         )
     assert int(waiting or 0) == 0
+
+
+async def test_retention_skips_unverified_writes_and_never_tears_a_completed_pair(
+    retention_ctx: RetentionContext,
+) -> None:
+    tenant = retention_ctx.tenant
+    async with get_session_factory()() as session:
+        conversation = await _seed_conversation(session, tenant)
+        run = await _seed_run(session, tenant, conversation)
+        for key in ("pending", "known"):
+            await _append_event(
+                session, tenant, conversation, run,
+                event_type="TOOL_CALL_STARTED", stream_type="tool.started",
+                payload={"tool_call_id": key, "name": "write", "state": "STARTED", "effect": "WRITE"},
+            )
+        await _append_event(
+            session, tenant, conversation, run, event_type="TOOL_CALL", stream_type="tool.completed",
+            payload={"tool_call_id": "known", "state": "COMPLETED", "handler_entered": True,
+                     "outcome": {"outcome_known": True}},
+        )
+        last = await _append_event(session, tenant, conversation, run,
+                                   event_type="ASSISTANT_DELTA", stream_type="message.delta")
+        await session.commit()
+    async with get_session_factory()() as session:
+        assert await cleanup_stream_replay(
+            session, policy=_policy(), batch_size=1, tenant_id=tenant.tenant_id
+        ) == 1
+        await session.commit()
+        assert await _event_deleted(session, conversation_id=conversation.id, seq=last)
+        for seq in (last-1, last-2, last-3):
+            assert not await _event_deleted(session, conversation_id=conversation.id, seq=seq)
+
+        assert await cleanup_stream_replay(session, policy=_policy(), tenant_id=tenant.tenant_id) == 0
+        async with get_session_factory()() as other:
+            other_run = await _seed_run(other, tenant, conversation)
+            await _append_event(
+                other, tenant, conversation, other_run, event_type="TOOL_CALL_STARTED",
+                stream_type="tool.started", payload={"tool_call_id": "x", "state": "STARTED"},
+            )
+            await _append_event(
+                other, tenant, conversation, other_run, event_type="TOOL_CALL", stream_type="tool.completed",
+                payload={"tool_call_id": "x", "state": "COMPLETED", "handler_entered": False, "outcome": {}},
+            )
+            await other.commit()
+        async with get_session_factory()() as cleaner:
+            assert await cleanup_stream_replay(cleaner, policy=_policy(), tenant_id=tenant.tenant_id) == 2
+            await cleaner.commit()
+
+
+async def test_retention_starts_before_declarations_even_with_a_one_row_limit(
+    retention_ctx: RetentionContext,
+) -> None:
+    tenant = retention_ctx.tenant
+    async with get_session_factory()() as session:
+        conversation = await _seed_conversation(session, tenant)
+        run = await _seed_run(session, tenant, conversation)
+        for key in ("one", "two"):
+            for kind, stream, data in (
+                ("ASSISTANT_TURN", "assistant.turn", {"tool_calls": [{"id": key, "name": "write"}]}),
+                ("TOOL_CALL", "tool.started", {"tool_call_id": key, "state": "STARTED", "name": "write"}),
+                ("TOOL_CALL", "tool.completed", {"tool_call_id": key, "state": "COMPLETED",
+                                                 "handler_entered": False, "outcome": {}}),
+            ):
+                await _append_event(session, tenant, conversation, run,
+                                    event_type=kind, stream_type=stream, payload=data)
+        await session.commit()
+        for _ in range(6):
+            assert await cleanup_stream_replay(
+                session, policy=_policy(), batch_size=1, tenant_id=tenant.tenant_id,
+            ) == 1
+            await session.commit()
+        assert await cleanup_stream_replay(session, policy=_policy(), tenant_id=tenant.tenant_id) == 0

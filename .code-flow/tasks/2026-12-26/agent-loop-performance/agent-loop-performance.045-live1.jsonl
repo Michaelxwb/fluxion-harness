@@ -1,0 +1,234 @@
+{"rep": 0, "scenario": "quick", "status": "ok", "first_ms": 10.847, "ms": 11.275}
+{"rep": 0, "scenario": "heartbeats", "status": "ok", "first_ms": 108.339, "ms": 108.868}
+{"rep": 0, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 1.05, "ms": 54.573}
+{"rep": 0, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 56.941}
+{"rep": 0, "scenario": "stream-wait-other", "status": "ok", "first_ms": 5.138, "ms": 5.143}
+{"rep": 0, "scenario": "stream-wait", "status": "ok", "first_ms": 19.384, "ms": 20.129}
+{"rep": 0, "scenario": "stream-busy-other", "status": "ok", "first_ms": 3.041, "ms": 3.045}
+{"rep": 0, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 41.993}
+{"rep": 0, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.209, "ms": 4.954}
+{"rep": 0, "scenario": "egress-wait", "status": "ok", "first_ms": 20.073, "ms": 20.077}
+{"rep": 0, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.576, "ms": 3.25}
+{"rep": 0, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 41.647}
+{"rep": 0, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 8, "mean_s": 0.0011329175, "p95_s": 0.01}
+{"rep": 0, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 1, "mean_s": 0.016458, "p95_s": 0.02}
+{"rep": 0, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 1, "mean_s": 0.0411239, "p95_s": 0.05}
+{"rep": 0, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 4, "mean_s": 0.000596835, "p95_s": 0.001}
+{"rep": 0, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 1, "mean_s": 0.0166529, "p95_s": 0.02}
+{"rep": 0, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 1, "mean_s": 0.0409896, "p95_s": 0.05}
+{"rep": 1, "scenario": "quick", "status": "ok", "first_ms": 2.238, "ms": 2.952}
+{"rep": 1, "scenario": "heartbeats", "status": "ok", "first_ms": 104.621, "ms": 105.715}
+{"rep": 1, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.215, "ms": 54.324}
+{"rep": 1, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 56.113}
+{"rep": 1, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.805, "ms": 4.809}
+{"rep": 1, "scenario": "stream-wait", "status": "ok", "first_ms": 19.138, "ms": 19.96}
+{"rep": 1, "scenario": "stream-busy-other", "status": "ok", "first_ms": 3.141, "ms": 3.145}
+{"rep": 1, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.438}
+{"rep": 1, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.468, "ms": 5.168}
+{"rep": 1, "scenario": "egress-wait", "status": "ok", "first_ms": 18.976, "ms": 18.982}
+{"rep": 1, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.625, "ms": 3.165}
+{"rep": 1, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.176}
+{"rep": 1, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 16, "mean_s": 0.000866475, "p95_s": 0.01}
+{"rep": 1, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 2, "mean_s": 0.01601625, "p95_s": 0.02}
+{"rep": 1, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 2, "mean_s": 0.04191665, "p95_s": 0.05}
+{"rep": 1, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 8, "mean_s": 0.00060940125, "p95_s": 0.001}
+{"rep": 1, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 2, "mean_s": 0.0160897, "p95_s": 0.02}
+{"rep": 1, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 2, "mean_s": 0.0418071, "p95_s": 0.05}
+{"rep": 2, "scenario": "quick", "status": "ok", "first_ms": 2.202, "ms": 3.001}
+{"rep": 2, "scenario": "heartbeats", "status": "ok", "first_ms": 109.313, "ms": 110.356}
+{"rep": 2, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.027, "ms": 54.137}
+{"rep": 2, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 54.567}
+{"rep": 2, "scenario": "stream-wait-other", "status": "ok", "first_ms": 5.221, "ms": 5.227}
+{"rep": 2, "scenario": "stream-wait", "status": "ok", "first_ms": 19.743, "ms": 20.48}
+{"rep": 2, "scenario": "stream-busy-other", "status": "ok", "first_ms": 2.907, "ms": 2.911}
+{"rep": 2, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.317}
+{"rep": 2, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.287, "ms": 5.104}
+{"rep": 2, "scenario": "egress-wait", "status": "ok", "first_ms": 20.135, "ms": 20.14}
+{"rep": 2, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.442, "ms": 3.183}
+{"rep": 2, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.229}
+{"rep": 2, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 24, "mean_s": 0.0007803708333333333, "p95_s": 0.001}
+{"rep": 2, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 3, "mean_s": 0.016245833333333334, "p95_s": 0.02}
+{"rep": 2, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 3, "mean_s": 0.042165, "p95_s": 0.05}
+{"rep": 2, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 12, "mean_s": 0.0006112708333333333, "p95_s": 0.001}
+{"rep": 2, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 3, "mean_s": 0.016285333333333332, "p95_s": 0.02}
+{"rep": 2, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 3, "mean_s": 0.04208733333333334, "p95_s": 0.05}
+{"rep": 3, "scenario": "quick", "status": "ok", "first_ms": 2.095, "ms": 2.839}
+{"rep": 3, "scenario": "heartbeats", "status": "ok", "first_ms": 105.678, "ms": 106.798}
+{"rep": 3, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.018, "ms": 53.757}
+{"rep": 3, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.799}
+{"rep": 3, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.581, "ms": 4.586}
+{"rep": 3, "scenario": "stream-wait", "status": "ok", "first_ms": 19.205, "ms": 20.045}
+{"rep": 3, "scenario": "stream-busy-other", "status": "ok", "first_ms": 3.003, "ms": 3.007}
+{"rep": 3, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.722}
+{"rep": 3, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.36, "ms": 5.432}
+{"rep": 3, "scenario": "egress-wait", "status": "ok", "first_ms": 18.652, "ms": 18.657}
+{"rep": 3, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.451, "ms": 3.333}
+{"rep": 3, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.336}
+{"rep": 3, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 32, "mean_s": 0.00073546875, "p95_s": 0.001}
+{"rep": 3, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 4, "mean_s": 0.016223425, "p95_s": 0.02}
+{"rep": 3, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 4, "mean_s": 0.0421085, "p95_s": 0.05}
+{"rep": 3, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 16, "mean_s": 0.000605958125, "p95_s": 0.001}
+{"rep": 3, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 4, "mean_s": 0.015984875, "p95_s": 0.02}
+{"rep": 3, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 4, "mean_s": 0.04223375, "p95_s": 0.05}
+{"rep": 4, "scenario": "quick", "status": "ok", "first_ms": 2.363, "ms": 3.327}
+{"rep": 4, "scenario": "heartbeats", "status": "ok", "first_ms": 107.942, "ms": 109.087}
+{"rep": 4, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.526, "ms": 55.86}
+{"rep": 4, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 54.393}
+{"rep": 4, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.522, "ms": 4.527}
+{"rep": 4, "scenario": "stream-wait", "status": "ok", "first_ms": 20.196, "ms": 21.029}
+{"rep": 4, "scenario": "stream-busy-other", "status": "ok", "first_ms": 3.017, "ms": 3.02}
+{"rep": 4, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.197}
+{"rep": 4, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.914, "ms": 5.627}
+{"rep": 4, "scenario": "egress-wait", "status": "ok", "first_ms": 19.193, "ms": 19.198}
+{"rep": 4, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.47, "ms": 3.199}
+{"rep": 4, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.217}
+{"rep": 4, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 40, "mean_s": 0.00071038, "p95_s": 0.001}
+{"rep": 4, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 5, "mean_s": 0.016361, "p95_s": 0.02}
+{"rep": 4, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 5, "mean_s": 0.0419876, "p95_s": 0.05}
+{"rep": 4, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 20, "mean_s": 0.0006082899999999999, "p95_s": 0.001}
+{"rep": 4, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 5, "mean_s": 0.0159283, "p95_s": 0.02}
+{"rep": 4, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 5, "mean_s": 0.0423168, "p95_s": 0.05}
+{"rep": 5, "scenario": "quick", "status": "ok", "first_ms": 2.151, "ms": 2.992}
+{"rep": 5, "scenario": "heartbeats", "status": "ok", "first_ms": 107.959, "ms": 109.03}
+{"rep": 5, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.122, "ms": 54.104}
+{"rep": 5, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.3}
+{"rep": 5, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.586, "ms": 4.59}
+{"rep": 5, "scenario": "stream-wait", "status": "ok", "first_ms": 19.887, "ms": 20.696}
+{"rep": 5, "scenario": "stream-busy-other", "status": "ok", "first_ms": 3.49, "ms": 3.495}
+{"rep": 5, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.723}
+{"rep": 5, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.186, "ms": 4.957}
+{"rep": 5, "scenario": "egress-wait", "status": "ok", "first_ms": 20.645, "ms": 20.651}
+{"rep": 5, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.565, "ms": 3.356}
+{"rep": 5, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.559}
+{"rep": 5, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 48, "mean_s": 0.00069274375, "p95_s": 0.001}
+{"rep": 5, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 6, "mean_s": 0.016447716666666667, "p95_s": 0.02}
+{"rep": 5, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 6, "mean_s": 0.04198333333333334, "p95_s": 0.05}
+{"rep": 5, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 24, "mean_s": 0.0006110083333333334, "p95_s": 0.001}
+{"rep": 5, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 6, "mean_s": 0.016083333333333335, "p95_s": 0.02}
+{"rep": 5, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 6, "mean_s": 0.04223916666666667, "p95_s": 0.05}
+{"rep": 6, "scenario": "quick", "status": "ok", "first_ms": 2.255, "ms": 3.113}
+{"rep": 6, "scenario": "heartbeats", "status": "ok", "first_ms": 103.076, "ms": 104.196}
+{"rep": 6, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.536, "ms": 54.049}
+{"rep": 6, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.939}
+{"rep": 6, "scenario": "stream-wait-other", "status": "ok", "first_ms": 8.053, "ms": 8.058}
+{"rep": 6, "scenario": "stream-wait", "status": "ok", "first_ms": 19.467, "ms": 20.166}
+{"rep": 6, "scenario": "stream-busy-other", "status": "ok", "first_ms": 2.733, "ms": 2.737}
+{"rep": 6, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.089}
+{"rep": 6, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.237, "ms": 5.052}
+{"rep": 6, "scenario": "egress-wait", "status": "ok", "first_ms": 20.124, "ms": 20.129}
+{"rep": 6, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.309, "ms": 2.992}
+{"rep": 6, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.25}
+{"rep": 6, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 56, "mean_s": 0.0006773160714285714, "p95_s": 0.001}
+{"rep": 6, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 7, "mean_s": 0.016444999999999998, "p95_s": 0.02}
+{"rep": 6, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 7, "mean_s": 0.04188571428571429, "p95_s": 0.05}
+{"rep": 6, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 28, "mean_s": 0.0006097642857142857, "p95_s": 0.001}
+{"rep": 6, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 7, "mean_s": 0.01617342857142857, "p95_s": 0.02}
+{"rep": 6, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 7, "mean_s": 0.04214557142857143, "p95_s": 0.05}
+{"rep": 7, "scenario": "quick", "status": "ok", "first_ms": 2.18, "ms": 3.039}
+{"rep": 7, "scenario": "heartbeats", "status": "ok", "first_ms": 108.958, "ms": 110.042}
+{"rep": 7, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.02, "ms": 54.342}
+{"rep": 7, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 54.739}
+{"rep": 7, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.468, "ms": 4.473}
+{"rep": 7, "scenario": "stream-wait", "status": "ok", "first_ms": 19.942, "ms": 20.842}
+{"rep": 7, "scenario": "stream-busy-other", "status": "ok", "first_ms": 2.923, "ms": 2.927}
+{"rep": 7, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.31}
+{"rep": 7, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.587, "ms": 5.36}
+{"rep": 7, "scenario": "egress-wait", "status": "ok", "first_ms": 20.497, "ms": 20.502}
+{"rep": 7, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.362, "ms": 3.159}
+{"rep": 7, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.684}
+{"rep": 7, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 64, "mean_s": 0.000668475, "p95_s": 0.001}
+{"rep": 7, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 8, "mean_s": 0.016459, "p95_s": 0.02}
+{"rep": 7, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 8, "mean_s": 0.04198, "p95_s": 0.05}
+{"rep": 7, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 32, "mean_s": 0.000609403125, "p95_s": 0.001}
+{"rep": 7, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 8, "mean_s": 0.01622975, "p95_s": 0.02}
+{"rep": 7, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 8, "mean_s": 0.04213425, "p95_s": 0.05}
+{"rep": 8, "scenario": "quick", "status": "ok", "first_ms": 2.227, "ms": 3.016}
+{"rep": 8, "scenario": "heartbeats", "status": "ok", "first_ms": 107.024, "ms": 107.967}
+{"rep": 8, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 1.915, "ms": 54.517}
+{"rep": 8, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.238}
+{"rep": 8, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.649, "ms": 4.654}
+{"rep": 8, "scenario": "stream-wait", "status": "ok", "first_ms": 19.547, "ms": 20.345}
+{"rep": 8, "scenario": "stream-busy-other", "status": "ok", "first_ms": 3.495, "ms": 3.5}
+{"rep": 8, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.733}
+{"rep": 8, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.134, "ms": 4.993}
+{"rep": 8, "scenario": "egress-wait", "status": "ok", "first_ms": 18.258, "ms": 18.263}
+{"rep": 8, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.541, "ms": 3.303}
+{"rep": 8, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.248}
+{"rep": 8, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 72, "mean_s": 0.0006604777777777778, "p95_s": 0.001}
+{"rep": 8, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 9, "mean_s": 0.016423777777777777, "p95_s": 0.02}
+{"rep": 8, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 9, "mean_s": 0.04207455555555555, "p95_s": 0.05}
+{"rep": 8, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 36, "mean_s": 0.0006173472222222223, "p95_s": 0.001}
+{"rep": 8, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 9, "mean_s": 0.01609222222222222, "p95_s": 0.02}
+{"rep": 8, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 9, "mean_s": 0.042191, "p95_s": 0.05}
+{"rep": 9, "scenario": "quick", "status": "ok", "first_ms": 2.492, "ms": 3.673}
+{"rep": 9, "scenario": "heartbeats", "status": "ok", "first_ms": 104.125, "ms": 105.158}
+{"rep": 9, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 1.991, "ms": 55.05}
+{"rep": 9, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.686}
+{"rep": 9, "scenario": "stream-wait-other", "status": "ok", "first_ms": 5.138, "ms": 5.143}
+{"rep": 9, "scenario": "stream-wait", "status": "ok", "first_ms": 18.183, "ms": 18.927}
+{"rep": 9, "scenario": "stream-busy-other", "status": "ok", "first_ms": 2.808, "ms": 2.813}
+{"rep": 9, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.27}
+{"rep": 9, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.052, "ms": 4.769}
+{"rep": 9, "scenario": "egress-wait", "status": "ok", "first_ms": 20.045, "ms": 20.049}
+{"rep": 9, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.375, "ms": 3.089}
+{"rep": 9, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.977}
+{"rep": 9, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 80, "mean_s": 0.00065878375, "p95_s": 0.001}
+{"rep": 9, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 10, "mean_s": 0.016307099999999998, "p95_s": 0.02}
+{"rep": 9, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 10, "mean_s": 0.0421259, "p95_s": 0.05}
+{"rep": 9, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 40, "mean_s": 0.0006142624999999999, "p95_s": 0.001}
+{"rep": 9, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 10, "mean_s": 0.0161458, "p95_s": 0.02}
+{"rep": 9, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 10, "mean_s": 0.0422108, "p95_s": 0.05}
+{"rep": 10, "scenario": "quick", "status": "ok", "first_ms": 2.118, "ms": 2.944}
+{"rep": 10, "scenario": "heartbeats", "status": "ok", "first_ms": 102.942, "ms": 104.179}
+{"rep": 10, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 2.603, "ms": 55.116}
+{"rep": 10, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.988}
+{"rep": 10, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.4, "ms": 4.405}
+{"rep": 10, "scenario": "stream-wait", "status": "ok", "first_ms": 19.595, "ms": 20.292}
+{"rep": 10, "scenario": "stream-busy-other", "status": "ok", "first_ms": 2.885, "ms": 2.89}
+{"rep": 10, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.044}
+{"rep": 10, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.591, "ms": 5.328}
+{"rep": 10, "scenario": "egress-wait", "status": "ok", "first_ms": 18.347, "ms": 18.352}
+{"rep": 10, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.456, "ms": 3.174}
+{"rep": 10, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 41.4}
+{"rep": 10, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 88, "mean_s": 0.0006549829545454545, "p95_s": 0.001}
+{"rep": 10, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 11, "mean_s": 0.016341181818181817, "p95_s": 0.02}
+{"rep": 10, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 11, "mean_s": 0.04214963636363636, "p95_s": 0.05}
+{"rep": 10, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 44, "mean_s": 0.0006127636363636364, "p95_s": 0.001}
+{"rep": 10, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 11, "mean_s": 0.016033, "p95_s": 0.02}
+{"rep": 10, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 11, "mean_s": 0.04207272727272727, "p95_s": 0.05}
+{"rep": 11, "scenario": "quick", "status": "ok", "first_ms": 2.306, "ms": 3.128}
+{"rep": 11, "scenario": "heartbeats", "status": "ok", "first_ms": 104.296, "ms": 105.34}
+{"rep": 11, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 1.933, "ms": 55.148}
+{"rep": 11, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 55.492}
+{"rep": 11, "scenario": "stream-wait-other", "status": "ok", "first_ms": 4.461, "ms": 4.466}
+{"rep": 11, "scenario": "stream-wait", "status": "ok", "first_ms": 19.834, "ms": 20.698}
+{"rep": 11, "scenario": "stream-busy-other", "status": "ok", "first_ms": 2.984, "ms": 2.989}
+{"rep": 11, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.658}
+{"rep": 11, "scenario": "egress-wait-other", "status": "ok", "first_ms": 4.787, "ms": 5.745}
+{"rep": 11, "scenario": "egress-wait", "status": "ok", "first_ms": 18.754, "ms": 18.76}
+{"rep": 11, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.882, "ms": 3.811}
+{"rep": 11, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 43.296}
+{"rep": 11, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 96, "mean_s": 0.0006522614583333333, "p95_s": 0.001}
+{"rep": 11, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 12, "mean_s": 0.0163335, "p95_s": 0.02}
+{"rep": 11, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 12, "mean_s": 0.04213608333333333, "p95_s": 0.05}
+{"rep": 11, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 48, "mean_s": 0.0006134374999999999, "p95_s": 0.001}
+{"rep": 11, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 12, "mean_s": 0.015926, "p95_s": 0.02}
+{"rep": 11, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 12, "mean_s": 0.042109, "p95_s": 0.05}
+{"rep": 12, "scenario": "quick", "status": "ok", "first_ms": 2.157, "ms": 3.031}
+{"rep": 12, "scenario": "heartbeats", "status": "ok", "first_ms": 109.264, "ms": 110.243}
+{"rep": 12, "scenario": "interrupted", "status": "ReadTimeout", "first_ms": 1.917, "ms": 53.789}
+{"rep": 12, "scenario": "slow-header", "status": "ReadTimeout", "first_ms": null, "ms": 54.863}
+{"rep": 12, "scenario": "stream-wait-other", "status": "ok", "first_ms": 5.36, "ms": 5.366}
+{"rep": 12, "scenario": "stream-wait", "status": "ok", "first_ms": 23.279, "ms": 25.025}
+{"rep": 12, "scenario": "stream-busy-other", "status": "ok", "first_ms": 5.928, "ms": 5.938}
+{"rep": 12, "scenario": "stream-busy", "status": "PoolTimeout", "first_ms": null, "ms": 44.733}
+{"rep": 12, "scenario": "egress-wait-other", "status": "ok", "first_ms": 5.438, "ms": 6.716}
+{"rep": 12, "scenario": "egress-wait", "status": "ok", "first_ms": 20.553, "ms": 20.56}
+{"rep": 12, "scenario": "egress-busy-other", "status": "ok", "first_ms": 2.744, "ms": 3.693}
+{"rep": 12, "scenario": "egress-busy", "status": "PoolTimeout", "first_ms": null, "ms": 42.258}
+{"rep": 12, "pool": "stream", "active": 0, "peak": 1, "status": "immediate", "count": 104, "mean_s": 0.0006554903846153846, "p95_s": 0.001}
+{"rep": 12, "pool": "stream", "active": 0, "peak": 1, "status": "waited", "count": 13, "mean_s": 0.01636223076923077, "p95_s": 0.02}
+{"rep": 12, "pool": "stream", "active": 0, "peak": 1, "status": "timeout", "count": 13, "mean_s": 0.04221153846153846, "p95_s": 0.05}
+{"rep": 12, "pool": "egress", "active": 0, "peak": 1, "status": "immediate", "count": 52, "mean_s": 0.0006291423076923077, "p95_s": 0.001}
+{"rep": 12, "pool": "egress", "active": 0, "peak": 1, "status": "waited", "count": 13, "mean_s": 0.015912692307692308, "p95_s": 0.02}
+{"rep": 12, "pool": "egress", "active": 0, "peak": 1, "status": "timeout", "count": 13, "mean_s": 0.04204361538461539, "p95_s": 0.05}

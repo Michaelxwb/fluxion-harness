@@ -1815,7 +1815,7 @@ def test_selection_loading_with_messages_is_shown_near_the_composer() -> None:
     assert "chat-message-loading-inline" in page
     assert "chat.workspace.loadingSelection" in page
     assert "loading={props.loading && !hasMessages}" in page
-    assert "loading={selectionLoading && hasMessages}" in page
+    assert "loading={loading && state.messages.history.items.length > 0}" in page
     zh = json.loads((LOCALES / "zh-CN.json").read_text(encoding="utf-8"))
     en = json.loads((LOCALES / "en-US.json").read_text(encoding="utf-8"))
     assert zh["chat.workspace.loadingSelection"] == "正在加载会话…"

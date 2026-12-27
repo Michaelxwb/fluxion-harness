@@ -13,8 +13,8 @@
   之前），半成品与临时文件立即清理。
 - **登记转 Owner**：字节写好后才经受信端口（`POST /internal/webchat/uploads`，TASK-058）登记
   权威元信息；响应只回 `upload_id` 与元信息（不伪造 artifact_id、不回存储键），网关不持库。
-- **失败即清理**：任一失败路径（坏形状/超限/登记被拒）都删除已写字节——没有登记行引用的暂存
-  字节是孤儿；而登记行缺失时读取侧本就按 `UPLOAD_EXPIRED` 处理（"重新上传"是既有语义）。
+- **发布与登记**：只有明确拒绝才回收本次发布。回执未知时保留两个硬链接，交给 Runtime
+  在登记锁和宽限期保护下核查。
 - **请求形状**：一次请求只登记**一个** `file` 部件（响应契约是单个 `WebchatUpload`，前端按文件
   逐个上传）；单请求文件部件数仍受 `upload_max_per_message` 上界约束。文件名只作元信息，
   绝不参与路径拼接。
@@ -22,18 +22,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
+from muad_artifact_store.immutable import STREAM_CHUNK_BYTES
+from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX, UploadPublication
 from muad_contracts import ALLOWED_ATTACHMENT_MEDIA_TYPES
 from muad_contracts.channel import AttachmentKind
 from muad_contracts.webchat import WebchatUpload, WebchatUploadRegistration
@@ -51,8 +56,11 @@ logger = get_logger(__name__)
 
 #: 上传部件的字段名（前端 `WEBCHAT_UPLOAD_FIELD` 同源）：请求里只有这一个文件部件。
 UPLOAD_FIELD_NAME = "file"
-#: 暂存键前缀：`webchat/staging/<uuid>`，只由系统生成（用户文件名只作元信息）。
-STAGING_KEY_PREFIX = "webchat/staging"
+#: 只接纳 Owner 在插入前明确返回的拒绝。冲突、传输失败和回执损坏都不能证明未登记。
+_REGISTRATION_REFUSED = frozenset({
+    ErrorCode.FORBIDDEN, ErrorCode.COMMON_NOT_FOUND, ErrorCode.COMMON_VALIDATION_ERROR,
+    ErrorCode.ATTACHMENT_TOO_LARGE,
+})
 #: 部件头块与传输前言的有界上限（缓冲上界 = 单个入站块 + 分隔符长度）。
 MAX_HEADER_BYTES = 8 * 1024
 #: boundary 长度上限（RFC 7578 的 boundary ≤ 70；这里给应用一个明确边界）。
@@ -136,30 +144,31 @@ class WebchatUploadService:
         )
         limits = await self._limits()
         reader = _MultipartReader(stream, _boundary_of(content_type))
+        user_id = identity.principal.platform_user_id
         sink = _StagingSink(
-            store=self._store, staging_key=_staging_key(), max_bytes=limits.max_bytes
+            store=self._store, staging_key=_staging_key(), max_bytes=limits.max_bytes,
+            tenant_id=self._tenant_id, user_id=user_id, entry_id=ref.entry_id,
         )
         try:
             staged = await _stage_single_part(reader, sink, limits)
-            sink.publish()
-            data = await self._runtime.register_upload(
-                WebchatUploadRegistration(
-                    user_id=identity.principal.platform_user_id,
-                    agent_id=ref.agent_id,
-                    entry_id=ref.entry_id,
-                    storage_key=staged.staging_key,
-                    kind=staged.kind,
-                    media_type=staged.media_type,
-                    checksum=staged.checksum,
-                    filename=staged.filename,
-                    size=staged.size,
-                ),
-                tenant_id=self._tenant_id,
+            registration = WebchatUploadRegistration(
+                user_id=user_id, agent_id=ref.agent_id, entry_id=ref.entry_id,
+                storage_key=staged.staging_key, kind=staged.kind, media_type=staged.media_type,
+                checksum=staged.checksum, filename=staged.filename, size=staged.size,
             )
-            return _upload_view(data)
+            await sink.publish()
         except BaseException:
-            sink.discard()
+            await sink.discard()
             raise
+        try:
+            data = await self._runtime.register_upload(registration, tenant_id=self._tenant_id)
+        except AppError as exc:
+            if exc.code in _REGISTRATION_REFUSED:
+                await sink.discard()
+            raise
+        view = _upload_view(data, staged)
+        await sink.confirm()
+        return view
 
     async def _limits(self) -> WebchatUploadLimits:
         """动态限额唯一来源：平台设置快照 + 启动硬预算上界（设置源损坏即显式失败）。"""
@@ -201,8 +210,7 @@ async def _stage_single_part(
                 # 响应契约是单个 WebchatUpload：一次请求只登记一个上传。
                 raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
             media_type = _allowed_media_type(headers.get("content-type"))
-            sink.open()
-            finished = await reader.stream_part_body(sink.write)
+            finished = await reader.stream_part_body(sink)
             if sink.size == 0:
                 # 空文件在登记端口也是非法元信息：在这里就拒，不花一次登记往返。
                 raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
@@ -215,7 +223,7 @@ async def _stage_single_part(
                 checksum=sink.checksum,
             )
         else:
-            finished = await reader.stream_part_body(_discard_chunk)
+            finished = await reader.stream_part_body()
         if finished:
             break
     if staged is None:
@@ -223,19 +231,44 @@ async def _stage_single_part(
     return staged
 
 
-class _StagingSink:
-    """暂存字节的有界流式写入：临时文件 → 原子发布；失败路径统一 `discard`（不留半成品）。"""
+async def _volume_io(operation: Callable[[], None]) -> None:
+    """同一文件只允许一个在途操作。调用被取消也要等同步 IO 停下，才能释放文件。"""
+    task = asyncio.get_running_loop().run_in_executor(None, operation)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        result = asyncio.gather(task, return_exceptions=True)
+        while not result.done():
+            try:
+                await asyncio.shield(result)
+            except asyncio.CancelledError:
+                continue
+        if isinstance(result.result()[0], BaseException):
+            logger.warning("webchat_upload_cancelled_io_failed")
+        raise
+    except FileExistsError as exc:
+        raise AppError(ErrorCode.COMMON_CONFLICT) from exc
+    except (OSError, ValueError) as exc:
+        logger.warning("webchat_upload_io_failed errno=%s", getattr(exc, "errno", None))
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
 
-    def __init__(self, *, store: NfsArtifactStore, staging_key: str, max_bytes: int) -> None:
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
+
+class _StagingSink:
+    """为当前文件合并小片段，满一个块再顺序写入，写全并成功关闭后才能发布。"""
+
+    def __init__(
+        self, *, store: NfsArtifactStore, staging_key: str, max_bytes: int,
+        tenant_id: str, user_id: uuid.UUID, entry_id: uuid.UUID,
+    ) -> None:
         self.staging_key = staging_key
-        self._target = store.resolve(staging_key)
-        self._tmp = self._target.with_name(f".tmp-{os.getpid()}-{uuid.uuid4().hex}")
+        self._publication = UploadPublication(store, tenant_id, staging_key)
+        self._user_id, self._entry_id = user_id, entry_id
         self._max_bytes = max_bytes
         self._digest = hashlib.sha256()
         self._size = 0
         self._handle: BinaryIO | None = None
+        self._tmp: Path | None = None
+        self._owned: os.stat_result | None = None
         self._published = False
 
     @property
@@ -246,61 +279,77 @@ class _StagingSink:
     def checksum(self) -> str:
         return f"sha256:{self._digest.hexdigest()}"
 
-    def open(self) -> None:
-        if self._handle is not None:
-            return
-        self._target.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = self._tmp.open("wb")
-
-    def write(self, chunk: bytes) -> None:
-        """写入一块：**先判上限**（超限立即抛错，字节不越过上限），再累计摘要。"""
-        self._size += len(chunk)
-        if self._size > self._max_bytes:
+    def check_size(self, available: int) -> None:
+        if self._size + available > self._max_bytes:
             raise AppError(
                 ErrorCode.ATTACHMENT_TOO_LARGE, message_args={"limit": self._max_bytes}
             )
-        handle = self._handle
-        if handle is None:
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+
+    async def write(self, chunk: memoryview, *, final: bool) -> None:
+        await _volume_io(partial(self._write_block, chunk, final))
+
+    def _write_block(self, chunk: memoryview, final: bool) -> None:
+        if self._handle is None:
+            self._publication.create_directory()
+            self._tmp = self._publication.directory / ".writing"
+            self._handle = self._tmp.open("xb")
+            self._owned = os.fstat(self._handle.fileno())
+        if self._handle.write(chunk) != len(chunk):
+            raise OSError(errno.EIO, "short webchat upload write")
         self._digest.update(chunk)
-        handle.write(chunk)
+        self._size += len(chunk)
+        if final:
+            self._close()
 
-    def publish(self) -> None:
-        """临时文件 → 暂存键的原子发布（`os.link`：目标已存在即冲突，绝不覆盖）。"""
+    def _close(self) -> None:
         handle, self._handle = self._handle, None
-        self._close(handle)
-        try:
-            os.link(self._tmp, self._target)
-        except FileExistsError as exc:
-            raise AppError(ErrorCode.COMMON_CONFLICT) from exc
-        except OSError as exc:
-            logger.warning("webchat_upload_publish_failed error_type=%s", type(exc).__name__)
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        if handle is None or self._tmp is None:
+            raise ValueError("missing upload bytes")
+        handle.close()
+
+    def _link(self) -> None:
+        if self._tmp is None or self._owned is None:
+            raise ValueError("missing upload marker")
+        current = self._tmp.lstat()
+        if current.st_size != self.size or not os.path.samestat(self._owned, current):
+            raise ValueError("webchat upload changed before publication")
+        marker = self._publication.marker(self._user_id, self._entry_id, self.checksum)
+        self._tmp = self._tmp.rename(marker)
+        os.link(marker, self._publication.target, follow_symlinks=False)
         self._published = True
-        self._remove(self._tmp)
 
-    def discard(self) -> None:
-        """失败路径的统一清理：临时文件与（已发布的）暂存字节都不留。"""
+    async def publish(self) -> None:
+        if self._handle is not None:
+            await _volume_io(self._close)
+        await _volume_io(self._link)
+
+    async def confirm(self) -> None:
+        await _volume_io(lambda: self._cleanup(remove_target=False))
+
+    async def discard(self) -> None:
+        if self._tmp is not None:
+            await _volume_io(lambda: self._cleanup(remove_target=True))
+
+    def _cleanup(self, *, remove_target: bool) -> None:
         handle, self._handle = self._handle, None
-        self._close(handle)
-        self._remove(self._tmp)
-        if self._published:
-            self._remove(self._target)
-
-    @staticmethod
-    def _close(handle: BinaryIO | None) -> None:
-        if handle is None:
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError as exc:
+                logger.warning("webchat_upload_close_failed errno=%s", exc.errno)
+        marker = self._tmp
+        if marker is None:
             return
         try:
-            handle.close()
-        except OSError as exc:
-            logger.warning("webchat_upload_close_failed error_type=%s", type(exc).__name__)
-
-    @staticmethod
-    def _remove(path: Path) -> None:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
+            if self._owned is not None:
+                if not os.path.samestat(self._owned, marker.lstat()):
+                    raise ValueError("webchat upload marker replaced")
+                if remove_target and self._published:
+                    self._publication.linked_stat(marker)
+                    self._publication.target.unlink()
+                marker.unlink()
+            marker.parent.rmdir()
+        except (OSError, ValueError) as exc:
             logger.warning("webchat_upload_cleanup_failed error_type=%s", type(exc).__name__)
 
 
@@ -337,23 +386,30 @@ class _MultipartReader:
         del self._buffer[: index + 4]
         return _parse_header_block(block)
 
-    async def stream_part_body(self, sink: Callable[[bytes], None]) -> bool:
-        """把部件体按块交给 `sink`，直到下一个分隔行；返回是否已到闭合分隔行（`--`）。"""
+    async def stream_part_body(self, sink: _StagingSink | None = None) -> bool:
+        """复用解析缓冲聚合写入块，不重复扫描已确认的正文，保留可能跨块的分隔符。"""
         hold = len(self._delimiter) - 1
+        scanned = 0
         while True:
-            index = self._buffer.find(self._delimiter)
+            index = self._buffer.find(self._delimiter, scanned)
+            available = index if index >= 0 else max(0, len(self._buffer) - hold)
+            flush = available
+            if sink is not None:
+                sink.check_size(available)
+                if index < 0:
+                    flush -= flush % STREAM_CHUNK_BYTES
+                for start in range(0, flush, STREAM_CHUNK_BYTES):
+                    end = min(flush, start + STREAM_CHUNK_BYTES)
+                    with memoryview(self._buffer)[start:end] as block:
+                        await sink.write(block, final=end == index)
             if index >= 0:
-                if index:
-                    sink(bytes(self._buffer[:index]))
                 del self._buffer[: index + len(self._delimiter)]
                 return await self._after_boundary()
-            if self._eof:
-                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-            flush = len(self._buffer) - hold
-            if flush > 0:
-                sink(bytes(self._buffer[:flush]))
+            if flush:
                 del self._buffer[:flush]
-            await self._pull()
+            scanned = available - flush
+            if not await self._pull():
+                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
 
     async def _after_boundary(self) -> bool:
         """分隔行之后：`--` = 已到闭合分隔符，CRLF = 还有下一个部件。"""
@@ -490,19 +546,22 @@ def _safe_filename(value: str | None) -> str | None:
     return name
 
 
-def _discard_chunk(_chunk: bytes) -> None:
-    """跳过非文件部件的体（仍按块读走：内存有界，不把请求体整包留在缓冲里）。"""
-
-
 def _staging_key() -> str:
     """暂存键只由系统生成：用户文件名只作元信息，绝不参与路径拼接。"""
     return f"{STAGING_KEY_PREFIX}/{uuid.uuid4().hex}"
 
 
-def _upload_view(data: dict[str, Any]) -> WebchatUpload:
+def _upload_view(data: dict[str, Any], staged: _StagedPart) -> WebchatUpload:
     """Owner 登记回执 → 公开契约；字段不符显式失败（不回显内部内容）。"""
     try:
-        return WebchatUpload.model_validate(data)
+        view = WebchatUpload.model_validate(data)
     except ValidationError as exc:
         logger.warning("webchat_upload_registration_shape_invalid")
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+
+    if (view.size, view.checksum, view.media_type, view.kind, view.filename) != (
+        staged.size, staged.checksum, staged.media_type, staged.kind, staged.filename
+    ):
+        logger.warning("webchat_upload_registration_mismatch")
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    return view

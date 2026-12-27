@@ -9,7 +9,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint
-from muad_agent_worker.application.agentic.checkpoints import ExecutionIdentity, TaskCheckpointStore
+from muad_agent_worker.application.agentic.checkpoints import TaskCheckpointStore
+from muad_agent_worker.application.execution_lease import ExecutionIdentity
 from muad_agent_worker.infrastructure import db as worker_db
 from muad_agent_worker.infrastructure.models.task import TaskExecution, TaskExecutionCheckpoint
 from muad_agent_worker.worker.service import WorkerLoop
@@ -226,7 +227,7 @@ async def test_worker_heartbeat_batcher_batches_hint_mget_and_renewals(
         assert [item.owned for item in results] == [True, True, True]
     finally:
         for task in tasks:
-            batcher.unregister(task.id)
+            batcher.unregister(task.id, task.lease_epoch)
         await batcher.aclose()
 
 
@@ -323,7 +324,7 @@ async def test_worker_heartbeat_hint_timeout_does_not_block_renewals(
         )
         assert renewal.owned is True
     finally:
-        batcher.unregister(task.id)
+        batcher.unregister(task.id, task.lease_epoch)
         await batcher.aclose()
 
 
@@ -650,8 +651,8 @@ async def test_worker_renew_round_delivers_healthy_result_before_outer_deadline(
             if not task.done():
                 task.cancel()
         await _asyncio.gather(slow_task, healthy_task, return_exceptions=True)
-        batcher.unregister(slow_id)
-        batcher.unregister(healthy_id)
+        batcher.unregister(slow_id, 1)
+        batcher.unregister(healthy_id, 1)
         await batcher.aclose()
 
 
@@ -698,5 +699,5 @@ async def test_worker_cancel_probe_cadence_uses_probe_start_time_with_redis_dela
         assert max(intervals) < 0.17, intervals
         assert sum(intervals) / len(intervals) < 0.15, intervals
     finally:
-        batcher.unregister(task_id)
+        batcher.unregister(task_id, 1)
         await batcher.aclose()

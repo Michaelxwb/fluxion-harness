@@ -267,6 +267,7 @@ export function Route() {
 """
 
 LOGIC_ENTRY = """export * from '{chat_page}';
+export {{ createConversationState }} from '{conversation_state}';
 export * from '{auth_state}';
 export * from '{config}';
 export * from '{service}';
@@ -401,10 +402,7 @@ const snapshotOf = (snapshot) => ({
   entryOutcome: snapshot.entryOutcome,
   entryErrorCode: snapshot.entryErrorCode,
   entryId: snapshot.entry === null ? null : snapshot.entry.entry_id,
-  conversationPhase: snapshot.conversationPhase,
-  conversationOutcome: snapshot.conversationOutcome,
-  conversationId: snapshot.conversationId,
-  conversationTitle: snapshot.conversation === null ? null : snapshot.conversation.title,
+  conversationId: snapshot.appliedSelection?.conversationId ?? null,
   appliedEntry: snapshot.appliedSelection === null ? null : snapshot.appliedSelection.entryId
 });
 const requestLog = () => requests.map((entry) => entry.method + ' ' + entry.url);
@@ -459,8 +457,6 @@ const obs = {};
   script = [
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话'), delayMs: 120 },
-    { status: 200, data: conversationDetail(CONVERSATION_2, ENTRY_A, '乙会话') }
   ];
   requests.length = 0;
   const slow = bootstrap.resolve(selectionOf(ENTRY_A, CONVERSATION_1));
@@ -531,8 +527,7 @@ const obs = {};
   const bootstrap = createChatPageBootstrap({ client, identity: auth });
 
   script = [
-    { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话') }
+    { status: 200, data: entryPage([ENTRY_ITEM_A]) }
   ];
   const selection = selectionOf(ENTRY_A, CONVERSATION_1);
   requests.length = 0;
@@ -551,8 +546,7 @@ const obs = {};
   await bootstrap.retry();
   const failed = snapshotOf(bootstrap.snapshot());
   script = [
-    { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话') }
+    { status: 200, data: entryPage([ENTRY_ITEM_A]) }
   ];
   await bootstrap.retry();
   obs.retry = {
@@ -566,6 +560,19 @@ const obs = {};
       selection
     })
   };
+  requests.length=0;
+  const next=selectionOf(ENTRY_A,CONVERSATION_2);
+  let cleared=0;
+  const conversations={
+    snapshot:{selection:{conversationId:CONVERSATION_2}},
+    select:async id=>{if(id===null)cleared++}
+  };
+  await mod.resolveWorkspaceRoute(bootstrap,next,conversations);
+  const local=bootstrap.snapshot().appliedSelection.conversationId;
+  const onSwitch=requests.length;
+  script=[{status:200,data:entryPage([ENTRY_ITEM_B])}];
+  await mod.resolveWorkspaceRoute(bootstrap,selectionOf(ENTRY_B,CONVERSATION_2),conversations);
+  obs.workspaceRoute={local,onSwitch,changedEntry:requests.length,cleared};
   auth.dispose();
 }
 
@@ -577,11 +584,6 @@ const obs = {};
     entryErrorCode: null,
     entries: [ENTRY_ITEM_A],
     entry: ENTRY_ITEM_A,
-    conversationPhase: 'ready',
-    conversationOutcome: 'new',
-    conversationErrorCode: null,
-    conversationId: null,
-    conversation: null,
     appliedSelection: null,
     ...patch
   });
@@ -616,13 +618,9 @@ const obs = {};
       emptyEntries: viewOf({ entryOutcome: 'empty', entry: null, entries: [] }),
       required: viewOf({ entryOutcome: 'required', entry: null }),
       unauthorized: viewOf({ entryOutcome: 'unauthorized', entry: null }),
-      conversationFailed: viewOf({ conversationPhase: 'failed', conversationOutcome: 'unavailable' }),
+      conversationFailed: viewOf({ appliedSelection:parseChatRoute(ENTRY_A,'?conversation=bad') }),
       newConversation: viewOf({}),
-      restored: viewOf({
-        conversationOutcome: 'restored',
-        conversationId: CONVERSATION_1,
-        conversation: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话')
-      }),
+      restored: viewOf({appliedSelection:selectionOf(ENTRY_A,CONVERSATION_1)}),
       unauthenticated: chatPageView({
         auth: { state: 'anonymous', errorCode: null },
         config: { loadState: 'ready', errorCode: null },
@@ -644,6 +642,78 @@ const obs = {};
   };
 }
 
+// 实际选择控制器先公布 ID，再加载详情和首屏历史。沿用页面的自动标读判断。
+{
+  let releaseDetail, releaseHistory;
+  const detail=new Promise(r=>{releaseDetail=r});
+  const history=new Promise(r=>{releaseHistory=r});
+  const state=mod.createConversationState({
+    client:{
+      listConversations:async()=>entryPage([]),
+      getConversation:id=>id===CONVERSATION_1 ? detail : Promise.reject(errorFor({}, {status:403})),
+      history:async()=>history
+    },limits:{limits:()=>({history_page_size:20})},maxScopedConversations:4
+  });
+  const shown=(visible=true,run=null)=>{
+    const {selection,history}=state.snapshot();
+    return mod.readableConversationId(visible,selection,history,run);
+  };
+  await state.open(ENTRY_A);
+  const waiting=state.select(CONVERSATION_1);
+  const slowDetail=shown();
+  releaseDetail(conversationDetail(CONVERSATION_1,ENTRY_A,'甲'));
+  await new Promise(resolve=>setImmediate(resolve));
+  const slowHistory=shown();
+  const previous=state.viewSignal();
+  await state.select(CONVERSATION_2);
+  releaseHistory({...entryPage([{event_id:'m',run_id:'seen',seq:1,role:'ASSISTANT'}]),through_seq:1});
+  await waiting;
+  const denied=shown();
+  await state.select(CONVERSATION_1);
+  const current={runId:'new',conversationId:CONVERSATION_1,completedMessages:[]};
+  obs.readable={slowDetail,slowHistory,denied,oldAborted:previous.aborted,
+    visible:shown(),task:shown(false),beforeReply:shown(true,current),
+    completed:shown(true,{...current,completedMessages:[{run_id:'new'}]})};
+  state.dispose();
+}
+
+// 切换时旧请求无论停在哪一段都不能继续或覆盖新选择。
+obs.delays=[];
+for (const phase of ['open','detail','history']) {
+  for (const boundary of ['identity','entry','selection']) {
+    const log=[];
+    let release, entered;
+    const gate=new Promise(r=>{release=r});
+    const started=new Promise(r=>{entered=r});
+    const wait=async key=>{
+      log.push(key);
+      if(key===phase) { entered(); await gate; }
+    };
+    const state=mod.createConversationState({
+      client:{
+        listConversations:async e=>{if(e===ENTRY_A) await wait('open');return entryPage([])},
+        getConversation:async id=>{
+          if(id===CONVERSATION_1) await wait('detail');
+          return conversationDetail(id,ENTRY_A,'private');
+        },
+        history:async id=>{
+          if(id===CONVERSATION_1) await wait('history');
+          return {...entryPage([]),through_seq:1};
+        }
+      }, limits:{limits:()=>({history_page_size:20})}, maxScopedConversations:4
+    });
+    const snap={entryPhase:'ready',entry:ENTRY_ITEM_A,appliedSelection:selectionOf(ENTRY_A,CONVERSATION_1)};
+    const pending=mod.openWorkspaceSelection({snapshot:()=>snap},snap,state);
+    await started;
+    if(boundary==='identity') state.reset();
+    if(boundary==='entry') await state.open(ENTRY_B);
+    if(boundary==='selection') await state.select(CONVERSATION_2);
+    const before=state.snapshot();
+    release();await pending;
+    obs.delays.push({phase,boundary,log,unchanged:state.snapshot()===before});
+    state.dispose();
+  }
+}
 console.log(JSON.stringify(obs));
 """
 
@@ -1306,6 +1376,7 @@ def wiring_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     entry.write_text(
         LOGIC_ENTRY.format(
             chat_page=CHAT_PAGE_TSX,
+            conversation_state=CHAT_PAGE_TSX.parent / "conversationState.ts",
             auth_state=AUTH_STATE_TS,
             config=CLIENT_CONFIG_TS,
             service=SERVICE_TS,
@@ -1554,32 +1625,10 @@ def test_b102_request_sequence_and_abort_signal_fence_late_responses(
     assert late_conversation["afterFast"]["conversationId"] == CONVERSATION_2, (
         "新会话必须先落地"
     )
-    assert late_conversation["afterFast"]["conversationTitle"] == "乙会话"
-    assert late_conversation["afterSlow"] == late_conversation["afterFast"], (
-        "旧会话核属的迟到响应不得覆盖新会话（请求序号围栏覆盖入口与会话两级）"
-    )
+    assert late_conversation["afterSlow"] == late_conversation["afterFast"]
     assert late_conversation["requests"] == [
-        {
-            "request": "GET /webchat/entries",
-            "hasSignal": True,
-            "aborted": False,
-        },
-        {
-            "request": "GET /webchat/entries",
-            "hasSignal": True,
-            "aborted": False,
-        },
-        {
-            "request": f"GET /webchat/conversations/{CONVERSATION_1}",
-            "hasSignal": True,
-            "aborted": False,
-        },
-        {
-            "request": f"GET /webchat/conversations/{CONVERSATION_2}",
-            "hasSignal": True,
-            "aborted": False,
-        },
-    ], "入口与会话两级读请求都必须挂在同一身份信号上（响应未中止时才靠请求序号围栏）"
+        {"request": "GET /webchat/entries", "hasSignal": True, "aborted": False}
+    ] * 2, "入口控制器只解析路由，详情归会话控制器"
 
     boundary = wiring_logic["identityBoundary"]
     assert boundary["afterBoundary"]["entryPhase"] == "idle", "身份边界必须立即清空解析状态"
@@ -1601,10 +1650,7 @@ def test_b102_request_sequence_and_abort_signal_fence_late_responses(
 
     single = wiring_logic["singleFlight"]
     assert single["samePromise"] is True, "同一选择在飞必须合并为一次请求"
-    assert single["requests"] == [
-        "GET /webchat/entries",
-        f"GET /webchat/conversations/{CONVERSATION_1}",
-    ], "同选择只发一次入口/会话读请求"
+    assert single["requests"] == ["GET /webchat/entries"]
     assert single["state"]["conversationId"] == CONVERSATION_1
 
     retry = wiring_logic["retry"]
@@ -1615,7 +1661,6 @@ def test_b102_request_sequence_and_abort_signal_fence_late_responses(
     assert retry["requests"] == [
         "GET /webchat/entries",
         "GET /webchat/entries",
-        "GET /webchat/conversations/" + CONVERSATION_1,
     ], "重试只重发同一选择（不重发认证、不重发消息）"
     assert retry["gate"] is False, "已应用选择不得自动重发"
 
@@ -1743,3 +1788,24 @@ def test_b293_wiring_copy_is_localized_in_both_locales() -> None:
         assert zh[key].strip() and en[key].strip(), f"词条不得为空：{key}"
     for key in ("chat.page.newConversation", "chat.thread.localFailed"):
         assert zh[key] != en[key], f"两侧必须真正翻译（不能同文）：{key}"
+
+
+def test_active_read_needs_visible_authorized_selection_and_renderable_reply(
+    wiring_logic: dict[str, Any],
+) -> None:
+    phases = ["open", "detail", "history"]
+    assert len(wiring_logic["delays"]) == 9
+    for result in wiring_logic["delays"]:
+        assert result["log"] == phases[:phases.index(result["phase"]) + 1], result
+        assert result["unchanged"], result
+    assert wiring_logic["workspaceRoute"] == {
+        "local": CONVERSATION_2, "onSwitch": 0, "changedEntry": 1, "cleared": 1,
+    }
+    assert wiring_logic["readable"] == {
+        "slowDetail": None, "slowHistory": None, "denied": None, "oldAborted": True,
+        "visible": CONVERSATION_1, "task": None, "beforeReply": None, "completed": CONVERSATION_1,
+    }
+    page = _compact(_read(CHAT_PAGE_TSX))
+    assert "useContext(ConversationPanelVisible)" in page
+    assert "document.visibilityState==='visible'" in page
+    assert "selection.generation" in page and "viewSignal()" in page

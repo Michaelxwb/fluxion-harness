@@ -491,8 +491,7 @@ async def _dispatch_result(
         policy=ResultDispatchPolicy(),
         instance_id=f"b268-dispatch:{uuid.uuid4()}",
     )
-    # 发件窗口用进程钟判定；终态写入取 PG 服务端时钟，留一秒余量避开两台时钟的微小偏差。
-    assert await dispatcher.run_once(now=datetime.now(UTC) + timedelta(seconds=1)) == 1
+    assert await dispatcher.run_once() == 1
 
 
 def _delivery_loop(

@@ -147,6 +147,9 @@ class ArtifactWritePort(Protocol):
 
 
 class DeliveryPort(Protocol):
+    @property
+    def resource(self) -> str: ...
+
     async def deliver_registered(self, artifact: ArtifactRef) -> DeliveryReceipt: ...
 
 

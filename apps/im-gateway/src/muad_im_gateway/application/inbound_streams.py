@@ -17,24 +17,28 @@ import asyncio
 import os
 import socket
 import time
-from collections.abc import Mapping
-from typing import Any, cast
+from collections.abc import Awaitable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import cast
+from uuid import uuid4
 
 import redis.asyncio
 from muad_api import metrics
 from muad_contracts import ChannelEnvelope, UnsupportedMedia
-from muad_contracts.im import InboundEvent, inbound_stream_key_for_shard
+from muad_contracts.im import INBOUND_GROUP, InboundEvent
 from muad_logging import get_logger
+from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 from redis.exceptions import RedisClusterException
+from redis.typing import EncodableT, KeyT, StreamIdT
 
 from ..channels.base import ChannelAdapter, ChannelRegistry, UnknownChannelAdapterError
-from .inbound import InboundPipeline
+from .inbound import InboundPipeline, RouteKey, _is_command, _route_key
+from .inbound_ownership import LEASE_SECONDS, PAGE_SIZE, Entry, InboundOwnership, heartbeat_key, owner_key
 
 logger = get_logger(__name__)
 
-INBOUND_GROUP = "im-ingress"
 INBOUND_DEAD_STREAM = "muad:im:inbound:dead"
 DEAD_STREAM_MAXLEN = 10_000
 ENTRY_ATTEMPTS_PREFIX = "muad:im:inbound:attempts:"
@@ -43,6 +47,45 @@ MAX_ATTEMPTS = 5
 RECLAIM_IDLE_MS = 60_000
 RECLAIM_INTERVAL_SEC = 30.0
 STREAM_FAILURES_METRIC = "im_inbound_stream_failures_total"
+
+
+_RETRY = """
+local fence = redis.call('MGET',KEYS[2],KEYS[3])
+if fence[1] ~= ARGV[2] or not fence[2] then return 0 end
+local attempts = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+return attempts
+"""
+_ACK = """
+local fence = redis.call('MGET',KEYS[3],KEYS[4])
+if fence[1] ~= ARGV[1] or not fence[2] then return 0 end
+local acked = redis.call('XACK', KEYS[1], ARGV[2], ARGV[3])
+if acked == 1 then redis.call('DEL', KEYS[2]) end
+return acked
+"""
+
+
+def _attempts_key(stream: str, entry_id: str) -> str:
+    return f"{ENTRY_ATTEMPTS_PREFIX}{stream}:{entry_id}"
+
+
+@dataclass(slots=True)
+class _Delivery:
+    entry: Entry
+    event: InboundEvent | None = field(init=False, default=None)
+    route: RouteKey = field(init=False, default=("", "", "", ""))
+    command: bool = field(init=False, default=False)
+    admitted: bool = False
+    running: bool = False
+
+    def __post_init__(self) -> None:
+        try:
+            event = InboundEvent.model_validate_json(self.entry.fields.get("event", ""))
+        except ValidationError:
+            return  # _process persists a dead letter before acknowledging this entry.
+        self.event = event
+        self.route = _route_key(event)
+        self.command = _is_command(event.text)
 
 
 class InboundStreamConsumer:
@@ -66,190 +109,314 @@ class InboundStreamConsumer:
         self._redis = redis
         self._registry = registry
         self._pipeline = pipeline
-        self._shards = shards
-        self._inflight = asyncio.Semaphore(max_inflight)
-        self._consumer = consumer_name or f"gateway:{socket.gethostname()}:{os.getpid()}"
+        self._backlog = pipeline.stream_backlog(max_inflight)
+        name = consumer_name or f"gateway:{socket.gethostname()}:{os.getpid()}"
+        self._leases = InboundOwnership(redis, f"{name}:{uuid4().hex}", shards)
+        self._queue: dict[tuple[str, str], _Delivery] = {}
+        self._signalled: set[str] = set()
+        self._readable = {True, False}
+        self._changed = asyncio.Event()
+        self._checks: dict[str, None] = {}
+        self._check: asyncio.Task[dict[str, str]] | None = None
+        self._balanced = False
+        self._renew_at = 0.0
         self._tasks: set[asyncio.Task[None]] = set()
         self._stopped = asyncio.Event()
         self._last_reclaim = 0.0
         self._retention_ms = retention_sec * 1000
         self._stream_maxlen = stream_maxlen
         self._trim_interval_sec = trim_interval_sec
-        self._last_trim = 0.0
+        self._last_trim = time.monotonic() - min(0.5, trim_interval_sec)
 
     async def ensure_groups(self) -> None:
-        """为每个 shard 建组（`0` = 连已存在的条目也消费；重启不会跳过崩溃前入队的事件）。"""
-        for key in self._stream_keys():
+        async def ensure(key: str) -> None:
             try:
                 await self._redis.xgroup_create(key, INBOUND_GROUP, id="0", mkstream=True)
             except (redis.RedisError, RedisClusterException) as exc:
                 if "BUSYGROUP" not in str(exc):
                     raise
+        keys = self._stream_keys()
+        for i in range(0, len(keys), 8):
+            await asyncio.gather(*(ensure(k) for k in keys[i:i+8]))
 
     async def run_forever(self) -> None:
-        degraded = False
+        ready = False
         while not self._stopped.is_set():
             try:
-                await self.ensure_groups()
-                break
-            except (redis.RedisError, RedisClusterException) as exc:
-                degraded = True
-                # Redis 尚未可用：入站事件仍在 Stream 里（生产者侧持久化），这里退避重试，
-                # 不让生命周期任务直接死掉（死掉 = 之后再也没人消费）。
-                logger.warning("inbound_stream_group_unavailable error=%s", type(exc).__name__)
-                await self._sleep(1.0)
-        if degraded:
-            logger.warning("inbound_stream_group_recovered")
-        while not self._stopped.is_set():
-            await self._reclaim_due()
-            await self._trim_due()
-            try:
-                response = await self._redis.xreadgroup(
-                    INBOUND_GROUP,
-                    self._consumer,
-                    {key: ">" for key in self._stream_keys()},
-                    count=32,
-                    block=1000,
-                )
-            except asyncio.CancelledError:
-                raise
-            except (redis.RedisError, RedisClusterException) as exc:
+                if not ready:
+                    await self._leases.join()
+                    await self.ensure_groups()
+                    ready = True
+                await self._step()
+            except (redis.RedisError, RedisClusterException, OSError, ValueError) as exc:
                 logger.warning("inbound_stream_read_failed error=%s", type(exc).__name__)
+                # A lost read response may have added unseen PEL entries.
+                self._leases.owned.clear()
+                self._renew_at = 0
+                ready = False
                 await self._sleep(1.0)
+
+    async def _step(self) -> None:
+        self._changed.clear()
+        now = time.monotonic()
+        if now >= self._renew_at:
+            await self._leases.balance()
+            for key, item in list(self._queue.items()):
+                if self._leases.owned.get(key[0]) is not item.entry.shard:
+                    self._queue.pop(key)
+            self._renew_at = now + (LEASE_SECONDS / 3 if self._balanced else 0.5)
+            self._balanced = True
+            self._readable.update((True, False))
+        if now - self._last_reclaim >= RECLAIM_INTERVAL_SEC:
+            self._last_reclaim = now
+            await self._retry_pending()
+        await self._trim_due()
+        progress = await self._read_lane(True)
+        progress |= await self._read_lane(False)
+        self._dispatch_ready()
+        if not progress and not self._changed.is_set() and not self._stopped.is_set():
+            await self._wait_for_input()
+        else:
+            await asyncio.sleep(0)
+
+    def _room(self, stop: bool) -> int:
+        limits = self._backlog.limits
+        limit = limits.max_commands if stop else limits.max_pending
+        return limit - sum(item.entry.shard.stop == stop for item in self._queue.values())
+
+    async def _retry_pending(self) -> None:
+        retry: dict[str, list[str]] = {}
+        for item in self._queue.values():
+            if not item.running and not item.entry.ready:
+                retry.setdefault(item.entry.shard.key, []).append(item.entry.id)
+        for key, ids in retry.items():
+            shard = self._leases.owned[key]
+            for offset in range(0, len(ids), PAGE_SIZE):
+                for entry in await self._leases.retry(shard, ids[offset:offset+PAGE_SIZE], RECLAIM_IDLE_MS):
+                    self._queue[key, entry.id].entry = entry
+
+    async def _read_lane(self, stop: bool) -> bool:
+        room = self._room(stop)
+        if room <= 0:
+            return False
+        keys = []
+        progress = False
+        for shard in self._leases.owned.values():
+            if shard.stop != stop:
                 continue
-            for stream, entries in response or ():
-                for entry_id, fields in entries:
-                    await self._spawn(_text(stream), _text(entry_id), _fields(fields))
-            await self._drain_finished()
+            if shard.upper:
+                batch = await self._leases.pending(shard, room, RECLAIM_IDLE_MS)
+                for entry in batch:
+                    self._queue[shard.key, entry.id] = _Delivery(entry)
+                room -= len(batch)
+                if not room:
+                    return True
+                progress |= bool(batch)
+            if not shard.upper:
+                keys.append(shard.key)
+        if not keys or stop not in self._readable:
+            return progress
+        keys.sort(key=lambda key: key not in self._signalled)
+        batch = await self._leases.read(keys[:room], room)
+        if not batch:
+            self._readable.discard(stop)
+        for entry in batch:
+            self._queue[entry.shard.key, entry.id] = _Delivery(entry)
+        return progress or bool(batch)
+
+    async def _wait_for_input(self) -> None:
+        # Only XREAD blocks. After waking, lease validation and XREADGROUP are atomic.
+        self._signalled.clear()
+        room = {stop: self._room(stop) for stop in (True, False)}
+        streams: dict[KeyT, StreamIdT] = {
+            s.key: s.last for s in self._leases.owned.values() if room[s.stop] > 0 and not s.upper
+        }
+        delay = max(0.01, min(1.0, self._renew_at - time.monotonic(), RECLAIM_INTERVAL_SEC))
+        if not streams:
+            try:
+                await asyncio.wait_for(self._changed.wait(), delay)
+            except TimeoutError:
+                return
+            return
+        changed = asyncio.create_task(self._changed.wait())
+        read = asyncio.ensure_future(self._redis.xread(streams, count=1, block=int(delay * 1000)))
+        try:
+            done, _ = await asyncio.wait((changed, read), return_when=asyncio.FIRST_COMPLETED)
+            if read in done:
+                self._signalled.update(_text(k) for k, _ in read.result() or ())
+                self._readable.update(
+                    self._leases.owned[k].stop for k in self._signalled if k in self._leases.owned
+                )
+        finally:
+            for task in (changed, read):
+                task.cancel()
+            await asyncio.gather(changed, read, return_exceptions=True)
 
     async def stop(self) -> None:
         self._stopped.set()
+        self._changed.set()
         for task in tuple(self._tasks):
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
-
-    async def _spawn(self, stream: str, entry_id: str, fields: Mapping[str, str]) -> None:
-        await self._inflight.acquire()
-        task = asyncio.create_task(self._process(stream, entry_id, fields))
-        self._tasks.add(task)
-
-        def _done(finished: asyncio.Task[None]) -> None:
-            self._tasks.discard(finished)
-            self._inflight.release()
-
-        task.add_done_callback(_done)
-
-    async def _drain_finished(self) -> None:
-        if self._tasks:
-            await asyncio.sleep(0)
-
-    async def _process(self, stream: str, entry_id: str, fields: Mapping[str, str]) -> None:
+        self._queue.clear()
         try:
-            event = InboundEvent.model_validate_json(fields.get("event", ""))
-        except Exception as exc:  # noqa: BLE001 - 坏载荷必须进 dead letter
-            await self._dead_letter(stream, entry_id, fields, f"BAD_PAYLOAD: {type(exc).__name__}")
+            await self._leases.balance(release=True)
+        except (redis.RedisError, RedisClusterException, OSError) as exc:
+            logger.warning("inbound_shard_release_failed error=%s", type(exc).__name__)
+
+    def _dispatch_ready(self) -> None:
+        blocked: set[RouteKey] = set()
+        for item in self._queue.values():
+            key, command = item.route, item.command
+            if not command and not item.admitted:
+                if key in blocked:
+                    continue
+                blocked.add(key)
+            if item.running or not item.entry.ready or self._stopped.is_set():
+                continue
+            if not self._backlog.admits(key, command=command):
+                continue
+            self._backlog.take(key, command=command)
+            item.running = True
+            task = asyncio.create_task(self._dispatch(item))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _dispatch(self, item: _Delivery) -> None:
+        entry = item.entry
+        key = entry.shard.key, entry.id
+        try:
+            if await self._process(item) and self._queue.get(key) is item:
+                del self._queue[key]
+        except Exception:
+            logger.exception("inbound_dispatch_failed")
+        finally:
+            item.running = False
+            item.entry = replace(entry, ready=False)
+            self._backlog.release(item.route, command=item.command)
+            self._changed.set()
+
+    async def _owns(self, entry: Entry) -> bool:
+        shard = entry.shard
+        owner, live = owner_key(shard.key), heartbeat_key(shard.token)
+        self._checks[owner] = self._checks[live] = None
+        if self._check is None:
+            self._check = asyncio.create_task(self._read_owners())
+        result = await asyncio.shield(self._check)
+        return not self._stopped.is_set() and bool(result[live]) and result[owner] == shard.token
+
+    async def _read_owners(self) -> dict[str, str]:
+        # Only callers already waiting share the same MGET. Never cache a lease across I/O.
+        keys, self._checks, self._check = list(self._checks), {}, None
+        values = await self._redis.mget(keys)
+        return dict(zip(keys, map(_text, values), strict=True))
+
+    async def _process(self, item: _Delivery) -> bool:
+        entry, event = item.entry, item.event
+        stream, entry_id, token = entry.shard.key, entry.id, entry.shard.token
+        if not await self._owns(entry):
+            return False
+        if event is None:
             _count("bad_payload")
-            return
+            return await self._dead_letter(entry, "BAD_PAYLOAD: ValidationError")
+        if event.tenant_id != self._pipeline.tenant_id:
+            _count("tenant_mismatch")
+            return await self._dead_letter(entry, "TENANT_MISMATCH")
         try:
             adapter = self._registry.get(event.channel)
         except UnknownChannelAdapterError:
-            await self._dead_letter(stream, entry_id, fields, f"UNKNOWN_CHANNEL: {event.channel}")
             _count("unknown_channel")
-            return
+            return await self._dead_letter(entry, f"UNKNOWN_CHANNEL: {event.channel}")
+
+        def admitted() -> None:
+            item.admitted = True
+            self._changed.set()
+
         try:
             accepted = await self._pipeline.handle_stream_event(
-                adapter, _envelope(event, adapter)
+                adapter, _envelope(event, adapter), reclaimed=entry.reclaimed,
+                on_admitted=admitted, owns=lambda: self._owns(entry),
             )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 失败不 ACK，交给 reclaim 重试
-            attempts = await self._bump_attempts(entry_id)
-            logger.error(
-                "inbound_stream_handle_failed channel=%s message_id=%s attempt=%s error=%s",
-                event.channel,
-                event.external_message_id,
-                attempts,
-                type(exc).__name__,
-            )
+        except Exception as exc:
             _count("handle_failed")
-            if attempts >= MAX_ATTEMPTS:
-                await self._dead_letter(stream, entry_id, fields, f"HANDLE_FAILED: {type(exc).__name__}")
-            return
-        if accepted is None:
-            # 重投用于确认占位/补回执，不能耗尽业务受理重试预算。
-            _count("admission_pending")
-            return
-        if accepted is False:
-            # 依赖暂不可用/入口明确拒绝：handle 已释放去重占位并给用户反馈；不能 ACK，
-            # 让 XAUTOCLAIM 在空闲窗口后重试（否则消息永久丢失，E-19 重启窗口实测）。
-            attempts = await self._bump_attempts(entry_id)
-            logger.warning(
-                "inbound_stream_not_accepted channel=%s message_id=%s attempt=%s",
-                event.channel,
-                event.external_message_id,
-                attempts,
-            )
+            reason = f"HANDLE_FAILED: {type(exc).__name__}"
+        else:
+            if accepted is None:
+                _count("admission_pending")
+                return False
+            if accepted:
+                return await self._ack(stream, entry_id, token)
             _count("not_accepted")
-            if attempts >= MAX_ATTEMPTS:
-                await self._dead_letter(stream, entry_id, fields, "NOT_ACCEPTED")
-            return
-        await self._ack(stream, entry_id)
+            reason = "NOT_ACCEPTED"
+        attempts = await self._bump_attempts(stream, entry_id, token)
+        logger.warning(
+            "inbound_stream_handle_failed stream=%s entry=%s attempt=%s reason=%s",
+            stream, entry_id, attempts, reason,
+        )
+        return attempts >= MAX_ATTEMPTS and await self._dead_letter(entry, reason)
 
-    async def _reclaim_due(self) -> None:
-        now = asyncio.get_running_loop().time()
-        if now - self._last_reclaim < RECLAIM_INTERVAL_SEC:
-            return
-        self._last_reclaim = now
-        for key in self._stream_keys():
-            try:
-                claimed = await self._redis.xautoclaim(
-                    key,
-                    INBOUND_GROUP,
-                    self._consumer,
-                    min_idle_time=RECLAIM_IDLE_MS,
-                    start_id="0-0",
-                    count=8,
-                )
-            except (redis.RedisError, RedisClusterException) as exc:
-                logger.warning("inbound_stream_reclaim_failed stream=%s error=%s", key, type(exc).__name__)
-                continue
-            entries = claimed[1] if isinstance(claimed, (list, tuple)) and len(claimed) > 1 else []
-            for entry_id, fields in entries:
-                await self._spawn(key, _text(entry_id), _fields(fields))
-
-    async def _bump_attempts(self, entry_id: str) -> int:
-        key = f"{ENTRY_ATTEMPTS_PREFIX}{entry_id}"
+    async def _bump_attempts(self, stream: str, entry_id: str, token: str) -> int:
         try:
-            attempts = int(await self._redis.incr(key))
-            await self._redis.expire(key, ENTRY_ATTEMPTS_TTL_SEC)
-            return attempts
-        except (redis.RedisError, RedisClusterException) as exc:
-            logger.warning("inbound_stream_attempts_failed error=%s", type(exc).__name__)
+            result = self._redis.eval(
+                _RETRY,
+                3,
+                _attempts_key(stream, entry_id),
+                owner_key(stream),
+                heartbeat_key(token),
+                str(ENTRY_ATTEMPTS_TTL_SEC),
+                token,
+            )
+            return await cast(Awaitable[int], result)
+        except (redis.RedisError, RedisClusterException, OSError) as exc:
+            _count("attempts_failed")
+            logger.warning(
+                "inbound_stream_attempts_failed stream=%s entry=%s error=%s",
+                stream, entry_id, type(exc).__name__,
+            )
             return 0
 
-    async def _ack(self, stream: str, entry_id: str) -> None:
+    async def _ack(self, stream: str, entry_id: str, token: str) -> bool:
         try:
-            await self._redis.xack(stream, INBOUND_GROUP, entry_id)
-            await self._redis.delete(f"{ENTRY_ATTEMPTS_PREFIX}{entry_id}")
-        except (redis.RedisError, RedisClusterException) as exc:
-            logger.warning("inbound_stream_ack_failed entry=%s error=%s", entry_id, type(exc).__name__)
+            result = self._redis.eval(
+                _ACK, 4, stream, _attempts_key(stream, entry_id), owner_key(stream), heartbeat_key(token),
+                token, INBOUND_GROUP, entry_id,
+            )
+            if await cast(Awaitable[int], result):
+                return True
+            else:
+                _count("ack_missing")
+                logger.warning("inbound_stream_ack_missing stream=%s entry=%s", stream, entry_id)
+        except (redis.RedisError, RedisClusterException, OSError) as exc:
+            _count("ack_failed")
+            logger.warning(
+                "inbound_stream_ack_failed stream=%s entry=%s error=%s",
+                stream, entry_id, type(exc).__name__,
+            )
 
-    async def _dead_letter(
-        self, stream: str, entry_id: str, fields: Mapping[str, str], error: str
-    ) -> None:
+        return False
+
+    async def _dead_letter(self, entry: Entry, error: str) -> bool:
+        stream, entry_id = entry.shard.key, entry.id
+        if not await self._owns(entry):
+            return False
         logger.error("inbound_stream_dead stream=%s entry=%s error=%s", stream, entry_id, error)
         try:
+            record: dict[EncodableT, EncodableT] = dict(entry.fields.items())
+            record.update(error=error, stream=stream, entry_id=entry_id)
             await self._redis.xadd(
-                INBOUND_DEAD_STREAM,
-                cast(Any, {**fields, "error": error, "entry_id": entry_id}),
+                INBOUND_DEAD_STREAM, record,
                 maxlen=DEAD_STREAM_MAXLEN,
                 approximate=True,
             )
-        except (redis.RedisError, RedisClusterException) as exc:
-            logger.error("inbound_dead_letter_failed entry=%s error=%s", entry_id, type(exc).__name__)
-            return
-        await self._ack(stream, entry_id)
+        except (redis.RedisError, RedisClusterException, OSError) as exc:
+            _count("dead_letter_failed")
+            logger.error(
+                "inbound_dead_letter_failed stream=%s entry=%s error=%s",
+                stream, entry_id, type(exc).__name__,
+            )
+            return False
+        return await self._ack(stream, entry_id, entry.shard.token)
 
     async def _trim_due(self) -> None:
         """按时间窗口裁剪已投递历史；不越过 last-delivered-id 与最早 pending。"""
@@ -257,7 +424,7 @@ class InboundStreamConsumer:
         if now - self._last_trim < self._trim_interval_sec:
             return
         self._last_trim = now
-        for key in self._stream_keys():
+        for key in self._leases.owned:
             try:
                 await self._trim_stream(key)
             except (redis.RedisError, RedisClusterException, OSError) as exc:
@@ -289,40 +456,15 @@ class InboundStreamConsumer:
         if _stream_id_le(cutoff, "0-0"):
             return
         await self._redis.xtrim(key, minid=cutoff, approximate=False)
-        await self._check_overflow(key, last_delivered)
-
-    async def _check_overflow(self, key: str, last_delivered: str) -> None:
-        """MAXLEN 在生产者侧裁剪；若最老条目已越过 last-delivered，说明丢了未投递事件。"""
-        try:
-            length = await self._redis.xlen(key)
-            if length < self._stream_maxlen:
-                return
-            first = await self._redis.xrange(key, "-", "+", count=1)
-        except (redis.RedisError, RedisClusterException, OSError) as exc:
-            logger.warning(
-                "inbound_stream_overflow_check_failed stream=%s error=%s",
-                key,
-                type(exc).__name__,
-            )
-            return
-        if first and _stream_id_less(last_delivered, _text(first[0][0])):
+        if await self._redis.xlen(key) >= self._stream_maxlen:
             metrics.inc_counter(
-                "inbound_stream_backlog_overflow_total",
-                1,
-                {},
-                help="undeclared unread inbound entries trimmed by MAXLEN",
+                "inbound_stream_backlog_overflow_total", 1, {},
+                help="inbound streams at capacity after trimming acknowledged history",
             )
-            logger.error(
-                "inbound_stream_backlog_overflow stream=%s first_entry=%s last_delivered=%s",
-                key,
-                _text(first[0][0]),
-                last_delivered,
-            )
+            logger.warning("inbound_stream_backlog_overflow stream=%s", key)
 
     def _stream_keys(self) -> tuple[str, ...]:
-        return tuple(
-            inbound_stream_key_for_shard(shard) for shard in range(self._shards)
-        )
+        return tuple(self._leases.streams)
 
     async def _sleep(self, seconds: float) -> None:
         try:
@@ -372,12 +514,6 @@ def _stream_id_next(value: str) -> str:
     if parsed is None:
         return value
     return f"{parsed[0]}-{parsed[1] + 1}"
-
-
-def _fields(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, Mapping):
-        return {}
-    return {_text(key): _text(value) for key, value in raw.items()}
 
 
 def _text(value: object) -> str:

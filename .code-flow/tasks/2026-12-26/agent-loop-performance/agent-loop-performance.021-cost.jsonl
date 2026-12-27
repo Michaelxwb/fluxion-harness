@@ -1,0 +1,216 @@
+{"blocks": 144.0, "calls": 8.0, "case": "create", "cpu_ms": 47.378, "database_ms": 0.5334, "elapsed_ms": 53.6797, "round": 0, "sql": 6, "version": "candidate", "wal": 4695.0}
+{"blocks": 10.0, "calls": 6.0, "case": "replay", "cpu_ms": 2.784, "database_ms": 0.0371, "elapsed_ms": 5.7971, "round": 0, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 191.0, "calls": 25.0, "case": "cancel_bound", "cpu_ms": 29.721, "database_ms": 0.5201, "elapsed_ms": 38.7829, "round": 0, "sql": 23, "version": "candidate", "wal": 5628.0}
+{"blocks": 14.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.319, "database_ms": 0.1015, "elapsed_ms": 4.6209, "round": 0, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 62.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 26.281, "database_ms": 1.1643, "elapsed_ms": 30.5006, "round": 0, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 99.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.646, "database_ms": 0.5631, "elapsed_ms": 24.3457, "found_child": true, "round": 0, "sql": 23, "version": "candidate", "wal": 5402.0}
+{"blocks": 142.0, "calls": 7.0, "case": "create", "cpu_ms": 5.405, "database_ms": 0.286, "elapsed_ms": 9.0615, "round": 0, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 7.0, "calls": 5.0, "case": "replay", "cpu_ms": 4.864, "database_ms": 0.0696, "elapsed_ms": 7.4288, "round": 0, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 96.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.965, "database_ms": 0.4648, "elapsed_ms": 22.8254, "round": 0, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 28.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.486, "database_ms": 0.1673, "elapsed_ms": 5.1122, "round": 0, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 45.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.15, "database_ms": 5.4618, "elapsed_ms": 12.3198, "round": 0, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 28.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.26, "database_ms": 0.1774, "elapsed_ms": 4.8322, "found_child": false, "round": 0, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 37.0, "calls": 7.0, "case": "create", "cpu_ms": 5.235, "database_ms": 0.1604, "elapsed_ms": 8.126, "round": 1, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 9.0, "calls": 5.0, "case": "replay", "cpu_ms": 4.012, "database_ms": 0.0947, "elapsed_ms": 6.3177, "round": 1, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 98.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 8.61, "database_ms": 0.4807, "elapsed_ms": 14.3832, "round": 1, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 28.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 1.359, "database_ms": 0.173, "elapsed_ms": 3.8872, "round": 1, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 44.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 4.082, "database_ms": 4.3022, "elapsed_ms": 8.1577, "round": 1, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 25.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.412, "database_ms": 0.1638, "elapsed_ms": 4.8226, "found_child": false, "round": 1, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 48.0, "calls": 8.0, "case": "create", "cpu_ms": 6.122, "database_ms": 0.1909, "elapsed_ms": 8.9953, "round": 1, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 16.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.493, "database_ms": 0.0478, "elapsed_ms": 9.8212, "round": 1, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 225.0, "calls": 25.0, "case": "cancel_bound", "cpu_ms": 16.718, "database_ms": 0.5701, "elapsed_ms": 25.4229, "round": 1, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 11.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.278, "database_ms": 0.0801, "elapsed_ms": 4.2758, "round": 1, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 67.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 10.496, "database_ms": 9.6422, "elapsed_ms": 17.5608, "round": 1, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 99.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.887, "database_ms": 0.418, "elapsed_ms": 21.9358, "found_child": true, "round": 1, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 48.0, "calls": 8.0, "case": "create", "cpu_ms": 6.074, "database_ms": 0.2468, "elapsed_ms": 9.0892, "round": 2, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 18.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.163, "database_ms": 0.0443, "elapsed_ms": 6.3943, "round": 2, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 100.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 14.627, "database_ms": 0.3788, "elapsed_ms": 19.9615, "round": 2, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 11.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.139, "database_ms": 0.0777, "elapsed_ms": 4.3374, "round": 2, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 69.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.623, "database_ms": 6.5065, "elapsed_ms": 13.416, "round": 2, "sql": 10, "version": "candidate", "wal": 4283.0}
+{"blocks": 102.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.009, "database_ms": 0.3937, "elapsed_ms": 20.0076, "found_child": true, "round": 2, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 35.0, "calls": 7.0, "case": "create", "cpu_ms": 4.72, "database_ms": 0.1665, "elapsed_ms": 10.436, "round": 2, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 11.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.624, "database_ms": 0.0821, "elapsed_ms": 5.7075, "round": 2, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 105.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 16.205, "database_ms": 0.5401, "elapsed_ms": 22.14, "round": 2, "sql": 24, "version": "base", "wal": 5266.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.323, "database_ms": 0.0972, "elapsed_ms": 4.2181, "round": 2, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 43.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.514, "database_ms": 5.7006, "elapsed_ms": 11.9735, "round": 2, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 1.683, "database_ms": 0.1055, "elapsed_ms": 3.796, "found_child": false, "round": 2, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 37.0, "calls": 7.0, "case": "create", "cpu_ms": 5.589, "database_ms": 0.2108, "elapsed_ms": 8.1762, "round": 3, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 12.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.514, "database_ms": 0.0898, "elapsed_ms": 5.9266, "round": 3, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 106.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.36, "database_ms": 0.432, "elapsed_ms": 29.0256, "round": 3, "sql": 24, "version": "base", "wal": 5211.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.452, "database_ms": 0.11, "elapsed_ms": 6.2354, "round": 3, "sql": 3, "version": "base", "wal": 849.0}
+{"blocks": 47.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.957, "database_ms": 5.4768, "elapsed_ms": 11.3517, "round": 3, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.213, "database_ms": 0.1115, "elapsed_ms": 4.1533, "found_child": false, "round": 3, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 42.0, "calls": 8.0, "case": "create", "cpu_ms": 5.868, "database_ms": 0.1822, "elapsed_ms": 11.5569, "round": 3, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 24.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.344, "database_ms": 0.0499, "elapsed_ms": 6.3794, "round": 3, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 111.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 15.464, "database_ms": 0.4408, "elapsed_ms": 20.9334, "round": 3, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 11.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.2, "database_ms": 0.0773, "elapsed_ms": 4.4401, "round": 3, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 69.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.888, "database_ms": 7.0163, "elapsed_ms": 14.0039, "round": 3, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 111.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.863, "database_ms": 0.3655, "elapsed_ms": 21.2775, "found_child": true, "round": 3, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 45.0, "calls": 8.0, "case": "create", "cpu_ms": 6.061, "database_ms": 0.1824, "elapsed_ms": 8.8976, "round": 4, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 26.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.244, "database_ms": 0.0548, "elapsed_ms": 6.7042, "round": 4, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 109.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 14.986, "database_ms": 0.3465, "elapsed_ms": 19.95, "round": 4, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 11.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.251, "database_ms": 0.0818, "elapsed_ms": 4.3367, "round": 4, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 74.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.634, "database_ms": 6.3119, "elapsed_ms": 13.3729, "round": 4, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 113.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.831, "database_ms": 0.4115, "elapsed_ms": 24.7448, "found_child": true, "round": 4, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 34.0, "calls": 7.0, "case": "create", "cpu_ms": 5.209, "database_ms": 0.1779, "elapsed_ms": 7.653, "round": 4, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 15.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.689, "database_ms": 0.0949, "elapsed_ms": 5.9584, "round": 4, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 115.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.661, "database_ms": 0.4107, "elapsed_ms": 21.0934, "round": 4, "sql": 24, "version": "base", "wal": 5344.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.334, "database_ms": 0.1156, "elapsed_ms": 4.6485, "round": 4, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 47.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.733, "database_ms": 6.1156, "elapsed_ms": 12.5664, "round": 4, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 1.464, "database_ms": 0.132, "elapsed_ms": 3.7204, "found_child": false, "round": 4, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 34.0, "calls": 7.0, "case": "create", "cpu_ms": 2.627, "database_ms": 0.1767, "elapsed_ms": 5.3235, "round": 5, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 16.0, "calls": 5.0, "case": "replay", "cpu_ms": 1.856, "database_ms": 0.0997, "elapsed_ms": 4.1158, "round": 5, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 118.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 7.608, "database_ms": 0.4119, "elapsed_ms": 12.3837, "round": 5, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 1.358, "database_ms": 0.117, "elapsed_ms": 3.3885, "round": 5, "sql": 3, "version": "base", "wal": 801.0}
+{"blocks": 51.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 4.344, "database_ms": 7.5621, "elapsed_ms": 12.0518, "round": 5, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 22.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 1.374, "database_ms": 0.1283, "elapsed_ms": 3.533, "found_child": false, "round": 5, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 42.0, "calls": 8.0, "case": "create", "cpu_ms": 6.115, "database_ms": 0.2034, "elapsed_ms": 8.9147, "round": 5, "sql": 6, "version": "candidate", "wal": 4127.0}
+{"blocks": 32.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.443, "database_ms": 0.0606, "elapsed_ms": 6.6988, "round": 5, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 121.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 14.65, "database_ms": 0.4228, "elapsed_ms": 19.828, "round": 5, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 11.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.294, "database_ms": 0.0801, "elapsed_ms": 4.3653, "round": 5, "sql": 3, "version": "candidate", "wal": 505.0}
+{"blocks": 77.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.737, "database_ms": 6.4702, "elapsed_ms": 13.5494, "round": 5, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 111.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.664, "database_ms": 0.3838, "elapsed_ms": 21.0822, "found_child": true, "round": 5, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 85.0, "calls": 8.0, "case": "create", "cpu_ms": 5.704, "database_ms": 0.2812, "elapsed_ms": 9.387, "round": 6, "sql": 6, "version": "candidate", "wal": 4123.0}
+{"blocks": 10.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.53, "database_ms": 0.0412, "elapsed_ms": 7.2715, "round": 6, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 143.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 15.5, "database_ms": 0.5583, "elapsed_ms": 21.3778, "round": 6, "sql": 23, "version": "candidate", "wal": 5625.0}
+{"blocks": 16.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.244, "database_ms": 0.1745, "elapsed_ms": 7.5414, "round": 6, "sql": 3, "version": "candidate", "wal": 503.0}
+{"blocks": 65.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 10.338, "database_ms": 6.6643, "elapsed_ms": 14.1122, "round": 6, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 105.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 13.612, "database_ms": 0.4393, "elapsed_ms": 18.6781, "found_child": true, "round": 6, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 39.0, "calls": 7.0, "case": "create", "cpu_ms": 5.332, "database_ms": 0.219, "elapsed_ms": 8.245, "round": 6, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 19.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.405, "database_ms": 0.0924, "elapsed_ms": 5.561, "round": 6, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 107.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 16.137, "database_ms": 0.4628, "elapsed_ms": 21.265, "round": 6, "sql": 24, "version": "base", "wal": 5266.0}
+{"blocks": 29.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.323, "database_ms": 0.1664, "elapsed_ms": 4.7497, "round": 6, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 59.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.698, "database_ms": 5.8095, "elapsed_ms": 11.363, "round": 6, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 29.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.51, "database_ms": 0.1919, "elapsed_ms": 4.6762, "found_child": false, "round": 6, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 39.0, "calls": 7.0, "case": "create", "cpu_ms": 4.791, "database_ms": 0.2235, "elapsed_ms": 7.5538, "round": 7, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 21.0, "calls": 5.0, "case": "replay", "cpu_ms": 2.674, "database_ms": 0.1028, "elapsed_ms": 4.6261, "round": 7, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 109.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.654, "database_ms": 0.5323, "elapsed_ms": 24.1948, "round": 7, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 26.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.513, "database_ms": 0.184, "elapsed_ms": 4.7465, "round": 7, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 58.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.984, "database_ms": 5.6268, "elapsed_ms": 11.1966, "round": 7, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 29.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.282, "database_ms": 0.1918, "elapsed_ms": 4.587, "found_child": false, "round": 7, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 49.0, "calls": 8.0, "case": "create", "cpu_ms": 5.054, "database_ms": 0.2287, "elapsed_ms": 7.7396, "round": 7, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 11.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.186, "database_ms": 0.0431, "elapsed_ms": 6.4822, "round": 7, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 129.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 15.257, "database_ms": 0.479, "elapsed_ms": 20.9144, "round": 7, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 12.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.351, "database_ms": 0.0873, "elapsed_ms": 4.5705, "round": 7, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 62.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.545, "database_ms": 6.4694, "elapsed_ms": 13.4764, "round": 7, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 92.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.761, "database_ms": 0.4318, "elapsed_ms": 20.0078, "found_child": true, "round": 7, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 49.0, "calls": 8.0, "case": "create", "cpu_ms": 5.86, "database_ms": 0.255, "elapsed_ms": 8.5535, "round": 8, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 11.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.124, "database_ms": 0.0401, "elapsed_ms": 9.837, "round": 8, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 110.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 7.807, "database_ms": 0.4721, "elapsed_ms": 13.0603, "round": 8, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 12.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 1.3, "database_ms": 0.0912, "elapsed_ms": 3.7113, "round": 8, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 62.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 10.312, "database_ms": 6.6901, "elapsed_ms": 14.319, "round": 8, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 109.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.897, "database_ms": 0.4607, "elapsed_ms": 22.801, "found_child": true, "round": 8, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 37.0, "calls": 7.0, "case": "create", "cpu_ms": 4.853, "database_ms": 0.179, "elapsed_ms": 7.399, "round": 8, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 23.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.498, "database_ms": 0.1086, "elapsed_ms": 5.9148, "round": 8, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 108.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 16.539, "database_ms": 0.4217, "elapsed_ms": 21.4337, "round": 8, "sql": 24, "version": "base", "wal": 5266.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.316, "database_ms": 0.1134, "elapsed_ms": 4.4746, "round": 8, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 57.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.749, "database_ms": 5.5288, "elapsed_ms": 11.2967, "round": 8, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.372, "database_ms": 0.1117, "elapsed_ms": 4.4559, "found_child": false, "round": 8, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 39.0, "calls": 7.0, "case": "create", "cpu_ms": 4.697, "database_ms": 0.215, "elapsed_ms": 10.168, "round": 9, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 24.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.405, "database_ms": 0.1055, "elapsed_ms": 5.5722, "round": 9, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 109.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.007, "database_ms": 0.4054, "elapsed_ms": 20.065, "round": 9, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.289, "database_ms": 0.1211, "elapsed_ms": 4.3142, "round": 9, "sql": 3, "version": "base", "wal": 845.0}
+{"blocks": 61.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.751, "database_ms": 5.4759, "elapsed_ms": 11.154, "round": 9, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.245, "database_ms": 0.112, "elapsed_ms": 4.3808, "found_child": false, "round": 9, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 43.0, "calls": 8.0, "case": "create", "cpu_ms": 6.345, "database_ms": 0.1922, "elapsed_ms": 9.5325, "round": 9, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 11.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.2, "database_ms": 0.0457, "elapsed_ms": 6.4475, "round": 9, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 95.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 16.059, "database_ms": 0.4594, "elapsed_ms": 21.2911, "round": 9, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 12.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.21, "database_ms": 0.0847, "elapsed_ms": 4.3748, "round": 9, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 56.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.417, "database_ms": 6.7171, "elapsed_ms": 13.5965, "round": 9, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 98.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.153, "database_ms": 0.5006, "elapsed_ms": 23.5855, "found_child": true, "round": 9, "sql": 23, "version": "candidate", "wal": 5276.0}
+{"blocks": 48.0, "calls": 8.0, "case": "create", "cpu_ms": 5.788, "database_ms": 0.2453, "elapsed_ms": 8.4336, "round": 10, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 11.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.281, "database_ms": 0.047, "elapsed_ms": 6.4203, "round": 10, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 113.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 13.38, "database_ms": 0.4181, "elapsed_ms": 18.2497, "round": 10, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 12.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.292, "database_ms": 0.0947, "elapsed_ms": 5.2475, "round": 10, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 59.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.654, "database_ms": 10.6173, "elapsed_ms": 19.9651, "round": 10, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 114.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.969, "database_ms": 0.4114, "elapsed_ms": 19.7901, "found_child": true, "round": 10, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 36.0, "calls": 7.0, "case": "create", "cpu_ms": 4.737, "database_ms": 0.1384, "elapsed_ms": 7.7875, "round": 10, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 27.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.806, "database_ms": 0.0988, "elapsed_ms": 6.1386, "round": 10, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 117.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 13.705, "database_ms": 0.4338, "elapsed_ms": 18.8765, "round": 10, "sql": 24, "version": "base", "wal": 5496.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.369, "database_ms": 0.116, "elapsed_ms": 4.4668, "round": 10, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 63.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.096, "database_ms": 8.2791, "elapsed_ms": 14.2567, "round": 10, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.289, "database_ms": 0.1175, "elapsed_ms": 4.129, "found_child": false, "round": 10, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 38.0, "calls": 7.0, "case": "create", "cpu_ms": 4.978, "database_ms": 0.1757, "elapsed_ms": 7.4045, "round": 11, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 28.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.31, "database_ms": 0.112, "elapsed_ms": 5.161, "round": 11, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 117.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.425, "database_ms": 0.4058, "elapsed_ms": 20.0596, "round": 11, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.352, "database_ms": 0.0902, "elapsed_ms": 4.4868, "round": 11, "sql": 3, "version": "base", "wal": 801.0}
+{"blocks": 67.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.238, "database_ms": 5.9113, "elapsed_ms": 11.7238, "round": 11, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 23.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.244, "database_ms": 0.1262, "elapsed_ms": 4.4645, "found_child": false, "round": 11, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 43.0, "calls": 8.0, "case": "create", "cpu_ms": 5.822, "database_ms": 0.1734, "elapsed_ms": 8.1336, "round": 11, "sql": 6, "version": "candidate", "wal": 4127.0}
+{"blocks": 11.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.232, "database_ms": 0.047, "elapsed_ms": 6.2155, "round": 11, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 95.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 14.977, "database_ms": 0.4506, "elapsed_ms": 20.0862, "round": 11, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 12.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.199, "database_ms": 0.0877, "elapsed_ms": 4.3817, "round": 11, "sql": 3, "version": "candidate", "wal": 505.0}
+{"blocks": 56.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.767, "database_ms": 9.2699, "elapsed_ms": 16.553, "round": 11, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 95.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 15.014, "database_ms": 0.4527, "elapsed_ms": 20.0745, "found_child": true, "round": 11, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 43.0, "calls": 8.0, "case": "create", "cpu_ms": 6.149, "database_ms": 0.171, "elapsed_ms": 8.4958, "round": 12, "sql": 6, "version": "candidate", "wal": 4123.0}
+{"blocks": 11.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.05, "database_ms": 0.0518, "elapsed_ms": 6.3513, "round": 12, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 125.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 15.671, "database_ms": 0.4466, "elapsed_ms": 20.8445, "round": 12, "sql": 23, "version": "candidate", "wal": 5569.0}
+{"blocks": 13.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.525, "database_ms": 0.0987, "elapsed_ms": 4.552, "round": 12, "sql": 3, "version": "candidate", "wal": 503.0}
+{"blocks": 58.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.508, "database_ms": 7.7864, "elapsed_ms": 14.9092, "round": 12, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 120.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.785, "database_ms": 0.4034, "elapsed_ms": 20.1139, "found_child": true, "round": 12, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 37.0, "calls": 7.0, "case": "create", "cpu_ms": 5.473, "database_ms": 0.1944, "elapsed_ms": 8.0312, "round": 12, "sql": 5, "version": "base", "wal": 4770.0}
+{"blocks": 31.0, "calls": 5.0, "case": "replay", "cpu_ms": 4.568, "database_ms": 0.1485, "elapsed_ms": 6.6449, "round": 12, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 130.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 18.175, "database_ms": 0.4763, "elapsed_ms": 23.2009, "round": 12, "sql": 24, "version": "base", "wal": 5553.0}
+{"blocks": 29.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.278, "database_ms": 0.1855, "elapsed_ms": 7.7549, "round": 12, "sql": 3, "version": "base", "wal": 787.0}
+{"blocks": 68.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.491, "database_ms": 5.8217, "elapsed_ms": 12.0035, "round": 12, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.264, "database_ms": 0.1578, "elapsed_ms": 4.3375, "found_child": false, "round": 12, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 41.0, "calls": 7.0, "case": "create", "cpu_ms": 4.371, "database_ms": 0.2314, "elapsed_ms": 7.1451, "round": 13, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 32.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.083, "database_ms": 0.1298, "elapsed_ms": 5.3614, "round": 13, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 126.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.675, "database_ms": 0.5837, "elapsed_ms": 21.7205, "round": 13, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.756, "database_ms": 0.1331, "elapsed_ms": 5.008, "round": 13, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 72.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.505, "database_ms": 5.9877, "elapsed_ms": 12.0657, "round": 13, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.3, "database_ms": 0.1218, "elapsed_ms": 4.6757, "found_child": false, "round": 13, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 46.0, "calls": 8.0, "case": "create", "cpu_ms": 4.839, "database_ms": 0.1905, "elapsed_ms": 7.7966, "round": 13, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 13.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.261, "database_ms": 0.0634, "elapsed_ms": 7.0107, "round": 13, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 97.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 15.485, "database_ms": 0.4439, "elapsed_ms": 24.2658, "round": 13, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 14.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.3, "database_ms": 0.1138, "elapsed_ms": 5.4055, "round": 13, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 61.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.799, "database_ms": 6.9255, "elapsed_ms": 13.912, "round": 13, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 98.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.846, "database_ms": 0.4958, "elapsed_ms": 21.4094, "found_child": true, "round": 13, "sql": 23, "version": "candidate", "wal": 5294.0}
+{"blocks": 46.0, "calls": 8.0, "case": "create", "cpu_ms": 6.004, "database_ms": 0.2138, "elapsed_ms": 8.7435, "round": 14, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 13.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.508, "database_ms": 0.0501, "elapsed_ms": 6.675, "round": 14, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 126.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 12.916, "database_ms": 0.4276, "elapsed_ms": 17.6004, "round": 14, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 14.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.2, "database_ms": 0.0863, "elapsed_ms": 4.2815, "round": 14, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 61.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 11.147, "database_ms": 6.5731, "elapsed_ms": 14.8736, "round": 14, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 129.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 7.669, "database_ms": 0.4861, "elapsed_ms": 13.243, "found_child": true, "round": 14, "sql": 23, "version": "candidate", "wal": 9314.0}
+{"blocks": 37.0, "calls": 7.0, "case": "create", "cpu_ms": 4.77, "database_ms": 0.1546, "elapsed_ms": 7.3952, "round": 14, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 35.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.497, "database_ms": 0.1243, "elapsed_ms": 8.5134, "round": 14, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 129.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.378, "database_ms": 0.4347, "elapsed_ms": 20.3691, "round": 14, "sql": 24, "version": "base", "wal": 5266.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.344, "database_ms": 0.127, "elapsed_ms": 4.7615, "round": 14, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 72.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 7.824, "database_ms": 5.5622, "elapsed_ms": 11.7103, "round": 14, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.311, "database_ms": 0.1234, "elapsed_ms": 4.4524, "found_child": false, "round": 14, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 40.0, "calls": 7.0, "case": "create", "cpu_ms": 4.921, "database_ms": 0.1855, "elapsed_ms": 7.3941, "round": 15, "sql": 5, "version": "base", "wal": 4914.0}
+{"blocks": 39.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.44, "database_ms": 0.1187, "elapsed_ms": 5.8759, "round": 15, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 131.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 16.023, "database_ms": 0.4841, "elapsed_ms": 21.0424, "round": 15, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.674, "database_ms": 0.1234, "elapsed_ms": 4.7493, "round": 15, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 81.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.174, "database_ms": 5.701, "elapsed_ms": 12.0149, "round": 15, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.58, "database_ms": 0.1203, "elapsed_ms": 4.7996, "found_child": false, "round": 15, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 48.0, "calls": 8.0, "case": "create", "cpu_ms": 5.886, "database_ms": 0.177, "elapsed_ms": 12.3205, "round": 15, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 13.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.233, "database_ms": 0.0488, "elapsed_ms": 6.3672, "round": 15, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 100.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 8.905, "database_ms": 0.436, "elapsed_ms": 13.681, "round": 15, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 14.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.428, "database_ms": 0.1041, "elapsed_ms": 4.6177, "round": 15, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 63.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 10.623, "database_ms": 7.2524, "elapsed_ms": 14.565, "round": 15, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 98.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.863, "database_ms": 0.364, "elapsed_ms": 19.6316, "found_child": true, "round": 15, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 48.0, "calls": 8.0, "case": "create", "cpu_ms": 5.936, "database_ms": 0.1776, "elapsed_ms": 8.6172, "round": 16, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 13.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.148, "database_ms": 0.0463, "elapsed_ms": 6.3673, "round": 16, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 134.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 14.972, "database_ms": 0.4307, "elapsed_ms": 19.8145, "round": 16, "sql": 23, "version": "candidate", "wal": 5282.0}
+{"blocks": 14.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.535, "database_ms": 0.083, "elapsed_ms": 4.6936, "round": 16, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 63.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.687, "database_ms": 6.3595, "elapsed_ms": 13.596, "round": 16, "sql": 10, "version": "candidate", "wal": 4227.0}
+{"blocks": 132.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.775, "database_ms": 0.4246, "elapsed_ms": 23.0455, "found_child": true, "round": 16, "sql": 23, "version": "candidate", "wal": 5210.0}
+{"blocks": 39.0, "calls": 7.0, "case": "create", "cpu_ms": 6.719, "database_ms": 0.1474, "elapsed_ms": 9.6563, "round": 16, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 40.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.305, "database_ms": 0.1204, "elapsed_ms": 5.275, "round": 16, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 134.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 15.49, "database_ms": 0.516, "elapsed_ms": 21.89, "round": 16, "sql": 24, "version": "base", "wal": 5266.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.436, "database_ms": 0.1163, "elapsed_ms": 4.4413, "round": 16, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 81.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.287, "database_ms": 5.2591, "elapsed_ms": 11.4227, "round": 16, "sql": 8, "version": "base", "wal": 7890.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.305, "database_ms": 0.1305, "elapsed_ms": 4.274, "found_child": false, "round": 16, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 41.0, "calls": 7.0, "case": "create", "cpu_ms": 5.698, "database_ms": 0.1891, "elapsed_ms": 8.1471, "round": 17, "sql": 5, "version": "base", "wal": 3608.0}
+{"blocks": 41.0, "calls": 5.0, "case": "replay", "cpu_ms": 3.358, "database_ms": 0.1332, "elapsed_ms": 5.445, "round": 17, "sql": 3, "version": "base", "wal": 54.0}
+{"blocks": 135.0, "calls": 24.0, "case": "cancel_bound", "cpu_ms": 16.337, "database_ms": 0.4433, "elapsed_ms": 21.5412, "round": 17, "sql": 24, "version": "base", "wal": 5210.0}
+{"blocks": 27.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.523, "database_ms": 0.1117, "elapsed_ms": 4.615, "round": 17, "sql": 3, "version": "base", "wal": 731.0}
+{"blocks": 85.0, "calls": 12.0, "case": "race_duplicate", "cpu_ms": 8.174, "database_ms": 5.7364, "elapsed_ms": 11.5658, "round": 17, "sql": 8, "version": "base", "wal": 3662.0}
+{"blocks": 28.0, "calls": 5.0, "case": "cancel_after_create", "cpu_ms": 2.366, "database_ms": 0.1539, "elapsed_ms": 8.7136, "found_child": false, "round": 17, "sql": 3, "version": "base", "wal": 1861.0}
+{"blocks": 51.0, "calls": 8.0, "case": "create", "cpu_ms": 6.43, "database_ms": 0.201, "elapsed_ms": 9.1153, "round": 17, "sql": 6, "version": "candidate", "wal": 4065.0}
+{"blocks": 13.0, "calls": 6.0, "case": "replay", "cpu_ms": 4.004, "database_ms": 0.0633, "elapsed_ms": 6.0128, "round": 17, "sql": 4, "version": "candidate", "wal": 162.0}
+{"blocks": 134.0, "calls": 23.0, "case": "cancel_bound", "cpu_ms": 15.061, "database_ms": 0.4545, "elapsed_ms": 20.3583, "round": 17, "sql": 23, "version": "candidate", "wal": 5266.0}
+{"blocks": 17.0, "calls": 5.0, "case": "cancel_first", "cpu_ms": 2.411, "database_ms": 0.0838, "elapsed_ms": 4.5932, "round": 17, "sql": 3, "version": "candidate", "wal": 447.0}
+{"blocks": 64.0, "calls": 14.0, "case": "race_duplicate", "cpu_ms": 9.729, "database_ms": 6.5725, "elapsed_ms": 13.3797, "round": 17, "sql": 10, "version": "candidate", "wal": 4345.0}
+{"blocks": 135.0, "calls": 23.0, "case": "cancel_after_create", "cpu_ms": 14.618, "database_ms": 0.4327, "elapsed_ms": 19.4863, "found_child": true, "round": 17, "sql": 23, "version": "candidate", "wal": 5210.0}

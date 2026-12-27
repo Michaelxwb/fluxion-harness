@@ -23,12 +23,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from decimal import Decimal
@@ -55,6 +57,7 @@ try:
     from sqlalchemy.pool import QueuePool
 
     from tests.capacity.profile import (
+        SLOT_KEYS,
         CapacityProfile,
         HardwareSpec,
         ProfileError,
@@ -72,8 +75,7 @@ except ModuleNotFoundError as exc:
 
 #: 四个核心逻辑业务单元（harness-arch#RULE-arch-001）；单元集合由 profile 声明，可+connector/+console-web。
 DEPLOY_UNITS = ("console-platform", "agent-runtime", "agent-worker", "im-gateway")
-#: 只有 Console 是单 Pod 容量口径（design §4.1）；Gateway 允许 N 副本。
-SINGLE_POD_UNITS = ("console-platform",)
+LIVE_KINDS = "deployments,pods,hpa,configmaps,pvc,services,pdb"
 #: 持库单元（Gateway/Connector 不持库）：PG 总连接按它们求和。
 DB_UNITS = ("console-platform", "agent-runtime", "agent-worker")
 #: 每单元 DB 池的清单键（允许按单元覆盖全局 typed 池；env 名与 SQLAlchemy 接线同源）。
@@ -140,13 +142,24 @@ class DeploymentView:
     max_replicas: int
     container: Mapping[str, Any]
     pod_spec: Mapping[str, Any]
-    pool_config: Mapping[str, str] = dataclass_field(default_factory=dict)
+    shared_config: Mapping[str, str] = dataclass_field(default_factory=dict)
 
     def env(self) -> dict[str, Mapping[str, Any]]:
         return {str(item["name"]): item for item in self.container.get("env", [])}
 
+    def effective(self) -> dict[str, str]:
+        values = dict(self.shared_config)
+        for key, item in self.env().items():
+            if "value" in item:
+                values[key] = str(item["value"])
+            else:
+                values.pop(key, None)
+        return values
+
     def env_value(self, key: str) -> str:
         item = self.env().get(key)
+        if item is None and key in self.shared_config:
+            return self.shared_config[key]
         if item is None or "value" not in item:
             raise PreflightError(f"{self.name}: 缺字面量预算键 {key}（生产清单必须列出有效值）")
         return str(item["value"])
@@ -263,7 +276,7 @@ def _hpa_for(documents: Sequence[Mapping[str, Any]], unit: str) -> Mapping[str, 
         doc
         for doc in documents
         if doc.get("kind") == "HorizontalPodAutoscaler"
-        and doc.get("metadata", {}).get("name") == f"muad-{unit}"
+        and doc.get("spec", {}).get("scaleTargetRef", {}).get("name") == f"muad-{unit}"
     ]
     if len(matches) > 1:
         raise PreflightError(f"{unit}: 重复声明 HPA（副本上界不唯一）")
@@ -285,7 +298,7 @@ def _hpa_bounds(
     return bounds
 
 
-def _pool_config(
+def _shared_config(
     documents: Sequence[Mapping[str, Any]], container: Mapping[str, Any]
 ) -> dict[str, str]:
     """按 envFrom 声明顺序提取配置，后面的 ConfigMap 覆盖同名键。"""
@@ -297,8 +310,7 @@ def _pool_config(
         data = _named(documents, "ConfigMap", ref["name"]).get("data", {})
         for key, value in data.items():
             name = source.get("prefix", "") + key
-            if name in DB_KEYS:
-                result[name] = value
+            result[name] = value
     return result
 
 
@@ -327,7 +339,7 @@ def build_units(
                 max_replicas=hpa_bounds.get(name, replicas),
                 container=containers[0],
                 pod_spec=pod_spec,
-                pool_config=_pool_config(documents, containers[0]) if name in DB_UNITS else {},
+                shared_config=_shared_config(documents, containers[0]),
             )
         )
     return tuple(views)
@@ -343,51 +355,73 @@ def check_shape(
     documents: Sequence[Mapping[str, Any]],
     resources: ResourceProfile,
 ) -> list[Violation]:
-    """单元集合由 profile 声明；副本上界与 typed `max_replica_counts` 一致；Console 单 Pod 无 HPA。"""
     violations: list[Violation] = []
-    expected = {f"muad-{name}" for name in resources.hardware}
-    deployments = {
-        str(doc.get("metadata", {}).get("name"))
-        for doc in documents
-        if doc.get("kind") == "Deployment"
-    }
-    services = {
-        str(doc.get("metadata", {}).get("name"))
-        for doc in documents
-        if doc.get("kind") == "Service"
-    }
-    if deployments != expected:
-        violations.append(
-            Violation("shape", f"渲染集合的 Deployment 必须恰好等于 profile 声明单元：{sorted(deployments)}")
-        )
-    if services != expected:
-        violations.append(
-            Violation("shape", f"渲染集合的 Service 必须恰好等于 profile 声明单元：{sorted(services)}")
-        )
+    expected = {f"muad-{name}" for name in _targets(resources)}
+    for kind in ("Deployment", "Service"):
+        actual = [d.get("metadata", {}).get("name") for d in documents if d.get("kind") == kind]
+        if set(actual) != expected or len(actual) != len(expected):
+            violations.append(Violation("shape", f"{kind} 必须恰好等于 profile 声明单元和入口"))
+    for name, count in _targets(resources).items():
+        deployment = _named(documents, "Deployment", f"muad-{name}")
+        if deployment.get("spec", {}).get("replicas") != count:
+            violations.append(Violation("shape", f"{name} 基线副本必须为 {count}"))
+        if not _valid_hpa(documents, name, resources):
+            violations.append(Violation("shape", f"{name} HPA 与 profile 固定目标或上界不符"))
     for unit in units:
-        typed_max = resources.max_replica_counts[unit.name]
-        if unit.max_replicas != typed_max:
-            violations.append(
-                Violation(
-                    "shape",
-                    f"{unit.name}: 生效副本上界 {unit.max_replicas} 必须等于 typed "
-                    f"max_replica_counts={typed_max}（PG/下游预算按该上界核算）",
-                )
-            )
-        if unit.name in SINGLE_POD_UNITS:
-            if unit.replicas != 1 or typed_max != 1:
-                violations.append(
-                    Violation(
-                        "shape",
-                        f"{unit.name}: Console 单 Pod 是容量口径（基线 {unit.replicas}、"
-                        f"typed 上界 {typed_max} 必须都为 1）",
-                    )
-                )
-            if _hpa_for(documents, unit.name) is not None:
-                violations.append(
-                    Violation("shape", f"{unit.name}: 固定单 Pod 不得声明 HPA（不能被自动扩缩绕过）")
-                )
+        args = [*unit.container.get("command", []), *unit.container.get("args", [])]
+        workers = unit.effective().get("WEB_CONCURRENCY", "1")
+        if "--workers" in args:
+            workers = (args + [""])[args.index("--workers") + 1]
+        if str(workers) != str(resources.process_counts[unit.name]):
+            violations.append(Violation("shape", f"{unit.name} 进程数与 profile 不一致"))
+        if unit.name in SLOT_KEYS:
+            key = SLOT_KEYS[unit.name]
+            if unit.effective().get(key) != str(resources.slots_per_process[unit.name]):
+                violations.append(Violation("shape", f"{unit.name} {key} 与 profile 不一致"))
     return violations
+
+
+def _targets(resources: ResourceProfile) -> dict[str, int]:
+    targets = dict(resources.replica_counts)
+    if resources.nginx_replicas:
+        targets["nginx"] = resources.nginx_replicas
+    return targets
+
+
+def _valid_hpa(documents: Sequence[Mapping[str, Any]], unit: str, resources: ResourceProfile) -> bool:
+    hpa = _hpa_for(documents, unit)
+    if unit not in SLOT_KEYS:
+        return hpa is None and resources.replica_counts.get(unit) == resources.max_replica_counts.get(unit)
+    if not hpa:
+        return False
+    spec = hpa["spec"]
+    return (spec["scaleTargetRef"].get("kind", "Deployment") == "Deployment"
+            and spec.get("minReplicas") == resources.replica_counts[unit]
+            and spec.get("maxReplicas") == resources.max_replica_counts[unit])
+
+
+def check_mounts(units: Sequence[DeploymentView], documents: Sequence[Mapping[str, Any]]) -> list[Violation]:
+    failures: list[Violation] = []
+    claims: dict[str, str] = {}
+    for unit in units:
+        if unit.name not in DEPLOY_UNITS:
+            continue
+        volumes = {v["name"]: v for v in unit.pod_spec.get("volumes", [])}
+        mounts = {v["name"]: v for v in unit.container.get("volumeMounts", [])}
+        if unit.name in SLOT_KEYS and ("emptyDir" not in volumes.get("skill-cache", {})
+                                      or "skill-cache" not in mounts):
+            failures.append(Violation("storage", f"{unit.name} 必须使用本地 Skill 缓存"))
+        for key in (("artifacts",) if unit.name == "im-gateway" else ("artifacts", "workspaces")):
+            claim = volumes.get(key, {}).get("persistentVolumeClaim", {}).get("claimName")
+            mount = mounts.get(key, {})
+            if not claim or claims.setdefault(key, claim) != claim or not mount or mount.get("readOnly"):
+                failures.append(Violation("storage", f"{unit.name} 缺少同一可写的 {key} 卷"))
+                continue
+            pvc = _named(documents, "PersistentVolumeClaim", claim)
+            if ("ReadWriteMany" not in pvc["spec"]["accessModes"]
+                    or "status" in pvc and pvc["status"].get("phase") != "Bound"):
+                failures.append(Violation("storage", f"{unit.name} {key} 必须是可用的 RWX 卷"))
+    return failures
 
 
 def _cpu_millicores(value: object) -> int:
@@ -498,7 +532,7 @@ def _check_budget_map(
             )
             continue
         # PG 池支持按组独立调参，按实际声明校验范围及总量。
-        if key in DB_KEYS:
+        if key in DB_KEYS or key in SLOT_KEYS.values():
             continue
         declared = declared_fields[field]
         if isinstance(declared, bool) or not isinstance(declared, (int, float)):
@@ -571,9 +605,9 @@ def _pool_overrides(unit: DeploymentView) -> dict[str, int | float]:
     env = unit.env()
     overrides: dict[str, int | float] = {}
     for key in _db_keys(unit):
-        if key not in env and key not in unit.pool_config:
+        if key not in env and key not in unit.shared_config:
             continue
-        raw = env[key].get("value") if key in env else unit.pool_config[key]
+        raw = env[key].get("value") if key in env else unit.shared_config[key]
         if key.endswith("TIMEOUT_SEC"):
             value: int | float = _literal_number(unit.name, key, raw)
         else:
@@ -1078,7 +1112,7 @@ def _summary(
         f"下游扇入：im-gateway 流池上界 {bound} ≤ agent-runtime 订阅容量 {capacity}",
         f"业务出站并发：im-gateway egress 上界 {egress} ≥ 目标并发 "
         f"{profile.workload.users * profile.workload.active_runs_per_user}",
-        f"排空/迁移：终止宽限 ≥ {TERMINATION_GRACE_SEC} 秒；迁移 Job 在渲染集合里",
+        f"排空：终止宽限 ≥ {TERMINATION_GRACE_SEC} 秒",
     )
 
 
@@ -1089,6 +1123,8 @@ def run_preflight(
     profile: CapacityProfile | None = None,
     settings: SharedSettings | None = None,
     pg_per_process: Mapping[str, int] | None = None,
+    helm_rendered: Path | None = None,
+    migration_versions: Sequence[str] = (),
 ) -> PreflightReport:
     """渲染正式清单并做全部发布前检查；返回报告（不打印、不退出，便于测试与复用）。"""
     resolved = profile if profile is not None else _load_profile(profile_path)
@@ -1103,7 +1139,42 @@ def run_preflight(
     resolved_settings = (
         settings if settings is not None else settings_factory(_env_file=None)
     )
-    renderer, documents = render_manifests(base_dir)
+    if helm_rendered is None:
+        renderer, documents = render_manifests(base_dir)
+        migration = check_migration(documents)
+    else:
+        renderer, documents = "helm template", _read_helm(helm_rendered)
+        migration = _manual_migration(migration_versions)
+    return _evaluate(renderer, documents, resolved, resolved_settings, pg_per_process, migration)
+
+
+def _read_helm(path: Path) -> list[Mapping[str, Any]]:
+    try:
+        documents = [doc for doc in yaml.safe_load_all(path.read_text()) if doc is not None]
+    except (OSError, yaml.YAMLError, UnicodeError):
+        raise PreflightError("无法读取 Helm 渲染清单") from None
+    if any(not isinstance(doc, dict) or doc.get("kind") == "Secret" for doc in documents):
+        raise PreflightError("仅接受不含 Secret 的渲染清单")
+    return documents
+
+
+def _manual_migration(versions: Sequence[str]) -> list[Violation]:
+    from scripts.run_required_pytest import _migration_heads
+
+    if len(versions) != 1 or set(versions) != _migration_heads():
+        return [Violation("migration", "实际数据库版本须与唯一迁移 head 一致")]
+    return []
+
+
+def _evaluate(
+    renderer: str, documents: Sequence[Mapping[str, Any]], resolved: CapacityProfile,
+    resolved_settings: SharedSettings, pg_per_process: Mapping[str, int] | None,
+    migration: Sequence[Violation],
+) -> PreflightReport:
+    assert resolved.resources is not None
+    resolved_settings = resolved_settings.model_copy(update={
+        SLOT_KEYS[unit].lower(): count for unit, count in resolved.resources.slots_per_process.items()
+    })
     units = build_units(documents, tuple(resolved.resources.hardware))
     limits = pg_per_process if pg_per_process is not None else _pg_limits(units, resolved_settings)
     violations = [
@@ -1119,85 +1190,202 @@ def run_preflight(
         *check_connector(units, documents),
         *check_drain(units, documents),
         *check_probes(units),
-        *check_migration(documents),
+        *check_mounts(units, documents),
+        *migration,
     ]
+    if renderer == "helm template":
+        for unit in units:
+            config = unit.effective()
+            if config.get("REDIS_MODE") != "cluster" or not config.get("REDIS_CLUSTER_SEEDS", "").strip():
+                violations.append(Violation("redis", f"{unit.name} 缺少内网 Cluster 配置"))
     return PreflightReport(
         renderer=renderer,
         documents=tuple(documents),
         units=units,
         violations=tuple(violations),
-        summary=_summary(units, resolved.resources, resolved_settings, limits, resolved),
+        summary=(*_summary(units, resolved.resources, resolved_settings, limits, resolved),
+                 "实际版本与单一 head 核验" if renderer == "helm template" else "迁移 Job 在渲染集合里"),
     )
 
 
-def check_live_topology(documents: Sequence[Mapping[str, Any]]) -> list[Violation]:
-    """核对真实 Deployment/Pod/HPA：Console 必须单 Pod 就绪；Gateway/Connector 允许 N 副本。
+def _active_pods(documents: Sequence[Mapping[str, Any]], unit: str) -> list[Mapping[str, Any]]:
+    return [d for d in documents if d.get("kind") == "Pod"
+            and d["metadata"].get("labels", {}).get("app") == f"muad-{unit}"
+            and d.get("status", {}).get("phase") not in ("Succeeded", "Failed")]
 
-    Gateway 曾经也按单 Pod 核对（design §4.1 已改为 N 副本）；这里只约束 Console 的容量口径，
-    其余单元只要存在且就绪（副本数与期望一致）就通过。
-    """
+
+def _ready(pod: Mapping[str, Any]) -> bool:
+    return (not pod["metadata"].get("deletionTimestamp") and pod["status"].get("phase") == "Running"
+            and any(c.get("type") == "Ready" and c.get("status") == "True"
+                    for c in pod["status"].get("conditions", [])))
+
+
+def check_live_topology(
+    documents: Sequence[Mapping[str, Any]], resources: ResourceProfile,
+) -> list[Violation]:
     violations: list[Violation] = []
-    for unit in SINGLE_POD_UNITS:
-        name = f"muad-{unit}"
-        deployments = [d for d in documents if d.get("kind") == "Deployment"
-                       and d.get("metadata", {}).get("name") == name]
-        if len(deployments) != 1:
-            violations.append(Violation("live-topology", f"{unit}: 必须存在唯一 Deployment"))
+    for unit, expected in _targets(resources).items():
+        try:
+            dep = _named(documents, "Deployment", f"muad-{unit}")
+            hpa_ok = _valid_hpa(documents, unit, resources)
+        except PreflightError as exc:
+            violations.append(Violation("live-topology", str(exc)))
             continue
-        deployment = deployments[0]
-        counts = [deployment.get("spec", {}).get("replicas"),
-                  deployment.get("status", {}).get("replicas"),
-                  deployment.get("status", {}).get("readyReplicas")]
-        if any(type(count) is not int or count != 1 for count in counts):
-            violations.append(Violation("live-topology", f"{unit}: 期望/实际/就绪副本必须均为 1"))
-        pods = [d for d in documents if d.get("kind") == "Pod"
-                and d.get("metadata", {}).get("labels", {}).get("app") == name
-                and d.get("status", {}).get("phase") not in ("Succeeded", "Failed")]
-        ready = len(pods) == 1 and not pods[0].get("metadata", {}).get("deletionTimestamp")
-        if ready:
-            ready = any(c.get("type") == "Ready" and c.get("status") == "True"
-                        for c in pods[0].get("status", {}).get("conditions", []))
-        if not ready:
-            violations.append(Violation("live-topology", f"{unit}: 必须恰好 1 个就绪 Pod，且无终止中副本"))
-        if any(d.get("kind") == "HorizontalPodAutoscaler"
-               and d.get("spec", {}).get("scaleTargetRef", {}).get("name") == name
-               for d in documents):
-            violations.append(Violation("live-topology", f"{unit}: 单 Pod 部署不得由 HPA 扩容"))
+        status = dep.get("status", {})
+        generation = dep["metadata"].get("generation")
+        counts = [dep["spec"].get("replicas"), *(status.get(k) for k in
+                  ("replicas", "updatedReplicas", "availableReplicas", "readyReplicas"))]
+        pods = _active_pods(documents, unit)
+        if (type(generation) is not int or status.get("observedGeneration") != generation
+                or any(type(n) is not int or n != expected for n in counts)
+                or len(pods) != expected or not all(_ready(p) for p in pods) or not hpa_ok):
+            violations.append(Violation("live-topology", f"{unit} 代次、副本、就绪或 HPA 不符合目标"))
     return violations
 
 
-def check_live_replicas(documents: Sequence[Mapping[str, Any]]) -> list[Violation]:
-    """Gateway/Connector 等可扩单元：期望=实际=就绪，且至少 1 个 Pod 存活（不强求副本数=1）。"""
-    violations: list[Violation] = []
-    for document in documents:
-        if document.get("kind") != "Deployment":
-            continue
-        name = str(document.get("metadata", {}).get("name"))
-        unit = name.removeprefix("muad-")
-        if unit in SINGLE_POD_UNITS:
-            continue
-        desired = document.get("spec", {}).get("replicas")
-        status = document.get("status", {})
-        actual = status.get("replicas")
-        ready = status.get("readyReplicas")
-        if type(desired) is not int or desired < 1:
-            violations.append(Violation("live-topology", f"{unit}: 期望副本数必须是正整数"))
-            continue
-        if actual != desired or ready != desired:
-            violations.append(
-                Violation(
-                    "live-topology",
-                    f"{unit}: 期望/实际/就绪副本必须一致（{desired}/{actual}/{ready}）"
-                    "，扩缩未结束不得开始压测",
-                )
-            )
-    return violations
+@dataclass(frozen=True, slots=True)
+class Member:
+    uid: str
+    container: str
+    restarts: int
+    processes: tuple[tuple[int, int], ...]
+    config: str
+
+
+def window_identity(before: Mapping[str, Member], after: Mapping[str, Member]) -> str:
+    if not before or before != after or len({m.uid for m in before.values()}) != len(before):
+        raise PreflightError("采样成员、进程或配置漂移，窗口无效")
+    return _digest(sorted((p, str(m)) for p, m in before.items()))
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def check_processes(
+    unit: str, processes: tuple[tuple[int, int], ...], published: Sequence[int], target: ResourceProfile,
+) -> None:
+    expected = target.process_counts[unit]
+    pids = {pid for pid, _ in processes}
+    if (len(pids) != expected or len(processes) != expected
+            or (expected > 1 or published) and sorted(pids) != sorted(published)):
+        raise PreflightError(f"{unit} 服务进程与指标覆盖不完整")
+
+
+# 在容器内读取服务进程和 cgroup，配置值只在容器内计算摘要。
+_INSPECT = r"""
+import json, os, re, hashlib, sys, urllib.request
+from pathlib import Path
+port, slot, keys = sys.argv[1:]
+processes = []
+for path in Path('/proc').glob('[0-9]*/cmdline'):
+    pid = int(path.parent.name)
+    if pid == os.getpid():
+        continue
+    try:
+        args = path.read_bytes().split(b'\0')
+        start = int((path.parent/'stat').read_text().rsplit(')', 1)[1].split()[19])
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    if any(a.endswith(b'uvicorn') or a.startswith(b'from multiprocessing.spawn import spawn_main')
+           for a in args):
+        processes.append((pid, start, b'--workers' in args))
+if any(not parent for _, _, parent in processes):
+    processes = [p for p in processes if not p[2]]
+body = urllib.request.urlopen('http://127.0.0.1:'+port+'/metrics',timeout=6).read().decode()
+published = re.findall(r'^muad_process_up\{pid="(\d+)"\} 1(?:\.0+)?$', body, re.M)
+slots = int(os.environ[slot]) if slot else None
+if slot == 'RUNTIME_EXECUTION_CONCURRENCY':
+    slots = int(float(re.search(r'^runtime_execution_slots (\S+)',body,re.M)[1]))
+cg = Path('/sys/fs/cgroup')
+quota, period = map(int,(cg/'cpu.max').read_text().split())
+config = {k:os.environ.get(k) for k in json.loads(keys)}
+print(json.dumps(dict(processes=sorted((p,t) for p,t,_ in processes), published=list(map(int,published)),
+    slots=slots,cpu=quota*1000/period,memory=int((cg/'memory.max').read_text()),
+    config=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest())))
+"""
+
+
+def _inspect(
+    namespace: str, pod: str, view: DeploymentView, target: ResourceProfile,
+) -> tuple[tuple[int, int], ...]:
+    unit = view.name
+    config = view.effective()
+    port = view.container["ports"][0]["containerPort"]
+    try:
+        command = ["kubectl", "--namespace", namespace, "exec", pod, "--", "python", "-c", _INSPECT,
+                   str(port), SLOT_KEYS.get(unit, ""), json.dumps(sorted(config))]
+        result = subprocess.run(command, text=True, capture_output=True, check=True, timeout=20)
+        info = json.loads(result.stdout)
+        processes = tuple((int(pid), int(start)) for pid, start in info["processes"])
+        check_processes(unit, processes, info["published"], target)
+        hardware = _hardware_from_manifest(view.container)
+        if (info["cpu"] != hardware.cpu_limit_millicores
+                or info["memory"] != hardware.memory_limit_mb * 1024**2
+                or info["slots"] != target.slots_per_process.get(unit)
+                or info["config"] != _digest(config)):
+            raise PreflightError(f"{pod} cgroup、槽或生效配置与声明不一致")
+        return processes
+    except (KeyError, IndexError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+        raise PreflightError(f"{pod} 无法核实进程或资源") from None
+
+
+def capture_members(
+    namespace: str, documents: Sequence[Mapping[str, Any]], resources: ResourceProfile,
+) -> dict[str, Member]:
+    errors = check_live_topology(documents, resources)
+    if errors:
+        raise PreflightError("，".join(e.message for e in errors))
+    views = build_units(documents, tuple(_targets(resources)))
+
+    def member(pair: tuple[DeploymentView, Mapping[str, Any]]) -> tuple[str, Member]:
+        unit, pod = pair
+        meta = pod["metadata"]
+        name = meta["name"]
+        status = pod["status"].get("containerStatuses", [])
+        if (len(status) != 1 or not status[0].get("ready") or not status[0].get("containerID")
+                or not status[0].get("imageID") or not meta.get("uid")):
+            raise PreflightError(f"{name} 容器身份缺失")
+        processes = () if unit.name == "nginx" else _inspect(namespace, name, unit, resources)
+        deployment = _named(documents, "Deployment", f"muad-{unit.name}")
+        digest = _digest([deployment["metadata"]["generation"], deployment["spec"],
+                          unit.effective(), status[0]["imageID"]])
+        return name, Member(
+            meta["uid"], status[0]["containerID"], status[0]["restartCount"], processes, digest,
+        )
+
+    pairs = [(u, p) for u in views for p in _active_pods(documents, u.name)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        members = dict(pool.map(member, pairs))
+    if len(members) != len(pairs):
+        raise PreflightError("Pod 身份重复")
+    window_identity(members, members)
+    return members
+
+
+def live_snapshot(
+    namespace: str, profile: CapacityProfile, rendered: Sequence[DeploymentView],
+) -> dict[str, Member]:
+    resources = profile.resources
+    if resources is None:
+        raise PreflightError("实况检查需要资源目标")
+    documents = _read_live_resources(namespace)
+    views = build_units(documents, tuple(resources.hardware))
+    violations = [*check_resource_declarations(views, resources), *check_mounts(views, documents),
+                  *check_probes(views), *check_drain(views, documents), *check_connector(views, documents)]
+    for view, expected in zip(views, rendered, strict=True):
+        if (view.name != expected.name or view.effective() != expected.effective()
+                or view.container.get("image") != expected.container.get("image")):
+            violations.append(Violation("config", f"{view.name} 生效配置或镜像与渲染不一致"))
+    if violations:
+        raise PreflightError("，".join(e.message for e in violations))
+    return capture_members(namespace, documents, resources)
 
 
 def _read_live_resources(namespace: str) -> list[dict[str, Any]]:
     try:
         result = subprocess.run(
-            ["kubectl", "--namespace", namespace, "get", "deployments,pods,hpa", "-o", "json"],
+            ["kubectl", "--namespace", namespace, "get", LIVE_KINDS, "-o", "json"],
             capture_output=True, text=True, timeout=30, check=True,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1218,7 +1406,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--base", type=Path, default=DEFAULT_BASE, help="kustomize base 目录")
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="typed 容量 profile")
-    parser.add_argument("--live-namespace", help="额外核对实际集群的 Console/Gateway 单 Pod 约束")
+    parser.add_argument("--live-namespace", help="按 profile 核对实际副本及进程")
+    parser.add_argument("--helm-rendered", type=Path, help="已合并共享配置、Redis 补丁及 PVC 的 Helm 清单")
+    parser.add_argument("--migration-version", action="append", default=[], help="每条实际迁移版本传一次")
     return parser.parse_args(argv)
 
 
@@ -1226,12 +1416,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI：0 通过；1 存在阻断发布的违规；2 无法给出结论（渲染/配置读取失败）。"""
     args = _parse_args(argv)
     try:
-        report = run_preflight(args.base, args.profile)
+        profile = _load_profile(args.profile)
+        report = run_preflight(args.base, profile=profile, helm_rendered=args.helm_rendered,
+                               migration_versions=args.migration_version)
         violations = list(report.violations)
         if args.live_namespace:
-            live = _read_live_resources(args.live_namespace)
-            violations.extend(check_live_topology(live))
-            violations.extend(check_live_replicas(live))
+            live_snapshot(args.live_namespace, profile, report.units)
     except PreflightError as exc:
         print(f"预检无法给出结论（阻断发布）：{exc}", file=sys.stderr)
         return 2
@@ -1246,7 +1436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     if args.live_namespace:
         print(
-            f"实时拓扑通过（{args.live_namespace}）：Console=1 Pod；Gateway/Connector 期望=实际=就绪"
+            f"实时拓扑通过（{args.live_namespace}）：副本、进程、执行槽与目标一致"
         )
     print("预检通过：可以发布")
     return 0

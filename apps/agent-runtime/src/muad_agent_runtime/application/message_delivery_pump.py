@@ -19,7 +19,6 @@ import asyncio
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic as _monotonic
 from typing import Any, Literal, Protocol, cast
@@ -46,7 +45,6 @@ from ..infrastructure.gateway_delivery_client import (
 )
 from ..infrastructure.models.runtime import (
     MessageDelivery,
-    MessageDeliveryAttempt,
     RunInterrupt,
     RunRecord,
 )
@@ -689,13 +687,21 @@ async def deliver_registered_now(
         return MessageSendOutcome(
             outcome=_receipt_outcome(lease.state, lease.receipt), result=None
         )
-    deadline = datetime.now(UTC) + timedelta(seconds=wait_sec)
-    while datetime.now(UTC) < deadline:
+    return await wait_for_receipt(
+        sessions, tenant_id=intent.tenant_id, message_key=intent.message_key,
+        target_key=intent.target_key, wait_sec=wait_sec,
+    )
+
+
+async def wait_for_receipt(
+    sessions: SessionFactoryProvider, *, tenant_id: str, message_key: str, target_key: str,
+    wait_sec: float,
+) -> MessageSendOutcome:
+    """Observe the original sender. Never reserve another lease for a pending replay."""
+    deadline = asyncio.get_running_loop().time() + wait_sec
+    while asyncio.get_running_loop().time() < deadline:
         state, result = await _current_receipt(
-            sessions,
-            tenant_id=intent.tenant_id,
-            message_key=intent.message_key,
-            target_key=intent.target_key,
+            sessions, tenant_id=tenant_id, message_key=message_key, target_key=target_key,
         )
         if state in {MESSAGE_DELIVERED, MESSAGE_DEGRADED, MESSAGE_FAILED, MESSAGE_CANCELLED, MESSAGE_UNKNOWN}:
             return MessageSendOutcome(
@@ -714,22 +720,17 @@ async def _current_receipt(
     target_key: str,
 ) -> tuple[str, dict[str, JsonValue] | None]:
     async with sessions()() as session:
-        row = await session.scalar(
-            sa.select(MessageDelivery).where(
+        row = (await session.execute(
+            sa.select(MessageDelivery.status, MessageDelivery.delivery_result["result"]).where(
                 MessageDelivery.tenant_id == tenant_id,
                 MessageDelivery.message_key == message_key,
                 MessageDelivery.target_key == target_key,
+                MessageDelivery.is_deleted.is_(False),
             )
-        )
-        if row is None:
-            return MESSAGE_UNKNOWN, None
-        result = await session.scalar(
-            sa.select(MessageDeliveryAttempt.result_json)
-            .where(MessageDeliveryAttempt.delivery_id == row.id)
-            .order_by(MessageDeliveryAttempt.attempt_no.desc(), MessageDeliveryAttempt.id.desc())
-            .limit(1)
-        )
-    return row.status, dict(result) if isinstance(result, dict) else None
+        )).one_or_none()
+    if row is None:
+        return MESSAGE_UNKNOWN, None
+    return row.status, row[1] if isinstance(row[1], dict) else None
 
 
 def _confirmed_outcome(state: str, outcome: MessageSendOutcome) -> MessageDeliveryOutcome:

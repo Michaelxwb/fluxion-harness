@@ -17,10 +17,13 @@ from muad_api.error_codes import ErrorCode
 from muad_api.errors import AppError
 from muad_api.security import require_internal_service
 from muad_contracts import (
+    ModelAttemptFact,
+    TaskAttemptCheck,
     TaskCallSettlement,
     TaskCapacityGrant,
     TaskCapacityRelease,
     TaskCapacityReservationRequest,
+    TaskCapacitySelection,
     TaskLeaseRenewal,
 )
 from muad_contracts.model_control import (
@@ -30,7 +33,6 @@ from muad_contracts.model_control import (
 )
 from muad_contracts.model_pool import (
     ModelCallSettlement,
-    ModelCapacityReservationRequest,
     ProbeCallSettlement,
     ProbeCapacityGrant,
     ProbeCapacityRelease,
@@ -221,7 +223,7 @@ ActorDep = Annotated[uuid.UUID, Depends(require_actor_user_id)]
 
 
 class TaskCapacityPort:
-    """API-29 受信适配层：Task 归属只在 reserve 复核 PG；存量收口按冻结 actor。"""
+    """API-29 受信适配层：预占与恢复核实复核 Task 归属；存量收口按冻结 actor。"""
 
     def __init__(
         self, session_factory_provider: SessionFactoryProvider, service: ModelCapacityService
@@ -235,30 +237,28 @@ class TaskCapacityPort:
         tenant_id: str,
         actor_user_id: uuid.UUID,
         request: TaskCapacityReservationRequest,
-    ) -> TaskCapacityGrant:
-        task_execution_id = request.owner.task_execution_id
-        reservation = await self._service.reserve(
-            tenant_id=tenant_id,
-            lease_owner=task_lease_owner(task_execution_id),
-            request=ModelCapacityReservationRequest(
-                call_attempt_id=request.call_attempt_id,
-                model_id=request.model_id,
-                deployment_id=request.deployment_id,
-                credential_id=request.credential_id,
-                credential_revision=request.credential_revision,
-                key_resource_id=request.key_resource_id,
-                quota_group_id=request.quota_group_id,
-                owner=TaskCallOwner(task_execution_id=task_execution_id),
-                workload="BACKGROUND",
-                deadline_at=request.deadline_at,
-                reserved_tokens=request.reserved_tokens,
-            ),
-            task_actor_user_id=actor_user_id,
+    ) -> TaskCapacitySelection:
+        reservation = await self._service.reserve_task(
+            tenant_id=tenant_id, actor_user_id=actor_user_id, request=request,
         )
-        return TaskCapacityGrant(
+        routing = reservation.routing
+        if reservation.reused or routing is None:
+            raise AppError(ErrorCode.MODEL_CALL_OUTCOME_UNKNOWN)
+        return TaskCapacitySelection(
+            member_index=next(
+                i for i, member in enumerate(request.members) if member.deployment_id == routing.deployment_id
+            ),
             reservation_id=reservation.reservation_id,
             epoch=reservation.epoch,
             lease_until=reservation.lease_until,
+        )
+
+    async def verify(
+        self, *, tenant_id: str, actor_user_id: uuid.UUID, request: TaskAttemptCheck,
+    ) -> dict[uuid.UUID, ModelAttemptFact]:
+        return await self._service.verify_attempts(
+            tenant_id=tenant_id, actor_user_id=actor_user_id, attempts=request.attempts,
+            owner=TaskCallOwner(task_execution_id=request.owner.task_execution_id),
         )
 
     async def renew(
@@ -335,9 +335,17 @@ async def reserve_task(
     tenant: TenantDep,
     actor: ActorDep,
     port: TaskCapacityPortDep,
-) -> ApiResponse[TaskCapacityGrant]:
+) -> ApiResponse[TaskCapacitySelection]:
     grant = await port.reserve(tenant_id=tenant, actor_user_id=actor, request=body)
     return ok(request.app.state.message_catalog, grant)
+
+
+@router.post("/task-reservations/verify")
+async def verify_task_attempts(
+    body: TaskAttemptCheck, request: Request, tenant: TenantDep, actor: ActorDep, port: TaskCapacityPortDep,
+) -> ApiResponse[dict[uuid.UUID, ModelAttemptFact]]:
+    facts = await port.verify(tenant_id=tenant, actor_user_id=actor, request=body)
+    return ok(request.app.state.message_catalog, facts)
 
 
 @router.post("/task-reservations/{reservation_id}/renew")

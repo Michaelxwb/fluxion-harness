@@ -21,7 +21,8 @@ import os
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -104,6 +105,16 @@ class EventBatchEntry:
     flush_now: bool = False
     #: 提交成功后执行（tail 唤醒）；失败不执行，且失败不影响事实写入。
     on_commit: Callable[[CanonicalEvent | None], Awaitable[None]] | None = None
+
+
+@contextmanager
+def _time_phase(metric: str) -> Iterator[None]:
+    """只记录已进入的阶段，失败或取消仍保留实际等待。"""
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        record_latency(metric, time.monotonic() - started)
 
 
 def _batch_bucket(size: int) -> str:
@@ -318,19 +329,16 @@ class EventBatcher:
         committed: list[_Pending] = []
         try:
             async with self._session_factory()() as session:
-                lock_started = time.monotonic()
-                present, fences = await self._lock_sources(session, batch)
-                record_latency(EVENT_BATCH_LOCK_SECONDS, time.monotonic() - lock_started)
-                clock_started = time.monotonic()
-                now = await database_now(session)
-                record_latency(EVENT_BATCH_CLOCK_SECONDS, time.monotonic() - clock_started)
+                with _time_phase(EVENT_BATCH_LOCK_SECONDS):
+                    present, fences = await self._lock_sources(session, batch)
+                with _time_phase(EVENT_BATCH_CLOCK_SECONDS):
+                    now = await database_now(session)
                 ready = self._validate(batch, present, fences, now)
                 ready = self._filter_group_errors(grouped, ready)
                 ready = await self._resolve_idempotent(session, ready)
                 ready = self._filter_group_errors(grouped, ready)
-                seq_started = time.monotonic()
-                await self._assign_sequences(session, ready)
-                record_latency(EVENT_BATCH_SEQ_SECONDS, time.monotonic() - seq_started)
+                with _time_phase(EVENT_BATCH_SEQ_SECONDS):
+                    await self._assign_sequences(session, ready)
                 ready = self._filter_group_errors(grouped, ready)
                 await self._insert_and_commit(session, ready)
                 committed = ready
@@ -380,16 +388,10 @@ class EventBatcher:
             session.add(row)
             if local_delta and not session.sync_session.expire_on_commit:
                 pending.delta = row
-        insert_started = time.monotonic()
-        try:
+        with _time_phase(EVENT_BATCH_INSERT_SECONDS):
             await session.flush()
-        finally:
-            record_latency(EVENT_BATCH_INSERT_SECONDS, time.monotonic() - insert_started)
-        commit_started = time.monotonic()
-        try:
+        with _time_phase(EVENT_BATCH_COMMIT_SECONDS):
             await session.commit()
-        finally:
-            record_latency(EVENT_BATCH_COMMIT_SECONDS, time.monotonic() - commit_started)
 
     def _record_batch_metrics(self, batch: Sequence[_Pending]) -> None:
         if not batch:
@@ -441,47 +443,57 @@ class EventBatcher:
         conversation_ids = sorted({p.entry.conversation_id for p in batch})
         tenant_ids = sorted({p.entry.tenant_id for p in batch})
         run_ids = sorted({p.entry.run_id for p in batch})
-        conversation_started = time.monotonic()
-        conversation_rows = (
-            await session.execute(
-                sa.select(Conversation.tenant_id, Conversation.id)
-                .where(
-                    Conversation.id.in_(conversation_ids),
-                    Conversation.tenant_id.in_(tenant_ids),
-                    Conversation.is_deleted.is_(False),
+        with _time_phase(EVENT_BATCH_CONVERSATION_LOCK_SECONDS):
+            conversation_rows = (
+                await session.execute(
+                    sa.select(Conversation.tenant_id, Conversation.id)
+                    .where(
+                        Conversation.id.in_(conversation_ids),
+                        Conversation.tenant_id.in_(tenant_ids),
+                        Conversation.is_deleted.is_(False),
+                    )
+                    .order_by(Conversation.id)
+                    .with_for_update()
                 )
-                .order_by(Conversation.id)
-                .with_for_update()
-            )
-        ).all()
-        record_latency(
-            EVENT_BATCH_CONVERSATION_LOCK_SECONDS,
-            time.monotonic() - conversation_started,
-        )
+            ).all()
         present = {
             (str(tenant_id), cast_uuid(conversation_id))
             for tenant_id, conversation_id in conversation_rows
         }
-        run_started = time.monotonic()
-        run_rows = (
+        fences = await self._lock_runs(session, run_ids)
+        with _time_phase(EVENT_BATCH_CONTINUATION_LOCK_SECONDS):
             await session.execute(
-                sa.select(
-                    RunRecord.id,
-                    RunRecord.tenant_id,
-                    RunRecord.conversation_id,
-                    RunRecord.status,
-                    RunRecord.lease_owner,
-                    RunRecord.execution_epoch,
-                    RunRecord.lease_until,
-                    RunRecord.deadline_at,
+                sa.select(RunContinuation.run_id)
+                .where(
+                    RunContinuation.run_id.in_(run_ids),
+                    RunContinuation.is_deleted == sa.false(),
                 )
-                .where(RunRecord.id.in_(run_ids), RunRecord.is_deleted.is_(False))
-                .order_by(RunRecord.id)
+                .order_by(RunContinuation.run_id)
                 .with_for_update()
             )
-        ).all()
-        record_latency(EVENT_BATCH_RUN_LOCK_SECONDS, time.monotonic() - run_started)
-        fences = {
+        return present, fences
+
+    @staticmethod
+    async def _lock_runs(session: AsyncSession, run_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, _RunFence]:
+        with _time_phase(EVENT_BATCH_RUN_LOCK_SECONDS):
+            run_rows = (
+                await session.execute(
+                    sa.select(
+                        RunRecord.id,
+                        RunRecord.tenant_id,
+                        RunRecord.conversation_id,
+                        RunRecord.status,
+                        RunRecord.lease_owner,
+                        RunRecord.execution_epoch,
+                        RunRecord.lease_until,
+                        RunRecord.deadline_at,
+                    )
+                    .where(RunRecord.id.in_(run_ids), RunRecord.is_deleted.is_(False))
+                    .order_by(RunRecord.id)
+                    .with_for_update()
+                )
+            ).all()
+        return {
             cast_uuid(row.id): _RunFence(
                 id=cast_uuid(row.id),
                 tenant_id=str(row.tenant_id),
@@ -494,21 +506,6 @@ class EventBatcher:
             )
             for row in run_rows
         }
-        continuation_started = time.monotonic()
-        await session.execute(
-            sa.select(RunContinuation.run_id)
-            .where(
-                RunContinuation.run_id.in_(run_ids),
-                RunContinuation.is_deleted == sa.false(),
-            )
-            .order_by(RunContinuation.run_id)
-            .with_for_update()
-        )
-        record_latency(
-            EVENT_BATCH_CONTINUATION_LOCK_SECONDS,
-            time.monotonic() - continuation_started,
-        )
-        return present, fences
 
     def _validate(
         self,

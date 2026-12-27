@@ -221,6 +221,9 @@ async def test_drain_reads_after_publish_and_preserves_full_batch_hint(async_too
     factory, context, skill, run, identity = await running_source(async_tool_database)
     port = DurableRuntimeEventPort(factory, identity)
     op = await operation(factory, context, skill)
+    with _capture_sql(async_tool_database) as before:
+        assert await port.drain_ready(0, 1) == ExecutionEventBatch((), 0)
+    assert len(before) == 1
     request = await receipt(factory, run, op, {"result": "ready"})
     with _capture_sql(async_tool_database) as statements:
         batch = await port.drain_ready(0, 1)
@@ -228,4 +231,199 @@ async def test_drain_reads_after_publish_and_preserves_full_batch_hint(async_too
     assert "BACKGROUND_RESULT" in batch.messages[0].content
     assert str(request.event_id) in batch.messages[0].content
     assert sum("tool_result_inbox" in sql and "statement_timestamp()" in sql for sql in statements) == 1
+    with _capture_sql(async_tool_database) as published:
+        assert await port.drain_ready(0, 1) == replace(batch, has_more=False)
+    assert len(published) == 2
     assert await port.drain_ready(batch.cursor, 1) == ExecutionEventBatch((), batch.cursor)
+
+
+async def test_approved_dispatch_inherits_only_live_prior_writes(async_tool_database) -> None:
+    from muad_agent_core.agent.termination import FailureState
+    from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
+
+    factory, _, _, run, _ = await running_source(async_tool_database)
+    run.lease_owner = "original"
+    previous = uuid4()
+    async with factory.begin() as session:
+        for owner, target, base in ((previous, "prior", 100), (run.id, "current", 200)):
+            common = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=owner)
+            session.add_all([
+                CanonicalEvent(**common, seq=base, event_type="ASSISTANT_TURN",
+                               payload_json={"tool_calls": [{"id": "call", "name": "execute"}]}),
+                CanonicalEvent(**common, seq=base+1, event_type="TOOL_CALL", payload_json={
+                    "tool_call_id": "call", "state": "COMPLETED", "handler_entered": False,
+                    "outcome": {"error_code": "COMMAND_REVIEW_PENDING"},
+                }),
+                CanonicalEvent(**common, seq=base+2, event_type="TOOL_CALL_STARTED", payload_json={
+                    "tool_call_id": "call", "state": "STARTED", "name": "execute",
+                    "effect": "WRITE", "write_targets": [target],
+                }),
+            ])
+    for epoch in (1, 2):
+        run.execution_epoch = epoch
+        with _capture_sql(async_tool_database) as statements:
+            checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
+        state = FailureState.from_payload(checkpoint.failure_state)
+        assert state.unknown_write_targets == ({"prior"} if epoch == 1 else {"prior", "current"})
+        assert "prior" not in state.unknown_target_sources
+        assert len(statements) == epoch + 1
+        assert "run_continuation" in statements[0] and "canonical_event.seq" in statements[0]
+        for statement in statements[1:]:
+            assert "runtime.canonical_event.tenant_id = " in statement
+            assert "runtime.canonical_event.conversation_id = " in statement
+        history = statements[-1]
+        assert "runtime.canonical_event.run_id != " in history
+        assert "runtime.canonical_event.seq > " in history
+        assert "GROUP BY" in history
+        if epoch == 2:
+            assert "runtime.canonical_event.run_id = " in statements[1]
+            assert statements[1].rstrip().endswith("ORDER BY runtime.canonical_event.seq")
+            assert state.unknown_target_sources["current"] == "call"
+            assert checkpoint.tool_calls == 1 and checkpoint.turns == 1
+
+
+
+@pytest.mark.parametrize("binding", ["valid", "wrong-task", "wrong-operation"])
+async def test_handoff_requires_both_operation_and_task_bindings(async_tool_database, binding: str) -> None:
+    from muad_agent_core.agent.termination import FailureState
+    from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
+    from muad_agent_runtime.infrastructure.models.async_tools import ToolOperation
+
+    factory, context, skill, run, _ = await running_source(async_tool_database)
+    op = await operation(factory, context, skill)
+    task_id = uuid4()
+    async with factory.begin() as session:
+        await session.execute(
+            sa.update(ToolOperation).where(ToolOperation.id == op.id).values(task_id=task_id)
+        )
+        common = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id)
+        session.add_all([
+            CanonicalEvent(**common, seq=101, event_type="ASSISTANT_TURN",
+                           payload_json={"tool_calls": [{"id": "call-1", "name": "execute"}]}),
+            CanonicalEvent(**common, seq=102, event_type="TOOL_CALL_STARTED", payload_json={
+                "tool_call_id": "call-1", "state": "STARTED", "name": "execute",
+                "effect": "WRITE", "write_targets": ["scope"], "execution_mode": "ASYNC",
+            }),
+            CanonicalEvent(**common, seq=103, event_type="TOOL_TASK_ACCEPTED", payload_json={
+                "source_tool_call_id": "call-1",
+                "task_id": str(uuid4() if binding == "wrong-task" else task_id),
+                "operation_id": str(uuid4() if binding == "wrong-operation" else op.id),
+            }),
+        ])
+    run.lease_owner = "original"
+    run.execution_epoch = 2
+    for original in (True, False):
+        if not original:
+            run.id = uuid4()
+            run.execution_epoch = 1
+        checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
+        writes = FailureState.from_payload(checkpoint.failure_state).unknown_write_targets
+        assert writes == (set() if binding == "valid" else {"scope"})
+
+
+async def test_only_clean_first_execution_proves_prior_dispatches(async_tool_database) -> None:
+    from muad_agent_runtime.application.async_tools.continuation_service import (
+        ExecutionLifecycle,
+        bind_execution_lifecycle,
+        reset_execution_lifecycle,
+    )
+    from muad_agent_runtime.application.dispatch_history import VERIFIED_WRITES
+    from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
+    from muad_agent_runtime.application.executor import ExecutorEvent
+    from muad_agent_runtime.application.run_service import _terminal_status, _track_dispatch
+    from muad_contracts import RunStatus
+
+    factory, _, _, run, identity = await running_source(async_tool_database)
+    run.lease_owner = identity.owner
+    token = bind_execution_lifecycle(ExecutionLifecycle())
+    try:
+        run.execution_epoch = 1
+        with _capture_sql(async_tool_database) as queries:
+            await execution_checkpoint(factory, run, policy_json={})
+        assert len(queries) == 1
+        assert VERIFIED_WRITES not in _terminal_status(RunStatus.CANCELLED)
+        _track_dispatch(ExecutorEvent("assistant.turn", {"tool_calls": [{"id": "c"}]}))
+        _track_dispatch(ExecutorEvent("tool.started", {"tool_call_id": "c", "name": "write"}))
+        assert VERIFIED_WRITES not in _terminal_status(RunStatus.COMPLETED)
+        data = {"tool_call_id": "c", "state": "COMPLETED", "handler_entered": True,
+                "tool_name": "other", "outcome": {"outcome_known": True}}
+        _track_dispatch(ExecutorEvent("tool.completed", data))
+        assert VERIFIED_WRITES not in _terminal_status(RunStatus.COMPLETED)
+        _track_dispatch(ExecutorEvent("tool.completed", {**data, "tool_name": "write"}))
+        assert _terminal_status(RunStatus.COMPLETED)[VERIFIED_WRITES] is True
+        _track_dispatch(ExecutorEvent("tool.started", {"tool_call_id": "d", "name": "write"}))
+        for known in (False, True):
+            _track_dispatch(ExecutorEvent("tool.completed", {
+                **data, "tool_name": "write", "tool_call_id": "d", "outcome": {"outcome_known": known},
+            }))
+        assert VERIFIED_WRITES not in _terminal_status(RunStatus.COMPLETED)
+        run.execution_epoch = 2
+        await execution_checkpoint(factory, run, policy_json={})
+        assert VERIFIED_WRITES not in _terminal_status(RunStatus.COMPLETED)
+    finally:
+        reset_execution_lifecycle(token)
+
+
+async def test_verified_prefix_does_not_hide_later_writes_or_cross_tenants(async_tool_database) -> None:
+    from muad_agent_core.agent.termination import FailureState
+    from muad_agent_runtime.application.dispatch_history import VERIFIED_WRITES
+    from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
+    from muad_agent_runtime.infrastructure.models.runtime import RunRecord, RunSubmission
+
+    factory, _, _, run, identity = await running_source(async_tool_database)
+    run.lease_owner = identity.owner
+    owner = run.id
+    scope = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=owner)
+    start = {"tool_call_id": "c", "name": "write", "write_targets": ["later"]}
+    async with factory.begin() as session:
+        await session.execute(sa.update(RunRecord).where(RunRecord.id == owner).values(status="COMPLETED"))
+        session.add(CanonicalEvent(**scope, seq=1, event_type="USER_MESSAGE", payload_json={}))
+        session.add(RunSubmission(
+            **scope, endpoint="create-run", first_seq=1, last_seq=1, status="CLOSED",
+            actor_user_id=run.user_id, idempotency_key=uuid4().hex, request_fingerprint=uuid4().hex,
+            terminal_result_json={"status": "COMPLETED", VERIFIED_WRITES: True},
+        ))
+    run.id, run.execution_epoch = uuid4(), 1
+    with _capture_sql(async_tool_database) as queries:
+        await execution_checkpoint(factory, run, policy_json={})
+    assert len(queries) == 1
+    async with factory.begin() as session:
+        session.add(CanonicalEvent(**scope, seq=2, event_type="TOOL_CALL_STARTED", payload_json=start))
+        session.add(RunSubmission(
+            **{**scope, "tenant_id": "foreign"}, endpoint="create-run", first_seq=1, last_seq=2,
+            status="CLOSED", actor_user_id=run.user_id, idempotency_key=uuid4().hex,
+            request_fingerprint=uuid4().hex, terminal_result_json={VERIFIED_WRITES: True},
+        ))
+    with _capture_sql(async_tool_database) as queries:
+        checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
+    assert len(queries) == 2
+    assert FailureState.from_payload(checkpoint.failure_state).unknown_write_targets == {"later"}
+
+
+@pytest.mark.parametrize("case", ["duplicate", "wrong-name", "unknown-first", "missing-outcome"])
+async def test_ambiguous_closures_cannot_release_prior_writes(async_tool_database, case: str) -> None:
+    from muad_agent_core.agent.termination import FailureState
+    from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
+
+    factory, _, _, run, identity = await running_source(async_tool_database)
+    run.lease_owner = identity.owner
+    run.execution_epoch = 1
+    scope = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=uuid4())
+    calls = [{"id": "c", "name": "write"}] * (2 if case == "duplicate" else 1)
+    done = {"tool_call_id": "c", "state": "COMPLETED", "handler_entered": False,
+            "tool_name": "other" if case == "wrong-name" else "write"}
+    async with factory.begin() as session:
+        session.add_all([
+            CanonicalEvent(**scope, seq=1, event_type="ASSISTANT_TURN", payload_json={"tool_calls": calls}),
+            CanonicalEvent(**scope, seq=2, event_type="TOOL_CALL_STARTED", payload_json={
+                "tool_call_id": "c", "name": "write", "write_targets": ["pending"],
+            }),
+            CanonicalEvent(**scope, seq=4, event_type="TOOL_CALL",
+                           payload_json=done if case == "missing-outcome" else {**done, "outcome": {}}),
+        ])
+        if case == "unknown-first":
+            session.add(CanonicalEvent(**scope, seq=3, event_type="TOOL_CALL", payload_json={
+                **done, "handler_entered": True, "outcome": {"outcome_known": False},
+            }))
+    checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
+    assert FailureState.from_payload(checkpoint.failure_state).unknown_write_targets == {"pending"}

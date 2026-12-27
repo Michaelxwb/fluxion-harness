@@ -81,7 +81,7 @@ async def test_worker_authorized_platform_and_denial(tmp_path: Path, tenant: Ten
         )
         definition = execute_definition(
             workspace=workspace.execute, skill=None, platforms=workspace.supports_platforms,
-            multi_tool=True, write_targets=lambda _: frozenset({"workspace"}),
+            multi_tool=True, manifests={}, workspace_target="workspace",
         )
         assert definition.input_schema["properties"]["target"]["enum"] == ["workspace"]
         handler = definition.handler
@@ -90,6 +90,8 @@ async def test_worker_authorized_platform_and_denial(tmp_path: Path, tenant: Ten
                 "command": "session-manager get-state --platform mssp"}
         result = await handler(args, call=ToolCall(call_id="ok", name="execute", arguments=args))
         assert "sessionStateFile" in result.content
+        assert definition.write_targets is not None
+        assert definition.write_targets(args) == {"workspace", "platform:mssp"}
         bad = {**args, "platforms": ["mssp", "unauthorized"]}
         with pytest.raises(ToolError, match="platform session unavailable"):
             await handler(bad, call=ToolCall(call_id="denied", name="execute", arguments=bad))
@@ -161,7 +163,7 @@ async def test_worker_workspace_without_service_token_does_not_expose_platforms(
         skill=None,
         platforms=workspace.supports_platforms,
         multi_tool=True,
-        write_targets=lambda _: frozenset({"workspace"}),
+        manifests={}, workspace_target="workspace",
     )
     assert "platforms" not in definition.input_schema["properties"]
     with pytest.raises(ToolError) as excinfo:
@@ -217,7 +219,7 @@ async def test_worker_workspace_omitted_platforms_lists_sessions_and_denies_stat
             skill=None,
             platforms=workspace.supports_platforms,
             multi_tool=True,
-            write_targets=lambda _: frozenset({"workspace"}),
+            manifests={}, workspace_target="workspace",
         )
         assert "platforms" in definition.input_schema["properties"]
         handler = definition.handler

@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -20,6 +21,7 @@ from muad_api import AppError
 from muad_contracts import (
     DEFAULT_PAGE_SIZE,
     ArtifactDeliveryAuditRequest,
+    BotSnapshotItem,
     BotSnapshotResponse,
     CancelSource,
     ChannelBindRequest,
@@ -33,7 +35,13 @@ from muad_contracts import (
     InboundAuditRequest,
     RunRequest,
 )
+from muad_contracts.im import StopCommand
 from muad_contracts.webchat import (
+    ADMISSION_CONVERSATION_ID_HEADER,
+    ADMISSION_EXECUTION_STATUS_HEADER,
+    ADMISSION_RESUMED_HEADER,
+    ADMISSION_RUN_ID_HEADER,
+    ADMISSION_RUN_STATUS_HEADER,
     ChatPrincipalResponse,
     ExternalIdentityView,
     ExternalPrincipalResult,
@@ -187,7 +195,23 @@ class FakeConsoleClient:
         return self.external_identity_response
 
 
+def admission_headers(run_id: str | None = None) -> dict[str, str]:
+    return {
+        ADMISSION_RUN_ID_HEADER: run_id or str(uuid4()),
+        ADMISSION_CONVERSATION_ID_HEADER: str(uuid4()),
+        ADMISSION_RESUMED_HEADER: "0",
+        ADMISSION_RUN_STATUS_HEADER: "RUNNING",
+        ADMISSION_EXECUTION_STATUS_HEADER: '{"stage":"RUNNING"}',
+    }
+
+
 class FakeRuntimeClient:
+    def _run_id(self) -> str:
+        for event in self.events:
+            if event.type == "run.created":
+                return str(event.run_id or event.data.get("run_id") or "run-test")
+        return "run-test"
+
     def __init__(self, events: list[SseEvent] | None = None) -> None:
         self.events = list(events or [])
         #: 断流重连（API-04）要回放的事件：默认空 ⇒ 重连立刻 EOF，由调用方决定尝试次数。
@@ -205,6 +229,7 @@ class FakeRuntimeClient:
         self.conversation_channels: list[ChannelContext] = []
         self.cancel_calls: list[tuple[UUID, UUID]] = []
         self.cancel_sources: list[CancelSource] = []
+        self.stop_commands: list[StopCommand] = []
 
     async def create_run(
         self,
@@ -213,11 +238,15 @@ class FakeRuntimeClient:
         tenant_id: str,
         trace_id: str = "",
         idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
     ) -> AsyncIterator[SseEvent]:
         self.run_requests.append(request)
         self.run_keys.append(idempotency_key)
         if self.run_error is not None:
             raise self.run_error
+        if on_admitted is not None:
+            await on_admitted(self._run_id())
         for event in self.events:
             yield event
 
@@ -259,12 +288,14 @@ class FakeRuntimeClient:
         agent_id: UUID,
         platform_user_id: UUID,
         *,
+        command: StopCommand,
         tenant_id: str = "",
         trace_id: str = "",
         source: CancelSource,
     ) -> dict[str, Any]:
         self.cancel_calls.append((agent_id, platform_user_id))
         self.cancel_sources.append(source)
+        self.stop_commands.append(command)
         if self.cancel_error is not None:
             raise self.cancel_error
         return {"run_id": str(uuid4()), "status": "CANCELLING"}
@@ -404,6 +435,7 @@ def make_envelope(
         external_user_id=external_user_id,
         external_conversation_id="conv-1",
         message_id=message_id,
+        received_at=datetime.now(UTC),
         text=text,
     )
 
@@ -537,3 +569,10 @@ class StubConsole:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+
+def enabled_snapshot(items: list[BotSnapshotItem], revision: str) -> BotSnapshotResponse:
+    """Match Console's enabled-only snapshot for the single-page WebChat fixtures."""
+    enabled = [item for item in items if item.enabled]
+    assert len(enabled) <= DEFAULT_PAGE_SIZE
+    return BotSnapshotResponse(revision=revision, items=enabled, total=len(enabled))

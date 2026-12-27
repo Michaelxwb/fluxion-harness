@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
+from httpx import AsyncClient
 from muad_agent_runtime.infrastructure.models.runtime import Artifact
 from muad_agent_worker.api.tasks import detail_payload, list_payloads
 from muad_agent_worker.application.agentic.task_query import DbTaskQuery
@@ -17,6 +18,8 @@ from sqlalchemy import Text, event, func, inspect, select, update
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+from agent_worker.conftest import TenantContext
+from agent_worker.helpers import internal_service_headers, persist_task
 from tests.async_tool_helpers import seed_operation
 
 pytestmark = pytest.mark.integration
@@ -413,3 +416,23 @@ async def test_scheduled_summary_scope_order_and_projection(async_tool_database:
         columns = statement.split("FROM", 1)[0]
         assert len(columns.split(",")) == 11
         assert "input_json" not in columns and "snapshot" not in columns
+
+
+async def test_background_agent_set_keeps_actor_filter_and_rejects_empty_values(
+    tenant: TenantContext, client: AsyncClient
+) -> None:
+    actor, first, second = uuid4(), uuid4(), uuid4()
+    selected = await persist_task(tenant, actor_user_id=actor, agent_id=first, source_run_id=uuid4())
+    await persist_task(tenant, actor_user_id=actor, source_run_id=uuid4())
+    await persist_task(tenant, agent_id=second, source_run_id=uuid4())
+    auth = internal_service_headers(
+        tenant.tenant_id, **{"X-Actor-User-Id": str(actor), "X-Caller-Service": "muad-im-gateway"}
+    )
+    params = {"agent_ids": f"{first},{second}", "background_only": "true"}
+    result = await client.get("/internal/tasks", headers=auth, params=params)
+    assert result.status_code == 200, result.text
+    data = result.json()["data"]
+    assert data["total"] == 1 and data["items"][0]["task_id"] == str(selected.id)
+    for invalid in ("", "invalid", f"{first},"):
+        rejected = await client.get("/internal/tasks", headers=auth, params={"agent_ids": invalid})
+        assert rejected.status_code == 422

@@ -75,6 +75,11 @@ async def create_run(
     service: RunServiceDep,
     idempotency_key: IdempotencyKey = None,
 ) -> Response:
+    if request.headers.get("prefer") == "replay-only":
+        original = await service.replay_admission(payload, tenant_id, idempotency_key)
+        if original is None:
+            return Response(status_code=204)
+        return await _run_response(service, original)
     try:
         run = await service.start(payload, tenant_id, idempotency_key=idempotency_key)
     except ReplayedRunRejection:
@@ -91,18 +96,18 @@ async def create_run(
     return await _run_response(service, run, minimal=request.headers.get("prefer") == "return=minimal")
 
 
-@router.post("/runs/cancel-active")
+@router.post("/runs/cancel-active", response_model=None)
 async def cancel_active_run(
     payload: CancelActiveRequest,
     request: Request,
     tenant_id: TenantDep,
     service: RunServiceDep,
-) -> ApiResponse[Any]:
-    """停止命令：`source` 给出会话或入口+外线线程时只取消该来源的活跃 Run（RISK-F03）。"""
-    run = await service.cancel_active(
-        payload.agent_id, payload.platform_user_id, tenant_id, source=payload.source
-    )
-    return ok(request.app.state.message_catalog, run_cancel_view(run))
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+) -> ApiResponse[dict[str, object]] | Response:
+    decision = await service.cancel_active(payload, tenant_id, idempotency_key)
+    if decision is None:
+        return Response(status_code=204)
+    return ok(request.app.state.message_catalog, decision)
 
 
 @router.post("/runs/{run_id}/cancel")

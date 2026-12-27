@@ -25,12 +25,18 @@ from ..infrastructure.models.runtime import RunSubmission
 SUBMISSION_OPEN = "OPEN"
 SUBMISSION_CLOSED = "CLOSED"
 SUBMISSION_REJECTED = "REJECTED"
+ENDPOINT_CANCEL_ACTIVE = "cancel-active"
 ENDPOINT_CREATE_RUN = "create-run"
 ENDPOINT_CREATE_CONVERSATION = "create-conversation"
 
 
 class ReplayedRunRejection(AppError):
     """The admission decision was already committed for this submission."""
+
+
+def stop_submission_id(key: str) -> uuid.UUID:
+    # Use the PK so even deleted decisions can be checked without scanning the table.
+    return uuid.uuid5(uuid.NAMESPACE_URL, key)
 
 
 def submission_fingerprint(
@@ -249,18 +255,18 @@ class RunSubmissionService:
         fingerprint: str,
     ) -> RunSubmission | None:
         """事务内查询提交记录；同键异指纹抛 IDEMPOTENCY_MISMATCH。"""
-        row = (
-            await session.execute(
-                select(RunSubmission).where(
-                    RunSubmission.tenant_id == tenant_id,
-                    RunSubmission.idempotency_key == idempotency_key,
-                    RunSubmission.endpoint == endpoint,
-                    RunSubmission.is_deleted.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            return None
+        lookup = select(RunSubmission).where(
+            RunSubmission.tenant_id == tenant_id, RunSubmission.idempotency_key == idempotency_key,
+            RunSubmission.endpoint == endpoint,
+        )
+        if endpoint == ENDPOINT_CANCEL_ACTIVE:
+            # A removed decision is evidence of a prior stop. Never select a new target.
+            lookup = lookup.where(RunSubmission.id == stop_submission_id(idempotency_key))
+        else:
+            lookup = lookup.where(RunSubmission.is_deleted.is_(False))
+        row = (await session.execute(lookup)).scalar_one_or_none()
+        if row is None or row.is_deleted:
+            return row
         if row.request_fingerprint != fingerprint:
             raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
         return row

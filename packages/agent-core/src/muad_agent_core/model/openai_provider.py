@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import Any
 
 import httpx
@@ -9,7 +10,7 @@ from muad_platform_sdk.types import SecretValue
 
 from ..tools.registry import ToolDefinition
 from .budget import MAX_MODEL_REQUEST_MS
-from .errors import ModelRateLimitedError, ModelRequestError, ModelUnavailableError
+from .errors import ModelRequestError, ModelUnavailableError, ProviderRateLimited, ProviderRejected
 from .provider import (
     DeltaCallback,
     ImagePart,
@@ -117,20 +118,9 @@ class OpenAICompatibleProvider:
                 headers=self._headers(),
                 **self._timeout_kwargs(request),
             ) as response:
-                if response.status_code == RATE_LIMIT_STATUS:
+                if response.is_error:
                     await response.aread()
-                    raise ModelRateLimitedError(
-                        "model rate limited", retry_after=self._retry_after(response)
-                    )
-                if response.status_code >= SERVER_ERROR_STATUS:
-                    await response.aread()
-                    raise ModelUnavailableError(f"model server error: {response.status_code}")
-                if response.status_code >= 400:
-                    await response.aread()
-                    raise ModelRequestError(
-                        f"model request rejected: {response.status_code}"
-                        f"{_rejection_detail(response)}"
-                    )
+                    self._check_response(response)
                 content_type = response.headers.get("content-type", "")
                 if "text/event-stream" not in content_type:
                     # 兼容不支持流式的兼容端点：整包 JSON 解析后作为单块内容
@@ -249,7 +239,7 @@ class OpenAICompatibleProvider:
                 continue
             calls.append(
                 ModelToolCall(
-                    id=entry["id"] or f"call-{index}",
+                    id=entry["id"],
                     name=entry["name"],
                     arguments=self._arguments(entry["arguments"] or "{}"),
                 )
@@ -272,15 +262,17 @@ class OpenAICompatibleProvider:
             raise ModelUnavailableError("model request timed out") from exc
         except httpx.TransportError as exc:
             raise ModelUnavailableError(f"model transport error: {type(exc).__name__}") from exc
-        if response.status_code == RATE_LIMIT_STATUS:
-            raise ModelRateLimitedError("model rate limited", retry_after=self._retry_after(response))
-        if response.status_code >= SERVER_ERROR_STATUS:
-            raise ModelUnavailableError(f"model server error: {response.status_code}")
-        if response.status_code >= 400:
-            raise ModelRequestError(
-                f"model request rejected: {response.status_code}{_rejection_detail(response)}"
-            )
+        self._check_response(response)
         return response
+
+    def _check_response(self, response: httpx.Response) -> None:
+        status = response.status_code
+        if status == RATE_LIMIT_STATUS:
+            raise ProviderRateLimited("model rate limited", retry_after=self._retry_after(response))
+        if status >= SERVER_ERROR_STATUS or status == 408:
+            raise ModelUnavailableError(f"model server error: {status}")
+        if status >= 400:
+            raise ProviderRejected(f"model request rejected: {status}{_rejection_detail(response)}")
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -311,7 +303,7 @@ class OpenAICompatibleProvider:
         """供发送端和请求体预算检查共用同一份协议转换。"""
         payload: dict[str, Any] = {
             "model": model_id,
-            "messages": [cls._message(item) for item in request.messages],
+            "messages": cls._messages(request.messages),
         }
         payload.update(request.params)
         if request.temperature is not None:
@@ -334,6 +326,25 @@ class OpenAICompatibleProvider:
         if model == "gpt-6-luna" and payload.get("tools"):
             payload["reasoning_effort"] = "none"
         return payload
+
+    @classmethod
+    def _messages(cls, messages: tuple[ModelMessage, ...]) -> list[dict[str, Any]]:
+        """Provider IDs are scoped to their assistant turn. Keep each result paired with its declaration."""
+        result = []
+        aliases: dict[str, str] = {}
+        for message in messages:
+            payload = cls._message(message)
+            if message.tool_calls:
+                aliases.clear()
+                occupied = {call.id for call in message.tool_calls}
+                for call, wire in zip(message.tool_calls, payload["tool_calls"], strict=True):
+                    if call.provider_id and call.provider_id not in occupied:
+                        aliases[call.id] = wire["id"] = call.provider_id
+                        occupied.add(call.provider_id)
+            elif message.tool_call_id in aliases:
+                payload["tool_call_id"] = aliases.pop(message.tool_call_id)
+            result.append(payload)
+        return result
 
     @staticmethod
     def _message(message: ModelMessage) -> dict[str, Any]:
@@ -390,7 +401,7 @@ class OpenAICompatibleProvider:
         input_tokens, output_tokens = self._usage(payload.get("usage"))
         return ModelResponse(
             content=content if isinstance(content, str) else "",
-            finish_reason=finish_reason if isinstance(finish_reason, str) else "stop",
+            finish_reason=finish_reason if isinstance(finish_reason, str) else "",
             tool_calls=self._tool_calls(message.get("tool_calls")),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -402,7 +413,7 @@ class OpenAICompatibleProvider:
         if not isinstance(raw, list):
             return ()
         calls: list[ModelToolCall] = []
-        for index, item in enumerate(raw):
+        for item in raw:
             if not isinstance(item, dict):
                 raise ModelRequestError("model tool call is not an object")
             function = item.get("function")
@@ -414,7 +425,7 @@ class OpenAICompatibleProvider:
             call_id = item.get("id")
             calls.append(
                 ModelToolCall(
-                    id=call_id if isinstance(call_id, str) and call_id else f"call-{index}",
+                    id=call_id if isinstance(call_id, str) else "",
                     name=name,
                     arguments=OpenAICompatibleProvider._arguments(function.get("arguments")),
                 )
@@ -457,4 +468,4 @@ class OpenAICompatibleProvider:
             value = float(raw)
         except ValueError:
             return None
-        return value if value >= 0 else None
+        return value if math.isfinite(value) and value >= 0 else None

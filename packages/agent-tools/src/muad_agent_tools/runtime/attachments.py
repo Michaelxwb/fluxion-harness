@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from muad_agent_core.tools import (
     ToolCapability,
@@ -110,20 +110,6 @@ def _artifact_write_targets(arguments: Mapping[str, object]) -> frozenset[str]:
     return frozenset({"artifact"})
 
 
-def _delivery_operation_key(arguments: Mapping[str, object]) -> str | None:
-    artifact_id = arguments.get("artifact_id")
-    if isinstance(artifact_id, str) and artifact_id:
-        return f"delivery:{artifact_id}"
-    path = arguments.get("path")
-    if isinstance(path, str) and path:
-        return f"delivery:path:{path}"
-    return None
-
-
-def _delivery_write_targets(arguments: Mapping[str, object]) -> frozenset[str]:
-    return frozenset({_delivery_operation_key(arguments) or "delivery"})
-
-
 def read_workspace_file_definition(handler: ToolHandler) -> ToolDefinition:
     return ToolDefinition(
         name=READ_WORKSPACE_FILE_TOOL,
@@ -211,7 +197,10 @@ def append_artifact_definition(handler: ToolHandler) -> ToolDefinition:
     )
 
 
-def deliver_artifact_definition(handler: ToolHandler) -> ToolDefinition:
+def deliver_artifact_definition(
+    handler: ToolHandler, *, resource: str,
+    operation_key: Callable[[Mapping[str, object]], str | None],
+) -> ToolDefinition:
     return ToolDefinition(
         name=DELIVER_ARTIFACT_TOOL,
         description=DELIVER_ARTIFACT_DESCRIPTION,
@@ -241,8 +230,8 @@ def deliver_artifact_definition(handler: ToolHandler) -> ToolDefinition:
         },
         effect=ToolEffect.WRITE,
         retry_safety=ToolRetrySafety.IDEMPOTENT,
-        write_targets=_delivery_write_targets,
-        write_operation_key=_delivery_operation_key,
+        write_targets=static_write_targets(resource),
+        write_operation_key=operation_key,
         handler=handler,
         capabilities=frozenset({ToolCapability.ATTACHMENT_DELIVER}),
     )

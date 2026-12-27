@@ -509,3 +509,28 @@ CPU 只有 31%；Runtime 创建 Run 用了 130s，602 个 `RUN_QUEUE_TIMEOUT`。
 - [ ] 把“极简模型”做成正式场景 `test_capacity_minimal_model.py`
 - [ ] run timeline 事件（submit/admission/claim/first_chunk/first_sse/finalize）常驻化
 - [ ] 副本负载不均的根因（网关连接复用 / 驱动分配 / 长连接粘滞）
+
+### AgentLoop 对照前的副本与进程核验
+
+✅ 原 `agent-capacity-webchat.example.yml` 校验 Console 1×4。内网 `agent-loop-intranet.yml` 校验 2×2。二者均固定副本。Nginx 单独核对，启用渠道时还须在 profile 与清单中一起声明 Connector。
+
+❌ 从同一 Service 地址抓四次不能证明覆盖四进程。进程按 Pod UID、容器、PID 与启动代次识别。每个容器的 cgroup 计数只取一份。
+
+1. 运行 `uv run python scripts/check_agent_capacity_deployment.py` 核对原 Kustomize 和迁移 Job。
+2. 将各服务和 Nginx 的 `helm template` 输出与 PVC、已按内网手册 §1.3 合并 Redis 补丁的共享 ConfigMap 放入权限受限的多文档 YAML，排除 Secret。Console 显式设置 `autoscaling.minReplicas=2,autoscaling.maxReplicas=2,console.workers=2`。两个执行服务按目标覆盖硬限。Console 和 Gateway 的 `externalAssertion.cacheTtlSec` 必须一致，核对 typed 配置。手动迁移从目标库查询全部版本，每行传一次 `--migration-version`，不得只取首行。
+3. 运行 `uv run python scripts/check_agent_capacity_deployment.py --profile tests/capacity/profiles/agent-loop-intranet.yml --helm-rendered "$manifest" --migration-version "$version" --live-namespace "$namespace"`。先核对 kubectl 当前上下文。实况采集需要读取工作负载、ConfigMap、PVC，并可在服务容器执行 Python。
+4. 使用 loadgen 时在受限配置中提供 `live_namespace`、`helm_rendered`、`migration_versions`，压测前后与窗内比对成员和配置。不得把入口负载均衡地址当作单独 Pod 的 metrics 地址。资源不足、重启、漏采、配置漂移的轮次仅供诊断。
+
+### 仅用于独立的 CPU 诊断
+
+在临时诊断镜像的 Python 搜索路径放入本目录的 `profile_hook.py`，文件名用 `sitecustomize.py`。
+设置 `MUAD_PROFILE_ENGINE=cpu`、服务模块、独立输出目录和 `MUAD_PROFILE_DUMP_SEC=0`。
+确认每个目标 PID 有采样器启动记录，再在窗口两端向该 PID 发送 SIGALRM。用第二份文件，
+首份含启动。临时镜像同时包含原镜像的业务源码，证据中保留两者摘要。性能对照切回无钩子的镜像。
+
+SIGPROF 由进程 CPU 时钟触发，只计 Python 主线程栈顶。每个采样的权重至多为一个间隔，
+累计不得超过该线程 CPU 增量。采样数不能解释为函数调用次数。按 Pod、PID 与进程启动代次
+分别加总，容器增量减去可归因部分后单列其他线程、子进程和未采到的部分。独立启动的 Python
+子进程按其进程校验，未加载目标模块的子进程保留未覆盖标记。出现负数或超容器总量要作废。
+`cprofile` 与 `pyinstrument` 的默认输出只用于定位调用和等待。数据库、模型、工具和队列等待
+分别由对应真实边界计时，不能加进 CPU。

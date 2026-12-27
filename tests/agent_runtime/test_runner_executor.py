@@ -361,16 +361,16 @@ async def test_provider_failure_yields_run_failed_with_mapped_code(
     events = parse_sse(response.text)
     assert events[-1]["type"] == "run.failed"
     assert events[-1]["data"]["status"] == "FAILED"
-    assert events[-1]["data"]["error_code"] == "MODEL_UNAVAILABLE"
+    assert events[-1]["data"]["error_code"] == "MODEL_CALL_OUTCOME_UNKNOWN"
 
     run_id = uuid.UUID(events[0]["run_id"])
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, run_id)
         assert run is not None
         assert run.status == "FAILED"
-        assert run.error_code == "MODEL_UNAVAILABLE"
+        assert run.error_code == "MODEL_CALL_OUTCOME_UNKNOWN"
         assert run.error_message is not None
-        assert run.error_message == "MODEL_UNAVAILABLE"
+        assert run.error_message == "MODEL_CALL_OUTCOME_UNKNOWN"
 
 
 async def test_executor_factory_failure_yields_run_failed_with_mapped_code(
@@ -650,7 +650,8 @@ async def _inspect_limited_run(run_id: uuid.UUID) -> RunRecord:
         }
         assert stored["TOOL_CALL"]["outcome"]["business_status"] == "RATE_LIMITED"
         assert stored["TOOL_CALL"]["outcome"]["error_code"] == "LOCAL_RATE_LIMITED"
-        assert [item["filename"] for item in stored["ASSISTANT_MESSAGE"]["attachments"]] == ["partial.txt"]
+        refs = stored["ASSISTANT_MESSAGE"]["attachments"]
+        assert [(item["filename"], item["version"]) for item in refs] == [("partial.txt", 1)]
         audit = await session.scalar(select(ToolCallAudit).where(
             ToolCallAudit.run_id == run_id, ToolCallAudit.tool_call_id == "window-query",
         ))
@@ -722,9 +723,27 @@ async def test_window_limited_chat_completes_and_recovers_with_registered_output
     assert not any(event["type"] == "message.snapshot" for event in events)
     run = await _inspect_limited_run(uuid.UUID(events[0]["run_id"]))
 
+    from muad_agent_core.model.errors import ModelOutcomeUnknown
+    from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
+    from sqlalchemy import func, select, update
+
     run.execution_epoch = 2
     run.lease_owner = "recovery-test"
-    restored, _, _ = await execution_checkpoint(get_session_factory(), run)
+    # A completed Run has already spent its one window answer. Reopening cannot send it again.
+    with pytest.raises(ModelOutcomeUnknown):
+        await execution_checkpoint(get_session_factory(), run)
+    assert provider.model_calls == 2
+    # Replay the earlier crash boundary in a rolled-back transaction, before that request started.
+    async with get_session_factory()() as session:
+        scope = (CanonicalEvent.tenant_id == run.tenant_id, CanonicalEvent.run_id == run.id)
+        start = await session.scalar(select(func.max(CanonicalEvent.seq)).where(
+            *scope, CanonicalEvent.event_type == "MODEL_CALL_STARTED",
+        ))
+        assert start is not None
+        await session.execute(update(CanonicalEvent).where(
+            *scope, CanonicalEvent.seq >= start,
+        ).values(is_deleted=True))
+        restored, _, _ = await execution_checkpoint(get_session_factory(), run, read_session=session)
     assert restored.recovered_window_limit
     recovered = await AgentRunner(
         provider=provider, registry=ToolRegistry(), window_limit_reply=_window_limit_reply,

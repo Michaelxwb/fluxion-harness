@@ -3,8 +3,7 @@
 - **只走受检内部面**：服务身份（`X-Internal-Service`）+ 部署租户 + **已验证主体的 actor**
   （`X-Actor-User-Id`）。浏览器自报的 tenant/user 在这里没有位置——它们只从 `ChatPrincipal`
   导出，由调用方显式传入。
-- **Agent 维度显式**：`X-Agent-Id` 只在主体当前授权集合已经收敛到该 Agent 时出现（回答/动作），
-  Worker 侧据此再比对一次归属；本客户端不替调用方猜 Agent。
+- **Agent 维度显式**：列表、待处理和回答用 `agent_ids` 传当前授权交集，Worker 按主体再核属。
 - **确认来源只有真 surface 能写**：`X-Confirmation-Surface` / `X-Confirmation-Ref` 由
   `TaskCenterService` 在真实用户动作（surface 路由 + 幂等键）下提供；模型工具路径没有这条通路。
 - **错误原样上抛**：Owner 的稳定错误码（`SCHEDULE_NOT_FOUND`/`TASK_ACCESS_DENIED`/
@@ -20,8 +19,8 @@ import httpx
 from muad_api import AppError
 from muad_api.context import current_request_id
 from muad_api.error_codes import ErrorCode
-from muad_api.security import INTERNAL_SERVICE_HEADER
-from muad_contracts import ConfirmationSurface, ScheduleStatus
+from muad_api.security import INTERNAL_SERVICE_HEADER, agent_scope_query
+from muad_contracts import ConfirmationSurface, ScheduleMode, ScheduleStatus
 from muad_logging import get_logger
 
 from .envelope import decode_json, error_code_from_payload, require_data_dict
@@ -74,14 +73,15 @@ class WorkerClient:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID | None,
+        agent_ids: tuple[UUID, ...],
         status: ScheduleStatus | None,
+        mode: ScheduleMode | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
-        params = {"page": str(page), "page_size": str(page_size)}
-        if agent_id is not None:
-            params["agent_id"] = str(agent_id)
+        params = {**agent_scope_query(agent_ids), "page": str(page), "page_size": str(page_size)}
+        if mode is not None:
+            params["mode"] = str(mode)
         if status is not None:
             params["status"] = str(status)
         return await self._get(
@@ -89,10 +89,13 @@ class WorkerClient:
         )
 
     async def get_schedule(
-        self, *, tenant_id: str, user_id: UUID, schedule_id: UUID
+        self, *, tenant_id: str, user_id: UUID, schedule_id: UUID, agent_ids: tuple[UUID, ...]
     ) -> dict[str, Any]:
         return await self._get(
-            SCHEDULE_PATH.format(schedule_id=schedule_id), tenant_id=tenant_id, user_id=user_id
+            SCHEDULE_PATH.format(schedule_id=schedule_id),
+            tenant_id=tenant_id,
+            user_id=user_id,
+            params=agent_scope_query(agent_ids),
         )
 
     async def list_fires(
@@ -101,6 +104,7 @@ class WorkerClient:
         tenant_id: str,
         user_id: UUID,
         schedule_id: UUID,
+        agent_ids: tuple[UUID, ...],
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
@@ -108,7 +112,7 @@ class WorkerClient:
             SCHEDULE_FIRES_PATH.format(schedule_id=schedule_id),
             tenant_id=tenant_id,
             user_id=user_id,
-            params={"page": str(page), "page_size": str(page_size)},
+            params={**agent_scope_query(agent_ids), "page": str(page), "page_size": str(page_size)},
         )
 
     async def list_tasks(
@@ -122,7 +126,7 @@ class WorkerClient:
         page_size: int,
     ) -> dict[str, Any]:
         params = {
-            "agent_ids": ",".join(str(agent_id) for agent_id in agent_ids),
+            **agent_scope_query(agent_ids),
             "background_only": "true",
             "page": str(page),
             "page_size": str(page_size),
@@ -159,12 +163,12 @@ class WorkerClient:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
+        agent_ids: tuple[UUID, ...],
         kind: str | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
-        params = {"agent_id": str(agent_id), "page": str(page), "page_size": str(page_size)}
+        params = {**agent_scope_query(agent_ids), "page": str(page), "page_size": str(page_size)}
         if kind is not None:
             params["kind"] = kind
         return await self._get(
@@ -172,13 +176,13 @@ class WorkerClient:
         )
 
     async def badges(
-        self, *, tenant_id: str, user_id: UUID, agent_id: UUID
+        self, *, tenant_id: str, user_id: UUID, agent_ids: tuple[UUID, ...]
     ) -> dict[str, Any]:
         return await self._get(
             BADGES_PATH,
             tenant_id=tenant_id,
             user_id=user_id,
-            params={"agent_id": str(agent_id)},
+            params=agent_scope_query(agent_ids),
         )
 
     async def respond_human(
@@ -186,7 +190,7 @@ class WorkerClient:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID | None,
+        agent_ids: tuple[UUID, ...],
         interaction_id: UUID,
         payload: dict[str, Any],
         idempotency_key: str,
@@ -196,7 +200,7 @@ class WorkerClient:
             tenant_id=tenant_id,
             user_id=user_id,
             payload=payload,
-            agent_id=agent_id,
+            params=agent_scope_query(agent_ids),
             idempotency_key=idempotency_key,
         )
 
@@ -321,20 +325,20 @@ class WorkerClient:
         tenant_id: str,
         user_id: UUID,
         payload: dict[str, Any],
-        agent_id: UUID | None = None,
+        params: dict[str, str] | None = None,
         idempotency_key: str,
         confirmation: tuple[ConfirmationSurface, str] | None = None,
     ) -> dict[str, Any]:
         headers = self._headers(
             tenant_id=tenant_id,
             user_id=user_id,
-            agent_id=agent_id,
+            agent_id=None,
             idempotency_key=idempotency_key,
             confirmation=confirmation,
         )
         try:
             response = await self._client.post(
-                f"{self._base_url}{path}", json=payload, headers=headers
+                f"{self._base_url}{path}", params=params, json=payload, headers=headers
             )
         except httpx.HTTPError as exc:
             raise _transport_failure(path) from exc

@@ -31,9 +31,12 @@ from ..application.task_command_preflight import (
 from ..application.task_service import TERMINAL_STATUSES, TaskProgress, TaskService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
+from ..infrastructure.wakeup_hint import Wakeup
 from .deps import (
     ActorUserId,
+    AgentIds,
     PlatformSettingsClientDep,
+    commit_and_wake,
     ensure_tenant_consistent,
     get_tenant_id,
 )
@@ -51,17 +54,6 @@ logger = get_logger(__name__)
 
 TenantId = Annotated[str, Depends(get_tenant_id)]
 Session = Annotated[AsyncSession, Depends(get_session)]
-
-
-async def _publish_wakeup(request: Request) -> None:
-    """提交事务已提交后再发 wakeup hint；失败只告警，不影响任务（PG 扫描仍可推进）。"""
-    notifier = getattr(request.app.state, "wakeup_notifier", None)
-    if notifier is None:
-        return
-    try:
-        await notifier.notify()
-    except Exception:
-        logger.warning("task_wakeup_hint_failed")
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -287,8 +279,7 @@ async def create_task(
         if already is None:
             raise
         return already
-    await session.commit()
-    await _publish_wakeup(request)
+    await commit_and_wake(session, request, Wakeup.SUBMITTED)
     return ok(request.app.state.message_catalog, response)
 
 
@@ -310,10 +301,10 @@ async def list_tasks(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
     status: Annotated[TaskStatus | None, Query()] = None,
     trigger_type: Annotated[TriggerType | None, Query()] = None,
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
-    agent_ids: Annotated[str | None, Query()] = None,
     background_only: bool = False,
     actor_user_id: Annotated[uuid.UUID | None, Query()] = None,
     skill_id: Annotated[uuid.UUID | None, Query()] = None,
@@ -327,22 +318,12 @@ async def list_tasks(
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ApiResponse[Any]:
     service = TaskService(session)
-    parsed_agent_ids: tuple[uuid.UUID, ...] | None = None
-    if agent_ids:
-        try:
-            parsed_agent_ids = tuple(
-                uuid.UUID(part.strip()) for part in agent_ids.split(",") if part.strip()
-            )
-        except ValueError as exc:
-            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
-        if not parsed_agent_ids:
-            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     items, total = await service.list(
         tenant_id,
         status=status,
         trigger_type=trigger_type,
         agent_id=agent_id,
-        agent_ids=parsed_agent_ids,
+        agent_ids=agent_ids,
         background_only=background_only,
         # Runtime 代表用户查询时只能看到自己的 Task，忽略 query 里的 actor。
         actor_user_id=caller_actor or actor_user_id,

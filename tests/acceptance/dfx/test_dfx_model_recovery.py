@@ -47,6 +47,7 @@ from tests.acceptance.runtime.conftest import (
     live_stack as _runtime_live_stack,  # noqa: F401  (跨 conftest 复用夹具，本模块同名夹具优先)
 )
 from tests.acceptance.task_schedule.environment import run_db
+from tests.stop_command import stop_request
 
 pytestmark = pytest.mark.integration
 
@@ -435,15 +436,9 @@ def test_e09_deadline_exhausted_fails_without_retrying(
     assert row["error_code"] == "RUN_DEADLINE_EXCEEDED", row
 
 
-def test_e09_cancel_stops_retries_immediately(live_stack: LiveStack, fault_probe: FaultProbe) -> None:
-    """等待中收到 cancel：退避 sleep 分片检查取消 ⇒ 立即停止，provider 调用数不再增长。"""
-    _point_model_at_probe(live_stack, fault_probe)
-    _set_policy(live_stack, max_model_retries=5, deadline_ms=120_000)
-    fault_probe.plan = ["429:30"] * 10   # 首次调用后就进入长退避
-    fault_probe.calls.clear()
-    cancel_text, cancel_token = _target_text("cancel me")
-    fault_probe.marker = cancel_token
-
+def _cancel_during_backoff(
+    live_stack: LiveStack, fault_probe: FaultProbe, cancel_text: str,
+) -> tuple[float, list[dict[str, Any]]]:
     with httpx.Client(timeout=RUN_TIMEOUT_SEC) as client:
         streamed: list[dict[str, Any]] = []
         with client.stream(
@@ -470,16 +465,27 @@ def test_e09_cancel_stops_retries_immediately(live_stack: LiveStack, fault_probe
                     cancelled_at = time.monotonic()
                     cancelled = client.post(
                         f"{live_stack.runtime_url}/v1/runs/cancel-active",
-                        json={
+                        **stop_request(live_stack.service_headers(), {
                             "agent_id": str(live_stack.agent_id),
                             "platform_user_id": str(live_stack.platform_user_id),
                             "source": {"entry_id": str(ENTRY_ID), "external_thread_id": RECOVERY_THREAD},
-                        },
-                        headers=live_stack.service_headers(),
+                        }),
                     )
                     assert cancelled.status_code == 200, cancelled.text
                     assert cancelled.json()["data"]["status"] == "CANCELLING", cancelled.text
+    return cancelled_at, streamed
 
+
+def test_e09_cancel_stops_retries_immediately(live_stack: LiveStack, fault_probe: FaultProbe) -> None:
+    """等待中收到 cancel：退避 sleep 分片检查取消 ⇒ 立即停止，provider 调用数不再增长。"""
+    _point_model_at_probe(live_stack, fault_probe)
+    _set_policy(live_stack, max_model_retries=5, deadline_ms=120_000)
+    fault_probe.plan = ["429:30"] * 10   # 首次调用后就进入长退避
+    fault_probe.calls.clear()
+    cancel_text, cancel_token = _target_text("cancel me")
+    fault_probe.marker = cancel_token
+
+    cancelled_at, streamed = _cancel_during_backoff(live_stack, fault_probe, cancel_text)
     cancel_to_terminal_sec = time.monotonic() - cancelled_at
     assert streamed[-1]["type"] == "run.completed", streamed[-1]
     assert streamed[-1]["data"]["status"] == "CANCELLED", streamed[-1]

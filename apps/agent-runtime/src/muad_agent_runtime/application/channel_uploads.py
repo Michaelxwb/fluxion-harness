@@ -20,11 +20,12 @@
   已受理制品的字节在 Run 自己的键上，不因暂存清理消失。活跃引用与孤儿宽限的完整保护
   属 TASK-069 的清理任务，本模块只提供暂存侧的最小正确语义。
 
-时间一律取 PG 服务端时钟（`database_now`）：TTL 判定跨实例一致，不用进程墙钟。
+时间一律取 PG 服务端时钟：TTL 判定跨实例一致，不用进程墙钟。
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
@@ -39,6 +40,8 @@ import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
+from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX, UploadPublication
+from muad_common import process_settings
 from muad_contracts.platform_settings import parse_platform_settings
 from muad_logging import get_logger
 from sqlalchemy.exc import IntegrityError
@@ -46,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import ChannelUpload
+from .attachments.outbound_locks import output_artifact_lock_identity
 
 logger = get_logger(__name__)
 
@@ -67,6 +71,12 @@ _MEDIA_TYPE_PATTERN = re.compile(
 _ENTRY_BINDING_SQL = sa.text(
     "SELECT agent_id, enabled FROM control.bot_account"
     " WHERE id = :entry_id AND tenant_id = :tenant_id AND is_deleted = false"
+)
+
+_STAGING_KEY_LOCK_SQL = sa.text(
+    "WITH locked AS (SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))) "
+    "SELECT EXISTS (SELECT 1 FROM runtime.channel_upload WHERE tenant_id = :tenant_id "
+    "AND storage_key = :storage_key AND is_deleted = false), clock_timestamp() FROM locked"
 )
 
 
@@ -170,18 +180,39 @@ def assert_upload_not_expired(upload: ChannelUpload, now: datetime) -> None:
         raise AppError(ErrorCode.UPLOAD_EXPIRED)
 
 
-async def _assert_no_active_staging_key(
+async def _lock_new_staging_key(
     session: AsyncSession, *, tenant_id: str, storage_key: str
-) -> None:
-    """活跃暂存键预检：同租户同键已有活跃登记即显式冲突（唯一索引仍是并发兜底）。"""
-    existing = await session.scalar(
-        sa.select(ChannelUpload.id).where(
-            ChannelUpload.tenant_id == tenant_id,
-            ChannelUpload.storage_key == storage_key,
-            ChannelUpload.is_deleted.is_(False),
-        )
+) -> datetime:
+    """预检同时取事务锁。无登记行也必须取锁，唯一索引兜底等锁时的并发提交。"""
+    identity = output_artifact_lock_identity(tenant_id, storage_key)
+    # CTE 先产出锁行，再取锁后时钟。锁等待不占用暂存 TTL。
+    result = await session.execute(
+        _STAGING_KEY_LOCK_SQL,
+        {"identity": identity, "tenant_id": tenant_id, "storage_key": storage_key},
     )
-    if existing is not None:
+    conflict, now = result.one()
+    if conflict:
+        raise AppError(ErrorCode.COMMON_CONFLICT)
+    if not isinstance(now, datetime):
+        raise RuntimeError("database clock missing")
+    return now
+
+
+def _check_published_upload(tenant_id: str, storage_key: str, size: int) -> None:
+    """只在锁内核验系统发布键。迟到登记若输给孤儿清理，不能再插入登记行。"""
+    try:
+        store = NfsArtifactStore(process_settings().artifact_root)
+        publication = UploadPublication(store, tenant_id, storage_key)
+    except ValueError as exc:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
+    try:
+        info = publication.published_stat()
+    except FileNotFoundError as exc:
+        raise AppError(ErrorCode.UPLOAD_EXPIRED) from exc
+    except (OSError, ValueError) as exc:
+        logger.warning("staged_upload_stat_failed", extra={"error_type": type(exc).__name__})
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+    if info.st_size != size:
         raise AppError(ErrorCode.COMMON_CONFLICT)
 
 
@@ -229,10 +260,9 @@ async def register_staged_upload(
         size=size,
         limits=limits,
     )
-    await _assert_no_active_staging_key(
-        session, tenant_id=tenant_id, storage_key=storage_key
-    )
-    now = await database_now(session)
+    now = await _lock_new_staging_key(session, tenant_id=tenant_id, storage_key=storage_key)
+    if storage_key.startswith(f"{STAGING_KEY_PREFIX}/"):
+        await asyncio.to_thread(_check_published_upload, tenant_id, storage_key, size)
     row = ChannelUpload(
         tenant_id=tenant_id,
         user_id=user_id,

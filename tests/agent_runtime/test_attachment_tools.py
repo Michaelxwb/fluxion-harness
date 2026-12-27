@@ -28,6 +28,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
     Conversation,
+    MessageDelivery,
     RunRecord,
 )
 from muad_agent_tools.runtime.attachments import (
@@ -193,13 +194,9 @@ def test_attachment_registration_keeps_read_order_and_delivery_keys(tmp_path: Pa
     assert delivery.handler == tools.deliver_artifact
     assert delivery.capabilities == {ToolCapability.ATTACHMENT_DELIVER}
     assert delivery.write_targets is not None and delivery.write_operation_key is not None
-    for arguments, key in (
-        ({"artifact_id": "ref", "force": True}, "delivery:ref"),
-        ({"path": "a/报告.md"}, "delivery:path:a/报告.md"),
-        ({}, None),
-    ):
-        assert delivery.write_targets(arguments) == {key or "delivery"}
-        assert delivery.write_operation_key(arguments) == key
+    for arguments in ({"artifact_id": "ref", "force": True}, {"path": "a/报告.md"}, {}):
+        assert delivery.write_targets(arguments) == {"delivery"}
+        assert delivery.write_operation_key(arguments) is None
 
 
 async def test_reads_text_from_a_real_pdf(tenant: TenantContext, artifact_root) -> None:
@@ -1864,3 +1861,92 @@ async def test_append_maps_missing_and_symlinked_storage_to_not_found(
             tool_set, APPEND_ARTIFACT_TOOL, {"artifact_id": artifact_id, "content": "more"}
         )
     assert linked.value.code == ATTACHMENT_NOT_FOUND
+
+
+
+async def test_delivery_key_is_the_senders_key_and_does_not_trust_paths(tenant, artifact_root) -> None:
+    tools, artifact_id = await _deliverable(tenant, artifact_root, client=_FakeDeliveryClient())
+    registry = ToolRegistry()
+    tools.register(registry)
+    definition = registry.get(DELIVER_ARTIFACT_TOOL)
+    key, targets = definition.write_operation_key, definition.write_targets
+    assert key is not None and targets is not None
+    assert key({"artifact_id": artifact_id, "force": True}) == f"run:{tools._run_id}:{artifact_id}"
+    assert key({"path": "a.md"}) is None
+    assert targets({"path": "a.md"}) == targets({"artifact_id": artifact_id}) == {tools.delivery_resource}
+    assert tools.delivery_resource.startswith("delivery:WECOM:")
+
+
+@pytest.mark.parametrize("change", ["version", "checksum", "route", "unknown", "confirmed", "link"])
+async def test_original_receipt_fences_force_and_exports(tenant, artifact_root, change: str) -> None:
+    from muad_agent_runtime.application.export_ports import RuntimeDeliveryPort, _artifact_ref
+    from muad_agent_tools.ports import DeliveryOutcome
+
+    client = _FakeDeliveryClient(error=DeliveryUnavailableError("ReadTimeout"))
+    tools, artifact_id = await _deliverable(tenant, artifact_root, client=client)
+    first = await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": artifact_id})
+    assert "暂时未知" in first and len(client.requests) == 1
+    async with get_session_factory()() as session, session.begin():
+        delivery = (await session.scalars(sa.select(MessageDelivery).where(
+            MessageDelivery.tenant_id == tenant.tenant_id, MessageDelivery.owner_id == tools._run_id,
+        ))).one()
+        assert delivery.message_key == client.requests[0].delivery_key
+        if change != "unknown":
+            delivery.status = "DEGRADED" if change == "link" else "DELIVERED"
+            delivery.delivered_at = sa.func.now()
+        if change in ("version", "checksum"):
+            ref = delivery.payload_json["attachments"][0]
+            ref = {**ref, change: 99 if change == "version" else "wrong"}
+            delivery.payload_json = {**delivery.payload_json, "attachments": [ref]}
+        if change == "route":
+            delivery.route_json = {**delivery.route_json, "bot_id": "other"}
+        if change == "link":
+            delivery.fallback_url = "https://example.invalid/receipt"
+    replay = await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": artifact_id, "force": True})
+    ref = _artifact_ref(await tools._load(artifact_id))
+    exported = await RuntimeDeliveryPort(tools).deliver_registered(ref)
+    if change == "confirmed":
+        assert "未重复发送" in replay and exported.outcome == DeliveryOutcome.DELIVERED
+    elif change == "link":
+        assert "取件链接" in replay and exported.outcome == DeliveryOutcome.DEGRADED
+    else:
+        assert "暂时未知" in replay and exported.outcome == DeliveryOutcome.UNCONFIRMED
+    assert len(client.requests) == 1
+
+
+
+async def test_cross_run_unconfirmed_delivery_cannot_be_resent_or_redirected(tenant, artifact_root) -> None:
+    from muad_agent_runtime.infrastructure.db import get_engine
+
+    from .test_clock_and_checkpoint_folding import _capture_sql
+
+    original = _FakeDeliveryClient(error=DeliveryUnavailableError("ReadTimeout"))
+    first, artifact_id = await _deliverable(tenant, artifact_root, client=original)
+    await _call(first, DELIVER_ARTIFACT_TOOL, {"artifact_id": artifact_id})
+    spare = _FakeDeliveryClient()
+    next_id = uuid.uuid4()
+    async with get_session_factory()() as session, session.begin():
+        await session.execute(sa.update(RunRecord).where(
+            RunRecord.tenant_id == tenant.tenant_id, RunRecord.id == first._run_id,
+        ).values(status="COMPLETED"))
+        session.add(RunRecord(
+            id=next_id, tenant_id=tenant.tenant_id, conversation_id=first._conversation_id,
+            user_id=tenant.platform_user_id, agent_id=tenant.agent_id,
+            status="RUNNING", input_text="retry", trace_id=uuid.uuid4().hex, cancel_requested=False,
+        ))
+    tools = _delivery_tool_set(
+        tenant, artifact_root, run_id=next_id, conversation_id=first._conversation_id, client=spare,
+    )
+    duplicate = _artifact_id_of(await _call(
+        tools, WRITE_ARTIFACT_TOOL, {"content": "正文", "filename": "copy.md"},
+    ))
+    assert duplicate != artifact_id
+    for wanted in (artifact_id, duplicate):
+        with _capture_sql(get_engine()) as statements:
+            result = await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": wanted, "force": True})
+        assert "暂时未知" in result
+        assert len(statements) == 1 and "message_delivery" in statements[0]
+    tools._delivery_route = _DELIVERY_ROUTE.model_copy(update={"bot_id": "spare"})
+    for wanted in (artifact_id, duplicate):
+        assert "暂时未知" in await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": wanted})
+    assert len(original.requests) == 1 and not spare.requests

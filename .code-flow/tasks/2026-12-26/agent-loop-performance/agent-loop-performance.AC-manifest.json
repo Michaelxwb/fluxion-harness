@@ -1,0 +1,120 @@
+{
+  "database": "cloned-0073",
+  "host": "orbstack/muad-acceptance",
+  "releases": [
+    {
+      "image": "sha256:84a7a0ffe1815022213472fe5a7bef96d538cc62d10126743246d9d20108133e",
+      "inputs": {
+        "bench.py": "2c1949914235ce274c4b3e18bc1138f1856896a6e1167138dec33a8f6f972d6c",
+        "entry.py": "87bbe8a37f2bae20628141c0892b1c4a0670cd716fda81df0a954fafd862549a",
+        "extra.py": "01618cb3a6c9366ae4182355b26bd7aaf1787d4c760b2e4e404f62088480a141",
+        "extrareport.py": "35706a21edaf568e16dd18a55130886cecb2847d509065c2724473fdacdc41bd",
+        "links.py": "27af92e66a484f3cff82184853a718db4b53a4c951fafc85274cae1d39e433c0",
+        "observe.py": "6d5b8138c510817777346d2f4950f4f0e8d6a1910815bc931d511683b2f7feb1",
+        "pair.py": "4008e130f1d8259c258423d94f6c2282861f853624b33a81b3c705a791dea369",
+        "plan.json": "83e613203ed6e451913c3824b931055c7cf03ac0a94403732926fd7dc3935dab",
+        "planlow.json": "397af5a3f0970242f699e2009115af48b663fae93ea8946b3abb1966ecc9ef82",
+        "sitebench.py": "ea38bba647dfe9a10042e165456d3410c5ddf353cff5e7f7e7ef40a39a1578ca",
+        "source.tar": "5cdc464cd3780facf3ce35a0b24e00efa8628e373341f975bb4eab8a1eefca70",
+        "summarize.py": "626aa78e313200965de00ef6a6b553f474e819789c2a0e0bc0a60eabf584c304"
+      },
+      "outputs": {
+        "agent-loop-performance.AC-1-drain.json": "7bf14d189c97de2aa3fd43caefa39e9330c0dc3fd4cf18000612ddb36410c514",
+        "agent-loop-performance.AC-1-extra.csv": "94f737419fab96a8762bb28ca7dd8a49437faea999dfb5c2e39df2d324cffee0",
+        "agent-loop-performance.AC-1-extra.json.gz": "2ef0242f2d551d5a7771b248e1414a8e4f8db41ae336d35975739a2bd89890f2",
+        "agent-loop-performance.AC-1-idle.json": "4e99c1e89fa679d86a4a94ce05ac12d390fb5ecfc953b1b44d2a8875e0cdccb6",
+        "agent-loop-performance.AC-1.csv": "a233b6380fcdc39e6fd9e897661b59b69aa8c73a59134f972c247e2000b0e84a",
+        "agent-loop-performance.AC-1.json.gz": "4dc92595cab9432e9eb2356bd55d1c3cc908001837134dfc9bda143815f90541"
+      },
+      "tag": "AC-1"
+    },
+    {
+      "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+      "inputs": {
+        "bench.py": "2c1949914235ce274c4b3e18bc1138f1856896a6e1167138dec33a8f6f972d6c",
+        "entry.py": "87bbe8a37f2bae20628141c0892b1c4a0670cd716fda81df0a954fafd862549a",
+        "extra.py": "01618cb3a6c9366ae4182355b26bd7aaf1787d4c760b2e4e404f62088480a141",
+        "extrareport.py": "35706a21edaf568e16dd18a55130886cecb2847d509065c2724473fdacdc41bd",
+        "links.py": "27af92e66a484f3cff82184853a718db4b53a4c951fafc85274cae1d39e433c0",
+        "observe.py": "6d5b8138c510817777346d2f4950f4f0e8d6a1910815bc931d511683b2f7feb1",
+        "pair.py": "4008e130f1d8259c258423d94f6c2282861f853624b33a81b3c705a791dea369",
+        "plan.json": "83e613203ed6e451913c3824b931055c7cf03ac0a94403732926fd7dc3935dab",
+        "planlow.json": "397af5a3f0970242f699e2009115af48b663fae93ea8946b3abb1966ecc9ef82",
+        "sitebench.py": "ea38bba647dfe9a10042e165456d3410c5ddf353cff5e7f7e7ef40a39a1578ca",
+        "source.tar": "64c163b235ac4d9d54c84eb193e2ec407d8168ddf6863b297d224c95de81d8a7",
+        "summarize.py": "626aa78e313200965de00ef6a6b553f474e819789c2a0e0bc0a60eabf584c304"
+      },
+      "outputs": {
+        "agent-loop-performance.AC-2-drain.json": "6e74a14724328ebd4dcb27a790f83577a0e6dac242b43e4784bbf9fd5bb99c2d",
+        "agent-loop-performance.AC-2-extra.csv": "5221b53044c8b4e586c95991e833a9bdd39db7fb2d75d500083b911291582d28",
+        "agent-loop-performance.AC-2-extra.json.gz": "9137732acd0d887bca512a6a9550707b55fefdd9d7242cb92f2f93506b411464",
+        "agent-loop-performance.AC-2-idle.json": "31f78d21c27d0b5ae09a816b82d68a771540bf4063ddb810a2bccd138e615dd1",
+        "agent-loop-performance.AC-2.csv": "f6d483f6f11435a65c53c3d2c96c52bceda81e9cd43d2bfbd3dabe868df3efeb",
+        "agent-loop-performance.AC-2.json.gz": "34870b0fd10d2d4d58bc9f698eb0bed7fcb52f4fa918423f0a50ef0043c6b09f"
+      },
+      "tag": "AC-2"
+    },
+    {
+      "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+      "inputs": {
+        "bench.py": "2c1949914235ce274c4b3e18bc1138f1856896a6e1167138dec33a8f6f972d6c",
+        "entry.py": "87bbe8a37f2bae20628141c0892b1c4a0670cd716fda81df0a954fafd862549a",
+        "extra.py": "01618cb3a6c9366ae4182355b26bd7aaf1787d4c760b2e4e404f62088480a141",
+        "extrareport.py": "35706a21edaf568e16dd18a55130886cecb2847d509065c2724473fdacdc41bd",
+        "links.py": "27af92e66a484f3cff82184853a718db4b53a4c951fafc85274cae1d39e433c0",
+        "observe.py": "6d5b8138c510817777346d2f4950f4f0e8d6a1910815bc931d511683b2f7feb1",
+        "pair.py": "4008e130f1d8259c258423d94f6c2282861f853624b33a81b3c705a791dea369",
+        "plan.json": "83e613203ed6e451913c3824b931055c7cf03ac0a94403732926fd7dc3935dab",
+        "planlow.json": "397af5a3f0970242f699e2009115af48b663fae93ea8946b3abb1966ecc9ef82",
+        "sitebench.py": "ea38bba647dfe9a10042e165456d3410c5ddf353cff5e7f7e7ef40a39a1578ca",
+        "source.tar": "64c163b235ac4d9d54c84eb193e2ec407d8168ddf6863b297d224c95de81d8a7",
+        "summarize.py": "626aa78e313200965de00ef6a6b553f474e819789c2a0e0bc0a60eabf584c304"
+      },
+      "outputs": {
+        "agent-loop-performance.AC-3-drain.json": "7bf14d189c97de2aa3fd43caefa39e9330c0dc3fd4cf18000612ddb36410c514",
+        "agent-loop-performance.AC-3-extra.csv": "329bf2a2674daa49bb88b68123baf2610d331948d82fc85e36d77d8d3e0179cb",
+        "agent-loop-performance.AC-3-extra.json.gz": "b24cc0e47a26de3657b0cfde5add34aae935addd27f6b038ca29521146a5bd2b",
+        "agent-loop-performance.AC-3-idle.json": "7cbc2f5129c87358da2dae6998b2223241f01238c25bd0af3bcee392baa59f2c",
+        "agent-loop-performance.AC-3.csv": "a7d8ed8e5d9dca80f956ecc5a6929928ee5ac8c91c4562586ce0f54719c60578",
+        "agent-loop-performance.AC-3.json.gz": "57385b96d468356a4959a0e98f4c49c377a9d47feb8a81843d46850bd5105ea8"
+      },
+      "tag": "AC-3"
+    },
+    {
+      "image": "sha256:84a7a0ffe1815022213472fe5a7bef96d538cc62d10126743246d9d20108133e",
+      "inputs": {
+        "bench.py": "2c1949914235ce274c4b3e18bc1138f1856896a6e1167138dec33a8f6f972d6c",
+        "entry.py": "87bbe8a37f2bae20628141c0892b1c4a0670cd716fda81df0a954fafd862549a",
+        "extra.py": "01618cb3a6c9366ae4182355b26bd7aaf1787d4c760b2e4e404f62088480a141",
+        "extrareport.py": "35706a21edaf568e16dd18a55130886cecb2847d509065c2724473fdacdc41bd",
+        "links.py": "27af92e66a484f3cff82184853a718db4b53a4c951fafc85274cae1d39e433c0",
+        "observe.py": "6d5b8138c510817777346d2f4950f4f0e8d6a1910815bc931d511683b2f7feb1",
+        "pair.py": "4008e130f1d8259c258423d94f6c2282861f853624b33a81b3c705a791dea369",
+        "plan.json": "83e613203ed6e451913c3824b931055c7cf03ac0a94403732926fd7dc3935dab",
+        "planlow.json": "397af5a3f0970242f699e2009115af48b663fae93ea8946b3abb1966ecc9ef82",
+        "sitebench.py": "ea38bba647dfe9a10042e165456d3410c5ddf353cff5e7f7e7ef40a39a1578ca",
+        "source.tar": "5cdc464cd3780facf3ce35a0b24e00efa8628e373341f975bb4eab8a1eefca70",
+        "summarize.py": "626aa78e313200965de00ef6a6b553f474e819789c2a0e0bc0a60eabf584c304"
+      },
+      "outputs": {
+        "agent-loop-performance.AC-4-drain.json": "7bf14d189c97de2aa3fd43caefa39e9330c0dc3fd4cf18000612ddb36410c514",
+        "agent-loop-performance.AC-4-extra.csv": "1aec4627fc0a671721e88b9c27ef59ba105f37b08afa49d3dd80dbd8e07a3175",
+        "agent-loop-performance.AC-4-extra.json.gz": "62791c89c67db22e8af6dad82503a17864bd1cfb2f1ebad9f3cc975827dcc5f5",
+        "agent-loop-performance.AC-4-idle.json": "1a45c0912818e37b19ef0a6b716d459dd06b88db579d83e5fbded1cbc9cb1364",
+        "agent-loop-performance.AC-4.csv": "d344993ebe44d37249716c00b62228d566f8b549adaec4f28194cfee9b4d6418",
+        "agent-loop-performance.AC-4.json.gz": "2a6307af02fe969e54c43e1e879b14fbd76e1a518516f750988f0e838ea09064"
+      },
+      "tag": "AC-4"
+    }
+  ],
+  "tools": {
+    "build.sh": "baa41c9bf94c4c1cb35e8dc389fb4cb35937e74d5f0817d1be5c226da3cc378d",
+    "deploy.py": "970a3b47b872585ef18c88a762df1240cabb0e423afe29564ed6ead851941e98",
+    "drain.py": "b91bce920a0aeb422a27e58d27056b16b999b891ed6ee9a4c2ea02da947db5da",
+    "freeze.py": "de7478b6e8e040b00a324384f84e75d514e330beec90b78536bcba9529a266a5",
+    "idlediag.py": "79f272e42a1f3dcc932c04444b5a139ced90541f57ad75a8262b647eea468d78",
+    "measure.sh": "7bc3bc0fb1cadda67abce0de5eded3dc4cb33cdbd5102107331f6db74b986680",
+    "pair.sh": "8507d456a2c780b2b5ca76a53882b2560abba60ae473875b1f2b09ec2b662147",
+    "pairdetail.py": "ced0c8a2cf2a4fa4b4aad4d059859dde7ddffac0945f1d021460189c6785bc50"
+  }
+}

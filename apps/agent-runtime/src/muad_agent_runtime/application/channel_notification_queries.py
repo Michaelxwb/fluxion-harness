@@ -22,6 +22,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cache
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -37,6 +38,7 @@ from muad_contracts.webchat_events import (
 )
 from muad_message_delivery import task_result_key
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.async_tools import ToolOperation, ToolResultInbox
@@ -53,6 +55,7 @@ from .channel_notifications import (
     KIND_TASK_RESULT,
     NotificationKind,
     RunNotificationReceipt,
+    invalidate_after_commit,
     write_run_notification,
 )
 from .public_events import project_attachment
@@ -93,6 +96,51 @@ def _projected_kind(raw: str) -> NotificationKind:
     return raw
 
 
+def _visible(
+    tenant_id: str | sa.ColumnElement[str], user_id: uuid.UUID | sa.ColumnElement[uuid.UUID],
+) -> sa.ColumnElement[bool]:
+    return sa.and_(
+        ChannelNotification.tenant_id == tenant_id,
+        ChannelNotification.user_id == user_id,
+        ChannelNotification.is_deleted.is_(False),
+    )
+
+
+@cache
+def _notification_page(
+    *, first: bool, initial: bool,
+) -> sa.Select[tuple[int, int | None, int | None, ChannelNotification | None]]:
+    """只复用查询结构。水位、可见页、窗口总数和未读数来自同一条语句快照。"""
+    tenant_id = sa.bindparam("tenant_id", type_=sa.String())
+    user_id = sa.bindparam("user_id", type_=sa.Uuid())
+    after_seq = sa.bindparam("after_seq", type_=sa.BigInteger())
+    page_size = sa.bindparam("page_size", type_=sa.Integer())
+    offset = sa.bindparam("page_offset", type_=sa.Integer())
+    feed = ChannelNotificationFeed
+    n = ChannelNotification
+    count = sa.func.count(n.tenant_id)
+    unread = count.filter(n.read_at.is_(None))
+    visible = _visible(tenant_id, user_id)
+    newer = sa.and_(visible, n.seq > after_seq)
+    # 普通首屏从同一窗口取计数。增量页的未读范围还包括游标之前，偏移空页也须保留总数。
+    window = sa.select(
+        n.id, n.seq, n.entry_id, n.conversation_id, n.run_id, n.task_id, n.event_id, n.kind,
+        n.artifact_ids, n.create_time, n.read_at,
+        count.over().label("total"), unread.over().label("unread"),
+    ).where(newer, feed.last_seq > after_seq).correlate(feed).order_by(n.seq)
+    batch = window.limit(page_size).offset(offset).lateral()
+    total_rows = batch.c.total if first else sa.select(count).where(newer).scalar_subquery()
+    unread_rows = batch.c.unread if initial else (
+        sa.select(count).where(visible, n.read_at.is_(None)).scalar_subquery()
+    )
+    return (
+        sa.select(feed.last_seq, total_rows, unread_rows, aliased(n, batch))
+        .select_from(feed).outerjoin(batch, sa.true())
+        .where(feed.tenant_id == tenant_id, feed.user_id == user_id)
+        .order_by(batch.c.seq)
+    )
+
+
 class ChannelNotificationQueryService:
     """活动收件箱读取与已读（读取路径只写 `read_at`）+ 受信 Task 结果入箱。"""
 
@@ -113,161 +161,54 @@ class ChannelNotificationQueryService:
     ) -> WebchatNotificationPage:
         """API-11：按用户 feed seq 增量分页（无跳过；游标超前显式失败）。"""
         _validate_page(page, page_size)
-        through_seq = await self._through_seq(scope)
+        statement = _notification_page(first=page == 1, initial=page == 1 and after_seq == 0)
+        params = {
+            "tenant_id": scope.tenant_id, "user_id": scope.user_id, "after_seq": after_seq,
+            "page_size": page_size, "page_offset": (page - 1) * page_size,
+        }
+        rows = (await self._session.execute(statement, params)).all()
+        through_seq, total, unread_count = rows[0][:3] if rows else (0, 0, 0)
         if after_seq > through_seq:
             raise AppError(
                 ErrorCode.CURSOR_AHEAD,
                 data={"after_seq": after_seq, "through_seq": through_seq},
             )
-        if after_seq == through_seq:
-            # 空闲轮询（多数 15s 轮询的稳态）：没有新行就不做 count/page 两条查询；
-            # 未读徽标仍是用户可见事实，保留一次轻量 count。
-            return WebchatNotificationPage(
-                items=[],
-                page=page,
-                page_size=page_size,
-                total=0,
-                through_seq=through_seq,
-                next_seq=through_seq,
-                unread_count=await self._unread_count(scope),
-            )
-        rows, total = await self._page(scope, after_seq, through_seq, page=page, page_size=page_size)
-        items = await self._project(scope, rows)
+        items = await self._project(scope, [row for _, _, _, row in rows if row is not None])
+        more = (page - 1) * page_size + len(items) < (total or 0)
         return WebchatNotificationPage(
-            items=items,
-            page=page,
-            page_size=page_size,
-            total=total,
-            through_seq=through_seq,
-            next_seq=self._next_seq(
-                through_seq=through_seq,
-                rows=rows,
-                total=total,
-                page=page,
-                page_size=page_size,
-            ),
-            unread_count=await self._unread_count(scope),
+            items=items, page=page, page_size=page_size, total=total or 0, through_seq=through_seq,
+            next_seq=items[-1].seq if items and more else through_seq, unread_count=unread_count or 0,
         )
-
-    async def _through_seq(self, scope: NotificationScope) -> int:
-        """权威 feed 水位：没有 feed 行即 0（首次读取；不注册行、不写任何状态）。"""
-        last = await self._session.scalar(
-            sa.select(ChannelNotificationFeed.last_seq).where(
-                ChannelNotificationFeed.tenant_id == scope.tenant_id,
-                ChannelNotificationFeed.user_id == scope.user_id,
-            )
-        )
-        return 0 if last is None else int(last)
-
-    async def _page(
-        self,
-        scope: NotificationScope,
-        after_seq: int,
-        through_seq: int,
-        *,
-        page: int,
-        page_size: int,
-    ) -> tuple[list[ChannelNotification], int]:
-        """窗口 `(after_seq, through_seq]` 的可见行与窗口总数。
-
-        **先 count 再取行**：`through_seq` 一经读出，窗口内不可能再出现新可见行（seq 在 feed
-        行锁内分配、与通知行同事务提交）；此后可见集合只会因隐藏而缩小 ⇒ `len(rows) <= total`
-        恒成立（契约 `WebchatPage` 的页边界不变量）。
-        """
-        conditions = [
-            ChannelNotification.tenant_id == scope.tenant_id,
-            ChannelNotification.user_id == scope.user_id,
-            ChannelNotification.seq > after_seq,
-            ChannelNotification.seq <= through_seq,
-            ChannelNotification.is_deleted.is_(False),
-        ]
-        total = await self._session.scalar(
-            sa.select(sa.func.count()).select_from(ChannelNotification).where(*conditions)
-        )
-        rows = list(
-            await self._session.scalars(
-                sa.select(ChannelNotification)
-                .where(*conditions)
-                .order_by(ChannelNotification.seq)
-                .limit(page_size)
-                .offset((page - 1) * page_size)
-            )
-        )
-        return rows, int(total or 0)
-
-    @staticmethod
-    def _next_seq(
-        *,
-        through_seq: int,
-        rows: Sequence[ChannelNotification],
-        total: int,
-        page: int,
-        page_size: int,
-    ) -> int:
-        """下一次增量读取的水位：本页已扫到窗口末尾即 feed 水位，否则本页最后一行。"""
-        scanned = (page - 1) * page_size + len(rows)
-        if rows and scanned < total:
-            return int(rows[-1].seq)
-        return through_seq
-
-    async def _unread_count(self, scope: NotificationScope) -> int:
-        """用户级未读徽标：只统计可见行（隐藏通知不再打扰用户，但保留投递回执）。"""
-        count = await self._session.scalar(
-            sa.select(sa.func.count())
-            .select_from(ChannelNotification)
-            .where(
-                ChannelNotification.tenant_id == scope.tenant_id,
-                ChannelNotification.user_id == scope.user_id,
-                ChannelNotification.read_at.is_(None),
-                ChannelNotification.is_deleted.is_(False),
-            )
-        )
-        return int(count or 0)
 
     async def _project(
-        self, scope: NotificationScope, rows: Sequence[ChannelNotification]
+        self, scope: NotificationScope, rows: Sequence[ChannelNotification],
     ) -> list[WebchatNotification]:
-        """行 → 安全公开 DTO：批量取会话（agent_id）与附件（同历史/SSE 的附件投影）。"""
         if not rows:
             return []
-        conversations = await self._conversations(scope, rows)
+        # 先限页再批量查去重的会话，避免按通知行重复访问同一个会话索引。
+        result = await self._session.execute(
+            sa.select(Conversation.id, Conversation.agent_id).where(
+                Conversation.tenant_id == scope.tenant_id,
+                Conversation.user_id == scope.user_id,
+                Conversation.id.in_({row.conversation_id for row in rows}),
+            )
+        )
+        agents = dict(result.tuples().all())
         artifacts = await self._artifacts(scope, rows)
         items: list[WebchatNotification] = []
         for row in rows:
-            conversation = conversations.get(row.conversation_id)
-            if conversation is None:
-                # FK 保证会话行存在；缺行是数据异常，显式失败不投影半条通知。
+            agent_id = agents.get(row.conversation_id)
+            if agent_id is None:
                 raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
             kind = _projected_kind(row.kind)
-            items.append(
-                WebchatNotification(
-                    id=row.id,
-                    seq=int(row.seq),
-                    entry_id=row.entry_id,
-                    agent_id=conversation.agent_id,
-                    conversation_id=row.conversation_id,
-                    run_id=row.run_id,
-                    task_id=row.task_id,
-                    event_id=row.event_id,
-                    kind=kind,
-                    summary=KIND_SUMMARIES[kind],
-                    attachments=self._attachments(row.artifact_ids, artifacts),
-                    created_at=row.create_time,
-                    read_at=row.read_at,
-                )
-            )
+            items.append(WebchatNotification(
+                id=row.id, seq=int(row.seq), entry_id=row.entry_id, agent_id=agent_id,
+                conversation_id=row.conversation_id, run_id=row.run_id, task_id=row.task_id,
+                event_id=row.event_id, kind=kind, summary=KIND_SUMMARIES[kind],
+                attachments=self._attachments(row.artifact_ids, artifacts),
+                created_at=row.create_time, read_at=row.read_at,
+            ))
         return items
-
-    async def _conversations(
-        self, scope: NotificationScope, rows: Sequence[ChannelNotification]
-    ) -> dict[uuid.UUID, Conversation]:
-        ids = {row.conversation_id for row in rows}
-        found = await self._session.scalars(
-            sa.select(Conversation).where(
-                Conversation.tenant_id == scope.tenant_id, Conversation.id.in_(ids)
-            )
-        )
-        return {conversation.id: conversation for conversation in found}
 
     async def _artifacts(
         self, scope: NotificationScope, rows: Sequence[ChannelNotification]
@@ -301,24 +242,22 @@ class ChannelNotificationQueryService:
         self, scope: NotificationScope, notification_id: uuid.UUID
     ) -> WebchatNotificationReadReceipt:
         """显式标记一条通知已读：幂等、只影响明确读过的行，不碰投递状态/feed 水位。"""
-        row = await self._session.scalar(
-            sa.select(ChannelNotification)
-            .where(
-                ChannelNotification.id == notification_id,
-                ChannelNotification.tenant_id == scope.tenant_id,
-                ChannelNotification.user_id == scope.user_id,
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
+        n = ChannelNotification
+        target = sa.and_(_visible(scope.tenant_id, scope.user_id), n.id == notification_id)
+        # UPDATE 在 PG 行锁内复核未读条件。并发落败者重读已提交回执，不再写或发送提示。
+        now = sa.func.statement_timestamp()
+        timestamp = await self._session.scalar(
+            sa.update(n).where(target, n.read_at.is_(None))
+            .values(read_at=now, update_time=now)
+            .returning(n.read_at)
         )
-        if row is None or row.is_deleted:
-            raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        if row.read_at is None:
-            # 行锁后取 PG 服务端时间：跨实例已读时间同一时钟域（design §3.5 时间）。
-            now = await database_now(self._session)
-            row.read_at, row.update_time = now, now
-            await self._session.flush()
-        return WebchatNotificationReadReceipt(id=row.id, read_at=row.read_at)
+        if timestamp is None:
+            timestamp = await self._session.scalar(sa.select(n.read_at).where(target))
+            if timestamp is None:
+                raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        else:
+            invalidate_after_commit(self._session, scope.tenant_id, scope.user_id)
+        return WebchatNotificationReadReceipt(id=notification_id, read_at=timestamp)
 
     async def mark_conversation_read(
         self,
@@ -340,40 +279,25 @@ class ChannelNotificationQueryService:
         )
         if conversation is None or conversation.is_deleted:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        max_seq = await self._session.scalar(
-            sa.select(sa.func.max(ChannelNotification.seq)).where(
-                ChannelNotification.tenant_id == scope.tenant_id,
-                ChannelNotification.user_id == scope.user_id,
-                ChannelNotification.conversation_id == conversation_id,
-                ChannelNotification.is_deleted.is_(False),
-            )
+        visible = sa.and_(
+            _visible(scope.tenant_id, scope.user_id), ChannelNotification.conversation_id == conversation_id,
         )
+        max_seq = await self._session.scalar(sa.select(sa.func.max(ChannelNotification.seq)).where(visible))
         current_seq = int(max_seq or 0)
         if notification_through_seq > current_seq:
             # 超前水位：客户端游标超过当前最大通知序号，拒绝整体标记，提示刷新。
             raise AppError(ErrorCode.CURSOR_AHEAD)
+        predicate = sa.and_(visible, ChannelNotification.read_at.is_(None))
         now = await database_now(self._session)
-        await self._session.execute(
+        changed = await self._session.execute(
             sa.update(ChannelNotification)
-            .where(
-                ChannelNotification.tenant_id == scope.tenant_id,
-                ChannelNotification.user_id == scope.user_id,
-                ChannelNotification.conversation_id == conversation_id,
-                ChannelNotification.is_deleted.is_(False),
-                ChannelNotification.read_at.is_(None),
-                ChannelNotification.seq <= notification_through_seq,
-            )
+            .where(predicate, ChannelNotification.seq <= notification_through_seq)
             .values(read_at=now, update_time=now)
+            .returning(ChannelNotification.id)
         )
-        unread = await self._session.scalar(
-            sa.select(sa.func.count()).where(
-                ChannelNotification.tenant_id == scope.tenant_id,
-                ChannelNotification.user_id == scope.user_id,
-                ChannelNotification.conversation_id == conversation_id,
-                ChannelNotification.is_deleted.is_(False),
-                ChannelNotification.read_at.is_(None),
-            )
-        )
+        if changed.first() is not None:
+            invalidate_after_commit(self._session, scope.tenant_id, scope.user_id)
+        unread = await self._session.scalar(sa.select(sa.exists().where(predicate)))
         return WebchatMarkReadReceipt(
             conversation_id=conversation_id,
             notification_through_seq=notification_through_seq,

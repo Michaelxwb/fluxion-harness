@@ -2,6 +2,7 @@
 
 from collections import deque
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from functools import partial
 from uuid import UUID
 
@@ -18,7 +19,7 @@ from .continuation_service import (
     claim_from_page,
     continuation_candidates,
 )
-from .supervisor import ExecutionSupervisor
+from .supervisor import ClaimedExecution, ExecutionSupervisor
 
 logger = get_logger(__name__)
 _MAX_PAGES_PER_BATCH = 2
@@ -41,25 +42,27 @@ class ContinuationPump:
         self._instance, self._lease, self._poll, self._batch = instance_id, lease_sec, poll_sec, batch_size
         self._wakeup = wakeup or RuntimeWakeupHint()
         self._wake_local = partial(self._wakeup.wake_local, "continuation")
+        self._until: datetime | None = None
         self._after: ClaimCursor | None = None
         self._pending = False
 
     async def run_once(self) -> int:
         page: deque[ContinuationCandidate] = deque()
-        after, self._after = self._after, None
+        after, until, position = self._after, self._until, None
         self._pending = False
         pages = 0
 
-        async def claim(_excluded: frozenset[UUID]) -> tuple[UUID, Callable[[], Awaitable[object]]] | None:
-            nonlocal page, after, pages
+        async def claim(_excluded: frozenset[UUID]) -> ClaimedExecution | None:
+            nonlocal page, after, until, pages, position
             while page or not pages or after is not None:
                 async with self._factory() as session:
                     if not page:
                         if pages == _MAX_PAGES_PER_BATCH:
-                            self._after = after
                             return None
                         # 首槽预留后才查 PG；完整页耗尽仍可能有积压，按原顺序跨页。
-                        page = await continuation_candidates(session, frozenset(), after=after)
+                        page = await continuation_candidates(session, frozenset(), after=after, until=until)
+                        if page and until is None:
+                            until = page[0].scanned_at
                         pages += 1
                         after = page[-1].cursor if len(page) == CANDIDATE_PAGE_SIZE else None
                     # PG 可能已就绪而本地同 Run 的上一片段还在收尾。只为这些候选登记
@@ -71,14 +74,13 @@ class ContinuationPump:
                         )
                     if not page:
                         continue
-                    first = page[0].cursor
-                    run = await claim_from_page(session, page, self._instance, self._lease)
+                    run, position = await claim_from_page(session, page, self._instance, self._lease)
                 if run is not None:
-                    return run.id, partial(self._execute, run)
+                    return ClaimedExecution(run.id, run.execution_epoch, partial(self._execute, run))
                 if page:
-                    # 批量跳过后又在锁内失效，从首次失败处刷新，不能抛弃未处理的队尾。
+                    # 会话锁后失效或下层冲突。刷新剩余候选，避免逐个试锁旧页。
+                    after = position
                     page.clear()
-                    after = first
             return None
 
         started = 0
@@ -86,28 +88,26 @@ class ContinuationPump:
             if not await self._supervisor.claim_and_submit(claim):
                 break
             started += 1
+        if pages:
+            self._after = position if page else after
+            self._until = until if self._after else None
         self._pending = bool(page) or after is not None
         return started
 
     async def run_forever(self) -> None:
-        generation = None
-        while True:
-            if self._after is None:
-                generation = self._wakeup.generation("continuation")
-            try:
-                await self.run_once()
-            except Exception:
-                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "resume"})
-                logger.exception("continuation_pump_failed")
-            else:
-                record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "resume"})
-                if not self._supervisor.free_slots:
-                    await self._supervisor.wait_for_slot()
-                    if self._supervisor.free_slots:
+        retried = False
+        with self._supervisor.watch_queue(self._wakeup):
+            while await self._supervisor.wait_for_slot():
+                try:
+                    started = await self.run_once()
+                except Exception:
+                    record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "resume"})
+                    logger.exception("continuation_pump_failed")
+                else:
+                    record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "resume"})
+                    # 余页或扫描中到达的新提示可立即续扫。连续抢空只重查一次，避免提示风暴。
+                    if (self._pending or self._supervisor.scan_pending) and (started or not retried):
+                        retried = not started
                         continue
-                # 预选后提交的结果不在这一页，不能错过领取期间到达的唤醒。
-                if self._pending and self._supervisor.free_slots:
-                    continue
-                if generation != self._wakeup.generation("continuation"):
-                    continue
-            await self._wakeup.wait(self._poll, topic="continuation")
+                retried = False
+                await self._supervisor.wait_for_request(self._poll)

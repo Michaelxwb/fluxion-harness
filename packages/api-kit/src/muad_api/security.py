@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Awaitable, Callable, Collection
 from typing import Annotated, Any, Protocol
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Request
 from muad_common import process_settings
@@ -51,6 +52,26 @@ async def require_internal_service(
 
 
 InternalServiceDep = Annotated[None, Depends(require_internal_service)]
+
+
+def agent_scope_query(agent_ids: tuple[UUID, ...], *, allow_empty: bool = False) -> dict[str, str]:
+    if not agent_ids and not allow_empty:
+        raise AppError(ErrorCode.FORBIDDEN)
+    return {"agent_ids": ",".join(map(str, agent_ids))}
+
+
+def parse_agent_scope(
+    request: Request, agent_ids: str, *, allow_empty: bool = False
+) -> tuple[UUID, ...]:
+    """仅会话核属允许显式空集合。缺项、重复参数或集合中的空元素始终拒绝。"""
+    if len(request.query_params.getlist("agent_ids")) != 1:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    if allow_empty and agent_ids == "":
+        return ()
+    try:
+        return tuple(UUID(part.strip()) for part in agent_ids.split(","))
+    except ValueError as exc:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
 
 
 class SessionVerifier(Protocol):

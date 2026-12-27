@@ -5,9 +5,10 @@ import contextlib
 import hashlib
 import json
 import math
+import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,7 +42,6 @@ from muad_agent_core.model import (
     ModelContent,
     ModelMessage,
     ModelProvider,
-    ModelRateLimitedError,
     ModelRequest,
     ModelRequestError,
     ModelResponse,
@@ -52,6 +52,8 @@ from muad_agent_core.model import (
     StreamingModelProvider,
     text_of,
 )
+from muad_agent_core.model.attempts import ModelAttempt, rejection_proof
+from muad_agent_core.model.errors import ModelOutcomeUnknown, ProviderRateLimited
 from muad_agent_core.model.image_preprocessor import ImageError
 from muad_agent_core.model.model_images import (
     ImageProvider,
@@ -114,8 +116,7 @@ from muad_api.error_codes import ErrorCode
 from muad_artifact_store import SkillArtifactCache
 from muad_common import SharedSettings, process_settings
 from muad_contracts import (
-    AssistantToolCallEvent,
-    AssistantTurnEvent,
+    CapacityReason,
     DeliveryRouteInput,
     PreparedCallEvent,
     ResolveCredentialsRequest,
@@ -236,7 +237,7 @@ from .model_allocator import (
     WorkloadName,
 )
 from .model_call_trace import ModelCallTrace
-from .model_capacity_service import ModelCapacityService
+from .model_capacity_service import ModelCapacityService, SuccessReplayPending
 from .model_completion_evidence import AuditCallback
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_effective_risk import next_effective_risk, raise_effective_risk
@@ -270,8 +271,6 @@ ASSISTANT_TURN_EVENT = "assistant.turn"
 CANCEL_POLL_INTERVAL_SEC = 1.0
 #: 取消探测持续异常时的有界退避倍率上限（相对正常轮询间隔），避免 DB 故障期间放大查询压力。
 CANCEL_POLL_BACKOFF_MAX_FACTOR = 32
-#: 事件队列轮询节拍（秒）：也是增量时间窗口刷新的**最大等待粒度**（到界即提前醒来落库）。
-QUEUE_POLL_SEC = 0.05
 # 内容投递类工具（`externalizable_result=False`）的内联上限：**不是无限直通**。
 # 超过它仍然外置，否则一个超大 SKILL.md 会直接打爆上下文；这也把「渐进式披露」从建议变成
 # 硬约束（正文放 SKILL.md / 大段规范放 references）。取值与 `MAX_RESOURCE_BYTES`（单次资源
@@ -283,9 +282,6 @@ MCP_TOOL_PREFIX = "mcp::"
 POOL_RESELECTION_LIMIT = 3
 #: 额度暂不可用时的重试间隔（秒）：冻结等待预算内的有界退避，不是无限自旋
 POOL_CAPACITY_RETRY_INTERVAL_SEC = 0.25
-#: 消费者退出后通知 drainer 生产者已结束的内部哨兵；drainer 处理完全部队列事件后自然退出。
-_DRAIN_END = object()
-
 
 @dataclass(frozen=True, slots=True)
 class ExecutorEvent:
@@ -296,6 +292,12 @@ class ExecutorEvent:
     #: 非 delta 事件进入同一个边界组时共享；组尾事件标记 `group_last=True`。
     group_id: str | None = None
     group_last: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _QueuedGroup:
+    events: tuple[ExecutorEvent, ...]
+    committed: asyncio.Future[None]
 
 
 def _delta_event(text: str, *, reply_generation: int) -> ExecutorEvent:
@@ -469,7 +471,7 @@ def agent_policy_for(request: ExecutorRequest) -> AgentPolicy:
 
 
 class RunExecutor(Protocol):
-    def run(self) -> AsyncIterator[ExecutorEvent]: ...
+    def run(self) -> AsyncGenerator[ExecutorEvent, None]: ...
 
 
 ExecutorFactory = Callable[[ExecutorRequest], Awaitable[RunExecutor]]
@@ -498,7 +500,7 @@ def is_workspace_cleanup_trigger(text: str) -> bool:
 class _ExecutorEventEmitter:
     """runner 回调 → 执行器事件：增量走**有界窗口**，结构边界与终态前先 flush（顺序不破）。
 
-    - 字节到界在回调内即刻入队（`push` 等 `queue.join()`：canonical 写入先于完整回合 checkpoint）；
+    - 字节到界在回调内即刻入队（`push` 等当前组提交确认：canonical 写入先于完整回合 checkpoint）；
     - 非增量事件（model.started/completed、工具、assistant.turn）是正文的结构性边界：先落库缓冲正文；
     - 时间到界由读取循环 `yield`（见 `AgentRunnerExecutor._consume_queue`）；
     - **分代**（TASK-062）：回合在已产生正文后失败时，重试回合先落 `message.snapshot` 替换边界
@@ -508,13 +510,14 @@ class _ExecutorEventEmitter:
     def __init__(
         self,
         *,
-        queue: asyncio.Queue[ExecutorEvent],
+        queue: asyncio.Queue[_QueuedGroup | None],
         window: DeltaWindow,
         request: ExecutorRequest,
         model_trace: ModelCallTrace | None,
         memory: RunMemory | None = None,
     ) -> None:
         self._queue = queue
+        self._closed = False
         self._window = window
         self._request = request
         self._memory = memory
@@ -534,10 +537,31 @@ class _ExecutorEventEmitter:
         """当前生效的回复生成代号（正文事件按它落载荷）。"""
         return self._generation
 
+    async def _submit(self, events: tuple[ExecutorEvent, ...]) -> None:
+        if self._closed:
+            raise asyncio.CancelledError("event consumer closed")
+        item = _QueuedGroup(events, asyncio.get_running_loop().create_future())
+        self._queue.put_nowait(item)
+        await item.committed
+
     async def push(self, event: ExecutorEvent) -> None:
-        await self._queue.put(event)
-        # Canonical writes must finish before a complete-round checkpoint is taken.
-        await self._queue.join()
+        await self._submit((event,))
+
+    def reject(self, item: _QueuedGroup, *, unsubmitted: bool) -> None:
+        self._closed = True
+        item.committed.cancel()
+        if unsubmitted:
+            self._group.extend(e for e in item.events if e.type == TOOL_COMPLETED_EVENT)
+
+    def close(self) -> None:
+        self._closed = True
+        while not self._queue.empty():
+            item = self._queue.get_nowait()
+            if item is not None:
+                self.reject(item, unsubmitted=True)
+
+    def completions(self) -> tuple[ExecutorEvent, ...]:
+        return tuple(event for event in self._group if event.type == TOOL_COMPLETED_EVENT)
 
     def drain_delta(self) -> ExecutorEvent | None:
         """窗口合并文本 → 当前代号的增量事件；空窗口返回 None（不产出空事件）。"""
@@ -555,25 +579,28 @@ class _ExecutorEventEmitter:
     async def flush_group(self) -> None:
         """把已缓冲的边界组原子提交；消费者确认持久化后才返回（副作用前必须完成）。"""
         async with self._group_lock:
+            if self._closed:
+                raise asyncio.CancelledError("event consumer closed")
             if not self._group:
                 return
-            events = self._group
-            self._group = []
+            events, self._group = self._group, []
             group_id = uuid.uuid4().hex
-            for index, event in enumerate(events):
-                await self._queue.put(
-                    replace(
-                        event,
-                        group_id=group_id,
-                        group_last=index == len(events) - 1,
-                    )
-                )
-            await self._queue.join()
+            await self._submit(tuple(
+                replace(event, group_id=group_id, group_last=i == len(events) - 1)
+                for i, event in enumerate(events)
+            ))
 
     async def emit(self, event: ExecutorEvent) -> None:
+        if self._closed:
+            if event.type == TOOL_COMPLETED_EVENT:
+                self._group.append(event)
+                return
+            raise asyncio.CancelledError("event consumer closed")
         if event.type != MESSAGE_DELTA_EVENT:
             await self.flush_deltas()
             async with self._group_lock:
+                if self._closed and event.type != TOOL_COMPLETED_EVENT:
+                    raise asyncio.CancelledError("event consumer closed")
                 self._group.append(event)
             return
         await self.push(event)
@@ -594,23 +621,30 @@ class _ExecutorEventEmitter:
             return
         self._model_trace.note_delta()
         self.delta_emitted = True
+        empty = not self._window.pending_bytes
         merged = self._window.add(text)
+        if empty and merged is None and self._window.pending_bytes:
+            self._queue.put_nowait(None)  # Recompute the first pending delta's deadline.
         if merged is not None:
             record_outcome(REPLY_DELTA_METRIC, "emitted")
             await self.push(_delta_event(merged, reply_generation=self._generation))
 
-    async def on_model_started(self) -> None:
-        opened = self._model_trace.begin()
+    async def on_model_started(self, attempt: ModelAttempt) -> None:
+        model = self._request.summary_model if attempt.purpose == "SUMMARY" else self._request.model
+        if model is None:
+            raise ModelOutcomeUnknown()
+        opened = self._model_trace.begin(attempt.call_attempt_id)
         await self.flush_deltas()  # 旧代缓冲先落库（按旧代号），再切换新代
         if opened.supersedes:
             self._generation = opened.generation
             await self.emit(_snapshot_event(self._generation))
-        await self.emit(ExecutorEvent(type=MODEL_STARTED_EVENT, data=opened.event_fields))
+        data = {**opened.event_fields, **attempt.started(model.id, self._request.deadline_at)}
+        await self.emit(ExecutorEvent(type=MODEL_STARTED_EVENT, data=data))
         await self.flush_group()
 
-    async def on_model_completed(self) -> None:
+    async def on_model_completed(self, attempt: ModelAttempt) -> None:
         self._model_trace.close_round()
-        data = self._model_trace.event_fields()
+        data = {**self._model_trace.event_fields(), **attempt.completed()}
         await self.emit(ExecutorEvent(type=MODEL_COMPLETED_EVENT, data=data))
 
     async def on_tool_prepared(self, prepared: PreparedCall) -> None:
@@ -651,31 +685,12 @@ class _ExecutorEventEmitter:
         self._request.draft_reply.standalone = len(turn.calls) == 1 and turn.calls[0].name in {
             DRAFT_SCHEDULE_TOOL, DRAFT_SCHEDULE_UPDATE_TOOL, PROMOTE_RUN_TOOL,
         }
-        calls_by_id = {call.call_id: call for call in turn.calls}
         for call in turn.calls:
             key = skill_key_for_call(call.name, call.arguments)
             if key is not None:
                 self._skill_keys[call.call_id] = key
-        await self.emit(
-            ExecutorEvent(
-                type=ASSISTANT_TURN_EVENT,
-                data=AssistantTurnEvent(
-                    text=text_of(message.content),
-                    reasoning_content=message.reasoning_content,
-                    tool_calls=[
-                        AssistantToolCallEvent(
-                            id=call.id,
-                            name=call.name,
-                            registry_name=calls_by_id[call.id].name
-                            if call.id in calls_by_id
-                            else None,
-                            arguments=dict(call.arguments),
-                        )
-                        for call in message.tool_calls
-                    ],
-                ).model_dump(mode="json"),
-            )
-        )
+        data = turn.as_event().model_dump(mode="json")
+        await self.emit(ExecutorEvent(type=ASSISTANT_TURN_EVENT, data=data))
 
     async def on_tool_completed(self, completed: ToolCompleted) -> None:
         if completed.nul_count:
@@ -949,8 +964,8 @@ class AgentRunnerExecutor:
             delta_window if delta_window is not None else delta_window_from_settings(process_settings())
         )
 
-    async def run(self) -> AsyncIterator[ExecutorEvent]:
-        queue: asyncio.Queue[Any] = asyncio.Queue()
+    async def run(self) -> AsyncGenerator[ExecutorEvent, None]:
+        queue: asyncio.Queue[_QueuedGroup | None] = asyncio.Queue()
         cancelled = self._cancel_event
         poller = asyncio.create_task(self._poll_cancel(cancelled))
         emitter = _ExecutorEventEmitter(
@@ -961,16 +976,19 @@ class AgentRunnerExecutor:
             memory=self._memory,
         )
         task = asyncio.create_task(self._execute(cancelled, emitter))
+        task.add_done_callback(lambda _: queue.put_nowait(None))
         pending_error: BaseException | None = None
         try:
-            async for event in self._consume_queue(task, queue, emitter):
-                yield event
+            async with contextlib.aclosing(self._consume_queue(task, queue, emitter)) as stream:
+                async for event in stream:
+                    yield event
         except BaseException as exc:
             pending_error = exc
             raise
         finally:
             try:
-                cleanup_cancel = await self._cleanup_execution(poller, task, queue)
+                emitter.close()
+                cleanup_cancel = await self._cleanup_execution(poller, task, emitter)
             except BaseException as exc:
                 if pending_error is None:
                     raise
@@ -990,7 +1008,7 @@ class AgentRunnerExecutor:
         self,
         poller: asyncio.Task[None],
         task: asyncio.Task[AgentRunResult | None],
-        queue: asyncio.Queue[Any],
+        emitter: _ExecutorEventEmitter,
     ) -> asyncio.CancelledError | None:
         """收口期间到达的取消先记录并完成清理；无既有取消时再由调用方继续传播首次取消。"""
         captured: list[asyncio.CancelledError] = []
@@ -1008,18 +1026,17 @@ class AgentRunnerExecutor:
                     },
                 )
         finally:
-            drainer: asyncio.Task[None] | None = None
             try:
                 try:
-                    if not queue.empty() or not task.done():
-                        drainer = asyncio.create_task(self._drain_event_queue(queue))
-                    if not task.done():
+                    if task.done():
+                        if not task.cancelled():
+                            task.exception()  # Already propagated by the consumer, or superseded by close.
+                    else:
                         task.cancel()
                         await self._settle_cleanup_task(task, captured)
                 finally:
-                    if drainer is not None:
-                        queue.put_nowait(_DRAIN_END)
-                        await self._settle_cleanup_task(drainer, captured)
+                    if events := emitter.completions():
+                        await self._settle_cleanup_task(asyncio.create_task(self._drain(events)), captured)
             finally:
                 if self._close is not None:
                     close_task = asyncio.ensure_future(self._close())
@@ -1045,66 +1062,45 @@ class AgentRunnerExecutor:
         with contextlib.suppress(asyncio.CancelledError):
             task.result()
 
-    async def _drain_event_queue(self, queue: asyncio.Queue[Any]) -> None:
-        """消费者已退出时持久化队列中未消费事件，按组收敛；收到结束哨兵后正常退出。"""
-        while True:
-            event = await queue.get()
-            if event is _DRAIN_END:
-                queue.task_done()
-                return
-            batch: list[ExecutorEvent] = [event]
-            hit_end = False
+    async def _drain(self, events: tuple[ExecutorEvent, ...]) -> None:
+        if self._persist_drained_events is not None:
             try:
-                if event.group_id is not None:
-                    while not batch[-1].group_last:
-                        nxt = await queue.get()
-                        if nxt is _DRAIN_END:
-                            hit_end = True
-                            queue.task_done()
-                            break
-                        batch.append(nxt)
-                if self._persist_drained_events is not None:
-                    try:
-                        await self._persist_drained_events(tuple(batch))
-                    except (Exception, asyncio.CancelledError) as exc:
-                        # 收口不得因持久化失败/被取消再次阻塞或掩盖原取消；降级必须可见。
-                        logger.warning(
-                            "drained_events_persist_failed",
-                            extra={
-                                "event_types": sorted({item.type for item in batch}),
-                                "error_type": type(exc).__name__,
-                            },
-                        )
-            finally:
-                for _item in batch:
-                    queue.task_done()
-            if hit_end:
-                return
+                await self._persist_drained_events(events)
+            except (Exception, asyncio.CancelledError) as exc:
+                logger.warning("drained_events_persist_failed", extra={"error_type": type(exc).__name__})
 
     async def _consume_queue(
-        self,
-        task: asyncio.Task[AgentRunResult | None],
-        queue: asyncio.Queue[ExecutorEvent],
+        self, task: asyncio.Task[AgentRunResult | None], queue: asyncio.Queue[_QueuedGroup | None],
         emitter: _ExecutorEventEmitter,
-    ) -> AsyncIterator[ExecutorEvent]:
-        """读事件直到片段结束：时间到界即 flush；终态（含失败）之前 flush 全部已产生正文。"""
+    ) -> AsyncGenerator[ExecutorEvent, None]:
         window = self._delta_window
-        while True:
-            if task.done() and queue.empty():
-                break
-            due = emitter.drain_delta() if window.due() else None
-            if due is not None:
-                # 时间边界：模型可能长时间没有新块，到界即落库（停顿期间也必须可推送）。
+        while not task.done() or not queue.empty():
+            if window.due() and (due := emitter.drain_delta()) is not None:
                 yield due
                 continue
             try:
-                item = await asyncio.wait_for(queue.get(), timeout=self._queue_wait(window))
+                async with asyncio.timeout(window.remaining_seconds()):
+                    item = await queue.get()
             except TimeoutError:
                 continue
+            if item is None:
+                continue
+            submitted = False
             try:
-                yield item
-            finally:
-                queue.task_done()
+                for index, event in enumerate(item.events):
+                    submitted = index == len(item.events) - 1
+                    yield event
+            except BaseException:
+                emitter.reject(item, unsubmitted=not submitted)
+                raise
+            if not item.committed.done():
+                item.committed.set_result(None)
+        async for event in self._terminal_events(task, emitter):
+            yield event
+
+    async def _terminal_events(
+        self, task: asyncio.Task[AgentRunResult | None], emitter: _ExecutorEventEmitter,
+    ) -> AsyncIterator[ExecutorEvent]:
         failure: Exception | None = None
         try:
             await task
@@ -1144,6 +1140,7 @@ class AgentRunnerExecutor:
                 data={
                     "status": str(result.status),
                     "final_text": result.final_text,
+                    "call_attempt_id": str(result.call_attempt_id) if result.call_attempt_id else None,
                     "preview_published": self._request.draft_reply.published,
                     "termination": (
                         result.termination.as_payload() if result.termination is not None else None
@@ -1151,14 +1148,6 @@ class AgentRunnerExecutor:
                     "receipt_text": emitter.receipt_text,
                 },
             )
-
-    @staticmethod
-    def _queue_wait(window: DeltaWindow) -> float:
-        """事件队列等待时长：时间窗口剩余不足轮询节拍时提前醒来（到界即 flush）。"""
-        remaining = window.remaining_seconds()
-        if remaining is None:
-            return QUEUE_POLL_SEC
-        return min(QUEUE_POLL_SEC, remaining)
 
     async def _execute(
         self, cancelled: asyncio.Event, emitter: _ExecutorEventEmitter
@@ -1190,7 +1179,7 @@ class AgentRunnerExecutor:
         except BaseException:
             try:
                 await emitter.flush_group()
-            except Exception as exc:  # noqa: BLE001 —— 保留原异常并留痕显式失败
+            except (Exception, asyncio.CancelledError) as exc:
                 logger.warning(
                     "run_event_group_flush_failed",
                     extra={"error_type": type(exc).__name__},
@@ -1392,17 +1381,19 @@ class AuditedModelProvider:
     ) -> ModelResponse:
         started = time.monotonic()
         emitted = _Emitted()
+        audit_id = request.attempt.call_attempt_id
         try:
             response = await self._call_inner(request, on_delta, emitted)
         except Exception as exc:
-            await self._record_failure_for(started, emitted, exc)
+            await self._record_failure_for(started, emitted, exc, audit_id)
             raise
         finally:
             emitted.closed = True
         await self._record(
             started,
-            status="OK",
-            retry_reason=None,
+            audit_id=audit_id,
+            status="OK" if response.finish_reason else "ERROR",
+            retry_reason=None if response.finish_reason else "UNAVAILABLE",
             error_code=None,
             message=None,
             input_tokens=response.input_tokens,
@@ -1411,12 +1402,14 @@ class AuditedModelProvider:
         self._attempt = 0
         return response
 
-    async def _record_failure_for(self, started: float, emitted: _Emitted, exc: Exception) -> None:
-        """按异常分档留痕：429/5xx 记 RETRY，其余记 ERROR（与既有审计词表一致）。"""
-        if isinstance(exc, ModelRateLimitedError):
+    async def _record_failure_for(
+        self, started: float, emitted: _Emitted, exc: Exception, audit_id: uuid.UUID,
+    ) -> None:
+        """只有明确限流才按可重试拒绝留痕。"""
+        if isinstance(exc, ProviderRateLimited):
             status, retry_reason, message = "RETRY", "RATE_LIMITED", str(exc)
         elif isinstance(exc, ModelUnavailableError):
-            status, retry_reason, message = "RETRY", "UNAVAILABLE", str(exc)
+            status, retry_reason, message = "ERROR", "UNAVAILABLE", str(exc)
         else:
             status, retry_reason, message = "ERROR", None, "model invocation failed"
         code = str(ErrorCode.MODEL_UNAVAILABLE) if status == "RETRY" else str(ErrorCode.COMMON_INTERNAL_ERROR)
@@ -1431,9 +1424,9 @@ class AuditedModelProvider:
                     "reason": str(exc),
                 },
             )
-        await self._record_failure(
-            started,
-            emitted,
+        self._note_partial_output(emitted)
+        await self._record(
+            started, audit_id=audit_id,
             status=status,
             retry_reason=retry_reason,
             error_code=code,
@@ -1459,26 +1452,6 @@ class AuditedModelProvider:
 
         return await streamer.stream(request, tracked)
 
-    async def _record_failure(
-        self,
-        started: float,
-        emitted: _Emitted,
-        *,
-        status: str,
-        retry_reason: str | None,
-        error_code: str,
-        message: str,
-    ) -> None:
-        """失败留痕；**已产生正文**的事实同时记入分代账本（design §3.6）。"""
-        self._note_partial_output(emitted)
-        await self._record(
-            started,
-            status=status,
-            retry_reason=retry_reason,
-            error_code=error_code,
-            message=message,
-        )
-
     def _note_partial_output(self, emitted: _Emitted) -> None:
         """已产生正文后的失败：账本据此在下一次 `begin` 显式分代（design §3.6）。"""
         if emitted.value and self._model_trace is not None:
@@ -1488,6 +1461,7 @@ class AuditedModelProvider:
         self,
         started: float,
         *,
+        audit_id: uuid.UUID,
         status: str,
         retry_reason: str | None,
         error_code: str | None,
@@ -1498,7 +1472,7 @@ class AuditedModelProvider:
         attempt = self._ledger.take() if self._ledger is not None else self._attempt
         self._attempt += 1
         audit_kwargs: _ModelAuditKwargs = {
-            "audit_id": self._model_trace.audit_id if self._model_trace is not None else None,
+            "audit_id": audit_id,
             "provider": self._provider,
             "model": self._model,
             "attempt": attempt,
@@ -1646,25 +1620,6 @@ def _usage_of(response: ModelResponse) -> ModelTokenUsage | None:
     return ModelTokenUsage(input_tokens=response.input_tokens, output_tokens=response.output_tokens)
 
 
-def _remote_proof_for(exc: BaseException, *, provider_name: str) -> RemoteCompletionProof | None:
-    """失败时的远端完成证据：只有**远端应答过**的失败（429/4xx）才算已确认结束。
-
-    传输层失败、超时与断流（agent-core 用同一异常类型表达，不区分来源）都没有"远端已停"的
-    证据，一律按未知处理：UNKNOWN 保留占用，等供方确认或有证据的硬超时再释放（design §3.3）。
-    """
-    if isinstance(exc, ModelRateLimitedError):
-        reference = "http-429"
-    elif isinstance(exc, ModelRequestError):
-        reference = "http-4xx"
-    else:
-        return None
-    return RemoteCompletionProof(
-        kind="PROVIDER_CONFIRMED",
-        reference=f"{provider_name}:{reference}",
-        completed_at=datetime.now(UTC),
-    )
-
-
 async def _aclose_provider(provider: ModelProvider) -> None:
     """关闭一次尝试的上游 provider（每次尝试独立建连接池，谁造谁收）。"""
     closer = getattr(provider, "aclose", None)
@@ -1685,10 +1640,7 @@ class PooledModelProvider:
     4. 发上游期间按心跳续租；失约立即停手（取消本地调用），不把停手伪装成远端已结束；
     5. 结算按证据分档：成功按**实际 usage** 释放多余预占；远端已应答的失败释放槽位但保留
        token 预占（失败不假定供方未计费）；传输层失败/断流一律 UNKNOWN 保留占用；
-    6. 已输出正文后的失败**保留可重试语义**（重试预算由 `AgentRunner` 决定）：失败事实记入
-       分代账本，下一次 `begin` 显式开启新 `reply_generation` 并以持久 snapshot 整组替换旧代
-       ——另一 attempt 的回答绝不拼到旧正文上；被放弃尝试的迟到输出被 fence；型号与上下文
-       始终取自同一条冻结模型定义，不跨型号暗换。
+    6. 无法核实远端结论时停止重发，保留占用及已经输出的代次。
     """
 
     def __init__(
@@ -1767,11 +1719,11 @@ class PooledModelProvider:
                 images.remaining()
                 try:
                     async with asyncio.timeout_at(images.deadline):
-                        attempt = await self._select_and_reserve(reserved_tokens)
+                        attempt = await self._select_and_reserve(reserved_tokens, request.attempt)
                 except TimeoutError as exc:
                     raise ModelUnavailableError("model request timed out") from exc
             else:
-                attempt = await self._select_and_reserve(reserved_tokens)
+                attempt = await self._select_and_reserve(reserved_tokens, request.attempt)
             upstream_started = time.monotonic()
             try:
                 return await self._send(attempt, request, on_delta, emitted)
@@ -1801,19 +1753,23 @@ class PooledModelProvider:
             aging_interval_sec=policy.aging_interval_sec,
         )
 
-    async def _select_and_reserve(self, reserved_tokens: int) -> _PoolAttempt:
+    async def _select_and_reserve(
+        self, reserved_tokens: int, attempt: ModelAttempt,
+    ) -> _PoolAttempt:
         """选择 + 预占 → 按冻结引用解析 Key；轮换竞争按未发送释放并有界重选。"""
         reselects = 0
         while True:
             reserve_started = time.monotonic()
-            allocation = await self._allocate(self._scope.members, reserved_tokens)
+            allocation = await self._allocate(self._scope.members, reserved_tokens, attempt.call_attempt_id)
+            if allocation.reused or allocation.call_attempt_id != attempt.call_attempt_id:
+                raise ModelOutcomeUnknown()
+            attempt.reserved = True
             record_latency(
                 MODEL_CALL_SECONDS,
                 time.monotonic() - reserve_started,
                 {"stage": "reserve"},
             )
             project_started = time.monotonic()
-            self._claim_attempt_audit_id()
             try:
                 await self._project_model_running()
             except asyncio.CancelledError:
@@ -1828,9 +1784,11 @@ class PooledModelProvider:
             try:
                 credential = await self._resolve_selected(allocation)
             except _RotationRace:
+                attempt.confirm("NOT_SENT")
                 if reselects >= self._reselection_limit:
                     raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED) from None
                 reselects += 1
+                await attempt.reselect()
                 continue
             finally:
                 record_latency(
@@ -1841,18 +1799,19 @@ class PooledModelProvider:
             return _PoolAttempt(allocation=allocation, credential=credential)
 
     async def _allocate(
-        self, candidates: Sequence[Any], reserved_tokens: int
+        self, candidates: Sequence[Any], reserved_tokens: int, attempt_id: uuid.UUID,
     ) -> ModelAllocation:
         """在冻结等待预算内退避重试，受限时将等待原因投影到 WAITING_MODEL。"""
-        if self._cancel_event is not None and self._cancel_event.is_set():
-            raise RunnerCancelled("cancelled while waiting for model capacity")
         wait_until = min(
             self._wait_since + timedelta(seconds=self._scope.policy.model_wait_timeout_sec),
             self._scope.deadline_at,
         )
+        deadline = self._scope.deadline_at
         while True:
             if self._cancel_event is not None and self._cancel_event.is_set():
                 raise RunnerCancelled("cancelled while waiting for model capacity")
+            if datetime.now(UTC) >= deadline:
+                raise AppError(ErrorCode.MODEL_WAIT_TIMEOUT)
             allocate_started = time.monotonic()
             try:
                 allocation = await self._allocator.allocate(
@@ -1860,7 +1819,7 @@ class PooledModelProvider:
                     lease_owner=self._scope.lease_owner,
                     model_id=self._scope.model_id,
                     request=ModelAllocationRequest(
-                        call_attempt_id=uuid.uuid4(),
+                        call_attempt_id=attempt_id,
                         owner=self._scope.owner,
                         workload=self._scope.workload,
                         deadline_at=self._scope.deadline_at,
@@ -1871,19 +1830,39 @@ class PooledModelProvider:
                     policy=self._dispatch_policy,
                 )
             except AppError as exc:
-                if exc.code != str(ErrorCode.MODEL_CAPACITY_UNAVAILABLE) or datetime.now(UTC) >= wait_until:
+                data = exc.data if isinstance(exc.data, Mapping) else {}
+                reason = CapacityReason.parse(data.get("reason"))
+                if (exc.code != str(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
+                        or not reason.denied or reason == CapacityReason.REQUEST_TOO_LARGE):
                     raise
                 retry_started = time.monotonic()
                 await self._project_model_wait(exc, wait_until=wait_until)
-                await asyncio.sleep(POOL_CAPACITY_RETRY_INTERVAL_SEC)
+                await self._wait_for_capacity(wait_until)
                 record_latency(
                     MODEL_CALL_SECONDS,
                     time.monotonic() - retry_started,
                     {"stage": "retry_wait"},
                 )
+                if datetime.now(UTC) >= wait_until:
+                    raise  # 保留最后的容量拒因，禁止在预算到期后再申请一次。
                 continue
             record_latency(MODEL_CALL_SECONDS, time.monotonic() - allocate_started, {"stage": "allocate"})
             return allocation
+
+    async def _wait_for_capacity(self, until: datetime) -> None:
+        remaining = (until - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            return
+        delay = min(remaining, POOL_CAPACITY_RETRY_INTERVAL_SEC * random.uniform(0.8, 1.2))
+        if self._cancel_event is None:
+            await asyncio.sleep(delay)
+            return
+        try:
+            async with asyncio.timeout(delay):
+                await self._cancel_event.wait()
+        except TimeoutError:
+            return
+        raise RunnerCancelled("cancelled while waiting for model capacity")
 
     async def _project_model_wait(self, exc: AppError, *, wait_until: datetime) -> None:
         """额度受限：把 WAITING_MODEL 投影落库（同原因重试不重复写；失败降级可见）。"""
@@ -1892,7 +1871,8 @@ class PooledModelProvider:
         if not isinstance(self._scope.owner, RunCallOwner):
             return
         data = exc.data if isinstance(exc.data, Mapping) else {}
-        reason = normalized_queue_reason(data.get("reason"))
+        raw = normalized_queue_reason(data.get("reason"))
+        reason = "WORKLOAD_SHARE" if raw == "WORKLOAD_SHARE" else "NO_CAPACITY"
         if self._model_wait_stage and reason == self._model_wait_reason:
             return
         if self._model_wait_queued_at is None:
@@ -1972,7 +1952,6 @@ class PooledModelProvider:
             raise
         except AppError as exc:
             if exc.code != str(ErrorCode.MODEL_CREDENTIAL_CHANGED):
-                # 预占后、发上游前的任何解析失败都**确定未发送**：释放预占，不保留占用
                 await self._release_unsent(allocation, reason="RESOLVE_FAILED", error_code=exc.code)
                 raise
             await self._release_unsent(allocation, reason="CREDENTIAL_CHANGED", error_code=exc.code)
@@ -1983,13 +1962,15 @@ class PooledModelProvider:
             )
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
         except Exception:
-            # API-09 连接中断等异常发生在发送模型请求前，释放预占后保留原始异常语义。
             await self._release_unsent(
                 allocation, reason="RESOLVE_FAILED", error_code=str(ErrorCode.COMMON_INTERNAL_ERROR)
             )
             raise
         if (
-            credential.deployment_id != member.deployment_id
+            credential.model_id != self._scope.model_id
+            or credential.credential_revision != member.credential_revision
+            or credential.quota_group_id != member.quota_group_id
+            or credential.deployment_id != member.deployment_id
             or credential.credential_id != member.credential_id
             or credential.key_resource_id != member.key_resource_id
         ):
@@ -1998,11 +1979,6 @@ class PooledModelProvider:
             )
             raise _RotationRace
         return credential
-
-    def _claim_attempt_audit_id(self) -> None:
-        """为本次尝试认领审计行身份（第一次尝试复用回合 id，重选各铸新 id）。"""
-        if self._trace is not None:
-            self._trace.begin_attempt()
 
     async def _release_unsent(self, allocation: ModelAllocation, *, reason: str, error_code: str) -> None:
         """确定未发送：释放该预占，并把该 attempt 审计与 NOT_SENT 证据同事务提交。"""
@@ -2014,9 +1990,9 @@ class PooledModelProvider:
             )
             return
         audit = self._attempt_audit_callback(
-            status="RETRY", retry_reason=reason, error_code=error_code
+            audit_id=allocation.call_attempt_id, status="RETRY", retry_reason=reason, error_code=error_code
         )
-        await self._capacity.release_unsent(
+        release = await self._capacity.release_unsent(
             tenant_id=self._scope.tenant_id,
             call_attempt_id=allocation.call_attempt_id,
             epoch=allocation.lease_epoch,
@@ -2025,14 +2001,17 @@ class PooledModelProvider:
             audit=audit,
         )
 
+        if release.state != "SETTLED":
+            raise ModelOutcomeUnknown()
+
     def _attempt_audit_callback(
-        self, *, status: str, retry_reason: str, error_code: str
+        self, *, audit_id: uuid.UUID, status: str, retry_reason: str, error_code: str
     ) -> AuditCallback | None:
         if self._audit_writer is None:
             return None
         return _model_audit_callback(
             self._audit_writer,
-            audit_id=self._trace.audit_id if self._trace is not None else None,
+            audit_id=audit_id,
             provider=self._provider_name,
             model=self._model,
             attempt=self._ledger.take(),
@@ -2044,10 +2023,12 @@ class PooledModelProvider:
             error_code=error_code,
         )
 
-    async def _record_attempt(self, *, status: str, retry_reason: str, error_code: str) -> None:
+    async def _record_attempt(
+        self, *, audit_id: uuid.UUID, status: str, retry_reason: str, error_code: str,
+    ) -> None:
         """逐 attempt 审计：资源池的每次尝试（含失去租约）都有自己的审计行与尝试序号。"""
         callback = self._attempt_audit_callback(
-            status=status, retry_reason=retry_reason, error_code=error_code
+            audit_id=audit_id, status=status, retry_reason=retry_reason, error_code=error_code
         )
         if callback is not None:
             self._pending_audits.append(callback)
@@ -2095,12 +2076,17 @@ class PooledModelProvider:
         """发上游（带续租心跳）并按证据结算；上游 provider 每次尝试独立创建并关闭。"""
         allocation = attempt.allocation
         request = await self._prepare_dispatch(attempt, request)
-        if allocation.lease_until <= datetime.now(UTC):
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            await self._release_unsent(allocation, reason="CANCELLED", error_code="CANCELLED")
+            request.attempt.confirm("NOT_SENT")
+            raise RunnerCancelled("cancelled before model send")
+        if min(allocation.lease_until, self._scope.deadline_at) <= datetime.now(UTC):
             await self._release_unsent(
                 allocation,
                 reason="LEASE_EXPIRED",
                 error_code=str(ErrorCode.MODEL_CALL_LEASE_LOST),
             )
+            request.attempt.confirm("NOT_SENT")
             raise ModelUnavailableError("model call lease expired before send")
         inner = self._provider_factory(attempt.credential)
         provider = self._audited_for(inner)
@@ -2112,7 +2098,13 @@ class PooledModelProvider:
             await self._mark_unknown_quietly(attempt.allocation)
             raise
         except Exception as exc:
-            await self._settle_failure(attempt.allocation, exc)
+            proof = rejection_proof(exc)
+            await self._settle(
+                allocation, outcome="FAILED" if proof else "UNKNOWN", usage=None, proof=proof,
+            )
+            if proof:
+                limited = isinstance(exc, ProviderRateLimited)
+                request.attempt.confirm("RATE_LIMITED" if limited else "REJECTED")
             raise
         finally:
             stop.set()
@@ -2122,6 +2114,7 @@ class PooledModelProvider:
                 await renewer
             await _aclose_provider(inner)
         await self._settle_response(attempt.allocation, response)
+        request.attempt.confirm("SUCCEEDED")
         return response
 
     def _note_partial_output(self) -> None:
@@ -2150,7 +2143,7 @@ class PooledModelProvider:
                 await call
             # 被取消的调用不会走审计包装的错误分支：停手本身必须留一条 attempt 审计
             await self._record_attempt(
-                status="ERROR" if emitted.value else "RETRY",
+                audit_id=request.attempt.call_attempt_id, status="ERROR",
                 retry_reason="LEASE_LOST",
                 error_code=str(ErrorCode.MODEL_CALL_LEASE_LOST),
             )
@@ -2262,7 +2255,7 @@ class PooledModelProvider:
                 {"provider": self._provider_name, "model": self._model},
             )
             await self._settle(allocation, outcome="UNKNOWN", usage=None, proof=None)
-            return
+            raise ModelOutcomeUnknown()
         await self._settle(
             allocation,
             outcome="SUCCEEDED",
@@ -2272,16 +2265,6 @@ class PooledModelProvider:
                 reference=f"{self._provider_name}:{response.finish_reason}",
                 completed_at=datetime.now(UTC),
             ),
-        )
-
-    async def _settle_failure(self, allocation: ModelAllocation, exc: BaseException) -> None:
-        """失败结算：远端已应答的失败释放槽位、保留 token 预占；其余保留 UNKNOWN 占用。"""
-        proof = _remote_proof_for(exc, provider_name=self._provider_name)
-        await self._settle(
-            allocation,
-            outcome="FAILED" if proof is not None else "UNKNOWN",
-            usage=None,
-            proof=proof,
         )
 
     async def _mark_unknown_quietly(self, allocation: ModelAllocation) -> None:
@@ -2327,9 +2310,9 @@ class PooledModelProvider:
         usage: ModelTokenUsage | None,
         proof: RemoteCompletionProof | None,
     ) -> None:
-        """结算一次尝试；结算失败不得掩盖调用结果，但必须留痕（warning + 指标）。"""
+        """结算未确认时禁止重发。已提交的完整成功回复不依赖 Redis 释放槽位。"""
         try:
-            await self._capacity.settle(
+            release = await self._capacity.settle(
                 tenant_id=self._scope.tenant_id,
                 call_attempt_id=allocation.call_attempt_id,
                 settlement=ModelCallSettlement(
@@ -2342,6 +2325,8 @@ class PooledModelProvider:
                 routing=allocation.routing,
                 audit=self._take_pending_audit(),
             )
+            if outcome != "UNKNOWN" and release.state != "SETTLED":
+                raise ModelOutcomeUnknown()
         except (AppError, SQLAlchemyError) as exc:
             logger.warning(
                 "model_call_settle_failed",
@@ -2355,6 +2340,9 @@ class PooledModelProvider:
                 "SETTLE_FAILED",
                 {"provider": self._provider_name, "model": self._model},
             )
+            if isinstance(exc, SuccessReplayPending) and outcome == "SUCCEEDED":
+                return
+            raise ModelOutcomeUnknown() from exc
 
 
 def _tool_kind(name: str) -> str:

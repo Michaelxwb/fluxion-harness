@@ -47,6 +47,7 @@ from ..infrastructure.models.runtime import (
     Conversation,
     RunRecord,
 )
+from ..infrastructure.notification_publisher import invalidate_notifications
 from .delivery_routes import delivery_route_of
 from .message_delivery import (
     MAX_DELIVERY_ATTACHMENTS,
@@ -56,6 +57,7 @@ from .message_delivery import (
     MessageDeliveryPayload,
     enqueue_message_delivery,
 )
+from .runtime_wakeup import arm_runtime_commit_callback
 
 logger = get_logger(__name__)
 
@@ -95,6 +97,14 @@ class RunNotificationReceipt:
     created_at: datetime
 
 
+def invalidate_after_commit(session: AsyncSession, tenant_id: str, user_id: uuid.UUID) -> None:
+    """同一主体在同一外层事务中的多处修改仅通知一次，回滚不通知。"""
+    arm_runtime_commit_callback(
+        session, key=f"notification:{tenant_id}:{user_id}",
+        callback=lambda: invalidate_notifications(tenant_id, user_id),
+    )
+
+
 async def write_run_notification(
     session: AsyncSession,
     *,
@@ -105,6 +115,7 @@ async def write_run_notification(
     task_id: uuid.UUID | None = None,
     artifact_ids: Sequence[uuid.UUID] = (),
     push_messages: bool = True,
+    publish_inline: bool = False,
 ) -> RunNotificationReceipt | None:
     """事务内写一条 Run 用户通知（调用方负责提交；失败即与终态一起整体回滚）。
 
@@ -113,8 +124,23 @@ async def write_run_notification(
     `push_messages=True` 是 Run 终态/等待的**唯一生产路径**：先在同事务写
     `message_delivery`（唯一 push 状态机），网页入箱行固定为 `NOT_REQUIRED`。
     """
-    state = DELIVERY_NOT_REQUIRED
-    _validate(kind=kind, delivery_state=state, task_id=task_id)
+    entry_id = await _prepare_delivery(session, run, kind, delivery_key, event_id, task_id, push_messages)
+    if entry_id is None:
+        return None
+    receipt = await _insert_notification(
+        session, run, entry_id, kind, delivery_key, event_id, task_id, artifact_ids,
+    )
+    if receipt.created and not publish_inline:
+        # 终态快路径会在提交后发布完整 DTO，其余路径（等待、任务结果等）唤起权威重核。
+        invalidate_after_commit(session, run.tenant_id, run.user_id)
+    return receipt
+
+
+async def _prepare_delivery(
+    session: AsyncSession, run: RunRecord, kind: str, delivery_key: str,
+    event_id: uuid.UUID | None, task_id: uuid.UUID | None, push_messages: bool,
+) -> uuid.UUID | None:
+    _validate(kind=kind, delivery_state=DELIVERY_NOT_REQUIRED, task_id=task_id)
     attribution = await _entry_id_of(session, run)
     requires_question_push = (
         push_messages and kind == KIND_RUN_WAITING_INPUT
@@ -144,6 +170,13 @@ async def write_run_notification(
         )
         if requires_question_push and not enqueued:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR, data={"reason": "human_question_not_enqueued"})
+    return entry_id
+
+
+async def _insert_notification(
+    session: AsyncSession, run: RunRecord, entry_id: uuid.UUID, kind: str, delivery_key: str,
+    event_id: uuid.UUID | None, task_id: uuid.UUID | None, artifact_ids: Sequence[uuid.UUID],
+) -> RunNotificationReceipt:
     existing = await _existing_receipt(session, run.tenant_id, delivery_key)
     if existing is not None:
         return existing
@@ -165,7 +198,7 @@ async def write_run_notification(
             event_id=event_id,
             task_id=task_id,
             artifact_ids=list(artifact_ids),
-            delivery_state=state,
+            delivery_state=DELIVERY_NOT_REQUIRED,
         )
         .on_conflict_do_nothing(index_elements=["tenant_id", "delivery_key"])
         .returning(ChannelNotification.id, ChannelNotification.create_time)
@@ -177,16 +210,8 @@ async def write_run_notification(
             return existing
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
     return RunNotificationReceipt(
-        id=row.id,
-        seq=seq,
-        created=True,
-        entry_id=entry_id,
-        conversation_id=run.conversation_id,
-        run_id=run.id,
-        user_id=run.user_id,
-        kind=kind,
-        event_id=event_id,
-        task_id=task_id,
+        id=row.id, seq=seq, created=True, entry_id=entry_id, conversation_id=run.conversation_id,
+        run_id=run.id, user_id=run.user_id, kind=kind, event_id=event_id, task_id=task_id,
         created_at=row.create_time or datetime.now(UTC),
     )
 

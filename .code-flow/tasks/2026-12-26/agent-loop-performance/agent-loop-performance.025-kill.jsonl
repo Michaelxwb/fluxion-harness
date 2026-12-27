@@ -1,0 +1,4 @@
+{"unit": "agent-runtime", "safety": "RUN", "accepted": 1, "epoch_at_kill": 1, "epoch_after": 1, "attempt": null, "status": "FAILED", "error": "RUN_ABANDONED", "evidence": ["UNKNOWN"], "new_process": true}
+{"unit": "agent-worker", "safety": "READ_ONLY", "accepted": 1, "epoch_at_kill": 1, "epoch_after": 2, "attempt": 2, "status": "FAILED", "error": "MODEL_CALL_OUTCOME_UNKNOWN", "evidence": ["UNKNOWN"], "new_process": true}
+{"unit": "agent-worker", "safety": "IDEMPOTENT", "accepted": 1, "epoch_at_kill": 1, "epoch_after": 2, "attempt": 2, "status": "FAILED", "error": "MODEL_CALL_OUTCOME_UNKNOWN", "evidence": ["UNKNOWN"], "new_process": true}
+{"unit": "agent-worker", "safety": "NON_RETRYABLE", "accepted": 1, "epoch_at_kill": 1, "epoch_after": 1, "attempt": 1, "status": "FAILED", "error": "TASK_RESULT_UNVERIFIED", "evidence": ["UNKNOWN"], "new_process": true}

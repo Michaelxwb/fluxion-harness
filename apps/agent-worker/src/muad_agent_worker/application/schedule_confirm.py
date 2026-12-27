@@ -254,7 +254,7 @@ class ScheduleConfirmService:
         idempotency_key: str,
         fingerprint: str,
         dispatch_check: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         surface, ref = self._confirmation_scope(identity)
         draft = await self._locked_draft(draft_id, identity)
         self._check_hash(draft, request)
@@ -297,8 +297,9 @@ class ScheduleConfirmService:
             schedule, revision = await self._create(
                 draft, body, request, identity, delivery_route_id=delivery_route_id
             )
+            changed = True
         else:
-            schedule, revision = await self._update(
+            schedule, revision, changed = await self._update(
                 draft, body, request, identity, schedule=target, delivery_route_id=delivery_route_id
             )
         draft.schedule_id = schedule.id
@@ -307,7 +308,7 @@ class ScheduleConfirmService:
             "kind": "NONE" if revision.delivery_intent == "NONE" else "OTHER"
         }
         await self._record(draft, schedule, response, identity, idempotency_key, fingerprint)
-        return response
+        return response, changed
 
     async def reject(
         self,
@@ -506,7 +507,7 @@ class ScheduleConfirmService:
         *,
         schedule: TaskSchedule,
         delivery_route_id: uuid.UUID | None,
-    ) -> tuple[TaskSchedule, TaskScheduleRevision]:
+    ) -> tuple[TaskSchedule, TaskScheduleRevision, bool]:
         """Apply the revision under the schedule lock held by confirm."""
         previous = await self._current_revision(schedule)
         affecting = execution_affecting(draft, schedule=schedule, revision=previous) or (
@@ -537,14 +538,15 @@ class ScheduleConfirmService:
         name = update_name(draft, request)
         if name is not None:
             schedule.name = name
-        if affecting and schedule.status == SCHEDULE_STATUS_ACTIVE:
+        changed = affecting and schedule.status == SCHEDULE_STATUS_ACTIVE
+        if changed:
             advance = future_fire_at(recurrence_rule(body), self._now)
             schedule.next_fire_at = advance.next_fire_at
             schedule.occurrence_count += advance.slots_consumed
             await self._append_skipped_gaps(schedule, advance)
         schedule.update_time = self._now
         await self._append_update_events(schedule, revision, *cancelled)
-        return schedule, revision
+        return schedule, revision, changed
 
     async def _locked_schedule(self, draft: TaskScheduleDraft) -> TaskSchedule:
         schedule = await self._session.scalar(

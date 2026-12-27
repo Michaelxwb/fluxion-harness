@@ -322,9 +322,14 @@ async def test_model_event_joins_exact_attempt_not_nearest_timestamp(
             )
         await session.commit()
     for seq, kind in [(10, "MODEL_CALL_STARTED"), (11, "MODEL_CALL_COMPLETED")]:
-        await seed_event(tenant, run, kind, {"model_audit_id": str(audit_id)}, seq)
+        logical = str(uuid.uuid4())
+        await seed_event(tenant, run, kind, {
+            "model_audit_id": str(audit_id), "call_attempt_id": str(audit_id),
+            "logical_call_id": logical, "purpose": "MAIN", "attempt_no": 2,
+        }, seq)
         detail = await read_detail(client, run, seq)
         fields = {field["key"]: field["value"] for field in detail["fields"]}
+        assert logical not in str(detail) and "call_attempt_id" not in str(detail)
         assert fields["model"] == "model-1" and fields["attempt"] == 1 and fields["input_tokens"] == 21
 
 

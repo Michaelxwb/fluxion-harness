@@ -36,7 +36,7 @@ from muad_agent_worker.scheduler.client import ScheduleMaterialsError
 from muad_contracts import ScheduleMode
 
 from agent_worker import test_scheduled_v2_fire as fire_cases
-from agent_worker.conftest import TenantContext
+from agent_worker.conftest import RecordingNotifier, TenantContext
 from agent_worker.helpers import fetch_events, internal_service_headers, persist_task
 from agent_worker.test_scheduled_v2_confirm import confirm as confirm_draft
 from agent_worker.test_scheduled_v2_confirm import seed_draft
@@ -390,7 +390,8 @@ async def test_pause_rejects_scope(client: AsyncClient, tenant: TenantContext) -
 
 
 async def test_resume_recomputes_next_fire_from_now_without_backfill(
-    client: AsyncClient, tenant: TenantContext
+    client: AsyncClient, tenant: TenantContext,
+    notifier: RecordingNotifier,
 ) -> None:
     past = datetime.now(UTC) - timedelta(hours=6)
     seeded = await seed_schedule(tenant, status="PAUSED", next_fire_at=past, occurrence_count=5)
@@ -408,6 +409,7 @@ async def test_resume_recomputes_next_fire_from_now_without_backfill(
     assert schedule.next_fire_at > datetime.now(UTC), "不补发暂停期"
     assert schedule.occurrence_count == 5, "恢复不伪造发生次数"
     assert await event_types(tenant, seeded.schedule_id, EntityType.SCHEDULE) == ["RESUMED"]
+    assert notifier.calls == ["schedule"]
 
 
 async def test_resume_from_needs_attention_clears_attention(
@@ -544,7 +546,8 @@ async def test_resume_once_in_the_past_ends_as_missed(
 
 
 async def test_resume_already_active_is_a_no_op(
-    client: AsyncClient, tenant: TenantContext
+    client: AsyncClient, tenant: TenantContext,
+    notifier: RecordingNotifier,
 ) -> None:
     seeded = await seed_schedule(tenant)
     before = await read_schedule(tenant, seeded.schedule_id)
@@ -556,6 +559,7 @@ async def test_resume_already_active_is_a_no_op(
     after = await read_schedule(tenant, seeded.schedule_id)
     assert after.next_fire_at == before.next_fire_at
     assert await event_types(tenant, seeded.schedule_id, EntityType.SCHEDULE) == []
+    assert notifier.calls == []
 
 
 async def test_resume_rejects_config_version_drift(
@@ -1281,3 +1285,20 @@ async def test_user_delete_is_owner_scoped(
 
     assert response.status_code == 404, response.text
     assert (await read_schedule(tenant, seeded.schedule_id)).is_deleted is False
+
+
+async def test_admin_resume_notifies_only_for_a_new_active_schedule(
+    client: AsyncClient, tenant: TenantContext, notifier: RecordingNotifier,
+) -> None:
+    seeded = await seed_schedule(tenant, status="PAUSED")
+    use_materials(reminder_materials(seeded))
+    try:
+        for _ in range(2):
+            response = await client.put(
+                f"/internal/admin/schedules/{seeded.schedule_id}/resume",
+                headers=internal_service_headers(tenant.tenant_id),
+            )
+            assert response.status_code == 200, response.text
+    finally:
+        clear_materials()
+    assert notifier.calls == ["schedule"]

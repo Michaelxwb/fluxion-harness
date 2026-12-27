@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
+    CompletionMode,
     OperationStatus,
     RunStatus,
     TaskToolOperationOwner,
@@ -18,15 +19,12 @@ from muad_contracts import (
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import Select, false, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.async_tools import RunContinuation, ToolOperation, ToolResultInbox
 from ..infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
-from .async_tools.task_facts import (
-    TASK_OWNER,
-    read_task_event,
-    read_task_execution_snapshot,
-)
+from .async_tools.task_facts import TASK_OWNER, require_receipt_event
 from .run_events import EventWriter
 from .runtime_wakeup import arm_runtime_wakeup_on_commit
 
@@ -115,31 +113,21 @@ async def _lock_operation(
 async def _lock_source(
     session: AsyncSession, tenant: str, request: ToolResultRequest
 ) -> tuple[RunRecord | None, RunContinuation | None, ToolOperation]:
-    """按 operation 行的 owner 分流：RUN 锁 Run/Conversation/continuation，TASK 只锁 operation。"""
-    operation = await session.scalar(
-        select(ToolOperation).where(
-            ToolOperation.id == request.operation_id,
-            ToolOperation.tenant_id == tenant,
-            ToolOperation.is_deleted.is_(False),
+    """RUN 按会话、Run、续跑行、操作顺序加锁。TASK 只锁操作，归属在锁后验证。"""
+    run = continuation = None
+    if not isinstance(request.owner, TaskToolOperationOwner):
+        source = await session.scalar(
+            select(RunRecord).join(ToolOperation, ToolOperation.run_id == RunRecord.id).where(
+                RunRecord.tenant_id == tenant,
+                RunRecord.is_deleted.is_(False), ToolOperation.id == request.operation_id,
+                ToolOperation.tenant_id == tenant, ToolOperation.is_deleted.is_(False),
+            )
         )
-    )
-    if operation is None:
-        raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-    if operation.owner_type == TASK_OWNER:
-        locked = await _lock_operation(session, tenant, operation.id)
-        if locked is None:
+        if source is None:
             raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-        return None, None, locked
-    run = await session.scalar(
-        select(RunRecord).where(
-            RunRecord.id == operation.run_id, RunRecord.tenant_id == tenant, RunRecord.is_deleted.is_(False)
-        )
-    )
-    if run is None:
-        raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-    run, continuation = await lock_run_source(session, tenant, run)
-    locked = await _lock_operation(session, tenant, operation.id)
-    if locked is None:
+        run, continuation = await lock_run_source(session, tenant, source)
+    locked = await _lock_operation(session, tenant, request.operation_id)
+    if locked is None or (locked.owner_type == TASK_OWNER) != (run is None):
         raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
     return run, continuation, locked
 
@@ -148,12 +136,13 @@ def _verify(operation: ToolOperation, request: ToolResultRequest) -> None:
     """身份/归属绑定：owner 必须与 operation 行一致，actor/task/终态事件不得改写。
 
     RUN 行还比对提交时冻结的快照 hash；TASK 行没有提交快照，回执改按子 Task 的冻结快照校验
-    （`_verify_task_receipt`），因此这里不比较该列。
+    （`require_receipt_event`），因此这里不比较该列。
     """
     owner = request.owner
     if isinstance(owner, TaskToolOperationOwner):
         owner_matches = (
             operation.owner_type == TASK_OWNER
+            and operation.completion_mode == CompletionMode.JOIN
             and operation.run_id is None
             and operation.owner_task_execution_id == owner.task_execution_id
         )
@@ -170,25 +159,6 @@ def _verify(operation: ToolOperation, request: ToolResultRequest) -> None:
         or (operation.terminal_event_id is not None and operation.terminal_event_id != request.event_id)
     ):
         raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-
-
-async def _verify_task_receipt(session: AsyncSession, tenant: str, request: ToolResultRequest) -> UUID:
-    """跨 schema 不建 FK：回执由 `task.task_event` 校验，回执 id 由它解析（不接受调用方声明）。
-
-    绑定两件事：`(EXECUTION, task_id, task_event_seq)` 是这条 Task 自己的终态事件；该 Task 的
-    冻结快照与回执声明的 `snapshot_hash` 一致。
-    """
-    task_event_id = await read_task_event(
-        session, tenant_id=tenant, entity_id=request.task_id, seq=request.task_event_seq
-    )
-    if task_event_id is None:
-        raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-    snapshot = await read_task_execution_snapshot(
-        session, tenant_id=tenant, task_execution_id=request.task_id
-    )
-    if snapshot is None or snapshot != request.task_snapshot_hash:
-        raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-    return task_event_id
 
 
 def _is_late(run: RunRecord | None, operation: ToolOperation, moment: datetime) -> bool:
@@ -212,7 +182,10 @@ async def receive_result(session: AsyncSession, tenant: str, request: ToolResult
     body = JSON_OBJECT.validate_python(request.model_dump(mode="json"))
     fingerprint = "sha256:" + sha256(canonical_json(body).encode()).hexdigest()
     existing = await session.scalar(
-        select(ToolResultInbox).where(
+        select(ToolResultInbox).options(load_only(
+            ToolResultInbox.payload_hash, ToolResultInbox.operation_id, ToolResultInbox.task_id,
+            ToolResultInbox.run_id, ToolResultInbox.task_execution_id, raiseload=True,
+        )).where(
             ToolResultInbox.tenant_id == tenant,
             ToolResultInbox.event_id == request.event_id,
             ToolResultInbox.is_deleted.is_(False),
@@ -221,11 +194,17 @@ async def receive_result(session: AsyncSession, tenant: str, request: ToolResult
     if existing is not None:
         if existing.payload_hash != fingerprint:
             raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-        _verify(operation, request)
-        return ToolResultReceipt(event_id=request.event_id, persisted=True, duplicate=True)
+        if (
+            existing.operation_id != operation.id or existing.task_id != request.task_id
+            or existing.run_id != operation.run_id
+            or existing.task_execution_id != operation.owner_task_execution_id
+        ):
+            raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
     _verify(operation, request)
+    if existing is not None:
+        return ToolResultReceipt(event_id=request.event_id, persisted=True, duplicate=True)
     task_owned = operation.owner_type == TASK_OWNER
-    task_event_id = await _verify_task_receipt(session, tenant, request) if task_owned else None
+    task_event_id = await require_receipt_event(session, operation, request) if task_owned else None
     now = await database_now(session)
     late = _is_late(run, operation, now)
     receipt = None if run is None else await _append_receipt(session, tenant, run, operation, request, late)

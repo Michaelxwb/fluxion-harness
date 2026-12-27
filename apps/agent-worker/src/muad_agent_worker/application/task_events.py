@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -19,18 +20,21 @@ from uuid import UUID
 
 from muad_logging import get_logger
 from muad_logging.redaction import redact_value
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, insert, select, true, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import load_only
 
 from ..infrastructure.models.task import (
     ScheduleFire,
     TaskDelivery,
     TaskEvent,
     TaskExecution,
+    TaskExecutionCheckpoint,
     TaskHumanInteraction,
     TaskSchedule,
 )
+from .execution_lease import ExecutionIdentity
 
 logger = get_logger(__name__)
 
@@ -192,25 +196,29 @@ async def _lock_entities(
     """
     traces: dict[EntityKey, str] = {}
     for entity_type, model in _ENTITY_ROWS.items():
-        owned = sorted(
-            {(tenant_id, entity_id) for tenant_id, kind, entity_id in keys if kind is entity_type},
-            key=lambda item: (item[0], str(item[1])),
+        owned = [(tenant_id, entity_id) for tenant_id, kind, entity_id in keys if kind is entity_type]
+        if not owned:
+            continue
+        column = TaskExecution.trace_id if entity_type is EntityType.EXECUTION else model.id
+        # Schedule 写入方已持有 NO KEY UPDATE，避免与外键读者竞争升级。
+        lock = select(column).where(model.is_deleted.is_(False)).with_for_update(
+            key_share=entity_type is EntityType.SCHEDULE
         )
-        for tenant_id, entity_id in owned:
-            column = TaskExecution.trace_id if entity_type is EntityType.EXECUTION else model.id
-            locked = await session.scalar(
-                select(column)
-                .where(
-                    model.id == entity_id,
-                    model.tenant_id == tenant_id,
-                    model.is_deleted.is_(False),
-                )
-                # Schedule writers already hold NO KEY UPDATE. Avoid upgrading against
-                # concurrent foreign-key readers while serializing event sequences.
-                .with_for_update(key_share=entity_type is EntityType.SCHEDULE)
-            )
-            if entity_type is EntityType.EXECUTION and isinstance(locked, str) and locked:
-                traces[(tenant_id, entity_type, entity_id)] = locked
+        if len(owned) == 1:
+            tenant_id, entity_id = owned[0]
+            trace = await session.scalar(lock.where(model.id == entity_id, model.tenant_id == tenant_id))
+            if entity_type is EntityType.EXECUTION and trace:
+                traces[(tenant_id, entity_type, entity_id)] = trace
+            continue
+        locked = await session.execute(
+            lock.add_columns(model.tenant_id, model.id)
+            .where(tuple_(model.tenant_id, model.id).in_(owned))
+            .order_by(model.tenant_id, model.id)
+        )
+        if entity_type is EntityType.EXECUTION:
+            for trace, tenant_id, entity_id in locked:
+                if trace:
+                    traces[(tenant_id, entity_type, entity_id)] = trace
     for tenant_id, entity_type, entity_id in sorted(
         set(keys), key=lambda key: (key[1].value, key[0], str(key[2]))
     ):
@@ -227,29 +235,24 @@ def _advisory_key(tenant_id: str, entity_type: EntityType, entity_id: UUID) -> i
     return int.from_bytes(sha256(identity.encode()).digest()[:8], "big", signed=True)
 
 
-async def _seq_floor(session: AsyncSession, keys: Sequence[EntityKey]) -> dict[EntityKey, int]:
-    if not keys:
-        return {}
-    rows = await session.execute(
-        select(
-            TaskEvent.tenant_id,
-            TaskEvent.entity_type,
-            TaskEvent.entity_id,
-            func.max(TaskEvent.seq),
-        )
-        .where(
-            TaskEvent.tenant_id.in_([tenant_id for tenant_id, _, _ in keys]),
-            TaskEvent.entity_type.in_([kind.value for _, kind, _ in keys]),
-            TaskEvent.entity_id.in_([entity_id for _, _, entity_id in keys]),
-        )
-        .group_by(TaskEvent.tenant_id, TaskEvent.entity_type, TaskEvent.entity_id)
+async def _seq_floor(
+    session: AsyncSession, keys: Sequence[EntityKey]
+) -> tuple[dict[EntityKey, int], datetime]:
+    """先锁完所有实体，再用新语句同时取序号和时刻。新实体也必须能读到时刻。"""
+    columns = (TaskEvent.tenant_id, TaskEvent.entity_type, TaskEvent.entity_id)
+    floors = (
+        select(*columns, func.max(TaskEvent.seq).label("floor"))
+        .where(tuple_(*columns).in_(keys)).group_by(*columns).subquery()
     )
-    wanted = set(keys)
-    return {
-        (tenant_id, EntityType(entity_type), entity_id): int(max_seq)
-        for tenant_id, entity_type, entity_id, max_seq in rows.all()
-        if (tenant_id, EntityType(entity_type), entity_id) in wanted
+    clock = select(func.statement_timestamp().label("moment")).subquery()
+    rows = (await session.execute(
+        select(clock.c.moment, floors).select_from(clock.outerjoin(floors, true()))
+    )).all()
+    values = {
+        (tenant, EntityType(kind), entity): int(floor)
+        for _, tenant, kind, entity, floor in rows if floor is not None
     }
+    return values, rows[0].moment
 
 
 def _check_event_type(seed: TaskEventSeed) -> None:
@@ -279,7 +282,14 @@ async def append_events(
             raise ValueError("newly created entity has no event seed")
     existing_keys = tuple(keys - new_keys)
     traces = await _lock_entities(session, existing_keys) if existing_keys else {}
-    floor = await _seq_floor(session, existing_keys) if existing_keys else {}
+    return await _insert_events(session, seeds, existing_keys, traces)
+
+
+async def _insert_events(
+    session: AsyncSession, seeds: Sequence[TaskEventSeed], existing_keys: Sequence[EntityKey],
+    traces: Mapping[EntityKey, str],
+) -> list[TaskEvent]:
+    floor = (await _seq_floor(session, existing_keys))[0] if existing_keys else {}
     counters: dict[EntityKey, int] = {}
     rows: list[dict[str, Any]] = []
     for seed in seeds:
@@ -301,6 +311,33 @@ async def append_events(
         )
     await session.execute(pg_insert(TaskEvent).values(rows))
     return [TaskEvent(**row) for row in rows]
+
+
+async def transition_with_event(
+    session: AsyncSession, task: TaskExecution, *, values: Mapping[str, object],
+    conditions: Sequence[ColumnElement[bool]], event_type: TaskEventType, moment: datetime,
+    payload: Callable[[], Mapping[str, object]],
+) -> TaskEvent | None:
+    """领取和收尾共用 UPDATE 取得的锁。只接受本次写入返回的身份和 trace。"""
+    updated = (await session.execute(
+        update(TaskExecution)
+        .where(
+            TaskExecution.tenant_id == task.tenant_id, TaskExecution.id == task.id,
+            TaskExecution.is_deleted.is_(False), *conditions,
+        )
+        .values(**values)
+        .returning(TaskExecution.tenant_id, TaskExecution.id, TaskExecution.trace_id)
+        .execution_options(synchronize_session="fetch")
+    )).one_or_none()
+    if updated is None:
+        return None
+    tenant_id, execution_id, trace_id = updated
+    if (tenant_id, execution_id) != (task.tenant_id, task.id):
+        raise ValueError("execution identity changed during transition")
+    key = (tenant_id, EntityType.EXECUTION, execution_id)
+    seed = TaskEventSeed(*key, event_type, payload=dict(payload()), occurred_at=moment)
+    _check_event_type(seed)
+    return (await _insert_events(session, (seed,), (key,), {key: trace_id} if trace_id else {}))[0]
 
 
 async def append_event(
@@ -331,17 +368,50 @@ async def append_event(
     return events[0]
 
 
+async def append_checkpoints(
+    session: AsyncSession, entries: Sequence[tuple[str, UUID, Mapping[str, object]]],
+) -> None:
+    """执行行锁定后分配检查点号。同一组的多次提交也按入组顺序连续编号。"""
+    if not entries:
+        return
+    offsets: Counter[tuple[str, UUID]] = Counter()
+    rows: list[dict[str, object]] = []
+    for tenant_id, execution_id, state in entries:
+        offsets[tenant_id, execution_id] += 1
+        next_no = (
+            select(func.coalesce(func.max(TaskExecutionCheckpoint.checkpoint_no), 0)
+                   + offsets[tenant_id, execution_id])
+            .where(
+                TaskExecutionCheckpoint.tenant_id == tenant_id,
+                TaskExecutionCheckpoint.execution_id == execution_id,
+            ).scalar_subquery()
+        )
+        rows.append({
+            "tenant_id": tenant_id, "execution_id": execution_id,
+            "checkpoint_no": next_no, "state_json": dict(state),
+        })
+    await session.execute(insert(TaskExecutionCheckpoint).values(rows[0] if len(rows) == 1 else rows))
+
+
+async def persist_checkpoint(
+    factory: async_sessionmaker[AsyncSession], identity: ExecutionIdentity, state: Mapping[str, object],
+) -> None:
+    """没有完成组时只锁定原执行身份并写检查点，省去事件取号。"""
+    async with factory() as session, session.begin():
+        await identity.lock_active(session)
+        await append_checkpoints(session, [(identity.tenant_id, identity.execution_id, state)])
+
+
 class TaskEventLeaseLost(RuntimeError):
     """事件组提交时源 Execution 行不存在、非 RUNNING、租约失效或身份不符。"""
 
 
 @dataclass(slots=True)
 class _TaskEventGroup:
-    tenant_id: str
-    execution_id: UUID
+    identity: ExecutionIdentity
     seeds: tuple[TaskEventSeed, ...]
-    identity: Any | None
     future: asyncio.Future[tuple[int, ...]]
+    checkpoint: Mapping[str, object] | None = None
     seqs: tuple[int, ...] | None = None
 
 
@@ -400,39 +470,50 @@ class TaskEventBatcher:
 
     async def submit_group(
         self,
-        tenant_id: str,
-        execution_id: UUID,
+        identity: ExecutionIdentity,
         events: Sequence[TaskEventSeed],
-        *,
-        identity: Any | None = None,
+        *, checkpoint: Mapping[str, object] | None = None,
     ) -> tuple[int, ...]:
         if self._closed:
             raise RuntimeError("task event batcher is closed")
         seeds = tuple(events)
         if not seeds:
+            if checkpoint is not None:
+                await persist_checkpoint(self._sessions(), identity, checkpoint)
             return ()
-        self._validate_group(tenant_id, execution_id, seeds)
+        self._validate_group(identity.tenant_id, identity.execution_id, seeds)
         future: asyncio.Future[tuple[int, ...]] = asyncio.get_running_loop().create_future()
-        self._pending.append(
-            _TaskEventGroup(tenant_id, execution_id, seeds, identity, future)
-        )
-        # 只给已就绪并发请求一个让出点；没有其它就绪组时立即 flush，不等待窗口。
-        await asyncio.sleep(0)
-        if not self._flushing:
-            self._flushing = True
-            try:
-                while self._pending:
-                    groups, self._pending = self._take_batch()
-                    self._active.extend(groups)
-                    try:
-                        await self._flush_batch(groups)
-                    finally:
-                        for group in groups:
-                            if group in self._active:
-                                self._active.remove(group)
-            finally:
-                self._flushing = False
-        return await future
+        group = _TaskEventGroup(identity, seeds, future, checkpoint)
+        self._pending.append(group)
+        # 只给已就绪并发请求一个让出点。尚未交给写入方的取消组不能被下一次调用重放。
+        try:
+            await asyncio.sleep(0)
+            if not self._flushing:
+                await self._drain()
+            return await future
+        except asyncio.CancelledError:
+            if group in self._pending:
+                self._pending.remove(group)
+            if not future.cancel() and not future.cancelled():
+                future.exception()  # 取消与失败确认同时到达时，仍收取该确认。
+            raise
+
+    async def _drain(self) -> None:
+        self._flushing = True
+        try:
+            while self._pending:
+                groups, self._pending = self._take_batch()
+                self._active = groups
+                try:
+                    await self._flush_batch(groups)
+                finally:
+                    self._active = []
+        except asyncio.CancelledError:
+            self._fail_groups(self._pending, RuntimeError("task event batch interrupted"))
+            self._pending.clear()
+            raise
+        finally:
+            self._flushing = False
 
     def _take_batch(self) -> tuple[list[_TaskEventGroup], list[_TaskEventGroup]]:
         head = self._pending[0]
@@ -501,6 +582,10 @@ class TaskEventBatcher:
                 valid, events, errors = await self._prepare_groups(session, groups, rows)
                 session.add_all(events)
                 await session.flush()
+                await append_checkpoints(session, [
+                    (g.identity.tenant_id, g.identity.execution_id, g.checkpoint)
+                    for g in valid if g.checkpoint is not None
+                ])
         for group, error in errors:
             if not group.future.done():
                 group.future.set_exception(error)
@@ -515,60 +600,44 @@ class TaskEventBatcher:
     @staticmethod
     async def _lock_executions(
         session: AsyncSession, groups: Sequence[_TaskEventGroup]
-    ) -> dict[tuple[str, UUID], Any]:
-        keys = sorted({(g.tenant_id, g.execution_id) for g in groups}, key=lambda k: (k[0], str(k[1])))
-        rows = (
-            await session.execute(
-                select(
-                    TaskExecution.tenant_id,
-                    TaskExecution.id,
-                    TaskExecution.status,
-                    TaskExecution.lease_owner,
-                    TaskExecution.lease_epoch,
-                    TaskExecution.lease_until,
-                    TaskExecution.cancel_requested,
-                    TaskExecution.trace_id,
-                    func.statement_timestamp().label("moment"),
-                )
-                .where(
-                    TaskExecution.tenant_id.in_([t for t, _ in keys]),
-                    TaskExecution.id.in_([i for _, i in keys]),
-                    TaskExecution.is_deleted.is_(False),
-                )
-                .order_by(TaskExecution.tenant_id, TaskExecution.id)
-                .with_for_update()
-            )
-        ).all()
-        return {
-            (str(row.tenant_id), row.id if isinstance(row.id, UUID) else UUID(str(row.id))): row
-            for row in rows
-        }
+    ) -> dict[tuple[str, UUID], TaskExecution]:
+        keys = {(g.identity.tenant_id, g.identity.execution_id) for g in groups}
+        rows = await session.scalars(
+            select(TaskExecution).options(load_only(
+                TaskExecution.tenant_id, TaskExecution.id, TaskExecution.status,
+                TaskExecution.lease_owner, TaskExecution.lease_epoch, TaskExecution.lease_until,
+                TaskExecution.deadline_at, TaskExecution.cancel_requested,
+                TaskExecution.is_deleted, TaskExecution.trace_id,
+            )).where(
+                tuple_(TaskExecution.tenant_id, TaskExecution.id).in_(keys),
+                TaskExecution.is_deleted.is_(False),
+            ).order_by(TaskExecution.tenant_id, TaskExecution.id).with_for_update()
+        )
+        return {(row.tenant_id, row.id): row for row in rows}
 
     async def _prepare_groups(
         self,
         session: AsyncSession,
         groups: Sequence[_TaskEventGroup],
-        rows: dict[tuple[str, UUID], Any],
+        rows: dict[tuple[str, UUID], TaskExecution],
     ) -> tuple[list[_TaskEventGroup], list[TaskEvent], list[tuple[_TaskEventGroup, BaseException]]]:
         errors: list[tuple[_TaskEventGroup, BaseException]] = []
         valid: list[_TaskEventGroup] = []
-        for group in groups:
-            row = rows.get((group.tenant_id, group.execution_id))
-            error = self._source_error(group, row)
-            if error is not None:
-                errors.append((group, error))
-            else:
-                valid.append(group)
-        keys = tuple(
-            (g.tenant_id, EntityType.EXECUTION, g.execution_id) for g in valid
-        )
-        floor = await _seq_floor(session, tuple(dict.fromkeys(keys)))
+        keys = tuple((tenant_id, EntityType.EXECUTION, execution_id) for tenant_id, execution_id in rows)
+        if not keys:
+            return [], [], [(group, TaskEventLeaseLost("execution row missing")) for group in groups]
+        floor, moment = await _seq_floor(session, keys)
         counters: dict[tuple[str, UUID], int] = {}
         events: list[TaskEvent] = []
-        for group in valid:
-            row = rows[(group.tenant_id, group.execution_id)]
-            key = (group.tenant_id, group.execution_id)
-            seq = counters.get(key, floor.get((group.tenant_id, EntityType.EXECUTION, group.execution_id), 0))
+        for group in groups:
+            identity = group.identity
+            key = (identity.tenant_id, identity.execution_id)
+            row = rows.get(key)
+            if row is None or not identity.active(row, moment):
+                errors.append((group, TaskEventLeaseLost("execution authority expired or changed")))
+                continue
+            valid.append(group)
+            seq = counters.get(key, floor.get((identity.tenant_id, EntityType.EXECUTION, row.id), 0))
             seqs: list[int] = []
             for seed in group.seeds:
                 seq += 1
@@ -589,35 +658,12 @@ class TaskEventBatcher:
             group.seqs = tuple(seqs)
         return valid, events, errors
 
-    @staticmethod
-    def _source_error(group: _TaskEventGroup, row: Any) -> BaseException | None:
-        if row is None:
-            return TaskEventLeaseLost("execution row missing")
-        if str(row.status) != "RUNNING":
-            return TaskEventLeaseLost("execution is not RUNNING")
-        if row.cancel_requested:
-            return TaskEventLeaseLost("execution cancellation requested")
-        moment = row.moment
-        if (
-            not row.lease_owner
-            or row.lease_until is None
-            or row.lease_until <= moment
-        ):
-            return TaskEventLeaseLost("execution lease missing or expired")
-        identity = group.identity
-        if identity is not None:
-            owner = getattr(identity, "owner", None)
-            epoch = getattr(identity, "epoch", None)
-            if owner != row.lease_owner or (epoch is not None and int(epoch) != int(row.lease_epoch)):
-                return TaskEventLeaseLost("execution identity mismatch")
-        return None
-
     async def _wake_groups(self, groups: Sequence[_TaskEventGroup]) -> None:
         if self._wake is None:
             return
         seen: set[tuple[str, UUID]] = set()
         for group in groups:
-            key = (group.tenant_id, group.execution_id)
+            key = (group.identity.tenant_id, group.identity.execution_id)
             if key in seen:
                 continue
             seen.add(key)
@@ -627,8 +673,8 @@ class TaskEventBatcher:
                 logger.warning(
                     "task_event_batch_wake_failed",
                     extra={
-                        "tenant_id": group.tenant_id,
-                        "execution_id": str(group.execution_id),
+                        "tenant_id": group.identity.tenant_id,
+                        "execution_id": str(group.identity.execution_id),
                     },
                 )
 

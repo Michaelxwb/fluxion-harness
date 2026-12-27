@@ -14,6 +14,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 import sqlalchemy as sa
 from muad_agent_worker.application.batch_fanout import PARKED_NOT_BEFORE
 from muad_agent_worker.infrastructure.models.task import (
@@ -24,6 +25,7 @@ from muad_agent_worker.infrastructure.models.task import (
 from muad_agent_worker.worker.claimer import ClaimCandidate, TaskClaimer
 from muad_agent_worker.worker.service import WorkerLoop
 from muad_common import SharedSettings
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import fetch_events, fetch_task, persist_task
@@ -266,6 +268,9 @@ async def test_a_blocked_schedule_head_does_not_starve_another_schedule(
         tenant, blocked_schedule, blocked_revision, scheduled_at=now - timedelta(minutes=4)
     )
     assert running.id != blocked_head.id
+    # 预筛不能用固定的队头条数截断，后面的可领取计划仍要可见。
+    for _ in range(10):
+        await _queued(tenant, blocked_schedule, blocked_revision, scheduled_at=now - timedelta(minutes=2))
     other = await _queued(
         tenant, other_schedule, other_revision, scheduled_at=now - timedelta(minutes=1)
     )
@@ -297,10 +302,14 @@ async def test_slot_recheck_under_the_schedule_lock_rejects_a_stale_candidate(
 
     # 预筛本身已经不会再选 second（占槽数已满）——这一层只减少空转。
     async with tenant.session_factory() as session, session.begin():
-        assert await claimer._prefilter(session, now) is None
+        assert await claimer._prefilter(session, now, []) is None
 
     # 把预筛结果换成"陈旧候选"（模拟两个 Worker 都通过了预筛）：锁内复检必须拒绝。
-    async def stale(self: TaskClaimer, session: Any, moment: datetime) -> ClaimCandidate:
+    async def stale(
+        self: TaskClaimer, session: AsyncSession, moment: datetime | None, skipped: list[ClaimCandidate],
+    ) -> ClaimCandidate | None:
+        if skipped:
+            return None
         return ClaimCandidate(id=second.id, tenant_id=tenant.tenant_id, schedule_id=schedule.id)
 
     monkeypatch.setattr(TaskClaimer, "_prefilter", stale)
@@ -320,9 +329,12 @@ async def test_two_workers_prefiltering_together_claim_exactly_one(
     barrier = asyncio.Barrier(2)
     original = TaskClaimer._prefilter
 
-    async def gated(self: TaskClaimer, session: Any, moment: datetime) -> ClaimCandidate | None:
-        candidate = await original(self, session, moment)
-        await barrier.wait()
+    async def gated(
+        self: TaskClaimer, session: AsyncSession, moment: datetime | None, skipped: list[ClaimCandidate],
+    ) -> ClaimCandidate | None:
+        candidate = await original(self, session, moment, skipped)
+        if not skipped:
+            await barrier.wait()
         return candidate
 
     monkeypatch.setattr(TaskClaimer, "_prefilter", gated)
@@ -354,32 +366,40 @@ async def test_concurrent_workers_claim_each_execution_exactly_once(
         assert (await _state(tenant, task.id))["lease_epoch"] == 1
 
 
-async def test_claim_takes_the_schedule_lock_first(tenant: TenantContext) -> None:
-    """锁序第一段：claim 先等 Schedule 行锁（design §3.3.12），不是先锁执行行。"""
+@pytest.mark.parametrize("lock", ["schedule", "execution"])
+async def test_claim_takes_the_schedule_lock_first(tenant: TenantContext, lock: str) -> None:
+    """A 的计划或首项被锁时，必须放过整个 A 并领取 B。解锁后 A 仍按原顺序。"""
     schedule, revision = await _schedule(tenant)
     now = datetime.now(UTC)
-    await _queued(tenant, schedule, revision, scheduled_at=now - timedelta(minutes=1))
+    first, second = [
+        await _queued(tenant, schedule, revision, scheduled_at=now - timedelta(minutes=i))
+        for i in (3, 2)
+    ]
+    other = await _queued(tenant, *(await _schedule(tenant)), scheduled_at=now)
     claimer = TaskClaimer(tenant.session_factory, tenant.settings)
-
-    async with tenant.session_factory() as blocker:
-        async with blocker.begin():
-            await blocker.execute(
-                sa.select(TaskSchedule.id)
-                .where(TaskSchedule.id == schedule.id)
-                .with_for_update()
-            )
-            claiming = asyncio.create_task(claimer.claim_one("worker-a"))
-            await asyncio.sleep(0.3)
-            assert not claiming.done(), "claim 没有先取 Schedule 行锁"
-        claimed = await asyncio.wait_for(claiming, timeout=10)
-    assert claimed is not None
+    column, key = (TaskSchedule.id, schedule.id) if lock == "schedule" else (TaskExecution.id, first.id)
+    async with tenant.session_factory() as holder, holder.begin():
+        await holder.execute(sa.select(column).where(column == key).with_for_update())
+        claimed = await asyncio.wait_for(claimer.claim_one("worker-b"), timeout=2)
+        assert claimed is not None and claimed.id == other.id
+        assert await fetch_events(tenant, first.id) == await fetch_events(tenant, second.id) == []
+        # A 计划的锁不跨事务带入 B 的领取。
+        if lock == "execution":
+            await holder.execute(sa.select(TaskSchedule.id).where(
+                TaskSchedule.id == schedule.id
+            ).with_for_update(nowait=True))
+    for expected in (first, second):
+        claimed = await claimer.claim_one("worker-a")
+        assert claimed is not None and claimed.id == expected.id
+        await _finish(tenant, expected.id)
 
 
 async def test_claim_skips_an_execution_held_by_another_transaction(
     tenant: TenantContext,
 ) -> None:
     """执行行用 `SKIP LOCKED`：被别的会话锁住时立即放弃，不阻塞领取循环。"""
-    task = await persist_task(tenant)
+    task = await persist_task(tenant, priority=1)
+    other = await persist_task(tenant, priority=2)
     claimer = TaskClaimer(tenant.session_factory, tenant.settings)
 
     async with tenant.session_factory() as blocker:
@@ -389,7 +409,9 @@ async def test_claim_skips_an_execution_held_by_another_transaction(
                 .where(TaskExecution.id == task.id)
                 .with_for_update()
             )
-            assert await asyncio.wait_for(claimer.claim_one("worker-a"), timeout=5) is None
+            next_item = await asyncio.wait_for(claimer.claim_one("worker-a"), timeout=2)
+            assert next_item is not None and next_item.id == other.id
+            assert await asyncio.wait_for(claimer.claim_one("worker-a"), timeout=2) is None
         claimed = await claimer.claim_one("worker-b")
     assert claimed is not None and claimed.id == task.id
 
@@ -551,3 +573,68 @@ async def test_immediate_tasks_keep_priority_order_and_go_before_the_queue(
         order.append(claimed.id)
 
     assert order == [high.id, low.id, scheduled.id]
+
+
+async def test_claim_rechecks_deadline_after_execution_lock(tenant: TenantContext) -> None:
+    from muad_agent_worker.infrastructure.db import get_engine
+    from sqlalchemy.engine import Connection
+
+    now = datetime.now(UTC)
+    task = await persist_task(tenant, now=now, deadline_at=now + timedelta(seconds=1))
+    delayed = False
+
+    def delay_after_lock(connection: Connection, cursor: object, sql: str, *_: object) -> None:
+        nonlocal delayed
+        if "FROM task.task_execution" in sql and "FOR UPDATE SKIP LOCKED" in sql and not delayed:
+            delayed = True
+            connection.exec_driver_sql("SELECT pg_sleep(1.05)")
+
+    engine = get_engine().sync_engine
+    sa.event.listen(engine, "after_cursor_execute", delay_after_lock)
+    try:
+        assert await TaskClaimer(tenant.session_factory, tenant.settings).claim_one("worker") is None
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", delay_after_lock)
+    assert delayed
+    assert (await fetch_task(tenant, task.id)).lease_epoch == 0
+    assert await fetch_events(tenant, task.id) == []
+
+
+async def test_empty_claim_and_queue_depth_take_one_statement_each(tenant: TenantContext) -> None:
+    from muad_agent_worker.infrastructure.db import get_engine
+
+    from agent_worker.test_task_heartbeat_folding import _capture_sql
+
+    claimer = TaskClaimer(tenant.session_factory, tenant.settings)
+    with _capture_sql(get_engine()) as statements:
+        assert await claimer.claim_one("worker") is None
+        assert await claimer.sample_queue_depth() == 0
+    assert len(statements) == 2
+    assert all("statement_timestamp()" in sql and "task.task_execution" in sql for sql in statements)
+
+
+async def test_idle_claim_waits_for_earliest_valid_queue_time_in_one_statement(
+    tenant: TenantContext,
+) -> None:
+    from muad_agent_worker.infrastructure.db import get_engine
+
+    from agent_worker.test_task_heartbeat_folding import _capture_sql
+
+    now = datetime.now(UTC)
+    early = now + timedelta(seconds=1)
+    await persist_task(tenant, not_before=early, cancel_requested=True)
+    await persist_task(tenant, not_before=early, deadline_at=early)
+    await persist_task(tenant, not_before=early, is_deleted=True)
+    due = now + timedelta(seconds=3)
+    ready = await persist_task(tenant, not_before=due)
+    await persist_task(tenant, not_before=now + timedelta(minutes=2))
+    claimer = TaskClaimer(tenant.session_factory, SharedSettings(worker_poll_interval_sec=5))
+    with _capture_sql(get_engine()) as statements:
+        assert await claimer.claim_one("worker", now=now) is None
+    assert len(statements) == 1
+    assert 1 < claimer.idle_delay() <= 3
+    claimed = await claimer.claim_one("worker", now=due)
+    assert claimed is not None and claimed.id == ready.id
+    assert claimer.idle_delay() == 5
+    assert await claimer.claim_one("worker", now=due) is None
+    assert claimer.idle_delay() == 5

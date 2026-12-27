@@ -30,6 +30,8 @@ from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
 from muad_agent_core.skill.sandboxed import frozen_script
+from muad_agent_core.tools import ToolError
+from muad_agent_tools.shared.execute import platform_keys
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings, process_settings
 from muad_contracts import ArtifactPurpose, TriggerType, WaitKind
@@ -664,7 +666,7 @@ class SkillTaskExecutor:
         }
 
 
-def _skill_platform_keys(skill: Mapping[str, Any]) -> Any:
+def _skill_platform_keys(skill: Mapping[str, object]) -> object:
     """Read the frozen platform declaration.
 
     Schedule snapshots freeze `SnapshotSkill` (platforms live under `frontmatter`);
@@ -684,16 +686,17 @@ def task_platform_context(
     budget_scope: PlatformBudgetScope | None = None,
     settings: SharedSettings | None = None,
 ) -> SkillPlatformContext:
-    keys = _skill_platform_keys(skill)
-    if not isinstance(keys, list) or any(not isinstance(k, str) or not k for k in keys):
-        raise TaskExecutionError("SKILL_PLATFORMS_INVALID", "Invalid Skill platforms", retryable=False)
+    try:
+        keys = platform_keys(_skill_platform_keys(skill), skill=True)
+    except ToolError as exc:
+        raise TaskExecutionError(exc.code, exc.message, retryable=False) from exc
     settings = settings or process_settings()
     return SkillPlatformContext(
         tenant_id=task.tenant_id,
         actor_user_id=str(task.actor_user_id),
         execution_id=str(task.id),
         execution_type="TASK",
-        platform_keys=tuple(dict.fromkeys(keys)),
+        platform_keys=keys,
         console_url=settings.console_platform_url,
         redis_url=settings.redis_url,
         redis_mode=settings.redis_mode,

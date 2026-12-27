@@ -19,12 +19,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 from muad_agent_core.agent.continuation import RunnerCheckpoint
-from muad_agent_core.model import ModelMessage, ModelRole, ModelToolCall
+from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole, ModelToolCall
 from muad_agent_core.tools import (
     AssistantTurn,
     ExecutionOutcome,
@@ -39,20 +39,28 @@ from muad_agent_worker.application.agentic.async_results import (
     advance_watermarks,
     all_settled,
     payload_from_watermarks,
+    read_operations,
+    watermark_of,
 )
 from muad_agent_worker.application.agentic.checkpoints import (
-    ExecutionIdentity,
     TaskCheckpointStore,
 )
+from muad_agent_worker.application.agentic.errors import AgenticError
 from muad_agent_worker.application.agentic.events import TaskEventSink
+from muad_agent_worker.application.agentic.model import ModelTarget
 from muad_agent_worker.application.agentic.run import (
     AgenticDependencies,
     ResumeState,
     load_resume_state,
 )
 from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
+from muad_agent_worker.application.execution_lease import ExecutionIdentity
 from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution
-from muad_agent_worker.infrastructure.task_operation_client import TaskOperationError
+from muad_agent_worker.infrastructure.task_operation_client import (
+    PAGE_SIZE,
+    TaskOperationClient,
+    TaskOperationError,
+)
 from muad_agent_worker.worker.agentic_executor import AgenticTaskExecutor
 from muad_agent_worker.worker.agentic_skills import AgenticSkillTools
 from muad_agent_worker.worker.async_sweep import AsyncResultSweeper
@@ -78,8 +86,10 @@ from muad_contracts import (
 )
 from sqlalchemy import select
 
-from agent_worker.conftest import TenantContext
+from agent_worker.conftest import RecordingNotifier, TenantContext
+from agent_worker.helpers import capture_statements
 from agent_worker.test_scheduled_v2_agentic_adapter import (
+    ACTOR_ID,
     STAGING_TOOL,
     WORKER_INSTANCE,
     RecordingCapacity,
@@ -89,6 +99,11 @@ from agent_worker.test_scheduled_v2_agentic_adapter import (
     insert_task,
 )
 from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
+
+
+def _event_model() -> ModelTarget:
+    return ModelTarget(uuid.uuid4(), "gpt-test", "OPENAI", {}, ())
+
 
 pytestmark = pytest.mark.integration
 
@@ -136,6 +151,10 @@ class MemoryOperations:
         self.complete_before_read: list[str] = []
         self.complete_after_read: list[str] = []
         self._sequence = 0
+        self.cancelled: set[str] = set()
+        self.cancel_before_read: set[str] = set()
+        self.recoveries: list[str] = []
+        self.pages: list[tuple[uuid.UUID, int]] = []
 
     async def submit(
         self,
@@ -178,18 +197,27 @@ class MemoryOperations:
         page: int = 1,
         page_size: int = 100,
     ) -> TaskToolOperationList:
+        self.pages.append((execution_id, page))
         if self.unavailable:
             raise TaskOperationError("runtime unavailable", code="GATEWAY_TIMEOUT")
+        self.cancelled.update(self.cancel_before_read)
+        self.cancel_before_read.clear()
         for call_id in self.complete_before_read:
             self.complete(call_id)
         self.complete_before_read.clear()
-        items = [self._view(op, CompletionMode.JOIN) for op in self.operations.values()]
+        items = [
+            self._view(op, CompletionMode.JOIN)
+            for op in self.operations.values() if op.execution_id == execution_id
+        ]
         for call_id in self.complete_after_read:
             self.complete(call_id)
         self.complete_after_read.clear()
-        if ready is True:
-            items = [item for item in items if item.result is not None]
-        return TaskToolOperationList(items=items, page=page, page_size=page_size, total=len(items))
+        if ready is not None:
+            items = [item for item in items if (item.result is not None) == ready]
+        offset = (page - 1) * page_size
+        return TaskToolOperationList(
+            items=items[offset:offset + page_size], page=page, page_size=page_size, total=len(items),
+        )
 
     async def get_recovery(
         self,
@@ -199,6 +227,7 @@ class MemoryOperations:
         execution_id: uuid.UUID,
         call_id: str,
     ) -> TaskToolOperationRecoveryView:
+        self.recoveries.append(call_id)
         operation = self.operations.get(call_id)
         if operation is None:
             from muad_agent_worker.infrastructure.task_operation_client import TaskOperationError
@@ -245,7 +274,8 @@ class MemoryOperations:
 
     def _view(self, operation: _Operation, mode: CompletionMode) -> TaskToolOperationView:
         result = operation.result
-        status = OperationStatus.SUBMITTED
+        cancelled = operation.call_id in self.cancelled
+        status = OperationStatus.CANCELLED if cancelled else OperationStatus.SUBMITTED
         if result is not None:
             status = (
                 OperationStatus.LATE if result.late else OperationStatus(result.terminal_status.value)
@@ -257,18 +287,22 @@ class MemoryOperations:
             tool_name=operation.tool_name,
             completion_mode=mode,
             status=status,
-            cancel_requested=False,
+            cancel_requested=cancelled,
             result=result,
         )
 
 
 class ScriptedFactory:
     def __init__(self) -> None:
-        self.script: list[Any] = []
+        self.script: list[ModelResponse] = []
+        self._active: list[ModelResponse] | None = None
         self.provider: ScriptedModelProvider | None = None
 
     def __call__(self, **_: Any) -> ScriptedModelProvider:
-        self.provider = ScriptedModelProvider(self.script)
+        # A new lease segment continues the scripted conversation until the test supplies another one.
+        if self.provider is None or self._active is not self.script:
+            self._active = self.script
+            self.provider = ScriptedModelProvider(self.script)
         return self.provider
 
 
@@ -410,9 +444,8 @@ async def seed_turn_boundary(
     """造一个真实的"回合边界崩溃现场"：assistant 事件 + 可选 tool 结果事件 + checkpoint。"""
     sink = TaskEventSink(
         tenant.session_factory,
-        tenant_id=tenant.tenant_id,
-        execution_id=task.id,
-        model_id="gpt-test",
+        identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
     )
     message = ModelMessage(
         role=ModelRole.ASSISTANT,
@@ -480,9 +513,8 @@ async def test_no_checkpoint_recovery_rebuilds_counters_and_failure_state(
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
     sink = TaskEventSink(
         tenant.session_factory,
-        tenant_id=tenant.tenant_id,
-        execution_id=task.id,
-        model_id="gpt-test",
+        identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
     )
     call = ToolCall("call-1", "write_tool", "write_tool", {"value": 1})
     await sink.on_assistant_turn(
@@ -594,7 +626,7 @@ def test_watermarks_are_per_call_and_never_regress() -> None:
 
 
 async def test_two_operations_keep_independent_watermarks_and_resume_only_when_all_settle(
-    harness: AsyncHarness, monkeypatch: pytest.MonkeyPatch,
+    harness: AsyncHarness, monkeypatch: pytest.MonkeyPatch, notifier: RecordingNotifier,
 ) -> None:
     from muad_agent_worker.application.agentic import snapshot
 
@@ -620,7 +652,9 @@ async def test_two_operations_keep_independent_watermarks_and_resume_only_when_a
 
     # 结果乱序：call-2 先到。只推进它自己，执行仍不可续接。
     harness.operations.complete("call-2", "结果B")
-    assert await sweeper(harness).sweep() == 1
+    sweep = AsyncResultSweeper(tenant.session_factory, harness.operations, interval_sec=1, notifier=notifier)
+    assert await sweep.sweep() == 1
+    assert notifier.calls == []
     partial = await operations_of(await fetch(tenant, task.id))
     assert partial["call-2"]["status"] == OperationStatus.COMPLETED.value
     assert partial["call-1"]["status"] == OperationStatus.SUBMITTED.value
@@ -628,7 +662,9 @@ async def test_two_operations_keep_independent_watermarks_and_resume_only_when_a
 
     # call-1 到齐：两条都终态，claim 才按 EXTERNAL 续接（不消耗业务重试）。
     harness.operations.complete("call-1", "结果A")
-    assert await sweeper(harness).sweep() == 1
+    assert await sweep.sweep() == 1
+    assert await sweep.sweep() == 0
+    assert notifier.calls == ["claim"]
     settled = await operations_of(await fetch(tenant, task.id))
     assert all(entry["status"] == OperationStatus.COMPLETED.value for entry in settled.values())
 
@@ -711,6 +747,8 @@ async def test_ready_result_continues_in_the_same_lease(harness: AsyncHarness) -
     assert events.count("CLAIMED") == 1
     assert "WAITING_EXTERNAL" not in events
     assert "结果" in harness.last_tool_messages()["call-1"]
+    assert harness.model_calls == 2
+    assert [key for key, _, _ in harness.operations.submits] == ["call-1"]
 
 
 async def test_result_arriving_after_the_ready_check_is_recovered_by_the_sweep(
@@ -893,9 +931,8 @@ async def test_recovery_clears_failure_counter_after_a_normal_tool_result(harnes
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
     sink = TaskEventSink(
         tenant.session_factory,
-        tenant_id=tenant.tenant_id,
-        execution_id=task.id,
-        model_id="gpt-test",
+        identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
     )
     await _append_tool_result(sink, "call-1", code="PLATFORM_TIMEOUT", retryable=True)
     await _append_tool_result(sink, "call-2")
@@ -913,7 +950,8 @@ async def test_unexecuted_results_preserve_the_original_failure(harness: AsyncHa
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
     sink = TaskEventSink(
-        tenant.session_factory, tenant_id=tenant.tenant_id, execution_id=task.id, model_id="gpt-test",
+        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
+            model=_event_model(), deadline_at=datetime.now(UTC),
     )
     await _append_tool_result(sink, "failed", code="PLATFORM_AUTH_REJECTED")
     before = await _failure_state_from_events(harness, task)
@@ -936,9 +974,8 @@ async def test_recovery_restores_the_identical_failure_threshold(harness: AsyncH
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
     sink = TaskEventSink(
         tenant.session_factory,
-        tenant_id=tenant.tenant_id,
-        execution_id=task.id,
-        model_id="gpt-test",
+        identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
     )
     await _append_tool_result(sink, "call-1", code="PLATFORM_TIMEOUT", retryable=True)
     await _append_tool_result(sink, "call-2", code="PLATFORM_TIMEOUT", retryable=True)
@@ -959,7 +996,8 @@ async def test_recovery_preserves_host_owned_tool_failure(harness: AsyncHarness)
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
     sink = TaskEventSink(
-        tenant.session_factory, tenant_id=tenant.tenant_id, execution_id=task.id, model_id="gpt-test",
+        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
+            model=_event_model(), deadline_at=datetime.now(UTC),
     )
     await _append_tool_result(sink, "source", code="PLATFORM_AUTH_REJECTED")
     gate = tool_exception_outcome(code="TOOL_RETRY_UNSAFE", message="Retry blocked", retryable=False)
@@ -1006,9 +1044,8 @@ async def test_recovery_compares_the_prepared_hash_not_the_assistant_arguments(
 
     sink = TaskEventSink(
         tenant.session_factory,
-        tenant_id=tenant.tenant_id,
-        execution_id=task.id,
-        model_id="gpt-test",
+        identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
     )
     await sink.on_assistant_turn(
         AssistantTurn(
@@ -1071,9 +1108,8 @@ async def test_checkpoint_failure_state_does_not_mask_newer_events(harness: Asyn
 
     sink = TaskEventSink(
         tenant.session_factory,
-        tenant_id=tenant.tenant_id,
-        execution_id=task.id,
-        model_id="gpt-test",
+        identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
     )
     call = ToolCall("call-1", "write_tool", "write_tool", {"value": 1})
     await sink.on_assistant_turn(
@@ -1183,53 +1219,46 @@ async def test_resume_state_reports_pending_and_ready_per_call(harness: AsyncHar
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("terminal", [False, True])
 async def test_late_result_after_terminal_execution_is_recorded_never_resumed(
-    harness: AsyncHarness,
+    harness: AsyncHarness, terminal: bool,
 ) -> None:
     tenant = harness.tenant
-    task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
+    task_id = uuid.uuid4()
     await harness.operations.submit(
         tenant_id=tenant.tenant_id,
-        actor_user_id=task.actor_user_id,
-        execution_id=task.id,
+        actor_user_id=ACTOR_ID,
+        execution_id=task_id,
         call_id="call-1",
         tool_name=STAGING_TOOL,
         arguments={"input": {"q": "本周"}, "argv": []},
     )
     operation_id = harness.operations.operations["call-1"].operation_id
-    payload = payload_from_watermarks(
-        [
-            OperationWatermark(
-                operation_id=operation_id,
-                call_id="call-1",
-                status=OperationStatus.SUBMITTED,
-            )
-        ]
-    )
+    payload = payload_from_watermarks([
+        OperationWatermark(operation_id=operation_id, call_id="call-1", status=OperationStatus.SUBMITTED),
+    ])
     waiting = await insert_task(
-        tenant,
-        agentic_snapshot(),
-        status=TaskStatus.WAITING_EXTERNAL,
-        schedule_id=None,
-        wait_kind=WaitKind.ASYNC_OPERATION.value,
-        wait_payload_json=payload,
-        lease_owner=None,
-        lease_until=None,
+        tenant, agentic_snapshot(), id=task_id, status=TaskStatus.WAITING_EXTERNAL,
+        wait_kind=WaitKind.ASYNC_OPERATION.value, wait_payload_json=payload,
     )
     # 候选读到之后、行锁之前执行被取消：补扫看到的是"已终态 + 结果已就绪"。
     stale_candidate = await fetch(tenant, waiting.id)
     async with tenant.session_factory() as session, session.begin():
         row = await session.get(TaskExecution, waiting.id)
         assert row is not None
-        row.status = str(TaskStatus.CANCELLED)
+        if terminal:
+            row.status = str(TaskStatus.CANCELLED)
         row.cancel_requested = True
-    harness.operations.complete("call-1", "迟到结果", late=True)
+    harness.operations.complete("call-1", "迟到结果", late=terminal)
 
-    assert await sweeper(harness)._sweep_one(stale_candidate, datetime.now(UTC)) == 0  # noqa: SLF001
+    assert await sweeper(harness)._sweep_one(stale_candidate, datetime.now(UTC)) == (False, False)
     stored = await fetch(tenant, waiting.id)
-    assert stored.status == str(TaskStatus.CANCELLED), "终态不得被迟到结果改写"
+    assert stored.status == ("CANCELLED" if terminal else "WAITING_EXTERNAL")
     assert stored.wait_payload_json == payload, "迟到结果不改等待水位"
+    if not terminal:
+        return
     assert await TaskClaimer(tenant.session_factory, tenant.settings).claim_one(WORKER_INSTANCE) is None
+    assert await sweeper(harness)._sweep_one(stale_candidate, datetime.now(UTC)) == (False, False)
     async with tenant.session_factory() as session:
         late_events = list(
             await session.scalars(
@@ -1248,12 +1277,13 @@ async def test_concurrent_sweeps_advance_a_shared_row_exactly_once(
 ) -> None:
     """两个补扫器同时扫同一行（真实并发会话）：行锁让水位只推进一次。"""
     tenant = harness.tenant
+    task_id = uuid.uuid4()
     calls = []
     for call_id in ("call-1", "call-2"):
         await harness.operations.submit(
             tenant_id=tenant.tenant_id,
-            actor_user_id=uuid.uuid4(),
-            execution_id=uuid.uuid4(),
+            actor_user_id=ACTOR_ID,
+            execution_id=task_id,
             call_id=call_id,
             tool_name=STAGING_TOOL,
             arguments={"input": {"q": call_id}, "argv": []},
@@ -1269,6 +1299,7 @@ async def test_concurrent_sweeps_advance_a_shared_row_exactly_once(
     task = await insert_task(
         tenant,
         agentic_snapshot(),
+        id=task_id,
         status=TaskStatus.WAITING_EXTERNAL,
         wait_kind=WaitKind.ASYNC_OPERATION.value,
         wait_payload_json=payload_from_watermarks(calls),
@@ -1305,14 +1336,242 @@ async def test_sweep_is_bounded_and_rotates_across_tenants(harness: AsyncHarness
             update_time=base + timedelta(seconds=index),
         )
         created.append(task)
-    # 第三行属于另一个租户：它的 actor 无法通过归属校验，补扫只记日志、不阻塞别人。
+    pump = sweeper(harness, batch_size=2)
+    ids = [task.id for task in created]
     harness.operations.unavailable = True
-    crossed = await sweeper(harness, batch_size=2).sweep()
-    assert crossed == 0
-    first_two = [await fetch(tenant, row.id) for row in created[:2]]
-    assert [row.update_time for row in first_two] > [base, base + timedelta(seconds=1)]
-    harness.operations.unavailable = False
-    # 队尾的行（含另一个租户）下一拍仍然会被扫到：轮转不饿死任何租户。
-    assert await sweeper(harness, batch_size=2).sweep() == 0
-    remaining = await fetch(tenant, created[2].id)
-    assert remaining.update_time > base + timedelta(seconds=2)
+    with capture_statements() as sql:
+        assert await pump.sweep() == 0
+        harness.operations.unavailable = False
+        assert await pump.sweep() == 0
+        assert await pump.sweep() == 0
+        assert await sweeper(harness, batch_size=2).sweep() == 0
+    assert [key for key, _ in harness.operations.pages] == ids + ids[:2] * 2
+    assert len(sql) == 4
+    assert all("FOR UPDATE" not in statement and "UPDATE task." not in statement for statement in sql)
+    for index, key in enumerate(ids):
+        assert (await fetch(tenant, key)).update_time == base + timedelta(seconds=index)
+
+
+@pytest.mark.parametrize("stage", ["first", "ready", "waiting", "late"])
+async def test_cancellation_ends_only_the_declared_wait_without_replay(
+    harness: AsyncHarness, stage: str,
+) -> None:
+    tenant = harness.tenant
+    task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.QUEUED, attempt=0)
+    if stage == "first":
+        harness.operations.cancelled.add("call-1")
+    elif stage == "ready":
+        harness.operations.cancel_before_read.add("call-1")
+    harness.factory.script = [tool_call_reply(staging_call("call-1")), text_reply("已确认")]
+    worker = worker_loop(harness)
+    assert await worker.run_once() == task.id
+    if stage in ("waiting", "late"):
+        assert (await fetch(tenant, task.id)).status == "WAITING_EXTERNAL"
+        harness.operations.cancelled.add("call-1")
+        if stage == "late":
+            harness.operations.complete("call-1", "不应被消费", late=True)
+        assert sum(await asyncio.gather(sweeper(harness).sweep(), sweeper(harness).sweep())) == 1
+        stored = (await operations_of(await fetch(tenant, task.id)))["call-1"]
+        assert stored["status"] == "CANCELLED"
+        assert stored["receipt_seq"] == 0 and stored["consumed_event_id"] is None
+        assert harness.model_calls == 1
+        assert await worker.run_once() == task.id
+    finished = await fetch(tenant, task.id)
+    assert finished.status == "COMPLETED"
+    assert finished.resume_count == int(stage in ("waiting", "late"))
+    assert len(harness.operations.submits) == 1 and not harness.operations.recoveries
+    assert harness.model_calls == 2
+    message = harness.last_tool_messages()["call-1"]
+    assert "TASK_CANCELLED" in message and "不应被消费" not in message
+
+
+async def _history(reader: MemoryOperations, task: TaskExecution) -> None:
+    for index in range(PAGE_SIZE):
+        key = f"past-{index}"
+        await reader.submit(
+            tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+            call_id=key, tool_name=STAGING_TOOL, arguments={"input": {}, "argv": []},
+        )
+        reader.complete(key)
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_pending_operation_after_a_page_of_history(harness: AsyncHarness, early: bool) -> None:
+    task = await insert_task(harness.tenant, agentic_snapshot(), status=TaskStatus.QUEUED, attempt=0)
+    ops = harness.operations
+    await _history(ops, task)
+    harness.factory.script = [tool_call_reply(staging_call("last")), text_reply("已确认")]
+    worker = worker_loop(harness)
+    if early:
+        ops.complete_before_read.append("last")
+    assert await worker.run_once() == task.id
+    assert ops.pages[:2] == [(task.id, 1), (task.id, 2)]
+    if not early:
+        waiting = await fetch(harness.tenant, task.id)
+        assert list(await operations_of(waiting)) == ["last"]
+        pump = sweeper(harness)
+        with capture_statements() as sql, patch(
+            "muad_agent_worker.worker.async_sweep.mark_loop_progress"
+        ) as progress:
+            assert await pump.sweep() == 0
+        assert len(sql) == 1 and "FOR UPDATE" not in sql[0]
+        assert progress.call_count == 3
+        ops.complete("last")
+        assert await pump.sweep() == 1
+        saved = (await operations_of(await fetch(harness.tenant, task.id)))["last"]
+        receipt = ops.operations["last"].result
+        assert receipt and saved["consumed_event_id"] == str(receipt.event_id)
+        assert saved["receipt_seq"] == PAGE_SIZE + 1
+        assert await worker.run_once() == task.id
+    finished = await fetch(harness.tenant, task.id)
+    assert finished.status == "COMPLETED" and finished.resume_count == int(not early)
+    assert ops.pages[-2:] == [(task.id, 1), (task.id, 2)]
+    assert list(harness.last_tool_messages()) == ["last"]
+    assert "last-结果" in harness.last_tool_messages()["last"]
+    assert not ops.recoveries
+
+
+@pytest.mark.parametrize("drift", ["page", "size", "total", "short", "call", "operation", "owner", "lost"])
+async def test_page_drift_cannot_trigger_child_creation(harness: AsyncHarness, drift: str) -> None:
+    task = await insert_task(harness.tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
+    ops = harness.operations
+    await _history(ops, task)
+    last = await ops.submit(
+        tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+        call_id="last", tool_name=STAGING_TOOL, arguments={"input": {}, "argv": []},
+    )
+    first = await ops.list_operations(
+        tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+    )
+    baseline = first.items[0]
+    other = TaskToolOperationOwner(task_execution_id=uuid.uuid4())
+    faults = {
+        "page": {"page": 1}, "size": {"page_size": 1}, "total": {"total": PAGE_SIZE + 2},
+        "short": {"items": []},
+        "call": {"items": [last.model_copy(update={"source_tool_call_id": baseline.source_tool_call_id})]},
+        "operation": {"items": [last.model_copy(update={"operation_id": baseline.operation_id})]},
+        "owner": {"items": [last.model_copy(update={"owner": other})]},
+    }
+    page = first.model_copy(update={"page": 2, "items": [last], **faults.get(drift, {})})
+    pages = AsyncMock(side_effect=[first, first, TaskOperationError("lost") if drift == "lost" else page])
+    with patch.object(ops, "list_operations", pages):
+        prefix = await read_operations(
+            ops, tenant_id=task.tenant_id, actor_user_id=task.actor_user_id,
+            execution_id=task.id, waiting=[watermark_of(baseline)],
+        )
+        assert list(prefix) == [baseline.source_tool_call_id] and pages.await_count == 1
+        task = await seed_turn_boundary(harness.tenant, task, arguments={"input": {}, "argv": []})
+        with pytest.raises(AgenticError, match="operation read failed"):
+            await load_resume_state(
+                harness.tenant.session_factory, load_frozen_execution(task), operations=ops,
+            )
+    assert pages.await_count == 3 and not ops.recoveries and len(ops.submits) == PAGE_SIZE + 1
+
+
+async def test_list_page_has_a_total_deadline() -> None:
+    async def stalled(_: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1)
+        pytest.fail("page deadline not enforced")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as http:
+        client = TaskOperationClient("http://runtime", http, timeout_sec=0.02)
+        with pytest.raises(TaskOperationError, match="TimeoutError"):
+            await client.list_operations(tenant_id="test", actor_user_id=ACTOR_ID, execution_id=uuid.uuid4())
+
+
+async def test_sweep_only_visits_new_arrivals_after_wrap(harness: AsyncHarness) -> None:
+    async def create() -> uuid.UUID:
+        mark = OperationWatermark(
+            operation_id=uuid.uuid4(), call_id="a", status=OperationStatus.SUBMITTED,
+        )
+        task = await insert_task(
+            harness.tenant, agentic_snapshot(), status=TaskStatus.WAITING_EXTERNAL,
+            wait_kind=WaitKind.ASYNC_OPERATION.value, wait_payload_json=payload_from_watermarks([mark]),
+            lease_owner=None, lease_until=None,
+        )
+        return task.id
+
+    pump = sweeper(harness, batch_size=2)
+    before = [await create() for _ in range(3)]
+    await pump.sweep()
+    after = await create()
+    await pump.sweep()
+    assert [key for key, _ in harness.operations.pages] == before
+    await pump.sweep()
+    await pump.sweep()
+    assert [key for key, _ in harness.operations.pages] == before * 2 + [after]
+    await pump.sweep()
+    assert [key for key, _ in harness.operations.pages[-2:]] == before[:2]
+
+
+async def test_consumed_first_page_never_reenters_pending_on_recovery(harness: AsyncHarness) -> None:
+    tenant, ops = harness.tenant, harness.operations
+    task = await insert_task(tenant, agentic_snapshot())
+    await _history(ops, task)
+    sink = TaskEventSink(
+        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
+            model=_event_model(), deadline_at=datetime.now(UTC),
+    )
+    args = {"input": {}, "argv": []}
+    calls = tuple(ToolCall(key, STAGING_TOOL, STAGING_TOOL, args) for key in ops.operations)
+    message = ModelMessage(
+        role=ModelRole.ASSISTANT, content="",
+        tool_calls=tuple(ModelToolCall(call.call_id, STAGING_TOOL, args) for call in calls),
+    )
+    await sink.on_assistant_turn(AssistantTurn(message, calls))
+    for call in calls:
+        await sink.on_tool_completed(ToolCompleted(
+            tool_call_id=call.call_id, tool_name=STAGING_TOOL, status="SUCCEEDED",
+            outcome=not_applicable_outcome(), content=f"{call.call_id}-结果",
+        ))
+    await sink.flush()
+    await ops.submit(
+        tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+        call_id="last", tool_name=STAGING_TOOL, arguments=args,
+    )
+    refreshed = await seed_turn_boundary(tenant, task, call_id="last", arguments=args, receipt=RECEIPT)
+    state = await load_resume_state(tenant.session_factory, load_frozen_execution(refreshed), operations=ops)
+    assert state is not None and [mark.call_id for mark in state.pending] == ["last"]
+    assert ops.pages == [(task.id, 1), (task.id, 2)] and not ops.recoveries
+    messages = [msg for msg in state.messages if msg.role is ModelRole.TOOL]
+    assert len(messages) == PAGE_SIZE + 1
+    assert all(f"past-{index}-结果" in msg.content for index, msg in enumerate(messages[:-1]))
+
+
+@pytest.mark.parametrize("state", ["ACTIVE", "UNVERIFIED", "UNKNOWN", "NOT_SENT", "SUCCEEDED"])
+async def test_model_takeover_without_checkpoint_checks_before_tools(
+    harness: AsyncHarness, state: str,
+) -> None:
+    from muad_agent_core.model.attempts import ModelAttempt
+    from muad_agent_core.model.errors import ModelOutcomeUnknown
+    from muad_contracts import ModelAttemptFact
+
+    tenant = harness.tenant
+    task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
+    frozen = load_frozen_execution(task)
+    sink = TaskEventSink(
+        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
+        model=ModelTarget.from_snapshot(frozen.snapshot.model), deadline_at=frozen.deadline_at,
+    )
+    item = ModelAttempt()
+    await sink.on_model_started(item)
+    capacity, operations = AsyncMock(), AsyncMock()
+    fact = {"state": state} if state not in ("NOT_SENT", "SUCCEEDED") else {
+        "state": "SETTLED", "outcome": state,
+    }
+    capacity.verify.return_value = {item.call_attempt_id: ModelAttemptFact.model_validate(fact)}
+    read = load_resume_state(tenant.session_factory, frozen, operations=operations, capacity=capacity)
+    if state == "NOT_SENT":
+        resume = await read
+        assert resume and resume.checkpoint.model_retry
+        assert resume.checkpoint.model_retry.logical_call_id == item.logical_call_id
+        assert resume.checkpoint.model_retry.spent == 1
+    else:
+        with pytest.raises(ModelOutcomeUnknown):
+            await read
+    operations.list_operations.assert_not_awaited()
+    capacity.verify.assert_awaited_once()
+    check = capacity.verify.await_args.kwargs["request"]
+    assert check.owner.task_execution_id == task.id
+    assert check.attempts[0].deadline_at == frozen.deadline_at
+    assert check.attempts[0].call_attempt_id == item.call_attempt_id

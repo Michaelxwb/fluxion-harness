@@ -35,7 +35,7 @@ from muad_agent_worker.infrastructure.models.task import (
 from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
 from muad_contracts import ScheduleDraftRequest, SchedulePolicy
 
-from agent_worker.conftest import TenantContext
+from agent_worker.conftest import RecordingNotifier, TenantContext
 from agent_worker.helpers import internal_service_headers
 
 pytestmark = pytest.mark.integration
@@ -333,7 +333,8 @@ async def assert_nothing_confirmed(tenant: TenantContext, draft: TaskScheduleDra
 
 
 async def test_update_appends_a_revision_and_bumps_config_version(
-    client: AsyncClient, tenant: TenantContext
+    client: AsyncClient, tenant: TenantContext,
+    notifier: RecordingNotifier,
 ) -> None:
     owner, agent = uuid.uuid4(), uuid.uuid4()
     schedule, first = await seed_schedule(tenant, owner=owner, agent=agent)
@@ -371,6 +372,7 @@ async def test_update_appends_a_revision_and_bumps_config_version(
         (TaskEventType.UPDATED.value, 1)
     ]
     assert events[0].payload_json["revision_no"] == 2
+    assert notifier.calls == ["schedule"]
 
 
 async def test_stale_base_version_rolls_the_confirmation_back(
@@ -521,7 +523,8 @@ async def test_execution_affecting_update_cancels_only_not_started_executions(
 
 
 async def test_display_only_change_keeps_executions_and_next_fire(
-    client: AsyncClient, tenant: TenantContext
+    client: AsyncClient, tenant: TenantContext,
+    notifier: RecordingNotifier,
 ) -> None:
     owner, agent = uuid.uuid4(), uuid.uuid4()
     schedule, first = await seed_schedule(tenant, owner=owner, agent=agent)
@@ -547,6 +550,7 @@ async def test_display_only_change_keeps_executions_and_next_fire(
     assert (await load_execution(tenant, queued.id)).status == "QUEUED"
     assert (await load_fire(tenant, fire.id)).status == "EXECUTION_CREATED"
     assert await count_rows(tenant, TaskSubmission) == 1
+    assert notifier.calls == []
 
 
 @pytest.mark.parametrize("status", ["ENDED", "CANCELLED"])

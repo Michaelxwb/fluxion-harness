@@ -373,7 +373,7 @@ async def test_cleaned_artifact_is_not_downloadable_but_never_faked(
                 version="1",
                 checksum=checksum or "",
                 user_id=uuid.uuid4(),
-                agent_id=task_tenant.agent_id,
+                agent_ids=(task_tenant.agent_id,),
                 store=store,
             )
         assert denied.value.code == "TASK_ARTIFACT_NOT_FOUND"
@@ -389,7 +389,7 @@ async def test_cleaned_artifact_is_not_downloadable_but_never_faked(
                 version="1",
                 checksum=checksum or "",
                 user_id=task_tenant.platform_user_id,
-                agent_id=task_tenant.agent_id,
+                agent_ids=(task_tenant.agent_id,),
                 store=store,
             )
     assert missing.value.code == "TASK_ARTIFACT_NOT_FOUND"

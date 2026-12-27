@@ -14,7 +14,8 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Final, Literal
 
 from fastapi import FastAPI
@@ -685,12 +686,22 @@ def record_output_registration(
 
 def record_loop_tick(name: str, status: str) -> None:
     """记一次独立循环的节拍：`status` 只取 ok/failed，`name` 是封闭循环名。"""
-    _loop_ticks[name] = time.monotonic()
+    mark_loop_progress(name)
     inc_counter(WORKER_LOOP_TICK_METRIC, 1, {"loop": name, "status": status})
 
 
-def mark_loop_started(name: str) -> None:
-    """循环刚被装配/重启：心跳从现在起算，启动本身不算停顿。"""
+@contextmanager
+def waiting_for_capacity(name: str) -> Iterator[None]:
+    """A full pool waits only on slot completion. No query or synthetic tick is needed."""
+    _loop_ticks.pop(name, None)
+    try:
+        yield
+    finally:
+        mark_loop_progress(name)
+
+
+def mark_loop_progress(name: str) -> None:
+    """Start, resume or complete a unit of work without double-counting its round."""
     _loop_ticks[name] = time.monotonic()
 
 

@@ -1,6 +1,7 @@
 """B-04/B-05: real PostgreSQL generations, checkpoints and execution guards."""
 
 import asyncio
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -13,11 +14,15 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.runner import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunStatus
 from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole
 from muad_agent_core.tools import ToolCall, ToolRegistry, ToolResult
+from muad_agent_runtime.application.async_tools import continuation_pump
 from muad_agent_runtime.application.async_tools.continuation_pump import ContinuationPump
 from muad_agent_runtime.application.async_tools.continuation_service import (
     CANDIDATE_PAGE_SIZE,
+    ClaimCursor,
+    ContinuationCandidate,
     ExecutionLeaseLost,
     LaunchCandidate,
+    _lock_page,
     checkpoint_execution,
     claim_candidate,
     claim_continuation,
@@ -39,9 +44,10 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_contracts import OperationWatermark, RunStatus
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from tests.async_tool_continuations import operation, receipt, running_source
+from tests.async_tool_slots import occupy_slot
 
 
 async def _ready_waiter(engine: AsyncEngine) -> RunRecord:
@@ -143,36 +149,145 @@ async def test_scan_and_claim_share_checkout_and_lock_only_checkpoint_fields(
         await supervisor.close()
 
 
-async def test_pump_skips_stolen_page_with_bounded_queries_and_claims_next_tied_run(
-    async_tool_database: AsyncEngine,
+@pytest.mark.parametrize("locked", [0, CANDIDATE_PAGE_SIZE - 1, CANDIDATE_PAGE_SIZE])
+async def test_one_conversation_lock_per_page_and_expired_rows_excluded(
+    async_tool_database: AsyncEngine, locked: int,
 ) -> None:
     factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
     ids = await _queued_runs(async_tool_database, CANDIDATE_PAGE_SIZE + 1)
-    supervisor = ExecutionSupervisor(max_concurrency=2)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
     pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="batch", lease_sec=30)
-    waiting = asyncio.Event()
+    if not locked:
+        now = datetime.now(UTC)
+        async with factory.begin() as setup:
+            await setup.execute(sa.update(RunRecord).where(RunRecord.id.in_(ids[:-1])).values(
+                queue_stage="WAITING_RUNTIME", queued_at=now - timedelta(minutes=2),
+                queue_deadline_at=now - timedelta(minutes=1), update_time=now - timedelta(minutes=2),
+            ))
     try:
-        with _watch_claim_sql(async_tool_database, waiting) as statements:
-            async with factory.begin() as peer:
-                await peer.execute(select(RunRecord.id).where(RunRecord.id == ids[0]).with_for_update())
-                task = asyncio.create_task(pump.run_once())
-                await asyncio.wait_for(waiting.wait(), timeout=5)
-                await peer.execute(sa.update(RunRecord).where(RunRecord.id.in_(ids[1:-1])).values(
-                    status=RunStatus.RUNNING, lease_owner="peer", execution_epoch=1,
-                    lease_until=datetime.now(UTC) + timedelta(minutes=1),
-                ))
-            assert await asyncio.wait_for(task, timeout=5) == 2
-        assert supervisor.active_runs() == {ids[0], ids[-1]}
-        scans = [q for q in statements if "ORDER BY runtime.run_record.update_time" in q
-                 and "FOR UPDATE" not in q]
-        assert len(scans) == 2
-        assert "(runtime.run_record.update_time, runtime.run_record.id) >" in scans[1]
-        assert sum("SKIP LOCKED" in q for q in statements) <= 4
-        # 两个首次领取的 Run 都无需单独锁检查点，仍要在锁后复核当前提交。
-        assert not any("FROM runtime.run_continuation" in q and "FOR UPDATE" in q
-                       and "SKIP LOCKED" not in q for q in statements)
+        async with factory.begin() as peer:
+            await peer.execute(select(Conversation.id).where(Conversation.id.in_(
+                select(RunRecord.conversation_id).where(RunRecord.id.in_(ids[:locked])),
+            )).with_for_update())
+            with _watch_claim_sql(async_tool_database, asyncio.Event()) as statements:
+                assert await asyncio.wait_for(pump.run_once(), 3) == 1
+        assert supervisor.active_runs() == {ids[locked if locked else -1]}
+        scans = [q for q in statements if "ORDER BY runtime.run_record.update_time" in q]
+        locks = [q for q in statements if "FOR UPDATE" in q]
+        assert len(locks) == len(scans) == (2 if locked == CANDIDATE_PAGE_SIZE else 1)
+        if len(scans) > 1:
+            assert "(runtime.run_record.update_time, runtime.run_record.id) >" in scans[1]
+            assert "runtime.run_record.update_time <=" in scans[1]
+        assert all("FOR UPDATE OF conversation SKIP LOCKED" in q for q in locks)
+        assert all("FOR UPDATE OF run_record SKIP LOCKED" in q for q in locks)
+        assert len(statements) <= 4 + 2 * len(scans)
         assert sum("statement_timestamp()" in q and "runtime.run_submission" in q
-                   for q in statements) == 2
+                   for q in statements) == 1
+    finally:
+        await supervisor.close()
+
+
+@pytest.mark.parametrize("block", ["run", "continuation", "resumed"])
+async def test_lower_lock_conflict_releases_conversation_and_advances(
+    async_tool_database: AsyncEngine, block: str,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    first = await _ready_waiter(async_tool_database)
+    [next_id] = await _queued_runs(async_tool_database, 1)
+    async with factory.begin() as setup:
+        prior = await setup.get(RunRecord, first.id)
+        assert prior is not None
+        prior.update_time = datetime.now(UTC) - timedelta(minutes=1)
+        if block == "resumed":
+            prior.status = RunStatus.CREATED
+            setup.add(RunSubmission(
+                tenant_id=prior.tenant_id, run_id=prior.id, conversation_id=prior.conversation_id,
+                idempotency_key=str(prior.id), endpoint="resume", request_fingerprint="hash",
+                actor_user_id=prior.user_id,
+            ))
+    supervisor = ExecutionSupervisor(max_concurrency=2)
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="lower", lease_sec=30)
+    try:
+        async with factory.begin() as peer:
+            lock = (select(RunRecord.id).where(RunRecord.id == first.id) if block == "run"
+                    else select(RunContinuation.id).where(RunContinuation.run_id == first.id))
+            assert await peer.scalar(lock.with_for_update())
+            assert await asyncio.wait_for(pump.run_once(), 3) == 1
+            assert supervisor.active_runs() == {next_id}
+            assert await peer.scalar(select(Conversation.id).where(
+                Conversation.id == first.conversation_id,
+            ).with_for_update(nowait=True))
+        assert await pump.run_once() == 1
+        assert supervisor.active_runs() == {first.id, next_id}
+    finally:
+        await supervisor.close()
+
+
+async def test_scan_wraps_at_initial_pg_time_under_continuous_arrivals(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ids = await _queued_runs(async_tool_database, 2 * CANDIDATE_PAGE_SIZE + 1)
+    supervisor = ExecutionSupervisor(max_concurrency=2)
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="rotation", lease_sec=30)
+    try:
+        async with factory.begin() as peer:
+            await peer.execute(select(Conversation.id).where(Conversation.id.in_(
+                select(RunRecord.conversation_id).where(RunRecord.id.in_(ids[:-1])),
+            )).with_for_update())
+            assert await pump.run_once() == 0
+            await _queued_runs(async_tool_database, CANDIDATE_PAGE_SIZE)
+            assert await pump.run_once() == 1
+            assert supervisor.active_runs() == {ids[-1]}
+        await _queued_runs(async_tool_database, 1)
+        assert await pump.run_once() == 1
+        assert supervisor.active_runs() == {ids[0], ids[-1]}
+    finally:
+        await supervisor.close()
+
+
+async def test_page_locks_only_the_first_available_conversation(async_tool_database: AsyncEngine) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ids = await _queued_runs(async_tool_database, CANDIDATE_PAGE_SIZE)
+    async with factory.begin() as holder:
+        page = await continuation_candidates(holder, frozenset())
+        first, run = await _lock_page(holder, page.popleft(), page)
+        assert run is not None and run.id == first.id == ids[0]
+        async with factory.begin() as peer:
+            available = await peer.scalars(select(Conversation.id).where(
+                Conversation.id.in_(select(RunRecord.conversation_id).where(RunRecord.id.in_(ids))),
+            ).with_for_update(skip_locked=True))
+            assert set(available) == {candidate.conversation_id for candidate in page}
+            assert len(page) == CANDIDATE_PAGE_SIZE - 1
+
+
+async def test_stolen_page_is_refreshed_once_before_the_next_tied_run(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    ids = await _queued_runs(async_tool_database, CANDIDATE_PAGE_SIZE + 1)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    pump = ContinuationPump(factory, supervisor, _hold_run, instance_id="batch", lease_sec=30)
+
+    async def steal(
+        session: AsyncSession, page: deque[ContinuationCandidate], owner: str, lease: int,
+    ) -> tuple[RunRecord | None, ClaimCursor]:
+        monkeypatch.setattr(continuation_pump, "claim_from_page", claim)
+        async with factory.begin() as peer:
+            await peer.execute(sa.update(RunRecord).where(RunRecord.id.in_(ids[:-1])).values(
+                status=RunStatus.RUNNING, lease_owner="peer", execution_epoch=1,
+                lease_until=datetime.now(UTC) + timedelta(minutes=1),
+            ))
+        return await claim(session, page, owner, lease)
+
+    claim = continuation_pump.claim_from_page
+    monkeypatch.setattr(continuation_pump, "claim_from_page", steal)
+    try:
+        with _watch_claim_sql(async_tool_database, asyncio.Event()) as statements:
+            assert await pump.run_once() == 1
+        assert supervisor.active_runs() == {ids[-1]}
+        assert sum("ORDER BY runtime.run_record.update_time" in q for q in statements) == 2
+        assert sum("SKIP LOCKED" in q for q in statements) == 2
     finally:
         await supervisor.close()
 
@@ -216,29 +331,25 @@ async def test_locked_pages_advance_without_wake_then_sleep_and_revisit_head(
 
 
 @pytest.mark.parametrize("invalidate", ["snapshot", "submission"])
-async def test_claim_rechecks_snapshot_and_open_submission_after_waiting_for_run_lock(
+async def test_claim_rechecks_snapshot_and_open_submission_after_prefetch(
     async_tool_database: AsyncEngine, invalidate: str,
 ) -> None:
     factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
     [run_id] = await _queued_runs(async_tool_database, 1)
-    waiting = asyncio.Event()
+    async with factory() as session:
+        [candidate] = await continuation_candidates(session, frozenset())
     async with factory.begin() as peer:
         row = await peer.get(RunRecord, run_id, with_for_update=True)
         assert row is not None
-        with _watch_claim_sql(async_tool_database, waiting):
-            task = asyncio.create_task(
-                claim_continuation(factory, instance_id="local", lease_sec=30, run_id=run_id),
-            )
-            await asyncio.wait_for(waiting.wait(), timeout=5)
-            if invalidate == "snapshot":
-                await peer.execute(sa.update(RuntimeSnapshot).where(
-                    RuntimeSnapshot.id == row.snapshot_id,
-                ).values(is_deleted=True))
-            else:
-                await peer.execute(sa.update(RunSubmission).where(
-                    RunSubmission.run_id == run_id,
-                ).values(status="CLOSED"))
-    assert await asyncio.wait_for(task, timeout=5) is None
+        if invalidate == "snapshot":
+            await peer.execute(sa.update(RuntimeSnapshot).where(
+                RuntimeSnapshot.id == row.snapshot_id,
+            ).values(is_deleted=True))
+        else:
+            await peer.execute(sa.update(RunSubmission).where(
+                RunSubmission.run_id == run_id,
+            ).values(status="CLOSED"))
+    assert await claim_candidate(factory, candidate, "local", 30) is None
     async with factory() as session:
         saved = await session.get(RunRecord, run_id)
         assert saved is not None and saved.execution_epoch == 0 and saved.status == RunStatus.CREATED
@@ -321,6 +432,7 @@ async def test_local_launch_rechecks_its_own_submission_and_epoch_under_lock(
                 submission = replacement
             current = LaunchCandidate.of(run, submission.id)
     assert await asyncio.wait_for(task, timeout=5) is None
+    assert await claim_candidate(factory, original, "local", 30) is None
     assert not any("ORDER BY runtime.run_record.update_time" in query for query in statements)
     claimed = await claim_candidate(factory, current, "current", 30)
     assert claimed is not None and claimed.execution_epoch == current.execution_epoch + 1
@@ -360,9 +472,9 @@ async def test_pump_keeps_wake_during_scan_and_rechecks_after_full_slot(
         nonlocal scans
         if "ORDER BY runtime.run_record.update_time" in sql:
             scans += 1
-            if scans == 3:
+            if scans == 2:
                 hint.wake_local("continuation")
-            if scans == 4:
+            if scans == 3:
                 rescanned.set()
 
     async def execute(run: RunRecord) -> None:
@@ -404,8 +516,8 @@ async def test_pump_waits_for_same_run_cleanup_with_free_slots(async_tool_databa
     pump = ContinuationPump(
         factory, supervisor, execute, instance_id="cleanup", lease_sec=30, poll_sec=60, wakeup=hint,
     )
-    assert await supervisor.submit(ready.id, release.wait)
-    assert await supervisor.submit(uuid4(), unrelated.wait)
+    assert await occupy_slot(supervisor, ready.id, release.wait)
+    assert await occupy_slot(supervisor, uuid4(), unrelated.wait)
     task = asyncio.create_task(pump.run_forever())
     try:
         await asyncio.wait_for(sleeping.wait(), timeout=5)
@@ -433,7 +545,7 @@ async def test_pump_skips_full_page_of_locally_active_runs(async_tool_database: 
     hold = asyncio.Event()
     try:
         for run_id in ids[:-1]:
-            assert await supervisor.submit(run_id, hold.wait)
+            assert await occupy_slot(supervisor, run_id, hold.wait)
         assert await pump.run_once() == 1
         assert ids[-1] in supervisor.active_runs()
     finally:
@@ -954,3 +1066,91 @@ async def test_b04_real_runner_waits_then_reconstructs_without_duplicate_tool_re
     assert sum("BACKGROUND_RESULT" in str(message.content) for message in requests[-1].messages) == 1
     assert len(submitted) == 1
     await supervisor.close()
+
+
+async def test_idle_completion_never_scans_and_lost_hint_recovers_once(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    sleeping, tick, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started: list[UUID] = []
+
+    class ControlledPoll(RuntimeWakeupHint):
+        async def wait(self, timeout: float, *, topic: str) -> None:
+            sleeping.set()
+            await tick.wait()
+            tick.clear()
+
+    async def execute(run: RunRecord) -> None:
+        started.append(run.id)
+        await release.wait()
+
+    first, = await _queued_runs(async_tool_database, 1)
+    pump = ContinuationPump(
+        factory, supervisor, execute, instance_id="idle", lease_sec=30, wakeup=ControlledPoll(),
+    )
+    with _watch_claim_sql(async_tool_database, asyncio.Event()) as statements:
+        task = asyncio.create_task(pump.run_forever())
+        try:
+            await asyncio.wait_for(sleeping.wait(), timeout=3)
+            assert started == [first]
+            statement_count = len(statements)
+            release.set()
+            async with asyncio.timeout(3):
+                while not supervisor.free_slots:
+                    await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert len(statements) == statement_count
+            release.clear()
+            second, = await _queued_runs(async_tool_database, 1)
+            sleeping.clear()
+            tick.set()
+            await asyncio.wait_for(sleeping.wait(), timeout=3)
+            assert started == [first, second]
+            assert sum("ORDER BY runtime.run_record.update_time" in sql for sql in statements) == 2
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await supervisor.close()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_no_progress_coalesces_racing_hints_then_sleeps_and_can_close(
+    async_tool_database: AsyncEngine, failure: bool,
+) -> None:
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    sleeping = asyncio.Event()
+    scans = 0
+
+    class ObservedHint(RuntimeWakeupHint):
+        async def wait(self, timeout: float, *, topic: str) -> None:
+            sleeping.set()
+            await super().wait(timeout, topic=topic)
+
+    def again(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        nonlocal scans
+        if "ORDER BY runtime.run_record.update_time" in sql:
+            scans += 1
+            hint.wake_local("continuation")
+            if failure:
+                raise RuntimeError("injected scan error")
+
+    hint = ObservedHint()
+    pump = ContinuationPump(
+        async_sessionmaker(async_tool_database, expire_on_commit=False),
+        supervisor, _hold_run, instance_id="empty", lease_sec=30, poll_sec=60, wakeup=hint,
+    )
+    sa.event.listen(async_tool_database.sync_engine, "before_cursor_execute", again)
+    task = asyncio.create_task(pump.run_forever())
+    try:
+        await asyncio.wait_for(sleeping.wait(), timeout=3)
+        assert scans == (1 if failure else 2)
+        assert supervisor.free_slots == 1 and not supervisor.scan_pending
+        await supervisor.close()
+        await asyncio.wait_for(task, timeout=2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        sa.event.remove(async_tool_database.sync_engine, "before_cursor_execute", again)
+        await supervisor.close()

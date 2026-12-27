@@ -77,7 +77,7 @@ from muad_agent_core.tools.result import (
 )
 from muad_agent_tools.runtime.drafts import draft_definition
 from muad_agent_tools.runtime.skills import search_skill_resource_definition
-from muad_agent_tools.shared.execute import execute_definition, workspace_result
+from muad_agent_tools.shared.execute import execute_definition, skill_platform_keys, workspace_result
 from muad_agent_tools.shared.skills import skill_read_definitions
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -408,31 +408,8 @@ class SkillToolSet:
             assembly.require(ToolCapability.DRAFT)
         return registry
 
-    def _execute_write_targets(self, arguments: Mapping[str, Any]) -> frozenset[str]:
-        """Resolve the resource family for the unified execute entry."""
-        target = arguments.get("target")
-        if target == "skill":
-            key = arguments.get("skill_key")
-            if not isinstance(key, str) or not key:
-                return frozenset({"skill"})
-            targets = {f"skill:{key}"}
-            skill = self._skills.get(key)
-            if skill is not None:
-                targets.update(
-                    f"platform:{platform_key}"
-                    for platform_key in skill_platform_keys(skill.frontmatter)
-                )
-            return frozenset(targets)
-        if target == "draft":
-            draft_id = arguments.get("draft_id")
-            return frozenset(
-                {f"draft:{draft_id}" if isinstance(draft_id, str) and draft_id else "draft"}
-            )
-        if target == "workspace":
-            return frozenset({"workspace"})
-        return frozenset({"execute"})
-
     def _execute_definition(self) -> ToolDefinition:
+        context = self._workspace_shell_context
         return execute_definition(
             skill=self.execute_skill if self._skills else None,
             draft=self.skill_draft_shell if self._draft_shell and self._draft_shell_context else None,
@@ -440,7 +417,9 @@ class SkillToolSet:
             if self._workspace_shell and self._workspace_shell_context
             else None,
             platforms=bool(self._platform_context and self._platform_context.service_token),
-            write_targets=self._execute_write_targets,
+            manifests={key: skill.frontmatter for key, skill in self._skills.items()},
+            workspace_target=f"workspace:{context.user_id}:{context.agent_id}" if context else "workspace",
+            workspace_platforms=self._platform_context.platform_keys if self._platform_context else (),
             retry_safety=self._async_retry_safety,
         )
 
@@ -2032,10 +2011,3 @@ def _failed_platform_keys(report: Mapping[str, object] | None) -> tuple[str, ...
         if isinstance(key, str) and key:
             keys.append(key)
     return tuple(dict.fromkeys(keys))
-
-
-def skill_platform_keys(frontmatter: Mapping[str, Any]) -> tuple[str, ...]:
-    value = frontmatter.get("platforms", [])
-    if not isinstance(value, list) or any(not isinstance(k, str) or not k for k in value):
-        raise SkillToolError("SKILL_PLATFORMS_INVALID", "Skill platforms must be a list of platform keys")
-    return tuple(dict.fromkeys(value))

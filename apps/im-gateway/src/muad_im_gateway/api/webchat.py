@@ -20,8 +20,10 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
-from typing import Annotated, Any
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from dataclasses import dataclass
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
@@ -38,7 +40,11 @@ from muad_im_core import BotSnapshotCache
 from muad_logging import get_logger
 from pydantic import ValidationError
 
-from ..application.notification_streams import NotificationStreamHub
+from ..application.notification_streams import (
+    NotificationSignal,
+    NotificationStreamHub,
+    NotificationSubscription,
+)
 from ..application.platform_settings import resolve_platform_settings
 from ..application.reply_locale import ReplyLocaleSettings
 from ..application.runtime_client import RuntimeClient
@@ -105,7 +111,7 @@ LastEventId = Annotated[str | None, Header(alias="Last-Event-ID")]
 SnapshotReady = Annotated[bool, Query()]
 
 
-def get_webchat_service(request: Request, surface: WebchatSurfaceDep) -> WebchatResourceService:
+async def get_webchat_service(request: Request, surface: WebchatSurfaceDep) -> WebchatResourceService:
     """资源服务：Owner 客户端 + 入口快照 + 部署租户 + 当前 surface（网关不持库）。"""
     runtime: RuntimeClient = request.app.state.runtime_client
     entries: BotSnapshotCache = request.app.state.bot_snapshot
@@ -220,7 +226,7 @@ def get_webchat_stream_service(request: Request, ledger: WebchatSseLedgerDep) ->
 WebchatStreamServiceDep = Annotated[WebchatStreamService, Depends(get_webchat_stream_service)]
 
 
-def get_notification_hub(request: Request) -> NotificationStreamHub:
+async def get_notification_hub(request: Request) -> NotificationStreamHub:
     hub: NotificationStreamHub | None = getattr(request.app.state, "notification_hub", None)
     if hub is None:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
@@ -230,7 +236,7 @@ def get_notification_hub(request: Request) -> NotificationStreamHub:
 NotificationHubDep = Annotated[NotificationStreamHub, Depends(get_notification_hub)]
 
 
-def get_notification_heartbeat(request: Request) -> float:
+async def get_notification_heartbeat(request: Request) -> float:
     return float(request.app.state.run_event_heartbeat_sec)
 
 
@@ -551,6 +557,64 @@ def _notification_frame(item: WebchatNotification, unread_count: int) -> str:
     return f"id: {item.seq}\nevent: notification\ndata: {payload}\n\n"
 
 
+@dataclass(slots=True)
+class _NotificationCursor:
+    delivered: int
+    counted_through: int | None = None
+    unread: int = 0
+
+    def contiguous(self, signal: NotificationSignal) -> str | None:
+        """仅在已有权威计数时顺推一条。序号跳跃、信封与内容不符都从已交付位置补。"""
+        if signal.seq != self.delivered + 1 or self.counted_through is None:
+            return None
+        try:
+            item = WebchatNotification.model_validate(signal.notification)
+        except ValidationError:
+            return None
+        if item.seq != signal.seq or item.id != signal.notification_id:
+            return None
+        self.delivered = item.seq
+        if item.seq > self.counted_through:
+            self.unread += int(item.read_at is None)
+            self.counted_through = item.seq
+        return _notification_frame(item, self.unread)
+
+    async def backfill(
+        self, chat: ChatIdentityDep, service: WebchatResourceService, queue: NotificationSubscription,
+        required: int,
+    ) -> AsyncIterator[str]:
+        for _ in range(_NOTIFICATION_BACKFILL_PAGES):
+            if queue.closed:
+                return
+            requested = self.delivered
+            page = await service.list_notifications(
+                chat, after_seq=requested, page=1, page_size=MAX_PAGE_SIZE,
+            )
+            if queue.closed:
+                return
+            if page.through_seq < required or page.next_seq < requested or (
+                page.next_seq == requested < page.through_seq
+            ):
+                logger.warning("notification_stream_incomplete_page")
+                queue.close()
+                return
+            self.counted_through = page.through_seq
+            self.unread = page.unread_count
+            for item in page.items:
+                if queue.closed:
+                    return
+                if item.seq > self.delivered:
+                    self.delivered = item.seq
+                    yield _notification_frame(item, self.unread)
+            # 只让 Owner 已扫描的窗口越过隐藏行，进度与发请求前的游标比较。
+            self.delivered = page.next_seq
+            if self.delivered == page.through_seq:
+                return
+            required = page.through_seq
+        logger.warning("notification_stream_backfill_budget_exhausted")
+        queue.close()
+
+
 async def _notification_frames(
     chat: ChatIdentityDep,
     service: WebchatResourceService,
@@ -559,62 +623,58 @@ async def _notification_frames(
     heartbeat: float,
     *,
     snapshot_ready: bool = False,
-) -> AsyncIterator[str]:
-    """先订阅再回填，live 信号按 seq 去重；慢订阅返回 None 让客户端带游标重连。"""
-    cursor = after_seq
-    unread_count = 0
-    async with hub.subscribe(chat.principal.tenant_id, chat.principal.platform_user_id) as queue:
-        watermark = await hub.watermark(chat.principal.tenant_id, chat.principal.platform_user_id)
-        if watermark is None:
-            # Redis 不可用/键缺失：客户端刚做过权威 REST 快照才可信；否则按页有界追平。
-            pages = 0 if snapshot_ready else _NOTIFICATION_BACKFILL_PAGES
-        elif cursor < watermark:
-            pages = _NOTIFICATION_BACKFILL_PAGES
-        else:
-            # 客户端已通过初始 REST 同步拿到该水位及之前的事实，只需 live 增量。
-            pages = 0
-        for _ in range(pages):
-            page = await service.list_notifications(chat, after_seq=cursor, page=1, page_size=MAX_PAGE_SIZE)
-            unread_count = page.unread_count
-            for item in page.items:
-                if item.seq <= cursor:
-                    continue
-                cursor = item.seq
-                yield _notification_frame(item, unread_count)
-            if page.next_seq <= cursor:
-                break
-            cursor = page.next_seq
-            if cursor >= page.through_seq:
-                break
-        while True:
+    reconnect: bool = False,
+    live: bool = False,
+) -> AsyncGenerator[str, None]:
+    """先注册再核对水位。live 的历史由本代 ready 后的 REST 请求独占。"""
+    key = (chat.principal.tenant_id, chat.principal.platform_user_id)
+    async with hub.subscribe(*key) as queue:
+        if queue.closed:
+            return
+        watermark = await hub.watermark(*key)
+        if queue.closed:
+            return
+        cursor = _NotificationCursor(after_seq)
+        if live:
+            if watermark is not None:
+                # 读水位时可能正好有发布，已入队的区间仍须交付。
+                floor = watermark if queue.first_seq is None else min(watermark, queue.first_seq - 1)
+                cursor.delivered = max(after_seq, floor)
+            yield "event: ready\ndata: {}\n\n"
+        elif ((reconnect or watermark is None) and not snapshot_ready) or (watermark or 0) > after_seq:
+            async for frame in cursor.backfill(chat, service, queue, watermark or after_seq):
+                yield frame
+        while not queue.closed:
             try:
                 signal = await asyncio.wait_for(queue.get(), timeout=heartbeat)
             except TimeoutError:
+                signal = None
+            if queue.closed:
+                return
+            if signal is None:
                 yield HEARTBEAT_FRAME
                 continue
-            if signal is None:
+            if signal.seq <= cursor.delivered:
+                continue
+            if live and watermark is None and cursor.counted_through is None and signal.seq > after_seq + 1:
+                # 无订阅水位且第一条就跳号，无法区分历史与增量。交回客户端重核。
                 return
-            if signal.seq <= cursor:
+            immediate = cursor.contiguous(signal)
+            if immediate is not None:
+                yield immediate
                 continue
-            if signal.notification is not None:
-                live_item: WebchatNotification | None
-                try:
-                    live_item = WebchatNotification.model_validate(signal.notification)
-                except ValidationError:
-                    live_item = None
-                if live_item is not None:
-                    cursor = live_item.seq
-                    unread_count += 1
-                    yield _notification_frame(live_item, unread_count)
-                    continue
-            page = await service.list_notifications(chat, after_seq=signal.seq - 1, page=1, page_size=1)
-            live_item = next((entry for entry in page.items if entry.seq == signal.seq), None)
-            if live_item is None:
-                cursor = signal.seq
-                continue
-            cursor = live_item.seq
-            unread_count = page.unread_count
-            yield _notification_frame(live_item, unread_count)
+            async for recovered in cursor.backfill(chat, service, queue, signal.seq):
+                yield recovered
+
+
+async def _guard_notifications(
+    guard: ChatStreamGuardDep, frames: AsyncGenerator[str, None],
+) -> AsyncIterator[str]:
+    # 断流时先撤销 guard 的预取，再释放即使暂停在 yield 处的用户订阅。
+    checked = cast(AsyncGenerator[str, None], guard.rechecked(frames))
+    async with aclosing(frames), aclosing(checked):
+        async for frame in checked:
+            yield frame
 
 
 @notification_router.get("/notifications/stream")
@@ -627,17 +687,19 @@ async def stream_notifications(
     after_seq: AfterSeq = None,
     last_event_id: LastEventId = None,
     snapshot: SnapshotReady = False,
+    live: Annotated[bool, Query()] = False,
 ) -> StreamingResponse:
-    """API-11 SSE：每用户一条通知流，建流时鉴权一次，之后按持久 seq 推送/回填。
-
-    `snapshot=1` 是客户端「建流前刚做过一次 REST 权威快照」的显式声明；它只用于在
-    Redis 水位缺失时跳过回填，不是授权或数据可见性依据。
-    """
-    cursor = _resume_cursor(after_seq, last_event_id) or 0
+    """显式游标由网关续读，live=1 等注册就绪后由浏览器校准。snapshot 仅用于省去建流回填。"""
+    if live and snapshot:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    cursor = _resume_cursor(after_seq, last_event_id)
+    # 末条提交后发布可能失败。携带 Last-Event-ID 且未经 REST 校准的续流必须复核旧水位。
+    frames = _notification_frames(
+        chat, service, hub, cursor, heartbeat, snapshot_ready=snapshot,
+        reconnect=last_event_id is not None, live=live,
+    )
     return StreamingResponse(
-        guard.rechecked(_notification_frames(chat, service, hub, cursor, heartbeat, snapshot_ready=snapshot)),
-        media_type=SSE_MEDIA_TYPE,
-        headers=SSE_STREAM_HEADERS,
+        _guard_notifications(guard, frames), media_type=SSE_MEDIA_TYPE, headers=SSE_STREAM_HEADERS,
     )
 
 

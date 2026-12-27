@@ -302,3 +302,16 @@ def test_nginx_routes_external_platform_prefix_to_the_gateway() -> None:
     assert mssw_pat.match("/api/v1/msswweb/runs")
     assert mssw_pat.match("/api/v1/msspweb"), "正则必须覆盖 msspweb"
     assert not mssw_pat.match("/api/v1/webchat"), "正则不得误吞 webchat"
+
+
+def test_nginx_retires_idle_upstreams_before_uvicorn_without_retrying_writes() -> None:
+    from uvicorn import Config
+
+    conf = Path("build/nginx-build/nginx.conf").read_text(encoding="utf-8")
+    server_idle = Config("app:app").timeout_keep_alive
+    for name in ("console_upstream", "gateway_upstream"):
+        block = conf.split(f"upstream {name} {{", 1)[1].split("}", 1)[0]
+        idle = re.search(r"keepalive_timeout\s+(\d+)s;", block)
+        assert idle and 0 < int(idle[1]) < server_idle
+        assert re.search(r"keepalive\s+[1-9]\d*;", block)
+    assert re.findall(r"^\s*proxy_next_upstream\s+([^;]+);", conf, re.M) == ["off"]

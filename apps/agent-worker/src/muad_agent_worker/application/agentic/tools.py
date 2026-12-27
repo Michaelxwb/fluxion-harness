@@ -836,19 +836,14 @@ def _register_execute(
     if skills is None and workspace is None:
         return
 
-    def write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
-        if arguments.get("target") == "workspace":
-            return frozenset({_workspace_write_target(frozen.task.id)})
-        key = arguments.get("skill_key")
-        return frozenset({f"skill:{key}" if isinstance(key, str) and key else "skill"})
-
     registry.register(
         execute_definition(
             skill=_execute_skill_handler(frozen, skills) if skills is not None else None,
             workspace=workspace.execute if workspace else None,
             platforms=bool(workspace and workspace.supports_platforms),
             multi_tool=True,
-            write_targets=write_targets,
+            workspace_target=_workspace_write_target(frozen.task.id),
+            manifests={entry.key: entry.frontmatter for entry in frozen.snapshot.skills},
         )
     )
     allowed[EXECUTE_TOOL] = RegisteredTool(

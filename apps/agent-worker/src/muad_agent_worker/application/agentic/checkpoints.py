@@ -13,24 +13,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
-from muad_agent_core.agent import RunnerCancelled
 from muad_agent_core.agent.continuation import ExecutionEventBatch, RunnerCheckpoint, WaitDecision
 from muad_contracts import OperationWatermark
-from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ...infrastructure.models.task import TaskExecution, TaskExecutionCheckpoint
+from ..execution_lease import ExecutionIdentity
+from ..task_events import persist_checkpoint
+from .events import TaskEventSink
 
 CHECKPOINT_SCHEMA_VERSION = 1
-
-
-class AgenticLeaseLost(RunnerCancelled):
-    """本执行方已失约（owner/epoch/租约/状态不符）：停止本地执行，不写任何结论。"""
 
 
 def checkpoint_state(progress: RunnerCheckpoint) -> dict[str, Any]:
@@ -49,6 +44,7 @@ def checkpoint_from_state(state: Mapping[str, Any] | None) -> RunnerCheckpoint:
     )
     failure_state = state.get("failure_state")
     return RunnerCheckpoint(
+        call_attempt_id=UUID(str(state["call_attempt_id"])) if state.get("call_attempt_id") else None,
         turns=_count(state.get("turns")),
         tool_calls=_count(state.get("tool_calls")),
         input_tokens=_optional_count(state.get("input_tokens")),
@@ -67,16 +63,6 @@ def _optional_count(value: Any) -> int | None:
     return None if value is None else _count(value)
 
 
-@dataclass(frozen=True, slots=True)
-class ExecutionIdentity:
-    """本执行方：与 claim 写入的 owner/epoch 完全一致。"""
-
-    tenant_id: str
-    execution_id: UUID
-    owner: str
-    epoch: int
-
-
 class TaskCheckpointStore:
     """`ExecutionEventPort` 的 Worker 实现（回合 checkpoint + 结果注入 + 等待判定）。"""
 
@@ -85,11 +71,11 @@ class TaskCheckpointStore:
         factory: async_sessionmaker[AsyncSession],
         identity: ExecutionIdentity,
         *,
-        before_persist: Callable[[], Awaitable[None]] | None = None,
+        events: TaskEventSink | None = None,
     ) -> None:
         self._factory = factory
         self._identity = identity
-        self._before_persist = before_persist
+        self._events = events
 
     async def drain_ready(self, cursor: int, limit: int) -> ExecutionEventBatch:
         """Worker 没有独立入站事件流：异步结果在**恢复时**替换进对应 `call_id` 的 tool 消息。
@@ -112,68 +98,15 @@ class TaskCheckpointStore:
         return WaitDecision.FINISH
 
     async def persist(self, checkpoint: RunnerCheckpoint) -> None:
-        """checkpoint 落库前先 flush 当前事件边界组；随后单事务取号+插行。"""
-        if self._before_persist is not None:
-            await self._before_persist()
-        async with self._factory() as session, session.begin():
-            await self._locked(session)
-            next_no = (
-                select(
-                    func.coalesce(func.max(TaskExecutionCheckpoint.checkpoint_no), 0) + 1
-                )
-                .where(
-                    TaskExecutionCheckpoint.execution_id == self._identity.execution_id,
-                    TaskExecutionCheckpoint.tenant_id == self._identity.tenant_id,
-                )
-                .scalar_subquery()
-            )
-            await session.execute(
-                insert(TaskExecutionCheckpoint).values(
-                    tenant_id=self._identity.tenant_id,
-                    execution_id=self._identity.execution_id,
-                    checkpoint_no=next_no,
-                    state_json=checkpoint_state(checkpoint),
-                )
-            )
-
-    async def _locked(self, session: AsyncSession) -> None:
-        """栅栏：状态/owner/epoch/租约/取消全在一行上复检，任一不符即失约。"""
-        row = (
-            await session.execute(
-                select(
-                    TaskExecution.status,
-                    TaskExecution.lease_owner,
-                    TaskExecution.lease_epoch,
-                    TaskExecution.lease_until,
-                    TaskExecution.cancel_requested,
-                    func.statement_timestamp().label("moment"),
-                )
-                .where(
-                    TaskExecution.id == self._identity.execution_id,
-                    TaskExecution.tenant_id == self._identity.tenant_id,
-                    TaskExecution.is_deleted.is_(False),
-                )
-                .with_for_update()
-            )
-        ).one_or_none()
-        if row is None:
-            raise AgenticLeaseLost("execution row missing")
-        status, owner, epoch, lease_until, cancel_requested, moment = row
-        if (
-            status != "RUNNING"
-            or owner != self._identity.owner
-            or epoch != self._identity.epoch
-            or lease_until is None
-            or lease_until <= moment
-            or cancel_requested
-        ):
-            raise AgenticLeaseLost("checkpoint rejected: owner, epoch, lease or cancel changed")
-
+        """普通回合与待写完成组一起提交。无事件端口的独立写入保留原租约栅栏。"""
+        state = checkpoint_state(checkpoint)
+        if self._events is not None:
+            await self._events.flush_checkpoint(self._identity, state)
+            return
+        await persist_checkpoint(self._factory, self._identity, state)
 
 
 __all__ = [
-    "AgenticLeaseLost",
-    "ExecutionIdentity",
     "TaskCheckpointStore",
     "checkpoint_from_state",
     "checkpoint_state",

@@ -17,9 +17,7 @@
   显式 `COMMON_INTERNAL_ERROR`，不回显内部内容。
 - **凭据卫生**：本服务不接触 CHAT 会话原文；响应里没有主体、凭据或 Console 角色字段。
 
-入口解析（API-09/15 的接线）：公共路径不带入口，服务先经 Runtime 的
-`/internal/webchat/conversations/{id}/scope` 按 (tenant, user) 解析归属，再走**入口显式**的
-读取端点（TASK-050 的核属语义不在网关侧重写）。
+详情与历史将授权集合交给 Runtime 一次核属。标记已读保留独立归属解析。
 """
 
 from __future__ import annotations
@@ -123,10 +121,7 @@ class WebchatOwnerPort(Protocol):
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
-        entry_id: UUID,
-        entry_agnostic: bool = False,
-        channel_types: Sequence[str] | None = None,
+        agent_ids: tuple[UUID, ...],
     ) -> dict[str, Any]: ...
 
     async def list_messages(
@@ -135,13 +130,10 @@ class WebchatOwnerPort(Protocol):
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
-        entry_id: UUID,
+        agent_ids: tuple[UUID, ...],
         page: int,
         page_size: int | None,
         through_seq: int | None,
-        entry_agnostic: bool = False,
-        channel_types: Sequence[str] | None = None,
     ) -> dict[str, Any]: ...
 
     async def resolve_conversation_scope(
@@ -215,7 +207,7 @@ class WebchatResourceService:
         self._runtime = runtime
         self._entries = entries
         self._tenant_id = tenant_id
-        # 读取面（列表/详情/消息）的通道 allowlist：内建 Web 面 + 当前启用的外部 JWT 平台通道。
+        # 列表的通道 allowlist：内建 Web 面 + 当前启用的外部 JWT 平台通道。
         # 由装配根经 `muad_contracts.web_surface_channels` 动态合成后注入，避免 mssp 等新平台
         # 会话写入后读不出。默认仅内建基线，兼容单平台/测试场景。
         self._web_surface_channels = web_surface_channels
@@ -395,22 +387,11 @@ class WebchatResourceService:
     async def get_conversation(
         self, identity: ChatIdentity, conversation_id: UUID
     ) -> WebchatConversationDetail:
-        """API-15：解析归属（含当前授权）后走入口显式详情端点。
-
-        `entry_agnostic=True`：详情读取恒按 user+Agent 聚合（§API-05），入口仅作来源；
-        真正的安全边界是 `_resolve_scope` 的当前 Agent 授权复核，而非入口核属。
-        """
-        scope = await self._resolve_scope(identity, conversation_id)
         data = await self._runtime.get_conversation(
             conversation_id,
             tenant_id=self._tenant_id,
             user_id=identity.principal.platform_user_id,
-            agent_id=scope.agent_id,
-            entry_id=scope.entry_id,
-            # 入口显式只用于把 entry_id 交给 Owner 做归属记录，隔离交给 user+Agent；
-            # 来源通道 allowlist 阻止 Web 面通过 URL 直达企微会话。
-            entry_agnostic=True,
-            channel_types=self._web_surface_channels,
+            agent_ids=tuple(agent.agent_id for agent in identity.agents),
         )
         return _project(WebchatConversationDetail, data)
 
@@ -440,24 +421,14 @@ class WebchatResourceService:
         page_size: int | None,
         through_seq: int | None,
     ) -> WebchatMessagePage:
-        """API-09：解析归属后走入口显式消息端点（固定水位分页由 Owner 裁决）。
-
-        `entry_agnostic=True`：历史消息同样按 user+Agent 聚合（§API-05），入口仅来源；
-        授权边界仍是 `_resolve_scope` 的当前 Agent 授权复核。
-        """
-        scope = await self._resolve_scope(identity, conversation_id)
         data = await self._runtime.list_messages(
             conversation_id,
             tenant_id=self._tenant_id,
             user_id=identity.principal.platform_user_id,
-            agent_id=scope.agent_id,
-            entry_id=scope.entry_id,
+            agent_ids=tuple(agent.agent_id for agent in identity.agents),
             page=page,
             page_size=page_size,
             through_seq=through_seq,
-            # 跨 Web 入口共享历史：不按入口切分（设计 §API-05 / RULE-08），企微来源仍隔离。
-            entry_agnostic=True,
-            channel_types=self._web_surface_channels,
         )
         return _project(WebchatMessagePage, data)
 

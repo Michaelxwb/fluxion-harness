@@ -49,6 +49,9 @@ from muad_console_platform.infrastructure.models.control import (
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from scripts.probe_runtime_pg import PgCounters, PgEdge, PgWindow
+from tests.acceptance.capacity.delivery_harness import bind_probe_credential
+from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.capacity.stack import (
     UNITS,
     CapacityStack,
@@ -57,6 +60,7 @@ from tests.acceptance.capacity.stack import (
     read_process_environ,
     run_async,
 )
+from tests.capacity import report as capacity_report
 from tests.capacity.driver import (
     ChatCredential,
     LoadDriver,
@@ -155,6 +159,8 @@ _HARDWARE: Mapping[str, HardwareSpec] = {
 }
 _RESOURCES = ResourceEvidence(
     hardware=_HARDWARE,
+    slots_per_process={"agent-runtime": 8, "agent-worker": 4},
+    nginx_replicas=0,
     process_counts={unit: 1 for unit in UNITS},
     replica_counts={"console-platform": 1, "agent-runtime": 2, "agent-worker": 2, "im-gateway": 1},
     max_replica_counts={"console-platform": 1, "agent-runtime": 4, "agent-worker": 8, "im-gateway": 1},
@@ -192,6 +198,20 @@ _DEPLOYMENT = DeploymentFacts(
 #: 手工输入夹具的锁定 hash（纯分支用；真实 hash 由真实 profile + 真实清单算出）。
 _FIXTURE_PROFILE_HASH = "0" * 64
 _FIXTURE_FILE_DIGEST = "1" * 64
+
+
+def _fixture_window() -> PgWindow:
+    counts = PgCounters(
+        xact_commit=1, xact_rollback=0, blks_hit=12, blks_read=3, temp_bytes=0,
+        tup_returned=0, tup_fetched=0, tup_inserted=0, tup_updated=0, tup_deleted=0,
+        deadlocks=0, wal_instance_bytes=1024,
+    )
+    before = PgEdge(42, 100, None, 0.0, 1.2, 1.3, counts, None)
+    after = PgEdge(
+        42, 100, None, 64.0, 65.2, 65.3,
+        replace(counts, blks_hit=21, blks_read=4, wal_instance_bytes=1049600), None,
+    )
+    return PgWindow(before, 2.0, 63.0, after)
 
 
 def _evidence(
@@ -262,7 +282,7 @@ def _evidence(
             connections_peak=connections_peak,
             connections_active_peak=3,
             locks_waiting_peak=0,
-            wal_growth_bytes=1048576,
+            window=_fixture_window(),
             database_bytes=10485760,
         ),
         model=ModelBoundary(
@@ -312,6 +332,42 @@ def test_b317_evidence_bundle_round_trips_and_rejects_missing_or_illegal_facts()
         parse_evidence(secret)
     with pytest.raises(EvidenceError):
         parse_evidence([])
+
+
+def test_b317_pg_window_recomputes_deltas_and_rejects_tampering() -> None:
+    payload = evidence_payload(_evidence())
+    postgres = payload["postgres"]
+    assert isinstance(postgres, dict)
+    assert postgres["wal_scope"] == "instance" and postgres["wal_growth_bytes"] == 1048576
+    assert postgres["logical_blocks"] == 10
+    assert postgres["delta"]["server_exec_ms"] is None
+    assert "客户端耗时" in postgres["statement_source"]
+    for key, value in (("logical_blocks", 1), ("wal_scope", "database"), ("statement_source", "server")):
+        with pytest.raises(EvidenceError):
+            parse_evidence({**payload, "postgres": {**postgres, key: value}})
+    postgres["window"]["after"]["target_oid"] += 1
+    with pytest.raises(EvidenceError, match="PG"):
+        parse_evidence(payload)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.01])
+def test_report_refuses_bad_tail_even_when_below_the_displayed_percentile(value: float) -> None:
+    sample = _evidence(admission_samples=(10.0,) * 100 + (value,))
+    with pytest.raises(EvidenceError, match="admission_ms"):
+        build_report(sample, pg_maintenance_reserve=PG_MAINTENANCE_RESERVE)
+
+
+def test_report_refuses_a_shortened_or_missing_window() -> None:
+    evidence = _evidence()
+    execution = replace(evidence.execution, wall_seconds=evidence.execution.wall_seconds - 0.01)
+    with pytest.raises(EvidenceError, match="墙钟"):
+        build_report(replace(evidence, execution=execution), pg_maintenance_reserve=PG_MAINTENANCE_RESERVE)
+    payload = evidence_payload(evidence)
+    execution_data = payload["execution"]
+    assert isinstance(execution_data, dict)
+    del execution_data["wall_seconds"]
+    with pytest.raises(EvidenceError, match="wall_seconds"):
+        parse_evidence(payload)
 
 
 def test_b317_report_numbers_come_only_from_recorded_samples_and_failure_counts() -> None:
@@ -641,8 +697,9 @@ def report_harness(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ReportH
         service_env=SERVICE_ENV,
     )
     seeded = _seed_console(datastore.database_url, stack.tenant_id)
+    prepare_model_control(stack.tenant_id, redis_url=datastore.redis_url)
     stack.start()
-    _bind_probe_credential(datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1")
+    bind_probe_credential(datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1")
     try:
         sessions = _exchange_sessions(stack.proxy.url, seeded)
         _set_probe_behavior(stack.model_probe.url)
@@ -718,7 +775,8 @@ def _seed_console(database_url: str, tenant_id: str) -> SeededTenant:
                     name="Capacity Report Agent",
                     instructions="You are a capacity report agent.",
                     model_id=model.id,
-                    runtime_config={"max_model_retries": 1},
+                    # 限额测试只统计交互调用，后台记忆提炼另有共享额度场景。
+                    runtime_config={"max_model_retries": 1, "memory_write": False},
                 )
                 session.add(agent)
                 await session.flush()
@@ -775,24 +833,6 @@ def _seed_console(database_url: str, tenant_id: str) -> SeededTenant:
         user_ids=ids["user_ids"],
         tokens=tokens,
     )
-
-
-def _bind_probe_credential(database_url: str, credential_id: uuid.UUID, probe_url: str) -> None:
-    """把凭据连接地址回填为**本栈真实模型探针**（真实 HTTP 服务，不是替身）。"""
-
-    async def bind() -> None:
-        engine = create_async_engine(database_url)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with factory() as session:
-                credential = await session.get(ModelCredential, credential_id)
-                assert credential is not None, "凭据行必须已存在"
-                credential.base_url = probe_url
-                await session.commit()
-        finally:
-            await engine.dispose()
-
-    run_async(bind)
 
 
 def _exchange_sessions(proxy_url: str, seeded: SeededTenant) -> tuple[ChatCredential, ...]:
@@ -902,6 +942,43 @@ def _credential_max_inflight(database_url: str, credential_id: uuid.UUID) -> int
     )
     assert value is not None, "凭据行必须存在（模型容量边界来自真实 PG 行）"
     return int(value)
+
+
+def test_b317_real_load_encloses_business_window_and_excludes_probes(report_harness: ReportHarness) -> None:
+    evidence, load = report_harness.evidence, report_harness.load
+    window = evidence.postgres.window
+    assert window.before.observed_at <= load.started_at < load.finished_at <= window.after.flush_started_at
+    assert window.before.target_oid == window.after.target_oid
+    assert window.delta().counters.logical_blocks > 0
+    assert window.delta().counters.wal_instance_bytes == load.wal_growth_bytes > 0
+    assert all(probe.started_at >= window.after.observed_at for probe in load.control_probes)
+    assert load.boundary is not None and load.boundary.started_at >= window.after.observed_at
+    assert evidence.postgres.connections_peak == load.max_connections_total
+    assert evidence.model.observed_calls == LOAD_USERS
+    assert all(turn.failure is None for turn in load.turns)
+    assert any(sample.running_runs > 0 for sample in load.samples)
+    assert evidence.postgres.locks_waiting_peak >= max(sample.locks_waiting for sample in load.samples)
+
+
+def test_report_refuses_to_drop_the_tail_of_a_measured_run(report_harness: ReportHarness) -> None:
+    load = report_harness.load
+    first, *middle, last = load.turns
+    assert last.failure is None and last.stream_ms is not None
+    measurements = {v.metric: v.samples_ms for v in report_harness.evidence.latencies}
+    assert measurements["stream_ms"] == tuple(t.stream_ms for t in load.turns if t.stream_ms is not None)
+    with pytest.raises(EvidenceError, match="计划"):
+        capacity_report._latency_evidence(replace(load, turns=load.turns[:-1]))
+    for invalid in (
+        first,
+        replace(last, user_index=load.effective_users),
+        replace(last, turn_index=load.effective_turns),
+        replace(last, backpressure=True),
+        replace(last, stream_ms=None),
+        replace(last, stream_ms=(load.wall_seconds() + 1) * 1000),
+        replace(last, started_at=-1),
+    ):
+        with pytest.raises(EvidenceError):
+            capacity_report._latency_evidence(replace(load, turns=(first, *middle, invalid)))
 
 
 def test_b317_real_bounded_load_yields_evidence_backed_report(report_harness: ReportHarness) -> None:

@@ -28,7 +28,7 @@ import asyncio
 import json
 import socket
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -48,6 +48,7 @@ from muad_agent_runtime.application.async_tools.continuation_pump import Continu
 from muad_agent_runtime.application.async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLifecycle,
+    LaunchCandidate,
     claim_continuation,
     renew_execution,
     try_wait,
@@ -60,7 +61,11 @@ from muad_agent_runtime.application.async_tools.operations import (
     add_cancel_command,
     reserve_operation,
 )
-from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.async_tools.supervisor import (
+    ClaimedExecution,
+    ExecutionSupervisor,
+    reclaim_stale_executions,
+)
 from muad_agent_runtime.application.checkpoint import release_lease_and_wait
 from muad_agent_runtime.application.context_settings import resolve_pool_execution_policy
 from muad_agent_runtime.application.continuation_execution import continuation_executor
@@ -74,6 +79,7 @@ from muad_agent_runtime.application.ports import (
     NullPlatformSettingsClient,
     PlatformSettingsSnapshot,
 )
+from muad_agent_runtime.application.run_resume import transition_human_resume
 from muad_agent_runtime.application.run_service import (
     RunService,
     reap_abandoned_runs,
@@ -110,6 +116,8 @@ from muad_contracts import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_runtime.conftest import FakeResolveClient
+from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+from tests.async_tool_slots import occupy_slot
 from tests.async_tool_submissions import EMPTY_STDIN_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
@@ -376,7 +384,7 @@ class _CountingClaim:
 
     async def __call__(
         self, excluded: frozenset[uuid.UUID]
-    ) -> tuple[uuid.UUID, Callable[[], Awaitable[object]]] | None:
+    ) -> ClaimedExecution | None:
         self.calls.append(excluded)
         run = await claim_continuation(
             self.factory, instance_id=self.instance, lease_sec=self.lease_sec, exclude_runs=excluded
@@ -384,7 +392,7 @@ class _CountingClaim:
         if run is None:
             return None
         self.segments.register(run.id)
-        return run.id, partial(self.segments, run)
+        return ClaimedExecution(run.id, run.execution_epoch, partial(self.segments, run))
 
 
 class _WaitBoundaryExecution:
@@ -637,7 +645,7 @@ async def test_full_launch_wakes_idle_pump_for_next_free_slot(
     try:
         # 空扫已结束。先占满槽，再提交新 Run，不能靠轮询或一次无关的唤醒补位。
         await asyncio.wait_for(sleeping.wait(), timeout=5)
-        assert await supervisor.submit(uuid.uuid4(), release.wait)
+        assert await occupy_slot(supervisor, uuid.uuid4(), release.wait)
         async with isolated_runtime() as session:
             service = RunService(
                 session, FakeResolveClient(response=_resolve_response(agent_id)), INSTANCE,
@@ -733,7 +741,6 @@ async def test_b232_stuck_slot_is_reclaimed_after_ownership_is_lost(
     supervisor = ExecutionSupervisor(max_concurrency=1)
     segments = _BlockedSegments()
     claim = _CountingClaim(factory, INSTANCE, segments)
-    from muad_agent_runtime.application.async_tools.supervisor import reclaim_stale_executions
 
     try:
         assert await supervisor.claim_and_submit(claim) is True
@@ -783,7 +790,7 @@ async def test_b232_lifespan_injects_slot_budget_and_runs_slot_supervision(
         slot_task = main.app.state.execution_slot_task
         assert not slot_task.done()
         # 独立监督循环按 PG 归属事实回收：没有对应 Run 行的片段不属于本实例
-        assert await supervisor.submit(uuid.uuid4(), gate.wait) is True
+        assert await occupy_slot(supervisor, uuid.uuid4(), gate.wait) is True
         assert supervisor.execution_count == 1
         await _wait_until(lambda: supervisor.execution_count == 0)
     assert slot_task.done()
@@ -805,9 +812,9 @@ async def test_b232_supervisor_never_double_books_a_run_slot() -> None:
     gate = asyncio.Event()
     run_id = uuid.uuid4()
     try:
-        assert await supervisor.submit(run_id, gate.wait) is True
-        assert await supervisor.submit(run_id, gate.wait) is False, "同一 Run 不重复占槽"
-        assert await supervisor.submit(uuid.uuid4(), gate.wait) is False, "无空闲槽不接收"
+        assert await occupy_slot(supervisor, run_id, gate.wait) is True
+        assert await occupy_slot(supervisor, run_id, gate.wait) is False, "同一 Run 不重复占槽"
+        assert await occupy_slot(supervisor, uuid.uuid4(), gate.wait) is False, "无空闲槽不接收"
         assert supervisor.execution_count == 1 and supervisor.free_slots == 0
     finally:
         gate.set()
@@ -832,7 +839,7 @@ async def test_pressure_only_wakes_one_slot_per_distinct_queued_run(demand: int)
 
     try:
         for run_id in active:
-            assert await supervisor.submit(run_id, partial(segment, run_id))
+            assert await occupy_slot(supervisor, run_id, partial(segment, run_id))
         if demand == 1:
             # 后来才遇到排队，已进入内联等待的 Skill 也能及时响应。
             await _wait_until(lambda: len(supervisor._waiters) == len(active))
@@ -845,9 +852,10 @@ async def test_pressure_only_wakes_one_slot_per_distinct_queued_run(demand: int)
         assert supervisor.free_slots == 0 and not work.done()
         # 片段真正结束后才释放槽，后提交的候选可以先领取。
         for run_id, candidate in zip(yielded, reversed(queued), strict=True):
-            assert supervisor.reclaim(run_id)
+            slot = next(slot for slot in supervisor.active_slots() if slot.run_id == run_id)
+            assert supervisor.reclaim(slot)
             await supervisor.wait_for_slot()
-            assert await supervisor.submit(candidate, asyncio.Event().wait)
+            assert await occupy_slot(supervisor, candidate, asyncio.Event().wait)
         assert not supervisor._queued and not supervisor._yielding
         assert len(yielded) == demand
     finally:
@@ -875,7 +883,7 @@ async def test_pressure_rechecks_completion_and_human_reservation_before_yieldin
 
     try:
         for index, run_id in enumerate(active):
-            assert await supervisor.submit(run_id, partial(segment, index))
+            assert await occupy_slot(supervisor, run_id, partial(segment, index))
         await _wait_until(lambda: len(supervisor._waiters) == len(active))
         supervisor.note_queued(uuid.uuid4(), ttl_sec=10)
         work[0].cancel()
@@ -904,16 +912,16 @@ async def test_in_flight_claim_cannot_trigger_premature_handoff(outcome: str) ->
 
     async def claim(
         _excluded: frozenset[uuid.UUID],
-    ) -> tuple[uuid.UUID, Callable[[], Awaitable[object]]] | None:
+    ) -> ClaimedExecution | None:
         supervisor.note_queued(queued, ttl_sec=10)
         assert queued in supervisor._queued
         assert not supervisor._waiters[active].done()
         if outcome == "failed":
             raise RuntimeError("claim failed")
-        return (queued, asyncio.Event().wait) if outcome == "claimed" else None
+        return ClaimedExecution(queued, 1, asyncio.Event().wait) if outcome == "claimed" else None
 
     try:
-        assert await supervisor.submit(active, segment)
+        assert await occupy_slot(supervisor, active, segment)
         await _wait_until(lambda: active in supervisor._waiters)
         supervisor.note_queued(queued, ttl_sec=10)
         assert not supervisor._queued
@@ -933,7 +941,7 @@ async def test_local_pressure_expires_and_clears_when_ordinary_slot_frees() -> N
     supervisor = ExecutionSupervisor(max_concurrency=1)
     release = asyncio.Event()
     try:
-        assert await supervisor.submit(uuid.uuid4(), release.wait)
+        assert await occupy_slot(supervisor, uuid.uuid4(), release.wait)
         supervisor.note_queued(uuid.uuid4(), ttl_sec=0.01)
         supervisor.note_queued(uuid.uuid4(), ttl_sec=10)
         assert len(supervisor._queued) == supervisor.slot_limit
@@ -958,7 +966,7 @@ async def test_supervisor_propagates_claim_failure_and_releases_pending_slot() -
             await supervisor.claim_and_submit(claim)
         assert raised.value is failure
         assert supervisor.free_slots == 1
-        assert await supervisor.submit(uuid.uuid4(), asyncio.Event().wait)
+        assert await occupy_slot(supervisor, uuid.uuid4(), asyncio.Event().wait)
     finally:
         await supervisor.close()
 
@@ -978,7 +986,7 @@ async def test_supervisor_propagates_cancel_during_claim_and_releases_pending_sl
         with pytest.raises(asyncio.CancelledError):
             await task
         assert supervisor.free_slots == 1
-        assert await supervisor.submit(uuid.uuid4(), asyncio.Event().wait)
+        assert await occupy_slot(supervisor, uuid.uuid4(), asyncio.Event().wait)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -1010,7 +1018,7 @@ async def test_supervisor_counts_pending_claims_without_serializing_their_io() -
         assert await supervisor.claim_and_submit(claim, on_full=full.set) is False
         assert full.is_set()
         full.clear()
-        assert await supervisor.submit(uuid.uuid4(), asyncio.Event().wait) is False
+        assert await occupy_slot(supervisor, uuid.uuid4(), asyncio.Event().wait) is False
         assert calls == 2
         release.set()
         assert await asyncio.gather(*tasks) == [False, False]
@@ -1738,3 +1746,227 @@ async def test_b232_db_outage_releases_local_slots_but_tenant_admission_needs_re
         await _wait_state(factory, fresh, lambda item: item.status == "COMPLETED", timeout=5)
     finally:
         await supervisor.close()
+
+
+async def _resume_after_answer(
+    factory: async_sessionmaker[AsyncSession], run_id: uuid.UUID,
+) -> datetime:
+    async with factory.begin() as session:
+        row = await session.get(RunRecord, run_id)
+        assert row is not None and row.deadline_at is not None
+        deadline = row.deadline_at
+        await transition_human_resume(session, row)
+        assert row.queue_deadline_at == deadline
+        return deadline
+
+
+async def test_delayed_reclaim_and_callback_cannot_touch_new_segment(
+    isolated_runtime: async_sessionmaker[AsyncSession],
+) -> None:
+    queried, resume = asyncio.Event(), asyncio.Event()
+
+    class PauseAfterQuery(AsyncSession):
+        async def close(self) -> None:
+            await super().close()
+            queried.set()
+            await resume.wait()
+
+    factory = isolated_runtime
+    observed = async_sessionmaker(runtime_db.get_engine(), class_=PauseAfterQuery)
+    seed = await _seed_claimable_run(factory)
+    supervisor, segments = ExecutionSupervisor(max_concurrency=1), _BlockedSegments()
+    pump = ContinuationPump(factory, supervisor, segments, instance_id=INSTANCE, lease_sec=60)
+    assert await pump.run_once() == 1
+    old, = supervisor.active_slots()
+    async with factory.begin() as session:
+        await release_lease_and_wait(session, run_id=seed.run_id, conversation_id=seed.conversation_id)
+    delayed = asyncio.create_task(reclaim_stale_executions(observed, supervisor, instance_id=INSTANCE))
+    try:
+        await asyncio.wait_for(queried.wait(), timeout=3)
+        segments.release(seed.run_id)
+        await _wait_until(lambda: supervisor.free_slots == 1)
+        deadline = await _resume_after_answer(factory, seed.run_id)
+        next_pump = ContinuationPump(
+            factory, supervisor, _BlockedSegments(), instance_id=INSTANCE, lease_sec=60,
+        )
+        assert await next_pump.run_once() == 1
+        current, = supervisor.active_slots()
+        assert current.run_id == old.run_id and current.epoch == old.epoch + 1
+        assert current.task is not old.task
+        wake = asyncio.Event()
+        assert supervisor.defer_if_active(current.run_id, wake.set)
+        resume.set()
+        assert await asyncio.wait_for(delayed, timeout=3) == 0
+        supervisor._finished(old)
+        assert supervisor.active_slots() == (current,) and not current.task.cancelling()
+        assert supervisor.free_slots == 0 and not wake.is_set()
+        async with factory() as session:
+            row = await session.get(RunRecord, current.run_id)
+            assert row is not None and row.deadline_at == deadline
+        assert supervisor.reclaim(current)
+        await asyncio.wait_for(wake.wait(), timeout=3)
+    finally:
+        resume.set()
+        await asyncio.gather(delayed)
+        await supervisor.close()
+
+
+async def test_supervision_uses_one_query_and_fences_same_owner_new_epoch(
+    isolated_runtime: async_sessionmaker[AsyncSession],
+) -> None:
+    factory = isolated_runtime
+    seed = await _seed_claimable_run(factory)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    pump = ContinuationPump(factory, supervisor, _BlockedSegments(), instance_id=INSTANCE, lease_sec=60)
+    try:
+        with _capture_sql(runtime_db.get_engine()) as idle:
+            assert await reclaim_stale_executions(factory, supervisor, instance_id=INSTANCE) == 0
+        assert not idle
+        assert await pump.run_once() == 1
+        with _capture_sql(runtime_db.get_engine()) as checks:
+            assert await reclaim_stale_executions(factory, supervisor, instance_id=INSTANCE) == 0
+        assert len(checks) == 1
+        assert all(key in checks[0] for key in (
+            "execution_epoch", "status", "lease_owner", "lease_until", "statement_timestamp()",
+        ))
+        async with factory.begin() as session:
+            await session.execute(sa.update(RunRecord).where(
+                RunRecord.id == seed.run_id, RunRecord.tenant_id == seed.tenant_id,
+            ).values(execution_epoch=RunRecord.execution_epoch + 1))
+        assert await reclaim_stale_executions(factory, supervisor, instance_id=INSTANCE) == 1
+        await _wait_until(lambda: supervisor.free_slots == 1)
+        assert (await _run_state(factory, seed.run_id)).status == "RUNNING"
+    finally:
+        await supervisor.close()
+
+
+class _DelayedQueueWake(RuntimeWakeupHint):
+    """让新直领抢在泵恢复前到达，独立检查是否仍有全局领取机会。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sleeping, self.notified, self.resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wait(self, timeout: float, *, topic: str) -> None:
+        self.sleeping.set()
+        await super().wait(timeout, topic=topic)
+        self.notified.set()
+        await self.resume.wait()
+
+
+async def _launch_input(
+    factory: async_sessionmaker[AsyncSession],
+) -> tuple[RunRecord, LaunchCandidate]:
+    seed = await _seed_claimable_run(factory)
+    async with factory() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        submission = await session.scalar(sa.select(RunSubmission.id).where(
+            RunSubmission.run_id == seed.run_id, RunSubmission.tenant_id == seed.tenant_id,
+        ))
+        assert run is not None and submission is not None
+        return run, LaunchCandidate.of(run, submission)
+
+
+async def _unexpected_stream() -> AsyncIterator[ExecutorEvent]:
+    yield ExecutorEvent(type="message.delta", data={"delta": "unexpected"})
+
+
+async def test_single_slot_gives_backlog_first_claim_under_direct_load(
+    isolated_runtime: async_sessionmaker[AsyncSession],
+) -> None:
+    factory = isolated_runtime
+    supervisor, hint = ExecutionSupervisor(max_concurrency=1), _DelayedQueueWake()
+    segments, release = _BlockedSegments(), asyncio.Event()
+    pump = ContinuationPump(
+        factory, supervisor, segments, instance_id=INSTANCE, lease_sec=60, poll_sec=60, wakeup=hint,
+    )
+    task = asyncio.create_task(pump.run_forever())
+    try:
+        await asyncio.wait_for(hint.sleeping.wait(), timeout=3)
+        assert await occupy_slot(supervisor, uuid.uuid4(), release.wait)
+        cancelled = await _seed_claimable_run(factory)
+        oldest = await _seed_claimable_run(factory)
+        async with factory.begin() as session:
+            await session.execute(sa.update(RunRecord).where(
+                RunRecord.id == cancelled.run_id, RunRecord.tenant_id == cancelled.tenant_id,
+            ).values(cancel_requested=True))
+        arrivals = [await _launch_input(factory) for _ in range(5)]
+        async with factory() as session:
+            service = RunService(
+                session, FakeResolveClient(_resolve_response(oldest.agent_id)), INSTANCE,
+                NullPlatformSettingsClient(), supervisor=supervisor,
+            )
+            with _capture_sql(runtime_db.get_engine()) as direct:
+                for run, candidate in arrivals[:2]:
+                    await service._launch_execution(run, _unexpected_stream(), candidate)
+                await asyncio.wait_for(hint.notified.wait(), timeout=3)
+                release.set()
+                await _wait_until(lambda: supervisor.free_slots == 1)
+                for run, candidate in arrivals[2:]:
+                    await service._launch_execution(run, _unexpected_stream(), candidate)
+        assert not direct and hint.generation("continuation") == 1
+        hint.resume.set()
+        await _wait_until(lambda: segments.occupied() == (oldest.run_id,))
+        assert supervisor.free_slots == 0
+        assert (await _run_state(factory, cancelled.run_id)).execution_epoch == 0
+        segments.release(oldest.run_id)
+        await _wait_until(lambda: len(segments.occupied()) == 2)
+        assert segments.occupied()[1] == arrivals[0][0].id
+    finally:
+        hint.resume.set()
+        await supervisor.close()
+        await asyncio.wait_for(task, timeout=3)
+
+
+async def test_direct_launch_keeps_its_submission_and_material(
+    isolated_runtime: async_sessionmaker[AsyncSession],
+) -> None:
+    run, launch = await _launch_input(isolated_runtime)
+    supervisor, release = ExecutionSupervisor(max_concurrency=1), asyncio.Event()
+    material = object()
+    seen: list[object] = []
+
+    async def stream() -> AsyncIterator[ExecutorEvent]:
+        seen.append(material)
+        await release.wait()
+        yield ExecutorEvent(type="message.delta", data={"delta": "test"})
+
+    try:
+        async with isolated_runtime() as session:
+            service = RunService(
+                session, FakeResolveClient(_resolve_response(run.agent_id)), INSTANCE,
+                NullPlatformSettingsClient(), supervisor=supervisor,
+            )
+            stale = LaunchCandidate.of(run, uuid.uuid4())
+            await service._launch_execution(run, stream(), stale)
+            assert not seen and supervisor.free_slots == 1
+            await service._launch_execution(run, stream(), launch)
+        await _wait_until(lambda: bool(seen))
+        current, = supervisor.active_slots()
+        assert current.run_id == launch.id
+        assert current.epoch == run.execution_epoch == launch.execution_epoch + 1
+        assert seen == [material]
+        assert (await _run_state(isolated_runtime, run.id)).execution_epoch == current.epoch
+    finally:
+        await supervisor.close()
+
+
+async def test_close_prevents_installing_an_inflight_direct_claim() -> None:
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    entered, release, executed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run() -> None:
+        executed.set()
+
+    async def claim(_excluded: frozenset[uuid.UUID]) -> ClaimedExecution:
+        entered.set()
+        await release.wait()
+        return ClaimedExecution(uuid.uuid4(), 1, run)
+
+    launching = asyncio.create_task(supervisor.claim_and_submit(claim, on_full=executed.set))
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    assert supervisor.free_slots == 0 and supervisor.execution_count == 0
+    await supervisor.close()
+    release.set()
+    assert not await asyncio.wait_for(launching, timeout=2)
+    assert supervisor.free_slots == 1 and not executed.is_set()

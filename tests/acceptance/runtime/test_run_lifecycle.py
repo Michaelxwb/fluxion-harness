@@ -25,6 +25,7 @@ from muad_agent_runtime.infrastructure.runtime_snapshot_store import RuntimeSnap
 from muad_contracts import ResolveDefinitionResponse
 
 from tests.acceptance.runtime.conftest import LiveStack, run_db
+from tests.stop_command import stop_request
 
 ENTRY_ID = uuid.uuid4()
 
@@ -231,15 +232,10 @@ def test_s07_waiting_input_auto_resume_continues_seq(
     assert run_db(verify) == ("COMPLETED", "RESOLVED")
 
 
-def test_e02_cancel_requested_waiting_input_writes_events(
-    live_stack: LiveStack, http: httpx.Client
-) -> None:
-    """[E-02] WAITING_INPUT 取消：CAS CANCELLED + interrupt CANCELLED + CANCEL 事件 + run.completed。"""
-    run_id, conv_id = _seed_waiting(live_stack, http)
-
-    response = http.post(
+def _stop_conversation(live_stack: LiveStack, http: httpx.Client, conv_id: uuid.UUID) -> httpx.Response:
+    return http.post(
         f"{live_stack.runtime_url}/v1/runs/cancel-active",
-        json={
+        **stop_request(_headers(live_stack), {
             "agent_id": str(live_stack.agent_id),
             "platform_user_id": str(live_stack.platform_user_id),
             "source": {
@@ -248,9 +244,17 @@ def test_e02_cancel_requested_waiting_input_writes_events(
                 "conversation_id": str(conv_id),
                 "external_thread_id": "ext-acc",
             },
-        },
-        headers=_headers(live_stack),
+        }),
     )
+
+
+def test_e02_cancel_requested_waiting_input_writes_events(
+    live_stack: LiveStack, http: httpx.Client
+) -> None:
+    """[E-02] WAITING_INPUT 取消：CAS CANCELLED + interrupt CANCELLED + CANCEL 事件 + run.completed。"""
+    run_id, conv_id = _seed_waiting(live_stack, http)
+
+    response = _stop_conversation(live_stack, http, conv_id)
     assert response.status_code == 200, response.text
     assert response.json()["data"] == {"run_id": str(run_id), "status": "CANCELLED"}
 
@@ -311,6 +315,30 @@ def test_e03_concurrent_create_run_one_busy(live_stack: LiveStack, http: httpx.C
     assert busy.json()["code"] == "RUN_BUSY"
 
 
+def _assert_running_cancel_persisted(run_id: str) -> None:
+    async def verify(factory: Any) -> tuple[str, bool, list[str]]:
+        async with factory() as session:
+            run = await session.get(RunRecord, uuid.UUID(run_id))
+            assert run is not None
+            rows = (
+                await session.execute(
+                    sa.select(CanonicalEvent)
+                    .where(CanonicalEvent.run_id == uuid.UUID(run_id))
+                    .order_by(CanonicalEvent.seq)
+                )
+            ).scalars().all()
+            return (
+                run.status,
+                run.cancel_requested,
+                [row.event_type for row in rows if row.stream_type is None],
+            )
+
+    status, cancel_requested, business = run_db(verify)
+    assert status == "CANCELLED"
+    assert cancel_requested is True
+    assert "CANCEL" in business
+
+
 def test_e08_cancel_running_run_cooperatively(live_stack: LiveStack, http: httpx.Client) -> None:
     """[E-08] RUNNING 取消：cancel-active 返回 CANCELLING；执行者协作写 CANCEL/终态；Redis hint。"""
     import redis
@@ -336,20 +364,7 @@ def test_e08_cancel_running_run_cooperatively(live_stack: LiveStack, http: httpx
                     # `run.created` 只证明 Run 行已提交，执行 Pod 可能还没领取、迁到 RUNNING；
                     # 此时取消走「未开始执行直接 CAS 终态」路径，不会返回 CANCELLING。
                     _await_running(run_id)
-                    cancelled = http.post(
-                        f"{live_stack.runtime_url}/v1/runs/cancel-active",
-                        json={
-                            "agent_id": str(live_stack.agent_id),
-                            "platform_user_id": str(live_stack.platform_user_id),
-                            "source": {
-                                "entry_id": str(ENTRY_ID),
-                                # 显式会话优先：本用例的会话是刚建的、没有指针行。
-                                "conversation_id": str(conversation_id),
-                                "external_thread_id": "ext-acc",
-                            },
-                        },
-                        headers=_headers(live_stack),
-                    )
+                    cancelled = _stop_conversation(live_stack, http, conversation_id)
                     assert cancelled.status_code == 200
                     assert cancelled.json()["data"]["status"] == "CANCELLING"
     finally:
@@ -358,27 +373,7 @@ def test_e08_cancel_running_run_cooperatively(live_stack: LiveStack, http: httpx
     assert streamed[-1]["type"] == "run.completed"
     assert streamed[-1]["data"]["status"] == "CANCELLED"
 
-    async def verify(factory: Any) -> tuple[str, bool, list[str]]:
-        async with factory() as session:
-            run = await session.get(RunRecord, uuid.UUID(run_id))
-            assert run is not None
-            rows = (
-                await session.execute(
-                    sa.select(CanonicalEvent)
-                    .where(CanonicalEvent.run_id == uuid.UUID(run_id))
-                    .order_by(CanonicalEvent.seq)
-                )
-            ).scalars().all()
-            return (
-                run.status,
-                run.cancel_requested,
-                [row.event_type for row in rows if row.stream_type is None],
-            )
-
-    status, cancel_requested, business = run_db(verify)
-    assert status == "CANCELLED"
-    assert cancel_requested is True
-    assert "CANCEL" in business
+    _assert_running_cancel_persisted(run_id)
 
     from muad_common import SharedSettings
 

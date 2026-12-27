@@ -7,7 +7,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
+from muad_contracts import (
+    DEFAULT_TOOL_RETRY_SAFETY,
+    AssistantToolCallEvent,
+    AssistantTurnEvent,
+    ToolRetrySafety,
+)
 
 if TYPE_CHECKING:
     from ..model.provider import ModelMessage
@@ -34,6 +39,23 @@ class AssistantTurn:
 
     message: ModelMessage
     calls: tuple[ToolCall, ...] = ()
+    call_attempt_id: UUID | None = None
+
+    def as_event(self) -> AssistantTurnEvent:
+        from ..model.provider import text_of
+
+        return AssistantTurnEvent(
+            call_attempt_id=self.call_attempt_id,
+            text=text_of(self.message.content),
+            reasoning_content=self.message.reasoning_content,
+            tool_calls=[
+                AssistantToolCallEvent(
+                    id=call.id, provider_id=call.provider_id, name=call.name,
+                    registry_name=resolved.name, arguments=dict(call.arguments),
+                )
+                for call, resolved in zip(self.message.tool_calls, self.calls, strict=True)
+            ],
+        )
 
 
 @dataclass(frozen=True, slots=True)

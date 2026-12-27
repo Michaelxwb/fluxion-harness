@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from muad_agent_runtime import metrics as runtime_metrics
 from muad_agent_runtime.application.capacity_metrics import (
     publish_capacity_gauges,
     read_capacity_gauges,
@@ -28,7 +29,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
     RunStatus,
 )
-from muad_api import render_metrics
+from muad_api import metrics, render_metrics
 from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
@@ -49,6 +50,23 @@ async def capacity_db(
         yield async_tool_datastore
     finally:
         await runtime_db.dispose_engine()
+
+
+@pytest.mark.unit
+def test_invalid_timings_never_become_zero_samples_or_expose_untrusted_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    for invalid in (-0.12, float("nan"), float("inf")):
+        runtime_metrics.record_latency(runtime_metrics.DB_CONNECTION_HOLD_SECONDS, invalid)
+    runtime_metrics.record_latency("unlisted", -1, {"status": "private"})
+    samples = render_metrics().splitlines()
+    assert 'runtime_invalid_latency_total{stage="db_connection_hold_seconds"} 3' in samples
+    assert 'runtime_invalid_latency_total{stage="unknown"} 1' in samples
+    assert all("unlisted" not in sample and "private" not in sample for sample in samples)
+    assert not any(sample.startswith("db_connection_hold_seconds_") for sample in samples)
+    runtime_metrics.record_latency(runtime_metrics.DB_CONNECTION_HOLD_SECONDS, 0.0)
+    assert "db_connection_hold_seconds_count 1" in render_metrics().splitlines()
 
 
 async def test_runtime_pool_timing_failure_does_not_change_checkout_or_return(

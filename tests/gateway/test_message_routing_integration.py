@@ -29,7 +29,7 @@ from console_channel.conftest import (  # noqa: E402, F401  (fixture reuse)
     channel,
     database_guard,
 )
-from fakes import ConsoleProcess, make_envelope  # noqa: E402
+from fakes import ConsoleProcess, admission_headers, make_envelope  # noqa: E402
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import StreamingResponse  # noqa: E402
 from muad_api.catalog import MessageCatalog  # noqa: E402
@@ -58,11 +58,16 @@ class RuntimeReceiver:
         async def _runs(request: Request) -> StreamingResponse:
             self.requests.append(json.loads((await request.body()).decode("utf-8")))
 
+            from uuid import uuid4
+            run_id = str(uuid4())
+
             async def _stream() -> AsyncIterator[str]:
-                yield 'event: run.created\ndata: {"run_id": "run-1", "resumed": false}\n\n'
+                yield "event: run.created\ndata: " + json.dumps({"run_id": run_id, "resumed": False}) + "\n\n"
                 yield 'event: run.completed\ndata: {"status": "COMPLETED", "final_text": "ok"}\n\n'
 
-            return StreamingResponse(_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                _stream(), media_type="text/event-stream", headers=admission_headers(run_id)
+            )
 
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None

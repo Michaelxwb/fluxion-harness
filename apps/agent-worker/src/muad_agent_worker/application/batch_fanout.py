@@ -29,7 +29,9 @@ from sqlalchemy import false, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import TaskExecution
+from .execution_lease import ExecutionIdentity
 from .platform_settings import resolve_platform_settings
 from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .task_service import INITIAL_PRIORITY
@@ -62,20 +64,8 @@ class BatchFanoutStaleError(Exception):
 
 
 def _require_live_owner(locked: TaskExecution, claimed: TaskExecution, moment: datetime) -> None:
-    """扇出前的所有者校验（2026-10-06 评审 #5）。
-
-    此前只按 id 给父行加锁：对 CANCELLED 的父任务、或租约已过期 / owner 已换人的父任务，
-    照样能建出**可执行**的 Child —— 取消或回收赢了竞态，旧执行仍能提交这个副作用。四格
-    一起看才算证明「这次执行仍持有父任务」，任一条不成立就不许扇出。
-    """
-    if locked.status != str(TaskStatus.RUNNING):
-        raise BatchFanoutStaleError(f"parent task is {locked.status}, not RUNNING")
-    if locked.cancel_requested:
-        raise BatchFanoutStaleError("parent task has a pending cancel request")
-    if locked.lease_owner is None or locked.lease_until is None or locked.lease_until <= moment:
-        raise BatchFanoutStaleError("parent task lease is not held")
-    if claimed.lease_owner is not None and locked.lease_owner != claimed.lease_owner:
-        raise BatchFanoutStaleError("parent task is owned by another worker")
+    if not claimed.lease_owner or not ExecutionIdentity.from_task(claimed).active(locked, moment):
+        raise BatchFanoutStaleError("parent execution authority expired or changed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +165,6 @@ class BatchFanoutService:
         return max(1, min(candidates))
 
     async def fan_out(self, parent: TaskExecution, plan: BatchPlan) -> FanoutSummary:
-        moment = datetime.now(UTC)
         # 任务开始执行的边界：为父任务租户取一次快照，供本次扇出的并发上限使用。
         snapshot = await self._settings_client.fetch_snapshot(tenant_id=parent.tenant_id)
         platform_task = resolve_platform_settings(
@@ -191,6 +180,7 @@ class BatchFanoutService:
                         select(TaskExecution)
                         .where(
                             TaskExecution.id == parent.id,
+                            TaskExecution.tenant_id == parent.tenant_id,
                             TaskExecution.is_deleted.is_(False),
                         )
                         .with_for_update()
@@ -198,6 +188,7 @@ class BatchFanoutService:
                 ).scalar_one_or_none()
                 if locked is None:
                     raise BatchPlanError(f"parent task {parent.id} not found")
+                moment = await database_now(session)
                 _require_live_owner(locked, parent, moment)
                 created = await self._insert_children(session, locked, plan, moment, concurrency)
                 ref = FanoutSummary(
@@ -209,7 +200,7 @@ class BatchFanoutService:
                 )
                 await session.execute(
                     update(TaskExecution)
-                    .where(TaskExecution.id == locked.id)
+                    .where(TaskExecution.id == locked.id, TaskExecution.tenant_id == locked.tenant_id)
                     .values(
                         task_type=TASK_TYPE_BATCH,
                         # 等待载荷按 `wait_kind` 归类（本轮尚未进入等待，fan-in 侧按 `batch` 读）。
@@ -227,26 +218,22 @@ class BatchFanoutService:
         moment: datetime,
         concurrency: int,
     ) -> int:
-        created = 0
-        for index, item in enumerate(plan.items):
-            values = self._child_values(parent, index, item, moment, concurrency)
-            inserted_id = (
-                await session.execute(
-                    pg_insert(TaskExecution)
-                    .values(**values)
-                    .on_conflict_do_nothing(
-                        index_elements=[TaskExecution.parent_id, TaskExecution.item_key],
-                        index_where=sa.and_(
-                            TaskExecution.parent_id.is_not(None),
-                            TaskExecution.is_deleted == false(),
-                        ),
-                    )
-                    .returning(TaskExecution.id)
-                )
-            ).scalar_one_or_none()
-            if inserted_id is not None:
-                created += 1
-        return created
+        rows = [
+            self._child_values(parent, index, item, moment, concurrency)
+            for index, item in enumerate(plan.items)
+        ]
+        inserted = await session.scalars(
+            pg_insert(TaskExecution)
+            .on_conflict_do_nothing(
+                index_elements=[TaskExecution.parent_id, TaskExecution.item_key],
+                index_where=sa.and_(
+                    TaskExecution.parent_id.is_not(None), TaskExecution.is_deleted == false(),
+                ),
+            )
+            .returning(TaskExecution.id),
+            rows,
+        )
+        return len(inserted.all())
 
     def _child_values(
         self,

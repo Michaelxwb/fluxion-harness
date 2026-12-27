@@ -31,7 +31,6 @@ from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole, ModelT
 from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
 from muad_agent_core.tools import ToolResult
 from muad_agent_worker.application.agentic.checkpoints import (
-    ExecutionIdentity,
     TaskCheckpointStore,
     checkpoint_from_state,
 )
@@ -39,6 +38,7 @@ from muad_agent_worker.application.agentic.run import AgenticDependencies
 from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import ASYNC_SUBMITTED_PROMPT
 from muad_agent_worker.application.agentic.tools import build_registry
+from muad_agent_worker.application.execution_lease import ExecutionIdentity
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.console_credentials import (
     ResolvedCredentials,
@@ -76,6 +76,7 @@ from muad_contracts import (
     TaskArtifactWriteResponse,
     TaskCapacityGrant,
     TaskCapacityRelease,
+    TaskCapacitySelection,
     TaskStatus,
     TaskToolOperationList,
     TaskToolOperationOwner,
@@ -317,8 +318,9 @@ class RecordingCapacity:
 
     async def reserve(self, *, tenant_id: str, actor_user_id: uuid.UUID, request: Any) -> Any:
         self.reserves.append(request)
-        return TaskCapacityGrant(
-            reservation_id=uuid.uuid4(), epoch=1, lease_until=datetime.now(UTC) + timedelta(seconds=60)
+        return TaskCapacitySelection(
+            member_index=0, reservation_id=uuid.uuid4(), epoch=1,
+            lease_until=datetime.now(UTC) + timedelta(seconds=60)
         )
 
     async def renew(
@@ -981,7 +983,7 @@ def _deps_for(tenant: TenantContext, harness: WorkerAdapterHarness) -> AgenticDe
 async def test_model_call_uses_frozen_pool_credentials_and_capacity(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
-    """冻结成员 → API-09 解析（不冻密钥）→ BACKGROUND 预占 → 结算。"""
+    """冻结成员 → BACKGROUND 预占 → API-09 只解析获配成员 → 结算。"""
     observation = await worker_adapter.run(RoundPlan((text_reply("完成"),)))
     assert observation.status is AgentRunStatus.COMPLETED
     resolve = worker_adapter.credentials.calls[0]

@@ -223,7 +223,7 @@ async def test_run_terminal_refresh_is_one_batched_query_for_all_watched_runs(
             try:
                 for run_id in (first, second, third):
                     stop_result = await service._tail_stop(
-                        TailBatch(rows=(), through_seq=0, caught_up=True),
+                        0,
                         run_id,
                         tenant.tenant_id,
                     )
@@ -533,7 +533,7 @@ async def test_terminal_status_refresh_wakes_subscribers_and_synthesizes_stop(
         service, session = _service(hub)
         try:
             stop_result = await service._tail_stop(
-                TailBatch(rows=(), through_seq=0, caught_up=True),
+                0,
                 run_id,
                 tenant.tenant_id,
             )
@@ -645,7 +645,7 @@ async def test_cold_run_state_cache_100_subscribers_share_one_query(
             results = await asyncio.gather(
                 *(
                     service._tail_stop(
-                        TailBatch(rows=(), through_seq=0, caught_up=True),
+                        0,
                         run_id,
                         tenant.tenant_id,
                     )
@@ -1158,3 +1158,161 @@ async def test_local_commit_during_initial_read_preserves_snapshot_then_reads_de
         (row,) = (await anext(stream)).rows
         assert row.seq == 1 and row.payload_json == data
         assert hub.stats().upstream_rounds == 2 and not hub.stats().fallback_polls
+
+
+async def _seed_tail_history(tenant: TenantContext, count: int) -> tuple[uuid.UUID, uuid.UUID]:
+    cid, rid = await _seed_run(tenant)
+    entry = EventAppend(
+        tenant.tenant_id, cid, rid, "ASSISTANT_DELTA", {"delta": "x"}, stream_type="message.delta",
+    )
+    async with get_session_factory().begin() as session:
+        seqs = await EventWriter(session).append_many([entry] * count)
+        assert seqs == tuple(range(1, count + 1))
+        await session.flush()
+        async with aclosing(EventTailHub()) as reader:
+            assert await reader.watermark(tenant_id=tenant.tenant_id, conversation_id=cid) == 0
+    return cid, rid
+
+
+@pytest.mark.parametrize("size", [200, 2_000, 10_000])
+async def test_one_missing_row_keeps_scope_bounds_and_page_cost_constant(
+    tenant: TenantContext, size: int,
+) -> None:
+    cid, rid = await _seed_tail_history(tenant, size)
+    hub = EventTailHub(fallback_poll_sec=30)
+    service, session = _service(hub)
+    async with asyncio.timeout(5), aclosing(hub), aclosing(session):
+        hits, stop = _capture_sql("SELECT")
+        try:
+            start = await service.tail_run_events(rid, tenant.tenant_id, after_seq=size - 1)
+            assert start.conversation_id == cid
+            assert len(hits) == 1 and "run_record" in hits[0] and "payload_json" not in hits[0]
+            async with aclosing(start.events) as stream:
+                assert (await anext(stream)).seq == size
+                assert len(hits) == 2 and "payload_json" in hits[1]
+                assert hub.stats().pages_read == 1
+            assert hub.stats().active_channels == 0
+        finally:
+            stop()
+
+
+async def test_distant_cursors_do_not_block_or_skip_history(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, _ = await _seed_tail_history(tenant, 10_000)
+    for order in ("together", "low_first", "high_first"):
+        hub = EventTailHub(fallback_poll_sec=30)
+        async with (
+            asyncio.timeout(15), aclosing(hub),
+            aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as low,
+            aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=9_999)) as high,
+        ):
+            reads, stop = _capture_sql("FROM runtime.canonical_event")
+            try:
+                if order == "together":
+                    left, right = await asyncio.gather(anext(low), anext(high))
+                elif order == "low_first":
+                    left, right = await anext(low), await anext(high)
+                    assert hub._channels[tid, cid].read_seq == 200
+                else:
+                    right, left = await anext(high), await anext(low)
+                assert len(reads) == (1 if order == "together" else 2)
+            finally:
+                stop()
+            assert [row.seq for row in right.rows] == [10_000] and right.caught_up
+            assert hub.stats().pages_read == 2
+            seen = [row.seq for row in left.rows]
+            while not left.caught_up:
+                left = await anext(low)
+                seen.extend(row.seq for row in left.rows)
+            assert seen == list(range(1, 10_001))
+            assert hub.stats().pages_read == 51 and not hub.stats().fallback_polls
+
+
+async def test_ahead_cursor_cannot_advance_other_subscribers(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, _ = await _seed_tail_history(tenant, 6)
+    hub = EventTailHub(fallback_poll_sec=30, page_size=2, window_rows=2)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=1 << 63)) as invalid,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=5)) as high,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as low,
+    ):
+        async def assert_rejected() -> None:
+            with pytest.raises(AppError) as error:
+                await anext(invalid)
+            assert error.value.code == ErrorCode.CURSOR_AHEAD
+            assert error.value.data == {"after_seq": 1 << 63, "through_seq": 6}
+
+        _, latest, earliest = await asyncio.gather(assert_rejected(), anext(high), anext(low))
+        assert [r.seq for r in latest.rows] == [6]
+        assert [r.seq for r in earliest.rows] == [1, 2]
+        channel = hub._channels[tid, cid]
+        assert (channel.floor_seq, channel.read_seq, channel.through_seq) == (5, 6, 6)
+
+
+@pytest.mark.parametrize("fast_first", [True, False])
+async def test_backfill_is_shared_and_survives_one_disconnect(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch, fast_first: bool,
+) -> None:
+    tid = tenant.tenant_id
+    cid, _ = await _seed_tail_history(tenant, 8)
+    hub = EventTailHub(fallback_poll_sec=30, page_size=2)
+    head, missing = (6, 0) if fast_first else (0, 6)
+    original = hub._page_in
+    started, release = asyncio.Event(), asyncio.Event()
+    positions: list[int] = []
+
+    async def pause_read(
+        session: AsyncSession, channel: _Channel, *, after_seq: int, through_seq: int | None = None,
+    ) -> list[CanonicalEventView]:
+        positions.append(after_seq)
+        rows = await original(session, channel, after_seq=after_seq, through_seq=through_seq)
+        started.set()
+        await release.wait()
+        return rows
+
+    monkeypatch.setattr(hub, "_page_in", pause_read)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=head)) as shared,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=missing)) as cancelled,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=missing)) as remaining,
+        asyncio.TaskGroup() as tasks,
+    ):
+        await anext(shared)
+        peer = tasks.create_task(anext(cancelled))
+        await started.wait()
+        reader = tasks.create_task(anext(remaining))
+        await asyncio.sleep(0)
+        peer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await peer
+        release.set()
+        assert [r.seq for r in (await reader).rows] == [missing + 1, missing + 2]
+        assert positions == [missing] and not hub._channels[tid, cid].backfills
+        assert hub._channels[tid, cid].read_seq == head + 2
+
+
+async def test_two_empty_ranges_in_one_snapshot_do_not_requery_on_open(tenant: TenantContext) -> None:
+    tid = tenant.tenant_id
+    cid, _ = await _seed_run(tenant)
+    async with get_session_factory().begin() as session:
+        await session.execute(sa.update(Conversation).where(Conversation.id == cid).values(last_seq=8))
+    hub = EventTailHub(fallback_poll_sec=30, page_size=2)
+    async with (
+        asyncio.timeout(5), aclosing(hub),
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as low,
+        aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=6)) as high,
+    ):
+        hits, stop = _capture_sql("FROM runtime.canonical_event")
+        try:
+            initial = await asyncio.gather(anext(low), anext(high))
+            assert initial == [TailBatch((), 8, False)] * 2
+            assert len(hits) == 1
+            await hub._poll_channels()
+            assert await asyncio.gather(anext(low), anext(high)) == initial
+            assert len(hits) == 3
+            assert sorted(s.cursor for s in hub._channels[tid, cid].subscribers) == [0, 6]
+        finally:
+            stop()

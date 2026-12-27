@@ -2,39 +2,36 @@
 
 每次模型调用依次做四件事，缺一不可：
 
-1. **按冻结成员解析当前凭据**（Console API-09，`execution_ref.type=TASK`）：密钥只进调用内存，
-   快照里没有明文；版本前进或成员-凭据错配是显式结论（`MODEL_CREDENTIAL_CHANGED`）。
-2. **以 Task 身份预占 BACKGROUND 容量**（Runtime API-29）：归属是 `task_execution_id`，
-   调用方不声明执行方身份。
+1. **按冻结池预占 BACKGROUND 容量**（Runtime API-29）：归属是 task_execution_id，按当前配置选路。
+2. **仅解析获配成员**（Console API-09）：密钥只进调用内存。拒绝版本漂移或绑定错配。
 3. **发请求并保持租约**：续租失约（`MODEL_CALL_LEASE_LOST`）立即取消本地请求，不把已失约的
    结果当作成功。
 4. **结算**：有收尾信号才算远端确认结束；缺 usage/失败/无结论一律保守保留预占。
 
-容量不可用（`MODEL_CAPACITY_UNAVAILABLE`）不是终态：转成 `ModelUnavailableError`，交给 Kernel
-的既有重试退避。
+只对已确认没有获配的临时拒绝使用原有重试预算。
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
-from muad_agent_core.agent import RunnerCancelled
+from muad_agent_core.agent import RunnerCancelled, RunnerDeadlineExceeded
 from muad_agent_core.model import (
-    ImagePart,
     ModelProvider,
     ModelRequest,
     ModelResponse,
     ModelUnavailableError,
     OpenAICompatibleProvider,
 )
+from muad_agent_core.model.attempts import rejection_proof
+from muad_agent_core.model.errors import ModelCapacityDeferred, ModelOutcomeUnknown, ProviderRateLimited
 from muad_agent_core.model.model_images import (
     ImageProvider,
     has_images,
@@ -45,14 +42,17 @@ from muad_agent_core.model.model_images import (
 from muad_agent_core.model.reservation import reserve_or_release
 from muad_common import process_settings
 from muad_contracts import (
+    CapacityReason,
+    FrozenMember,
     SnapshotModel,
     TaskCallSettlement,
     TaskCapacityGrant,
     TaskCapacityOwner,
     TaskCapacityReservationRequest,
+    TaskCapacitySelection,
     TaskLeaseRenewal,
 )
-from muad_contracts.model_pool import ModelTokenUsage, RemoteCompletionProof
+from muad_contracts.model_pool import ModelTokenUsage, RemoteCompletionProof, SettlementOutcome
 from muad_logging import get_logger
 from muad_platform_sdk.types import SecretValue
 
@@ -72,12 +72,6 @@ from ...metrics import record_model_images
 logger = get_logger("muad_agent_worker.application.agentic.model")
 
 PROVIDER_NAME = "task-model-pool"
-#: 预占 token 的保守估算：按请求体字节数折半（中文约 1 token/3 字节、ASCII 约 1/4），
-#: 再加上本次允许的最大输出。估少会让并发超发，估多只影响单次让路。
-BYTES_PER_TOKEN_FLOOR = 2
-MIN_RESERVED_TOKENS = 1
-#: 续租失败（无结论）后允许的连续次数：再超就从"没有结论"变成"没有执行权"。
-MAX_UNKNOWN_RENEWALS = 3
 
 
 class ModelPoolError(Exception):
@@ -109,26 +103,18 @@ def _context_summary(context: Mapping[str, Any]) -> str:
     return " ".join(f"{key}={value}" for key, value in sorted(context.items()))
 
 
-@dataclass(frozen=True, slots=True)
-class FrozenMember:
-    deployment_id: UUID
-    credential_id: UUID
-    revision: int
-
-
 def frozen_members(model: SnapshotModel) -> tuple[FrozenMember, ...]:
     """冻结池成员：`deployment_id` 优先，其余按快照顺序（顺序已是不可变的冻结事实）。"""
-    members: list[FrozenMember] = []
-    for entry in model.pool_members:
-        try:
-            member = FrozenMember(
-                deployment_id=UUID(str(entry["deployment_id"])),
-                credential_id=UUID(str(entry["credential_id"])),
-                revision=int(entry["revision"]),
+    try:
+        members = [
+            FrozenMember(
+                deployment_id=entry["deployment_id"], credential_id=entry["credential_id"],
+                revision=entry["revision"], weight=entry.get("weight", 1),
             )
-        except (KeyError, TypeError, ValueError):
-            continue
-        members.append(member)
+            for entry in model.pool_members
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ModelPoolError("CREDENTIAL_MISSING", "invalid frozen member") from exc
     preferred = model.deployment_id
     if preferred is not None:
         members.sort(key=lambda item: item.deployment_id != preferred)
@@ -136,24 +122,7 @@ def frozen_members(model: SnapshotModel) -> tuple[FrozenMember, ...]:
 
 
 def reserved_tokens(request: ModelRequest) -> int:
-    """图片按实际块和文本预占，纯文本沿用请求字节数折半的口径。"""
-    messages = []
-    for message in request.messages:
-        content = message.content
-        if not isinstance(content, str):
-            if any(isinstance(part, ImagePart) for part in content):
-                return input_tokens_for_reservation(request, process_settings) + (request.max_tokens or 0)
-            content = json.dumps(content, ensure_ascii=False, default=str)
-        messages.append(
-            {
-                "role": message.role,
-                "content": content,
-                "tool_calls": [call.name for call in message.tool_calls],
-            }
-        )
-    body = json.dumps(messages, ensure_ascii=False)
-    tokens = len(body.encode("utf-8")) // BYTES_PER_TOKEN_FLOOR
-    return max(MIN_RESERVED_TOKENS, tokens + (request.max_tokens or 0))
+    return max(1, input_tokens_for_reservation(request, process_settings) + (request.max_tokens or 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,68 +203,63 @@ class CapacityModelPool:
     async def provider(self, target: ModelTarget) -> CapacityBoundProvider:
         return CapacityBoundProvider(pool=self, target=target)
 
-    async def _resolve(self, target: ModelTarget) -> ResolvedCredentials:
-        last: CredentialResolutionError | None = None
-        for member in target.members:
-            try:
-                return await self._credentials.resolve(
-                    tenant_id=self._tenant_id,
-                    actor_user_id=self._actor_user_id,
-                    execution_id=self._execution_id,
-                    model_id=target.model_id,
-                    deployment_id=member.deployment_id,
-                    credential_id=member.credential_id,
-                    expected_revision=member.revision,
-                )
-            except CredentialResolutionError as exc:
-                last = exc
-                if exc.code in ("MODEL_CREDENTIAL_CHANGED", "TASK_ACCESS_DENIED", "FORBIDDEN"):
-                    context = {
-                        "deployment_id": str(member.deployment_id),
-                        "credential_id": str(member.credential_id),
-                        "expected_revision": member.revision,
-                        "actual_revision": getattr(exc, "data", {}).get("actual_revision"),
-                    }
-                    context.update(getattr(exc, "data", {}) or {})
-                    error = ModelPoolError(exc.code, str(exc), context=context)
-                    logger.warning(
-                        "agentic_model_credential_resolution_rejected",
-                        extra={
-                            "execution_id": str(self._execution_id),
-                            "code": exc.code,
-                            **error.context,
-                        },
-                    )
-                    raise error from exc
-        raise ModelPoolError(
-            last.code if last is not None else "CREDENTIAL_MISSING",
-            str(last) if last is not None else "no frozen member could be resolved",
-        )
+    async def resolve(self, target: ModelTarget, member: FrozenMember) -> ResolvedCredentials:
+        try:
+            resolved = await self._credentials.resolve(
+                tenant_id=self._tenant_id, actor_user_id=self._actor_user_id,
+                execution_id=self._execution_id, model_id=target.model_id,
+                deployment_id=member.deployment_id, credential_id=member.credential_id,
+                expected_revision=member.revision,
+            )
+        except CredentialResolutionError as exc:
+            context = {
+                "deployment_id": str(member.deployment_id), "credential_id": str(member.credential_id),
+                "expected_revision": member.revision, "actual_revision": exc.data.get("actual_revision"),
+            }
+            error = ModelPoolError(exc.code, str(exc), context=context)
+            logger.warning(
+                "agentic_model_credential_resolution_rejected",
+                extra={"execution_id": str(self._execution_id), "code": exc.code, **error.context},
+            )
+            raise error from exc
+        model = resolved.model
+        if (
+            model.model_id != target.model_id or model.deployment_id != member.deployment_id
+            or model.credential_id != member.credential_id or model.credential_revision != member.revision
+        ):
+            raise ModelPoolError("MODEL_CREDENTIAL_CHANGED", "credential identity mismatch")
+        return resolved
 
-    async def reserve(self, request: ModelRequest, resolved: ResolvedCredentials) -> TaskCapacityGrant:
+    async def reserve(
+        self, request: ModelRequest, target: ModelTarget, tokens: int,
+    ) -> TaskCapacitySelection:
+        if datetime.now(UTC) >= self._deadline_at:
+            raise RunnerDeadlineExceeded("model capacity deadline expired")
         try:
             return await self._capacity.reserve(
                 tenant_id=self._tenant_id,
                 actor_user_id=self._actor_user_id,
                 request=TaskCapacityReservationRequest(
-                    call_attempt_id=uuid4(),
-                    model_id=resolved.model.model_id,
-                    deployment_id=resolved.model.deployment_id,
-                    credential_id=resolved.model.credential_id,
-                    credential_revision=resolved.model.credential_revision,
-                    key_resource_id=resolved.model.key_resource_id,
-                    quota_group_id=resolved.model.quota_group_id,
+                    call_attempt_id=request.attempt.call_attempt_id,
+                    model_id=target.model_id,
+                    members=target.members,
                     owner=TaskCapacityOwner(task_execution_id=self._execution_id),
                     deadline_at=self._deadline_at,
-                    reserved_tokens=reserved_tokens(request),
+                    reserved_tokens=tokens,
                 ),
             )
         except CapacityUnavailable as exc:
-            raise ModelUnavailableError("model capacity unavailable") from exc
+            if exc.reason is None or not exc.reason.denied:
+                raise ModelOutcomeUnknown() from exc
+            if exc.reason == CapacityReason.REQUEST_TOO_LARGE:
+                raise ModelPoolError("MODEL_CAPACITY_UNAVAILABLE", exc.reason.value) from exc
+            raise ModelCapacityDeferred("model capacity unavailable") from exc
         except CapacityLeaseLost as exc:
             raise RunnerCancelled("model capacity lease lost before the call") from exc
         except TaskCapacityError as exc:
-            raise ModelUnavailableError(f"capacity reservation failed: {exc.code or 'unknown'}") from exc
+            if exc.code in ("MODEL_CREDENTIAL_CHANGED", "TASK_ACCESS_DENIED", "CREDENTIAL_MISSING"):
+                raise ModelPoolError(exc.code, "frozen target rejected") from exc
+            raise ModelOutcomeUnknown() from exc
 
     async def renew(self, grant: TaskCapacityGrant) -> TaskCapacityGrant:
         return await self._capacity.renew(
@@ -309,28 +273,33 @@ class CapacityModelPool:
         self,
         grant: TaskCapacityGrant,
         *,
-        outcome: str,
+        outcome: SettlementOutcome,
         usage: ModelTokenUsage | None,
         proof: RemoteCompletionProof | None,
     ) -> None:
-        """结算失败不得掩盖调用结果，但必须留痕。"""
         try:
-            await self._capacity.settle(
+            release = await self._capacity.settle(
                 tenant_id=self._tenant_id,
                 actor_user_id=self._actor_user_id,
                 reservation_id=grant.reservation_id,
                 settlement=TaskCallSettlement(
                     epoch=grant.epoch,
-                    outcome=outcome,  # type: ignore[arg-type]
+                    outcome=outcome,
                     usage=usage,
                     remote_completion=proof,
                 ),
             )
+            if release.reservation_id != grant.reservation_id or (
+                outcome != "UNKNOWN" and release.state != "SETTLED"
+            ):
+                raise ModelOutcomeUnknown()
         except TaskCapacityError as exc:
             logger.warning(
                 "agentic_model_settle_failed",
                 extra={"execution_id": str(self._execution_id), "code": exc.code},
             )
+
+            raise ModelOutcomeUnknown() from exc
 
     def provider_for(self, resolved: ResolvedCredentials, target: ModelTarget) -> ModelProvider:
         return self._provider_factory(
@@ -356,55 +325,67 @@ class CapacityBoundProvider:
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         if not has_images(request):
-            await self._ensure_provider()
             return await self._send(request)
-        with image_call(request.timeout_sec) as images:
-            images.remaining()
-            if self._resolved is None:
-                await images.wait(self._ensure_provider())
-            assert self._resolved is not None
+        with image_call(request.timeout_sec):
             provider = ImageProvider(
-                self._send, self._target.model_name, self._resolved.model.base_url,
+                self._send, self._target.model_name, "",
                 process_settings, record_model_images, lambda code: ModelPoolError(code, code),
             )
             return await provider.complete(request)
 
-    async def _ensure_provider(self) -> None:
-        if self._resolved is None:
-            self._resolved = await self._pool._resolve(self._target)  # noqa: SLF001
-        if self._inner is None:
-            self._inner = self._pool.provider_for(self._resolved, self._target)
+    async def _ensure_provider(self, index: int) -> None:
+        if not 0 <= index < len(self._target.members):
+            raise ModelPoolError("MODEL_CREDENTIAL_CHANGED", "invalid selected member")
+        member = self._target.members[index]
+        if self._resolved is None or self._resolved.model.deployment_id != member.deployment_id:
+            resolved = await self._pool.resolve(self._target, member)
+            self._inner = self._pool.provider_for(resolved, self._target)
+            self._resolved = resolved
 
     async def _release_unsent(self, grant: TaskCapacityGrant) -> None:
         await self._pool.settle(grant, outcome="NOT_SENT", usage=None, proof=None)
 
     async def _send(self, request: ModelRequest) -> ModelResponse:
-        assert self._inner is not None and self._resolved is not None
         images = prepared_images(request)
-        if images is None:
-            grant = await self._pool.reserve(request, self._resolved)
-        else:
+        if images is not None:
             images.remaining()
-            grant = await reserve_or_release(
-                self._pool.reserve(request, self._resolved), self._release_unsent
-            )
+        grant = await reserve_or_release(
+            self._pool.reserve(request, self._target, reserved_tokens(request)), self._release_unsent,
+        )
+        request.attempt.reserved = True
         try:
             if grant.lease_until <= datetime.now(UTC):
                 raise ModelUnavailableError("model capacity lease expired before call")
-            if images is not None:
-                request = replace(request, timeout_sec=images.remaining())
+            if images is None:
+                await self._ensure_provider(grant.member_index)
+            else:
+                await images.wait(self._ensure_provider(grant.member_index))
+                assert self._resolved is not None
+                request = await images.for_endpoint(request, self._resolved.model.base_url)
+            if grant.lease_until <= datetime.now(UTC):
+                raise ModelUnavailableError("model capacity lease expired during preparation")
         except (asyncio.CancelledError, Exception):
             await self._release_unsent(grant)
+            request.attempt.confirm("NOT_SENT")
             raise
-        inner = self._inner
-        call = asyncio.create_task(inner.complete(request))
+        assert self._inner is not None
+        call = asyncio.create_task(self._inner.complete(request))
         try:
-            response, grant = await self._await_with_lease(call, grant)
-        except (asyncio.CancelledError, Exception):
+            response, renewed = await self._await_with_lease(call, grant)
+        except (asyncio.CancelledError, Exception) as exc:
             await _cancel(call)
-            await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
+            proof = rejection_proof(exc)
+            await self._pool.settle(
+                grant, outcome="FAILED" if proof else "UNKNOWN", usage=None, proof=proof,
+            )
+            if proof:
+                limited = isinstance(exc, ProviderRateLimited)
+                request.attempt.confirm("RATE_LIMITED" if limited else "REJECTED")
+            elif not isinstance(exc, (asyncio.CancelledError, RunnerCancelled)):
+                raise ModelOutcomeUnknown() from exc
             raise
-        await self._settle_response(grant, response)
+        await self._settle_response(renewed, response)
+        request.attempt.confirm("SUCCEEDED")
         return response
 
     async def _await_with_lease(
@@ -447,7 +428,7 @@ class CapacityBoundProvider:
     async def _settle_response(self, grant: TaskCapacityGrant, response: ModelResponse) -> None:
         if not response.finish_reason:
             await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
-            return
+            raise ModelOutcomeUnknown()
         usage = (
             ModelTokenUsage(
                 input_tokens=response.input_tokens or 0,
@@ -479,11 +460,9 @@ def _proof_reference(model_name: str, finish_reason: str) -> str:
 
 
 async def _cancel(call: asyncio.Task[Any]) -> None:
-    call.cancel()
-    try:
-        await call
-    except (asyncio.CancelledError, Exception):  # noqa: BLE001 —— 取消后的结果不再有意义
-        pass
+    if not call.done():
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
 
 
 __all__ = [

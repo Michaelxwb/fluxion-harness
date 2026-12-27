@@ -345,7 +345,7 @@ async def test_list_projection_and_missing_revision_pagination(tenant: TenantCon
         )
     sql: list[str] = []
 
-    def capture(_conn, _cursor, statement: str, *_args) -> None:
+    def capture(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
         sql.append(statement)
 
     async with tenant.session_factory() as session:
@@ -354,14 +354,13 @@ async def test_list_projection_and_missing_revision_pagination(tenant: TenantCon
         sa.event.listen(conn, "before_cursor_execute", capture)
         assert await service.list_page(tenant_id=tenant.tenant_id, agent_ids=()) == ([], 0)
         assert not sql
-        for page in (1, 2):
-            rows, total = await service.list_page(tenant_id=tenant.tenant_id, page=page, page_size=2)
-            assert total == 3 and [item.schedule_id for item in rows] == [ids[page]]
-            assert rows[0].last_fire is None and not rows[0].pending_human
-            assert len(sql) == 4
-            projection = sql[1].split("FROM", 1)[0]
-            assert len(projection.split(",")) == 10
-            assert "payload_json" not in projection and "context_json" not in projection
-            sql.clear()
-        assert await service.list_page(tenant_id=tenant.tenant_id, page=3, page_size=2) == ([], 3)
+        rows, total = await service.list_page(tenant_id=tenant.tenant_id, page_size=2)
+        assert total == 2 and [item.schedule_id for item in rows] == ids[1:]
+        assert all(item.last_fire is None and not item.pending_human for item in rows)
         assert len(sql) == 2
+        assert "count(" in sql[0].lower() and "limit" in sql[0].lower()
+        for excluded in ("payload_json", "context_json", "instruction_raw", "scratch_json"):
+            assert excluded not in sql[0]
+        sql.clear()
+        assert await service.list_page(tenant_id=tenant.tenant_id, page=2, page_size=2) == ([], 2)
+        assert len(sql) == 1

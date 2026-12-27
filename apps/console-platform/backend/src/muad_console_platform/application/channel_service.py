@@ -11,7 +11,6 @@ from muad_api import AppError, validate_page
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
     DEFAULT_PAGE_SIZE,
-    BotSnapshotItem,
     BotSnapshotResponse,
     ChannelBindRequest,
     ChannelBindResponse,
@@ -327,26 +326,10 @@ class ChannelService:
         只缩小范围，secret 是否下发必须单独表达（NFR-SEC-01）。
         """
         valid = validate_page(page, page_size)
-        digest, total = await self._bots.enabled_snapshot_digest(
-            tenant_id, channels=channels
+        digest, total, items = await self._bots.enabled_snapshot(
+            tenant_id, channels=channels, include_secret=include_secret,
+            limit=valid.page_size, offset=(valid.page - 1) * valid.page_size,
         )
-        accounts = await self._bots.list_enabled_page(
-            tenant_id,
-            limit=valid.page_size,
-            offset=(valid.page - 1) * valid.page_size,
-            channels=channels,
-        )
-        items = [
-            BotSnapshotItem(
-                bot_account_id=account.id,
-                bot_id=account.bot_id,
-                channel=account.channel,
-                secret=account.secret if include_secret else None,
-                agent_id=account.agent_id,
-                enabled=account.enabled,
-            )
-            for account in accounts
-        ]
         return BotSnapshotResponse(
             revision=f"{HASH_PREFIX}{digest}",
             items=items,

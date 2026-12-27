@@ -8,7 +8,7 @@ service（`services/taskCenterApi.ts`）与真实共享传输（`src/api/client.
 断言覆盖：
 
 - **只读服务端事实**：列表/详情/Fire/Execution 全部经 typed client；构造控制器不发请求，静置后
-  也没有任何轮询；Execution 只在用户点开时读取；分页只发调用方已知的页码（不复制服务端默认）。
+  也没有任何轮询；无可选执行时仅手动打开才读取 Execution；分页只发调用方已知的页码（不复制服务端默认）。
 - **单一范围**：列表与徽标共用同一个 Agent 范围，缺省是全部授权 Agent；徽标失败不阻塞列表。
 - **过期响应**：筛选/切 Schedule 后迟到的旧响应被 epoch 丢弃；刷新失败保留旧内容并显式报错。
 - **事实分离**：Fire `SKIPPED` 显示跳过原因与 misses、`FAILED_ADMISSION` 显示修复动作；
@@ -53,6 +53,7 @@ NODE = shutil.which("node")
 SCHEDULE_A = "11111111-1111-4111-8111-111111111111"
 SCHEDULE_B = "22222222-2222-4222-8222-222222222222"
 EXECUTION_1 = "33333333-3333-4333-8333-333333333333"
+EXECUTION_2 = "33333333-3333-4333-8333-333333333334"
 AGENT_A = "44444444-4444-4444-8444-444444444444"
 FIRE_1 = "55555555-5555-4555-8555-555555555551"
 FIRE_2 = "55555555-5555-4555-8555-555555555552"
@@ -448,7 +449,7 @@ const observations = {};
   list.dispose();
 }
 
-// 8) 详情：先读详情再读第一页 Fire；Execution 只在用户点开时读取。
+// 8) 详情：先读详情再读第一页 Fire；无可选执行时仅手动打开才读取 Execution。
 {
   http.requests = [];
   http.handler = (config) => {
@@ -624,6 +625,116 @@ const observations = {};
   await list.setPageSize(30);
   observations.pageSize = { state: list.snapshot(), params: http.requests[0].params };
   list.dispose();
+}
+
+// 每次用户操作单独计数，区分真实有执行的历史、手动选择及独立的暂时失败。
+const EXECUTION_2 = '__EXECUTION_2__';
+const run = (id) => fire({ execution_id: id, execution_status: 'COMPLETED' });
+const requestTarget = (url) => url.endsWith('/fires') ? 'history' :
+  url.includes('/executions/') ? url.split('/').pop() : 'detail';
+const targets = (start) => http.requests.slice(start).map((r) => requestTarget(r.url));
+const scheduleResponse = (url, items) => {
+  if (url.endsWith('/fires')) return ok(firePage(items));
+  if (url.includes('/executions/')) return ok(executionOf({ execution_id: requestTarget(url) }));
+  return ok(detailOf());
+};
+{
+  const detail = createScheduleDetailController({ port: client });
+  const outcomes = {};
+  const read = async (name, items, failure = null, status = 500, code = 'COMMON_INTERNAL_ERROR') => {
+    http.handler = ({ url }) => requestTarget(url) === failure ?
+      fail(status, code) : scheduleResponse(url, items);
+    const start = http.requests.length;
+    if (name === 'open') await detail.open(SCHEDULE_A);
+    else await detail.refresh();
+    const state = detail.snapshot();
+    outcomes[name] = {
+      calls: targets(start), selected: state.execution.executionId,
+      errors: [state.errorCode, state.fires.errorCode, state.execution.errorCode],
+      rows: state.fires.items.length, phase: state.phase
+    };
+  };
+  const choices = [fire(), run(EXECUTION_1), run(EXECUTION_2)];
+  await read('open', choices);
+  await read('refresh', choices);
+  await detail.openExecution(EXECUTION_2);
+  await read('keep', choices);
+  await read('replace', [fire(), run(EXECUTION_1)]);
+  await read('failedExecution', choices, EXECUTION_1);
+  await detail.openExecution(EXECUTION_2);
+  await read('empty', []);
+  await read('temporaryDetail', [], 'detail');
+  await read('replaceAgain', [run(EXECUTION_1)]);
+  await detail.openExecution(EXECUTION_2);
+  await read('temporaryHistory', [], 'history');
+  detail.closeExecution();
+  await read('noReselect', [], 'history');
+  await read('noTarget', [fire()]);
+  await read('readyAgain', choices);
+  await read('revoked', [], 'history', 404, 'SCHEDULE_NOT_FOUND');
+  await read('restore', choices);
+  await read('forbidden', [], 'detail', 403, 'FORBIDDEN');
+  detail.dispose();
+  observations.refreshOps = outcomes;
+}
+
+{
+  let resets = 0;
+  const detail = createScheduleDetailController({
+    port: client, onExecutionChange: () => { resets++; }
+  });
+  http.handler = ({ url }) => scheduleResponse(url, [run(EXECUTION_1)]);
+  await detail.open(SCHEDULE_A);
+  http.handler = ({ url }) => scheduleResponse(url, [fire(), run(EXECUTION_2)]);
+  const start = http.requests.length;
+  await detail.loadFires(2);
+  await detail.loadFires(2);
+  observations.selectPage = targets(start);
+  detail.closeExecution();
+  observations.downloadResets = resets;
+  detail.dispose();
+}
+
+// 等到明确的请求边界再触发下一次操作，避免用定时器模拟网络顺序。
+async function compete(waitFor, action) {
+  const detail = createScheduleDetailController({ port: client });
+  const items = [run(EXECUTION_1)];
+  http.handler = ({ url }) => scheduleResponse(url, items);
+  await detail.open(SCHEDULE_A);
+  const waiting = deferred(), arrived = deferred();
+  http.handler = ({ url }) => {
+    if (requestTarget(url) !== waitFor) return scheduleResponse(url, items);
+    arrived.resolve();
+    return waiting.promise;
+  };
+  const stale = detail.refresh();
+  await arrived.promise;
+  http.handler = ({ url }) => scheduleResponse(url, []);
+  if (action === 'choose') await detail.openExecution(EXECUTION_2);
+  if (action === 'close') detail.closeExecution();
+  if (action === 'page') await detail.loadFires(2);
+  if (action === 'scope') await detail.open(SCHEDULE_A, AGENT_A);
+  if (action === 'hide') detail.invalidate();
+  if (action === 'dispose') detail.dispose();
+  if (action === 'identity') setChatContextId(null);
+  if (action === 'newer') await detail.refresh();
+  const start = http.requests.length;
+  resolveWith(waiting, waitFor === 'detail' ? detailOf() : firePage(items));
+  await stale;
+  const state = detail.snapshot();
+  const outcome = {
+    lateCalls: targets(start), selected: state.execution.executionId,
+    scope: state.agentId, rows: state.fires.items.length
+  };
+  detail.dispose();
+  setChatContextId('88888888-8888-4888-8888-888888888888');
+  return outcome;
+}
+observations.staleRefresh = {};
+for (const step of ['detail', 'history']) {
+  for (const action of ['choose', 'close', 'page', 'scope', 'dispose', 'identity', 'newer', 'hide']) {
+    observations.staleRefresh[step + '-' + action] = await compete(step, action);
+  }
 }
 
 console.log(JSON.stringify(observations));
@@ -1069,6 +1180,12 @@ SCENARIOS = (
      })},
     {"id": "detail-notfound-zh", "locale": "zh-CN", "kind": "detail",
      "state": {"detail": None, "phase": "ERROR", "errorCode": "SCHEDULE_NOT_FOUND"}},
+    {"id": "detail-empty-execution-failure", "locale": "zh-CN", "kind": "detail",
+     "state": _detail_with(
+         fires={**DETAIL_OVERRIDES["fires"], "items": [], "total": 0},
+         execution={"phase": "ERROR", "executionId": EXECUTION_1,
+                    "detail": None, "errorCode": "COMMON_INTERNAL_ERROR"},
+     )},
     {"id": "detail-fire-error-zh", "locale": "zh-CN", "kind": "detail",
      "state": _detail_with(fires={
          **DETAIL_OVERRIDES["fires"], "items": [], "phase": "ERROR",
@@ -1080,6 +1197,7 @@ PLACEHOLDERS = (
     ("__SCHEDULE_A__", SCHEDULE_A),
     ("__SCHEDULE_B__", SCHEDULE_B),
     ("__EXECUTION_1__", EXECUTION_1),
+    ("__EXECUTION_2__", EXECUTION_2),
     ("__AGENT_A__", AGENT_A),
     ("__FIRE_1__", FIRE_1),
     ("__FIRE_2__", FIRE_2),
@@ -1258,7 +1376,7 @@ def test_detail_reads_fires_but_execution_only_on_demand(
     assert urls[1].endswith(f"/schedules/{SCHEDULE_A}/fires")
     assert opened["fires"] == 1
     assert opened["name"] == "周报提醒"
-    assert opened["beforeExecution"] == 0, "Execution 只在用户点开时读取"
+    assert opened["beforeExecution"] == 0, "无可选执行时仅手动打开才读取 Execution"
     assert opened["afterSettle"] == len(opened["requests"]), "详情不得自己轮询"
     assert len(opened["executionRequests"]) == 1
     assert opened["executionRequests"][0]["url"].endswith(f"/executions/{EXECUTION_1}")
@@ -1309,6 +1427,39 @@ def test_refresh_failure_keeps_detail_and_fires(task_center_logic: dict[str, Any
 
 def test_refresh_reloads_the_open_execution(task_center_logic: dict[str, Any]) -> None:
     assert task_center_logic["refreshExecution"]["executionRequests"] == 2
+
+
+def test_refresh_selects_one_execution_per_operation(task_center_logic: dict[str, Any]) -> None:
+    assert task_center_logic["selectPage"] == ["history", EXECUTION_2, "history"]
+    assert task_center_logic["downloadResets"] == 3
+    ops = task_center_logic["refreshOps"]
+    for key in ("open", "refresh", "replace", "replaceAgain", "failedExecution"):
+        assert ops[key]["calls"] == ["detail", "history", EXECUTION_1]
+    for key in ("keep", "empty", "temporaryHistory"):
+        assert ops[key]["calls"] == ["detail", "history", EXECUTION_2]
+    assert ops["noTarget"]["calls"] == ops["noReselect"]["calls"] == ["detail", "history"]
+    assert ops["temporaryDetail"]["calls"] == ["detail", ops["keep"]["selected"]]
+    assert ops["temporaryHistory"]["rows"] == 1
+    for index, key in enumerate(("temporaryDetail", "temporaryHistory", "failedExecution")):
+        assert ops[key]["errors"][index] == "COMMON_INTERNAL_ERROR"
+    for key, expected in (("revoked", ["detail", "history"]), ("forbidden", ["detail"])):
+        assert ops[key]["calls"] == expected
+        assert ops[key]["selected"] is None and ops[key]["rows"] == 0
+        assert ops[key]["phase"] == "ERROR"
+
+
+def test_refresh_never_continues_an_obsolete_read(task_center_logic: dict[str, Any]) -> None:
+    races = task_center_logic["staleRefresh"]
+    for name, result in races.items():
+        assert result["lateCalls"] == [], name
+    for step in ("detail", "history"):
+        assert races[f"{step}-choose"]["selected"] == EXECUTION_2
+        assert races[f"{step}-scope"]["scope"] == AGENT_A
+        for event in ("close", "scope", "hide"):
+            assert races[f"{step}-{event}"]["selected"] is None
+        for event in ("page", "scope", "hide", "newer"):
+            assert races[f"{step}-{event}"]["rows"] == 0
+    assert "return () => detail.invalidate()" in PAGE_TSX.read_text()
 
 
 def test_list_renders_every_row_fact(task_center_render: dict[str, Any]) -> None:
@@ -1390,6 +1541,17 @@ def test_fire_statuses_stay_separate_facts(task_center_render: dict[str, Any]) -
     assert "本地时间不存在，已跳过" in markup
     assert "2026-03-08 02:30 America/New_York" in markup
     assert "早于 " in markup and "已按保留策略清理" in markup
+
+
+def test_panel_shows_controller_selection_and_retry_without_a_fire(
+    task_center_render: dict[str, Any],
+) -> None:
+    loaded = task_center_render["markup"]["detail-zh"]
+    assert loaded.count('aria-current="true"') == 1
+    assert 'data-status="EXECUTION_CREATED" aria-current="true"' in loaded
+    failed = task_center_render["markup"]["detail-empty-execution-failure"]
+    assert 'data-testid="chat-task-execution-retry"' in failed
+    assert "COMMON_INTERNAL_ERROR" in failed
 
 
 def test_execution_download_failure_is_visible(task_center_render: dict[str, Any]) -> None:

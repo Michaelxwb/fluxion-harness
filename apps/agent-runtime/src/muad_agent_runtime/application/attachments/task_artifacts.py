@@ -109,28 +109,28 @@ def task_owner_predicate(
     *,
     tenant_id: str,
     user_id: uuid.UUID,
-    agent_id: uuid.UUID | None,
+    agent_ids: tuple[uuid.UUID, ...],
     artifact: type[Artifact] = Artifact,
 ) -> sa.ColumnElement[bool]:
     """任务产物的唯一归属谓词：task_id + 精确 user/agent + live task_execution。
 
-    读与列必须复用这一份，避免“列得出、读不到”。`agent_id` 为空时返回恒假，绝不放宽。
+    列表与读取共用。即使同时授权多个助手，产物和执行仍须属于同一个助手。
     """
-    if agent_id is None:
+    if not agent_ids:
         return sa.false()
     live_task = sa.exists(
         sa.select(sa.literal(1)).select_from(_TASK_EXECUTION_TABLE).where(
             _TASK_EXECUTION_TABLE.c.id == artifact.task_id,
             _TASK_EXECUTION_TABLE.c.tenant_id == tenant_id,
             _TASK_EXECUTION_TABLE.c.actor_user_id == user_id,
-            _TASK_EXECUTION_TABLE.c.agent_id == agent_id,
+            _TASK_EXECUTION_TABLE.c.agent_id == artifact.agent_id,
             _TASK_EXECUTION_TABLE.c.is_deleted.is_(False),
         )
     )
     return sa.and_(
         artifact.task_id.is_not(None),
         artifact.user_id == user_id,
-        artifact.agent_id == agent_id,
+        artifact.agent_id.in_(agent_ids),
         live_task,
     )
 
@@ -565,7 +565,7 @@ async def resolve_task_artifact_version(
     version: str,
     checksum: str,
     user_id: uuid.UUID,
-    agent_id: uuid.UUID,
+    agent_ids: tuple[uuid.UUID, ...],
     store: NfsArtifactStore,
 ) -> AttachmentRef:
     """解析**指定**不可变版本；不匹配就显式失败，绝不返回最新版冒充。"""
@@ -574,17 +574,11 @@ async def resolve_task_artifact_version(
             Artifact.id == artifact_id,
             Artifact.tenant_id == tenant_id,
             Artifact.is_deleted.is_(False),
+            Artifact.artifact_type.in_(DOWNLOADABLE_TASK_ARTIFACT_TYPES),
+            task_owner_predicate(tenant_id=tenant_id, user_id=user_id, agent_ids=agent_ids),
         )
     )
-    if (
-        row is None
-        or row.task_id is None
-        or row.artifact_type not in DOWNLOADABLE_TASK_ARTIFACT_TYPES
-    ):
-        record_outcome(TASK_ARTIFACT_DOWNLOAD_METRIC, "REJECTED")
-        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
-    owner = await _load_owner(session, tenant_id=tenant_id, execution_id=row.task_id)
-    if owner.actor_user_id != user_id or owner.agent_id != agent_id:
+    if row is None:
         record_outcome(TASK_ARTIFACT_DOWNLOAD_METRIC, "REJECTED")
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
 

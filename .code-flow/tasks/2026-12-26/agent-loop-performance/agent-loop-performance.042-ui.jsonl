@@ -1,0 +1,62 @@
+{"tag": "original", "operation": "open", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "original", "operation": "refresh", "calls": 4, "execution_reads": 2, "selected": true, "errors": 0}
+{"tag": "original", "operation": "keep", "calls": 4, "execution_reads": 2, "selected": true, "errors": 0}
+{"tag": "original", "operation": "replace", "calls": 4, "execution_reads": 2, "selected": true, "errors": 0}
+{"tag": "original", "operation": "failedExecution", "calls": 4, "execution_reads": 2, "selected": true, "errors": 1}
+{"tag": "original", "operation": "empty", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "original", "operation": "temporaryDetail", "calls": 2, "execution_reads": 1, "selected": true, "errors": 1}
+{"tag": "original", "operation": "replaceAgain", "calls": 4, "execution_reads": 2, "selected": true, "errors": 0}
+{"tag": "original", "operation": "temporaryHistory", "calls": 4, "execution_reads": 2, "selected": true, "errors": 1}
+{"tag": "original", "operation": "noReselect", "calls": 4, "execution_reads": 2, "selected": true, "errors": 1}
+{"tag": "original", "operation": "noTarget", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "original", "operation": "readyAgain", "calls": 4, "execution_reads": 2, "selected": true, "errors": 0}
+{"tag": "original", "operation": "revoked", "calls": 4, "execution_reads": 2, "selected": true, "errors": 1}
+{"tag": "original", "operation": "restore", "calls": 4, "execution_reads": 2, "selected": true, "errors": 0}
+{"tag": "original", "operation": "forbidden", "calls": 2, "execution_reads": 1, "selected": true, "errors": 1}
+{"tag": "original", "operation": "detail-choose", "late_calls": 2}
+{"tag": "original", "operation": "detail-close", "late_calls": 1}
+{"tag": "original", "operation": "detail-page", "late_calls": 2}
+{"tag": "original", "operation": "detail-scope", "late_calls": 2}
+{"tag": "original", "operation": "detail-dispose", "late_calls": 1}
+{"tag": "original", "operation": "detail-identity", "late_calls": 2}
+{"tag": "original", "operation": "detail-newer", "late_calls": 1}
+{"tag": "original", "operation": "detail-hide", "late_calls": 2}
+{"tag": "original", "operation": "history-choose", "late_calls": 2}
+{"tag": "original", "operation": "history-close", "late_calls": 2}
+{"tag": "original", "operation": "history-page", "late_calls": 1}
+{"tag": "original", "operation": "history-scope", "late_calls": 2}
+{"tag": "original", "operation": "history-dispose", "late_calls": 2}
+{"tag": "original", "operation": "history-identity", "late_calls": 2}
+{"tag": "original", "operation": "history-newer", "late_calls": 1}
+{"tag": "original", "operation": "history-hide", "late_calls": 2}
+{"tag": "updated", "operation": "open", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "refresh", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "keep", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "replace", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "failedExecution", "calls": 3, "execution_reads": 1, "selected": true, "errors": 1}
+{"tag": "updated", "operation": "empty", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "temporaryDetail", "calls": 2, "execution_reads": 1, "selected": true, "errors": 1}
+{"tag": "updated", "operation": "replaceAgain", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "temporaryHistory", "calls": 3, "execution_reads": 1, "selected": true, "errors": 1}
+{"tag": "updated", "operation": "noReselect", "calls": 2, "execution_reads": 0, "selected": false, "errors": 1}
+{"tag": "updated", "operation": "noTarget", "calls": 2, "execution_reads": 0, "selected": false, "errors": 0}
+{"tag": "updated", "operation": "readyAgain", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "revoked", "calls": 2, "execution_reads": 0, "selected": false, "errors": 1}
+{"tag": "updated", "operation": "restore", "calls": 3, "execution_reads": 1, "selected": true, "errors": 0}
+{"tag": "updated", "operation": "forbidden", "calls": 1, "execution_reads": 0, "selected": false, "errors": 1}
+{"tag": "updated", "operation": "detail-choose", "late_calls": 0}
+{"tag": "updated", "operation": "detail-close", "late_calls": 0}
+{"tag": "updated", "operation": "detail-page", "late_calls": 0}
+{"tag": "updated", "operation": "detail-scope", "late_calls": 0}
+{"tag": "updated", "operation": "detail-dispose", "late_calls": 0}
+{"tag": "updated", "operation": "detail-identity", "late_calls": 0}
+{"tag": "updated", "operation": "detail-newer", "late_calls": 0}
+{"tag": "updated", "operation": "detail-hide", "late_calls": 0}
+{"tag": "updated", "operation": "history-choose", "late_calls": 0}
+{"tag": "updated", "operation": "history-close", "late_calls": 0}
+{"tag": "updated", "operation": "history-page", "late_calls": 0}
+{"tag": "updated", "operation": "history-scope", "late_calls": 0}
+{"tag": "updated", "operation": "history-dispose", "late_calls": 0}
+{"tag": "updated", "operation": "history-identity", "late_calls": 0}
+{"tag": "updated", "operation": "history-newer", "late_calls": 0}
+{"tag": "updated", "operation": "history-hide", "late_calls": 0}

@@ -65,12 +65,12 @@ async def test_history_budget_counts_new_pages_and_advances_past_filtered_input(
         await session.flush()
         await EventWriter(session).append_many(entries)
 
-    estimate = context_builder._estimate_events_tokens
-    cost = estimate([CanonicalEvent(payload_json=entries[0].payload)])
+    estimate = context_builder._event_tokens
+    cost = estimate(CanonicalEvent(payload_json=entries[0].payload))
     builder = DbBackedContextBuilder(session_factory=get_session_factory)
     with (
         patch.object(context_builder, "READ_PAGE_SIZE", page_size),
-        patch.object(context_builder, "_estimate_events_tokens", wraps=estimate) as counted,
+        patch.object(context_builder, "_event_tokens", wraps=estimate) as counted,
     ):
         loaded = await builder.load_history(
             tenant_id=tenant.tenant_id, conversation_id=conversation_id, user_id=tenant.platform_user_id,
@@ -78,7 +78,7 @@ async def test_history_budget_counts_new_pages_and_advances_past_filtered_input(
         )
     tail = list(range(12, tail_start - 1, -1))
     material = list(range(2, material_end + 1))
-    assert [row.seq for call in counted.call_args_list for row in call.args[0]] == tail + material
+    assert [call.args[0].seq for call in counted.call_args_list] == tail + material
     assert loaded.material_scan_end_seq == material_end
     assert loaded.earlier_records == tail_start - material_end - 1
     assert [message.source_event_seq for message in loaded.messages] == [*material, *reversed(tail)]
@@ -305,8 +305,12 @@ async def test_checkpoint_and_skill_restore_share_one_ordered_read(
     assert context.keys == ("weather",)
     assert context.groups[0][1].content == "required instructions"
     assert not any("FROM runtime.runtime_snapshot" in sql for sql in statements)
-    scans = [sql for sql in statements if "FROM runtime.canonical_event" in sql and "ORDER BY" in sql]
-    assert len(scans) == 1, statements
+    assert len(statements) == 2, statements
+    bounds, replay = statements
+    assert "runtime.run_continuation" in bounds and "ORDER BY runtime.canonical_event.seq DESC" in bounds
+    assert "runtime.canonical_event.payload_json" not in bounds
+    assert "runtime.canonical_event.payload_json" in replay
+    assert replay.rstrip().endswith("ORDER BY runtime.canonical_event.seq")
     with pytest.raises(ValueError, match="requested Run"):
         await builder.load_skill_context(
             tenant_id="another-tenant", conversation_id=run.conversation_id, run_id=run.id, skills=skills,
@@ -364,9 +368,14 @@ async def test_restore_shares_read_connection_only_until_materialization(
             session, FakeResolveClient(response=resolved), "local", NullPlatformSettingsClient(),
             supervisor=ExecutionSupervisor(),
         )
-        with patch.object(
-            materialization, "materialize_local_round", wraps=materialization.materialize_local_round,
-        ) as materialize:
+        with (
+            patch.object(
+                materialization, "materialize_local_round", wraps=materialization.materialize_local_round,
+            ) as materialize,
+            patch.object(
+                service._context_builder, "load_history", wraps=service._context_builder.load_history,
+            ) as history,
+        ):
             def checkin(*_args: object) -> None:
                 returned.append(materialize.await_count)
 
@@ -376,6 +385,7 @@ async def test_restore_shares_read_connection_only_until_materialization(
             finally:
                 sa.event.remove(engine, "checkin", checkin)
             assert materialize.await_count == int(delayed)
+            history.assert_awaited_once()
     assert returned == ([0, 1] if delayed else [0])
     assert restored.checkpoint is not None and restored.checkpoint.consumed_event_seq == 1
     assert restored.active_skills == (("weather", "report") if delayed else ("weather",))

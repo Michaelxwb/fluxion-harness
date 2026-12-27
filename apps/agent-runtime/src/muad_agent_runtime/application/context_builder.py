@@ -11,7 +11,6 @@ from typing import Any
 
 import sqlalchemy as sa
 from muad_agent_core.agent import recovery
-from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE
 from muad_agent_core.context.compactor import Group, split_groups, split_protected_prefix
 from muad_agent_core.context.plan import MessageOrigin
 from muad_agent_core.context.summary import summary_from_payload, summary_message
@@ -38,10 +37,15 @@ HISTORY_EVENT_TYPES = (
     "MEMORY_CONFIRMATION_RESOLVED",
     "HUMAN_INPUT_RESOLVED",
     "TOOL_CALL",
+    "TOOL_CALL_STARTED",
     "ASSISTANT_TURN",
     "TOOL_TASK_ACCEPTED",
     "BACKGROUND_RESULT",
     "TOOL_SUBMISSION_FAILED",
+)
+_EXCHANGE_EVENT_TYPES = tuple(
+    kind for kind in HISTORY_EVENT_TYPES
+    if kind not in ("MEMORY_CONFIRMATION_RESOLVED", "HUMAN_INPUT_RESOLVED")
 )
 
 #: Confirmed terminal facts that may turn an unmatched tool call into an unknown/cancelled fact.
@@ -136,6 +140,38 @@ class SkillRecovery:
     first_family: str | None = None
 
 
+@dataclass(slots=True)
+class _HistoryBudget:
+    """One immutable conversation read. A row may contribute to several budgets."""
+
+    tokens: int
+    _costs: dict[int, int] = field(default_factory=dict)
+
+    def estimate(self, events: Sequence[CanonicalEvent]) -> int:
+        total = 0
+        for event in events:
+            seq = event.seq
+            if seq not in self._costs:
+                self._costs[seq] = _event_tokens(event)
+            total += self._costs[seq]
+        return total
+
+    def fit_exchange(self, events: list[CanonicalEvent]) -> list[CanonicalEvent]:
+        limit = self.tokens // 2
+        if not events or self.estimate(events) <= limit:
+            return events
+        # Keep the goal and the final answer when the full exchange cannot fit.
+        previous_user = events[0] if events[0].event_type == "USER_MESSAGE" else None
+        answer = next(
+            (item for item in reversed(events) if item.event_type == "ASSISTANT_MESSAGE"),
+            None,
+        )
+        fallback = [item for item in (previous_user, answer) if item is not None]
+        if not fallback or self.estimate(fallback[:1]) > limit:
+            return []
+        return fallback if self.estimate(fallback) <= limit else fallback[:1]
+
+
 class DbBackedContextBuilder:
     def __init__(self, *, session_factory: SessionFactoryProvider) -> None:
         self._session_factory = session_factory
@@ -153,7 +189,8 @@ class DbBackedContextBuilder:
             events, loads = skills.events, skills.loads
             if any(
                 event.tenant_id != tenant_id or event.conversation_id != conversation_id
-                or event.run_id != run_id or event.event_type not in ("ASSISTANT_TURN", "TOOL_CALL")
+                or event.run_id != run_id
+                or event.event_type not in ("ASSISTANT_TURN", "TOOL_CALL", "TOOL_CALL_STARTED")
                 for event in events
             ):
                 raise ValueError("Skill recovery events do not belong to the requested Run")
@@ -165,7 +202,7 @@ class DbBackedContextBuilder:
                         CanonicalEvent.tenant_id == tenant_id,
                         CanonicalEvent.conversation_id == conversation_id,
                         CanonicalEvent.run_id == run_id,
-                        CanonicalEvent.event_type.in_(("ASSISTANT_TURN", "TOOL_CALL")),
+                        CanonicalEvent.event_type.in_(("ASSISTANT_TURN", "TOOL_CALL", "TOOL_CALL_STARTED")),
                         CanonicalEvent.is_deleted == sa.false(),
                     )
                     .order_by(CanonicalEvent.seq)
@@ -204,7 +241,7 @@ class DbBackedContextBuilder:
                     "context_summary_restore_failed", extra={"conversation_id": str(conversation_id)},
                 )
             covered = covered_up_to(payload) if summary is not None else 0
-            events, exchange_ids, references, history = await self._read_history_events(
+            events, exchange_ids, paired, history = await self._read_history_events(
                 session, tenant_id, conversation_id, budget_tokens, covered=covered,
                 protected=protected_event_ids(payload), current_message_id=current_message_id,
                 through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
@@ -220,7 +257,7 @@ class DbBackedContextBuilder:
         messages.extend(
             replace(message, origin=MessageOrigin.PREVIOUS_EXCHANGE)
             if message.source_event_id in exchange_ids else message
-            for _, message in _history_entries(events, _paired_tool_results(events, references))
+            for _, message in _history_entries(events, paired)
         )
         return replace(history, messages=tuple(messages))
 
@@ -229,35 +266,40 @@ class DbBackedContextBuilder:
         *, covered: int, protected: Sequence[str], current_message_id: str | None,
         through_seq: int | None, unconsumed_run_id: uuid.UUID | None, consumed_event_seq: int,
         restoring: Collection[uuid.UUID],
-    ) -> tuple[list[CanonicalEvent], set[str], dict[uuid.UUID, dict[str, JsonValue]], LoadedHistory]:
+    ) -> tuple[list[CanonicalEvent], set[str], dict[int, dict[str, ModelMessage]], LoadedHistory]:
+        budget = _HistoryBudget(budget_tokens)
         tail, reached = await self._read_tail(
-            session, tenant_id, conversation_id, budget_tokens, covered=covered,
+            session, tenant_id, conversation_id, budget, covered=covered,
             through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
             consumed_event_seq=consumed_event_seq,
         )
+        complete = reached and covered == 0
+        if complete and not tail and not protected:
+            return [], set(), {}, LoadedHistory()
         material, head_end = await self._read_material(
-            session, tenant_id, conversation_id, budget_tokens, covered=covered,
+            session, tenant_id, conversation_id, budget, covered=covered,
             tail_events=tail, tail_reached_boundary=reached, current_message_id=current_message_id,
             through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
             consumed_event_seq=consumed_event_seq,
         )
         material_end = material[-1].seq if material else 0
-        complete = reached and covered == 0
         pinned = await self._read_protected(
-            session, tenant_id, conversation_id, protected, through_seq=through_seq,
+            session, tenant_id, conversation_id, protected, through_seq=through_seq)
+        previous = _previous_from_tail(
+            tail, current_message_id, complete, consumed_event_seq if unconsumed_run_id else None,
         )
-        # 未消费事件过滤不会排除用户消息。完整历史中不足两条用户消息时没有上一轮。
-        has_previous = not complete or sum(e.event_type == "USER_MESSAGE" for e in tail) >= 2
-        previous = await self._read_previous_exchange(
-            session, tenant_id, conversation_id, current_message_id, through_seq, budget_tokens,
-            covered=covered,
-        ) if has_previous else []
+        if previous is None:
+            previous = await self._read_previous_exchange(
+                session, tenant_id, conversation_id, current_message_id, through_seq, covered=covered,
+            )
+        previous = budget.fit_exchange(previous)
         exchange_ids = {str(event.id) for event in previous}
-        events = await self._attach_terminal_tool_facts(
-            session, tenant_id, conversation_id, _merge_events(material, tail, pinned, previous),
-            through_seq=through_seq,
-        )
+        events = _merge_events(material, tail, pinned, previous)
         references = await self._artifact_references(session, tenant_id, events, restoring)
+        paired = _paired_tool_results(events, references)
+        await self._attach_terminal_tool_facts(
+            session, tenant_id, conversation_id, events, paired, through_seq,
+        )
         earlier = 0 if complete else await self._earlier_records(
             session, tenant_id, conversation_id, gap_start=max(material_end, head_end or 0),
             tail_start=min((event.seq for event in tail), default=None),
@@ -265,48 +307,46 @@ class DbBackedContextBuilder:
             through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
             consumed_event_seq=consumed_event_seq,
         )
-        return events, exchange_ids, references, LoadedHistory(
+        return events, exchange_ids, paired, LoadedHistory(
             covered_seq=covered, material_scan_end_seq=material_end, head_end_seq=head_end,
             earlier_records=earlier,
         )
 
     @staticmethod
     async def _attach_terminal_tool_facts(
-        session: AsyncSession,
-        tenant_id: str,
-        conversation_id: uuid.UUID,
-        events: list[CanonicalEvent],
-        *,
+        session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID,
+        events: Sequence[CanonicalEvent], paired: dict[int, dict[str, ModelMessage]],
         through_seq: int | None,
-    ) -> list[CanonicalEvent]:
-        """Read cancel/interruption facts only when an assistant turn left a tool call unmatched."""
-        paired = _paired_tool_results(events, {})
-        incomplete = [
-            event
-            for event in events
-            if event.event_type == "ASSISTANT_TURN"
-            and any(
-                call.id not in paired.get(event.seq, {})
-                for call in _tool_calls((event.payload_json or {}).get("tool_calls"))
-            )
-        ]
-        if not incomplete:
-            return events
-        minimum_seq = min(event.seq for event in incomplete)
-        statement = _select_events().where(
-            CanonicalEvent.tenant_id == tenant_id,
-            CanonicalEvent.conversation_id == conversation_id,
-            ((CanonicalEvent.is_deleted) == sa.false()),
-            CanonicalEvent.event_type.in_(TERMINAL_TOOL_FACT_EVENT_TYPES),
-            CanonicalEvent.seq > minimum_seq,
-            CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
-        ).order_by(CanonicalEvent.seq)
-        terminal = _events_from_mappings(
-            _event_mappings(await session.execute(statement))
+    ) -> None:
+        """Only unmatched calls need a later cancellation or interruption fact."""
+        missing: dict[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]] = {}
+        for event in events:
+            if event.event_type != "ASSISTANT_TURN":
+                continue
+            results = paired.get(event.seq, {})
+            calls = _tool_calls((event.payload_json or {}).get("tool_calls"))
+            pending = tuple(call for call in calls if call.id not in results)
+            if pending:
+                missing[event.seq] = (event, pending)
+        if not missing:
+            return
+        terminal = [event for event in events if event.event_type in TERMINAL_TOOL_FACT_EVENT_TYPES]
+        # Protected history may already contain terminal facts.
+        first = next(
+            (seq for seq, (turn, _) in missing.items() if _terminal_tool_fact(terminal, turn) is None), None,
         )
-        if not terminal:
-            return events
-        return _merge_events(events, terminal)
+        if first is not None:
+            statement = _select_events().where(
+                CanonicalEvent.tenant_id == tenant_id,
+                CanonicalEvent.conversation_id == conversation_id,
+                CanonicalEvent.is_deleted == sa.false(),
+                CanonicalEvent.event_type.in_(TERMINAL_TOOL_FACT_EVENT_TYPES),
+                CanonicalEvent.seq > first,
+                CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
+            ).order_by(CanonicalEvent.seq)
+            rows = _events_from_mappings(_event_mappings(await session.execute(statement)))
+            terminal = _merge_events(terminal, rows)
+        _fill_interrupted_calls(terminal, missing, paired)
 
     @staticmethod
     async def _read_previous_exchange(
@@ -315,9 +355,8 @@ class DbBackedContextBuilder:
         conversation_id: uuid.UUID,
         current_message_id: str | None,
         through_seq: int | None,
-        budget_tokens: int,
         *,
-        covered: int = 0,
+        covered: int,
     ) -> list[CanonicalEvent]:
         if not current_message_id:
             return []
@@ -336,52 +375,21 @@ class DbBackedContextBuilder:
         previous = select(sa.func.max(event.seq)).where(
             *base_scope, event.event_type == "USER_MESSAGE", event.seq < current,
         ).correlate(None).scalar_subquery()
-        events = _events_from_mappings(
-            _event_mappings(
-                await session.execute(
-                    _select_events()
-                    .where(
-                        *base_scope,
-                        event.seq >= previous,
-                        event.seq < current,
-                        event.seq > covered,
-                        event.event_type.in_(
-                            (
-                                "USER_MESSAGE",
-                                "ASSISTANT_TURN",
-                                "TOOL_CALL",
-                                "ASSISTANT_MESSAGE",
-                                "TOOL_TASK_ACCEPTED",
-                                "BACKGROUND_RESULT",
-                                "TOOL_SUBMISSION_FAILED",
-                            )
-                        ),
-                    )
-                    .order_by(event.seq)
-                )
-            )
-        )
-        if not events:
-            return []
-        if _estimate_events_tokens(events) <= budget_tokens // 2:
-            return events
-        # Keep the goal and the final answer when the full exchange cannot fit.
-        previous_user = events[0] if events[0].event_type == "USER_MESSAGE" else None
-        answer = next(
-            (item for item in reversed(events) if item.event_type == "ASSISTANT_MESSAGE"),
-            None,
-        )
-        fallback = [item for item in (previous_user, answer) if item is not None]
-        if not fallback or _estimate_events_tokens(fallback[:1]) > budget_tokens // 2:
-            return []
-        return fallback if _estimate_events_tokens(fallback) <= budget_tokens // 2 else fallback[:1]
+        statement = _select_events().where(
+            *base_scope,
+            event.seq >= previous,
+            event.seq < current,
+            event.seq > covered,
+            event.event_type.in_(_EXCHANGE_EVENT_TYPES),
+        ).order_by(event.seq)
+        return _events_from_mappings(_event_mappings(await session.execute(statement)))
 
     async def _read_tail(
         self,
         session: AsyncSession,
         tenant_id: str,
         conversation_id: uuid.UUID,
-        budget_tokens: int,
+        budget: _HistoryBudget,
         *,
         covered: int,
         through_seq: int | None,
@@ -407,8 +415,8 @@ class DbBackedContextBuilder:
             if not page:
                 break
             events.extend(page)
-            estimated += _estimate_events_tokens(page)
-            if estimated >= budget_tokens * READ_HEADROOM:
+            estimated += budget.estimate(page)
+            if estimated >= budget.tokens * READ_HEADROOM:
                 reached_boundary = False
                 break
             if len(page) < READ_PAGE_SIZE:
@@ -421,7 +429,7 @@ class DbBackedContextBuilder:
         session: AsyncSession,
         tenant_id: str,
         conversation_id: uuid.UUID,
-        budget_tokens: int,
+        budget: _HistoryBudget,
         *,
         covered: int,
         tail_events: Sequence[CanonicalEvent],
@@ -435,7 +443,7 @@ class DbBackedContextBuilder:
             # 锚点限定在原始首屏，过滤当前输入不能把下一页的事件补进来。
             first = [e for e in tail_events[:READ_PAGE_SIZE] if not _is_current_input(e, current_message_id)]
             material = [e for e in tail_events if not _is_current_input(e, current_message_id)]
-            return material, None if covered else self._head_end(first, budget_tokens)
+            return material, None if covered else self._head_end(first, budget)
 
         statement = _select_events().where(
             *self._history_conditions(
@@ -459,16 +467,16 @@ class DbBackedContextBuilder:
             # 过滤只影响材料预算和覆盖边界，翻页仍按数据库返回的完整页推进。
             page = [event for event in raw if not _is_current_input(event, current_message_id)]
             if cursor is None and not covered:
-                head_end = self._head_end(page, budget_tokens)
+                head_end = self._head_end(page, budget)
             material.extend(page)
-            estimated += _estimate_events_tokens(page)
-            if estimated >= budget_tokens or len(raw) < READ_PAGE_SIZE:
+            estimated += budget.estimate(page)
+            if estimated >= budget.tokens or len(raw) < READ_PAGE_SIZE:
                 break
             cursor = raw[-1].seq
         return material, head_end
 
     @staticmethod
-    def _head_end(rows: Sequence[CanonicalEvent], budget_tokens: int) -> int | None:
+    def _head_end(rows: Sequence[CanonicalEvent], budget: _HistoryBudget) -> int | None:
         user_index = next(
             (index for index, event in enumerate(rows) if event.event_type == "USER_MESSAGE"),
             None,
@@ -482,7 +490,7 @@ class DbBackedContextBuilder:
                 if event.event_type == "ASSISTANT_TURN":
                     following_index = rows.index(event) + 1
                     for following in rows[following_index:]:
-                        if following.event_type != "TOOL_CALL":
+                        if following.event_type not in ("TOOL_CALL", "TOOL_CALL_STARTED"):
                             break
                         selected.append(following)
                 break
@@ -490,7 +498,7 @@ class DbBackedContextBuilder:
                 selected.append(event)
                 continue
             break
-        if len(selected) > 1 and _estimate_events_tokens(selected) > (budget_tokens / 2):
+        if len(selected) > 1 and budget.estimate(selected) > (budget.tokens / 2):
             selected = [rows[user_index]]
         return selected[-1].seq
 
@@ -636,12 +644,36 @@ def _is_current_input(event: CanonicalEvent, current_message_id: str | None) -> 
     return payload.get("message_id") == current_message_id
 
 
-def _estimate_events_tokens(events: Sequence[CanonicalEvent]) -> int:
-    return sum(
-        len(json.dumps(event.payload_json or {}, ensure_ascii=False).encode("utf-8"))
-        + MESSAGE_PROTOCOL_OVERHEAD_BYTES
-        for event in events
-    )
+def _event_tokens(event: CanonicalEvent) -> int:
+    payload = json.dumps(event.payload_json or {}, ensure_ascii=False).encode("utf-8")
+    return len(payload) + MESSAGE_PROTOCOL_OVERHEAD_BYTES
+
+
+def _previous_from_tail(
+    tail: Sequence[CanonicalEvent], current_message_id: str | None,
+    complete: bool, filtered_after: int | None,
+) -> list[CanonicalEvent] | None:
+    """None requests the original scoped query when the tail cannot prove the whole exchange."""
+    if not current_message_id:
+        return []
+    end: int | None = None
+    for index in range(len(tail) - 1, -1, -1):
+        event = tail[index]
+        if event.event_type != "USER_MESSAGE":
+            continue
+        if end is None:
+            message_id = (event.payload_json or {}).get("message_id")
+            if message_id is not None and not isinstance(message_id, str):
+                return None  # Leave JSON scalar-to-text conversion to the scoped query.
+            if message_id == current_message_id:
+                end = index
+            continue
+        # The exchange query includes background facts the tail can filter out.
+        current = tail[end].seq
+        if filtered_after is not None and current > filtered_after + 1 and current - event.seq != end - index:
+            return None
+        return [row for row in tail[index:end] if row.event_type in _EXCHANGE_EVENT_TYPES]
+    return [] if complete else None
 
 
 def _merge_events(*groups: Sequence[CanonicalEvent]) -> list[CanonicalEvent]:
@@ -716,47 +748,39 @@ def _synthetic_tool_content(kind: str) -> str:
     )
 
 
-def _is_pending_review_result(payload: Mapping[str, JsonValue]) -> bool:
-    """判定 TOOL_CALL 是否为"待人工审批未执行"的**合成**结果（非真实执行）。"""
-    outcome = payload.get("outcome")
-    return isinstance(outcome, Mapping) and outcome.get("error_code") == COMMAND_REVIEW_PENDING_CODE
-
-
 def _paired_tool_results(
     events: Sequence[_ToolEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
     """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。
 
-    Unmatched calls only get a synthetic unknown TOOL message when a later
-    CANCEL/RUN_FAILED fact confirms the turn was cancelled/interrupted.
+    Terminal facts are added separately for incomplete calls in history.
     """
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
-    declared: dict[int, tuple[_ToolEvent, tuple[ModelToolCall, ...]]] = {}
     synthetic: dict[tuple[int, str], bool] = {}
+    started: set[tuple[int, str]] = set()
     for event in events:
         payload = event.payload_json or {}
         if event.event_type == "ASSISTANT_TURN":
             calls = _tool_calls(payload.get("tool_calls"))
-            if calls:
-                declared[event.seq] = (event, calls)
             for call in calls:
                 pending[event.run_id, call.id] = event.seq
-        elif event.event_type == "TOOL_CALL":
+        elif event.event_type in ("TOOL_CALL", "TOOL_CALL_STARTED"):
             call_id = payload.get("tool_call_id")
             if not isinstance(call_id, str):
                 continue
             turn_seq = pending.get((event.run_id, call_id))
             if turn_seq is None:
                 continue
-            is_synthetic = _is_pending_review_result(payload)
             key = (turn_seq, call_id)
-            if key in synthetic:
-                if not synthetic[key]:
-                    continue  # 已存真实结果：保留首条，忽略后续重复
-                if is_synthetic:
-                    continue  # 已存合成结果：保留首条合成
-                # 真实结果覆盖此前的合成结果（放行覆盖）
+            if event.event_type == "TOOL_CALL_STARTED" or payload.get("state") == "STARTED":
+                started.add(key)
+                synthetic.pop(key, None)
+                results.get(turn_seq, {}).pop(call_id, None)
+                continue
+            is_synthetic = recovery.synthetic_result(payload)
+            if synthetic.get(key) is False or is_synthetic and (key in started or key in synthetic):
+                continue
             artifact_ref = references.get(event.artifact_id or event.id)
             results.setdefault(turn_seq, {})[call_id] = ModelMessage(
                 role=ModelRole.TOOL,
@@ -767,25 +791,21 @@ def _paired_tool_results(
                 origin="TOOL",
             )
             synthetic[key] = is_synthetic
-    _fill_interrupted_calls(events, declared, results)
     return results
 
 
 def _fill_interrupted_calls(
     events: Sequence[_ToolEvent],
-    declared: Mapping[int, tuple[_ToolEvent, tuple[ModelToolCall, ...]]],
+    missing: Mapping[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]],
     results: dict[int, dict[str, ModelMessage]],
 ) -> None:
-    for turn_seq, (turn, calls) in declared.items():
-        missing = [call for call in calls if call.id not in results.get(turn_seq, {})]
-        if not missing:
-            continue
+    for turn_seq, (turn, calls) in missing.items():
         fact = _terminal_tool_fact(events, turn)
         if fact is None:
             continue
         kind, terminal = fact
         content = _synthetic_tool_content(kind)
-        for call in missing:
+        for call in calls:
             results.setdefault(turn_seq, {})[call.id] = ModelMessage(
                 role=ModelRole.TOOL,
                 content=content,
@@ -914,6 +934,7 @@ def _tool_calls(raw: JsonValue) -> tuple[ModelToolCall, ...]:
         calls.append(
             ModelToolCall(
                 id=call_id,
+                provider_id=original if isinstance(original := item.get("provider_id"), str) else None,
                 name=name,
                 arguments=dict(arguments) if isinstance(arguments, dict) else {},
             )

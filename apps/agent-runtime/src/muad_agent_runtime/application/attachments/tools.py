@@ -15,12 +15,13 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any, Literal
+from typing import Any
 
 import sqlalchemy as sa
 from muad_agent_core.sandbox import WORKSPACE_DRAFT_ENTRIES
 from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
+    ArtifactRef,
     ToolCall,
     ToolRegistry,
     ToolResult,
@@ -84,7 +85,6 @@ from muad_contracts import (
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_logging import get_logger
 from muad_message_delivery import run_artifact_key
-from sqlalchemy.dialects.postgresql import JSONB
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.gateway_delivery_client import (
@@ -107,8 +107,11 @@ from ..message_delivery import (
 from ..message_delivery_pump import (
     GatewayMessageDeliverySender,
     MessageDeliveryIntent,
+    MessageSendOutcome,
     deliver_registered_now,
+    wait_for_receipt,
 )
+from .delivery import matches_delivery, with_prior_delivery
 from .inbound import INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER
 from .output_service import (
     AGENT_OUTPUT_ARTIFACT_TYPE,
@@ -118,7 +121,7 @@ from .output_service import (
     OutputScope,
     SkillOutputArtifactRegistrar,
 )
-from .publication import PublicationError, publish_artifact_to_conversation
+from .publication import PublicationError, publish_artifact_to_conversation, source_event_id
 from .reference import artifact_kind, attachment_ref
 from .task_artifacts import task_owner_predicate, task_scope_predicate
 from .tool_results import TOOL_RESULT_ARTIFACT_TYPE
@@ -277,7 +280,9 @@ class AttachmentToolSet:
         registry.register(search_attachment_definition(self.search_attachment))
         registry.register(list_attachments_definition(self.list_attachments))
         registry.register(append_artifact_definition(self.append_artifact))
-        registry.register(deliver_artifact_definition(self.deliver_artifact))
+        registry.register(deliver_artifact_definition(
+            self.deliver_artifact, resource=self.delivery_resource, operation_key=self._delivery_key,
+        ))
         self._read_tools.register_view(registry)
         registry.register(write_artifact_definition(self.write_artifact))
 
@@ -410,7 +415,7 @@ class AttachmentToolSet:
                 ATTACHMENT_SCOPE_INVALID, f"{scope} scope requires a trusted agent/user context"
             )
         owner = task_owner_predicate(
-            tenant_id=self._tenant_id, user_id=self._user_id, agent_id=self._agent_id
+            tenant_id=self._tenant_id, user_id=self._user_id, agent_ids=(self._agent_id,)
         )
         if scope == SCOPE_AGENT:
             return stmt.where(
@@ -517,107 +522,129 @@ class AttachmentToolSet:
             f"当前 {new_row.size} 字符"
         )
 
+    @property
+    def delivery_resource(self) -> str:
+        route = self._delivery_route
+        if route is None:
+            return "delivery"
+        if route.channel in OUTBOUND_CHANNELS:
+            return f"delivery:{delivery_target_key(route)}"
+        return f"delivery:conversation:{self._conversation_id}"
+
+    def _delivery_key(self, arguments: Mapping[str, object]) -> str | None:
+        if (self._run_id is None or self._delivery_route is None
+                or self._delivery_route.channel not in OUTBOUND_CHANNELS or "path" in arguments):
+            return None
+        try:
+            artifact_id = uuid.UUID(str(arguments.get("artifact_id")))
+        except ValueError:
+            return None
+        return run_artifact_key(self._run_id, artifact_id)
+
     async def deliver_artifact(
         self, arguments: Mapping[str, Any], *, call: ToolCall
     ) -> ToolResult:
-        """把产物交给用户 —— **硬需求的落点**。
-
-        **写出成功不等于用户收到**（RULE-03），所以这里只认同步调用回来的**真实结论**，
-        并把它如实转成三种工具结果之一：已交付 / 降级为取件链接 / 失败可重试。
-        超时按**失败**处理：超时只说明没拿到结论，不说明没发出去。
-
-        schema 里**没有 `note`**：设计把它列进了请求字段，但没定义它在媒体路径上怎么被消费，
-        而企微的图片/文件消息**没有文本槽**。给模型一个按了没反应的旋钮，比不给更糟
-        （它会以为那句话附上去了）。要支持"文件 + 一句话"，应当由适配器发一条跟随文本，
-        那是独立的一次改动。
-        """
         if self._delivery_route is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去")
         artifact_id, path = delivery_target(arguments)
-        row = (
-            await self._register_workspace_path(path)
-            if path is not None
-            else await self._load(artifact_id)
+        if path is not None:
+            artifact_id = await self._register_workspace_path(path)
+        row, prior = await self._delivery_input(artifact_id)
+        receipt = await self.deliver_registered(
+            row, prior=prior, allow_internal=arguments.get("allow_internal") is True,
+            force=arguments.get("force") is True,
         )
-        allow_internal = arguments.get("allow_internal") is True
-        force = arguments.get("force") is True
-        if not force and await self._already_delivered(row):
-            return self._already_delivered_tool_result(row, call.call_id)
-        receipt = await self.deliver_registered(row, allow_internal=allow_internal)
         return self._delivery_tool_result(receipt, row=row, call_id=call.call_id)
 
-    async def _already_delivered(self, row: Artifact) -> bool:
-        """Task 产物已由任务投递链或前一轮显式交付过：默认不再重复发送。"""
-        if getattr(row, "task_id", None) is None:
-            return False
-        async with self._session_factory()() as session:
-            if self._conversation_id is not None:
-                published = await session.scalar(
-                    sa.select(CanonicalEvent.id)
-                    .where(
-                        CanonicalEvent.tenant_id == self._tenant_id,
-                        CanonicalEvent.conversation_id == self._conversation_id,
-                        CanonicalEvent.artifact_id == row.id,
-                        CanonicalEvent.event_type == "ARTIFACT_CREATED",
-                        CanonicalEvent.is_deleted.is_(False),
-                    )
-                    .limit(1)
-                )
-                if published is not None:
-                    return True
-            if self._delivery_route is not None:
-                needle = sa.cast({"attachments": [{"artifact_id": str(row.id)}]}, JSONB)
-                delivered = await session.scalar(
-                    sa.select(MessageDelivery.id)
-                    .where(
-                        MessageDelivery.tenant_id == self._tenant_id,
-                        MessageDelivery.target_key
-                        == delivery_target_key(self._delivery_route),
-                        MessageDelivery.status.in_(
-                            ("PENDING", "DELIVERING", "UNKNOWN", "DELIVERED", "DEGRADED")
-                        ),
-                        MessageDelivery.is_deleted.is_(False),
-                        MessageDelivery.payload_json.op("@>")(needle),
-                    )
-                    .limit(1)
-                )
-                if delivered is not None:
-                    return True
-        return False
+    async def deliver_export(self, artifact: ArtifactRef) -> DeliveryReceipt:
+        row, prior = await self._delivery_input(artifact.artifact_id)
+        if (artifact.version, artifact.checksum) != (row.version, row.checksum):
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "导出产物版本或校验值已变化")
+        return await self.deliver_registered(row, prior=prior)
 
-    async def deliver_registered_by_id(
-        self,
-        artifact_id: str,
-        *,
-        allow_internal: bool = False,
-    ) -> DeliveryReceipt:
-        """Public adapter entry for tools that already hold an artifact id."""
-        return await self.deliver_registered(
-            await self._load(artifact_id),
-            allow_internal=allow_internal,
+    async def _delivery_input(self, artifact_id: object) -> tuple[Artifact, MessageDelivery | None]:
+        route = self._delivery_route
+        if route is None or route.channel not in OUTBOUND_CHANNELS or self._run_id is None:
+            return await self._load(artifact_id), None
+        query = with_prior_delivery(
+            self._scoped_query(artifact_id), tenant_id=self._tenant_id, run_id=self._run_id,
+            conversation_id=self._conversation_id, route=route,
         )
+        async with self._session_factory()() as session:
+            item = (await session.execute(query)).one_or_none()
+        if item is None:
+            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
+        return item[0], item[1]
 
     async def deliver_registered(
-        self, row: Artifact, *, allow_internal: bool = False
+        self, row: Artifact, *, prior: MessageDelivery | None = None,
+        allow_internal: bool = False, force: bool = False,
     ) -> DeliveryReceipt:
-        """Deliver one already-registered artifact and return its real outcome."""
-        if self._delivery_route is None:
+        route = self._delivery_route
+        if route is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去")
         refusal = self._delivery_refusal(row, allow_internal=allow_internal)
         if refusal is not None:
             raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, refusal)
-        # 交付方式按**入口能力**显式选择：外部推送通道走网关投递，站内入口发布到目标会话
-        # 的持久流；不在任一能力组的通道显式拒绝，不把"未知"猜成"站内"。
-        channel = self._delivery_route.channel
-        # 站内入口集合含外部 JWT 平台通道（按平台配置动态合成）：新增平台无需改这里，
-        # 否则外部平台会话里产出的文件会落不进会话流而报「无处可写」。
-        if is_local_stream_channel(
-            channel, web_surface_channels_from_settings(process_settings())
-        ):
+        if is_local_stream_channel(route.channel, web_surface_channels_from_settings(process_settings())):
+            if row.task_id is not None and not force and await self._published(row):
+                return self._already_delivered(row)
             return await self._publish_to_conversation(row, allow_internal=allow_internal)
-        if channel in OUTBOUND_CHANNELS:
-            return await self._deliver_via_gateway(row)
-        raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前通道不支持交付产物")
+        if route.channel not in OUTBOUND_CHANNELS:
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前通道不支持交付产物")
+        if prior is not None:
+            if not matches_delivery(prior, row, route, self._user_id, self._agent_id):
+                return self._unknown_receipt(row)
+            if prior.status in {"PENDING", "DELIVERING"}:
+                result = await wait_for_receipt(
+                    self._session_factory, tenant_id=self._tenant_id,
+                    message_key=prior.message_key, target_key=prior.target_key,
+                    wait_sec=process_settings().channel_delivery_timeout_sec,
+                )
+                return await self._gateway_receipt(row, result)
+            if prior.status == "DEGRADED":
+                result = MessageSendOutcome("DEGRADED", {"fallback_url": prior.fallback_url})
+                return await self._gateway_receipt(row, result, replay=True)
+            if prior.status != "DELIVERED" or prior.delivered_at is None:
+                return self._unknown_receipt(row)
+            if prior.owner_id == self._run_id or (row.task_id is not None and not force):
+                return self._already_delivered(row)
+        return await self._deliver_via_gateway(row)
+
+    async def _published(self, row: Artifact) -> bool:
+        if self._conversation_id is None:
+            return False
+        event = CanonicalEvent
+        async with self._session_factory()() as session:
+            previous = (await session.execute(
+                sa.select(event.run_id, event.source_event_id)
+                .where(event.tenant_id == self._tenant_id,
+                       event.conversation_id == self._conversation_id,
+                       event.artifact_id == row.id, event.event_type == "ARTIFACT_CREATED",
+                       event.is_deleted.is_(False)).order_by(event.seq.desc()).limit(1)
+            )).one_or_none()
+        if previous is None:
+            return False
+        if previous.source_event_id != source_event_id(
+            conversation_id=self._conversation_id, run_id=previous.run_id,
+            artifact_id=row.id, checksum=row.checksum,
+        ):
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "无法核实原发布版本")
+        return True
+
+    @staticmethod
+    def _already_delivered(row: Artifact) -> DeliveryReceipt:
+        return DeliveryReceipt(
+            DeliveryOutcome.DELIVERED, str(row.id),
+            DELIVERY_RESULT_ALREADY.format(artifact_id=row.id, filename=_filename(row)),
+        )
+
+    @staticmethod
+    def _unknown_receipt(row: Artifact) -> DeliveryReceipt:
+        return DeliveryReceipt(
+            DeliveryOutcome.UNCONFIRMED, str(row.id),
+            DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
+        )
 
     @staticmethod
     def _delivery_fact(
@@ -629,18 +656,6 @@ class AttachmentToolSet:
             version=str(row.version),
             checksum=str(row.checksum or ""),
             confirmed=confirmed,
-            outcome=outcome,
-        )
-
-    def _already_delivered_tool_result(self, row: Artifact, call_id: str) -> ToolResult:
-        outcome = replace(
-            not_applicable_outcome(),
-            delivery_fact=self._delivery_fact(
-                row, call_id=call_id, confirmed=True, outcome="ALREADY_DELIVERED"
-            ),
-        )
-        return ToolResult(
-            DELIVERY_RESULT_ALREADY.format(artifact_id=row.id, filename=_filename(row)),
             outcome=outcome,
         )
 
@@ -673,24 +688,16 @@ class AttachmentToolSet:
                 tenant_id=self._tenant_id,
                 conversation_id=self._conversation_id,
                 run_id=self._run_id,
-                artifact_id=row.id,
+                artifact_id=row.id, expected=(row.version, row.checksum),
                 allow_internal=allow_internal,
             )
         except PublicationError as exc:
             raise AttachmentToolError(exc.code, exc.message) from exc
-        except Exception as exc:  # noqa: BLE001 - 存储/数据库抖动：如实回"可重试"，绝不谎报已交付
+        except Exception as exc:  # noqa: BLE001 - 即使提交成功，连接中断也可能丢失回执
             logger.warning(
-                "artifact_publication_failed artifact_id=%s error=%s",
-                row.id,
-                type(exc).__name__,
+                "artifact_publication_unconfirmed artifact_id=%s error=%s", row.id, type(exc).__name__,
             )
-            return DeliveryReceipt(
-                outcome=DeliveryOutcome.FAILED,
-                artifact_id=str(row.id),
-                text=DELIVERY_RESULT_FAILED.format(
-                    reason=ATTACHMENT_WRITE_UNAVAILABLE, artifact_id=row.id
-                ),
-            )
+            return self._unknown_receipt(row)
         return DeliveryReceipt(
             outcome=DeliveryOutcome.DELIVERED,
             artifact_id=str(row.id),
@@ -699,91 +706,52 @@ class AttachmentToolSet:
             ),
         )
 
+    async def _register_delivery(
+        self, row: Artifact, route: DeliveryRouteInput, run_id: uuid.UUID,
+    ) -> MessageDeliveryIntent:
+        source = (row.metadata_json or {}).get("source")
+        payload = MessageDeliveryPayload(
+            attachments=(attachment_ref(row),),
+            single_type="image" if artifact_kind(row) == "IMAGE" else "artifact",
+            file_only=isinstance(source, str) and source in ExportArtifactSource,
+        )
+        key = run_artifact_key(run_id, row.id)
+        async with self._session_factory()() as session, session.begin():
+            receipt = await enqueue_message_delivery(
+                session, tenant_id=self._tenant_id, owner_type="RUN", owner_id=run_id,
+                message_key=key, kind="ARTIFACT", route=route, payload=payload,
+                agent_id=self._agent_id, platform_user_id=self._user_id,
+            )
+        return MessageDeliveryIntent(
+            delivery_id=receipt.id, tenant_id=self._tenant_id, message_key=key,
+            target_key=receipt.target_key, kind="ARTIFACT", owner_type="RUN", owner_id=run_id,
+            route=route, payload=payload, attempt=1, message_id=None, agent_id=self._agent_id,
+            platform_user_id=self._user_id,
+        )
+
     async def _deliver_via_gateway(self, row: Artifact) -> DeliveryReceipt:
-        """登记显式文件后立即尝试；与后台泵争同一租约，未获租只等已有结果。"""
-        if (
-            self._delivery_client is None
-            or self._delivery_route is None
-            or self._run_id is None
-        ):
+        if self._delivery_client is None or self._delivery_route is None or self._run_id is None:
             raise AttachmentToolError(
                 ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去"
             )
-        source = (row.metadata_json or {}).get("source")
-        single_type: Literal["image", "artifact"] = (
-            "image" if artifact_kind(row) == "IMAGE" else "artifact"
-        )
-        file_only = isinstance(source, str) and source in ExportArtifactSource
-        payload = MessageDeliveryPayload(
-            attachments=(attachment_ref(row),),
-            single_type=single_type,
-            file_only=file_only,
-        )
-        key = run_artifact_key(self._run_id, row.id)
         try:
-            async with self._session_factory()() as session, session.begin():
-                receipt = await enqueue_message_delivery(
-                    session,
-                    tenant_id=self._tenant_id,
-                    owner_type="RUN",
-                    owner_id=self._run_id,
-                    message_key=key,
-                    kind="ARTIFACT",
-                    route=self._delivery_route,
-                    payload=payload,
-                    agent_id=self._agent_id,
-                    platform_user_id=self._user_id,
-                )
-        except Exception as exc:  # noqa: BLE001 - 登记失败如实回可重试，不谎报已送达
-            logger.warning(
-                "explicit_delivery_register_failed artifact_id=%s error=%s",
-                row.id,
-                type(exc).__name__,
-            )
-            return DeliveryReceipt(
-                outcome=DeliveryOutcome.FAILED,
-                artifact_id=str(row.id),
-                text=DELIVERY_RESULT_FAILED.format(
-                    reason=ATTACHMENT_WRITE_UNAVAILABLE, artifact_id=row.id
-                ),
-            )
-        service = MessageDeliveryService(
-            self._session_factory, delivery_policy_from_settings(None)
-        )
-        intent = MessageDeliveryIntent(
-            delivery_id=receipt.id,
-            tenant_id=self._tenant_id,
-            message_key=key,
-            target_key=receipt.target_key,
-            kind="ARTIFACT",
-            owner_type="RUN",
-            owner_id=self._run_id,
-            route=self._delivery_route,
-            payload=payload,
-            attempt=1,
-            message_id=None,
-            agent_id=self._agent_id,
-            platform_user_id=self._user_id,
-        )
-        try:
+            intent = await self._register_delivery(row, self._delivery_route, self._run_id)
             outcome = await deliver_registered_now(
                 sessions=self._session_factory,
-                protocol=service,
+                protocol=MessageDeliveryService(self._session_factory, delivery_policy_from_settings(None)),
                 sender=GatewayMessageDeliverySender(self._delivery_client),
-                intent=intent,
-                wait_sec=process_settings().channel_delivery_timeout_sec,
+                intent=intent, wait_sec=process_settings().channel_delivery_timeout_sec,
             )
-        except Exception as exc:  # noqa: BLE001 - 结果未知不得当成失败重发
+        except Exception as exc:  # noqa: BLE001 - 登记的提交回执同样可能丢失
             logger.warning(
-                "explicit_delivery_unconfirmed artifact_id=%s error=%s",
-                row.id,
-                type(exc).__name__,
+                "explicit_delivery_unconfirmed artifact_id=%s error=%s", row.id, type(exc).__name__,
             )
-            return DeliveryReceipt(
-                outcome=DeliveryOutcome.UNCONFIRMED,
-                artifact_id=str(row.id),
-                text=DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
-            )
+            return self._unknown_receipt(row)
+        return await self._gateway_receipt(row, outcome)
+
+    async def _gateway_receipt(
+        self, row: Artifact, outcome: MessageSendOutcome, *, replay: bool = False,
+    ) -> DeliveryReceipt:
         if outcome.outcome == "DELIVERED":
             await self._publish_explicit_delivery(row)
             return DeliveryReceipt(
@@ -796,12 +764,9 @@ class AttachmentToolSet:
         if outcome.outcome == "DEGRADED":
             fallback = (outcome.result or {}).get("fallback_url")
             if not isinstance(fallback, str) or not fallback:
-                return DeliveryReceipt(
-                    outcome=DeliveryOutcome.UNCONFIRMED,
-                    artifact_id=str(row.id),
-                    text=DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
-                )
-            await self._publish_explicit_delivery(row)
+                return self._unknown_receipt(row)
+            if not replay:
+                await self._publish_explicit_delivery(row)
             return DeliveryReceipt(
                 outcome=DeliveryOutcome.DEGRADED,
                 artifact_id=str(row.id),
@@ -822,11 +787,7 @@ class AttachmentToolSet:
                 artifact_id=str(row.id),
                 text=text,
             )
-        return DeliveryReceipt(
-            outcome=DeliveryOutcome.UNCONFIRMED,
-            artifact_id=str(row.id),
-            text=DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
-        )
+        return self._unknown_receipt(row)
 
     async def _publish_explicit_delivery(self, row: Artifact) -> None:
         """显式交付成功后落一条会话事实：终态消息按附件身份去重，不再重复推同一文件。"""
@@ -838,7 +799,7 @@ class AttachmentToolSet:
                 tenant_id=self._tenant_id,
                 conversation_id=self._conversation_id,
                 run_id=self._run_id,
-                artifact_id=row.id,
+                artifact_id=row.id, expected=(row.version, row.checksum),
             )
         except Exception as exc:  # noqa: BLE001 - 已真实发送；事实写入失败只影响去重，不回滚交付
             logger.warning(
@@ -897,7 +858,7 @@ class AttachmentToolSet:
         by_task = task_owner_predicate(
             tenant_id=self._tenant_id,
             user_id=user_id,
-            agent_id=self._agent_id,
+            agent_ids=() if self._agent_id is None else (self._agent_id,),
         )
         return sa.or_(by_conversation, by_run, by_task)
 
@@ -919,7 +880,7 @@ class AttachmentToolSet:
             owned,
         )
 
-    async def _register_workspace_path(self, value: object) -> Artifact:
+    async def _register_workspace_path(self, value: object) -> str:
         """把 workspace 里已有文件登记成当前 Run 的产物，再交给交付链路。"""
         if self._workspace_dir is None or self._output_registrar is None:
             raise AttachmentToolError(
@@ -947,7 +908,7 @@ class AttachmentToolSet:
             raise AttachmentToolError(exc.code, exc.message) from exc
         except OSError as exc:
             raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "文件不存在或路径不可访问") from exc
-        return await self._load(artifact_id)
+        return artifact_id
 
     async def _load(self, artifact_id: object) -> Artifact:
         """按标识取附件行。**租户 + 归属**：越权一律按"不存在"处理 —— 不回显对方的存在性、

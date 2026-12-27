@@ -108,6 +108,39 @@ async def test_insert_shared_reuses_tenant_content_and_isolates_tenants(
         assert row is not None and row.tenant_id == "tenant-shared"
 
 
+@pytest.mark.parametrize("commit_first", [True, False])
+async def test_concurrent_insert_shared_resolves_only_the_committed_snapshot(
+    isolated_datastore: object, commit_first: bool
+) -> None:
+    factory = get_session_factory()
+    resolved = _resolved()
+    tenant_id = f"tenant-race-{uuid.uuid4().hex}"
+    async with factory() as first, factory() as second, second.begin():
+        original = await RuntimeSnapshotStore(first).insert_shared(
+            build_snapshot(tenant_id=tenant_id, resolved=resolved)
+        )
+        candidate = build_snapshot(tenant_id=tenant_id, resolved=resolved)
+        owner = await first.scalar(sa.select(sa.func.pg_backend_pid()))
+        waiter = await second.scalar(sa.select(sa.func.pg_backend_pid()))
+        async with asyncio.TaskGroup() as tasks:
+            contender = tasks.create_task(RuntimeSnapshotStore(second).insert_shared(candidate))
+            # 先在数据库确认唯一键争用，避免把顺序执行当作并发。
+            async with asyncio.timeout(5):
+                while owner not in await first.scalar(sa.select(sa.func.pg_blocking_pids(waiter))):
+                    await asyncio.sleep(0.05)
+            if commit_first:
+                await first.commit()
+            else:
+                await first.rollback()
+        shared_id = contender.result().id
+        assert shared_id == (original.id if commit_first else candidate.id)
+    async with factory() as session:
+        rows = await session.scalars(
+            sa.select(RuntimeSnapshot.id).where(RuntimeSnapshot.tenant_id == tenant_id)
+        )
+        assert rows.all() == [shared_id]
+
+
 async def test_insert_shared_conflict_verifies_columns_and_stored_hash(
     isolated_datastore,
 ) -> None:

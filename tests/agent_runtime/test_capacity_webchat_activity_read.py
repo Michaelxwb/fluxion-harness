@@ -713,6 +713,9 @@ async def test_b264_incremental_pagination_by_feed_seq_has_no_skips(
 
     offset = await _list_notifications(client, tenant, after_seq=0, page=2, page_size=2)
     assert [item["seq"] for item in offset["items"]] == [3, 4], "offset 页与水位语义一致"
+    empty = await _list_notifications(client, tenant, after_seq=2, page=3, page_size=2)
+    assert empty["items"] == [] and empty["total"] == 3
+    assert empty["next_seq"] == empty["through_seq"] == empty["unread_count"] == 5
 
     # 新提交只出现在既有水位之后：增量读取不回溯、不跳过
     extra_run = await _seed_run(tenant, conversation_id)
@@ -751,10 +754,9 @@ async def test_b264_idle_cursor_skips_count_and_page_queries(
     assert idle["items"] == []
     assert idle["next_seq"] == idle["through_seq"] == first["through_seq"]
     assert idle["unread_count"] == first["unread_count"]
-    assert len(statements) == 2, (
-        "空闲轮询只允许水位 + 未读两条 SELECT（不再 count/page 全跑）；"
-        f"实际 {len(statements)} 条：{statements}"
-    )
+    assert len(statements) == 1
+    snapshot = statements[0].lower()
+    assert "channel_notification_feed" in snapshot and "read_at is null" in snapshot
 
 
 async def test_b264_projection_is_safe_and_carries_public_refs(
@@ -1153,8 +1155,7 @@ async def test_b03_event_tailing_and_history_pagination_do_not_skip(
             headers=_headers(tenant),
             params={
                 "user_id": str(tenant.platform_user_id),
-                "agent_id": str(tenant.agent_id),
-                "entry_id": str(tenant.entry_id),
+                "agent_ids": str(tenant.agent_id),
                 "page": page,
                 "page_size": 1,
                 "through_seq": watermark,
@@ -1188,8 +1189,7 @@ async def test_b03_event_tailing_and_history_pagination_do_not_skip(
         headers=_headers(tenant),
         params={
             "user_id": str(tenant.platform_user_id),
-            "agent_id": str(tenant.agent_id),
-            "entry_id": str(tenant.entry_id),
+            "agent_ids": str(tenant.agent_id),
             "page": 1,
             "page_size": 10,
             "through_seq": watermark,
@@ -1276,3 +1276,36 @@ async def test_b03_read_cursors_cannot_cross_conversations_or_users(
 
     empty = await _list_notifications(client, tenant, user_id=other_user, page_size=10)
     assert empty["items"] == [] and empty["unread_count"] == 0
+
+
+async def test_read_concurrency_commits_one_invalidation_and_rollback_none(
+    client: AsyncClient, activity_tenant: ActivityTenant, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import channel_notifications
+    from muad_agent_runtime.application.channel_notification_queries import NotificationScope
+
+    tenant = activity_tenant
+    conversation = await _seed_conversation(tenant)
+    run = await _seed_run(tenant, conversation)
+    receipt = await _write_notification(tenant, run.id)
+    scope = NotificationScope(tenant.tenant_id, tenant.platform_user_id)
+    notices: list[tuple[str, uuid.UUID]] = []
+    monkeypatch.setattr(channel_notifications, "invalidate_notifications",
+                        lambda tenant_id, user_id: notices.append((tenant_id, user_id)))
+    async with runtime_db.get_session_factory()() as session:
+        async with session.begin_nested():
+            await ChannelNotificationQueryService(session).mark_read(scope, receipt.id)
+        await session.rollback()
+    assert notices == []
+    responses = await asyncio.gather(*(_mark_read(client, tenant, receipt.id) for _ in range(8)))
+    assert all(r.status_code == 200 for r in responses)
+    assert len({r.json()["data"]["read_at"] for r in responses}) == 1
+    assert notices == [(scope.tenant_id, scope.user_id)]
+    extra = await _write_notification(tenant, run.id)
+    assert notices == [(scope.tenant_id, scope.user_id)] * 2
+    async with runtime_db.get_session_factory()() as session:
+        service = ChannelNotificationQueryService(session)
+        for _ in range(2):
+            await service.mark_conversation_read(scope, conversation, extra.seq)
+            await session.commit()
+    assert notices == [(scope.tenant_id, scope.user_id)] * 3

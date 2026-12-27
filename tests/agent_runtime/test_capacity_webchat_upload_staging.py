@@ -73,11 +73,12 @@ PURGE_ORDER = ("channel_upload", "artifact", "channel_conversation", *CLEANUP_OR
 
 @pytest.fixture
 async def staging_tenant(
-    tenant: TenantContext, tmp_path: Path
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[tuple[TenantContext, Path]]:
     """隔离租户 + 隔离 artifact root（真实文件；不触碰共享 dev 目录）。"""
     root = tmp_path / "artifacts"
     root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ARTIFACT_ROOT", str(root))
     try:
         yield tenant, root
     finally:
@@ -389,6 +390,8 @@ async def test_registration_rejects_unsafe_keys_bad_checksum_and_oversize(
     assert (await attempt(kind="VIDEO")).code == ErrorCode.COMMON_VALIDATION_ERROR
     assert (await attempt(media_type="not-a-mime")).code == ErrorCode.COMMON_VALIDATION_ERROR
     assert (await attempt(size=0)).code == ErrorCode.COMMON_VALIDATION_ERROR
+    assert (await attempt(write_file=False)).code == ErrorCode.UPLOAD_EXPIRED
+    assert (await attempt(size=len(DOC_BYTES) - 1)).code == ErrorCode.COMMON_CONFLICT
     too_large = await attempt(size=len(DOC_BYTES) + 1)
     assert too_large.code == ErrorCode.ATTACHMENT_TOO_LARGE
     # 文案模板带 {limit}：必须回传单文件上限，否则用户看到未渲染的占位符
@@ -541,8 +544,7 @@ async def test_admission_rejects_expired_count_and_empty_content(
 
     # 数量边界：恰好等于上限放行，超一个显式拒绝
     uploads = [
-        await _register(tenant, root, entry_id=entry, storage_key=f"webchat/staging/{i}")
-        for i in range(3)
+        await _register(tenant, root, entry_id=entry) for _ in range(3)
     ]
     accepted = await _resolve(
         tenant, entry_id=entry, upload_ids=[u.id for u in uploads[:2]], text="", limits=limits

@@ -1,0 +1,7 @@
+{"tag": "browserA1", "staticAndServer": "sha256:b587074e30a0be4a5f0ee598c4d86cbb3e3db08579252215e0edb99899be3795", "probe": "938c842a8e4d9cb462b5963d0e4eb19cb9b5d3191ba96036b6a40ca7e2b3185c", "seed": "ba25b8b8ba998d169c92c7d19452b4a6558d2f74f01ca41257a4f54654529a8a"}
+{"version":"153.0.8010.12","rounds":1}
+{"sample":0,"kind":"empty","ms":267.422,"counts":{"static":15,"outside-api-auth-me":1,"adminWithoutCookie":1,"me":1,"api":3,"notes":1,"watch":1},"errors":[],"ok":true}
+{"sample":0,"kind":"deep","ms":218.12,"counts":{"static":15,"outside-api-auth-me":1,"adminWithoutCookie":1,"me":1,"api":4,"notes":2,"detail":2,"watch":1,"history":1},"errors":[],"ok":true}
+{"sample":0,"kind":"reload","ms":207.395,"counts":{"static":15,"outside-api-auth-me":1,"me":1,"adminWithoutCookie":1,"api":3,"notes":1,"detail":2,"watch":1,"history":1},"errors":[],"ok":true}
+{"sample":0,"kind":"sidebar","ms":142.107,"counts":{"detail":2,"api":2,"notes":1,"history":1},"errors":[],"ok":true}
+{"sample":0,"kind":"plans","ms":322.268,"counts":{"static":15,"outside-api-auth-me":1,"me":1,"adminWithoutCookie":1,"api":1,"plans":1,"badges":1,"notes":1,"watch":1},"errors":[],"ok":true}

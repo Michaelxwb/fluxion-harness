@@ -17,7 +17,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from muad_agent_worker.application.human_interactions import HumanInteractionService
+from muad_agent_worker.application.human_interactions import HumanAnswerTarget, HumanInteractionService
 from muad_agent_worker.application.schedule_lifecycle import ExecutionService
 from muad_agent_worker.application.task_events import EntityType
 from muad_agent_worker.infrastructure.db_clock import database_now
@@ -45,13 +45,10 @@ pytestmark = pytest.mark.integration
 
 async def _respond(
     tenant: TenantContext, interaction_id: uuid.UUID, response: dict[str, object]
-) -> tuple[uuid.UUID, uuid.UUID, str]:
+) -> tuple[uuid.UUID, uuid.UUID, bool]:
     async with tenant.session_factory() as session, session.begin():
         return await HumanInteractionService(session, now=await database_now(session)).respond(
-            interaction_id,
-            tenant_id=tenant.tenant_id,
-            actor_user_id=OWNER,
-            agent_id=AGENT,
+            HumanAnswerTarget(interaction_id, tenant.tenant_id, OWNER, (AGENT,)),
             response=response,
         )
 
@@ -75,7 +72,7 @@ async def test_concurrent_same_answer_takes_effect_once(tenant: TenantContext) -
         _respond(tenant, seed.interaction_id, dict(ANSWER)),
     )
 
-    assert {result[2] for result in results} == {"QUEUED"}
+    assert sorted(result[2] for result in results) == [False, True]
     execution = await read_execution(tenant, seed.execution_id)
     assert execution.status == "QUEUED"
     assert execution.resume_count == 1, "只有一次生效"

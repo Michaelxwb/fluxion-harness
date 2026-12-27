@@ -49,6 +49,7 @@ export interface PendingController {
     response: Record<string, unknown>,
     idempotencyKey: string
   ): Promise<void>;
+  invalidate(): void;
   dispose(): void;
 }
 
@@ -71,31 +72,39 @@ export function emptyPendingState(): PendingState {
 }
 
 export function createPendingController(deps: { port: PendingPort }): PendingController {
-  let state = emptyPendingState();
-  const listeners = new Set<(state: PendingState) => void>();
-  let epoch = 0;
-  let pendingKey: { interactionId: string; key: string } | null = null;
+  return new PendingRequests(deps.port);
+}
 
-  function publish(patch: Partial<PendingState>): void {
-    state = { ...state, ...patch };
-    for (const listener of listeners) listener(state);
+class PendingRequests implements PendingController {
+  private state = emptyPendingState();
+  private readonly listeners = new Set<(state: PendingState) => void>();
+  private epoch = 0;
+  private attempt: { interactionId: string; body: string; key: string } | null = null;
+
+  constructor(private readonly port: PendingPort) {}
+
+  snapshot = () => this.state;
+
+  subscribe = (listener: (state: PendingState) => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  private publish(patch: Partial<PendingState>): void {
+    this.state = { ...this.state, ...patch };
+    for (const listener of this.listeners) listener(this.state);
   }
 
-  async function read(keepContent: boolean): Promise<void> {
-    const current = ++epoch;
-    publish({
-      phase: keepContent && state.items.length > 0 ? state.phase : 'LOADING',
-      errorCode: keepContent ? state.errorCode : null
-    });
+  private async readList(current: number): Promise<void> {
     try {
-      const page: PendingPage = await deps.port.listPending({
-        agent_id: state.agentId ?? undefined,
-        kind: state.kind ?? undefined,
-        page: state.page,
-        page_size: state.pageSize
+      const page: PendingPage = await this.port.listPending({
+        agent_id: this.state.agentId ?? undefined,
+        kind: this.state.kind ?? undefined,
+        page: this.state.page,
+        page_size: this.state.pageSize
       });
-      if (current !== epoch) return;
-      publish({
+      if (current !== this.epoch) return;
+      this.publish({
         phase: 'READY',
         items: page.items,
         page: page.page,
@@ -104,71 +113,99 @@ export function createPendingController(deps: { port: PendingPort }): PendingCon
         errorCode: null
       });
     } catch (error) {
-      if (current !== epoch) return;
-      publish({ phase: 'ERROR', errorCode: errorCodeOf(error) });
+      if (current === this.epoch) this.publish({ phase: 'ERROR', errorCode: errorCodeOf(error) });
     }
   }
 
-  async function readBadges(): Promise<void> {
-    const current = epoch;
+  private async readBadges(current: number): Promise<void> {
     try {
-      const badges = await deps.port.getBadges({ agent_id: state.agentId ?? undefined });
-      if (current !== epoch) return;
-      publish({ badges, badgesErrorCode: null });
+      const badges = await this.port.getBadges({ agent_id: this.state.agentId ?? undefined });
+      if (current === this.epoch) this.publish({ badges, badgesErrorCode: null });
     } catch (error) {
-      if (current !== epoch) return;
-      // 徽标失败不阻塞列表（与列表控制的既有口径一致）。
-      publish({ badgesErrorCode: errorCodeOf(error) });
+      if (current === this.epoch) this.publish({ badgesErrorCode: errorCodeOf(error) });
     }
   }
 
-  return {
-    snapshot: () => state,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    async load() {
-      pendingKey = null;
-      publish({ submitErrorCode: null, answered: null });
-      await Promise.all([read(false), readBadges()]);
-    },
-    async refresh() {
-      await Promise.all([read(true), readBadges()]);
-    },
-    async setKind(kind) {
-      publish({ kind, page: 1, items: [], total: 0 });
-      await read(false);
-    },
-    async setPage(page) {
-      publish({ page: Math.max(1, page) });
-      await read(true);
-    },
-    async setAgentId(agentId) {
-      publish({ agentId, page: 1, items: [], total: 0 });
-      await Promise.all([read(false), readBadges()]);
-    },
-    async respond(interactionId, response, idempotencyKey) {
-      // 重试同一次回答复用同一个 key；换一条问题才换 key。
-      if (pendingKey?.interactionId !== interactionId) {
-        pendingKey = { interactionId, key: idempotencyKey };
+  private async read(keepContent: boolean, withBadges: boolean): Promise<void> {
+    const current = ++this.epoch;
+    this.publish({
+      phase: keepContent && this.state.items.length > 0 ? this.state.phase : 'LOADING',
+      errorCode: keepContent ? this.state.errorCode : null,
+      submitting: null
+    });
+    await Promise.all([this.readList(current), withBadges && this.readBadges(current)]);
+  }
+
+  load(): Promise<void> {
+    this.attempt = null;
+    this.publish({
+      items: [], total: 0, badges: null, badgesErrorCode: null, submitErrorCode: null, answered: null
+    });
+    return this.read(false, true);
+  }
+
+  refresh(): Promise<void> {
+    return this.read(true, true);
+  }
+
+  setKind(kind: PendingKind): Promise<void> {
+    this.publish({ kind, page: 1, items: [], total: 0, submitErrorCode: null, answered: null });
+    return this.read(false, false);
+  }
+
+  setPage(page: number): Promise<void> {
+    this.publish({ page: Math.max(1, page), submitErrorCode: null, answered: null });
+    return this.read(true, false);
+  }
+
+  setAgentId(agentId: string | null): Promise<void> {
+    this.publish({ agentId, page: 1 });
+    return this.load();
+  }
+
+  async respond(
+    interactionId: string, response: Record<string, unknown>, idempotencyKey: string
+  ): Promise<void> {
+    const question = this.state.items.find(
+      (item) => item.kind === 'HUMAN' && item.interaction_id === interactionId
+    );
+    if (question?.kind !== 'HUMAN') return;
+    const current = this.epoch;
+    const body = JSON.stringify(response);
+    const previous = this.attempt;
+    const key = previous?.interactionId === interactionId && previous.body === body
+      ? previous.key : idempotencyKey;
+    const attempt = { interactionId, body, key };
+    this.attempt = attempt;
+    this.publish({ submitting: interactionId, submitErrorCode: null, answered: null });
+    try {
+      const receipt = await this.port.respondHuman(interactionId, response, { idempotencyKey: key });
+      if (current !== this.epoch || attempt !== this.attempt) return;
+      if (receipt.interaction_id !== interactionId || receipt.execution_id !== question.execution_id ||
+          receipt.status !== 'RESOLVED' || receipt.execution_status !== 'QUEUED') {
+        this.publish({ submitting: null, submitErrorCode: 'UNKNOWN' });
+        return;
       }
-      const key = pendingKey.key;
-      publish({ submitting: interactionId, submitErrorCode: null });
-      try {
-        await deps.port.respondHuman(interactionId, response, { idempotencyKey: key });
-        publish({ submitting: null, answered: interactionId, submitErrorCode: null });
-        pendingKey = null;
-        await Promise.all([read(true), readBadges()]);
-      } catch (error) {
-        publish({ submitting: null, submitErrorCode: errorCodeOf(error) });
-      }
-    },
-    dispose() {
-      epoch += 1;
-      listeners.clear();
+    } catch (error) {
+      if (current !== this.epoch || attempt !== this.attempt) return;
+      this.publish({ submitting: null, submitErrorCode: errorCodeOf(error) });
+      return;
     }
-  };
+    this.attempt = null;
+    this.publish({ submitting: null, answered: interactionId, submitErrorCode: null });
+    await this.refresh();
+  }
+
+  invalidate(): void {
+    this.epoch += 1;
+    this.attempt = null;
+    this.state = emptyPendingState();
+  }
+
+  dispose(): void {
+    this.invalidate();
+    this.listeners.clear();
+  }
 }
 
 function errorCodeOf(error: unknown): string {

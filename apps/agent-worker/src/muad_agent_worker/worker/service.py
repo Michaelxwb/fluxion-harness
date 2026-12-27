@@ -36,7 +36,7 @@ from muad_contracts import (
 )
 from muad_logging import get_logger
 from pydantic import JsonValue
-from sqlalchemy import CursorResult, func, insert, select, text, update
+from sqlalchemy import CursorResult, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.agentic.artifacts import preview_head_tail
@@ -49,14 +49,13 @@ from ..application.agentic.async_results import (
     watermarks_from_payload,
 )
 from ..application.agentic.checkpoints import (
-    AgenticLeaseLost,
-    ExecutionIdentity,
     TaskCheckpointStore,
     checkpoint_from_state,
 )
 from ..application.agentic.mcp import SnapshotMcpAdjudicatorFactory
 from ..application.batch_fanin import settle_child
 from ..application.batch_fanout import TASK_TYPE_BATCH
+from ..application.execution_lease import AgenticLeaseLost, ExecutionIdentity
 from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
 from ..application.skill_command_adjudication import SkillCommandAdjudicator
 from ..application.task_cancel import cancel_children
@@ -64,6 +63,7 @@ from ..application.task_events import (
     EntityType,
     TaskEventSeed,
     TaskEventType,
+    append_checkpoints,
     append_event,
     append_events,
 )
@@ -78,13 +78,12 @@ from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import (
     TaskExecution,
-    TaskExecutionCheckpoint,
     TaskHumanInteraction,
 )
 from ..infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
 from ..infrastructure.task_operation_client import TaskOperationError
 from ..infrastructure.tool_call_audit import DatabaseToolCallAudit
-from ..infrastructure.wakeup_hint import NullWakeupListener, WakeupListener
+from ..infrastructure.wakeup_hint import NullWakeupListener, Wakeup, WakeupListener, WakeupNotifier
 from ..metrics import (
     MAINTENANCE_METRIC,
     TASK_BATCH_ENTRIES_METRIC,
@@ -93,9 +92,11 @@ from ..metrics import (
     TASK_LEASE_EXPIRED_METRIC,
     TASK_RECLAIM_METRIC,
     increment,
+    mark_loop_progress,
     record_counter,
     record_loop_tick,
     record_outcome,
+    waiting_for_capacity,
 )
 from ..metrics import record_counter as _record_adjudication_counter
 from ..scheduler.service import TASK_DEADLINE_EXCEEDED
@@ -244,7 +245,7 @@ class TaskSlotSupervisor:
         self._close_timeout = close_timeout_sec
         self._lock = asyncio.Lock()
         self._closing = False
-        self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        self._tasks: dict[tuple[uuid.UUID, int], asyncio.Task[None]] = {}
         #: 本地槽位释放信号：完成/异常/取消都唤醒领取循环；多个释放合并为一个事件。
         self._released = asyncio.Event()
 
@@ -266,53 +267,52 @@ class TaskSlotSupervisor:
             if self._closing or len(self._tasks) >= self._limit:
                 return None
             task = await claim()
-            if task is None:
+            if task is None or self._closing:
                 return None
-            self._start(task.id, supervise(task))
+            key = task.id, task.lease_epoch
+            if key in self._tasks:
+                raise RuntimeError("duplicate execution lease in task slots")
+            self._start(key, supervise(task))
             return task
 
-    def _start(self, task_id: uuid.UUID, supervised: Coroutine[Any, Any, None]) -> None:
-        slot: asyncio.Task[None] = asyncio.create_task(supervised, name=f"task:{task_id}")
-        self._tasks[task_id] = slot
-        slot.add_done_callback(lambda completed: self._finished(task_id, completed))
+    def _start(self, key: tuple[uuid.UUID, int], supervised: Coroutine[Any, Any, None]) -> None:
+        slot: asyncio.Task[None] = asyncio.create_task(supervised, name=f"task:{key[0]}:{key[1]}")
+        self._tasks[key] = slot
+        slot.add_done_callback(lambda completed: self._finished(key, completed))
 
-    def _finished(self, task_id: uuid.UUID, slot: asyncio.Task[None]) -> None:
+    def _finished(self, key: tuple[uuid.UUID, int], slot: asyncio.Task[None]) -> None:
         """单槽独立回收：成功/异常/取消都只释放本槽，不触碰其它槽。"""
-        self._tasks.pop(task_id, None)
-        # 释放后立即通知领取循环；合并多个释放，只保留“有槽空出来”这一事实。
-        self._released.set()
+        if self._tasks.get(key) is slot:
+            del self._tasks[key]
+            self._released.set()
         if slot.cancelled():
             return
         error = slot.exception()
         if error is not None:
             logger.error(
                 "worker_task_slot_failed",
-                extra={"task_id": str(task_id), "error_type": type(error).__name__},
+                extra={"task_id": str(key[0]), "epoch": key[1], "error_type": type(error).__name__},
             )
 
     def consume_release(self) -> None:
         """在尝试领取前消费既有释放信号；检查期间的新释放会保留到下一轮。"""
         self._released.clear()
 
-    async def wait_release(self, timeout: float) -> None:
-        try:
-            await asyncio.wait_for(self._released.wait(), timeout)
-        except TimeoutError:
-            pass
+    async def wait_release(self) -> None:
+        await self._released.wait()
 
-    async def wait_completion(self, task_id: uuid.UUID) -> None:
+    async def wait_completion(self, task_id: uuid.UUID, lease_epoch: int) -> None:
         """等待单个槽收尾（`run_once` 语义）；不取消、不影响其它槽。"""
-        slot = self._tasks.get(task_id)
+        slot = self._tasks.get((task_id, lease_epoch))
         if slot is not None:
             await asyncio.shield(slot)
 
     async def close(self) -> None:
         """取消全部本地片段并等待收尾；超时不静默成功，显式 `TimeoutError`。"""
-        async with self._lock:
-            self._closing = True
-            slots = tuple(self._tasks.values())
-            for slot in slots:
-                slot.cancel()
+        self._closing = True
+        slots = tuple(self._tasks.values())
+        for slot in slots:
+            slot.cancel()
         if not slots:
             return
         _, pending = await asyncio.wait(slots, timeout=self._close_timeout)
@@ -496,11 +496,11 @@ class TaskHeartbeatBatcher:
         entry = _TaskBatchEntry(
             task_id=task_id, lease_epoch=lease_epoch, hint_store=hint_store
         )
-        self._batcher.register(task_id, entry)
+        self._batcher.register((task_id, lease_epoch), entry)
         return entry.hint
 
-    def unregister(self, task_id: uuid.UUID) -> None:
-        self._batcher.unregister(task_id)
+    def unregister(self, task_id: uuid.UUID, lease_epoch: int) -> None:
+        self._batcher.unregister((task_id, lease_epoch))
 
     async def renew(
         self,
@@ -613,6 +613,7 @@ class WorkerLoop:
         instance_id: str | None = None,
         cancel_hints: CancelHintStore | None = None,
         wakeup: WakeupListener | None = None,
+        notifier: WakeupNotifier | None = None,
         settings_client: PlatformSettingsClient | None = None,
         agentic: TaskExecutorProtocol | None = None,
         operations: OperationReader | None = None,
@@ -644,7 +645,7 @@ class WorkerLoop:
                 session_factory,
                 operations,
                 interval_sec=self._settings.worker_poll_interval_sec,
-                wakeup=self._wakeup,
+                wakeup=self._wakeup, notifier=notifier,
             )
             if operations is not None
             else None
@@ -723,44 +724,43 @@ class WorkerLoop:
             return await database_now(session)
 
     async def run_forever(self) -> None:
-        """领取循环：有界任务池，本地有槽才领取；执行独立监督。
-
-        每拍只做一件快事：把空闲槽填满（`run_pending` 不等待任何执行收尾）；空闲时按 poll
-        间隔等待，`muad:task:wakeup` hint 可提前唤醒。长跑/卡死的片段因此不会把领取排在自己后面；
-        回收由**独立**的 `run_maintenance_forever` 按自己的节拍驱动（design §3.2
-        「reclaim/调度/投递独立循环」）。
-        """
+        """A restarted claim loop shares the live slots and heartbeats owned by the process."""
         logger.info("execution_slots_configured", extra={"slots": self._slots.slot_limit})
-        try:
-            while True:
-                self._slots.consume_release()
-                started = 0
-                try:
-                    started = await self.run_pending()
-                except Exception:
-                    logger.exception("worker_loop_tick_failed")
-                    record_loop_tick("worker.claim", "failed")
-                else:
-                    record_loop_tick("worker.claim", "ok")
-                if started == 0:
-                    await self._wait_for_work()
-        except asyncio.CancelledError:
-            # 退出时叫停全部本地片段（执行器自己收尾整组子进程）；终止超时显式失败。
-            await self.aclose()
-            raise
+        while True:
+            self._slots.consume_release()
+            budget = self.slot_limit - self.execution_count
+            if not budget:
+                with waiting_for_capacity("worker.claim"):
+                    await self._slots.wait_release()
+                continue
+            signal = self._wakeup.arm(Wakeup.CLAIM)
+            try:
+                started = await self.run_pending()
+            except Exception:
+                logger.exception("worker_loop_tick_failed")
+                record_loop_tick("worker.claim", "failed")
+            else:
+                record_loop_tick("worker.claim", "ok")
+                if started == budget:
+                    continue
+            await self._wait_for_work(signal)
 
-    async def _wait_for_work(self) -> None:
+    async def _wait_for_work(self, signal: asyncio.Event) -> None:
         """等待本地槽位释放、Redis 提交 hint 或轮询兜底，三者任一即可。"""
-        timeout = self._settings.worker_poll_interval_sec
-        hint = asyncio.create_task(self._wakeup.wait(timeout))
-        released = asyncio.create_task(self._slots.wait_release(timeout))
+        timeout = self._claimer.idle_delay()
+        hint = asyncio.create_task(self._wakeup.wait(timeout, signal))
+        released = asyncio.create_task(self._slots.wait_release())
         try:
-            await asyncio.wait({hint, released}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({hint, released}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in (hint, released):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(hint, released, return_exceptions=True)
+        if not hint.cancelled() and hint.exception() is not None:
+            logger.warning("worker_wakeup_failed", exc_info=hint.exception())
+            record_loop_tick("worker.claim", "failed")
+            await asyncio.sleep(timeout)
 
     async def run_queue_depth_forever(self) -> None:
         """周期采样可领取队列深度；与领取事务独立，失败保留上次成功值。"""
@@ -814,14 +814,13 @@ class WorkerLoop:
         await self._async_sweeper.run_forever()
 
     async def run_pending(self, *, now: datetime | None = None) -> int:
-        """把空闲槽填满：本地有槽才 claim，**不等待任何执行收尾**。
-
-        每个槽拿到任务后立即成为独立监督任务（执行 + 心跳），本循环只负责"领到槽满"。
-        返回本次新占用的槽数。
-        """
+        """Limit attempts to the initial vacancies even if short jobs finish during claim."""
         started = 0
-        while await self._claim_into_slot(now=now) is not None:
+        for _ in range(self.slot_limit - self.execution_count):
+            if await self._claim_into_slot(now=now) is None:
+                break
             started += 1
+            mark_loop_progress("worker.claim")
         return started
 
     async def _claim_into_slot(self, *, now: datetime | None) -> TaskExecution | None:
@@ -835,7 +834,7 @@ class WorkerLoop:
         task = await self._claim_into_slot(now=now)
         if task is None:
             return None
-        await self._slots.wait_completion(task.id)
+        await self._slots.wait_completion(task.id, task.lease_epoch)
         return task.id
 
     async def aclose(self) -> None:
@@ -863,26 +862,41 @@ class WorkerLoop:
             while True:
                 if not await self._supervise_segment(task, now=now):
                     return
-                refreshed = await self._reload_task(task.id)
+                refreshed = await self._reload_task(task)
                 if refreshed is None:
                     return
                 task = refreshed
 
-    async def _reload_task(self, task_id: uuid.UUID) -> TaskExecution | None:
-        """继续同一租约前重读执行行：checkpoint/状态以库里的为准，不用本地旧副本。"""
+    def _claimed(self, task: TaskExecution) -> ExecutionIdentity:
+        return ExecutionIdentity(task.tenant_id, task.id, self._instance_id, task.lease_epoch)
+
+    async def _reload_task(self, task: TaskExecution) -> TaskExecution | None:
+        """重读当前租约的行，即使 owner 相同也绝不跨代续跑。"""
         async with self._session_factory() as session:
-            return await session.get(TaskExecution, task_id)
+            return (await session.scalars(select(TaskExecution).where(
+                self._claimed(task).active_at(func.statement_timestamp()),
+            ))).one_or_none()
 
     async def _supervise_segment(self, task: TaskExecution, *, now: datetime | None) -> bool:
-        """跑一段执行；返回 True 表示等待前结果已到、应在同一租约里继续。"""
-        moment = now if now is not None else await self._pg_clock()
+        """每段执行前在原取时语句复核执行权。"""
+        if task.lease_owner != self._instance_id:
+            return False
+        clock = sa.literal(now) if now is not None else func.statement_timestamp()
+        async with self._session_factory() as session, session.begin():
+            moment: datetime | None = await session.scalar(
+                select(clock).where(self._claimed(task).active_at(clock))
+            )
+            if moment is None:
+                await self._resolve_cas_miss(session, task)
+                return False
+        return await self._run_segment(task, moment, now)
+
+    async def _run_segment(self, task: TaskExecution, moment: datetime, now: datetime | None) -> bool:
         cancelled = asyncio.Event()
         expired = asyncio.Event()
         execution = asyncio.create_task(self._resolve_executor().execute(task))
         heartbeat = asyncio.create_task(
-            self._heartbeat(
-                task.id, execution, cancelled, expired, lease_epoch=task.lease_epoch
-            )
+            self._heartbeat(task.id, execution, cancelled, expired, lease_epoch=task.lease_epoch)
         )
         try:
             await self._supervise(execution, heartbeat)
@@ -905,6 +919,12 @@ class WorkerLoop:
             # 结果解析放在 try 内（评审 #14）：违反 Skill 协议的结果是**确定性**失败，必须
             # 和别的执行异常走同一条收尾（FAILED），而不是原地冒泡让任务卡在无心跳的 RUNNING。
             outcome = interpret_execution(result, now=moment)
+        except AgenticLeaseLost:
+            await self._stop_heartbeat(heartbeat)
+            logger.warning("agentic_lease_lost", extra={"execution_id": str(task.id)})
+            async with self._session_factory() as session, session.begin():
+                await self._resolve_cas_miss(session, task)
+            return False
         except asyncio.CancelledError:
             # 池关闭/进程退出：停止心跳并叫停整组本地执行，再让取消继续传播。
             await self._stop_heartbeat(heartbeat)
@@ -919,6 +939,11 @@ class WorkerLoop:
             await self._handle_failure(task, exc, now=now, result=partial)
             return False
         await self._stop_heartbeat(heartbeat)
+        return await self._finish_segment(task, outcome, now)
+
+    async def _finish_segment(
+        self, task: TaskExecution, outcome: TaskOutcome, now: datetime | None
+    ) -> bool:
         # 截止判定用**执行真正结束的时刻**，不是本轮 tick 的起点——Skill 可能跑了五分钟。
         # 该时刻取 PG 服务端时钟（B-235）：进程钟偏差不得让超期结果写成 COMPLETED。
         finished_at = now if now is not None else await self._pg_clock()
@@ -1113,14 +1138,15 @@ class WorkerLoop:
                 tenant_id=task.tenant_id,
                 actor_user_id=task.actor_user_id,
                 execution_id=task.id,
+                waiting=watermarks,
             )
+            refreshed = advance_watermarks(watermarks, views)
         except TaskOperationError as exc:
             logger.warning(
                 "agentic_ready_check_unavailable",
                 extra={"execution_id": str(task.id), "code": exc.code},
             )
             return False, payload
-        refreshed = advance_watermarks(watermarks, views)
         return all_settled(refreshed), payload_from_watermarks(refreshed)
 
     async def _continue_in_lease(self, task: TaskExecution, outcome: TaskOutcome) -> bool:
@@ -1250,22 +1276,7 @@ class WorkerLoop:
         """挂起边界上的 Kernel checkpoint：与等待状态同一事务（恢复的唯一依据）。"""
         if outcome.checkpoint_state is None:
             return
-        next_no = (
-            select(func.coalesce(func.max(TaskExecutionCheckpoint.checkpoint_no), 0) + 1)
-            .where(
-                TaskExecutionCheckpoint.tenant_id == task.tenant_id,
-                TaskExecutionCheckpoint.execution_id == task.id,
-            )
-            .scalar_subquery()
-        )
-        await session.execute(
-            insert(TaskExecutionCheckpoint).values(
-                tenant_id=task.tenant_id,
-                execution_id=task.id,
-                checkpoint_no=next_no,
-                state_json=dict(outcome.checkpoint_state),
-            )
-        )
+        await append_checkpoints(session, [(task.tenant_id, task.id, outcome.checkpoint_state)])
 
     async def reclaim_expired(self, *, now: datetime | None = None) -> int:
         """Bounded PG scan; each root tree is settled in its own ordered transaction."""
@@ -1418,20 +1429,8 @@ class WorkerLoop:
         )
         async with self._session_factory() as session, session.begin():
             moment = now if now is not None else await database_now(session)
-            if await self._terminal(session, task, change, moment, require_not_cancelled=True):
-                return
-            # CAS 落败有三种原因，结论各不相同：显式取消 → CANCELLED（即使已过期限）；
-            # 过期 → `FAILED(TASK_DEADLINE_EXCEEDED)`；失约 → 无权写任何结论。
-            if await self._terminal(
-                session,
-                task,
-                TerminalChange(status=TerminalStatus.CANCELLED, cancel_requested=True),
-                moment,
-                require_cancel_requested=True,
-            ):
-                return
-            if moment >= task.deadline_at:
-                await self._deadline_terminal(session, task, moment)
+            if not await self._terminal(session, task, change, moment, require_not_cancelled=True):
+                await self._resolve_cas_miss(session, task)
 
     async def _handle_failure(
         self,
@@ -1505,20 +1504,27 @@ class WorkerLoop:
 
     async def _resolve_cas_miss(self, session: AsyncSession, task: TaskExecution) -> None:
         """仅在写入被拒时取锁后时间。失约不写，明确取消优先于超期。"""
-        moment = await database_now(session)
-        if await self._terminal(
-            session, task,
-            TerminalChange(status=TerminalStatus.CANCELLED, cancel_requested=True),
-            moment, require_cancel_requested=True,
-        ):
+        clock = func.statement_timestamp()
+        row = (await session.execute(
+            select(TaskExecution.cancel_requested, TaskExecution.deadline_at, clock)
+            .where(self._claimed(task).owned(), TaskExecution.lease_until > clock)
+        )).one_or_none()
+        if row is None:
             return
-        if moment >= task.deadline_at:
+        cancelled, deadline, moment = row
+        if cancelled:
+            await self._terminal(
+                session, task, TerminalChange(status=TerminalStatus.CANCELLED, cancel_requested=True),
+                moment, require_cancel_requested=True,
+            )
+        elif moment >= deadline:
             await self._deadline_terminal(session, task, moment)
 
     async def _mark_deadline_exceeded(self, task: TaskExecution, *, now: datetime | None) -> None:
         async with self._session_factory() as session, session.begin():
             moment = now if now is not None else await database_now(session)
-            await self._deadline_terminal(session, task, moment)
+            if not await self._deadline_terminal(session, task, moment):
+                await self._resolve_cas_miss(session, task)
 
     async def _deadline_terminal(
         self, session: AsyncSession, task: TaskExecution, moment: datetime
@@ -1751,7 +1757,7 @@ class WorkerLoop:
                     execution.cancel()
                     return
         finally:
-            batcher.unregister(task_id)
+            batcher.unregister(task_id, lease_epoch)
 
     async def _renew_with_retry_batch(
         self,

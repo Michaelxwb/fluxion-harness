@@ -238,10 +238,12 @@ async def test_selected_endpoint_budget_reuses_reservation_and_sizes_off_loop(
     inner, capacity = AsyncMock(), AsyncMock()
     inner.complete.return_value = ModelResponse("ok", "stop")
     pool = PooledModelProvider(
-        scope=Mock(tenant_id="test", policy=PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)),
+        scope=Mock(tenant_id="test", deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+                   policy=PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)),
         allocator=AsyncMock(), capacity=capacity, credentials=AsyncMock(),
         provider_factory=lambda _: inner, model=request.model_id,
     )
+    capacity.settle.return_value.state = "SETTLED"
     allocation = Mock(
         lease_until=datetime.now(UTC) + timedelta(minutes=1), lease_epoch=1, lease_owner="test", reused=False,
     )
@@ -340,3 +342,51 @@ async def test_image_metrics_report_only_fixed_outcomes(monkeypatch: pytest.Monk
     assert samples == {
         f'model_images_total{{outcome="{value}"}} 1' for value in ("original", "resize", "tile", "rejected")
     }
+
+
+@pytest.mark.parametrize("reason", ["REQUEST_TOO_LARGE", "CONTROL_UNAVAILABLE", "absent", "KEY_BUSY"])
+async def test_capacity_wait_stops_on_permanent_denial_unknown_or_cancel(
+    reason: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.agent import RunnerCancelled
+    from muad_api import ErrorCode
+
+    cancelled = asyncio.Event()
+    allocator = AsyncMock()
+    fail = AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE, data={"reason": reason})
+    allocator.allocate.side_effect = fail
+    pool = PooledModelProvider(
+        scope=Mock(tenant_id="test", deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+                   policy=PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)),
+        allocator=allocator, capacity=AsyncMock(), credentials=AsyncMock(),
+        provider_factory=AsyncMock(), model="test", cancel_event=cancelled,
+    )
+    projection = AsyncMock(side_effect=lambda *args, **kwargs: cancelled.set())
+    monkeypatch.setattr(pool, "_project_model_wait", projection)
+    async with asyncio.timeout(0.15):
+        with pytest.raises(RunnerCancelled if reason == "KEY_BUSY" else AppError):
+            await pool._allocate((), 100, uuid.uuid4())
+    assert projection.await_count == int(reason == "KEY_BUSY")
+    allocator.allocate.assert_awaited_once()
+
+
+async def test_old_segment_may_allocate_but_cannot_keep_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muad_api import ErrorCode
+
+    allocator = AsyncMock()
+    pool = PooledModelProvider(
+        scope=Mock(tenant_id="test", deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+                   policy=PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)),
+        allocator=allocator, capacity=AsyncMock(), credentials=AsyncMock(), model="test",
+        provider_factory=AsyncMock(), wait_since=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    monkeypatch.setattr(pool, "_project_model_wait", AsyncMock())
+    assert await pool._allocate((), 100, uuid.uuid4()) is allocator.allocate.return_value
+    allocator.allocate.side_effect = AppError(
+        ErrorCode.MODEL_CAPACITY_UNAVAILABLE, data={"reason": "KEY_BUSY"},
+    )
+    with pytest.raises(AppError) as error:
+        await pool._allocate((), 100, uuid.uuid4())
+    assert error.value is allocator.allocate.side_effect
+    assert error.value.data == {"reason": "KEY_BUSY"}
+    assert allocator.allocate.await_count == 2

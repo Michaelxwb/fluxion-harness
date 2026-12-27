@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
@@ -254,3 +254,40 @@ def install_metrics(app: FastAPI, registry: MetricsRegistry | None = None) -> Me
         return PlainTextResponse(target.render(), media_type=PROMETHEUS_CONTENT_TYPE)
 
     return target
+
+
+#: 时长桶上界（秒）。桶按累计语义记录：样本 `<=` 上界即计入该桶。
+LATENCY_BUCKETS_SECONDS: Final = (
+    0.0005,
+    0.001,
+    0.002,
+    0.005,
+    0.01,
+    0.02,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    30.0,
+)
+
+def _bound_suffix(bound: float) -> str:
+    """桶上界 → 指标名后缀（只能含字母数字下划线：`500us`/`50ms`/`1s`）。"""
+    if bound < 1.0:
+        micros = round(bound * 1_000_000)
+        return f"{micros // 1000}ms" if micros % 1000 == 0 else f"{micros}us"
+    return f"{bound:g}s"
+
+
+def record_duration(name: str, value: float, labels: Labels | None = None) -> None:
+    """记录调用方已校验的秒数，以累计桶、总秒数和总次数导出。"""
+    base = dict(labels or {})
+    for bound in LATENCY_BUCKETS_SECONDS:
+        if value <= bound:
+            inc_counter(f"{name}_le_{_bound_suffix(bound)}", 1, base)
+    inc_counter(f"{name}_sum", value, base)
+    inc_counter(f"{name}_count", 1, base)

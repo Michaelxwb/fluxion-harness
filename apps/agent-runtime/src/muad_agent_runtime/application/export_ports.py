@@ -51,6 +51,7 @@ def _artifact_ref(row: Artifact) -> ArtifactRef:
         media_type=row.media_type,
         filename=filename if isinstance(filename, str) else None,
         checksum=row.checksum,
+        version=row.version,
         size=row.size,
     )
 
@@ -95,8 +96,12 @@ class RuntimeDeliveryPort:
     def __init__(self, attachments: AttachmentToolSet) -> None:
         self._attachments = attachments
 
+    @property
+    def resource(self) -> str:
+        return self._attachments.delivery_resource
+
     async def deliver_registered(self, artifact: ArtifactRef) -> DeliveryReceipt:
-        return await self._attachments.deliver_registered_by_id(artifact.artifact_id)
+        return await self._attachments.deliver_export(artifact)
 
 
 class RuntimeExecutionLookupPort:

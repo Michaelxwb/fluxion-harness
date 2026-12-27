@@ -103,10 +103,6 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
     () => createScheduleListController({ port: client }),
     [client]
   );
-  const detail = useMemo(
-    () => createScheduleDetailController({ port: client }),
-    [client]
-  );
   const backgroundList = useMemo(
     () => createBackgroundTaskListController({ port: client }),
     [client]
@@ -139,6 +135,11 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
     [client]
   );
 
+  // 自动选中和手动换选都要丢弃上一份下载状态并释放 URL。
+  const detail = useMemo(
+    () => createScheduleDetailController({ port: client, onExecutionChange: downloads.reset }),
+    [client, downloads]
+  );
   const listState = useSyncExternalStore(list.subscribe, list.snapshot);
   const detailState = useSyncExternalStore(detail.subscribe, detail.snapshot);
   const downloadState = useSyncExternalStore(downloads.subscribe, downloads.snapshot);
@@ -160,6 +161,7 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
   useEffect(() => {
     if (!pendingView) return;
     void pending.load();
+    return () => pending.invalidate();
   }, [pendingView, pending]);
 
   // 列表态：进入/返回列表时读取当前筛选；详情态不读列表（避免两套事实互相覆盖）。
@@ -183,9 +185,10 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
   // 详情态：深链或列表点击都走同一入口；换 Schedule 时丢弃旧目标的在途响应。
   const agentId = listState.filters.agentId;
   useEffect(() => {
-    if (scheduleId === null) return;
+    if (pendingView || backgroundView || scheduleId === null) return;
     void detail.open(scheduleId, agentId);
-  }, [scheduleId, agentId, detail]);
+    return () => detail.invalidate();
+  }, [pendingView, backgroundView, scheduleId, agentId, detail]);
 
   const handleOpen = useCallback(
     (target: string) => {
@@ -233,20 +236,6 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
     },
     [detail]
   );
-
-  const handleOpenExecution = useCallback(
-    (executionId: string) => {
-      // 换执行 = 换产物身份：先丢弃上一份下载状态与兜底释放 URL。
-      downloads.reset();
-      void detail.openExecution(executionId);
-    },
-    [detail, downloads]
-  );
-
-  const handleCloseExecution = useCallback(() => {
-    downloads.reset();
-    detail.closeExecution();
-  }, [detail, downloads]);
 
   const handleDownloadArtifact = useCallback(
     (artifact: TaskArtifact) => {
@@ -433,8 +422,8 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
       onBack={handleBack}
       onRefresh={handleRefresh}
       onFirePage={handleFirePage}
-      onOpenExecution={handleOpenExecution}
-      onCloseExecution={handleCloseExecution}
+      onOpenExecution={(id) => void detail.openExecution(id)}
+      onCloseExecution={() => detail.closeExecution()}
       onDownloadArtifact={handleDownloadArtifact}
       actions={{
         state: actionsState,

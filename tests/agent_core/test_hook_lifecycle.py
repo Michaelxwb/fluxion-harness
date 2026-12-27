@@ -159,3 +159,37 @@ async def test_s05_on_interrupt_fires_for_clarification() -> None:
     # Runner 暴露 interrupt 入口（澄清/确认暂停），此处直接驱动 interrupt 通知
     await runner.notify_interrupt({"kind": "CLARIFICATION", "prompt": "which one?"})
     assert events == ["on_interrupt"]
+
+
+async def test_stable_schema_reused_only_until_end_of_one_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from muad_agent_core.tools import pipeline as module
+
+    build = Mock(wraps=module._argument_validator)
+    check = Mock(wraps=module._validate_arguments)
+    monkeypatch.setattr(module, "_argument_validator", build)
+    monkeypatch.setattr(module, "_validate_arguments", check)
+    registry = ToolRegistry()
+    _echo_tool(registry)
+    turns = [_tool_call(str(i), "echo", {"text": str(i)}) for i in range(3)] + [_text("done")]
+    runner = AgentRunner(provider=ScriptedModelProvider(turns * 2), registry=registry)
+    for n in (1, 2):
+        result = await runner.run(_request())
+        assert result.status == AgentRunStatus.COMPLETED and result.tool_calls == 3
+        assert build.call_count == n and check.call_count == 6 * n
+    assert check.call_args_list[0].args[0] is not check.call_args_list[6].args[0]
+
+
+async def test_no_tool_calls_create_no_validator_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from muad_agent_core.agent import runner as module
+
+    factory = Mock(side_effect=AssertionError("no tool validation expected"))
+    monkeypatch.setattr(module, "ArgumentValidators", factory)
+    registry = ToolRegistry()
+    _echo_tool(registry)
+    runner = AgentRunner(provider=ScriptedModelProvider([_text("done")]), registry=registry)
+    assert (await runner.run(_request())).tool_calls == 0
+    factory.assert_not_called()

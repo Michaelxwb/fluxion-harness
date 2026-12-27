@@ -28,8 +28,6 @@ from ..infrastructure.models.control import ArtifactDeliveryAudit
 #: 是同一个事实，不该因为走的路径不同而记两行。
 _IDEMPOTENCY_COLUMNS = ("tenant_id", "artifact_id", "route_key")
 _PARTIAL_UNIQUE_WHERE = sa.text("is_deleted = false")
-#: 终态：交付成功之后这一行不再被任何后续写覆盖
-_TERMINAL_OUTCOME = "DELIVERED"
 
 
 class ArtifactDeliveryAuditService:
@@ -37,12 +35,8 @@ class ArtifactDeliveryAuditService:
         self._session = session
 
     async def record(self, tenant_id: str, payload: ArtifactDeliveryAuditRequest) -> uuid.UUID:
-        """写一条交付审计：**同键更新同一行**，已 `DELIVERED` 的行原地不动。
-
-        用 `ON CONFLICT DO UPDATE ... WHERE` + 回查，而不是"先查再写"：并发重试时后者会两个
-        都查不到、各写一条，再靠唯一索引抛错。幂等的最终保证是那条 partial unique 索引，
-        这里只是顺着它走。
-        """
+        """同键并发由唯一索引仲裁。替代形式已送达时只允许升级为直接送达。"""
+        protected = ("DELIVERED",) if payload.outcome == "DELIVERED" else ("DELIVERED", "DEGRADED")
         insert_statement = pg_insert(ArtifactDeliveryAudit).values(
             tenant_id=tenant_id,
             artifact_id=payload.artifact_id,
@@ -53,7 +47,7 @@ class ArtifactDeliveryAuditService:
             reason_code=payload.reason_code,
             trace_id=payload.trace_id,
         )
-        await self._session.execute(
+        written = await self._session.scalar(
             insert_statement.on_conflict_do_update(
                 index_elements=list(_IDEMPOTENCY_COLUMNS),
                 index_where=_PARTIAL_UNIQUE_WHERE,
@@ -64,10 +58,12 @@ class ArtifactDeliveryAuditService:
                     "trace_id": insert_statement.excluded.trace_id,
                     "update_time": sa.func.now(),
                 },
-                # 已交付的行是终态：这里的 where 针对**既有行**，条件不成立就不更新
-                where=ArtifactDeliveryAudit.outcome != _TERMINAL_OUTCOME,
-            )
+                where=ArtifactDeliveryAudit.outcome.not_in(protected),
+            ).returning(ArtifactDeliveryAudit.id)
         )
+        if written is not None:
+            return written
+        # 冲突行已受保护，未执行 UPDATE 时 PostgreSQL 不返回该行。
         existing = await self._session.scalar(
             sa.select(ArtifactDeliveryAudit.id).where(
                 ArtifactDeliveryAudit.tenant_id == tenant_id,

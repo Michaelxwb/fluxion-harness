@@ -297,10 +297,11 @@ class _ConsoleProbe:
 
     async def _bots(self, request: Request) -> Response:
         self.bots_calls.append(dict(request.headers))
+        assert request.query_params.get("include_secret") == "false"
         return _json(
             {
                 "revision": self.revision,
-                "items": self.items,
+                "items": [dict(item, secret=None) for item in self.items],
                 "page": 1,
                 "page_size": 20,
                 "total": len(self.items),
@@ -1160,6 +1161,8 @@ async def test_b296_request_plane_opens_no_channel_connections(
             console_probe.revision = "rev-b296-2"
             console_probe.items = [_bot_payload(WECOM_BOT_ID, WECOM_SECRET_2)]
             await app.state.bot_snapshot.refresh()
+            assert app.state.bot_snapshot.revision == console_probe.revision
+            assert all(item.secret is None for item in app.state.bot_snapshot.items)
             assert probe.connections == [], "快照刷新也不得开渠道连接"
             adapter = app.state.registry.get("WECOM")
             assert isinstance(adapter, WebhookChannelAdapter)
@@ -1252,3 +1255,92 @@ async def test_b296_sse_subscriber_limit_rejects_explicitly_before_opening_the_o
                 message="重订流结束后账本未归零",
             )
             await _flush_redis(redis_url)
+
+
+@pytest.mark.asyncio
+async def test_actual_pool_acquisition_separates_network_wait_and_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_api import metrics
+    from muad_im_gateway.infrastructure.http_clients import build_pool_client
+
+    from scripts.capacity.diag import histogram_summary, parse_metrics
+
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    settings = SharedSettings(stream_http_max_connections=1, stream_http_max_keepalive=1,
+                              egress_http_max_connections=1, egress_http_max_keepalive=1)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        if b"/hold" in request:
+            started.set()
+            await release.wait()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server, \
+            build_pool_client(settings, "stream") as client, build_pool_client(settings, "egress") as short:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        first = asyncio.create_task(client.get(url + "/hold"))
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await short.get(url)).status_code == 200
+        with pytest.raises(httpx.PoolTimeout):
+            await client.get(url, timeout=httpx.Timeout(2, pool=.04))
+        cancelled = asyncio.create_task(client.get(url))
+        await asyncio.sleep(.02)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        last = asyncio.create_task(client.get(url))
+        await asyncio.sleep(.05)
+        release.set()
+        assert [r.status_code for r in await asyncio.gather(first, last)] == [200, 200]
+    samples = parse_metrics(metrics.render_metrics())
+    for status in ("immediate", "waited", "timeout", "cancelled"):
+        histogram = histogram_summary(samples, "gateway_http_pool_acquire_seconds",
+                                      labels={"pool": "stream", "status": status})
+        assert histogram and histogram.count == 1
+        assert histogram.mean < .03 if status == "immediate" else histogram.mean >= .01
+    for scope, value in (("active", 0), ("peak", 1)):
+        assert sorted(s.value for s in samples if s.name == "gateway_http_pool_" + scope) == [value, value]
+
+
+@pytest.mark.parametrize(
+    ("remote", "webhook"), [("", False), ("REMOTE", False), ("", True), ("REMOTE", True)],
+)
+async def test_inbound_requires_declared_channel_even_with_empty_snapshot(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    remote: str,
+    webhook: bool,
+) -> None:
+    console_probe.items = []
+    url = _isolated_redis_url()
+    await _flush_redis(url)
+    await _seed_chat_session(url)
+    _install_gateway_env(
+        monkeypatch, console_url=stub_console.url, runtime_url=stub_console.url,
+        artifact_root=tmp_path, redis_url=url, GATEWAY_ROUTED_CHANNELS=remote,
+    )
+    if not webhook:
+        monkeypatch.setenv("GATEWAY_WEBHOOK_CHANNELS", "")
+    expected = bool(remote) or webhook
+    names = (SNAPSHOT_LOOP_NAME, "gateway.notifications", "gateway.inbound.stream")
+    async with _running_gateway() as base:
+        live = _loop_tasks(names)
+        assert names[0] in live and names[1] in live
+        assert (names[2] in live) is expected
+        assert app.state.stream_reliant is expected
+        if not expected:
+            assert not any(t.get_name().startswith("gateway.inbound.") for t in asyncio.all_tasks())
+        async with httpx.AsyncClient(base_url=base, cookies=_chat_cookies()) as client:
+            for path in ("/healthz", "/readyz", "/api/v1/webchat/client-config"):
+                result = await client.get(path, headers=_chat_headers())
+                assert result.status_code == 200
+        assert not console_probe.principal_calls
+    assert all(task.done() for task in live.values())

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -42,6 +43,8 @@ import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_agent_runtime.api.deps import get_platform_settings_client
 from muad_agent_runtime.application.attachments.inbound import commit_inbound_attachments
+from muad_agent_runtime.application.channel_retention import cleanup_staging_uploads
+from muad_agent_runtime.application.channel_uploads import register_staged_upload, upload_limits_from_settings
 from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.db import get_session_factory
@@ -53,6 +56,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     RunRecord,
 )
+from muad_artifact_store import NfsArtifactStore
+from muad_artifact_store.webchat_staging import UploadPublication
 from muad_common import SharedSettings
 from muad_contracts.webchat import WebchatUpload
 
@@ -547,7 +552,10 @@ async def test_b258_registration_rejects_arbitrary_paths_and_duplicate_keys(
     tenant = upload_tenant
     entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
 
-    for bad_key in ("", "/absolute/path", "../escape", "webchat/../escape", "webchat\\staging"):
+    for bad_key in (
+        "", "/absolute/path", "../escape", "webchat/../escape", "webchat\\staging",
+        "runs/other/files", "webchat/staging/.pending/other", "webchat/staging/abc",
+    ):
         denied = await _post_upload(
             client, tenant, _upload_body(tenant, entry_id=entry, storage_key=bad_key)
         )
@@ -945,3 +953,146 @@ async def test_cancellation_during_commit_preserves_committed_uploads() -> None:
         await operation
     assert uncommitted_files == []
     session.commit.assert_awaited_once()
+
+
+def _pending_publication(
+    root: Path, tenant: TenantContext, entry: uuid.UUID, key: str
+) -> Path:
+    publication = UploadPublication(NfsArtifactStore(root), tenant.tenant_id, key)
+    marker = publication.marker(tenant.platform_user_id, entry, DOC_CHECKSUM)
+    marker.parent.mkdir(parents=True, exist_ok=False)
+    marker.write_bytes(DOC_BYTES)
+    os.link(marker, root / key)
+    return marker
+
+
+async def _sweep_uploads(
+    root: Path, tenant_id: str, *, grace: float = 0, batch: int = 10
+) -> None:
+    async with get_session_factory().begin() as session:
+        await cleanup_staging_uploads(
+            session, artifact_root=root, tenant_id=tenant_id, grace_seconds=grace, batch_size=batch
+        )
+
+
+async def test_disconnected_registration_grace_and_late_post_cannot_create_dangling_row(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path
+) -> None:
+    root, tenant = isolated_artifact_root, upload_tenant
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    keys = [f"webchat/staging/{uuid.uuid4().hex}" for _ in range(2)]
+    markers = [_pending_publication(root, tenant, entry, key) for key in keys]
+    await _sweep_uploads(root, tenant.tenant_id, grace=3600)
+    await _sweep_uploads(root, uuid.uuid4().hex)
+    assert all(m.samefile(root / key) for m, key in zip(markers, keys, strict=True))
+    async with get_session_factory().begin() as session:
+        await cleanup_staging_uploads(
+            session, tenant_id=tenant.tenant_id, artifact_root=root, grace_seconds=0, batch_size=1
+        )
+        key, = [key for key in keys if not (root / key).exists()]
+        late = asyncio.create_task(
+            _post_upload(client, tenant, _upload_body(tenant, entry_id=entry, storage_key=key))
+        )
+        await asyncio.sleep(0.05)
+        assert not late.done(), "清理持锁时迟到登记必须等待"
+    response = await asyncio.wait_for(late, timeout=3)
+    assert response.json()["code"] == "UPLOAD_EXPIRED"
+    assert await _upload_count(tenant.tenant_id) == 0
+    for _ in range(2):
+        await _sweep_uploads(root, tenant.tenant_id)
+    assert all(not p.exists() for p in [*markers, *(root / key for key in keys)])
+
+
+async def test_uncommitted_registration_is_skipped_and_reconciled_after_commit(
+    upload_tenant: TenantContext, isolated_artifact_root: Path
+) -> None:
+    root, tenant = isolated_artifact_root, upload_tenant
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    key = f"webchat/staging/{uuid.uuid4().hex}"
+    marker = _pending_publication(root, tenant, entry, key)
+    async with get_session_factory().begin() as writer:
+        row = await register_staged_upload(
+            writer, tenant_id=tenant.tenant_id, user_id=tenant.platform_user_id, entry_id=entry,
+            storage_key=key, kind="DOCUMENT", media_type="application/pdf", checksum=DOC_CHECKSUM,
+            filename="sample.pdf", size=len(DOC_BYTES), limits=upload_limits_from_settings(None),
+        )
+        await asyncio.wait_for(_sweep_uploads(root, tenant.tenant_id), timeout=2)
+        assert marker.samefile(root / key)
+    await _sweep_uploads(root, tenant.tenant_id)
+    assert not marker.exists() and (root / key).read_bytes() == DOC_BYTES
+    assert not (await _upload_row(row.id)).is_deleted
+
+
+async def test_lost_response_keeps_upload_usable_and_expiry_preserves_run_artifact(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path
+) -> None:
+    root, tenant = isolated_artifact_root, upload_tenant
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    key = f"webchat/staging/{uuid.uuid4().hex}"
+    marker = _pending_publication(root, tenant, entry, key)
+    assert (await _post_upload(client, tenant, _upload_body(
+        tenant, entry_id=entry, storage_key=key
+    ))).status_code == 200
+    # 模拟回执未到 Gateway，保留其临时链接，从 Owner 事实恢复登记身份。
+    async with get_session_factory()() as session:
+        upload_id = (await session.scalars(sa.select(ChannelUpload.id).where(
+            ChannelUpload.tenant_id == tenant.tenant_id, ChannelUpload.storage_key == key
+        ))).one()
+    await _sweep_uploads(root, tenant.tenant_id)
+    assert not marker.exists() and (root / key).read_bytes() == DOC_BYTES
+    conversation_id = await _seed_conversation(tenant, entry_id=entry)
+    response = await _submit_run(client, tenant, _run_payload(
+        tenant, conversation_id=conversation_id, entry_id=entry, upload_ids=[upload_id]
+    ))
+    assert response.status_code == 200
+    artifact, = await _artifact_rows(tenant.tenant_id)
+    await _expire_upload(upload_id)
+    await _sweep_uploads(root, tenant.tenant_id)
+    assert (await _upload_row(upload_id)).is_deleted
+    assert not (root / key).exists()
+    assert (root / artifact.storage_key).read_bytes() == DOC_BYTES
+
+
+@pytest.mark.parametrize("fault", ["owner", "entry", "digest", "replaced", "symlink", "unreadable"])
+async def test_ambiguous_or_replaced_files_survive_even_expiry(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: str,
+) -> None:
+    root, tenant = isolated_artifact_root, upload_tenant
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    key = f"webchat/staging/{uuid.uuid4().hex}"
+    target = root / key
+    marker = _pending_publication(root, tenant, entry, key)
+    response = await _post_upload(client, tenant, _upload_body(tenant, entry_id=entry, storage_key=key))
+    assert response.status_code == 200
+    upload_id = uuid.UUID(response.json()["data"]["upload_id"])
+    if fault in {"owner", "entry"}:
+        async with get_session_factory().begin() as session:
+            row = await session.get(ChannelUpload, upload_id)
+            assert row is not None
+            if fault == "owner":
+                row.user_id = uuid.uuid4()
+            else:
+                row.entry_id = uuid.uuid4()
+    elif fault == "digest":
+        target.write_bytes(b"!" * len(DOC_BYTES))
+    elif fault in ("replaced", "symlink"):
+        target.unlink()
+        if fault == "replaced":
+            target.write_bytes(DOC_BYTES)
+        else:
+            target.symlink_to(marker)
+    else:
+        original = Path.open
+
+        def fail(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path in (marker, target):
+                raise PermissionError()
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail)
+    await _expire_upload(upload_id)
+    await _sweep_uploads(root, tenant.tenant_id)
+    assert marker.exists() and target.exists()
+    assert not (await _upload_row(upload_id)).is_deleted
+    assert "staged_upload_pending" in caplog.text

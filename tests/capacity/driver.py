@@ -10,9 +10,9 @@
 - **显式失败账目**：每一轮的结果都落一条 `TurnResult`，失败按 `FailureKind` 分类并带 HTTP 状态/
   细节；整体用户超时也记一条合成失败行 —— 不静默丢样本、不做选择性排除。
 - **控制面独立探测**：取消（Gateway API-08）、确认（API-08 resume）、续租（Runtime API-17
-  预占→续租→结算）各自独立请求、独立客户端、独立计时，在负载窗口内执行；结局显式分类，
+  预占→续租→结算）各自独立请求、独立客户端、独立计时，在统计窗关闭后执行；结局显式分类，
   取消的真实效果回读 PG 行取证。
-- **并发采样**：负载期间按节拍采样真实 PG（非终态受理数/等待数/执行数）与在飞 SSE 数，
+- **并发采样**：负载期间按节拍读取业务库活动和在飞 SSE 数，闭窗后回放本轮持久阶段，
   形成 `ConcurrencySample` 序列；四单元 `/metrics` 与模型探针控制面在负载前后各取一次快照。
 
 `run()` 是同步入口（在私有线程的事件循环里跑），与验收套件的同步用例同口径。
@@ -23,10 +23,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import time
 import uuid
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -37,6 +38,8 @@ from tests.acceptance.capacity.stack import run_async
 from tests.capacity.metrics import (
     TERMINAL_RUN_STATUSES,
     LatencySummary,
+    PgActivity,
+    PgMeasurement,
     PostgresMetrics,
     PostgresRate,
     PostgresSnapshot,
@@ -107,8 +110,19 @@ class LoadScale:
     steady_sec: int
     turns_per_user: int
     think_time_scale: float = 1.0
+    arrivals_per_sec: float | None = None
+    max_drift_ms: float | None = None
+    drain_sec: float = 0.0
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.drain_sec) or self.drain_sec < 0:
+            raise DriverError("排空时间必须为有限非负数")
+        if self.arrivals_per_sec is not None or self.max_drift_ms is not None:
+            for value in (self.arrivals_per_sec, self.max_drift_ms):
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise DriverError("固定到达率和最大漂移必须同时声明为有限正数")
+            if self.ramp_sec or self.turns_per_user != 1:
+                raise DriverError("固定到达按独立会话发送，每会话一轮，无 ramp")
         if self.users < 1:
             raise DriverError(f"scale.users 必须 ≥ 1，收到 {self.users}")
         if self.ramp_sec < 0:
@@ -160,12 +174,13 @@ def plan_users(workload: WorkloadProfile, *, scale: LoadScale | None = None) -> 
         for turn in range(turns):
             quantile = (index * turns + turn + 1) / total
             raw_think = sample_distribution(workload.input_distribution.think_time_ms, quantile)
-            think_times.append(max(1, round(raw_think * factor)))
+            think_times.append(round(raw_think * factor))
             text_bytes.append(sample_distribution(workload.input_distribution.text_bytes, quantile))
         plans.append(
             UserPlan(
                 index=index,
-                start_offset_sec=ramp_sec * (index + 1) / users,
+                start_offset_sec=(index / scale.arrivals_per_sec if scale and scale.arrivals_per_sec
+                                  else ramp_sec * (index + 1) / users),
                 think_times_ms=tuple(think_times),
                 text_bytes=tuple(text_bytes),
             )
@@ -209,6 +224,7 @@ class LoadTarget:
     notification_transport: str = "poll"
     notification_page_size: int = 20
     hold_after_turns_sec: float = 0.0
+    expected_reply: str | None = None
 
     def __post_init__(self) -> None:
         for name, url in (("base_url", self.base_url), ("runtime_url", self.runtime_url)):
@@ -265,6 +281,7 @@ class FailureKind(StrEnum):
     SSE_ERROR = "SSE_ERROR"
     TERMINAL_MISSING = "TERMINAL_MISSING"
     RUN_FAILED = "RUN_FAILED"
+    NOT_SENT = "NOT_SENT"
     USER_DEADLINE_EXCEEDED = "USER_DEADLINE_EXCEEDED"
 
 
@@ -277,7 +294,7 @@ class TurnResult:
     conversation_id: str | None
     run_id: str | None
     text_bytes: int
-    started_at: float
+    started_at: float | None
     admission_ms: float | None
     first_delta_ms: float | None
     stream_ms: float | None
@@ -286,6 +303,11 @@ class TurnResult:
     http_status: int | None
     failure: FailureKind | None
     detail: str = ""
+    planned_at: float | None = None
+    dispatched_at: float | None = None
+    backpressure: bool = False
+    persisted_status: str | None = None
+    completion_events: int = 0
 
 
 class ControlProbeKind(StrEnum):
@@ -338,6 +360,7 @@ class NotificationPoll:
     next_seq: int
     items: int
     error: str
+    kind: str = "poll"
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +385,8 @@ class ConcurrencySample:
     connections_total: int = 0
     connections_idle_in_tx: int = 0
     connections_waiting: int = 0
+    connections_active: int = 0
+    locks_waiting: int = 0
     idle_in_tx_queries: tuple[tuple[str, float], ...] = ()
 
 
@@ -403,7 +428,7 @@ class LoadReport:
     steady_violations: tuple[SteadyWindowViolation, ...] = ()
 
     def attempts(self) -> int:
-        return len(self.turns)
+        return sum(turn.failure != FailureKind.NOT_SENT for turn in self.turns)
 
     @property
     def planned_attempts(self) -> int:
@@ -443,18 +468,17 @@ class LoadReport:
         )
 
     def postgres_rate(self) -> PostgresRate:
-        return postgres_rate(
-            self.postgres_before,
-            self.postgres_after,
-            wal_growth_bytes=self.wal_growth_bytes,
-        )
+        return postgres_rate(self.postgres_before, self.postgres_after)
 
     def notification_latency(self) -> LatencySummary | None:
-        samples = [poll.latency_ms for poll in self.notification_polls]
+        samples = [
+            poll.latency_ms for poll in self.notification_polls
+            if poll.kind != "disconnect" and not poll.error
+        ]
         return summarize_latencies(samples) if samples else None
 
     def admitted(self) -> tuple[TurnResult, ...]:
-        return tuple(turn for turn in self.turns if turn.admission_ms is not None)
+        return tuple(turn for turn in self.turns if turn.run_id is not None)
 
     def completed(self) -> tuple[TurnResult, ...]:
         return tuple(turn for turn in self.turns if turn.terminal_status is not None)
@@ -505,7 +529,8 @@ def _text_of_bytes(size: int) -> str:
     """按 UTF-8 字节裁剪的真实正文（≤ size 字节且非空）。"""
     unit = _TEXT_UNIT.encode("utf-8")
     repeats = size // len(unit) + 1
-    return (unit * repeats)[: max(size, len(unit))].decode("utf-8", errors="ignore")
+    prefix = (unit * repeats)[:size].decode("utf-8", errors="ignore")
+    return prefix + "x" * (size - len(prefix.encode()))
 
 
 def _error_code(response: httpx.Response) -> str | None:
@@ -519,14 +544,83 @@ def _error_code(response: httpx.Response) -> str | None:
     return None
 
 
-def _body_detail(response: httpx.Response | bytes, limit: int = 200) -> str:
-    # SSE 失败分支传的是 `await stream.aread()` 的 bytes（不是 Response）：按 UTF-8 容错解码，
-    # 否则诊断路径自身抛 AttributeError 掩盖真实失败。
-    if isinstance(response, (bytes, bytearray)):
-        text = bytes(response).decode("utf-8", errors="replace")
-    else:
-        text = response.text
-    return text.strip().replace("\n", " ")[:limit]
+def _body_detail(response: httpx.Response | bytes) -> str:
+    if isinstance(response, bytes):
+        return "流请求被拒绝"
+    return f"HTTP {response.status_code}"
+
+
+async def notification_sequences(
+    response: httpx.Response, cursor: int, *, ready: asyncio.Event | None = None,
+) -> AsyncIterator[int]:
+    """只在空行提交完整通知。控制帧和断线处的半帧都不得改变恢复游标。"""
+    event, identity, data = "", None, []
+    async for line in response.aiter_lines():
+        if line:
+            key, _, value = line.partition(":")
+            if key == "event":
+                event = value.strip()
+            elif key == "id":
+                identity = value.strip()
+            elif key == "data":
+                data.append(value)
+            continue
+        if event == "notification":
+            if identity is None or (ready is not None and not ready.is_set()):
+                raise ValueError("未就绪或通知 ID 缺失")
+            seq = int(identity)
+            if seq < 1 or json.loads("\n".join(data))["notification"]["seq"] != seq:
+                raise ValueError("通知 ID 与正文序号不符")
+            if seq > cursor:
+                cursor = seq
+                yield seq
+        elif event == "ready":
+            if identity is not None or json.loads("\n".join(data)) != {}:
+                raise ValueError("通知 ready 控制帧非法")
+            if ready is not None:
+                if ready.is_set():
+                    raise ValueError("通知 ready 重复")
+                ready.set()
+        elif event not in ("", "heartbeat"):
+            raise ValueError("未知通知事件")
+        event, identity, data = "", None, []
+    if ready is not None and not ready.is_set():
+        raise ValueError("通知未就绪已断开")
+
+
+@dataclass(slots=True)
+class _VisibleReply:
+    text: str = ""
+    next_part: int = 0
+    parts: int = 0
+
+    def consume(self, event: str, line: str) -> None:
+        payload = json.loads(line.partition(":")[2])["data"]
+        if event == "message.snapshot":
+            index, count = payload["part_index"], payload["part_count"]
+            if index == 0:
+                self.text, self.next_part, self.parts = "", 0, count
+            if self.next_part != index or self.parts != count or index >= count:
+                raise ValueError("快照分片缺失")
+            self.next_part += 1
+        elif self.next_part != self.parts:
+            raise ValueError("快照未完成")
+        self.text += payload["text"]
+
+    def matches(self, expected: str) -> bool:
+        return self.next_part == self.parts and self.text == expected
+
+
+def _stream_result(
+    first: float | None, count: int, terminal: str | None, reply: _VisibleReply, expected: str | None,
+) -> _StreamOutcome:
+    if terminal is None:
+        return _StreamOutcome(first, count, failure=FailureKind.TERMINAL_MISSING, detail="缺失终态")
+    if terminal in ("FAILED", "CANCELLED"):
+        return _StreamOutcome(first, count, terminal, FailureKind.RUN_FAILED, detail=f"终态 {terminal}")
+    if expected is not None and not reply.matches(expected):
+        return _StreamOutcome(first, count, terminal, FailureKind.SSE_ERROR, detail="可见结果不符")
+    return _StreamOutcome(first, count, terminal)
 
 
 class LoadDriver:
@@ -556,8 +650,9 @@ class LoadDriver:
         self._control_credential_id = control_credential_id
         self._validate()
         self._plan = plan_users(profile.workload, scale=scale)
+        self._inputs = [self._pending(plan) for plan in self._plan]
         self._t0 = 0.0
-        self._samples: list[ConcurrencySample] = []
+        self._samples: list[tuple[PgActivity, int]] = []
         self._control_results: list[ControlProbeResult] = []
         self._notification_polls: list[NotificationPoll] = []
         self._steady_violations: list[SteadyWindowViolation] = []
@@ -587,6 +682,9 @@ class LoadDriver:
                 f"sessions 只有 {len(self._target.sessions)} 份主体，但本次负载有 {users} 个虚拟用户："
                 "同用户并发多 Run 会撞每用户受理上限，必须每用户一份主体"
             )
+        if self._scale and self._scale.arrivals_per_sec:
+            if len({s.user_id for s in self._target.sessions[:users]}) != users:
+                raise DriverError("固定到达需要独立用户会话")
         has_control = (self._control_model_id, self._control_credential_id)
         if (has_control[0] is None) != (has_control[1] is None):
             raise DriverError("控制探测需要 model_id 与 credential_id 同时给出（续租核归属身份）")
@@ -599,56 +697,67 @@ class LoadDriver:
         return run_async(self._run)
 
     async def _run(self) -> LoadReport:
-        target = self._target
-        probe_before = self._probe_state()
-        units_before = self._scrape_units()
-        postgres_before = self._metrics.snapshot()
-        probe_credential = target.control_session or target.sessions[0]
-        await self._prepare_user_clients()
-        # 预热连接发生在用户 ramp 之前：_t0 从这里开始，ramp 偏移才有意义。
-        self._t0 = time.monotonic()
-        async with self._user_client(probe_credential) as control_client:
-            self._control_client = control_client
-            probe_conversation_id, _, _ = await self._create_conversation(control_client)
-            self._probe_conversation_id = probe_conversation_id
-            sampler = asyncio.create_task(self._sample_loop())
-            controls = asyncio.create_task(self._control_loop())
-            try:
-                turns = await self._drive_users()
-                await asyncio.wait_for(controls, timeout=target.user_deadline_sec)
-            finally:
-                sampler.cancel()
-                controls.cancel()
-                await asyncio.gather(sampler, controls, return_exceptions=True)
-            boundary = await self._boundary_probe()
-        for client in self._clients.values():
-            await client.aclose()
-        self._clients.clear()
-        return self._build_report(
-            turns=turns,
-            boundary=boundary,
-            probe_before=probe_before,
-            units_before=units_before,
-            postgres_before=postgres_before,
-        )
+        try:
+            await self._prepare_user_clients()
+            probe_before = self._probe_state()
+            units_before = self._scrape_units()
+            turns, measurement = await self._measure_users()
+            units_after = self._scrape_units()
+            model = _probe_delta(probe_before, self._probe_state())
+            deltas = {
+                unit: aggregate_metric_deltas(units_before[unit], units_after[unit])
+                for unit in units_before
+            }
+            facts = await self._metrics.terminal_facts([t.run_id for t in turns if t.run_id])
+            turns = tuple(
+                replace(t, persisted_status=facts[t.run_id][0], completion_events=facts[t.run_id][1])
+                if t.run_id and t.run_id in facts else t for t in turns
+            )
+            samples = await self._concurrency_samples(turns)
+            boundary = await self._outside_probes()
+            return self._build_report(
+                turns=turns, boundary=boundary, model=model, deltas=deltas,
+                measurement=measurement, samples=samples,
+            )
+        finally:
+            for client in self._clients.values():
+                await client.aclose()
+            self._clients.clear()
+
+    async def _measure_users(self) -> tuple[tuple[TurnResult, ...], PgMeasurement]:
+        async with self._metrics.measure() as measurement:
+            self._t0 = measurement.started_at
+            async with asyncio.TaskGroup() as group:
+                sampler = group.create_task(self._sample_loop(measurement))
+                try:
+                    turns = await self._drive_users()
+                finally:
+                    measurement.finished_at = time.monotonic()
+                    sampler.cancel()
+        return turns, measurement
+
+    async def _outside_probes(self) -> TurnResult:
+        """将控制会话、控制请求、终态轮询和边界提交全部放在闭窗之后。"""
+        credential = self._target.control_session or self._target.sessions[0]
+        async with self._user_client(credential) as client:
+            self._control_client = client
+            self._probe_conversation_id, _, _ = await self._create_conversation(client)
+            await asyncio.wait_for(self._control_loop(), timeout=self._target.user_deadline_sec)
+            return await self._boundary_probe()
 
     def _build_report(
         self,
         *,
         turns: tuple[TurnResult, ...],
         boundary: TurnResult | None,
-        probe_before: _ProbeState | None,
-        units_before: Mapping[str, Sequence[UnitMetricsSnapshot]],
-        postgres_before: PostgresSnapshot,
+        model: ProbeReceipt | None,
+        deltas: Mapping[str, Mapping[str, float]],
+        measurement: PgMeasurement,
+        samples: tuple[ConcurrencySample, ...],
     ) -> LoadReport:
-        postgres_after = self._metrics.snapshot()
-        units_after = self._scrape_units()
-        probe_after = self._probe_state()
-        deltas = {
-            unit: aggregate_metric_deltas(units_before[unit], units_after[unit])
-            for unit in units_before
-            if unit in units_after
-        }
+        window = measurement.window()
+        if measurement.after is None:
+            raise DriverError("PG 缺少闭窗采样")
         workload = self._profile.workload
         return LoadReport(
             run_kind=self._run_kind,
@@ -658,19 +767,19 @@ class LoadDriver:
             effective_ramp_sec=self._scale.ramp_sec if self._scale else workload.ramp_sec,
             effective_steady_sec=self._scale.steady_sec if self._scale else workload.steady_sec,
             effective_turns=self._scale.turns_per_user if self._scale else workload.turns_per_user,
-            started_at=0.0,
-            finished_at=time.monotonic() - self._t0,
+            started_at=window.started_at,
+            finished_at=window.finished_at,
             first_start_sec=min(plan.start_offset_sec for plan in self._plan),
             last_start_sec=max(plan.start_offset_sec for plan in self._plan),
             turns=turns,
             boundary=boundary,
             control_probes=tuple(self._control_results),
-            samples=tuple(self._samples),
-            postgres_before=postgres_before,
-            postgres_after=postgres_after,
-            wal_growth_bytes=self._metrics.wal_growth_bytes(postgres_before, postgres_after),
+            samples=samples,
+            postgres_before=measurement.before,
+            postgres_after=measurement.after,
+            wal_growth_bytes=window.delta().counters.wal_instance_bytes,
             unit_metric_deltas=deltas,
-            model_probe=_probe_delta(probe_before, probe_after),
+            model_probe=model,
             notification_polls=tuple(self._notification_polls),
             steady_violations=tuple(self._steady_violations),
         )
@@ -680,30 +789,46 @@ class LoadDriver:
     async def _drive_users(self) -> tuple[TurnResult, ...]:
         tasks = [asyncio.create_task(self._bounded_user(plan)) for plan in self._plan]
         batches = await asyncio.gather(*tasks)
+        if self._scale and self._scale.drain_sec:
+            await asyncio.sleep(self._scale.drain_sec)
         return tuple(result for batch in batches for result in batch)
 
-    async def _bounded_user(self, plan: UserPlan) -> tuple[TurnResult, ...]:
-        try:
-            return await asyncio.wait_for(self._run_user(plan), timeout=self._target.user_deadline_sec)
-        except TimeoutError:
-            return (
-                TurnResult(
-                    user_index=plan.index,
-                    turn_index=-1,
-                    conversation_id=None,
-                    run_id=None,
-                    text_bytes=0,
-                    started_at=time.monotonic() - self._t0,
-                    admission_ms=None,
-                    first_delta_ms=None,
-                    stream_ms=None,
-                    terminal_status=None,
-                    delta_frames=0,
-                    http_status=None,
-                    failure=FailureKind.USER_DEADLINE_EXCEEDED,
-                    detail=f"用户整体超过 {self._target.user_deadline_sec}s 预算",
-                ),
+    def _pending(self, plan: UserPlan) -> list[TurnResult]:
+        return [
+            TurnResult(
+                user_index=plan.index, turn_index=turn, text_bytes=size,
+                planned_at=plan.start_offset_sec if turn == 0 else None, started_at=None,
+                conversation_id=None, run_id=None, admission_ms=None, first_delta_ms=None,
+                stream_ms=None, terminal_status=None, delta_frames=0, http_status=None,
+                failure=FailureKind.NOT_SENT,
             )
+            for turn, size in enumerate(plan.text_bytes)
+        ]
+
+    async def _bounded_user(self, plan: UserPlan) -> tuple[TurnResult, ...]:
+        results = self._inputs[plan.index]
+        await self._sleep_until(plan.start_offset_sec)
+        client = self._clients.pop(plan.index)
+        try:
+            async with asyncio.timeout(self._target.user_deadline_sec):
+                await self._run_user(client, plan, results)
+        except TimeoutError:
+            for i, item in enumerate(results):
+                if item.failure == FailureKind.USER_DEADLINE_EXCEEDED:
+                    duration = time.monotonic() - self._t0 - (item.dispatched_at or 0)
+                    results[i] = replace(item, stream_ms=duration * 1000, detail="用户整体超时")
+                    break
+        finally:
+            await client.aclose()
+        return tuple(results)
+
+    def _dispatch(self, item: TurnResult) -> TurnResult:
+        now = time.monotonic() - self._t0
+        limit = self._scale.max_drift_ms if self._scale else None
+        delayed = limit is not None and item.planned_at is not None and (now - item.planned_at) * 1000 > limit
+        return replace(
+            item, dispatched_at=now, backpressure=delayed, failure=FailureKind.USER_DEADLINE_EXCEEDED,
+        )
 
     async def _prepare_user_clients(self) -> None:
         """在负载开始前建立并预热每个用户的 keep-alive 连接。
@@ -711,108 +836,72 @@ class LoadDriver:
         浏览器在开始对话前已经与入口建立连接；把 TCP 建连放进每条消息的受理计时，
         量到的是测试驱动的连接建立而不是服务容量。
         """
-        for index in range(len(self._target.sessions)):
+        for index in range(len(self._plan)):
             client = self._user_client(self._target.sessions[index])
-            with contextlib.suppress(httpx.HTTPError):
-                await client.get(
+            self._clients[index] = client
+            try:
+                response = await client.get(
                     self._url("/api/v1/webchat/notifications"),
                     params={"after_seq": 0, "page_size": 1},
                 )
-            self._clients[index] = client
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise DriverError(f"用户 {index} 预热失败，未开窗") from exc
 
-    async def _run_user(self, plan: UserPlan) -> tuple[TurnResult, ...]:
-        await self._sleep_until(plan.start_offset_sec)
-        client = self._clients.pop(plan.index)
+    async def _run_user(self, client: httpx.AsyncClient, plan: UserPlan, results: list[TurnResult]) -> None:
+        results[0] = self._dispatch(results[0])
+        conversation_id, status, detail = await self._create_conversation(client)
+        if conversation_id is None:
+            results[0] = replace(results[0], failure=FailureKind.CONVERSATION_REJECTED,
+                                 detail=detail or "会话创建未成功", http_status=status)
+            return
+        notifications = asyncio.create_task(
+            self._stream_notifications(client, plan)
+            if self._target.notification_transport == "sse"
+            else self._poll_notifications(client, plan)
+        )
         try:
-            conversation_id, status, detail = await self._create_conversation(client)
-            if conversation_id is None:
-                return (
-                    self._failure_turn(
-                        plan,
-                        0,
-                        FailureKind.CONVERSATION_REJECTED,
-                        detail or "会话创建未成功",
-                        http_status=status,
-                    ),
-                )
-            notification_task = asyncio.create_task(
-                self._stream_notifications(client, plan)
-                if self._target.notification_transport == "sse"
-                else self._poll_notifications(client, plan)
-            )
-            results: list[TurnResult] = []
-            try:
-                for turn in range(len(plan.think_times_ms)):
-                    if turn > 0:
-                        await asyncio.sleep(plan.think_times_ms[turn - 1] / 1000)
-                    results.append(await self._run_turn(client, plan, turn, conversation_id))
-                if self._target.hold_after_turns_sec > 0:
-                    # soak：轮次跑完后保持用户客户端与通知轮询存活，测量连接/内存/保留稳态。
-                    await asyncio.sleep(self._target.hold_after_turns_sec)
-            finally:
-                notification_task.cancel()
-                await asyncio.gather(notification_task, return_exceptions=True)
-            return tuple(results)
+            for turn in range(len(results)):
+                if turn:
+                    await asyncio.sleep(plan.think_times_ms[turn - 1] / 1000)
+                    results[turn] = self._dispatch(results[turn])
+                await self._run_turn(client, plan, turn, conversation_id)
+            if self._target.hold_after_turns_sec > 0:
+                await asyncio.sleep(self._target.hold_after_turns_sec)
         finally:
-            await client.aclose()
+            notifications.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await notifications
 
     async def _run_turn(
         self, client: httpx.AsyncClient, plan: UserPlan, turn: int, conversation_id: str
-    ) -> TurnResult:
-        started = time.monotonic() - self._t0
-        deadline = (
-            self._scale.ramp_sec + self._scale.steady_sec
-            if self._scale is not None
-            else self._profile.workload.ramp_sec + self._profile.workload.steady_sec
-        )
-        if started > deadline:
-            self._steady_violations.append(
-                SteadyWindowViolation(
-                    user_index=plan.index,
-                    turn_index=turn,
-                    at_sec=started,
-                    deadline_sec=float(deadline),
-                )
-            )
+    ) -> None:
         submitted = time.monotonic()
+        started = submitted - self._t0
+        shape = self._scale or self._profile.workload
+        deadline = shape.ramp_sec + shape.steady_sec
+        if started > deadline:
+            self._steady_violations.append(SteadyWindowViolation(plan.index, turn, started, float(deadline)))
+        results = self._inputs[plan.index]
+        results[turn] = replace(results[turn], started_at=started, conversation_id=conversation_id)
         admission = await self._submit_turn(client, plan, turn, conversation_id)
-        if admission.failure is not None:
-            return self._turn_result(
-                plan,
-                turn,
-                conversation_id,
-                None,
-                started,
-                admission.failure,
-                admission.http_status,
-                admission_ms=admission.admission_ms,
-                detail=admission.detail,
+        results[turn] = replace(results[turn], run_id=admission.run_id,
+                                http_status=admission.http_status, admission_ms=admission.admission_ms)
+        if admission.failure or not admission.run_id:
+            results[turn] = replace(
+                results[turn], failure=admission.failure or FailureKind.TRANSPORT_ERROR,
+                detail=admission.detail or "受理响应缺少 run_id",
             )
-        if admission.run_id is None:
-            return self._turn_result(
-                plan, turn, conversation_id, None, started,
-                FailureKind.TRANSPORT_ERROR, None, detail="受理响应缺少 run_id",
-            )
+            return
         self._active_streams += 1
         try:
             outcome = await self._consume_stream(client, admission.run_id, submitted)
         finally:
             self._active_streams -= 1
-        return self._turn_result(
-            plan,
-            turn,
-            conversation_id,
-            admission.run_id,
-            started,
-            outcome.failure,
-            # 失败时优先记**真正失败的那一跳**的状态码（SSE 拒绝/流错误），否则受理状态。
-            outcome.http_status if outcome.http_status is not None else admission.http_status,
-            admission_ms=admission.admission_ms,
-            first_delta_ms=outcome.first_delta_ms,
-            stream_ms=(time.monotonic() - submitted) * 1000,
-            terminal_status=outcome.terminal,
-            delta_frames=outcome.deltas,
-            detail=outcome.detail,
+        results[turn] = replace(
+            results[turn], failure=outcome.failure, http_status=outcome.http_status or admission.http_status,
+            first_delta_ms=outcome.first_delta_ms, stream_ms=(time.monotonic() - submitted) * 1000,
+            terminal_status=outcome.terminal, delta_frames=outcome.deltas, detail=outcome.detail,
         )
 
     async def _submit_turn(
@@ -847,71 +936,15 @@ class LoadDriver:
                 response.status_code,
                 _body_detail(response),
             )
+        try:
+            run_id = str(uuid.UUID(response.json()["data"]["run_id"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return _Admission(None, admission_ms, FailureKind.TRANSPORT_ERROR, 202, "受理身份无效")
         return _Admission(
-            run_id=str(response.json()["data"]["run_id"]),
+            run_id=run_id,
             admission_ms=admission_ms,
             failure=None,
             http_status=response.status_code,
-        )
-
-    def _turn_result(
-        self,
-        plan: UserPlan,
-        turn: int,
-        conversation_id: str | None,
-        run_id: str | None,
-        started: float,
-        failure: FailureKind | None,
-        http_status: int | None,
-        *,
-        admission_ms: float | None = None,
-        first_delta_ms: float | None = None,
-        stream_ms: float | None = None,
-        terminal_status: str | None = None,
-        delta_frames: int = 0,
-        detail: str = "",
-    ) -> TurnResult:
-        return TurnResult(
-            user_index=plan.index,
-            turn_index=turn,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            text_bytes=plan.text_bytes[turn],
-            started_at=started,
-            admission_ms=admission_ms,
-            first_delta_ms=first_delta_ms,
-            stream_ms=stream_ms,
-            terminal_status=terminal_status,
-            delta_frames=delta_frames,
-            http_status=http_status,
-            failure=failure,
-            detail=detail,
-        )
-
-    def _failure_turn(
-        self,
-        plan: UserPlan,
-        turn: int,
-        failure: FailureKind,
-        detail: str,
-        *,
-        http_status: int | None = None,
-    ) -> TurnResult:
-        return TurnResult(
-            user_index=plan.index,
-            turn_index=turn,
-            conversation_id=None,
-            run_id=None,
-            text_bytes=plan.text_bytes[turn],
-            started_at=time.monotonic() - self._t0,
-            admission_ms=None,
-            first_delta_ms=None,
-            stream_ms=None,
-            terminal_status=None,
-            delta_frames=0,
-            http_status=http_status,
-            failure=failure,
-            detail=detail,
         )
 
     async def _consume_stream(
@@ -938,6 +971,7 @@ class LoadDriver:
         self, client: httpx.AsyncClient, run_id: str, submitted: float
     ) -> _StreamOutcome:
         url = self._url(f"{WEBCHAT_RUN_PREFIX}/{run_id}/events")
+        reply = _VisibleReply()
         event_type = ""
         deltas = 0
         first_delta_ms: float | None = None
@@ -956,6 +990,11 @@ class LoadDriver:
                 if not line.startswith("data:"):
                     continue
                 if event_type in ("message.delta", "message.snapshot"):
+                    if self._target.expected_reply is not None:
+                        try:
+                            reply.consume(event_type, line)
+                        except (ValueError, KeyError, TypeError):
+                            return _StreamOutcome(failure=FailureKind.SSE_ERROR, detail="可见结果帧错误")
                     deltas += 1
                     if first_delta_ms is None:
                         first_delta_ms = (time.monotonic() - submitted) * 1000
@@ -969,32 +1008,11 @@ class LoadDriver:
                         )
                     break
                 if event_type == "run.error":
-                    # FAILED Run 的公开终态就是 `run.error`（`run.failed` 的公开投影），
-                    # 不是断流：必须按终态失败入账，否则会伪装成 TERMINAL_MISSING。
-                    code = _run_error_code(line)
                     return _StreamOutcome(
-                        first_delta_ms=first_delta_ms,
-                        deltas=deltas,
-                        terminal="FAILED",
-                        failure=FailureKind.RUN_FAILED,
-                        detail=f"终态 FAILED（{code}）",
+                        first_delta_ms, deltas, "FAILED", FailureKind.RUN_FAILED,
+                        detail=f"终态 FAILED（{_run_error_code(line)}）",
                     )
-        if terminal is None:
-            return _StreamOutcome(
-                first_delta_ms=first_delta_ms,
-                deltas=deltas,
-                failure=FailureKind.TERMINAL_MISSING,
-                detail="流已关闭但没有 run.terminal 帧",
-            )
-        if terminal in ("FAILED", "CANCELLED"):
-            return _StreamOutcome(
-                first_delta_ms=first_delta_ms,
-                deltas=deltas,
-                terminal=terminal,
-                failure=FailureKind.RUN_FAILED,
-                detail=f"终态 {terminal}",
-            )
-        return _StreamOutcome(first_delta_ms=first_delta_ms, deltas=deltas, terminal=terminal)
+        return _stream_result(first_delta_ms, deltas, terminal, reply, self._target.expected_reply)
 
     async def _create_conversation(
         self, client: httpx.AsyncClient
@@ -1008,7 +1026,10 @@ class LoadDriver:
             return None, None, type(exc).__name__
         if response.status_code != 201:
             return None, response.status_code, _body_detail(response)
-        return str(response.json()["data"]["conversation_id"]), 201, ""
+        try:
+            return str(uuid.UUID(response.json()["data"]["conversation_id"])), 201, ""
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None, 201, "会话身份无效"
 
     async def _sleep_until(self, offset_sec: float) -> None:
         delay = offset_sec - (time.monotonic() - self._t0)
@@ -1050,168 +1071,98 @@ class LoadDriver:
 
     # ---- 并发采样 ---------------------------------------------------------------------
 
-    async def _sample_loop(self) -> None:
+    async def _sample_loop(self, measurement: PgMeasurement) -> None:
         while True:
-            snapshot = await asyncio.to_thread(self._metrics.snapshot)
-            self._samples.append(
-                ConcurrencySample(
-                    at_sec=time.monotonic() - self._t0,
-                    admitted_runs=snapshot.open_runs,
-                    waiting_runs=snapshot.waiting_runs,
-                    running_runs=snapshot.running_runs,
-                    active_streams=self._active_streams,
-                    connections_total=snapshot.connections_total,
-                    connections_idle_in_tx=snapshot.connections_idle_in_transaction,
-                    connections_waiting=snapshot.connections_waiting,
-                    idle_in_tx_queries=snapshot.idle_in_tx_queries,
-                )
-            )
+            activity = await self._metrics.sample(measurement.monitor)
+            self._samples.append((activity, self._active_streams))
             await asyncio.sleep(self._target.sample_interval_sec)
 
+    async def _concurrency_samples(self, turns: tuple[TurnResult, ...]) -> tuple[ConcurrencySample, ...]:
+        concurrent = await self._metrics.replay_runs(
+            [turn.run_id for turn in turns if turn.run_id is not None],
+            [activity.server_time for activity, _ in self._samples],
+        )
+        return tuple(
+            ConcurrencySample(
+                at_sec=activity.observed_at - self._t0,
+                admitted_runs=runs.admitted,
+                waiting_runs=runs.waiting,
+                running_runs=runs.running,
+                active_streams=streams,
+                connections_total=activity.connections_total,
+                connections_active=activity.connections_active,
+                connections_idle_in_tx=activity.connections_idle_in_transaction,
+                connections_waiting=activity.connections_waiting,
+                locks_waiting=activity.locks_waiting,
+                idle_in_tx_queries=activity.idle_in_tx_queries,
+            )
+            for (activity, streams), runs in zip(self._samples, concurrent, strict=True)
+        )
+
     # ---- 控制面独立探测 ---------------------------------------------------------------
+
+    async def _read_notifications(
+        self, client: httpx.AsyncClient, index: int, cursor: int, kind: str
+    ) -> tuple[int, bool]:
+        started = time.monotonic()
+        status, items, error, complete = None, 0, "", False
+        size = self._target.notification_page_size
+        try:
+            response = await client.get(
+                self._url("/api/v1/webchat/notifications"), params={"after_seq": cursor, "page_size": size},
+            )
+            status = response.status_code
+            response.raise_for_status()
+            data = response.json()["data"]
+            items = len(data["items"])
+            cursor = max(cursor, int(data["next_seq"]))
+            complete = cursor >= int(data["through_seq"])
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            error = type(exc).__name__
+        self._notification_polls.append(NotificationPoll(
+            index, started, (time.monotonic() - started) * 1000, status, size, cursor, items, error, kind,
+        ))
+        return cursor, complete
 
     async def _stream_notifications(
         self, client: httpx.AsyncClient, plan: UserPlan
     ) -> None:
-        """SSE 通知流：每用户一条长连接；建流一次，后续按 seq 增量接收。"""
-        # 与浏览器一致：按用户序号错峰 ≤1s，避免 1000 条流同一秒建流/回填。
         await asyncio.sleep((plan.index % 20) * 0.05)
-        after_seq = 0
-        # 浏览器开流前先做一次权威 REST 快照；驱动同形，避免把「初始快照」算成 SSE 回填。
-        snapshot = "0"
-        try:
-            initial = await client.get(
-                self._url("/api/v1/webchat/notifications"),
-                params={
-                    "after_seq": 0,
-                    "page_size": self._target.notification_page_size,
-                },
-            )
-            if initial.status_code == 200:
-                data = initial.json()["data"]
-                after_seq = int(data["next_seq"])
-                through_seq = int(data["through_seq"])
-                snapshot = "1" if after_seq >= through_seq else "0"
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            snapshot = "0"
-        last_event_at = time.monotonic()
+        after_seq, snapshot = await self._read_notifications(client, plan.index, 0, "initial")
+        timeout = httpx.Timeout(self._target.request_timeout_sec, read=None)
+        size = self._target.notification_page_size
         while True:
             started = time.monotonic()
-            status: int | None = None
-            error = ""
+            status, error = None, ""
             try:
-                headers = (
-                    {"Last-Event-ID": str(after_seq)} if after_seq > 0 else {}
-                )
-                timeout = httpx.Timeout(
-                    connect=self._target.request_timeout_sec,
-                    read=None,
-                    write=self._target.request_timeout_sec,
-                    pool=self._target.request_timeout_sec,
-                )
                 async with client.stream(
-                    "GET",
-                    self._url("/api/v1/webchat/notifications/stream"),
-                    params={"after_seq": after_seq, "snapshot": snapshot},
-                    headers=headers,
-                    timeout=timeout,
+                    "GET", self._url("/api/v1/webchat/notifications/stream"),
+                    params={"after_seq": after_seq, "snapshot": int(snapshot)},
+                    headers={"Last-Event-ID": str(after_seq)} if after_seq else {}, timeout=timeout,
                 ) as response:
                     status = response.status_code
-                    if status != 200:
-                        error = _body_detail(response)
-                    else:
-                        async for line in response.aiter_lines():
-                            if line.startswith("id: "):
-                                try:
-                                    after_seq = max(after_seq, int(line[4:].strip()))
-                                except ValueError:
-                                    error = "BAD_EVENT_ID"
-                            elif line.startswith("data: ") and after_seq > 0:
-                                now = time.monotonic()
-                                self._notification_polls.append(
-                                    NotificationPoll(
-                                        user_index=plan.index,
-                                        started_at=started - self._t0,
-                                        latency_ms=(now - last_event_at) * 1000,
-                                        http_status=status,
-                                        page_size=self._target.notification_page_size,
-                                        next_seq=after_seq,
-                                        items=1,
-                                        error="",
-                                    )
-                                )
-                                last_event_at = now
-            except (httpx.HTTPError, ValueError) as exc:
+                    response.raise_for_status()
+                    previous = started
+                    async for seq in notification_sequences(response, after_seq):
+                        now = time.monotonic()
+                        self._notification_polls.append(NotificationPoll(
+                            plan.index, previous, (now - previous) * 1000, status, size, seq, 1, "", "frame",
+                        ))
+                        previous, after_seq = now, seq
+            except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
                 error = type(exc).__name__
-            self._notification_polls.append(
-                NotificationPoll(
-                    user_index=plan.index,
-                    started_at=started - self._t0,
-                    latency_ms=(time.monotonic() - started) * 1000,
-                    http_status=status,
-                    page_size=self._target.notification_page_size,
-                    next_seq=after_seq,
-                    items=0,
-                    error=error,
-                )
-            )
-            # 重连不再声称有初始快照：断流期间的持久通知必须由水位/回填补齐。
-            snapshot = "0"
+            self._notification_polls.append(NotificationPoll(
+                plan.index, started, (time.monotonic() - started) * 1000, status, size,
+                after_seq, 0, error, "disconnect",
+            ))
+            snapshot = False
             await asyncio.sleep(1.0)
 
-
-    async def _poll_notifications(
-        self, client: httpx.AsyncClient, plan: UserPlan
-    ) -> None:
-        """浏览器同形通知轮询：立即取一次，随后按 `notification_poll_sec` 增量读取。
-
-        错误不打断负载，但每条都进 `notification_polls`；游标只前进，绝不回退。
-        """
-        url = self._url("/api/v1/webchat/notifications")
-        # 浏览器不是在同一毫秒同时首次轮询：按用户序号错峰 ≤1s，避免把「轮询形状」
-        # 变成人为的 thundering herd（1000 用户全部同刻打同一个入口）。
+    async def _poll_notifications(self, client: httpx.AsyncClient, plan: UserPlan) -> None:
         await asyncio.sleep((plan.index % 20) * 0.05)
-        after_seq = 0
+        cursor = 0
         while True:
-            started = time.monotonic()
-            status: int | None = None
-            error = ""
-            items = 0
-            next_seq = after_seq
-            try:
-                response = await client.get(
-                    url,
-                    params={
-                        "after_seq": after_seq,
-                        "page_size": self._target.notification_page_size,
-                    },
-                )
-                status = response.status_code
-                if status != 200:
-                    error = _body_detail(response)
-                else:
-                    data = response.json().get("data", {})
-                    next_seq = int(data.get("next_seq", after_seq))
-                    items = len(data.get("items", []))
-                    after_seq = max(after_seq, next_seq)
-            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                error = type(exc).__name__
-            self._notification_polls.append(
-                NotificationPoll(
-                    user_index=plan.index,
-                    started_at=started - self._t0,
-                    latency_ms=(time.monotonic() - started) * 1000,
-                    http_status=status,
-                    page_size=self._target.notification_page_size,
-                    next_seq=next_seq,
-                    items=items,
-                    error=error,
-                )
-            )
-            if error:
-                # 单次轮询失败不伪造成功；继续按节拍观测，最终错误面由报告汇总。
-                await asyncio.sleep(self._target.notification_poll_sec)
-                continue
+            cursor, _ = await self._read_notifications(client, plan.index, cursor, "poll")
             await asyncio.sleep(self._target.notification_poll_sec)
 
     async def _control_loop(self) -> None:
@@ -1405,7 +1356,7 @@ class LoadDriver:
     ) -> ControlProbeResult:
         return ControlProbeResult(
             kind=kind,
-            started_at=started - self._t0,
+            started_at=started,
             latency_ms=(time.monotonic() - started) * 1000,
             outcome=outcome,
             http_status=http_status,
@@ -1421,7 +1372,7 @@ class LoadDriver:
     async def _boundary_probe(self) -> TurnResult:
         """故意非法会话提交：真实 4xx 必须被显式分类（错误账目不做选择性排除）。"""
         client = self._require_client(self._control_client)
-        started = time.monotonic() - self._t0
+        started = time.monotonic()
         payload = {
             "conversation_id": str(uuid.uuid4()),
             "message_id": f"boundary-{uuid.uuid4().hex[:8]}",

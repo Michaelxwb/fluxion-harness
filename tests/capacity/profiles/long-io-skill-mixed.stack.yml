@@ -26,6 +26,7 @@ resources:
     agent-runtime: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 2048, memory_limit_mb: 4096}
     agent-worker: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 2048}
     im-gateway: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 2048}
+  slots_per_process: {agent-runtime: 16, agent-worker: 8}
   process_counts: {console-platform: 1, agent-runtime: 1, agent-worker: 1, im-gateway: 1}
   replica_counts: {console-platform: 1, agent-runtime: 1, agent-worker: 1, im-gateway: 1}
   max_replica_counts: {console-platform: 1, agent-runtime: 1, agent-worker: 1, im-gateway: 1}

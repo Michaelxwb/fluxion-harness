@@ -43,8 +43,9 @@ class _FakeRedis:
     async def get(self, key: str) -> str | None:
         return self.values.get(key)
 
-    async def xadd(self, stream: str, fields: dict[str, str], **_: object) -> str:
-        self.xadds.append((stream, fields))
+    async def eval(self, script: str, count: int, stream: str, *args: str) -> str:
+        assert count == 1 and "INBOUND_FULL" in script
+        self.xadds.append((stream, dict(zip(args[2::2], args[3::2], strict=True))))
         return "1-0"
 
     def pipeline(self, transaction: bool = False) -> _FakePipeline:
@@ -151,3 +152,32 @@ async def test_sweep_only_marks_unchanged_received_keys(
         assert await get(expired) is None
         assert (await get(stale)).startswith("LOST:")
         assert 0 < await redis.ttl(stale) <= 60
+
+
+@pytest.mark.integration
+async def test_capacity_protects_unread_and_pending_and_is_separate_for_stop(
+    isolated_datastore: object,
+) -> None:
+    from muad_contracts.im import INBOUND_GROUP, inbound_stream_key
+    from redis.exceptions import ResponseError
+
+    assert isolated_datastore is not None
+    async with Redis.from_url(os.environ["REDIS_URL"], decode_responses=True) as redis:
+        p = InboundPublisher(redis, shards=1, stream_maxlen=2, lost_after_sec=60)
+        a, b, c = _event(), _event("b"), _event("c")
+        key = inbound_stream_key(a, shards=1)
+        for event in (a, b):
+            assert await p.publish(event) == PublishOutcome.PUBLISHED
+        with pytest.raises(ResponseError, match="INBOUND_FULL"):
+            await p.publish(c)
+        await redis.xgroup_create(key, INBOUND_GROUP, id="0")
+        [(stream, [(oldest, fields)])] = await redis.xreadgroup(INBOUND_GROUP, "g", {key: ">"}, count=1)
+        with pytest.raises(ResponseError, match="INBOUND_FULL"):
+            await p.publish(c)
+        stop = _event("stop").model_copy(update={"text": " /stop "})
+        assert await p.publish(stop) == PublishOutcome.PUBLISHED
+        assert await redis.xlen(inbound_stream_key(stop, shards=1)) == 1
+        assert (await redis.xrange(key))[0] == (oldest, fields)
+        assert await redis.xack(stream, INBOUND_GROUP, oldest) == 1
+        assert await p.publish(c) == PublishOutcome.PUBLISHED
+        assert [item["external_message_id"] for _, item in await redis.xrange(key)] == ["b", "c"]

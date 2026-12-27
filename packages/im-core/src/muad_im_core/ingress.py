@@ -20,7 +20,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
-from muad_contracts.im import InboundEvent, inbound_dedupe_key, inbound_stream_key
+from muad_contracts.im import (
+    INBOUND_GROUP,
+    STOP_RETENTION_SEC,
+    InboundEvent,
+    inbound_dedupe_key,
+    inbound_stream_key,
+)
 from muad_logging import get_logger
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
@@ -30,8 +36,31 @@ logger = get_logger(__name__)
 STATE_RECEIVED = "RECEIVED"
 STATE_PUBLISHED = "PUBLISHED"
 STATE_LOST = "LOST"
-DEDUPE_TTL_SEC = 86_400
+DEDUPE_TTL_SEC = STOP_RETENTION_SEC
 SWEEP_SCAN_LIMIT = 10_000
+
+# Trim only the delivered prefix. No group means every entry is unread.
+_APPEND = """
+local key, group, cap = KEYS[1], ARGV[1], tonumber(ARGV[2])
+if redis.call('XLEN', key) >= cap then
+    for _, info in ipairs(redis.call('XINFO', 'GROUPS', key)) do
+        local meta = {}
+        for i = 1, #info, 2 do meta[info[i]] = info[i+1] end
+        if meta.name == group then
+            local pending = redis.call('XPENDING', key, group)
+            local limit = pending[2]
+            if not limit then
+                local ms, seq = string.match(meta['last-delivered-id'], '^(%d+)%-(%d+)$')
+                limit = ms .. '-' .. (tonumber(seq) + 1)
+            end
+            redis.call('XTRIM', key, 'MINID', limit)
+            break
+        end
+    end
+    if redis.call('XLEN', key) >= cap then return redis.error_reply('INBOUND_FULL') end
+end
+return redis.call('XADD', key, '*', unpack(ARGV, 3))
+"""
 
 _MARK_LOST = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -118,19 +147,13 @@ class InboundPublisher:
 
     async def _xadd(self, event: InboundEvent) -> str:
         stream = inbound_stream_key(event, shards=self._shards)
-        entry_id = await self._redis.xadd(
-            stream,
-            {
-                "event_id": str(event.event_id),
-                "channel": event.channel,
-                "tenant_id": event.tenant_id,
-                "bot_id": event.bot_id,
-                "external_message_id": event.external_message_id,
-                "event": event.model_dump_json(),
-            },
-            maxlen=self._maxlen,
-            approximate=True,
+        result = self._redis.eval(
+            _APPEND, 1, stream, INBOUND_GROUP, str(self._maxlen),
+            "event_id", str(event.event_id), "channel", event.channel, "tenant_id", event.tenant_id,
+            "bot_id", event.bot_id, "external_message_id", event.external_message_id,
+            "event", event.model_dump_json(),
         )
+        entry_id = await cast(Awaitable[str | bytes], result)
         return f"{STATE_PUBLISHED}:{_text(entry_id)}"
 
     async def _mark_published(self, keys: Sequence[str], published: str) -> None:

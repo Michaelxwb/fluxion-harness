@@ -29,6 +29,7 @@ from ..infrastructure.models.runtime import (
     Conversation,
     RunRecord,
 )
+from .channel_notifications import invalidate_after_commit
 from .run_service import ACTIVE_RUN_STATUSES
 
 logger = get_logger(__name__)
@@ -124,7 +125,7 @@ class ConversationDeletionService:
             )
             .values(is_deleted=True, update_time=now)
         )
-        await self._session.execute(
+        changed = await self._session.execute(
             sa.update(ChannelNotification)
             .where(
                 ChannelNotification.tenant_id == scope["tenant_id"],
@@ -133,7 +134,10 @@ class ConversationDeletionService:
                 ChannelNotification.is_deleted.is_(False),
             )
             .values(is_deleted=True, update_time=now)
+            .returning(ChannelNotification.id)
         )
+        if changed.first() is not None:
+            invalidate_after_commit(self._session, conversation.tenant_id, conversation.user_id)
         await self._session.commit()
 
 

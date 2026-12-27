@@ -9,6 +9,7 @@ from .runner import (
     RunnerEmptyReply,
     RunnerError,
     RunnerModelError,
+    RunnerPersistenceError,
     RunnerShutdown,
     RunnerVerificationExhausted,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "RunnerDeadlineExceeded",
     "RunnerEmptyReply",
     "RunnerError",
+    "RunnerPersistenceError",
     "RunnerModelError",
     "RunnerShutdown",
     "RunnerVerificationExhausted",

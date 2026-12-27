@@ -49,6 +49,7 @@ from ..application.submissions import (
 )
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
+from ..infrastructure.wakeup_hint import Wakeup
 from ..metrics import SCHEDULE_CONFIRM_BLOCKED_METRIC, record_label
 from .deps import (
     ConfirmationScope,
@@ -57,6 +58,7 @@ from .deps import (
     RequiredActorUserId,
     RequiredAgentId,
     ScheduleMaterialsClientDep,
+    commit_and_wake,
     get_tenant_id,
 )
 
@@ -244,7 +246,7 @@ async def confirm_schedule_draft(
             now=now,
             quota=ScheduleQuota.from_settings(settings),
         )
-        response = await service.confirm(
+        response, changed = await service.confirm(
             draft_id,
             request=parsed,
             identity=ConfirmIdentity(
@@ -260,7 +262,7 @@ async def confirm_schedule_draft(
     except AppError as exc:
         record_label(SCHEDULE_CONFIRM_BLOCKED_METRIC, "code", str(exc.code))
         raise
-    await session.commit()
+    await commit_and_wake(session, request, Wakeup.SCHEDULE if changed else None)
     return ok(request.app.state.message_catalog, response)
 
 

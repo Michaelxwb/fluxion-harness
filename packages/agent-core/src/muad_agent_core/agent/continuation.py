@@ -7,9 +7,11 @@ Kernel 只按同一组方法读事件、写回合 checkpoint、并询问这一�
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
+from uuid import UUID
 
 from muad_contracts import OperationWatermark
 
+from ..model.attempts import ModelRetry
 from ..model.provider import ModelMessage
 
 
@@ -41,6 +43,11 @@ class RunnerCheckpoint:
     # Reconstructed by the host from completed tool events on takeover.
     recovered_window_limit: bool = False
     recovered_window_text: str = ""
+    # Rebuilt from the existing event fold, never duplicated in persisted checkpoint JSON.
+    used_call_ids: frozenset[str] = frozenset()
+    call_attempt_id: UUID | None = None
+    model_retry: ModelRetry | None = None
+    skip_summary: bool = False
 
     def __post_init__(self) -> None:
         for value in (
@@ -63,6 +70,7 @@ class RunnerCheckpoint:
         转换它们，写进 JSON 列就会直接失败。
         """
         return {
+            **({"call_attempt_id": str(self.call_attempt_id)} if self.call_attempt_id else {}),
             "turns": self.turns,
             "tool_calls": self.tool_calls,
             "input_tokens": self.input_tokens,

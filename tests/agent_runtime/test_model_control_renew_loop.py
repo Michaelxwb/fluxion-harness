@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy as sa
@@ -16,15 +17,18 @@ from muad_agent_core.model import (
     ModelRole,
     ModelUnavailableError,
 )
+from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_runtime.application.context_settings import PoolExecutionPolicy
 from muad_agent_runtime.application.executor import (
     PoolCallScope,
     PooledModelProvider,
+    _Emitted,
 )
 from muad_agent_runtime.application.model_allocator import ModelAllocation
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.model_config_reader import MemberRef
+from muad_agent_runtime.infrastructure.model_control_store import ModelControlUnavailable
 from muad_agent_runtime.infrastructure.models.runtime import ModelCallEvidence
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -152,10 +156,8 @@ async def _redis_fields(tenant_id: str, key: str) -> dict[str, str]:
         await client.aclose()
 
 
-async def test_real_pooled_provider_renews_and_settles_completion_evidence() -> None:
-    tenant_id, seed = await _seed()
-    service = ModelCapacityService(get_session_factory, lease_duration_sec=1)
-    credential = SelectedModelCredential(
+def _credentials(seed: MemberSeed) -> _Credentials:
+    return _Credentials(SelectedModelCredential(
         model_id=seed.model_id,
         deployment_id=seed.deployment_id,
         credential_id=seed.credential_id,
@@ -165,8 +167,46 @@ async def test_real_pooled_provider_renews_and_settles_completion_evidence() -> 
         provider_key="openai",
         base_url="https://api.example.com/v1",
         api_key=seed.api_key,
+    ))
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_only_committed_success_survives_unavailable_control(
+    monkeypatch: pytest.MonkeyPatch, committed: bool,
+) -> None:
+    tenant_id, seed = await _seed()
+    service = ModelCapacityService(get_session_factory)
+    credentials = _credentials(seed)
+    provider = _provider(
+        tenant_id=tenant_id, seed=seed, service=service,
+        credentials=credentials, inner=_SlowProvider(0),
     )
-    credentials = _Credentials(credential)
+
+    async def unavailable(*args: object, **kwargs: object) -> None:
+        if committed:
+            raise ModelControlUnavailable("after commit")
+        raise AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
+
+    monkeypatch.setattr(service._store() if committed else service, "settle", unavailable)
+    request = _model_request()
+    if committed:
+        assert (await provider.complete(request)).content == "pong"
+    else:
+        with pytest.raises(ModelOutcomeUnknown):
+            await provider.complete(request)
+    assert credentials.calls == 1
+    async with get_session_factory()() as session:
+        row = await session.get(ModelCallEvidence, request.attempt.call_attempt_id)
+        assert row is not None and row.tenant_id == tenant_id
+        assert (row.state, row.outcome) == (("SETTLED", "SUCCEEDED") if committed else ("ACTIVE", None))
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1
+
+
+async def test_real_pooled_provider_renews_and_settles_completion_evidence() -> None:
+    tenant_id, seed = await _seed()
+    service = ModelCapacityService(get_session_factory, lease_duration_sec=1)
+    credentials = _credentials(seed)
     inner = _SlowProvider(0.25)
     provider = _provider(
         tenant_id=tenant_id,
@@ -450,133 +490,35 @@ async def test_renew_loop_timeout_marks_lease_lost_and_cancels_hung_renew() -> N
     assert elapsed < 1.0
 
 
-async def test_send_expired_lease_does_not_call_provider_and_releases_unsent() -> None:
+@pytest.mark.parametrize("reused", [False, True], ids=["release-unsent", "keep-reused"])
+async def test_send_expired_lease_never_calls_provider_and_only_releases_own_lease(
+    reused: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     tenant_id, seed = await _seed()
-    service = ModelCapacityService(get_session_factory, lease_duration_sec=1)
-    reservation = await service.reserve(
-        tenant_id=tenant_id,
-        lease_owner="rt-renew",
-        request=ModelCapacityReservationRequest(
-            call_attempt_id=uuid.uuid4(),
-            model_id=seed.model_id,
-            deployment_id=seed.deployment_id,
-            credential_id=seed.credential_id,
-            credential_revision=1,
-            key_resource_id=seed.key_resource_id,
-            quota_group_id=seed.quota_group_id,
-            owner=ProbeCallOwner(probe_id=uuid.uuid4()),
-            workload="INTERACTIVE",
-            deadline_at=future(60),
-            reserved_tokens=32,
-        ),
-    )
-    allocation = ModelAllocation(
-        reservation_id=reservation.reservation_id,
-        call_attempt_id=reservation.call_attempt_id,
-        lease_epoch=reservation.epoch,
-        lease_owner=reservation.lease_owner,
-        state=reservation.state,
-        issued_at=reservation.issued_at,
-        lease_until=datetime.now(UTC) - timedelta(milliseconds=1),
-        reserved_tokens=reservation.reserved_tokens,
-        reused=False,
-        member=SimpleNamespace(
-            deployment_id=seed.deployment_id,
-            credential_id=seed.credential_id,
-        ),  # type: ignore[arg-type]
-        policy_hash="0" * 64,
-        routing=reservation.routing,
-    )
-
-    class _NeverProvider:
-        called = False
-
-        async def complete(self, request):
-            del request
-            self.called = True
-            raise AssertionError("expired lease must not reach provider")
-
-        async def aclose(self) -> None:
-            return None
-
-    inner = _NeverProvider()
+    service = ModelCapacityService(get_session_factory)
     provider = _provider(
-        tenant_id=tenant_id,
-        seed=seed,
-        service=service,
-        credentials=SimpleNamespace(),  # type: ignore[arg-type]
-        inner=inner,  # type: ignore[arg-type]
+        tenant_id=tenant_id, seed=seed, service=service,
+        credentials=_credentials(seed), inner=_SlowProvider(0),
     )
+    request = _model_request()
+    attempt = await provider._select_and_reserve(32, request.attempt)
+    allocation = attempt.allocation
+    allocation.lease_until = datetime.now(UTC) - timedelta(milliseconds=1)
+    allocation.reused = reused
+    factory = Mock(side_effect=AssertionError("expired lease must not create provider"))
+    release = AsyncMock(wraps=service.release_unsent)
+    unknown = AsyncMock(wraps=service.mark_unknown)
+    monkeypatch.setattr(provider, "_provider_factory", factory)
+    monkeypatch.setattr(service, "release_unsent", release)
+    monkeypatch.setattr(service, "mark_unknown", unknown)
     with pytest.raises(ModelUnavailableError):
-        await provider._send(  # noqa: SLF001
-            SimpleNamespace(allocation=allocation, credential=SimpleNamespace()),
-            _model_request(),
-            None,
-            SimpleNamespace(closed=False, value=False),
-        )
-    assert inner.called is False
+        await provider._send(attempt, request, None, _Emitted())
+    factory.assert_not_called()
+    unknown.assert_not_awaited()
+    assert release.await_count == int(not reused)
     async with get_session_factory()() as session:
-        row = await session.scalar(
-            sa.select(ModelCallEvidence).where(
-                ModelCallEvidence.id == reservation.call_attempt_id
-            )
-        )
-    assert row is not None
-    assert row.state == "SETTLED" and row.outcome == "NOT_SENT"
+        row = await session.get(ModelCallEvidence, allocation.call_attempt_id)
+        assert row is not None and row.tenant_id == tenant_id
+        assert (row.state, row.outcome) == (("ACTIVE", None) if reused else ("SETTLED", "NOT_SENT"))
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
-    assert int(fields["inflight"]) == 0
-
-
-async def test_send_expired_reused_allocation_does_not_release_capacity() -> None:
-    class _FakeCapacity:
-        def __init__(self) -> None:
-            self.release_calls = 0
-            self.unknown_calls = 0
-
-        async def release_unsent(self, **kwargs):
-            del kwargs
-            self.release_calls += 1
-
-        async def mark_unknown(self, **kwargs):
-            del kwargs
-            self.unknown_calls += 1
-
-    fake = _FakeCapacity()
-    provider = PooledModelProvider.__new__(PooledModelProvider)
-    provider._scope = SimpleNamespace(  # noqa: SLF001
-        tenant_id="t",
-        run_id=uuid.uuid4(),
-        deadline_at=future(60),
-        lease_owner="rt-renew",
-    )
-    provider._audit_writer = None  # noqa: SLF001
-    provider._capacity = fake  # type: ignore[assignment]  # noqa: SLF001
-
-    def _unexpected_factory(credential):
-        del credential
-        raise AssertionError("expired reused allocation must not create provider")
-
-    provider._provider_factory = _unexpected_factory  # type: ignore[assignment]  # noqa: SLF001
-    allocation = ModelAllocation(
-        reservation_id=uuid.uuid4(),
-        call_attempt_id=uuid.uuid4(),
-        lease_epoch=1,
-        lease_owner="rt-renew",
-        state="ACTIVE",
-        issued_at=datetime.now(UTC) - timedelta(seconds=2),
-        lease_until=datetime.now(UTC) - timedelta(milliseconds=1),
-        reserved_tokens=32,
-        reused=True,
-        member=SimpleNamespace(deployment_id=uuid.uuid4(), credential_id=uuid.uuid4()),  # type: ignore[arg-type]
-        policy_hash="0" * 64,
-        routing=None,
-    )
-    with pytest.raises(ModelUnavailableError):
-        await provider._send(  # noqa: SLF001
-            SimpleNamespace(allocation=allocation, credential=SimpleNamespace()),
-            _model_request(),
-            None,
-            SimpleNamespace(closed=False, value=False),
-        )
-    assert fake.release_calls == 0
-    assert fake.unknown_calls == 0
+    assert int(fields["inflight"]) == int(reused)

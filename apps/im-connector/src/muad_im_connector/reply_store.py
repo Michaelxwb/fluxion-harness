@@ -78,7 +78,8 @@ else
       or status ~= 'FAILED' or blocking ~= '0' then
     return 0
   end
-  if epoch ~= expected_epoch or command ~= expected_command then
+  if epoch ~= expected_epoch or command ~= expected_command
+      or redis.call('HGET', KEYS[1], 'ordered_fingerprint') ~= ARGV[9] then
     return 0
   end
   local cur_epoch = tonumber(epoch)
@@ -99,6 +100,7 @@ local t = redis.call('TIME')
 local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 redis.call('HSET', KEYS[1],
   'phase', 'intent',
+  'ordered_fingerprint', ARGV[9],
   'delivery_epoch', ARGV[2],
   'delivery_owner', ARGV[1],
   'delivery_command_id', ARGV[3],
@@ -111,6 +113,7 @@ return 1
 
 # Extend only a still-live intent owned by this attempt; an expired intent never resurrects.
 _RENEW_DELIVERY_INTENT = """
+if redis.call('HGET', KEYS[1], 'ordered_fingerprint') ~= ARGV[4] then return 0 end
 if redis.call('HGET', KEYS[1], 'phase') ~= 'intent'
     or redis.call('HGET', KEYS[1], 'delivery_owner') ~= ARGV[1]
     or redis.call('HGET', KEYS[1], 'delivery_epoch') ~= ARGV[2] then
@@ -128,6 +131,7 @@ return 1
 
 # Finish only our own open intent; an identical final replay is a no-op success.
 _FINISH_DELIVERY_ATTEMPT = """
+if redis.call('HGET', KEYS[1], 'ordered_fingerprint') ~= ARGV[11] then return 0 end
 local phase = redis.call('HGET', KEYS[1], 'phase')
 local status = redis.call('HGET', KEYS[1], 'status')
 local epoch = redis.call('HGET', KEYS[1], 'delivery_epoch') or ''
@@ -149,7 +153,8 @@ redis.call('HSET', KEYS[1],
   'fallback_url', ARGV[6],
   'parts', ARGV[7],
   'blocking', ARGV[9],
-  'dispatched', ARGV[10])
+  'dispatched', ARGV[10],
+  'route_key', ARGV[12])
 redis.call('HDEL', KEYS[1], 'intent_deadline_ms')
 redis.call('EXPIRE', KEYS[1], ARGV[8])
 return 1
@@ -158,6 +163,7 @@ return 1
 # End our own open intent with proof that nothing user-visible was dispatched. The record is
 # retained so the observed epoch and command identity keep fencing older commands.
 _ABORT_DELIVERY_ATTEMPT = """
+if redis.call('HGET', KEYS[1], 'ordered_fingerprint') ~= ARGV[6] then return 0 end
 if redis.call('HGET', KEYS[1], 'phase') ~= 'intent'
     or redis.call('HGET', KEYS[1], 'delivery_owner') ~= ARGV[1]
     or redis.call('HGET', KEYS[1], 'delivery_epoch') ~= ARGV[2] then
@@ -321,6 +327,11 @@ def _should_renew(stored_ttl: int, stored_expires: float, now: float) -> bool:
     if stored_ttl <= 0 or stored_expires <= 0:
         return True
     return stored_expires - now <= stored_ttl / 2
+
+
+def delivery_blocks_retry(status: str, parts: Sequence[DeliveryPart]) -> bool:
+    blocking = {"DELIVERED", "DEGRADED", "UNKNOWN"}
+    return status in blocking or any(part.status in blocking for part in parts)
 
 
 class ReplyStore:
@@ -564,6 +575,7 @@ class ReplyStore:
         delivery_key: str,
         target_key: str | None = None,
         owner: str,
+        fingerprint: str,
         delivery_epoch: int,
         command_id: str,
         bot_lease_epoch: int,
@@ -586,6 +598,7 @@ class ReplyStore:
                 expected_epoch or "",
                 expected_command_id or "",
                 str(bot_lease_epoch),
+                fingerprint,
             ],
         ) == 1
 
@@ -596,6 +609,7 @@ class ReplyStore:
         delivery_key: str,
         target_key: str | None = None,
         owner: str,
+        fingerprint: str,
         delivery_epoch: int,
         intent_ttl_sec: int = DEFAULT_DELIVERY_INTENT_TTL_SEC,
     ) -> bool:
@@ -603,7 +617,7 @@ class ReplyStore:
         return await run_redis_script(
             self._renew_delivery_script,
             keys=[key],
-            args=[owner, str(delivery_epoch), str(intent_ttl_sec)],
+            args=[owner, str(delivery_epoch), str(intent_ttl_sec), fingerprint],
         ) == 1
 
     async def finish_delivery_attempt(
@@ -613,11 +627,13 @@ class ReplyStore:
         delivery_key: str,
         target_key: str | None = None,
         owner: str,
+        fingerprint: str,
         delivery_epoch: int,
         status: str,
         code: str = "",
         detail: str = "",
         fallback_url: str | None = None,
+        route_key: str = "",
         parts: Sequence[DeliveryPart] = (),
         dispatched: bool,
         receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
@@ -629,9 +645,7 @@ class ReplyStore:
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        blocking = status in {"DELIVERED", "DEGRADED", "UNKNOWN"} or any(
-            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"} for part in parts
-        )
+        blocking = delivery_blocks_retry(status, parts)
         return await run_redis_script(
             self._finish_delivery_script,
             keys=[key],
@@ -646,6 +660,8 @@ class ReplyStore:
                 str(receipt_ttl_sec),
                 "1" if blocking else "0",
                 "1" if dispatched else "0",
+                fingerprint,
+                route_key,
             ],
         ) == 1
 
@@ -656,6 +672,7 @@ class ReplyStore:
         delivery_key: str,
         target_key: str | None = None,
         owner: str,
+        fingerprint: str,
         delivery_epoch: int,
         code: str = "",
         detail: str = "",
@@ -666,7 +683,7 @@ class ReplyStore:
         return await run_redis_script(
             self._abort_delivery_script,
             keys=[key],
-            args=[owner, str(delivery_epoch), code, detail, str(receipt_ttl_sec)],
+            args=[owner, str(delivery_epoch), code, detail, str(receipt_ttl_sec), fingerprint],
         ) == 1
 
     async def bind_run(

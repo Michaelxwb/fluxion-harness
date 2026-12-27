@@ -1,0 +1,20 @@
+{
+  "A": {
+    "image": "sha256:84a7a0ffe1815022213472fe5a7bef96d538cc62d10126743246d9d20108133e",
+    "source_sha256": "5cdc464cd3780facf3ce35a0b24e00efa8628e373341f975bb4eab8a1eefca70",
+    "nginx_sha256": "99599cdd8f52a4d25dce90a520e6ccab82a85cb54ccbae5d2d65b6090c0ca26c",
+    "fingerprint": "250bc681ce939bdccf4f4a5feae7703ef5ba5452d0b7580df4253d9a85e540f2"
+  },
+  "B2": {
+    "image": "sha256:4c4f5846d02c4d9e594ac73645f0841423c2719ac1ec1e387368aeb25832d34f",
+    "source_sha256": "e96b8aa040f6227045271a244ac3e142c8253c5d4e07df6ee2256cc54dd038c7",
+    "nginx_sha256": "99599cdd8f52a4d25dce90a520e6ccab82a85cb54ccbae5d2d65b6090c0ca26c",
+    "fingerprint": "9cfeb448993fb5e777ce7ac0dfeabdcbf1c898541fd70a35c4dd65bccd46dc00"
+  },
+  "C": {
+    "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+    "source_sha256": "64c163b235ac4d9d54c84eb193e2ec407d8168ddf6863b297d224c95de81d8a7",
+    "nginx_sha256": "672607769f0aa3ae0ee6a19c1ad9d26aee7c96fea4cb7b562554edff0b36b5f7",
+    "fingerprint": "10193c4e0c27d4b20010473c5e72caeaae618a9c5c404897089edf0145718cd8"
+  }
+}

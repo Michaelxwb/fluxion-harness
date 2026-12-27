@@ -5,12 +5,14 @@ schema FK），绝不写 canonical Run 事件冒充 Task receipt；读取不改�
 自己的事务持有。RUN 的既有链路（canonical event + continuation）在同一入口保持可用。
 """
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from muad_agent_runtime.application.async_tools.task_operations import submit, view
+import sqlalchemy as sa
+from muad_agent_runtime.application.async_tools.task_operations import list_operations, submit, view
 from muad_agent_runtime.application.tool_result_receipts import receive_result
 from muad_agent_runtime.infrastructure.models.async_tools import (
     RunContinuation,
@@ -21,12 +23,13 @@ from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution
 from muad_api import AppError
 from muad_contracts import (
+    CompletionMode,
     TaskToolOperationSubmitRequest,
     TerminalStatus,
     ToolResultRequest,
 )
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
 
@@ -44,10 +47,10 @@ async def _execution(factory, *, tenant: str, actor: uuid.UUID, snapshot_hash: s
     execution = TaskExecution(
         id=uuid.uuid4(),
         tenant_id=tenant,
-        agent_id=uuid.uuid4(),
+        agent_id=extra.pop("agent_id", uuid.uuid4()),
         actor_user_id=actor,
         trigger_type="SCHEDULED",
-        task_type="AGENTIC",
+        task_type=extra.pop("task_type", "AGENTIC"),
         status=extra.pop("status", "RUNNING"),
         input_json={},
         execution_snapshot_schema_version=4,
@@ -81,10 +84,6 @@ async def seed_task_operation(factory) -> tuple[TaskExecution, TaskExecution, Ta
     """owner Execution + 执行 skill 的子 Task（终态事件挂它）+ 已提交的 operation。"""
     tenant, actor = str(uuid.uuid4()), uuid.uuid4()
     owner = await _execution(factory, tenant=tenant, actor=actor, snapshot_hash=HASH)
-    child = await _execution(
-        factory, tenant=tenant, actor=actor, snapshot_hash=RESULT_HASH, status="COMPLETED"
-    )
-    event = await _event(factory, child)
     async with factory() as session, session.begin():
         created = await submit(
             session,
@@ -100,6 +99,13 @@ async def seed_task_operation(factory) -> tuple[TaskExecution, TaskExecution, Ta
                 }
             ),
         )
+    child = await _execution(
+        factory, tenant=tenant, actor=actor, snapshot_hash=RESULT_HASH, status="COMPLETED",
+        parent_id=owner.id, root_id=owner.id, agent_id=owner.agent_id, task_type="SKILL",
+        source_operation_id=created.operation_id, source_tool_call_id="call-1",
+        completion_mode=CompletionMode.JOIN,
+    )
+    event = await _event(factory, child)
     return owner, child, event, created.operation_id
 
 
@@ -157,6 +163,10 @@ async def test_task_receipt_keeps_task_event_identity_and_writes_no_run_event(fa
         # Task owner 没有提交快照：首份回执把子 Task 的冻结快照写进 operation。
         assert stored.task_snapshot_hash == RESULT_HASH
         operation = await view(session, stored)
+        assert await list_operations(
+            session, tenant_id=owner.tenant_id, actor_user_id=owner.actor_user_id,
+            task_execution_id=owner.id, ready=True, limit=1, offset=0,
+        ) == ([operation], 1)
     assert operation.status.value == "RESULT_RECEIVED"
     assert operation.task_id == child.id
     assert operation.result is not None
@@ -227,6 +237,120 @@ async def test_receipt_from_another_tenant_or_owner_is_rejected(factory):
             await receive_result(session, owner.tenant_id, forged)
         await session.rollback()
     assert await inbox_rows(factory) == []
+
+
+@pytest.mark.parametrize("target,changes", [
+    (TaskExecution, {"parent_id": None}),
+    (TaskExecution, {"source_run_id": uuid.uuid4()}),
+    (TaskExecution, {"source_operation_id": uuid.uuid4()}),
+    (TaskExecution, {"source_tool_call_id": "another-call"}),
+    (TaskExecution, {"actor_user_id": uuid.uuid4()}),
+    (TaskExecution, {"tenant_id": "other"}),
+    (TaskExecution, {"completion_mode": CompletionMode.DETACH}),
+    (TaskExecution, {"status": "RUNNING"}),
+    (TaskExecution, {"status": "FAILED"}),
+    (TaskExecution, {"is_deleted": True}),
+    (TaskEvent, {"tenant_id": "other"}),
+    (TaskEvent, {"entity_type": "SCHEDULE"}),
+    (TaskEvent, {"entity_id": uuid.uuid4()}),
+    (TaskEvent, {"event_type": "STARTED"}),
+    (TaskEvent, {"event_type": "CANCELLED"}),
+    (TaskEvent, {"event_type": "DEADLINE_EXCEEDED"}),
+    (TaskEvent, {"is_deleted": True}),
+    (ToolOperation, {"completion_mode": CompletionMode.DETACH}),
+])
+async def test_first_receipt_proves_the_complete_join_before_binding(
+    factory: async_sessionmaker[AsyncSession],
+    target: type[TaskExecution] | type[TaskEvent] | type[ToolOperation],
+    changes: dict[str, object],
+) -> None:
+    owner, child, event, op = await seed_task_operation(factory)
+    key = {TaskExecution: child.id, TaskEvent: event.id, ToolOperation: op}[target]
+    async with factory.begin() as session:
+        await session.execute(sa.update(target).where(target.id == key).values(**changes))
+    request = task_receipt(owner, child, event, op)
+    async with factory.begin() as session:
+        with pytest.raises(AppError, match="TOOL_RESULT_BINDING_MISMATCH"):
+            await receive_result(session, owner.tenant_id, request)
+    async with factory() as session:
+        saved = await session.get(ToolOperation, op)
+        assert saved is not None and saved.task_id is None and saved.terminal_event_id is None
+        assert saved.task_snapshot_hash == HASH and saved.completed_at is None
+    assert not await inbox_rows(factory)
+
+
+async def test_matching_payload_cannot_ack_an_inbox_bound_to_another_child(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    owner, child, event, op = await seed_task_operation(factory)
+    request = task_receipt(owner, child, event, op)
+    async with factory.begin() as session:
+        await receive_result(session, owner.tenant_id, request)
+        await session.execute(sa.update(ToolResultInbox).where(
+            ToolResultInbox.tenant_id == owner.tenant_id, ToolResultInbox.event_id == request.event_id,
+        ).values(task_id=uuid.uuid4()))
+    async with factory.begin() as session:
+        with pytest.raises(AppError, match="TOOL_RESULT_BINDING_MISMATCH"):
+            await receive_result(session, owner.tenant_id, request)
+
+
+async def test_first_receipt_rejects_a_real_sibling_even_with_identical_snapshot(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    owner, _, _, op = await seed_task_operation(factory)
+    other = await _execution(
+        factory, tenant=owner.tenant_id, actor=owner.actor_user_id, snapshot_hash=RESULT_HASH,
+        parent_id=owner.id, status="COMPLETED", completion_mode=CompletionMode.JOIN,
+        source_operation_id=uuid.uuid4(), source_tool_call_id="call-2",
+    )
+    request = task_receipt(owner, other, await _event(factory, other), op)
+    async with factory.begin() as session:
+        with pytest.raises(AppError, match="TOOL_RESULT_BINDING_MISMATCH"):
+            await receive_result(session, owner.tenant_id, request)
+    assert not await inbox_rows(factory)
+
+
+@pytest.mark.parametrize("terminal,kind", [
+    ("FAILED", "DEADLINE_EXCEEDED"), ("FAILED", "FAILED"), ("CANCELLED", "CANCELLED"),
+])
+async def test_replay_after_source_cleanup_only_needs_the_persisted_binding(
+    factory: async_sessionmaker[AsyncSession], async_tool_database: AsyncEngine, terminal: str, kind: str,
+) -> None:
+    owner, child, event, op = await seed_task_operation(factory)
+    async with factory.begin() as session:
+        await session.execute(sa.update(TaskExecution).where(TaskExecution.id == child.id).values(
+            status=terminal,
+        ))
+        await session.execute(sa.update(TaskEvent).where(TaskEvent.id == event.id).values(event_type=kind))
+    request = task_receipt(owner, child, event, op, terminal_status=terminal, result=None, error_code=kind)
+    queries: list[str] = []
+
+    def capture(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        if "task.task_" in sql and sql.startswith("SELECT"):
+            queries.append(sql)
+
+    async def deliver() -> bool:
+        async with factory.begin() as session:
+            receipt = await receive_result(session, owner.tenant_id, request)
+            assert receipt.persisted
+            return receipt.duplicate
+
+    sa.event.listen(async_tool_database.sync_engine, "before_cursor_execute", capture)
+    try:
+        assert sorted(await asyncio.gather(deliver(), deliver())) == [False, True]
+        async with factory.begin() as session:
+            await session.execute(sa.update(TaskExecution).where(TaskExecution.id == child.id).values(
+                is_deleted=True,
+            ))
+            await session.execute(sa.update(TaskEvent).where(TaskEvent.id == event.id).values(
+                is_deleted=True,
+            ))
+        assert await deliver()
+    finally:
+        sa.event.remove(async_tool_database.sync_engine, "before_cursor_execute", capture)
+    assert len(queries) == 1 and "task.task_execution" in queries[0] and "task.task_event" in queries[0]
+    [row] = await inbox_rows(factory)
+    assert row.event_id == request.event_id and row.receipt_event_id == event.id
 
 
 async def test_late_result_after_cancel_is_recorded_but_never_resumes(factory):

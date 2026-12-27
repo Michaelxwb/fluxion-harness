@@ -227,6 +227,7 @@ class FailureState:
     unknown_write_operations: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: First unresolved failure per host-owned operation key.
     unknown_operation_sources: Mapping[str, str] = field(default_factory=dict)
+    idempotent_operations: frozenset[str] = frozenset()
     reviews: Mapping[str, ReviewState] = field(default_factory=dict)
     #: Frozen when no_progress first becomes true: the call that tripped the limit.
     no_progress_trigger_call_id: str = ""
@@ -273,6 +274,8 @@ class FailureState:
             payload["blocked_attempt_sources"] = dict(self.blocked_attempt_sources)
         if self.unknown_target_sources:
             payload["unknown_target_sources"] = dict(self.unknown_target_sources)
+        if self.idempotent_operations:
+            payload["idempotent_operations"] = sorted(self.idempotent_operations)
         if self.unknown_operation_sources:
             payload["unknown_operation_sources"] = dict(self.unknown_operation_sources)
         if self.no_progress_trigger_call_id:
@@ -311,6 +314,7 @@ class FailureState:
         blocked = payload.get("blocked_attempts")
         unknown = payload.get("unknown_write_targets")
         operations = payload.get("unknown_write_operations")
+        safe = payload.get("idempotent_operations")
         raw_reviews = payload.get("reviews")
         blocked_set = (
             frozenset(v for v in blocked if isinstance(v, str))
@@ -369,6 +373,9 @@ class FailureState:
                 if isinstance(target_sources, Mapping) else {}
             ),
             unknown_write_operations=operation_targets,
+            idempotent_operations=frozenset(
+                key for key in safe if isinstance(key, str) and key in operation_targets
+            ) if isinstance(safe, list) else frozenset(),
             unknown_operation_sources=(
                 _sources_for(operation_sources, frozenset(operation_targets))
                 if isinstance(operation_sources, Mapping) else {}

@@ -5,3 +5,4 @@
  * 这里不再持有 fetch/传输头实现，避免第二份 SSE 传输。
  */
 export * from '../../../api/notificationStream';
+export { isWebchatStreamAuthError } from '../../../api/stream';

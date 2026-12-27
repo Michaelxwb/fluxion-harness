@@ -77,6 +77,7 @@ class ArtifactRef:
     checksum: str | None = None
     size: int | None = None
     role: ArtifactRole | None = None
+    version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

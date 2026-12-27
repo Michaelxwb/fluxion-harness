@@ -176,8 +176,9 @@ async def test_b01_http_create_run_replays_and_rejects_mismatch(
     tenant: Any,
 ) -> None:
     """[B-01] HTTP 层：同 key 同指纹重放原 SSE 事件；异指纹 IDEMPOTENCY_MISMATCH。"""
-    import json as json_module
     import uuid as uuid_module
+
+    from agent_runtime.conftest import parse_sse
 
     payload = {
         "agent_id": str(tenant.agent_id),
@@ -191,30 +192,27 @@ async def test_b01_http_create_run_replays_and_rejects_mismatch(
     }
     headers = {"X-Tenant-Id": tenant.tenant_id, "Idempotency-Key": f"k-{uuid_module.uuid4()}"}
 
+    verify = {**headers, "Prefer": "replay-only"}
+    missing = await client.post("/v1/runs", json=payload, headers=verify)
+    assert missing.status_code == 204
+    assert not missing.content
     first = await client.post("/v1/runs", json=payload, headers=headers)
     assert first.status_code == 200
 
-    def parse(body: str) -> list[dict[str, Any]]:
-        events = []
-        for block in body.split("\n\n"):
-            data_lines = [
-                line[len("data:") :].lstrip()
-                for line in block.splitlines()
-                if line.startswith("data:")
-            ]
-            if data_lines:
-                events.append(json_module.loads("\n".join(data_lines)))
-        return events
-
-    first_events = parse(first.text)
+    first_events = parse_sse(first.text)
+    checked = await client.post("/v1/runs", json=payload, headers=verify)
+    assert checked.status_code == 200
+    assert parse_sse(checked.text) == first_events
     replay = await client.post("/v1/runs", json=payload, headers=headers)
     assert replay.status_code == 200
-    replay_events = parse(replay.text)
+    replay_events = parse_sse(replay.text)
     assert [(e["seq"], e["type"]) for e in replay_events] == [
         (e["seq"], e["type"]) for e in first_events
     ]
 
     changed = {**payload, "message": {**payload["message"], "text": "changed"}}
+    conflict = await client.post("/v1/runs", json=changed, headers=verify)
+    assert conflict.status_code == 409
     mismatch = await client.post("/v1/runs", json=changed, headers=headers)
     assert mismatch.status_code == 409
     assert mismatch.json()["code"] == "IDEMPOTENCY_MISMATCH"

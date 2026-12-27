@@ -15,10 +15,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass
 from typing import Literal
 
+import httpcore
 import httpx
+from httpcore._async.connection_pool import AsyncPoolRequest
+from httpcore._async.interfaces import AsyncConnectionInterface
+from muad_api.metrics import record_duration, set_gauge
 from muad_common import SharedSettings
 
 #: 本进程真实调用的出站池（design §3.7 池名；「实例只创建实际需要的池」）。
@@ -76,9 +82,85 @@ def pool_timeout(settings: SharedSettings, pool: HttpPoolName) -> httpx.Timeout:
     )
 
 
+@dataclass(slots=True)
+class _Usage:
+    name: HttpPoolName
+    active: int = 0
+    peak: int = 0
+
+    def change(self, count: int) -> None:
+        self.active += count
+        labels = {"pool": self.name}
+        set_gauge("gateway_http_pool_active", self.active, labels)
+        if self.active > self.peak:
+            self.peak = self.active
+            set_gauge("gateway_http_pool_peak", self.peak, labels)
+
+
+class _MeasuredRequests(list[AsyncPoolRequest]):
+    """httpcore 1.0 在此队列入队，流关闭或异常时移除。只观察当前客户端的分配。"""
+
+    def __init__(self, usage: _Usage) -> None:
+        super().__init__()
+        self._usage = usage
+        self._active: set[AsyncPoolRequest] = set()
+
+    def append(self, item: AsyncPoolRequest) -> None:
+        original = item.wait_for_connection
+        clear = item.clear_connection
+        started = time.monotonic()
+
+        async def wait(timeout: float | None = None) -> AsyncConnectionInterface:
+            status = "waited" if item.is_queued() else "immediate"
+            try:
+                connection = await original(timeout)
+            except httpcore.PoolTimeout:
+                status = "timeout"
+                raise
+            except asyncio.CancelledError:
+                status = "cancelled"
+                raise
+            except BaseException:
+                status = "failed"
+                raise
+            finally:
+                record_duration("gateway_http_pool_acquire_seconds", time.monotonic() - started,
+                                {"pool": self._usage.name, "status": status})
+            self._active.add(item)
+            self._usage.change(1)
+            return connection
+
+        def requeue() -> None:
+            nonlocal started
+            self._release(item)
+            clear()
+            started = time.monotonic()
+
+        item.wait_for_connection = wait  # type: ignore[method-assign]
+        item.clear_connection = requeue  # type: ignore[method-assign]
+        super().append(item)
+
+    def _release(self, item: AsyncPoolRequest) -> None:
+        if item in self._active:
+            self._active.remove(item)
+            self._usage.change(-1)
+
+    def remove(self, item: AsyncPoolRequest) -> None:
+        super().remove(item)
+        self._release(item)
+        # 清理实例方法闭包，长流响应无需等待循环 GC。
+        del item.wait_for_connection, item.clear_connection
+
+
 def build_pool_client(settings: SharedSettings, pool: HttpPoolName) -> httpx.AsyncClient:
-    """按启动设置建一个池客户端；预算与期限都在这里一次性注入，调用方不再各写一份。"""
-    return httpx.AsyncClient(timeout=pool_timeout(settings, pool), limits=pool_limits(settings, pool))
+    """保留 HTTPX 的代理、重试、超时与原分配顺序，不额外排队。"""
+    client = httpx.AsyncClient(timeout=pool_timeout(settings, pool), limits=pool_limits(settings, pool))
+    if pool in ("stream", "egress"):
+        usage = _Usage(pool)
+        for transport in {client._transport, *client._mounts.values()}:
+            if isinstance(transport, httpx.AsyncHTTPTransport):
+                transport._pool._requests = _MeasuredRequests(usage)
+    return client
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,1 @@
+{"input_shards": 2, "identical_id": true, "attempts": [1, 1, 2], "other_after_ack": 1, "pending": [0, 1], "dead": 0, "positive_ttl": true}

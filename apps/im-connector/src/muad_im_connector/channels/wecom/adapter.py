@@ -1418,6 +1418,7 @@ class WeComAdapter:
                 external_user_id=message.external_user_id,
                 external_conversation_id=message.external_conversation_id,
                 message_id=message.message_id,
+                received_at=message.received_at,
                 text=message.text,
                 unsupported_media=message.unsupported_media,
             )

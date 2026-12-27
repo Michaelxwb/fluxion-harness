@@ -6,7 +6,7 @@ PRD-20261226-01 · 2026-12-26 · v1.2 · 二次评审修订稿
 
 保留 v1.0 已确认的执行目标、资源和验收门槛，以及 v1.1 的企微、WebChat 和任务中心范围。v1.2 补充跨副本顺序、停止与交付重放、通知交接、撤权及查询一致性，明确已落地优化的收益归属。需求负责人复核第 2–8 节增量，Runtime、Worker、IM 和 Console 负责人核对边界，容量负责人复核采样和构建差异。
 
-[整体与后端设计](agent-loop-performance.backend.design.md) · [WebChat 前端设计](agent-loop-performance.frontend.design.md) · [任务与测试](agent-loop-performance.md) · [人工验收](agent-loop-performance.scenarios.md)
+[整体与后端设计](agent-loop-performance.backend.design.md) · [WebChat 前端设计](agent-loop-performance.frontend.design.md) · [任务与测试](agent-loop-performance.md) · [人工验收](agent-loop-performance.scenarios.md) · [当前代码复核](agent-loop-performance.review.md)
 
 ## 2. 背景与目标
 
@@ -15,6 +15,8 @@ PRD-20261226-01 · 2026-12-26 · v1.2 · 二次评审修订稿
 端到端验收从用户发消息、请求停止或打开任务中心开始，分别核对受理、首字、终态、实际收件和页面可见结果。保持现有操作方式、可见范围、交付目标与公开返回内容。
 
 ### 2.1 已观察到的问题
+
+**2026-12-26 补充复核。** 在 `c51b7bd4` 的隔离测试中，Runtime 单连接串行和并发取还各 8 次均完整计数。万条历史只补末条时，单游标读 1 页，与从头读取的游标同时接入时读 50 页。工具准备失败后继续派发后续调用、恢复漏认开始记录、旧执行回收误取消新片段和通知漏补均有受控反例。具体条件和局限见[当前代码复核](agent-loop-performance.review.md)。下列早期样本保留作历史诊断，正式基线按 §5.3 重新冻结。
 
 2026-12-26 在 `1f2ba84d` 工作区做了本地诊断。Runtime、Worker 各一个独立容器，各硬限 1 核、2 GiB，默认对照各 8 槽。使用真实服务、PostgreSQL 15.18、单机 Redis 6.2.20 和仅返回一段文本的 HTTP 模型探针。共完成 676 次对话、104 个定时执行。以下为代表性分组。
 
@@ -138,7 +140,7 @@ Runtime 的 HPA 最小和最大副本数均为 8，Worker 均为 4。每轮按�
 - **交付职责** FEAT-01 核实工具能否再次发送，FEAT-10 核实入队与回执。复用 `message-delivery` 的判定和 Runtime 投递泵，Connector 负责渠道协议。送达未知不重跑业务，不新增第二套重试或投递状态机。
 - **读取职责** FEAT-04 处理对话正文，FEAT-11 处理用户通知。FEAT-03/07 负责计划执行与异步结果，FEAT-14 负责用户查询和已有提问回答的核属。Gateway 不持库，数据所属服务按租户、用户和授权范围复核，复用已有集合查询。任务中心的定时结果和待处理不另写会话通知。
 - **按实测取舍** 多附件解析与审计、上传登记、已读合并、慢存储写入和设置解析先测单项与批量。只有权限、顺序、失败隔离和回执等价且有净收益才合并或调整执行方式。小请求不得承担额外查询。
-- **复用已有需求** [agent-run-effectiveness](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 已覆盖长耗时 Skill 释槽、子进程启动、产物登记与批量续租。本轮验证这些链路与排队、恢复的交互，避免重复建设。
+- **复用已有需求** [agent-run-effectiveness](../../archived/2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 已覆盖长耗时 Skill 释槽、子进程启动、产物登记与批量续租。本轮验证这些链路与排队、恢复的交互，避免重复建设。
 - **不包含** 改变生产副本、连接池或基础设施配置，重写执行内核，新建中间件，改变模型配额、工具授权、渠道协议或投递策略，扩展 Worker `ask_user` 或新增企微回答入口。禁止以关闭功能、跳过校验、减少审计或降低并发完成验收。
 
 ## 7. 依赖、风险与评审结论

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
@@ -20,6 +20,7 @@ from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
 from muad_contracts import BotSnapshotItem, RunRequest
+from muad_contracts.im import StopCommand
 from muad_im_connector.channels.wecom.adapter import ConnectionState, WeComAdapter
 from muad_im_gateway.application.inbound import (
     MAX_PENDING_PER_ROUTE,
@@ -63,7 +64,9 @@ class GatedRuntimeClient:
         self._errors[text] = error
 
     async def create_run(
-        self, request: RunRequest, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None
+        self, request: RunRequest, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
     ) -> AsyncIterator[SseEvent]:
         text = request.message.text
         # 真实 Runtime 的会话内单活跃 Run：同一入口/用户/会话首条未终态时，第二条返回 RUN_BUSY。
@@ -81,6 +84,8 @@ class GatedRuntimeClient:
             error = self._errors.get(text)
             if error is not None:
                 raise error
+            if on_admitted is not None:
+                await on_admitted(f"run-{text}")
             yield SseEvent(
                 type="run.created",
                 data={"run_id": f"run-{text}", "conversation_id": str(uuid.uuid4()), "resumed": False},
@@ -96,6 +101,7 @@ class GatedRuntimeClient:
         agent_id: uuid.UUID,
         platform_user_id: uuid.UUID,
         *,
+        command: StopCommand,
         tenant_id: str = "",
         trace_id: str = "",
         source: Any = None,

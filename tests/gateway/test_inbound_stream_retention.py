@@ -5,12 +5,15 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from muad_im_gateway.application.inbound import InboundPipeline
+from muad_im_gateway.application.inbound_ownership import Entry, Shard
 from muad_im_gateway.application.inbound_streams import (
     INBOUND_GROUP,
     InboundStreamConsumer,
+    _Delivery,
 )
 from redis.exceptions import RedisClusterException, RedisError
 
@@ -63,16 +66,18 @@ def _id(value: str) -> tuple[int, int]:
 
 
 def _consumer(redis: Any, *, maxlen: int = 5_000) -> InboundStreamConsumer:
-    return InboundStreamConsumer(
+    consumer = InboundStreamConsumer(
         redis,
         registry=object(),  # type: ignore[arg-type]
-        pipeline=object(),  # type: ignore[arg-type]
+        pipeline=Mock(spec=InboundPipeline),
         shards=1,
         max_inflight=1,
         retention_sec=600,
         stream_maxlen=maxlen,
         trim_interval_sec=0.0,
     )
+    consumer._leases.owned[KEY] = Shard(KEY, "owner", "0-0", "", False)
+    return consumer
 
 
 def _entries(*ids: str) -> dict[str, list[tuple[str, dict[str, str]]]]:
@@ -82,14 +87,18 @@ def _entries(*ids: str) -> dict[str, list[tuple[str, dict[str, str]]]]:
 async def test_dead_letter_write_failure_leaves_entry_pending() -> None:
     redis = AsyncMock()
     redis.xadd.side_effect = RedisError("outage")
+    redis.mget.return_value = ["owner", "1"]
     consumer = _consumer(redis)
+    item = _Delivery(Entry(consumer._leases.owned[KEY], "1000-0", {"event": "{}"}, False))
 
-    await consumer._process(KEY, "1000-0", {"event": "{}"})
-    redis.xack.assert_not_awaited()
+    await consumer._process(item)
+    redis.eval.assert_not_awaited()
 
     redis.xadd.side_effect = None
-    await consumer._process(KEY, "1000-0", {"event": "{}"})
-    redis.xack.assert_awaited_once_with(KEY, INBOUND_GROUP, "1000-0")
+    await consumer._process(item)
+    redis.eval.assert_awaited_once()
+    assert redis.eval.await_args.args[2] == KEY
+    assert redis.eval.await_args.args[-2:] == (INBOUND_GROUP, "1000-0")
 
 
 async def test_trim_respects_pending_boundary() -> None:
@@ -107,7 +116,7 @@ async def test_trim_respects_pending_boundary() -> None:
 
 
 async def test_trim_never_crosses_last_delivered() -> None:
-    """未投递积压只能由 MAXLEN 兜底，窗口裁剪不得越过 last-delivered-id。"""
+    """发布和裁剪都要保护未投递积压，窗口裁剪不得越过 last-delivered-id。"""
     redis = _FakeStreamsRedis(
         _entries("1000-0", "2000-0", "3000-0"),
         last_delivered={KEY: "2000-0"},
@@ -158,7 +167,7 @@ async def test_trim_failure_is_visible_and_non_fatal(
     assert "inbound_stream_trim_failed" in caplog.text
 
 
-async def test_overflow_detected_when_maxlen_trimmed_unread(
+async def test_capacity_warning_does_not_report_unread_entries_as_lost(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     redis = _FakeStreamsRedis(
@@ -167,9 +176,10 @@ async def test_overflow_detected_when_maxlen_trimmed_unread(
     )
     consumer = _consumer(redis, maxlen=2)
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.WARNING):
         await consumer._trim_due()
 
+    assert len(redis.entries[KEY]) == 2
     assert "inbound_stream_backlog_overflow" in caplog.text
 
 

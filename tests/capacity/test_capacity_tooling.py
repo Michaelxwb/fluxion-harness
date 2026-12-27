@@ -1,20 +1,26 @@
 """容量工具脚本（`scripts/capacity/`）的单元契约。
 
 真实边界：Prometheus 文本按生产线格式构造/解析（不 mock 解析器），ps 行取自真实 `ps` 输出形状。
-不触碰数据库与网络。
+PG 采样校准仅使用隔离测试库，反向负载使用独立监控连接的会话级临时表。
 """
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+import asyncpg
 import pytest
+from muad_common import SharedSettings
 
+from scripts.probe_runtime_pg import PgMonitor, PgSampleError, pg_monitor, top_statements
 from tests.capacity.metrics import (
     MetricsError,
+    PostgresMetrics,
     PrometheusSample,
     UnitMetricsSnapshot,
     aggregate_metric_deltas,
@@ -214,3 +220,130 @@ def test_load_config_rejects_invalid_payloads(
         payload.pop("tenant_id")
     with pytest.raises(loadgen.LoadgenError, match=message):
         loadgen.load_config(_write(tmp_path, payload))
+
+
+def _isolated_dsn() -> str:
+    dsn = SharedSettings().require_database_url().replace("postgresql+asyncpg://", "postgresql://")
+    if "/muad_tst_" not in dsn and "/muad_acc_" not in dsn:
+        raise AssertionError("PG 校准必须使用自动克隆的隔离库")
+    return dsn
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("database", [None, "postgres"], ids=["business", "monitor"])
+async def test_pg_sampling_attributes_known_io_only_to_business_database(database: str | None) -> None:
+    dsn = _isolated_dsn()
+    metrics = PostgresMetrics(dsn, tenant_id="capacity-calibration")
+    workload = await asyncpg.connect(dsn, database=database)
+    try:
+        await workload.execute("CREATE TEMPORARY TABLE capacity_calibration (n integer)")
+        async with metrics.measure() as sample:
+            await workload.execute("INSERT INTO capacity_calibration SELECT generate_series(1, $1::int)", 11)
+            assert await workload.fetchval("SELECT count(*) FROM capacity_calibration") == 11
+            activity = await metrics.sample(sample.monitor)
+            assert activity.connections_total == (1 if database is None else 0)
+            await workload.close()
+    finally:
+        if not workload.is_closed():
+            await workload.close()
+    assert sample.monitor.connection.is_closed()
+    window = sample.window()
+    assert window.before.target_oid == window.after.target_oid == sample.monitor.target.oid
+    assert window.before.flushed_at < window.started_at < window.finished_at <= window.after.flush_started_at
+    delta = window.delta()
+    if database is None:
+        assert delta.counters.xact_commit >= 2
+        assert delta.counters.tup_inserted >= 11
+        assert delta.counters.logical_blocks > 0
+        if delta.statement_calls is not None:
+            assert delta.statement_calls >= 2
+    else:
+        assert delta.counters.logical_blocks == delta.counters.xact_commit == 0
+        assert delta.counters.tup_inserted == 0
+        assert delta.statement_calls in (None, 0)
+
+
+@pytest.mark.integration
+async def test_pg_two_idle_windows_exclude_sampler_queries_and_reject_business_reads() -> None:
+    metrics = PostgresMetrics(_isolated_dsn(), tenant_id="capacity-calibration")
+    for _ in range(2):
+        async with metrics.measure() as sample:
+            assert (await metrics.sample(sample.monitor)).connections_total == 0
+            with pytest.raises(MetricsError, match="窗内"):
+                metrics.snapshot()
+            with pytest.raises(MetricsError, match="窗内"):
+                metrics.run_state("no-query")
+            with pytest.raises(MetricsError, match="窗内"):
+                await metrics.replay_runs([], [])
+        delta = sample.window().delta()
+        assert delta.counters.logical_blocks == 0
+        assert delta.counters.xact_commit == delta.counters.xact_rollback == 0
+        assert delta.statement_calls in (None, 0)
+
+
+@pytest.mark.integration
+async def test_pg_target_mismatch_closes_monitor_and_failed_round_keeps_redacted_edges() -> None:
+    dsn = _isolated_dsn()
+    metrics = PostgresMetrics(dsn, tenant_id="capacity-calibration")
+    with pytest.raises(RuntimeError, match="private-marker"):
+        async with metrics.measure() as sample:
+            raise RuntimeError("private-marker")
+    assert sample.monitor.connection.is_closed()
+    failed, = metrics.failed_windows
+    assert failed.before is not None and failed.after is not None
+    assert failed.reason == "RuntimeError" and "private-marker" not in repr(failed)
+    async with pg_monitor(dsn) as monitor:
+        wrong = PgMonitor(monitor.connection, replace(monitor.target, oid=monitor.target.oid + 1))
+        with pytest.raises(PgSampleError, match="目标库"):
+            await wrong.counters()
+        top = await top_statements(monitor, limit=3, order_by="total")
+        if top is not None:
+            assert top and all("query" not in row.keys() for row in top)
+    with pytest.raises(PgSampleError, match="不同"):
+        async with pg_monitor(dsn, monitor.target.name):
+            pytest.fail("业务库不得兼任监控库")
+
+
+@pytest.mark.integration
+async def test_pg_lock_waits_cover_target_sessions_without_printing_sql() -> None:
+    dsn = _isolated_dsn()
+    metrics = PostgresMetrics(dsn, tenant_id="capacity-calibration")
+    owner = await asyncpg.connect(dsn)
+    try:
+        waiter = await asyncpg.connect(dsn)
+        try:
+            async with pg_monitor(dsn) as monitor:
+                async with owner.transaction():
+                    sql = "SELECT pg_advisory_xact_lock($1::bigint)"
+                    await owner.execute(sql, 502)
+                    pending = asyncio.create_task(waiter.execute(sql, 502))
+                    async with asyncio.timeout(3):
+                        while True:
+                            await asyncio.sleep(0.05)
+                            activity = await metrics.sample(monitor)
+                            if activity.locks_waiting:
+                                break
+                await pending
+                assert activity.connections_waiting == 1
+                assert activity.locks_granted > 0
+                assert activity.connections_idle_in_transaction == 1
+                assert activity.idle_in_tx_queries
+                assert "pg_advisory" not in repr(activity.idle_in_tx_queries)
+        finally:
+            await waiter.close()
+    finally:
+        await owner.close()
+
+
+def test_thread_cpu_profile_excludes_sleep_and_does_not_export_paths(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    command = "import scripts.capacity.profile_hook, time; time.sleep(.2); sum(x*x for x in range(700000))"
+    env = dict(os.environ, MUAD_PROFILE_MODULE="time", MUAD_PROFILE_ENGINE="cpu",
+               MUAD_PROFILE_DIR=str(tmp_path), MUAD_PROFILE_DUMP_SEC="0")
+    subprocess.run([sys.executable, "-c", command], env=env, check=True)
+    data = json.loads(next(tmp_path.glob("time-*.txt")).read_text())
+    assert 0 < sum(value[0] for value in data["stages"].values()) <= data["thread_ms"] < 180
+    assert data["pid"] > 0 and data["elapsed_ms"] >= 200
+    assert "/" not in json.dumps(data)

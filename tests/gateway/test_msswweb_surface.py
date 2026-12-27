@@ -14,6 +14,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from muad_api import AppError
@@ -21,6 +22,7 @@ from muad_contracts import LOCAL_STREAM_CHANNELS
 from muad_contracts.webchat import ChatPrincipal
 from muad_im_gateway.api.webchat import get_webchat_surface
 from muad_im_gateway.application.chat_principal import ChatIdentity
+from muad_im_gateway.application.runtime_client import RuntimeClient
 from muad_im_gateway.application.webchat_core import ChatSurface
 from muad_im_gateway.application.webchat_service import WebchatResourceService
 from muad_im_gateway.channels.registry import build_channel_registry
@@ -406,20 +408,43 @@ async def test_artifact_service_downloads_artifact_from_other_surface_entry(tmp_
     assert download.path.read_bytes() == payload
 
 
-# --- TASK-010：跨入口共享会话的读取面透传 entry_agnostic ---------------------------------------
+@pytest.mark.parametrize("shared", [False, True])
+async def test_conversation_list_only_opts_into_cross_entry_when_requested(shared: bool) -> None:
+    user, agent, entry = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    expected = {"user_id": str(user), "agent_id": str(agent), "page": "1"}
+    if shared:
+        expected["entry_agnostic"] = "true"
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        assert str(entry) in request.url.path
+        assert dict(request.url.params) == expected
+        return httpx.Response(200, json={"data": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+        runtime = RuntimeClient("http://runtime", client=http)
+        await runtime.list_conversations(
+            entry, tenant_id="t1", user_id=user, agent_id=agent, page=1, page_size=None,
+            entry_agnostic=shared,
+        )
 
 
-def test_read_scope_omits_entry_agnostic_by_default() -> None:
-    """默认读取面不带 `entry_agnostic`（保持既有严格入口语义）。"""
-    from muad_im_gateway.application.runtime_client import _read_scope
+@pytest.mark.parametrize("granted", [False, True])
+async def test_detail_and_history_forward_current_grants_even_when_empty(granted: bool) -> None:
+    user, conversation = uuid.uuid4(), uuid.uuid4()
+    agents = (uuid.uuid4(), uuid.uuid4()) if granted else ()
+    scope = {"user_id": str(user), "agent_ids": ",".join(map(str, agents))}
+    queries: list[dict[str, str]] = []
 
-    params = _read_scope(uuid.uuid4(), uuid.uuid4(), uuid.uuid4())
-    assert "entry_agnostic" not in params
+    def capture(request: httpx.Request) -> httpx.Response:
+        assert str(conversation) in request.url.path
+        queries.append(dict(request.url.params))
+        return httpx.Response(200, json={"data": {}})
 
-
-def test_read_scope_flags_entry_agnostic_when_requested() -> None:
-    """跨入口读取面显式声明 `entry_agnostic=true` 透传给 Owner。"""
-    from muad_im_gateway.application.runtime_client import _read_scope
-
-    params = _read_scope(uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), entry_agnostic=True)
-    assert params["entry_agnostic"] == "true"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+        runtime = RuntimeClient("http://runtime", client=http)
+        await runtime.get_conversation(conversation, tenant_id="t1", user_id=user, agent_ids=agents)
+        await runtime.list_messages(
+            conversation, tenant_id="t1", user_id=user, agent_ids=agents,
+            page=2, page_size=15, through_seq=9,
+        )
+    assert queries == [scope, {**scope, "page": "2", "page_size": "15", "through_seq": "9"}]

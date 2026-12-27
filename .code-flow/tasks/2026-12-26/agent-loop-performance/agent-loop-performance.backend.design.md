@@ -23,7 +23,7 @@ MOD-AGENT-LOOP · 2026-12-26 · v0.4 二次评审修订稿 · [需求 v1.2](agen
 ### 2.2 功能方案与边界
 
 - **先校准计量与剖析，再冻结基线。** P0 保证准备、恢复、租约和回执可信，修复误重启、到期等待与重连空查。P1 优化续跑公平性、异步分页及每轮固定开销。两级均须验收，映射见 §6。
-- 保留共享 AgentRunner、现有 PG 表与索引、Redis 提示和模型控制、HTTP 服务边界、工具授权、审计及渠道交付策略。复用 [长耗时工具的既有设计](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.backend.design.md) 与当前的冻结快照、调度上下文单次加载。沿用既有入站 Stream 与消费组，停止命令在同一体系内单独分片。无新服务、跨请求材料缓存或数据库迁移。
+- 保留共享 AgentRunner、现有 PG 表与索引、Redis 提示和模型控制、HTTP 服务边界、工具授权、审计及渠道交付策略。复用 [长耗时工具的既有设计](../../archived/2026-12-23/agent-run-effectiveness/agent-run-effectiveness.backend.design.md) 与当前的冻结快照、调度上下文单次加载。沿用既有入站 Stream 与消费组，停止命令在同一体系内单独分片。无新服务、跨请求材料缓存或数据库迁移。
 - 不靠调槽、增副本、放宽配额、改变生产池或关闭压缩、记忆、投递等功能获取收益。前端在现有页面收口通知、已读、深链选择与详情刷新。API-09 增加通知订阅就绪交接，保留业务 DTO、界面和渠道协议。数据库和 Redis 部署配置不变。保留现有人工交互，不为 Worker 开通 `ask_user`。
 
 ### 2.3 验收条件与环境
@@ -64,7 +64,8 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 | R `execution_checkpoint.py`、C `agent/recovery.py`、W `agentic/events.py` | Runtime 写 `TOOL_CALL_STARTED`，恢复却找 `TOOL_CALL` 的开始状态。Worker 预写前清空缓冲。Runner 将预写异常降成普通失败，`_dispatch_gate` 也未使用已有未核实写判定。`fold_events` 只按调用 ID 覆盖，新的开始不能清掉旧审批占位 |
 | W `worker/service.py`、`worker/supervision.py`、`results/dispatcher.py`、`main.py` | 积压时 `run_pending` 长时间不返回，监督取消会关闭复用槽池和心跳。整批回执串行发送，持续翻页可漏领已到重试期的早期项。`terminal_tasks.py` 子任务取消缺错误码时，保存点可丢失必需回传 |
 | W `scheduler/service.py` → `worker/claimer.py` | 定时扫描按固定间隔休眠，建执行后缺少即时领取提示。预筛只看队首，等 Schedule 锁前取时。执行器启动前未用原租约完整重验 |
-| R `event_tail_hub.py`、`async_tools/continuation_{pump,service}.py`、`supervisor.py` | 工作区冷读已从订阅者最低游标起步，`_rebuild` 让出后重新看 `floor_seq`。混合游标仍会互相等待，空页仍可能把进度抬到目标。续跑已前置过滤首次排队过期项并复用候选页，仍需验证锁定队头和旧监督查询按 Run ID 回收的竞态 |
+| R `event_tail_hub.py`、`run_service.py` | 冷读从最低游标起步，邻近游标可共享一页。`_rebuild` 重查窗口下界，`_terminal_tail_stop` 已在同一语句核对 Run 与可见序号。远距离游标仍相互等待，空页仍可能抬高消费点。见[实测对照](agent-loop-performance.review.md) |
+| R `async_tools/continuation_{pump,service}.py`、`supervisor.py` | 已有首次排队过期过滤、跨页续查、会话跳锁和压力让位。领取仍会等 Run 与续跑行锁。受控延迟旧监督查询时，按 Run ID 回收可误取消同 Run 的新片段 |
 | R `async_tools/task_operations.py` → W `agentic/async_results.py`、`worker/async_sweep.py` | 一页 N 项产生 N+3 次查询。Worker 仅读第一页，无进展也锁行、更新业务时间以轮转 |
 | R `run_service.py`、`run_events.py`、`context_builder.py`、`async_tools/materialization.py`，W `task_events.py`，C `tools/pipeline.py` | 工作区已先登记快照、合并活动时间、按页累计预算、合并空 drain。复核恢复装配次数与 W 已锁执行行的重复读取。C 通过 `_schema_snapshot` 在 Hook 前后复用稳定定义的校验器 |
 | R `executor.py`、`model_capacity_service.py`、W `agentic/model.py` | 两端预占时生成尝试 ID，W `MODEL_CALL` 缺少可恢复的关联。R 等待后未先复核时间，Lua 合并多类限额拒绝，W 重用首个解析成员 |
@@ -120,7 +121,9 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 - T `shared/execute.py` 在门禁和实际执行共用参数规范化与目标提取。R `skill_tools.py`、W `agentic/tools.py` 提供冻结授权和工作区身份。Skill 登记本身及所授权平台，Workspace 登记工作区和当次实际可达平台，按执行端相同规则处理省略、去空白、去重及越权拒绝。MCP 取受信服务范围。模型传参不能缩小实际可达范围。Hook 改参后对最终目标复核。
 - T `runtime/attachments.py` 不能用 `delivery:{artifact_id}` 或路径证明幂等。R `attachments/tools.py` 复用真实 `run_artifact_key(run_id, artifact_id)` 或站内发布身份，同时核对目标、不可变版本与校验值。保留跨 Run 可比的交付资源。显式发送、导出附带交付共用实际发送前门禁。路径重新登记、换 Run、强制发送都不能跳过未核实状态，缺少关联时按受信目标保守拦截。复用现有交付读取区分进行中、未知、实际降级和已送达，只有已核实的原结果可重放。未知不自动重发，不能把防重命中报成已送达。
 
-**跨 Run 成本。** `_inherit_unverified_writes` 在首次和恢复均执行。按租户、会话限定未删事件并排除当前 Run，复用现有会话序号索引，一次有序窄投影分批消费相关声明、开始、完成及接管事实。只投影身份、序号、阶段、结果可信性、操作键与资源，不传整段参数和结果。按 Run 和声明边界折叠，已核实的完整调用及时释放，只向后继传未决资源与受信身份，不借用旧调用 ID。去掉每条开始的相关 JSON 反查。扫描成本仍随历史增长，PG 解析大 JSON 的块访问必须实测。TC-01、TC-08 对首次和恢复都核对读块、行数、传输字节、CPU 及计划，禁止逐条回查或以裁剪省掉早期未知写。
+**跨 Run 成本。** 首次和恢复均在检查点查询中按租户和会话核对最近成功 Run 的创建回执及其他 Run 最新事件序号。仅当首个执行代次继承的历史没有未决写、本次实际派发已全部核实且成功提交时，才在原终态回执附上核实标志。缺少回执、失租、取消、失败、恢复或存在歧义都不得推进。已核实边界覆盖历史时免去第二次查询，后续写入、旧数据和无证明的历史按原始事件核对。
+
+**未核实区间。** 排除当前 Run 和已删除事件，单条 SQL 按租户、Run 与调用身份核对声明、开始、可信完成及绑定的操作和任务。仅向宿主按序分批返回未决或歧义开始的身份、操作键与资源，避免传输完整参数或结果。清理复用同一判定，优先回收真实开始，并保护被锁或未闭合的关联证据。无证明区间仍需扫描，TC-01、TC-08 同时记录两条路径的读块、行数、传输字节、CPU 及计划。禁止逐条回查或以裁剪忽略早期未知写。
 
 #### 3.3.2 Worker 监督、执行权与到期唤醒 · FEAT-02、FEAT-03
 
@@ -130,8 +133,8 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 - **发送与确认。** `ResultDispatcher` 去掉跨波游标，每波从已到期、无有效租约的未删 PENDING 队首按 `(not_before,create_time,id)` 跳锁领取。宽度取批上限、进程并发和可用 HTTP 预算的最小值，整轮有界。PG 锁后授租并记录尝试，锁外并发发送，耗时受剩余租期限制。逐项独立收尾和报告进展。仅 `persisted=true` 且事件身份相同才确认。确认和拒绝均锁后重验原 owner、租约截止、有效性及状态。ACK 写失败到期重领，重放沿用 `task-result:{event_id}`，退避与耗尽规则保留。
 - **到期。** 将 `run_fire_forever` 的独立取时改为一条窄查询，同时取 PG 时刻、最近一个可扫描计划时间和坏修订存在性。沿用 `ix_task_schedule_due` 顺序取首条、`ix_task_schedule_invalid` 检查异常，跳过有效占租行。调度循环纯空闲时每轮一次查询。等待时长取最近到期时间差与现有兜底周期的较小值，扣除本次查询已经耗费的时间。没有未来计划时沿用原兜底周期。已到期或有坏行沿用 `run_due`，固定本轮时刻处理积压，轮末刷新。抢空、坏行无进展或租约占用须有界退避。
 - **通知。** 复用现有 Redis 提示通道，区分调度和领取，按用途合并。Draft 确认新建或更新、用户及管理员恢复在提交后提示调度。Fire 每个准入小批提交有新执行、人工回答可领、补扫全部就绪后提示领取。先登记等待者再读库，查库期间到达的信号保留。无有效变更不广播。多副本仍走锁外准入、锁内重检与唯一计划时刻写入。时区、错过策略、跳过、配额与投递意图保持。
-- **计划竞争。** `scheduler/service.py:_CLAIM_BY_IDS_TEMPLATE` 复用 `terminal_tasks._fenced_terminal_update` 的锁后取时模式。在同一条 SQL 中按租户与计划 ID 稳序取锁，`MATERIALIZED` 候选用 `FOR UPDATE SKIP LOCKED`，外层 UPDATE 对已锁行以 `clock_timestamp()` 授租。复核活动状态、原修订、到期指针及原租约。扫描时刻仅界定本轮时隙，不能用来起租。保持一次批量往返，租约只放在 Schedule。
-- **领取竞争。** `TaskClaimer` 先跳锁取 Schedule，再跳锁取 Execution。遇锁释放事务，在本轮有界候选中排除该计划，立即任务仅排除该执行，禁止同计划后项越过队首。将锁前单独取时并入候选预筛，队列深度监控沿用同一资格条件并独立采样。拿到锁后用新 PG 语句取时，复核状态、取消、截止与并发，再写领取和租期。段首用现有取时往返同时复核原执行身份，`_reload_task` 不可借新 epoch 继续。准备、检查点、建子任务及成功收尾都在既有锁内复核。批写先锁完再取时，可与后续序号下界查询合并。CAS 落空走 `_resolve_cas_miss`，不按旧时间改判。
+- **计划竞争。** `scheduler/service.py:_CLAIM_BY_IDS` 复用 `terminal_tasks._fenced_terminal_update` 的锁后取时模式。在同一条 SQL 中按租户与计划 ID 稳序取锁，`MATERIALIZED` 候选用 `FOR UPDATE SKIP LOCKED`，外层 UPDATE 对已锁行以 `clock_timestamp()` 授租。复核活动状态、原修订、到期指针及原租约。扫描时刻仅界定本轮时隙，不能用来起租。保持一次批量往返，租约只放在 Schedule。
+- **领取竞争。** `TaskClaimer` 先跳锁取 Schedule，再跳锁取 Execution。遇锁释放事务，在本轮有界候选中排除该计划，立即任务仅排除该执行，禁止同计划后项越过队首。将锁前单独取时并入候选预筛。先按原优先级和时间、ID 排序轻量候选，再按顺序核验占槽和并发策略，首个可领取的候选即可返回。禁止只取固定数量的队首再验槽，避免挤掉其后的其他计划。空轮在同一语句中按已有索引读取未来最早且截止前有效的 QUEUED 时间，以本次 PG 时间差缩短等待，不能超过兜底周期。到时重新按完整资格预筛、加锁、复核。队列深度监控沿用同一资格条件并独立采样，状态统计只读本租户内目标状态。拿到锁后用新 PG 语句取时，复核状态、取消、截止与并发，再写领取和租期。段首用现有取时往返同时复核原执行身份，`_reload_task` 不可借新 epoch 继续。准备、检查点、建子任务及成功收尾都在既有锁内复核。批写先锁完再取时，可与后续序号下界查询合并。CAS 落空走 `_resolve_cas_miss`，不按旧时间改判。
 
 #### 3.3.3 重连与排队 · FEAT-04、FEAT-06
 
@@ -152,7 +155,7 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 
 **先验证关联，再决定查询。** R `tool_result_receipts.receive_result` 同事务写 `ToolOperation.terminal_event_id = ToolResultInbox.event_id`，不同终态 ID 会被拒绝。该值与 Inbox 主键、`receipt_event_id` 和物化结果 ID 各自独立。`uq_tool_result_inbox_event` 只保证未删的 `(tenant_id,event_id)` 唯一，不能证明每个操作的指针完整或总指向最新结果。
 
-1. **列表。** 核查所有写入路径、真实形状夹具及隔离历史副本中的 TASK 操作。按租户检查孤儿、错绑、多有效结果、空指针却有收件、迟到与软删，逐项比对原 `create_time DESC,id DESC` 最新结果和 DTO。无结果的合法空指针须保留。通过后 `list_operations` 目标固定 **3 条 SQL**，即 `require_task_execution` 核属、COUNT、分页窄投影 LEFT JOIN。ON 同时约束租户、终态事件键、operation、父 Execution、子 task、TASK_EVENT 和未删，保持原操作排序。无 ready 过滤只数操作，有过滤按同一有效关联是否命中处理，保留空页和未就绪操作。单查共用结果装配。用大量无关 Inbox 的真实执行计划比较索引、排序、块访问与耗时。关联不成立或计划无益则不切换，评估原按页批取最新结果的单一方案，禁止线上双读兜底。
+1. **列表。** 验收库 0073 按租户核查时没有 TASK 操作，缺少历史指针完备性证据。隔离夹具的空指针、错指针和多条收件也表明按终态指针直接关联会漏项。R 对单查和列表统一按租户、operation、父 Execution、子任务、TASK_EVENT 与未删条件取最新有效收件，按 `create_time DESC,id DESC` 裁决。保留无结果操作，排除错绑结果。列表固定三条语句，依次核属、计数和读取有序页。无筛选时先限定窄操作页，再通过 LEFT JOIN 与 DISTINCT ON 在每项内按原顺序取最新一条。按 ready 筛选时先按同一关联条件过滤再分页。操作排序始终按创建时间和主键升序。没有额外索引，普通非空页可能扫描一次收件表，筛选页的计数与取页可能各扫描一次。见 [绑定验证](agent-loop-performance.020-bindings.json)与[计划对照](agent-loop-performance.020-strategies.json)。
 2. **首次回执。** `_verify_task_receipt` 由 `async_tools/task_facts.py` 一次窄字段联查未删 Execution 与 TaskEvent，替换两次查询。即使 operation 尚无 task_id，也要核对 tenant、actor、子 ID、父 ID、来源 operation 与调用、无来源 Run、JOIN、冻结快照哈希、执行终态、事件实体类型、实体 ID 和序号。终态类型须相符，超期事件可对应 FAILED。以真实事件主键写 receipt_event_id。错绑拒绝且不推进操作。同一事件重送沿用已存指纹与归属核对，不因来源已清理丢失合法 ACK。
 3. **跨页。** W `read_operations` 为等待前检查、恢复和补扫共用。以首页总数限定页数，已知等待集合全部命中可停，完整恢复遍历全部。保留未就绪记录，核对页号、总数、身份、排序和去重。断页、漂移或归属冲突放弃不完整结论，不能据此补建。HTTP 在锁外，每个有效页和每项完成均报告进展，错误单列。单页总超时须落在监督预算内。
 4. **唯一水位合并规则。** `agentic/async_results.py` 供 `watermark_of`、`advance_watermarks`、`load_resume_state` 和补扫共用。按调用与 operation 双重绑定，回执序号不倒退、同序冲突拒绝。可信 CANCELLED 即使 result、task_id 都为空也结束该项等待，从 pending 移除并仅对原声明替换一次取消结论。保留原消费证据，不造事件、不等虚构回执。取消请求阻止新派发，单独的请求不证明已停止。迟到结果只留证，不覆盖既有取消或解除未知写。R 已记录 LATE 且携带取消事实时，同样维持父侧取消结论。等待检查读取全部相关状态，不能只查有收件的 ready 页。
@@ -166,17 +169,17 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 | 落点 | 最小改动 | 成本依据及不得越过的边界 |
 |---|---|---|
 | R `run_service.py`、`run_events.py` | 工作区已先 `insert_shared` 再 `add(run)`，`_next_seq_range` 同步写 `last_message_at`。026 用现成 SQL 回归保护 | 正常受理不回填快照 ID，成功分序与活动时间一次更新。保留引用锁、同哈希逐列核验、回滚、幂等、通知及无新序号路径。A 已有时新增节省为零 |
-| R `execution_checkpoint.py`、`context_builder.py` | 保留 `_read_tail` 和 `_read_material` 对本页增量估算。首次已加载空历史不重装。恢复先读检查点和未消费水位，处理迟到结果后只装一次历史 | 027 区分装配次数和页内估算次数，实测重复才删。按原始页推进，保留冻结预算、摘要覆盖、配对、pinned、附件、过滤和未知写 |
+| R `execution_checkpoint.py`、`context_builder.py` | 一次装配内按事件序号复用估算，尾页足以证明上一轮完整才复用，过滤或覆盖有歧义则单独取。终态补齐复用当前配对。先读检查点及水位，迟到结果处理后只装配一次 | 027 仅省同次读的重复估算、查询和配对。按原始页推进，保留冻结预算、摘要覆盖、配对、pinned、附件、过滤和未知写 |
 | R `async_tools/event_port.py`、`materialization.py` | 已将游标后事件 `EXISTS` 合入原执行权、快照和收件查询。非空沿用原物化与分页 | 空 drain 保持一条查询，禁止省掉租约校验，不跨模型等待复用空结论。等待或完成前锁内复检，保留来源去重、产物回滚及迟到结果处理 |
 | W `terminal_tasks.lock_task_tree`、`task_events.py` | 根行探查只取锁序要用的身份。领取、终态在同事务已锁执行行处复用受锁行的 trace 与身份，事件共用原分序和写入逻辑 | 每处可少一次重锁及大字段解码。只接受当前事务实际获取的行，不加跳锁开关。已有实体仍在锁后新语句读序号，不能冒充新实体 |
-| W `agentic/events.py`、`agentic/checkpoints.py` | 将同一完整回合末尚未提交的完成事件与该回合检查点放入同一事务，复用已有事件校验、分序和来源锁。无待写组沿用单检查点路径 | 每次合并可省一个事务。模型开始、工具准备仍独立先提交。挂起仍由 WorkerLoop 原子写等待、问题及释放租约。失败须整组回滚，已准备且结果不明按 INV-02 处理 |
-| C `tools/pipeline.py` | 保留工作区 `_argument_validator`、`_validate_arguments`、`_schema_snapshot` 与 `best_match`。默认不再加缓存 | 稳定定义调用 k 次已只建 k 次，另有两次实例校验/调用。k=1 无新增收益。仅重复调用剖析证明显著且含快照比较成本仍有净收益，才按执行内不可变定义和方言复用至 1 次。Hook 改定义或不可比较即重建 |
-| R `event_batcher.py` | 仅对已排队且可同批的首字组评估立即并批，沿用批上限和有序来源锁 | 不加等待窗口，不跨强制刷写边界。已有诊断中吞吐变化小、WAL 略升，默认不计收益，若复测无净收益即保留原刷写策略 |
+| W `agentic/events.py`、`agentic/checkpoints.py` | 将同一完整回合末尚未提交的完成事件与该回合检查点放入同一事务，复用已有事件校验、分序和来源锁。无待写组沿用单检查点路径。恢复用一条语句按序读取必要事件列和最新检查点，确保同一快照 | 每次合并可省一个事务。模型开始、工具准备仍独立先提交。挂起仍由 WorkerLoop 原子写等待、问题及释放租约。失败须整组回滚，已准备且结果不明按 INV-02 处理 |
+| C `tools/pipeline.py` | 首次调用按执行创建验证器表，按工具实名保存一份私有定义、方言和校验器。Hook 前后逐次校验实例，保留 `best_match`。定义变化或不可比较就重建 | 稳定定义重复调用实测构造从 k 次降到 1 次，单次无构造收益。零调用不创建。执行之间隔离，权限、参数和审计不得缓存，见 [029 实测](agent-loop-performance.029.md) |
+| R `event_batcher.py` | 保留原首字刷写、批上限和有序来源锁 | 不加等待窗口，不跨强制刷写边界。026 试验的立即并批增加了长流逻辑块与终态 P95，撤回试验实现 |
 
 **模型发送与接管。** C `agent/runner.py` 在一次逻辑请求外层生成 `logical_call_id`，`_retry_model` 中各次真实尝试分配独立 `call_attempt_id`。直接进入 `_invoke_model` 的窗口收尾也经过同一入口。重写请求或新回合是新逻辑调用。通过内部请求上下文与回调传递身份，不写进供应商参数。两端对外请求及恢复执行同一顺序。
 
 1. **发送前。** R 的 `ModelCallTrace` 保留回复代次，`model_audit_id` 逐次绑定物理尝试，不能让多个尝试覆盖同一条审计。R `MODEL_CALL_STARTED` 与 W `MODEL_CALL` 的 STARTED 负载保存用途、逻辑 ID、尝试 ID 与序次。预占沿用该尝试 ID，删掉两端预占时另造 ID 的逻辑。沿用原开始事件提交、配置共享锁、同槽 Lua 与 PG 证据提交。仅本次新获配、执行权和期限有效、实际凭据版本与资源匹配才能发送。`_select_and_reserve` 与 R 的 Task 容量端口遇到 reused 只能核实原尝试，不得再次发送或按未发送释放。首尝不增加独立 PG 读或提交。确定未获配的同目标等待不另写开始。已获配后因轮换重选须先核实原 NOT_SENT，再为下一次预占提交新开始。重选可把旧收尾与新开始同组提交。
-2. **返回时。** HTTP 适配器提供可信发送和结束事实，R、W 共用判定。`on_model_completed` 在 finally 执行，只关闭本地生命周期，不证明远端成功。原完成事件按尝试记录可信分类与结算是否已确认。将产生业务结果的尝试 ID 随原 assistant 声明、完整检查点或终态保存。必须同时核实同一尝试的结算和可继续的业务事实，不能用较早回合的检查点或部分正文代替。保持 PG 先结算、Redis 重放已提交结论、续租零 PG。丢结算确认时不能直接进入 Core 重试。
+2. **返回时。** HTTP 适配器提供可信发送和结束事实，R、W 共用判定。`on_model_completed` 在 finally 执行，只关闭本地生命周期，不证明远端成功。原完成事件按尝试记录可信分类与结算是否已确认。将产生业务结果的尝试 ID 随原 assistant 声明、完整检查点或终态保存。必须同时核实同一尝试的结算和可继续的业务事实，不能用较早回合的检查点或部分正文代替。保持 PG 先结算、Redis 重放已提交结论、续租零 PG。丢结算确认时不能直接进入 Core 重试。若本地持有完整成功回复且 PG 已按同一尝试的身份与栅栏提交成功，仅后续 Redis 释放不可达，保留成功回复并告警，槽位按原证据对账。其他结算失败不可套用这条例外。
 3. **恢复时。** R `_replay_rows` 与 W `_history_from_events` 在原读取中纳入模型事件。按用途与逻辑调用逐次对账，缺检查点也须处理。W `_reclaim_terminal_change` 保留取消、期限及原有禁止重试约束，READ_ONLY 或 IDEMPOTENT 的重排仅允许接管检查。新持有者在 `load_resume_state` 补建、调用工具或再发模型前核实，不能在任务锁内发 HTTP。按已记录尝试序次扣除已耗重试预算，接管不重置。仅对未闭合项按原尝试主键批取 R `ModelCallEvidenceStore.get_batch`，W 走 API-05。核对租户、owner 类型与 ID、操作者、模型、尝试和原期限，禁止用再次预占试探。
 4. **摘要隔离。** 主调用和摘要区分用途。摘要使用同一容量与未核实约束，不能把摘要当主回复或重发未知摘要。摘要不可用或未核实时沿用原历史并告警计量，主执行继续。工具结果外置失败整批内联。
 
@@ -189,7 +192,7 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 
 **额度与成本。** W `agentic/model.py` 与 R 共用 C `input_tokens_for_reservation`，计文本、图片、工具定义和历史参数，输出预算按各自冻结策略。评审的合成样本固定输出 512，短文本 543 → 556，带 21 个工具 543 → 3,192，再含历史工具参数 602 → 4,814。TPM 为 3,000 的组即使空闲也容不下后两种请求。这些是预占数，生产吞吐影响未知。固定配额逐组重测，不能少算输入、扩大额度或豁免回退。
 
-R `infrastructure/model_control_lua.py` 在原候选遍历中保留拒绝原因，`_map_control_error` 和 `TaskCapacityClient` 透传闭集语义。当前物理 Key 限并发，RPM/TPM 由额度组控制。W 的 `FrozenMember` 只含部署、凭据引用和版本，继续用现有凭据解析返回的真实 `key_resource_id`、`quota_group_id` 和 R 的校验，避免扩大快照。只在原重试额度内按需解析下一冻结候选，预占前跳过同一受限资源，禁止并发探测或轮流向同组发预占。未知分组不当作独立组。临时排除仅作用于当前退避周期，退避结束允许按原预算重新竞争。
+R `infrastructure/model_control_lua.py` 在原候选遍历中保留拒绝原因，`_map_control_error` 和 `TaskCapacityClient` 透传闭集语义。当前物理 Key 限并发，RPM/TPM 由额度组控制。W 将原冻结的部署、凭据、版本和权重一次提交给 R。R 复核 Task 归属并在原配置短事务中批读真实物理 Key 和额度组，逐项核对绑定和版本。选路沿用同一次原子预占，缺失的配置不推定为独立组，明确没有绑定组的物理 Key 仍按自身限制计量。W 只收到获配成员下标和租约，仅对该成员按冻结版本解析密钥。派发前若发生版本漂移、取消或超时，必须核实 NOT_SENT。未获配的临时退避沿用同一次开始和尝试 ID，按原预算重新竞争。
 
 | 容量所有者的判定 | 动作 |
 |---|---|
@@ -224,7 +227,7 @@ R 等待在冻结预算内截断并打散，取消可唤醒，下一次尝试前
 
 #### 3.3.7 入站重试与停止 · FEAT-09
 
-**031 先修受理语义。** R `api/runs.py:_sse_response` 在首帧前已有受理头。G `application/runtime_client.py:create_run` 与 `_admit_stream` 复用 `_admission_from_headers`，把受理事实与后续帧分开交给 `inbound.py`，不再把首帧当作提交确认。保留首帧原序，受理槽在结束本次受理尝试时归还，未知时仍保留来源顺序。045 在此基础上切换池预算。
+**031 先修受理语义。** R `api/runs.py:_run_response` 对两种响应都设置受理头。WebChat 已通过 `RuntimeClient.submit_run` 请求 `Prefer: return=minimal`，读取空 202 并用 `_admission_from_headers` 核对身份。IM 的 `create_run` 仍返回 SSE，`inbound.py` 仍等待首帧。IM 应复用同一受理头解析，将受理事实与后续帧分开传递。保留首帧原序，受理槽在结束本次受理尝试时归还，未知时仍保留来源顺序。045 在此基础上切换池预算。
 
 | 受信事实 | 受理、重试与用户反馈 |
 |---|---|
@@ -298,7 +301,7 @@ G 的 `WebchatService` 将当前可信用户及授权集合交给 R。每次详�
 
 #### 3.3.14 长流与空闲开销 · FEAT-16
 
-- `RuntimeClient.create_run/open_events/open_event_stream/_admit_stream` 服从原 stream 客户端的连接、等池、读写预算，禁止统一压短超时或增池。沿用 005 的等池和占用观测及 031 的受理裁决，按真实池、阶段和结果计量。不得把首个受理头丢失与后续心跳中断同判。来源锁回收复用 §3.3.7。
+- `RuntimeClient.create_run/open_events/open_event_stream/submit_run` 服从原 stream 客户端的连接、等池、读写预算，禁止统一压短超时或增池。沿用 005 的等池和占用观测及 031 的受理裁决，按真实池、阶段和结果计量。不得把首个受理头丢失与后续心跳中断同判。来源锁回收复用 §3.3.7。
 - Console `channel_service.py` 目前分开读 `enabled_snapshot_digest` 和 `list_enabled_page`。在 `bot_account_repository.py` 复用相同租户、渠道和启用范围，将原集合摘要、总数与本页稳定排序结果放入同一语句快照，保留空页元数据。摘要覆盖非首页的路由、助手绑定及凭据变更，不向无权调用方下发凭据。测试在原两读间轮换凭据，禁止旧版本标识搭配新内容。
 - `im-core/snapshot.py` 只对已成功应用且租户、渠道、凭据可见范围一致的快照核对首页，版本和总数均相同才停止翻页。变化时核对每页版本、总数、页号、身份唯一性与完整性，全部验证并应用成功再替换。漂移、坏页、回调失败保留有效旧版，下次完整重试。G 和 Connector 启动成功后等既有周期，失败仍及时重试。
 - `main._start_background` 按声明的远程渠道或 Webhook 判定是否启动入站消费，不能按当前机器人数猜测。纯 WebChat 仍保留鉴权、会话、通知和健康检查。Webhook 的 HTTP 客户端随原适配器启动、停机并隔离每次请求的身份，失败显式反馈。设置解析、附件解析、审计或上传登记的进一步合并须先比较单项与多项实际分布，未证明净收益或失败等价时沿用原接口。
@@ -373,7 +376,7 @@ erDiagram
 | API-02 · Worker 调度与回传 | `run_pending` 返回本轮启动数。`ResultDispatcher` 跨 HTTP 提交同一事件，消费明确持久回执 | 不匹配的回执不能确认。提示只区分用途，不携业务内容，不参与授权 |
 | API-03 · Runtime 执行与 SSE | 原提交、回答、游标和公开事件。内部 `tail` 仍返回有序 `TailBatch` | 保留重放、原错误码和去重。断流只清理订阅，不能取消 Run |
 | API-04 · 异步操作 | `list_operations` 仍返回原条目与总数。页从 1 开始，每页 1–100。补建只用既有受信恢复视图 | 身份不符按原不可见契约，输入冲突不覆盖，不完整分页返回明确读取失败 |
-| API-05 · 模型容量 | 原预占、续租、结算与 `data.reason`。R 在 `TaskCapacityPort.reserve` 拦截 reused，禁止降成新的 `TaskCapacityGrant`。在现有 Task 容量内部接口增加只读批量核实，输入原 Execution、模型与尝试 ID 集合，返回逐项可核实状态与结算结论 | 仅异常恢复调用，服务身份、租户、Task 归属与 actor 必验。缺失或越权不暴露资源信息。不返回密钥、原始证据或正文。R、W 共用容量原因与重试分类 |
+| API-05 · 模型容量 | Task 预占提交非空且部署唯一的冻结成员序列，返回含成员下标的 `TaskCapacitySelection`。续租只返回租约。R 在 `TaskCapacityPort.reserve` 拦截 reused。在现有 Task 容量内部接口增加只读批量核实，输入原 Execution、模型与尝试 ID 集合，返回逐项可核实状态与结算结论 | 仅异常恢复调用，服务身份、租户、Task 归属与 actor 必验。缺失或越权不暴露资源信息。不返回密钥、原始证据或正文。R、W 共用容量原因与重试分类 |
 | API-06 · 容量工具 | `ResourceProfile` 声明目标拓扑与槽，`DeploymentView` 提供渲染和实况。输出差异、原始计量及分项结论 | 缺目标、环境或样本不发通过结论。所有受影响 profile、示例、哈希、命令调用点和测试夹具同步更新 |
 | API-07 · 入站 | `inbound_stream_key` 选普通或停止分片，保持同槽及 `InboundEvent`。普通受理复用 R 响应头。内部 `cancel-active` 使用原指令 `Idempotency-Key` 并区分首次与仅核实 | 首次持久化原裁决，指纹冲突 409。重领缺证据保留未决。未知渠道先持久隔离 |
 | API-08 · 投递 | `/internal/deliveries` 保留原信封。G、Connector 由原命令字段计算同一有序身份。内部 `DeliveryAuditOutcome` 对齐 `DeliveryPartStatus`，补 UNKNOWN、CANCELLED | 两端冲突均在重放和审计前拒绝，G 返回 409。无可信身份按 UNKNOWN，保留单件语义 |

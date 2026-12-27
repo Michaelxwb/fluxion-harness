@@ -160,6 +160,29 @@ def _schema_snapshot(schema: Mapping[str, Any]) -> str | None:
         return None
 
 
+class ArgumentValidators:
+    """One execution owns at most one private schema per used tool."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[str, jsonschema.protocols.Validator]] = {}
+
+    def for_tool(self, definition: ToolDefinition) -> jsonschema.protocols.Validator:
+        schema = definition.input_schema
+        snapshot = _schema_snapshot(schema)
+        if snapshot is None:
+            return _argument_validator(schema)
+        entry = self._entries.get(definition.name)
+        if entry is not None and entry[0] == snapshot and entry[1].schema == schema:
+            return entry[1]
+        # A hook may mutate nested objects and restore equal content before another call resumes.
+        private = json.loads(snapshot)
+        if private != schema:
+            return _argument_validator(schema)
+        validator = _argument_validator(private)
+        self._entries[definition.name] = (snapshot, validator)
+        return validator
+
+
 def schema_problem(error: jsonschema.ValidationError) -> str:
     """Describe the constraint without rendering the supplied values."""
     schema = error.schema if isinstance(error.schema, Mapping) else {}
@@ -291,13 +314,14 @@ class RunnableToolCall:
 
     prepared: PreparedToolCall
     definition: ToolDefinition
+    dispatch: PreparedCall
     #: 审核元数据（policy 填充），供 `run_prepared` 的审计写入消费；无审核时 None。
     audit: Mapping[str, JsonValue] | None = None
 
 
 #: Runner-owned pre-dispatch gate. It runs after validation/hooks and before policy/handler,
 #: so policy denials and blocked attempts share one decision point.
-DispatchGate = Callable[[PreparedToolCall, ToolDefinition], ToolExecutionResult | None]
+DispatchGate = Callable[[PreparedCall], ToolExecutionResult | None]
 
 
 def build_prepared_call(
@@ -429,6 +453,7 @@ class ToolExecutionPipeline:
         *,
         gate: DispatchGate | None = None,
         skip_policy: bool = False,
+        validators: ArgumentValidators | None = None,
     ) -> RunnableToolCall | ToolExecutionResult:
         """按序校验和授权。人工批准后只跳过 policy，仍须校验和执行 gate。"""
         started_at, started = datetime.now(UTC), monotonic()
@@ -439,20 +464,17 @@ class ToolExecutionPipeline:
         audit: Mapping[str, JsonValue] | None = None
         try:
             definition = self._registry.get(prepared.tool_name)
-            schema = definition.input_schema
-            validator = _argument_validator(schema)
-            _validate_arguments(validator, prepared.arguments)
-            snapshot = _schema_snapshot(schema)
+            validators = validators or ArgumentValidators()
+            _validate_arguments(validators.for_tool(definition), prepared.arguments)
             prepared = await self._validate_and_hook(prepared, definition)
             if self._audit is not None:
                 self._audit.prepare(prepared)
-            if snapshot is None or snapshot != _schema_snapshot(schema):
-                validator = _argument_validator(schema)
-            _validate_arguments(validator, prepared.arguments)
+            _validate_arguments(validators.for_tool(definition), prepared.arguments)
             if definition.read_operation is not None:
                 read_operation = await definition.read_operation(prepared.arguments)
                 prepared = replace(prepared, read_operation=read_operation)
-            execution = gate(prepared, definition) if gate is not None else None
+            dispatch = build_prepared_call(prepared, definition)
+            execution = gate(dispatch) if gate is not None else None
             if execution is None:
                 execution, audit = await self._blocked(
                     prepared, definition, skip_policy=skip_policy
@@ -469,7 +491,7 @@ class ToolExecutionPipeline:
             )
             return execution
         assert definition is not None  # 校验通过 ⇒ registry.get 已成功
-        return RunnableToolCall(prepared, definition, audit)
+        return RunnableToolCall(prepared, definition, dispatch, audit)
 
     def _preparation_failure(
         self,

@@ -42,11 +42,11 @@ from muad_agent_core.skill import (
     output_registration_report,
 )
 from muad_agent_core.tools import ToolResult, skill_result_outcome
+from muad_api import AppError
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings
 from muad_contracts import (
     CompletionMode,
-    OperationWatermark,
     ResolvedAgent,
     ResolvedModel,
     ResolvedSkill,
@@ -54,6 +54,7 @@ from muad_contracts import (
     SkillSource,
     SnapshotSkill,
     TaskStatus,
+    TaskToolOperationOwner,
     TaskType,
     TriggerType,
     WorkspaceRef,
@@ -76,18 +77,22 @@ from muad_skill_sdk.skill_resources import (
     resolve_resource,
     resource_index,
 )
-from sqlalchemy import false, select
+from sqlalchemy import false, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.agentic.async_dispatch import AsyncCallDispatcher
 from ..application.agentic.outputs import RegisteredSkillOutput
 from ..application.agentic.suspension import AgenticSuspension
+from ..application.execution_lease import ExecutionIdentity
+from ..application.runtime_operations import lock_operation
 from ..application.skill_command_adjudication import (
     raised_effective_risk,
     task_effective_risk,
 )
-from ..application.task_events import EntityType, TaskEventType, append_event
+from ..application.submissions import SubmissionEndpoint, submission_fingerprint
+from ..application.task_events import EntityType, TaskEventSeed, TaskEventType, append_events
+from ..application.terminal_tasks import lock_task_ancestors
 from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_artifact_client import TaskArtifactClient
 from ..infrastructure.task_operation_client import (
@@ -95,7 +100,13 @@ from ..infrastructure.task_operation_client import (
     TaskOperationError,
 )
 from .egress_execution import execute_task_skill_with_egress
-from .executor import TaskExecutionError, apply_worker_result_contract, skill_result_facts, task_env
+from .executor import (
+    TaskExecutionError,
+    apply_worker_result_contract,
+    skill_result_facts,
+    task_env,
+    task_platform_context,
+)
 from .skill_outputs import register_skill_outputs
 
 logger = get_logger("muad_agent_worker.worker.agentic_skills")
@@ -162,7 +173,7 @@ class AgenticSkillTools:
                 detail=exc.detail,
             ) from exc
         if skill.execution_mode == "ASYNC":
-            return await self._submit(skill, tool_name, input, argv, call_id, args_hash=args_hash)
+            return await self._submit(tool_name, input, argv, call_id, args_hash=args_hash)
         return await self._execute(skill, input, argv, call_id)
 
     async def _execute(
@@ -233,52 +244,36 @@ class AgenticSkillTools:
         )
 
     async def _submit(
-        self,
-        skill: SnapshotSkill,
-        tool_name: str,
-        input: Mapping[str, Any],
-        argv: Sequence[str],
-        call_id: str,
-        *,
-        args_hash: str | None = None,
+        self, tool_name: str, input: Mapping[str, object], argv: Sequence[str],
+        call_id: str, *, args_hash: str | None = None,
     ) -> str:
-        if self._dispatcher is None:
+        if self._dispatcher is None or self._operations is None:
             raise TaskExecutionError(
                 "ASYNC_OPERATION_UNAVAILABLE", "async operations are not configured", retryable=False
             )
+        arguments = {"input": dict(input), "argv": list(argv)}
+        task = self._task
         try:
+            view = await self._operations.submit(
+                tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+                call_id=call_id, tool_name=tool_name, arguments=arguments, input_hash=args_hash,
+            )
             state = await self._dispatcher.ensure(
-                tenant_id=self._task.tenant_id,
-                actor_user_id=self._task.actor_user_id,
-                execution_id=self._task.id,
-                call_id=call_id,
-                tool_name=tool_name,
-                arguments={"input": dict(input), "argv": list(argv)},
-                completion_mode=CompletionMode.JOIN,
-                recovered=False,
-                input_hash=args_hash,
+                view, tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+                call_id=call_id, tool_name=tool_name, submitted=arguments, prepared_hash=args_hash,
             )
         except TaskOperationError as exc:
             raise TaskExecutionError(exc.code, str(exc)) from exc
-        if state.ready:
-            # ready-check：结果早到就别进入等待（避免"结果先到、等待后到"丢唤醒）。
+        if state.content is not None:
             self._suspension.clear_operation(call_id)
-            return state.content or ""
-        self._suspension.stage_operation(
-            OperationWatermark(
-                operation_id=state.operation_id,
-                call_id=call_id,
-                status=state.status,
-            )
-        )
+            return state.content
+        self._suspension.stage_operation(state.mark)
         return json.dumps(
-            {
-                ASYNC_RECEIPT_KEY: {
-                    "operation_id": str(state.operation_id),
-                    "status": state.status.value,
-                    "tool_name": tool_name,
-                }
-            },
+            {ASYNC_RECEIPT_KEY: {
+                "operation_id": str(state.mark.operation_id),
+                "status": state.mark.status.value,
+                "tool_name": tool_name,
+            }},
             ensure_ascii=False,
         )
 
@@ -383,46 +378,135 @@ class AgenticSkillTools:
             return None
         skill_id = _skill_id_from_tool_name(tool_name)
         skill = self._skills.get(skill_id) if skill_id is not None else None
-        if skill is None:
+        if skill is None or skill.execution_mode != "ASYNC":
             raise TaskExecutionError(
                 "ASYNC_OPERATION_UNAVAILABLE",
                 f"frozen skill is not available for recovery: {tool_name}",
             )
         raw_input = arguments.get("input")
-        input_data = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+        if not isinstance(raw_input, Mapping) or arguments.keys() - {"input", "argv"}:
+            raise TaskExecutionError("TOOL_OPERATION_INPUT_MISMATCH", "invalid frozen skill arguments")
+        input_data = dict(raw_input)
         raw_argv = arguments.get("argv")
-        argv = validate_skill_argv(raw_argv) if raw_argv is not None else ()
+        try:
+            argv = validate_skill_argv(raw_argv) if raw_argv is not None else ()
+            guard_skill_invocation(skill.frontmatter, input_data=input_data, argv=argv)
+        except ValueError as exc:
+            raise TaskExecutionError("SKILL_INVOCATION_INVALID", str(exc), retryable=False) from exc
         return await self._ensure_child_task(
             skill,
             input_data,
             argv,
             call_id=call_id,
             operation_id=operation_id,
+            tool_name=tool_name,
         )
 
     async def _ensure_child_task(
-        self,
-        skill: SnapshotSkill,
-        input: Mapping[str, Any],
-        argv: Sequence[str],
-        *,
-        call_id: str,
-        operation_id: UUID,
-    ) -> UUID:
-        """把 ASYNC Skill 提交成一个真实子 Task：由 Worker 正常 claim/lease/crash 恢复执行。
-
-        操作台账仍在 Runtime（`tool_operation.owner_type=TASK`）；子 Task 只是执行载体，
-        终态经 `RuntimeResultOutbox` 回写操作结果。重复提交按 operation 幂等。
-        """
+        self, skill: SnapshotSkill, input: Mapping[str, object], argv: Sequence[str],
+        *, call_id: str, operation_id: UUID, tool_name: str,
+    ) -> UUID | None:
+        """直建和补建与取消持有同一操作锁。操作、子执行及排队事件只能一起提交。"""
         if self._sessions is None:
             raise TaskExecutionError(
                 "ASYNC_OPERATION_UNAVAILABLE", "async skill child task needs a session factory"
             )
-        child_id = uuid4()
-        idempotency_key = f"task-operation:{operation_id}:submit"
+        task = self._task
+        identity = ExecutionIdentity.from_task(task)
+        key = f"task-operation:{operation_id}:submit"
+        values = self._child_values(skill, input, argv, uuid4(), call_id, operation_id, key)
+        fingerprint = submission_fingerprint(
+            endpoint=SubmissionEndpoint.TASKS, tenant_id=task.tenant_id, actor_user_id=task.actor_user_id,
+            target_id=operation_id, action={
+                "parent_id": str(task.id), "call_id": call_id, "tool_name": tool_name,
+                "input": dict(input), "snapshot_hash": values["snapshot_hash"],
+            },
+        )
+        async with self._sessions.begin() as session:
+            with session.no_autoflush:
+                try:
+                    operation = await lock_operation(
+                        session, task.tenant_id, operation_id,
+                        owner=TaskToolOperationOwner(task_execution_id=task.id),
+                        source_tool_call_id=call_id, actor_user_id=task.actor_user_id,
+                    )
+                except AppError as exc:
+                    raise TaskExecutionError(exc.code, str(exc), retryable=False) from exc
+                if operation.cancel_requested:
+                    return None
+                if operation.submission_hash is not None and operation.submission_hash != fingerprint:
+                    raise TaskExecutionError("TOOL_OPERATION_INPUT_MISMATCH", "mismatch", retryable=False)
+                await lock_task_ancestors(session, task)
+                now = await identity.lock_active(session)
+                if operation.task_id is not None:
+                    if not operation.submission_hash or operation.completion_mode != CompletionMode.JOIN:
+                        raise TaskExecutionError("TOOL_RESULT_BINDING_MISMATCH", "invalid child binding")
+                    return await self._existing_child(session, values, operation.task_id)
+                if operation.submission_hash is not None or operation.completion_mode is not None:
+                    raise TaskExecutionError("TOOL_RESULT_BINDING_MISMATCH", "missing child", retryable=False)
+                child_id = await self._insert_child(session, values, now)
+                operation.task_id, operation.submission_hash = child_id, fingerprint
+                operation.completion_mode, operation.update_time = CompletionMode.JOIN, now
+                return child_id
+
+    async def _insert_child(
+        self, session: AsyncSession, values: dict[str, object], now: datetime,
+    ) -> UUID:
+        child_id = await session.scalar(
+            pg_insert(TaskExecution).values(**values, not_before=now)
+            .on_conflict_do_nothing(
+                index_elements=[TaskExecution.tenant_id, TaskExecution.idempotency_key],
+                index_where=TaskExecution.is_deleted == false(),
+            )
+            .returning(TaskExecution.id)
+        )
+        if child_id is None:
+            return await self._existing_child(session, values, None)
+        queued = TaskEventSeed(
+            tenant_id=self._task.tenant_id, entity_type=EntityType.EXECUTION,
+            entity_id=child_id, event_type=TaskEventType.QUEUED,
+            payload={"idempotency_key": values["idempotency_key"]}, occurred_at=now,
+        )
+        key = (self._task.tenant_id, queued.entity_type, child_id)
+        await append_events(session, [queued], new_entities=[key])
+        return child_id
+
+    async def _existing_child(
+        self, session: AsyncSession, values: Mapping[str, object], bound_id: UUID | None,
+    ) -> UUID:
+        """幂等键只用于找行。绑定、指纹和子身份必须全部相符，缺件不可另建。"""
+        row_id = await session.scalar(
+            select(TaskExecution.id).where(
+                TaskExecution.id == bound_id if bound_id is not None else true(),
+                TaskExecution.tenant_id == self._task.tenant_id,
+                TaskExecution.idempotency_key == values["idempotency_key"],
+                TaskExecution.parent_id == self._task.id,
+                TaskExecution.root_id == values["root_id"],
+                TaskExecution.agent_id == self._task.agent_id,
+                TaskExecution.actor_user_id == self._task.actor_user_id,
+                TaskExecution.source_run_id.is_(None),
+                TaskExecution.source_operation_id == values["source_operation_id"],
+                TaskExecution.source_tool_call_id == values["source_tool_call_id"],
+                TaskExecution.completion_mode == CompletionMode.JOIN,
+                TaskExecution.task_type == TaskType.SKILL.value,
+                TaskExecution.skill_id == values["skill_id"],
+                TaskExecution.skill_artifact_id == values["skill_artifact_id"],
+                TaskExecution.skill_execution_mode == SkillExecutionMode.ASYNC.value,
+                TaskExecution.input_json == values["input_json"],
+                TaskExecution.snapshot_hash == values["snapshot_hash"],
+                TaskExecution.is_deleted.is_(False),
+            ).with_for_update()
+        )
+        if row_id is None:
+            raise TaskExecutionError("TOOL_RESULT_BINDING_MISMATCH", "invalid child", retryable=False)
+        return row_id
+
+    def _child_values(
+        self, skill: SnapshotSkill, input: Mapping[str, Any], argv: Sequence[str],
+        child_id: UUID, call_id: str, operation_id: UUID, idempotency_key: str,
+    ) -> dict[str, object]:
         snapshot = _child_task_snapshot(self._task, skill, argv)
-        now = datetime.now(UTC)
-        values = {
+        return {
             "id": child_id,
             "tenant_id": self._task.tenant_id,
             "parent_id": self._task.id,
@@ -446,44 +530,8 @@ class AgenticSkillTools:
             "priority": self._task.priority,
             "attempt": 0,
             "max_attempts": 1,
-            "not_before": now,
             "deadline_at": self._task.deadline_at,
         }
-        async with self._sessions() as session, session.begin():
-            inserted = (
-                await session.execute(
-                    pg_insert(TaskExecution)
-                    .values(**values)
-                    .on_conflict_do_nothing(
-                        index_elements=[TaskExecution.tenant_id, TaskExecution.idempotency_key],
-                        index_where=TaskExecution.is_deleted == false(),
-                    )
-                    .returning(TaskExecution.id)
-                )
-            ).scalar_one_or_none()
-            if inserted is None:
-                existing = await session.scalar(
-                    select(TaskExecution.id).where(
-                        TaskExecution.tenant_id == self._task.tenant_id,
-                        TaskExecution.idempotency_key == idempotency_key,
-                        TaskExecution.is_deleted.is_(False),
-                    )
-                )
-                if existing is None:
-                    raise TaskExecutionError(
-                        "ASYNC_OPERATION_UNAVAILABLE", "async skill child task vanished"
-                    )
-                return existing
-            await append_event(
-                session,
-                tenant_id=self._task.tenant_id,
-                entity_type=EntityType.EXECUTION,
-                entity_id=child_id,
-                event_type=TaskEventType.QUEUED,
-                payload={"idempotency_key": idempotency_key},
-                occurred_at=now,
-            )
-        return child_id
 
     async def _workspace(self) -> tuple[Any, WorkspaceLease | None]:
         if self._workspace_store is None:
@@ -552,21 +600,7 @@ class AgenticSkillTools:
         return skill.key or str(skill.skill_id)
 
     def _platform_context(self, skill: SnapshotSkill) -> SkillPlatformContext:
-        keys = skill.frontmatter.get("platforms", [])
-        if not isinstance(keys, list) or any(not isinstance(item, str) or not item for item in keys):
-            raise TaskExecutionError("SKILL_PLATFORMS_INVALID", "Invalid Skill platforms", retryable=False)
-        return SkillPlatformContext(
-            tenant_id=self._task.tenant_id,
-            actor_user_id=str(self._task.actor_user_id),
-            execution_id=str(self._task.id),
-            execution_type="TASK",
-            platform_keys=tuple(dict.fromkeys(keys)),
-            console_url=self._settings.console_platform_url,
-            redis_url=self._settings.redis_url,
-            redis_mode=self._settings.redis_mode,
-            redis_cluster_seeds=self._settings.redis_cluster_seeds,
-            service_token=self._settings.internal_service_token,
-        )
+        return task_platform_context(self._task, skill.frontmatter, settings=self._settings)
 
 
 def _platform_summary(report: dict[str, object]) -> str:

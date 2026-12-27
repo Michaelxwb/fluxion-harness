@@ -794,6 +794,7 @@ function select(
 
       core.conversation = detail;
       emit(runtime);
+      if (!conversationScopeMatches(runtime, conversationId, generation)) return currentSnapshot(runtime);
       return loadFirstHistory(runtime, conversationId, generation, request);
     },
     (error: unknown) => applySelectionFailure(runtime, conversationId, generation, stableErrorCode(error))

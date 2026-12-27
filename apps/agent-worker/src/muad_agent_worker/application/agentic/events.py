@@ -13,29 +13,33 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
 
-from muad_agent_core.model import text_of
+from muad_agent_core.agent import RunnerPersistenceError
+from muad_agent_core.model.attempts import ModelAttempt
+from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_core.tools import AssistantTurn, PreparedCall, ToolCompleted
 from muad_agent_core.tools.outcome import tool_event_outcome
 from muad_contracts import (
-    AssistantToolCallEvent,
-    AssistantTurnEvent,
     PreparedCallEvent,
     ToolCompletedEvent,
     ToolEventArtifact,
     ToolEventFollowUp,
 )
+from muad_contracts.tool_events import confirmed_event_group
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..execution_lease import AgenticLeaseLost, ExecutionIdentity
 from ..task_events import (
     EntityType,
     TaskEventBatcher,
+    TaskEventLeaseLost,
     TaskEventSeed,
     TaskEventType,
 )
+from .model import ModelTarget
 
 
 class TaskEventSink:
@@ -45,74 +49,80 @@ class TaskEventSink:
         self,
         factory: async_sessionmaker[AsyncSession],
         *,
-        tenant_id: str,
-        execution_id: UUID,
-        model_id: str,
+        identity: ExecutionIdentity,
+        model: ModelTarget,
+        deadline_at: datetime,
+        summary: ModelTarget | None = None,
         batcher: TaskEventBatcher | None = None,
-        identity: Any | None = None,
     ) -> None:
-        self._factory = factory
-        self._tenant_id = tenant_id
-        self._execution_id = execution_id
-        self._model_id = model_id
+        self._model = model
+        self._summary = summary
+        self._deadline = deadline_at
         self._identity = identity
         self._batcher = batcher or TaskEventBatcher(factory)
         self._pending: list[TaskEventSeed] = []
         self._lock = asyncio.Lock()
+        self._failed = False
 
     async def flush(self) -> None:
         async with self._lock:
             await self._flush_locked()
 
-    async def _flush_locked(self) -> None:
-        if not self._pending:
-            return
-        seeds = tuple(self._pending)
-        self._pending = []
-        await self._batcher.submit_group(
-            self._tenant_id,
-            self._execution_id,
-            seeds,
-            identity=self._identity,
-        )
+    async def flush_checkpoint(self, identity: ExecutionIdentity, state: Mapping[str, object]) -> None:
+        if identity != self._identity:
+            raise ValueError("checkpoint belongs to another execution or lease")
+        async with self._lock:
+            await self._flush_locked(state)
 
-    async def on_model_started(self) -> None:
+    def _check_open(self) -> None:
+        if self._failed:
+            raise RunnerPersistenceError("task event submission closed")
+
+    async def _flush_locked(self, checkpoint: Mapping[str, object] | None = None) -> None:
+        self._check_open()
+        if not self._pending and checkpoint is None:
+            return
+        try:
+            seqs = await self._batcher.submit_group(
+                self._identity, tuple(self._pending), checkpoint=checkpoint,
+            )
+            if self._pending and not confirmed_event_group(seqs, len(self._pending)):
+                raise ValueError("incomplete task event acknowledgement")
+        except (asyncio.CancelledError, AgenticLeaseLost):
+            self._failed = True
+            raise
+        except TaskEventLeaseLost as exc:
+            self._failed = True
+            raise AgenticLeaseLost("task event lease lost") from exc
+        except Exception as exc:
+            self._failed = True
+            raise RunnerPersistenceError("task event submission unconfirmed") from exc
+        self._pending.clear()
+
+    async def on_model_started(self, attempt: ModelAttempt) -> None:
+        target = self._summary if attempt.purpose == "SUMMARY" else self._model
+        if target is None:
+            raise ModelOutcomeUnknown()
         await self._append(
             TaskEventType.MODEL_CALL,
-            {"state": "STARTED", "model_id": self._model_id},
+            {"state": "STARTED", "model_id": target.model_name,
+             **attempt.started(target.model_id, self._deadline)},
             flush=True,
         )
 
-    async def on_model_completed(self) -> None:
+    async def on_model_completed(self, attempt: ModelAttempt) -> None:
+        target = self._summary if attempt.purpose == "SUMMARY" else self._model
+        if target is None:
+            raise ModelOutcomeUnknown()
         await self._append(
             TaskEventType.MODEL_CALL,
-            {"state": "COMPLETED", "model_id": self._model_id},
+            {"state": "COMPLETED", "model_id": target.model_name, **attempt.completed()},
             flush=False,
         )
 
     async def on_assistant_turn(self, turn: AssistantTurn) -> None:
         """原样记下 assistant 回合：恢复要按它重建"带 tool_calls 的那一轮"。"""
-        message = turn.message
-        calls_by_id = {call.call_id: call for call in turn.calls}
-        await self._append(
-            TaskEventType.ASSISTANT_TURN,
-            AssistantTurnEvent(
-                text=text_of(message.content),
-                reasoning_content=message.reasoning_content,
-                tool_calls=[
-                    AssistantToolCallEvent(
-                        id=call.id,
-                        name=call.name,
-                        registry_name=calls_by_id[call.id].name
-                        if call.id in calls_by_id
-                        else None,
-                        arguments=dict(call.arguments),
-                    )
-                    for call in message.tool_calls
-                ],
-            ).model_dump(mode="json"),
-            flush=False,
-        )
+        await self._append(TaskEventType.ASSISTANT_TURN, turn.as_event().model_dump(mode="json"), flush=False)
 
     async def on_tool_prepared(self, prepared: PreparedCall) -> None:
         await self._append(
@@ -175,11 +185,12 @@ class TaskEventSink:
         self, event_type: TaskEventType, payload: dict[str, Any], *, flush: bool
     ) -> None:
         async with self._lock:
+            self._check_open()
             self._pending.append(
                 TaskEventSeed(
-                    tenant_id=self._tenant_id,
+                    tenant_id=self._identity.tenant_id,
                     entity_type=EntityType.EXECUTION,
-                    entity_id=self._execution_id,
+                    entity_id=self._identity.execution_id,
                     event_type=event_type,
                     payload=payload,
                     occurred_at=datetime.now(UTC),

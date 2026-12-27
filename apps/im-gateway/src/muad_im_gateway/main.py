@@ -156,7 +156,8 @@ class _GatewayResources:
 
     async def aclose(self) -> None:
         await self.notification_hub.aclose()
-        await self.inbound_consumer.stop()
+        if self.stream_reliant:
+            await self.inbound_consumer.stop()
         await self.registry.stop_all()
         await self.runtime.aclose()
         await self.worker.aclose()
@@ -431,21 +432,23 @@ async def _build_resources(
 
 
 def _start_background(resources: _GatewayResources) -> list[asyncio.Task[None]]:
-    """启动四类生命周期里的后台循环：快照刷新与**每适配器**入站消费各自独立成任务。
+    """按声明渠道启动入站消费，快照及通知始终独立运行。
 
     机器人连接由注册表 `start_all`/`stop_all` 启停；公开 SSE 订阅由进程账本登记/释放。
     每条循环一条任务、命名可观测；退出路径在 lifespan 统一取消并等待收尾（不吞异常）。
     """
     tasks = [asyncio.create_task(resources.snapshot.run_forever(), name=SNAPSHOT_LOOP_NAME)]
-    tasks.extend(
-        asyncio.create_task(
-            resources.inbound.consume(adapter),
-            name=f"{INBOUND_LOOP_NAME_PREFIX}{adapter.name}",
+    if resources.stream_reliant:
+        tasks.extend(
+            asyncio.create_task(
+                resources.inbound.consume(adapter),
+                name=f"{INBOUND_LOOP_NAME_PREFIX}{adapter.name}",
+            )
+            for adapter in resources.registry.started_adapters
         )
-        for adapter in resources.registry.started_adapters
-    )
-    # 入站 Stream 消费组：Connector/Webhook 持久化后的统一入口（IM ASYNC 路径）。
-    tasks.append(asyncio.create_task(resources.inbound_consumer.run_forever(), name=INBOUND_STREAM_LOOP_NAME))
+        tasks.append(
+            asyncio.create_task(resources.inbound_consumer.run_forever(), name=INBOUND_STREAM_LOOP_NAME)
+        )
     tasks.append(asyncio.create_task(resources.notification_hub.run_forever(), name="gateway.notifications"))
     return tasks
 

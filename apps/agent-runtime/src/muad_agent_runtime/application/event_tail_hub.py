@@ -30,7 +30,7 @@ import asyncio
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -39,7 +39,7 @@ from typing import Any, Protocol, cast
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_common.db_counters import db_stage_scope
+from muad_common.db_counters import db_stage, db_stage_scope
 from muad_common.redis_client import create_pubsub_client_sync
 from muad_contracts.enums import RunStatus
 from muad_logging import get_logger
@@ -319,6 +319,7 @@ class _Subscriber:
     cursor: int
     waiter: asyncio.Event
     run_id: uuid.UUID | None = None
+    first_rows: tuple[CanonicalEventView, ...] = ()
 
 
 @dataclass(slots=True)
@@ -333,7 +334,11 @@ class _Channel:
     through_seq: int = 0
     refresh_watermark: bool = False
     subscribers: list[_Subscriber] = field(default_factory=list)
+    initialized: bool = False
     inflight: asyncio.Task[None] | None = None
+    backfills: dict[int, asyncio.Task[tuple[CanonicalEventView, ...]]] = field(default_factory=dict)
+    gaps: set[int] = field(default_factory=set)
+    revision: int = 0
 
 
 MISSING_RUN_STATUS = "MISSING_RUN_STATUS"
@@ -347,7 +352,7 @@ def _default_session_factory() -> async_sessionmaker[AsyncSession]:
     return get_session_factory()
 
 
-def _consume_task_exception(task: asyncio.Task[None]) -> None:
+def _consume_task_exception[T](task: asyncio.Task[T]) -> None:
     """共享读取任务的异常由 await 方负责上抛；无等待者时在此取回，不留未处理告警。"""
     if not task.cancelled():
         task.exception()
@@ -438,6 +443,7 @@ def _page_queries(
 ) -> tuple[
     sa.Select[tuple[CanonicalEvent]],
     sa.Select[tuple[int, CanonicalEvent]],
+    sa.Select[tuple[int, CanonicalEvent]],
 ]:
     tenant = sa.bindparam("tenant_id", type_=sa.String())
     conversation = sa.bindparam("conversation_id", type_=sa.Uuid())
@@ -455,25 +461,29 @@ def _page_queries(
     )
     after = sa.bindparam("after_seq", type_=sa.BigInteger())
     page = events.where(CanonicalEvent.seq > after).order_by(CanonicalEvent.seq).limit(page_size)
-    event_page = page.subquery("event_page")
-    event_row = sa.orm.aliased(CanonicalEvent, event_page)
-    # 短页已含游标后的所有行。满页或游标超过计数器时，仍在同一快照核对全会话最大序号。
-    need_max = sa.or_(Conversation.last_seq < after, sa.func.count(event_row.seq).over() >= page_size)
-    tail_seq = sa.case(
-        (need_max, persisted_seq),
-        else_=sa.func.max(event_row.seq).over(),
-    )
-    page_with_watermark = (
-        sa.select(
-            sa.func.greatest(Conversation.last_seq, sa.func.coalesce(tail_seq, 0), type_=sa.BigInteger()),
-            event_row,
+
+    def snapshot(
+        statement: sa.Select[tuple[CanonicalEvent]] | sa.CompoundSelect[tuple[CanonicalEvent]],
+        *, mixed: bool = False,
+    ) -> sa.Select[tuple[int, CanonicalEvent]]:
+        event_page = statement.subquery("event_page")
+        row = sa.orm.aliased(CanonicalEvent, event_page)
+        # 短尾页已含游标后全部行。满页或游标超过计数器时，同快照核对全会话最大序号。
+        count = sa.func.count(row.seq)
+        tail_count = count.filter(row.seq > after).over() if mixed else count.over()
+        need_max = sa.or_(Conversation.last_seq < after, tail_count >= page_size)
+        last = sa.case((need_max, persisted_seq), else_=sa.func.max(row.seq).over())
+        through = sa.func.greatest(Conversation.last_seq, sa.func.coalesce(last, 0), type_=sa.BigInteger())
+        return (
+            sa.select(through, row).select_from(Conversation).outerjoin(event_page, sa.true())
+            .where(*scope).order_by(row.seq)
         )
-        .select_from(Conversation)
-        .outerjoin(event_page, sa.true())
-        .where(*scope)
-        .order_by(event_row.seq)
-    )
-    return page, page_with_watermark
+
+    # 首尾跨度超过一页时，两次有界索引读取共用同一快照及一次往返。
+    low = sa.bindparam("low_seq", type_=sa.BigInteger())
+    earlier = events.where(CanonicalEvent.seq > low, CanonicalEvent.seq <= after)
+    combined = page.union_all(earlier.order_by(CanonicalEvent.seq).limit(page_size))
+    return page, snapshot(page), snapshot(combined, mixed=True)
 
 
 @dataclass(eq=False)
@@ -518,7 +528,8 @@ class EventTailHub:
         self._fallback_poll_sec = fallback_poll_sec
         self._poll_watermarks, self._poll_with_runs = _poll_queries()
         self._watermark_query, self._cursor_query, self._run_cursor_query = _cursor_queries()
-        self._page_query, self._page_with_watermark_query = _page_queries(page_size)
+        self._page_query, self._page_with_watermark_query, self._distant_query = _page_queries(page_size)
+        self._page_size = page_size
         self._window_rows = window_rows
         self._hint: WakeupHint = hint or NullWakeupHint()
         self._origin = uuid.uuid4()
@@ -589,6 +600,7 @@ class EventTailHub:
             or delta.tenant_id != channel.tenant_id
             or delta.conversation_id != channel.conversation_id
             or delta.stream_type != "message.delta"
+            or not channel.initialized
             or channel.inflight is None
             or not channel.inflight.done()
             or channel.inflight.cancelled()
@@ -601,9 +613,14 @@ class EventTailHub:
         self._append_window(channel, [event_view(delta)])
         return True
 
-    def _wake(self, channel: _Channel, *, refresh_watermark: bool = False) -> None:
+    def _wake(
+        self, channel: _Channel, *, refresh_watermark: bool = False, retry_gaps: bool = True,
+    ) -> None:
         # 发布提示不带序号。补历史时也要在下一次共享读取中核对最新水位。
         channel.refresh_watermark |= refresh_watermark
+        if retry_gaps:
+            channel.revision += 1
+            channel.gaps.clear()
         self._stats.wakeups += 1
         record_tail_outcome("wakeup")
         for subscriber in channel.subscribers:
@@ -647,7 +664,7 @@ class EventTailHub:
         conversation_id: uuid.UUID,
         after_seq: int = 0,
         run_id: uuid.UUID | None = None,
-    ) -> AsyncIterator[TailBatch]:
+    ) -> AsyncGenerator[TailBatch]:
         """共享追尾一个会话的 canonical 流；退出读取事务后才向调用方 yield。
 
         传入 `run_id` 时把该 Run 纳入进程级批量终态观察（共享一次批量查询，空闲轮不再
@@ -676,46 +693,36 @@ class EventTailHub:
             self._release_run_watch(tenant_id, subscriber.run_id)
 
     async def _follow(self, channel: _Channel, subscriber: _Subscriber) -> AsyncIterator[TailBatch]:
-        """注册唤醒 → 读水位 → 按页追到水位 → 等待（补查由进程级批量任务负责）。
-
-        等待超时只产出一个**空 caught_up 批**给调用方评估终态，不再触发每会话 DB 查询；
-        下一次真正的水位变化由 `_poll_channels` 批量发现后 set waiter。
-        """
-        first_round = True
+        """唤醒或批量补查才重试无进展的位置。超时空批只报告已实际追平的订阅者。"""
+        first = True
         while True:
             subscriber.waiter.clear()
-            # 在途读取已消费本次唤醒，须等它更新窗口，否则慢订阅者可能漏掉新页。
+            cursor = subscriber.cursor
             if (
-                first_round
+                not channel.initialized
                 or channel.refresh_watermark
-                or subscriber.cursor >= channel.read_seq
                 or (channel.inflight is not None and not channel.inflight.done())
+                or (cursor == channel.read_seq < channel.through_seq and cursor not in channel.gaps)
             ):
                 await self._shared_read(channel)
-            if first_round:
-                if subscriber.cursor > channel.through_seq and channel.refresh_watermark:
+            if first:
+                if cursor > channel.through_seq and channel.refresh_watermark:
                     # 加入旧快照的读取时，新游标可能来自刚提交的一页。
                     await self._shared_read(channel)
-                self._assert_cursor_in_range(channel, subscriber.cursor)
-                first_round = False
+                self._validate_cursor(cursor, channel.through_seq, None)
+                first = False
             async for batch in self._drain(channel, subscriber):
                 yield batch
-            # 其他读者可能在等待或交付空批期间推进水位，两个挂起点返回时都要复核。
-            while (
-                not channel.refresh_watermark
-                and min(channel.read_seq, subscriber.cursor) >= channel.through_seq
+            if subscriber.cursor in channel.gaps:
+                # Run 可在末段软删后结束，交由调用方按已消费位置复核终态。
+                yield TailBatch(rows=(), through_seq=channel.through_seq, caught_up=False)
+            while not channel.refresh_watermark and (
+                subscriber.cursor >= channel.through_seq or subscriber.cursor in channel.gaps
             ):
-                if await self._wait(subscriber) or subscriber.cursor < channel.through_seq:
+                if await self._wait(subscriber):
                     break
-                yield TailBatch(rows=(), through_seq=channel.through_seq, caught_up=True)
-
-    def _assert_cursor_in_range(self, channel: _Channel, cursor: int) -> None:
-        if cursor > channel.through_seq:
-            self._stats.cursor_ahead += 1
-            raise AppError(
-                ErrorCode.CURSOR_AHEAD,
-                data={"after_seq": cursor, "through_seq": channel.through_seq},
-            )
+                if subscriber.cursor >= channel.through_seq:
+                    yield TailBatch(rows=(), through_seq=channel.through_seq, caught_up=True)
 
     async def _shared_read(self, channel: _Channel) -> None:
         """同一会话同一轮只做一次上游读取；并发订阅者共享同一次结果（single-flight）。"""
@@ -728,28 +735,45 @@ class EventTailHub:
             channel.inflight = task
         await asyncio.shield(task)
 
+    def _initial_cursor(self, channel: _Channel, ceiling: int | None = None) -> int:
+        """邻近订阅者共用一页。跨度更大时先满足尾端，过远的读者按自己的进度补页。"""
+        cursors = [s.cursor for s in channel.subscribers if ceiling is None or s.cursor <= ceiling]
+        highest = max(cursors, default=0)
+        return min((c for c in cursors if highest - c <= self._page_size), default=highest)
+
     @db_stage_scope("bg:tail")
     async def _read_round(self, channel: _Channel) -> None:
-        """已知水位内读后续页，追平后用同一查询读取水位和新一页。"""
+        """先核实真实水位再建立共享窗口。空页不能替任何订阅者确认消费。"""
         self._stats.upstream_rounds += 1
+        revision = channel.revision
+        cold = not channel.initialized
+        after = self._initial_cursor(channel) if cold else channel.read_seq
         async with self._session_factory()() as session:
-            if channel.refresh_watermark or not channel.read_seq or channel.read_seq >= channel.through_seq:
+            if cold or channel.refresh_watermark or after >= channel.through_seq:
                 channel.refresh_watermark = False
-                # 首查从同轮最早的订阅游标开始。只有 PG 确认后，才可将跳过的前缀设为窗口下界。
-                after = channel.read_seq or min((s.cursor for s in channel.subscribers), default=0)
-                through_seq, page = await self._page_with_watermark_in(session, channel, after_seq=after)
-                if not channel.read_seq and after <= through_seq:
-                    channel.floor_seq = channel.read_seq = after
-                channel.through_seq = max(channel.through_seq, through_seq)
+                through, page = await self._page_with_watermark_in(session, channel, after_seq=after)
+                if cold and after > through:
+                    channel.through_seq = max(channel.through_seq, through)
+                    if not any(s.cursor <= through for s in channel.subscribers):
+                        return
+                    after = self._initial_cursor(channel, through)
+                    page = await self._page_in(session, channel, after_seq=after) if after < through else []
             else:
-                after, through_seq = channel.read_seq, channel.through_seq
+                through = channel.through_seq
                 page = await self._page_in(session, channel, after_seq=after)
-            if channel.read_seq < channel.through_seq:
-                self._stats.pages_read += 1
-        # 保留策略可能淘汰整页。只越过本次查询确认的空区间，不能跳到并发补查的新水位。
-        if not page and after <= through_seq:
-            channel.read_seq = through_seq
+        if cold:
+            channel.floor_seq = channel.read_seq = after
+            channel.initialized = True
+        channel.through_seq = max(channel.through_seq, through)
+        if after < through or page:
+            self._stats.pages_read += 1
         self._append_window(channel, page)
+        self._record_gap(channel, revision, channel.read_seq, through, len(page))
+
+    def _record_gap(self, channel: _Channel, revision: int, cursor: int, through: int, count: int) -> None:
+        # 查询期间的唤醒不能被较早的快照覆盖。短页已证明同快照内没有下一条可见行。
+        if count < self._page_size and cursor < through and revision == channel.revision:
+            channel.gaps.add(cursor)
 
     def _append_window(self, channel: _Channel, page: list[CanonicalEventView]) -> None:
         channel.rows.extend(page)
@@ -763,23 +787,23 @@ class EventTailHub:
         if subscriber.cursor < channel.floor_seq:
             async for batch in self._rebuild(channel, subscriber):
                 yield batch
-        rows = tuple(row for row in channel.rows if row.seq > subscriber.cursor)
+            if subscriber.cursor < channel.floor_seq or subscriber.cursor >= channel.through_seq:
+                return
+        if subscriber.cursor in channel.gaps:
+            return
+        if channel.read_seq < subscriber.cursor < channel.through_seq:
+            # 高游标晚于首读注册，独读已核实范围，不推动共享窗口。
+            rows = await self._backfill(channel, subscriber.cursor)
+        else:
+            # 无等待地截取实时窗口并记录批末位置。
+            rows = tuple(row for row in channel.rows if row.seq > subscriber.cursor)
         if rows:
             subscriber.cursor = rows[-1].seq
-            yield TailBatch(
-                rows=rows,
-                through_seq=channel.through_seq,
-                caught_up=subscriber.cursor >= channel.through_seq,
-            )
-            return
-        # 已排空共享窗口，剩余已扫描区间没有可投递行。
-        subscriber.cursor = max(subscriber.cursor, channel.read_seq)
-        if subscriber.cursor >= channel.through_seq:
-            # 同轮可能只读到了其他订阅者的历史，本订阅者仍应立即评估终态。
-            yield TailBatch(rows=(), through_seq=channel.through_seq, caught_up=True)
+        if rows or subscriber.cursor >= channel.through_seq:
+            yield TailBatch(rows, channel.through_seq, subscriber.cursor >= channel.through_seq)
 
     async def _rebuild(self, channel: _Channel, subscriber: _Subscriber) -> AsyncIterator[TailBatch]:
-        """慢消费者：共享窗口已淘汰其游标之前的行，按持久水位分页补查重建（计数可见）。"""
+        """每次交付后复查实时下界。空页停在原地，不能越过窗口已淘汰的事实。"""
         self._stats.lagged_rebuilds += 1
         record_tail_outcome("lagged_rebuild")
         logger.warning(
@@ -790,23 +814,41 @@ class EventTailHub:
                 "floor_seq": channel.floor_seq,
             },
         )
-        # 补查期间其他订阅者可能推进窗口，每次 yield 后都要重新检查下界。
-        while subscriber.cursor < channel.floor_seq:
-            target = channel.floor_seq
-            async with self._session_factory()() as session:
-                page = await self._page_in(session, channel, after_seq=subscriber.cursor, through_seq=target)
-                self._stats.pages_read += 1
-            if not page:
-                # 缺失区间的行已不在（保留策略淘汰）：游标推进到窗口地板，绝不空转重查。
-                subscriber.cursor = target
-                continue
-            subscriber.cursor = page[-1].seq
-            yield TailBatch(
-                rows=tuple(page),
-                through_seq=channel.through_seq,
-                caught_up=subscriber.cursor >= channel.through_seq,
-                lagged=True,
-            )
+        while subscriber.cursor < channel.floor_seq and subscriber.cursor not in channel.gaps:
+            rows, subscriber.first_rows = subscriber.first_rows, ()
+            if not rows:
+                rows = await self._backfill(channel, subscriber.cursor)
+            if not rows:
+                return
+            subscriber.cursor = rows[-1].seq
+            yield TailBatch(rows, channel.through_seq, subscriber.cursor >= channel.through_seq, lagged=True)
+
+    async def _backfill(
+        self, channel: _Channel, cursor: int,
+    ) -> tuple[CanonicalEventView, ...]:
+        """同一位置共享在途页。断连只解除等待，任务完成即释放页引用。"""
+        task = channel.backfills.get(cursor)
+        if task is None:
+            # 共享窗口边界可能正好被软删。允许读取其后已提交的行，仍只按实际末行前进。
+            task = asyncio.create_task(self._read_backfill(channel, cursor, channel.through_seq))
+            task.add_done_callback(_consume_task_exception)
+            channel.backfills[cursor] = task
+        return await asyncio.shield(task)
+
+    async def _read_backfill(
+        self, channel: _Channel, cursor: int, through: int,
+    ) -> tuple[CanonicalEventView, ...]:
+        revision = channel.revision
+        try:
+            with db_stage("bg:tail"):
+                async with self._session_factory()() as session:
+                    page = await self._page_in(session, channel, after_seq=cursor, through_seq=through)
+            self._stats.pages_read += 1
+            last = page[-1].seq if page else cursor
+            self._record_gap(channel, revision, last, through, len(page))
+            return tuple(page)
+        finally:
+            channel.backfills.pop(cursor, None)
 
     async def _wait(self, subscriber: _Subscriber) -> bool:
         """等待唤醒；超时返回 False（补查节拍只产出空批，不查库）。"""
@@ -966,20 +1008,25 @@ class EventTailHub:
             ):
                 changed.add(key)
             self._run_states[key] = status
-        if not changed and not watermarks:
+        if not changed and watermarks is None:
             return
         # 周期补查水位和终态同时变化只唤醒一次。独立刷新未查水位，保留状态变化唤醒。
         for channel in channels:
             if not channel.subscribers:
                 continue
+            if watermarks is not None and channel.conversation_id not in watermarks:
+                self._wake(channel, refresh_watermark=True)
+                continue
             through = watermarks.get(channel.conversation_id, 0) if watermarks else 0
             if through > channel.through_seq:
                 self.advance_watermark(channel.tenant_id, channel.conversation_id, through)
+            elif watermarks is not None and channel.gaps:
+                self._wake(channel)
             elif changed and any(
                 sub.run_id is not None and (channel.tenant_id, sub.run_id) in changed
                 for sub in channel.subscribers
             ):
-                self._wake(channel)
+                self._wake(channel, retry_gaps=False)
 
     def _missing_runs(
         self, watched: dict[str, set[uuid.UUID]]
@@ -1076,19 +1123,37 @@ class EventTailHub:
         self, session: AsyncSession, channel: _Channel, *, after_seq: int
     ) -> tuple[int, list[CanonicalEventView]]:
         """同一 PG 快照内读水位和有界事件页，空页也返回会话水位。"""
-        result = await session.execute(
-            self._page_with_watermark_query,
-            {
-                "tenant_id": channel.tenant_id,
-                "conversation_id": channel.conversation_id,
-                # SQL 参数限于 BIGINT，超前判定仍使用原始游标和真实水位。
-                "after_seq": min(after_seq, (1 << 63) - 1),
-            },
-        )
+        params: dict[str, object] = {
+            "tenant_id": channel.tenant_id,
+            "conversation_id": channel.conversation_id,
+            "after_seq": min(after_seq, (1 << 63) - 1),
+        }
+        query = self._page_with_watermark_query
+        low = after_seq
+        if not channel.initialized and len(channel.subscribers) > 1:
+            low = min(s.cursor for s in channel.subscribers)
+            if low < after_seq:
+                query = self._distant_query
+                params["low_seq"] = min(low, (1 << 63) - 1)
+        revision = channel.revision
+        result = await session.execute(query, params)
         rows = result.tuples().all()
         if not rows:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        return rows[0][0], [event_view(row) for _, row in rows if row is not None]
+        through = rows[0][0]
+        page = [event_view(row) for _, row in rows if row is not None]
+        if low < after_seq:
+            if after_seq <= through:
+                # 低位区间被部分清理时，可接续同一快照的尾行，空缺口仍只查一次。
+                prefix = tuple(page[:self._page_size])
+                self._stats.pages_read += 1
+                last = prefix[-1].seq if prefix else low
+                self._record_gap(channel, revision, last, through, len(prefix))
+                for subscriber in channel.subscribers:
+                    if subscriber.cursor == low:
+                        subscriber.first_rows = prefix
+            page = [row for row in page if row.seq > after_seq]
+        return through, page
 
     async def _page_in(
         self, session: AsyncSession, channel: _Channel, *, after_seq: int, through_seq: int | None = None

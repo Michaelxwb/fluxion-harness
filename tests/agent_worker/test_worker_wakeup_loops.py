@@ -16,9 +16,12 @@ import pytest
 from muad_agent_worker.delivery.message_outbox import TaskMessageOutboxLoop
 from muad_agent_worker.delivery.service import DeliveryLoop
 from muad_agent_worker.infrastructure.wakeup_hint import (
+    NullWakeupListener,
     RedisWakeupListener,
+    Wakeup,
     create_wakeup_listener,
     create_wakeup_notifier,
+    publish_wakeup,
 )
 from muad_agent_worker.results.dispatcher import ResultDispatcher
 from muad_agent_worker.worker.service import WorkerLoop
@@ -29,12 +32,12 @@ from agent_worker.conftest import TenantContext
 pytestmark = pytest.mark.integration
 
 
-class _RecordingWakeup:
+class _RecordingWakeup(NullWakeupListener):
     def __init__(self) -> None:
         self.timeouts: list[float] = []
         self.called = asyncio.Event()
 
-    async def wait(self, timeout: float) -> None:
+    async def wait(self, timeout: float, signal: asyncio.Event | None = None) -> None:
         self.timeouts.append(timeout)
         self.called.set()
         await asyncio.sleep(0.01)
@@ -143,3 +146,49 @@ async def test_message_outbox_and_result_dispatcher_wait_on_wake_hint(
             await _stop(task)
     finally:
         await client.aclose()
+
+
+async def test_prearmed_redis_purposes_are_independent_and_coalesced() -> None:
+    listener = await create_wakeup_listener(os.environ["REDIS_URL"])
+    notifier = await create_wakeup_notifier(os.environ["REDIS_URL"])
+    try:
+        assert isinstance(listener, RedisWakeupListener)
+        schedule = listener.arm(Wakeup.SCHEDULE)
+        claim = listener.arm(Wakeup.CLAIM)
+        submitted = listener.arm(Wakeup.SUBMITTED)
+        assert schedule is listener.arm(Wakeup.SCHEDULE)
+        async with asyncio.timeout(3):
+            while not schedule.is_set():
+                await asyncio.sleep(0.05)
+                await notifier.notify(Wakeup.SCHEDULE)
+        assert not claim.is_set() and not submitted.is_set()
+        async with asyncio.timeout(1):
+            await asyncio.gather(listener.wait(10, schedule), listener.wait(10, schedule))
+        listener.notify(Wakeup.SCHEDULE)
+        listener.notify(Wakeup.SCHEDULE)
+        next_scan = listener.arm(Wakeup.SCHEDULE)
+        assert not next_scan.is_set()
+        await notifier.notify(Wakeup.CLAIM)
+        await asyncio.wait_for(claim.wait(), timeout=2)
+        assert not next_scan.is_set() and not submitted.is_set()
+        next_claim = listener.arm(Wakeup.CLAIM)
+        await notifier.notify()
+        await asyncio.wait_for(asyncio.gather(next_claim.wait(), submitted.wait()), timeout=2)
+        assert not next_scan.is_set()
+    finally:
+        await listener.aclose()
+        await notifier.aclose()
+
+
+async def test_publish_timeout_is_observable_and_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muad_agent_worker.infrastructure import wakeup_hint
+
+    class Stalled(wakeup_hint.NullWakeupNotifier):
+        async def notify(self, purpose: Wakeup = Wakeup.SUBMITTED) -> None:
+            await asyncio.Event().wait()
+
+    outcomes: list[tuple[str, str]] = []
+    monkeypatch.setattr(wakeup_hint, "record_outcome", lambda name, reason: outcomes.append((name, reason)))
+    async with asyncio.timeout(2):
+        await publish_wakeup(Stalled(), Wakeup.SCHEDULE)
+    assert outcomes == [("task_hint_degraded_total", "TASK_WAKEUP_HINT_FAILED")]

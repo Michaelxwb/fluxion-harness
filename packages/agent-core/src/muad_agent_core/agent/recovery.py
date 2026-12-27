@@ -8,7 +8,8 @@ sees a complete round and recovery never replays the original arguments.
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
@@ -80,6 +81,7 @@ class DeclaredCall:
     tool_name: str
     model_name: str
     arguments: Mapping[str, Any]
+    provider_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,174 +161,229 @@ class RecoveryFold:
     turns: tuple[FoldedTurn, ...]
     calls: tuple[CallFacts, ...]
     has_any_fact: bool
+    unresolved: tuple[PreparedFact, ...] = ()
+    attempts: int = 0
+
+
+def synthetic_result(payload: Mapping[str, object]) -> bool:
+    outcome = payload.get("outcome")
+    return isinstance(outcome, Mapping) and outcome.get("error_code") in SYNTHETIC_OR_NOT_EXECUTED_CODES
+
+
+def verified_completion(payload: Mapping[str, object]) -> bool:
+    if synthetic_result(payload):
+        return False
+    outcome = payload.get("outcome")
+    if not isinstance(outcome, Mapping) or outcome.get("stop_confirmed") is False:
+        return False
+    if payload.get("handler_entered") is False:
+        return outcome.get("sent") is not True
+    return outcome.get("outcome_known") is True and (
+        payload.get("handler_entered") is True or outcome.get("sent") is True
+        or outcome.get("business_status") == "SUCCEEDED"
+    )
+
+
+class OpenWrites:
+    """Track only unresolved dispatches. A late, ambiguous answer cannot close either write."""
+
+    def __init__(self) -> None:
+        self.pending: dict[str, PreparedFact] = {}
+        self.ambiguous: set[str] = set()
+        self.earlier: list[PreparedFact] = []
+
+    def declare(self, ids: Iterable[str]) -> None:
+        for key, count in Counter(ids).items():
+            if count > 1 or key in self.pending:
+                self.ambiguous.add(key)
+
+    def start(self, prepared: PreparedFact) -> None:
+        key = prepared.call_id
+        if key in self.pending:
+            self.earlier.append(self.pending.pop(key))
+            self.ambiguous.add(key)
+        if is_effectful(prepared.effect, prepared.retry_safety):
+            self.pending[key] = prepared
+
+    def complete(self, key: str, payload: Mapping[str, object]) -> None:
+        fact = self.pending.get(key)
+        if fact is None or key in self.ambiguous or synthetic_result(payload):
+            return
+        if payload.get("tool_name") not in (None, fact.tool_name):
+            return
+        if verified_completion(payload):
+            del self.pending[key]
+        else:
+            # An unverified result cannot be superseded by another result with only the same ID.
+            self.ambiguous.add(key)
+
+    def handoff(self, key: str) -> None:
+        if key not in self.ambiguous:
+            self.pending.pop(key, None)
+
+    def unresolved(self) -> Iterable[PreparedFact]:
+        yield from self.earlier
+        yield from self.pending.values()
+
+
+def _declarations(payload: Mapping[str, Any]) -> Iterable[DeclaredCall]:
+    for entry in payload.get("tool_calls") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        key = entry.get("id")
+        internal = entry.get("registry_name") or entry.get("name")
+        if isinstance(key, str) and key and isinstance(internal, str) and internal:
+            yield DeclaredCall(
+                key, internal, str(entry.get("name") or internal), dict(entry.get("arguments") or {}),
+                provider_id=raw if isinstance(raw := entry.get("provider_id"), str) else None,
+            )
+
+
+def _turn(payload: Mapping[str, Any], calls: tuple[CallFacts, ...]) -> FoldedTurn:
+    reasoning = payload.get("reasoning_content")
+    return FoldedTurn(ModelMessage(
+        role=ModelRole.ASSISTANT,
+        content=str(payload.get("text") or ""),
+        tool_calls=tuple(
+            ModelToolCall(d.call_id, d.model_name, dict(d.arguments), d.provider_id)
+            for d in (call.declaration for call in calls)
+        ),
+        reasoning_content=reasoning if isinstance(reasoning, str) and reasoning else None,
+    ), calls)
+
+
+def _operation(key: str, kind: str, payload: Mapping[str, Any]) -> OperationFact | None:
+    task, operation = payload.get("task_id"), payload.get("operation_id")
+    if not isinstance(task, str) or not task or not isinstance(operation, str) or not operation:
+        return None
+    if kind == "TOOL_TASK_ACCEPTED":
+        return OperationFact(key, str(payload.get("task_status") or "SUBMITTED"), task_id=task)
+    result = payload.get("content")
+    return OperationFact(key, str(payload.get("terminal_status") or "COMPLETED"),
+                         result if isinstance(result, str) else None, task)
+
+
+def _advance(
+    facts: CallFacts, kind: str, payload: Mapping[str, Any], writes: OpenWrites,
+) -> CallFacts:
+    key = facts.declaration.call_id
+    if kind == "TOOL_CALL_STARTED" or kind == "TOOL_CALL" and payload.get("state") == "STARTED":
+        prepared = prepared_fact(key, payload)
+        writes.start(prepared)
+        return CallFacts(facts.declaration, prepared)
+    if key in writes.ambiguous:
+        return facts
+    if kind in {"TOOL_TASK_ACCEPTED", "BACKGROUND_RESULT"} and facts.prepared:
+        operation = _operation(key, kind, payload)
+        if operation and (not facts.operation or facts.operation.task_id == operation.task_id):
+            writes.handoff(key)
+            return replace(facts, operation=operation)
+    if kind != "TOOL_CALL" or payload.get("state") != "COMPLETED":
+        return facts
+    if facts.prepared and synthetic_result(payload):
+        return facts
+    if facts.completed and facts.completed.error_code not in SYNTHETIC_OR_NOT_EXECUTED_CODES:
+        return facts
+    if facts.prepared and payload.get("tool_name") not in (None, facts.prepared.tool_name):
+        return facts
+    writes.complete(key, payload)
+    return replace(facts, completed=_completed_fact(key, payload))
 
 
 def fold_events(events: Sequence[Mapping[str, Any]]) -> RecoveryFold:
-    """Fold execution events (v2 assistant/prepared/completed payloads) into calls per turn."""
-    turns: list[FoldedTurn] = []
-    calls: dict[str, CallFacts] = {}
-    current: list[CallFacts] = []
-    current_text = ""
-    current_reasoning: str | None = None
-
-    def flush() -> None:
-        nonlocal current, current_text, current_reasoning
-        if not current:
-            return
-        turns.append(
-            FoldedTurn(
-                assistant=ModelMessage(
-                    role=ModelRole.ASSISTANT,
-                    content=current_text,
-                    tool_calls=tuple(
-                        ModelToolCall(
-                            call.declaration.call_id,
-                            call.declaration.model_name or call.declaration.tool_name,
-                            dict(call.declaration.arguments),
-                        )
-                        for call in current
-                    ),
-                    reasoning_content=current_reasoning,
-                ),
-                calls=tuple(current),
-            )
-        )
-        current = []
-        current_text = ""
-        current_reasoning = None
-
+    """Resolve each position before building turns so late events cannot leave stale copies."""
+    calls: list[CallFacts] = []
+    positions: dict[str, int] = {}
+    turns: list[tuple[Mapping[str, Any], int, int]] = []
+    writes = OpenWrites()
+    starts = 0
     for event in events:
-        event_type = event.get("event_type")
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
+        kind, payload = event.get("event_type"), event.get("payload")
+        if not isinstance(kind, str) or not isinstance(payload, Mapping):
             continue
-        if event_type == "ASSISTANT_TURN":
-            flush()
-            current_text = str(payload.get("text") or "")
-            reasoning = payload.get("reasoning_content")
-            current_reasoning = reasoning if isinstance(reasoning, str) and reasoning else None
-            for entry in payload.get("tool_calls") or ():
-                if not isinstance(entry, Mapping):
-                    continue
-                call_id = entry.get("id")
-                if not isinstance(call_id, str) or not call_id:
-                    continue
-                internal = entry.get("registry_name") or entry.get("name")
-                if not isinstance(internal, str) or not internal:
-                    continue
-                model_name = entry.get("name")
-                declaration = DeclaredCall(
-                    call_id=call_id,
-                    tool_name=internal,
-                    model_name=model_name if isinstance(model_name, str) else internal,
-                    arguments=dict(entry.get("arguments") or {}),
-                )
-                facts = CallFacts(declaration)
-                calls[call_id] = facts
-                current.append(facts)
+        if kind == "ASSISTANT_TURN":
+            first = len(calls)
+            for declaration in _declarations(payload):
+                positions[declaration.call_id] = len(calls)
+                calls.append(CallFacts(declaration))
+            if first < len(calls):
+                writes.declare(call.declaration.call_id for call in calls[first:])
+                turns.append((payload, first, len(calls)))
             continue
-        if event_type in {"TOOL_TASK_ACCEPTED", "BACKGROUND_RESULT"}:
-            source_call_id = payload.get("source_tool_call_id")
-            if not isinstance(source_call_id, str) or source_call_id not in calls:
+        key = payload.get("tool_call_id") or payload.get("source_tool_call_id")
+        if not isinstance(key, str) or not key:
+            continue
+        pos = positions.get(key)
+        if kind == "TOOL_CALL_STARTED" or kind == "TOOL_CALL" and payload.get("state") == "STARTED":
+            if pos is None:
+                writes.start(prepared_fact(key, payload))
                 continue
-            if event_type == "TOOL_TASK_ACCEPTED":
-                task_id = payload.get("task_id")
-                operation = OperationFact(
-                    call_id=source_call_id,
-                    status=str(payload.get("task_status") or "SUBMITTED"),
-                    task_id=task_id if isinstance(task_id, str) else None,
-                )
-            else:
-                content = payload.get("content")
-                operation = OperationFact(
-                    call_id=source_call_id,
-                    status=str(payload.get("terminal_status") or "COMPLETED"),
-                    result=content if isinstance(content, str) else None,
-                    task_id=(
-                        str(payload["task_id"]) if isinstance(payload.get("task_id"), str) else None
-                    ),
-                )
-            calls[source_call_id] = replace(calls[source_call_id], operation=operation)
-            for index, item in enumerate(current):
-                if item.declaration.call_id == source_call_id:
-                    current[index] = calls[source_call_id]
-                    break
-            continue
-        call_id = payload.get("tool_call_id")
-        if not isinstance(call_id, str) or call_id not in calls:
-            continue
-        state = payload.get("state")
-        if event_type == "TOOL_CALL" and state == "STARTED":
-            calls[call_id] = replace(calls[call_id], prepared=prepared_fact(call_id, payload))
-        elif event_type == "TOOL_CALL" and state == "COMPLETED":
-            calls[call_id] = replace(calls[call_id], completed=_completed_fact(call_id, payload))
-        for index, item in enumerate(current):
-            if item.declaration.call_id == call_id:
-                current[index] = calls[call_id]
-                break
-    flush()
+            if key not in writes.ambiguous:
+                starts += 1
+        if pos is not None:
+            calls[pos] = _advance(calls[pos], kind, payload, writes)
+    denied = sum(1 for c in calls if not c.prepared and c.completed
+                 and c.completed.error_code not in SYNTHETIC_OR_NOT_EXECUTED_CODES)
     return RecoveryFold(
-        turns=tuple(turns),
-        calls=tuple(calls.values()),
-        has_any_fact=bool(calls),
+        tuple(_turn(payload, tuple(calls[a:b])) for payload, a, b in turns),
+        tuple(calls), bool(calls), tuple(writes.unresolved()), starts + denied,
+    )
+
+
+def _recovered_signal(call: CallFacts, completed: CompletedFact) -> FailureSignal:
+    prepared = call.prepared
+    effectful = bool(prepared and is_effectful(prepared.effect, prepared.retry_safety))
+    read = prepared.read_operation if prepared else None
+    read_scope = read.scope if read else completed.read_scope
+    scope = read_scope or failure_scope(
+        completed.tool_name or call.declaration.tool_name,
+        skill_key=prepared.skill_key if prepared else None,
+        skill_id=prepared.skill_id if prepared else None,
+    )
+    args_hash = read.parameters_hash if read else prepared.args_hash if prepared else None
+    attempt = completed.attempt or (attempt_identity(scope, args_hash) if args_hash else None)
+    return FailureSignal(
+        tool=scope, tool_call_id=completed.call_id,
+        business_status=completed.business_status, failure_layer=completed.failure_layer,
+        error_code=completed.error_code, exit_code=completed.exit_code,
+        message=completed.error_message,
+        retryable=completed.retryable, evidence_preview=completed.content[:1024],
+        agent_disposition=completed.agent_disposition,
+        scope=completed.scope,
+        security_disposition=completed.security_disposition,
+        stop_confirmed=completed.stop_confirmed,
+        attempt=attempt,
+        read_scope=read_scope,
+        source_call_id=completed.source_tool_call_id,
+        action_owner=completed.action_owner,
+        hint_known=completed.hint_known,
+        external_started=effectful and completed.handler_entered is not False,
+        retry_safety=prepared.retry_safety if prepared else "NON_RETRYABLE",
+        write_targets=prepared.write_targets if prepared else frozenset(),
+        write_operation_key=prepared.write_operation_key if prepared else None,
+        sent=completed.sent, outcome_known=completed.outcome_known,
+        review_progress=completed.review_progress,
+        artifact_refs=completed.artifact_refs,
+        required_count=completed.required_count,
+        all_required_registered=completed.all_required_registered,
+        registration_failures=completed.registration_failures,
+        delivery_fact=completed.delivery_fact,
     )
 
 
 def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> FailureState:
     state = FailureState()
     for call in fold.calls:
-        prepared, completed = call.prepared, call.completed
-        effectful = bool(prepared and is_effectful(prepared.effect, prepared.retry_safety))
-        if completed is None:
-            if prepared is not None and effectful and call.operation is None:
-                state = record_unverified_write(
-                    state,
-                    prepared.write_targets,
-                    prepared.write_operation_key,
-                    fallback_target=f"tool:{prepared.tool_name or call.declaration.tool_name}",
-                    source_call_id=call.declaration.call_id,
-                )
-            continue
-        if completed.error_code in SYNTHETIC_OR_NOT_EXECUTED_CODES:
-            continue
-        read = prepared.read_operation if prepared else None
-        read_scope = read.scope if read else completed.read_scope
-        scope = read_scope or failure_scope(
-            completed.tool_name or call.declaration.tool_name,
-            skill_key=prepared.skill_key if prepared else None,
-            skill_id=prepared.skill_id if prepared else None,
-        )
-        args_hash = read.parameters_hash if read else prepared.args_hash if prepared else None
-        attempt = completed.attempt or (attempt_identity(scope, args_hash) if args_hash else None)
-        state = update_failure_state(
-            state,
-            FailureSignal(
-                tool=scope, tool_call_id=completed.call_id,
-                business_status=completed.business_status, failure_layer=completed.failure_layer,
-                error_code=completed.error_code, exit_code=completed.exit_code,
-                message=completed.error_message,
-                retryable=completed.retryable, evidence_preview=completed.content[:1024],
-                agent_disposition=completed.agent_disposition,
-                scope=completed.scope,
-                security_disposition=completed.security_disposition,
-                stop_confirmed=completed.stop_confirmed,
-                attempt=attempt,
-                read_scope=read_scope,
-                source_call_id=completed.source_tool_call_id,
-                action_owner=completed.action_owner,
-                hint_known=completed.hint_known,
-                external_started=effectful and completed.handler_entered is not False,
-                write_targets=prepared.write_targets if prepared else frozenset(),
-                write_operation_key=prepared.write_operation_key if prepared else None,
-                sent=completed.sent, outcome_known=completed.outcome_known,
-                review_progress=completed.review_progress,
-                artifact_refs=completed.artifact_refs,
-                required_count=completed.required_count,
-                all_required_registered=completed.all_required_registered,
-                registration_failures=completed.registration_failures,
-                delivery_fact=completed.delivery_fact,
-            ),
-            max_identical_failures=max_identical_failures,
+        completed = call.completed
+        if completed is not None and completed.error_code not in SYNTHETIC_OR_NOT_EXECUTED_CODES:
+            state = update_failure_state(
+                state, _recovered_signal(call, completed), max_identical_failures=max_identical_failures,
+            )
+    for fact in fold.unresolved:
+        state = record_unverified_write(
+            state, fact.write_targets, fact.write_operation_key,
+            fallback_target=f"tool:{fact.tool_name or 'unknown'}", source_call_id=fact.call_id,
+            retry_safety=fact.retry_safety,
         )
     return state
 
@@ -368,15 +425,7 @@ def history_messages(fold: RecoveryFold, *, async_tools: Collection[str] = ()) -
     """Render a legal round: assistant declaration followed by one result per declared call."""
     messages: list[ModelMessage] = []
     for turn in fold.turns:
-        calls = tuple(
-            ModelToolCall(
-                call.declaration.call_id,
-                call.declaration.model_name or call.declaration.tool_name,
-                dict(call.declaration.arguments),
-            )
-            for call in turn.calls
-        )
-        messages.append(replace(turn.assistant, tool_calls=calls))
+        messages.append(turn.assistant)
         follow_ups: list[ModelMessage] = []
         for call in turn.calls:
             state, content = recover_call(call, async_tools=async_tools)

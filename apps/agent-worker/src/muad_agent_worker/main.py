@@ -52,6 +52,7 @@ from .infrastructure.db import dispose_engine, get_engine, get_session_factory
 from .infrastructure.http_clients import WorkerHttpPools, build_pool_client, build_worker_http_pools
 from .infrastructure.models.task import TaskExecution, TaskSchedule
 from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
+from .infrastructure.task_operation_client import DEFAULT_TIMEOUT_SEC as OPERATION_TIMEOUT_SEC
 from .infrastructure.wakeup_hint import (
     RedisWakeupNotifier,
     WakeupListener,
@@ -182,6 +183,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
         if supervisor is not None:
             await attempt("supervisor", supervisor.aclose)
+            await attempt("worker", app.state.worker_loop.aclose)
         await attempt("wakeup_notifier", wakeup_notifier.aclose)
         await attempt("wakeup_listener", wakeup_listener.aclose)
         await attempt("leader", leader.aclose)
@@ -252,7 +254,7 @@ def _start_background(
         session_factory,
         settings,
         cancel_hints=cancel_hints,
-        wakeup=wakeup_listener,
+        wakeup=wakeup_listener, notifier=app.state.wakeup_notifier,
         settings_client=settings_client,
         agentic=agentic,
         operations=agentic.operations,
@@ -274,6 +276,7 @@ def _start_background(
         settings_client=settings_client,
         leader=leader,
         owner=instance_id,
+        wakeup=wakeup_listener, notifier=app.state.wakeup_notifier,
         fallback_engine=fallback_engine,
     )
     app.state.scheduler_loop = scheduler
@@ -372,79 +375,40 @@ def _register_loops(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """登记独立循环；每个循环的停顿判据取它**自己的**节拍，不从别的循环借。"""
-    factor = settings.worker_loop_stale_factor
+    def add(name: str, body: LoopBody, interval: float, network: float = 0) -> None:
+        # Include normal sleep, one pool wait and the complete in-flight call budget.
+        budget = interval + settings.db_pool_timeout_sec + network
+        supervisor.add(name, body, stale_after_sec=max(interval * settings.worker_loop_stale_factor, budget))
 
-    def add(
-        name: str,
-        body: LoopBody,
-        interval_sec: float,
-        *,
-        stale_after_sec: float | None = None,
-    ) -> None:
-        supervisor.add(
-            name,
-            body,
-            stale_after_sec=stale_after_sec or interval_sec * factor,
-        )
-
-    # 一次真实投递可能跨 Gateway 有界等待 + Connector 往返 + HTTP 读写；循环在等结果，
-    # 不是停摆。判据必须覆盖单次网络调用的预算，否则监督器会把在飞尝试杀掉并留下
-    # PENDING 行（B-127 的恢复窗口因此被 lease 拖住）。
-    network_stale_sec = (
-        settings.egress_http_read_timeout_sec
-        + settings.delivery_stream_wait_sec
-        + settings.http_connect_timeout_sec
-        + 5.0
-    )
-
+    pool_connect = settings.http_connect_timeout_sec + settings.http_pool_timeout_sec
+    control = pool_connect + 2 * settings.control_http_read_timeout_sec
+    delivery_wait = control + pool_connect + 2 * settings.egress_http_read_timeout_sec
+    delivery_wait += settings.delivery_stream_wait_sec
     add("worker.claim", worker.run_forever, settings.worker_poll_interval_sec)
     add("worker.queue_depth", worker.run_queue_depth_forever, settings.worker_poll_interval_sec)
     add("worker.maintenance", worker.run_maintenance_forever, settings.run_reaper_interval_sec)
-    add("worker.async_sweep", worker.run_async_sweep_forever, settings.worker_poll_interval_sec)
-    add("worker.scheduler.fire", scheduler.run_fire_forever, settings.scheduler_poll_interval_sec)
-    add(
-        "worker.scheduler.deadline",
-        scheduler.run_sweep_forever,
-        settings.scheduler_poll_interval_sec,
-    )
-    add(
-        "worker.delivery",
-        delivery.run_forever,
-        settings.delivery_poll_interval_sec,
-        stale_after_sec=network_stale_sec,
-    )
-    add(
-        "worker.message_outbox",
-        message_outbox.run_forever,
-        settings.delivery_poll_interval_sec,
-        stale_after_sec=network_stale_sec,
-    )
-    add("worker.results", results.run_forever, settings.async_tool_dispatch_poll_sec)
-    add(
-        "worker.human_timeouts",
-        human_timeouts.run_forever,
-        settings.task_deadline_sweep_interval_sec,
-    )
-    add(
-        "worker.schedule_retention",
-        retention.run_forever,
-        settings.run_reaper_interval_sec,
-    )
+    # HTTPX scalar timeouts apply separately to pool, connect, write and read.
+    add("worker.async_sweep", worker.run_async_sweep_forever,
+        settings.worker_poll_interval_sec, 4 * OPERATION_TIMEOUT_SEC)
+    add("worker.scheduler.fire", scheduler.run_fire_forever,
+        settings.scheduler_poll_interval_sec, 2 * control)
+    add("worker.scheduler.deadline", scheduler.run_sweep_forever, settings.scheduler_poll_interval_sec)
+    add("worker.delivery", delivery.run_forever, settings.delivery_poll_interval_sec, delivery_wait)
+    add("worker.message_outbox", message_outbox.run_forever,
+        settings.delivery_poll_interval_sec, delivery_wait)
+    add("worker.results", results.run_forever,
+        settings.async_tool_dispatch_poll_sec, settings.async_tool_dispatch_timeout_sec)
+    add("worker.human_timeouts", human_timeouts.run_forever, settings.task_deadline_sweep_interval_sec)
+    add("worker.schedule_retention", retention.run_forever, settings.run_reaper_interval_sec)
     add(
         "worker.state_gauges",
         lambda: _task_state_gauges_loop(
-            session_factory,
-            settings.default_tenant_id,
-            interval_sec=settings.scheduler_poll_interval_sec,
+            session_factory, settings.default_tenant_id, interval_sec=settings.scheduler_poll_interval_sec,
         ),
         settings.scheduler_poll_interval_sec,
     )
     if workspace is not None:
-        add(
-            "worker.workspace.maintenance",
-            workspace.run_forever,
-            settings.run_reaper_interval_sec,
-        )
+        add("worker.workspace.maintenance", workspace.run_forever, settings.run_reaper_interval_sec)
 
 
 async def _task_state_gauges_loop(
@@ -480,6 +444,9 @@ async def _task_state_gauges(
                     ),
                 ).where(
                     TaskSchedule.tenant_id == tenant_id,
+                    TaskSchedule.status.in_(
+                        (ScheduleStatus.ACTIVE.value, ScheduleStatus.NEEDS_ATTENTION.value)
+                    ),
                     TaskSchedule.is_deleted.is_(False),
                 )
             )
@@ -495,6 +462,9 @@ async def _task_state_gauges(
                     ),
                 ).where(
                     TaskExecution.tenant_id == tenant_id,
+                    TaskExecution.status.in_(
+                        (TaskStatus.WAITING_HUMAN.value, TaskStatus.WAITING_EXTERNAL.value)
+                    ),
                     TaskExecution.is_deleted.is_(False),
                 )
             )
@@ -548,6 +518,11 @@ def _result_dispatcher(
     )
 
 
+def loop_readiness() -> bool:
+    supervisor: LoopSupervisor | None = getattr(app.state, "loop_supervisor", None)
+    return supervisor is None or supervisor.ready
+
+
 def artifact_storage_readiness() -> bool:
     """Worker 需要 NFS/Artifact 根目录可挂载；Skill 执行与缓存都依赖它。"""
     return NfsArtifactStore(SharedSettings().artifact_root).root.is_dir()
@@ -568,6 +543,7 @@ install_health_probes(
     {
         "database": database_readiness(get_engine),
         "artifact_storage": artifact_storage_readiness,
+        "worker_loops": loop_readiness,
     },
     detail=wakeup_detail,
 )

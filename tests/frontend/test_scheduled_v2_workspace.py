@@ -46,16 +46,16 @@ import { createInstance } from 'i18next';
 import { initReactI18next, I18nextProvider } from 'react-i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { WebchatWorkspaceTabs } from '__TABS__';
+import { ConversationPanelVisible, WebchatWorkspaceTabs } from '__TABS__';
 import { parseChatTabs, chatTabsVisible, chatLocationWith } from '__HELPERS__';
 import zh from '__ZH__';
 import en from '__EN__';
 
-const conversation = React.createElement(
-  'div',
-  { 'data-testid': 'conversation-child' },
-  'CONVERSATION'
-);
+const conversation = React.createElement(function Probe() {
+  const active = React.useContext(ConversationPanelVisible);
+  const props = { 'data-testid':'conversation-child', 'data-visible':String(active) };
+  return React.createElement('div', props, 'CONVERSATION');
+});
 const tasks = React.createElement('div', { 'data-testid': 'tasks-child' }, 'TASKS');
 
 async function i18nFor(locale) {
@@ -240,6 +240,7 @@ def test_conversation_panel_survives_task_tab(workspace: dict[str, Any]) -> None
     conversation_panel = _tag(conversation, "chat-tab-panel-conversation")
     assert "hidden" not in conversation_panel
     assert 'data-testid="conversation-child"' in conversation
+    assert 'data-visible="true"' in _tag(conversation, "conversation-child")
     assert 'data-testid="chat-tab-panel-tasks"' not in conversation
     assert 'aria-selected="true"' in _tag(conversation, "chat-tab-conversation")
     assert 'aria-selected="false"' in _tag(conversation, "chat-tab-tasks")
@@ -250,6 +251,7 @@ def test_conversation_panel_survives_task_tab(workspace: dict[str, Any]) -> None
         "任务 Tab 只应隐藏对话面板，不能移除它"
     )
     assert 'data-testid="conversation-child"' in tasks, "对话子树必须仍然渲染"
+    assert 'data-visible="false"' in _tag(tasks, "conversation-child")
     tasks_panel = _tag(tasks, "chat-tab-panel-tasks")
     assert "hidden" not in tasks_panel
     assert 'data-testid="tasks-child"' in tasks

@@ -164,7 +164,7 @@ async def _read(
         params={
             "checksum": checksum,
             "user_id": str(user_id or tenant.platform_user_id),
-            "agent_id": str(agent_id or tenant.agent_id),
+            "agent_ids": str(agent_id or tenant.agent_id),
         },
         headers={"X-Tenant-Id": tenant_id or tenant.tenant_id},
     )
@@ -1159,3 +1159,52 @@ async def test_metadata_commit_cancelled_after_commit_preserves_file_and_propaga
             )
     assert len(await _rows(task_tenant.tenant_id)) == 1
     assert len(_files(artifact_root)) == 1
+
+
+@pytest.mark.parametrize("change", ["agent_id", "user_id", "is_deleted", "artifact_type"])
+async def test_artifact_must_match_live_owner_before_conflict_or_file_access(
+    task_tenant: TenantContext, artifact_root: Path, client: AsyncClient, change: str
+) -> None:
+    execution_id = await _seed_execution(task_tenant)
+    body = _body(execution_id, filename="safe.md", data=b"safe")
+    await _write(client, task_tenant.tenant_id, body, b"safe")
+    (item,) = await _rows(task_tenant.tenant_id)
+    other = uuid.uuid4()
+    grants = f"{other},{task_tenant.agent_id}"
+    values = {"agent_id": other, "user_id": other, "is_deleted": True, "artifact_type": "TOOL_RESULT"}
+    async with get_session_factory()() as session:
+        await session.execute(
+            sa.update(Artifact).where(
+                Artifact.tenant_id == task_tenant.tenant_id, Artifact.id == item.id
+            ).values({change: values[change]})
+        )
+        await session.commit()
+
+    class DeniedStore(NfsArtifactStore):
+        def resolve(self, storage_key: str) -> Path:
+            pytest.fail("拒绝时不得访问产物对象")
+
+    app.dependency_overrides[get_artifact_store] = lambda: DeniedStore(artifact_root)
+    for version in ("1", "2"):
+        response = await client.get(
+            f"/internal/artifacts/{item.id}/versions/{version}",
+            params={"agent_ids": grants, "user_id": str(task_tenant.platform_user_id),
+                    "checksum": item.checksum},
+            headers={"X-Tenant-Id": task_tenant.tenant_id},
+        )
+        assert response.status_code == 404 and _code(response) == "TASK_ARTIFACT_NOT_FOUND"
+
+
+async def test_read_rejects_absent_repeated_or_invalid_scope(
+    task_tenant: TenantContext, client: AsyncClient
+) -> None:
+    agent = str(task_tenant.agent_id)
+    for values in ([], [agent, agent], [""], [f"{agent},invalid"]):
+        result = await client.get(
+            f"/internal/artifacts/{uuid.uuid4()}/versions/1",
+            params=[("user_id", str(task_tenant.platform_user_id)), ("checksum", _checksum(b"x")),
+                    *(("agent_ids", value) for value in values)],
+            headers={"X-Tenant-Id": task_tenant.tenant_id},
+        )
+        assert result.status_code in (400, 422)
+        assert _code(result) == "COMMON_VALIDATION_ERROR"

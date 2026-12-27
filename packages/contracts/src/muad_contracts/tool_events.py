@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 TOOL_EVENT_SCHEMA_VERSION = 2
 
 ArtifactRoleValue = str
+
+
+def confirmed_event_group(seqs: Sequence[int], size: int) -> bool:
+    """An atomic event group owns exactly one contiguous positive range."""
+    return len(seqs) == size > 0 and all(
+        type(seq) is int and seq > 0 and seq == seqs[0] + i for i, seq in enumerate(seqs)
+    )
 
 
 class _ToolEventModel(BaseModel):
@@ -94,12 +103,14 @@ class ToolEventOutcome(_ToolEventModel):
 
 class AssistantToolCallEvent(_ToolEventModel):
     id: str
+    provider_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     name: str
     registry_name: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class AssistantTurnEvent(_ToolEventModel):
+    call_attempt_id: UUID | None = None
     schema_version: int = TOOL_EVENT_SCHEMA_VERSION
     text: str = ""
     reasoning_content: str | None = None

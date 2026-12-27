@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import pytest
@@ -18,7 +17,6 @@ from muad_im_gateway.infrastructure.dedupe import (
     IN_FLIGHT_PREFIX,
     DedupeStoreError,
     InMemoryDedupeStore,
-    NullDedupeStore,
     RedisDedupeStore,
     build_dedupe_store,
     delivered_value,
@@ -197,49 +195,32 @@ async def test_redis_store_closes_client() -> None:
     assert client.closed is True
 
 
-async def test_build_dedupe_store_without_url_uses_null() -> None:
-    store = await build_dedupe_store(None)
-    assert isinstance(store, NullDedupeStore)
+async def test_build_dedupe_store_without_url_rejects_configuration() -> None:
+    with pytest.raises(ValueError, match="REDIS_URL"):
+        await build_dedupe_store(None)
 
 
-async def test_build_dedupe_store_ping_failure_uses_null(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_build_dedupe_store_ping_failure_is_recoverable(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _StubRedis()
     client.ping_error = redis.asyncio.RedisError("down")
-    monkeypatch.setattr(
-        redis.asyncio.Redis,
-        "from_url",
-        classmethod(lambda cls, url, **kwargs: client),
-    )
-    store = await build_dedupe_store("redis://example/0")
-    assert isinstance(store, NullDedupeStore)
-    assert client.closed is True
+    with monkeypatch.context() as patch:
+        patch.setattr(redis.asyncio.Redis, "from_url", classmethod(lambda cls, url, **kwargs: client))
+        store = await build_dedupe_store("redis://example/0")
+    assert isinstance(store, RedisDedupeStore)
+    assert not client.closed and not await store.ping()
+    client.ping_error = None
+    assert await store.ping()
+    assert await store.reserve("k", 60)
+    await store.aclose()
+    assert client.closed
 
 
 async def test_build_dedupe_store_ping_success_uses_redis(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _StubRedis()
-    monkeypatch.setattr(
-        redis.asyncio.Redis,
-        "from_url",
-        classmethod(lambda cls, url, **kwargs: client),
-    )
-    store = await build_dedupe_store("redis://example/0")
+    with monkeypatch.context() as patch:
+        patch.setattr(redis.asyncio.Redis, "from_url", classmethod(lambda cls, url, **kwargs: client))
+        store = await build_dedupe_store("redis://example/0")
     assert isinstance(store, RedisDedupeStore)
-
-
-async def test_null_store_is_fail_open_and_still_hands_out_owners(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Redis 不可用时**照常放行**（丢消息比重复消息更严重），且返回的所有者各自独立。"""
-    store = NullDedupeStore()
-    with caplog.at_level(logging.WARNING):
-        first = await store.reserve("k", 60)
-        second = await store.reserve("k", 60)
-    assert first is not None and second is not None and first != second
-    assert await store.get_value("k") is None
-    assert await store.mark("k", first, DEDUPE_VALUE, 60) is True
-    assert await store.release("k", first) is True
-    assert await store.renew("k", first, 60) is True
-    assert sum("dedupe_disabled_reserve" in record.message for record in caplog.records) == 2
 
 
 async def test_delivered_value_round_trips_the_first_result() -> None:
@@ -254,7 +235,7 @@ async def test_parse_delivered_rejects_placeholders_and_empty() -> None:
     assert parse_delivered(None) is None
     assert parse_delivered(in_flight_value("abc")) is None
     assert parse_delivered(DEDUPE_VALUE) is None
-    assert parse_delivered(f"{DELIVERED_PREFIX}not-json") == {}  # 标记在 = 已送达
+    assert parse_delivered(f"{DELIVERED_PREFIX}not-json") is None
 
 
 async def test_prefixes_are_distinct() -> None:

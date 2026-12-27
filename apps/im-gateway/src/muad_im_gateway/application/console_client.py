@@ -204,7 +204,7 @@ class ConsoleClient:
         include_secret: bool = True,
     ) -> BotSnapshotResponse:
         params = {"page": str(page), "page_size": str(page_size)}
-        if channels:
+        if channels is not None:
             params["channels"] = ",".join(sorted(channels))
         if not include_secret:
             params["include_secret"] = "false"

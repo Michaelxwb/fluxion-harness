@@ -24,10 +24,7 @@ class ModelRound:
 class ModelCallTrace:
     """一次 runner 执行内的模型审计关联与回复生成代号账本。
 
-    **审计关联**：一个模型回合可能因为资源池的轮换竞争发生**多次尝试**（预占 → 解析 Key →
-    发上游）：`begin()` 铸出回合 id，`begin_attempt()` 为每次尝试认领一个审计行 id——第一次尝试
-    复用回合 id（`model.started` 与最终审计行仍指向同一次尝试），后续尝试各铸新 id，保证审计行
-    主键不冲突且逐 attempt 可追溯。
+    审计主键直接取自 Core 的物理尝试，轮换后由下一次开始事件切换。
 
     **回复生成代号**（TASK-062 / design §3.6）：模型调用在已产生部分正文后失败时，重试不得把
     另一 attempt 的正文拼到旧正文上——失败尝试把事实记入账本（`note_failure_after_output`），
@@ -42,13 +39,12 @@ class ModelCallTrace:
     def __init__(self, *, audit_enabled: bool = True) -> None:
         self._audit_enabled = audit_enabled
         self.audit_id: uuid.UUID | None = None
-        self._attempt_claimed = False
         self._generation = FIRST_REPLY_GENERATION
         self._round_open = False
         self._round_emitted = False
         self._round_failed_after_output = False
 
-    def begin(self) -> ModelRound:
+    def begin(self, attempt_id: uuid.UUID) -> ModelRound:
         """开启一个模型回合；上一回合"已产生正文后失败"时在此显式分代。"""
         supersedes = self._round_failed_after_output
         if supersedes:
@@ -56,18 +52,10 @@ class ModelCallTrace:
         self._round_failed_after_output = False
         self._round_emitted = False
         self._round_open = True
-        self.audit_id = uuid.uuid4()
-        self._attempt_claimed = False
+        self.audit_id = attempt_id
         return ModelRound(
             generation=self._generation, supersedes=supersedes, event_fields=self.event_fields()
         )
-
-    def begin_attempt(self) -> uuid.UUID:
-        """一次资源池尝试（预占 → 解析 → 发上游）的审计行身份。"""
-        if self.audit_id is None or self._attempt_claimed:
-            self.audit_id = uuid.uuid4()
-        self._attempt_claimed = True
-        return self.audit_id
 
     def event_fields(self) -> dict[str, str]:
         if not self._audit_enabled or self.audit_id is None:

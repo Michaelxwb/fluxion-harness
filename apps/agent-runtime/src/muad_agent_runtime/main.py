@@ -92,7 +92,7 @@ from .infrastructure.console_client import (
 from .infrastructure.db import dispose_engine, get_engine, get_session_factory
 from .infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from .infrastructure.http_clients import RuntimeHttpPools, build_runtime_http_pools
-from .infrastructure.notification_publisher import close_notification_publisher
+from .infrastructure.notification_publisher import close_notification_publisher, start_notification_publisher
 from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
 from .infrastructure.runtime_snapshot_store import cleanup_unreferenced_snapshots
 from .metrics import (
@@ -920,7 +920,6 @@ async def _close_resources(app: FastAPI, outbound: _Outbound) -> None:
             )
             errors.append(exc)
 
-    await attempt("notifications", close_notification_publisher)
     configure_runtime_wakeup(None)
     if outbound.leader is not None:
         await attempt("leader", outbound.leader.aclose)
@@ -930,6 +929,7 @@ async def _close_resources(app: FastAPI, outbound: _Outbound) -> None:
     await attempt("learning_supervisor", app.state.learning_supervisor.close)
     await attempt("delivery_pump", app.state.delivery_pump.close)
     await attempt("execution_supervisor", app.state.execution_supervisor.close)
+    await attempt("notifications", close_notification_publisher)
     await attempt("local_skill_supervisor", close_local_skill_supervisor)
     await attempt("run_tick_coordinator", rebuild_run_tick_coordinator)
     set_control_dispatcher(None)
@@ -959,6 +959,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         migrations_dir=settings.migrations_dir,
     )
     outbound = await _build_outbound(app, settings)
+    start_notification_publisher()
     tasks = _start_loops(app, settings, outbound)
     try:
         yield

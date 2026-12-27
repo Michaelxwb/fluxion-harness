@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Never
 
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
-from muad_agent_worker.infrastructure.db import get_session_factory
+from muad_agent_worker.application.agentic.scheduled_turn import _schedule_state
+from muad_agent_worker.infrastructure.db import get_engine, get_session_factory
 from muad_agent_worker.infrastructure.models.task import (
     ScheduleFire,
     TaskExecution,
@@ -21,6 +22,8 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from muad_agent_worker.main import app
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import internal_service_headers
@@ -627,3 +630,517 @@ async def test_delivery_evidence(raw: str | None, expected: str) -> None:
     silent = [{"delivery_intent": "PUSH", "result_status": "no_change"}]
     assert delivery_summary(silent, has_outputs=False).status == "SUPPRESSED"
     assert delivery_summary(silent, has_outputs=True).status == "UNKNOWN"
+
+
+def _gateway_headers(tenant: TenantContext) -> dict[str, str]:
+    return headers(tenant, extra={"X-Caller-Service": "muad-im-gateway"})
+
+
+async def _batch_schedules(
+    session: AsyncSession, tenant: str, agents: tuple[uuid.UUID, ...], size: int
+) -> list[uuid.UUID]:
+    """批量建真实修订；相同更新时间跨页，参考顺序独立在 Python 计算。"""
+    if not size:
+        return []
+    schedules = [
+        TaskSchedule(
+            id=uuid.uuid4(), tenant_id=tenant, owner_user_id=OWNER, created_by=OWNER,
+            agent_id=agents[i % len(agents)], name=f"计划 {i}", status="ACTIVE",
+            update_time=NOW + timedelta(seconds=i % 4),
+        )
+        for i in range(size)
+    ]
+    session.add_all(schedules)
+    await session.flush()
+    revisions = [
+        TaskScheduleRevision(
+            id=uuid.uuid4(), tenant_id=tenant, schedule_id=row.id, created_by=OWNER,
+            revision_no=1, mode="REMINDER", instruction_raw="提醒", normalized_goal="提醒",
+            recurrence_kind="ONCE", run_at=NOW, timezone="UTC",
+            payload_json={"kind": "REMINDER", "text": "提醒"},
+        )
+        for row in schedules
+    ]
+    session.add_all(revisions)
+    await session.flush()
+    for schedule, revision in zip(schedules, revisions, strict=True):
+        schedule.current_revision_id = revision.id
+    await session.flush()
+    schedules.sort(key=lambda row: (-row.update_time.timestamp(), row.id))
+    return [row.id for row in schedules]
+
+
+@pytest.mark.parametrize("size", [0, 5, 15, 50, 100, 101, 1000])
+@pytest.mark.parametrize("grants", [1, 8])
+async def test_authorized_schedule_pages_match_complete_order(
+    tenant: TenantContext, client: AsyncClient, grants: int, size: int
+) -> None:
+    agents = tuple(uuid.uuid4() for _ in range(grants))
+    async with tenant.session_factory.begin() as session:
+        expected = await _batch_schedules(session, tenant.tenant_id, agents, size)
+    actual: list[uuid.UUID] = []
+    for page in range(1, (size + 14) // 15 + 2):
+        response = await client.get(
+            "/internal/schedules",
+            headers=_gateway_headers(tenant),
+            params={"agent_ids": ",".join(map(str, agents)), "page": page, "page_size": 15},
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert (data["total"], data["page"], data["page_size"]) == (size, page, 15)
+        ids = [uuid.UUID(item["schedule_id"]) for item in data["items"]]
+        assert ids == expected[(page - 1) * 15 : page * 15]
+        actual.extend(ids)
+    assert actual == expected
+
+
+async def test_schedule_filters_are_intersected_before_count_and_page(
+    tenant: TenantContext, client: AsyncClient
+) -> None:
+    second = uuid.uuid4()
+    first_id, _ = await seed_schedule(tenant)
+    second_id, _ = await seed_schedule(tenant, agent=second)
+    await seed_schedule(tenant, status="PAUSED")
+    await seed_schedule(tenant, mode="REMINDER")
+    await seed_schedule(tenant, owner=uuid.uuid4())
+    denied, _ = await seed_schedule(tenant, agent=uuid.uuid4())
+    params = {
+        "agent_ids": f"{AGENT},{second}", "actor_user_id": str(uuid.uuid4()),
+        "mode": "AGENTIC", "status": "ACTIVE",
+    }
+    auth = _gateway_headers(tenant)
+    listing = await client.get("/internal/schedules", headers=auth, params=params)
+    data = listing.json()["data"]
+    assert data["total"] == 2
+    assert [row["schedule_id"] for row in data["items"]] == [str(second_id), str(first_id)]
+    denied_detail = await client.get(f"/internal/schedules/{denied}", headers=auth, params=params)
+    assert denied_detail.status_code == 404
+    none = await client.get(
+        "/internal/schedules", headers=auth, params={**params, "agent_id": str(uuid.uuid4())}
+    )
+    assert none.json()["data"]["total"] == 0
+    # 原工具仍受 actor 约束，管理端保留租户内全部 owner。
+    tools = await client.get("/internal/schedules", headers=headers(tenant))
+    admin = await client.get("/internal/schedules", headers=internal_service_headers(tenant.tenant_id))
+    assert tools.json()["data"]["total"] == 5 and admin.json()["data"]["total"] == 6
+
+
+async def test_gateway_schedule_reads_require_valid_actor_and_grants(
+    tenant: TenantContext, client: AsyncClient
+) -> None:
+    schedule_id, _ = await seed_schedule(tenant)
+    auth = _gateway_headers(tenant)
+    no_actor = {k: v for k, v in auth.items() if k != "X-Actor-User-Id"}
+    for path in (
+        "/internal/schedules", f"/internal/schedules/{schedule_id}",
+        f"/internal/schedules/{schedule_id}/fires",
+        "/internal/task-center/pending", "/internal/task-center/badges",
+    ):
+        for bad in (None, "", "invalid", " ", f"{AGENT},", f"{AGENT},invalid"):
+            params = {"agent_ids": bad} if bad is not None else {}
+            response = await client.get(path, headers=auth, params=params)
+            assert response.status_code in (403, 422)
+        response = await client.get(
+            path, headers=no_actor, params={"agent_ids": str(AGENT), "actor_user_id": str(OWNER)}
+        )
+        assert response.status_code == 403
+        response = await client.get(
+            path, headers=auth, params=[("agent_ids", str(AGENT)), ("agent_ids", str(uuid.uuid4()))]
+        )
+        assert response.status_code == 422
+
+
+async def _assert_history_denied(
+    client: AsyncClient, path: str, auth: dict[str, str], grants: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = get_engine().sync_engine
+    statements: list[str] = []
+
+    def record(_: sa.Connection, _cursor: object, sql: str, *_args: object) -> None:
+        if sql.startswith(("SELECT", "WITH")):
+            statements.append(sql)
+
+    class NoSettings:
+        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Never:
+            pytest.fail("不可见计划不得查询保留设置")
+
+    monkeypatch.setattr(app.state, "platform_settings_client", NoSettings(), raising=False)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        response = await client.get(path, headers=auth, params={"agent_ids": grants})
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert response.status_code == 404 and response.json()["code"] == "SCHEDULE_NOT_FOUND"
+    assert len(statements) == 1
+    assert "task.schedule_fire" not in statements[0] and "payload_json" not in statements[0]
+
+
+@pytest.mark.parametrize("reason", ["owner", "tenant", "revoked", "missing"])
+async def test_history_denied_before_settings_or_fire_reads(
+    tenant: TenantContext, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    schedule, _ = await seed_schedule(tenant)
+    auth, grants = _gateway_headers(tenant), str(AGENT)
+    if reason == "owner":
+        auth["X-Actor-User-Id"] = str(uuid.uuid4())
+    if reason == "tenant":
+        auth["X-Tenant-Id"] = f"{tenant.tenant_id}-other"
+    if reason == "revoked":
+        grants = f"{uuid.uuid4()},{uuid.uuid4()}"
+    if reason == "missing":
+        schedule = uuid.uuid4()
+    await _assert_history_denied(
+        client, f"/internal/schedules/{schedule}/fires", auth, grants, monkeypatch
+    )
+
+
+@pytest.mark.parametrize("broken", ["missing", "mismatch", "foreign", "deleted", "deleted_schedule"])
+async def test_invalid_revision_excluded_before_pagination_and_detail(
+    tenant: TenantContext, client: AsyncClient, broken: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid, other_revision = await seed_schedule(tenant, mode="REMINDER")
+    invalid, revision = await seed_schedule(tenant)
+    schedule_update = sa.update(TaskSchedule).where(TaskSchedule.id == invalid)
+    revision_update = sa.update(TaskScheduleRevision).where(TaskScheduleRevision.id == revision)
+    change = {
+        "missing": schedule_update.values(current_revision_id=None),
+        "mismatch": schedule_update.values(current_revision_id=other_revision),
+        "foreign": revision_update.values(tenant_id=f"{tenant.tenant_id}-other"),
+        "deleted": revision_update.values(is_deleted=True),
+        "deleted_schedule": schedule_update.values(is_deleted=True),
+    }
+    auth = _gateway_headers(tenant)
+    params = {"agent_ids": str(AGENT), "page_size": "1"}
+    async with tenant.session_factory.begin() as session:
+        await session.execute(change[broken])
+    try:
+        listing = await client.get("/internal/schedules", headers=auth, params=params)
+        detail = await client.get(f"/internal/schedules/{invalid}", headers=auth, params=params)
+        assert detail.status_code == 404
+        assert {"instruction", "payload", "context"}.isdisjoint(detail.json().get("data") or {})
+        data = listing.json()["data"]
+        assert data["total"] == 1 and data["items"][0]["schedule_id"] == str(valid)
+        await _assert_history_denied(
+            client, f"/internal/schedules/{invalid}/fires", auth, str(AGENT), monkeypatch
+        )
+    finally:
+        if broken == "foreign":
+            async with tenant.session_factory.begin() as session:
+                await session.execute(
+                    sa.update(TaskScheduleRevision).where(TaskScheduleRevision.id == revision)
+                    .values(tenant_id=tenant.tenant_id)
+                )
+
+
+async def test_frozen_turn_keeps_original_revision_when_current_pointer_changes(
+    tenant: TenantContext,
+) -> None:
+    schedule, revision = await seed_schedule(tenant)
+    execution_id = await seed_execution(tenant, schedule, revision)
+    async with tenant.session_factory.begin() as session:
+        await session.execute(
+            sa.update(TaskSchedule).where(TaskSchedule.id == schedule).values(current_revision_id=None)
+        )
+        execution = await session.get(TaskExecution, execution_id)
+        assert execution is not None
+    facts = await _schedule_state(tenant.session_factory, execution)
+    assert facts[-1] == "Asia/Shanghai"
+
+
+@pytest.mark.parametrize("change", ["create", "delete", "pause"])
+async def test_single_snapshot_despite_concurrent_commit(
+    tenant: TenantContext, client: AsyncClient, change: str
+) -> None:
+    original, _ = await seed_schedule(tenant)
+    auth = _gateway_headers(tenant)
+    query = {"agent_ids": str(AGENT), "status": "ACTIVE", "page_size": "15"}
+    engine = get_engine().sync_engine
+    async with tenant.session_factory() as writer:
+        if change == "create":
+            await _batch_schedules(writer, tenant.tenant_id, (AGENT,), 1)
+        else:
+            update = sa.update(TaskSchedule).where(TaskSchedule.id == original)
+            await writer.execute(
+                update.values(is_deleted=True) if change == "delete" else update.values(status="PAUSED")
+            )
+        writing = (await writer.connection()).sync_connection
+        committed = False
+
+        def commit_after_first_read(conn: sa.Connection, _: object, sql: str, *_args: object) -> None:
+            nonlocal committed
+            if committed or "FROM task.task_schedule " not in sql or not sql.startswith(("SELECT", "WITH")):
+                return
+            assert conn is not writing
+            committed = True
+            writer.sync_session.commit()
+
+        sa.event.listen(engine, "after_cursor_execute", commit_after_first_read)
+        try:
+            result = await client.get("/internal/schedules", headers=auth, params=query)
+        finally:
+            sa.event.remove(engine, "after_cursor_execute", commit_after_first_read)
+        assert committed
+    data = result.json()["data"]
+    assert data["total"] == 1 and [x["schedule_id"] for x in data["items"]] == [str(original)]
+    later = await client.get("/internal/schedules", headers=auth, params={**query, "page": "2"})
+    assert later.json()["data"]["items"] == []
+    assert later.json()["data"]["total"] == (2 if change == "create" else 0)
+
+
+async def test_identical_query_shape_rebinds_identity_and_current_grants(
+    tenant: TenantContext, client: AsyncClient,
+) -> None:
+    other_actor, other_agent = uuid.uuid4(), uuid.uuid4()
+    mine, _ = await seed_schedule(tenant)
+    theirs, _ = await seed_schedule(tenant, owner=other_actor, agent=other_agent)
+
+    async def visible(actor: uuid.UUID, agent: uuid.UUID, tenant_id: str) -> list[str]:
+        auth = {
+            **_gateway_headers(tenant), "X-Actor-User-Id": str(actor), "X-Tenant-Id": tenant_id
+        }
+        result = await client.get(
+            "/internal/schedules", headers=auth,
+            params={"agent_ids": str(agent), "status": "ACTIVE", "mode": "AGENTIC"},
+        )
+        assert result.status_code == 200, result.text
+        data = result.json()["data"]
+        assert data["total"] == len(data["items"])
+        return [row["schedule_id"] for row in data["items"]]
+
+    assert await visible(OWNER, AGENT, tenant.tenant_id) == [str(mine)]
+    assert await visible(OWNER, other_agent, tenant.tenant_id) == []
+    assert await visible(other_actor, other_agent, tenant.tenant_id) == [str(theirs)]
+    assert await visible(other_actor, other_agent, f"{tenant.tenant_id}-other") == []
+
+
+PENDING = "/internal/task-center/pending"
+BADGES = "/internal/task-center/badges"
+
+
+async def _open_questions(tenant: TenantContext, count: int) -> tuple[uuid.UUID, list[uuid.UUID]]:
+    schedule, revision = await seed_schedule(tenant, status="NEEDS_ATTENTION")
+    questions = []
+    for _ in range(count):
+        execution = await seed_execution(tenant, schedule, revision, status="WAITING_HUMAN")
+        questions.append(await seed_interaction(tenant, execution))
+    questions.sort()
+    # Deadline precedes the UUID tie-breaker.
+    if count > 1:
+        async with tenant.session_factory.begin() as db:
+            await db.execute(
+                sa.update(TaskHumanInteraction).where(TaskHumanInteraction.id == questions[-1])
+                .values(deadline_at=NOW)
+            )
+        questions.insert(0, questions.pop())
+    return schedule, questions
+
+
+async def test_pending_pages_preserve_group_order_and_scope(
+    tenant: TenantContext, client: AsyncClient,
+) -> None:
+    schedule, questions = await _open_questions(tenant, 3)
+    second, revoked = uuid.uuid4(), uuid.uuid4()
+    another, _ = await seed_schedule(tenant, status="NEEDS_ATTENTION", agent=second)
+    await seed_schedule(tenant, status="NEEDS_ATTENTION", agent=revoked)
+    await seed_schedule(tenant, status="NEEDS_ATTENTION", owner=uuid.uuid4())
+    auth = _gateway_headers(tenant)
+    params = {"agent_ids": f"{AGENT},{second}", "page_size": "2"}
+    ids = [str(i) for i in [*questions, *sorted([schedule, another])]]
+    for page in (1, 2, 3, 4):
+        response = await client.get(PENDING, headers=auth, params={**params, "page": str(page)})
+        data = response.json()["data"]
+        assert data["total"] == len(ids)
+        items = data["items"]
+        assert [x.get("interaction_id", x["schedule_id"]) for x in items] == ids[2 * page - 2:2 * page]
+        assert all("actor_user_id" not in x for x in items)
+        for item in items:
+            if item["kind"] == "HUMAN":
+                assert item["input_schema"] == {"type": "object"}
+            else:
+                assert item["reason"] == "ATTENTION_REQUIRED"
+    for agent, human, attention in ((None, 3, 2), (second, 0, 1), (revoked, 0, 0)):
+        scope = {**params, "agent_id": str(agent)} if agent else params
+        badges = await client.get(BADGES, headers=auth, params=scope)
+        assert badges.json()["data"] == {"pending_human": human, "needs_attention": attention}
+        response = await client.get(PENDING, headers=auth, params=scope)
+        assert response.json()["data"]["total"] == human + attention
+    foreign = {**auth, "X-Tenant-Id": f"{tenant.tenant_id}-other"}
+    assert (await client.get(PENDING, headers=foreign, params=params)).json()["data"]["total"] == 0
+    assert (await client.get(BADGES, headers=foreign, params=params)).json()["data"] == {
+        "pending_human": 0, "needs_attention": 0,
+    }
+
+
+@pytest.mark.parametrize("kind", ["HUMAN", "NEEDS_ATTENTION", "badges"])
+async def test_single_pending_kind_avoids_other_source_and_badges_only_count(
+    tenant: TenantContext, client: AsyncClient, kind: str
+) -> None:
+    await _open_questions(tenant, 3)
+    statements: list[str] = []
+
+    def record(_conn: sa.Connection, _cursor: object, sql: str, *_args: object) -> None:
+        if sql.startswith(("SELECT", "WITH")) and "task.task_" in sql:
+            statements.append(sql.lower())
+
+    engine = get_engine().sync_engine
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        params = {"agent_ids": str(AGENT), "page_size": "1"}
+        if kind != "badges":
+            params["kind"] = kind
+        path = BADGES if kind == "badges" else PENDING
+        result = await client.get(path, headers=_gateway_headers(tenant), params=params)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    data = result.json()["data"]
+    assert len(statements) == 1
+    sql = statements[0]
+    assert "response_json" not in sql and "execution_snapshot_json" not in sql
+    if kind == "badges":
+        assert data == {"pending_human": 3, "needs_attention": 1}
+        assert "count(" in sql and "question" not in sql and "attention_reason" not in sql
+    else:
+        assert data["total"] == (3 if kind == "HUMAN" else 1)
+        assert [i["kind"] for i in data["items"]] == [kind]
+        assert "limit" in sql and "count(" in sql
+        if kind == "HUMAN":
+            assert "attention_reason" not in sql
+        else:
+            assert "task_human_interaction" not in sql and "task_execution" not in sql
+
+
+@pytest.mark.parametrize("change", ["RESOLVED", "CANCELLED", "ACTIVE"])
+async def test_pending_snapshot_survives_commit_between_original_reads(
+    tenant: TenantContext, client: AsyncClient, change: str
+) -> None:
+    schedule, questions = await _open_questions(tenant, 1)
+    params = {"agent_ids": str(AGENT), "page_size": "1", "page": "2"}
+    auth = _gateway_headers(tenant)
+    engine = get_engine().sync_engine
+    async with tenant.session_factory() as writer:
+        if change == "ACTIVE":
+            await writer.execute(sa.update(TaskSchedule).where(TaskSchedule.id == schedule)
+                                 .values(status=change))
+        else:
+            await writer.execute(sa.update(TaskHumanInteraction)
+                                 .where(TaskHumanInteraction.id == questions[0]).values(status=change))
+        writing = (await writer.connection()).sync_connection
+        statements: list[str] = []
+
+        def commit_after_read(conn: sa.Connection, _: object, sql: str, *_args: object) -> None:
+            if not sql.startswith(("SELECT", "WITH")) or "task.task_" not in sql:
+                return
+            statements.append(sql)
+            if len(statements) == 1:
+                assert conn is not writing
+                writer.sync_session.commit()
+
+        sa.event.listen(engine, "after_cursor_execute", commit_after_read)
+        try:
+            response = await client.get(PENDING, headers=auth, params=params)
+        finally:
+            sa.event.remove(engine, "after_cursor_execute", commit_after_read)
+        assert len(statements) == 1
+    data = response.json()["data"]
+    assert data["total"] == 2 and [x["kind"] for x in data["items"]] == ["NEEDS_ATTENTION"]
+    later = (await client.get(PENDING, headers=auth, params=params)).json()["data"]
+    assert later["items"] == [] and later["total"] == 1
+    badge = await client.get(BADGES, headers=auth, params=params)
+    assert badge.json()["data"] == {
+        "pending_human": int(change == "ACTIVE"), "needs_attention": int(change != "ACTIVE")
+    }
+
+
+async def test_pending_keeps_revision_missing_alert_and_original_open_question(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    # Scheduler quarantines a missing current revision as NEEDS_ATTENTION. Neither
+    # this alert nor the existing execution depends on the current payload.
+    schedule, questions = await _open_questions(tenant, 1)
+    async with tenant.session_factory.begin() as db:
+        await db.execute(
+            sa.update(TaskSchedule).where(TaskSchedule.id == schedule)
+            .values(current_revision_id=None, attention_reason="REVISION_MISSING")
+        )
+    auth = _gateway_headers(tenant)
+    params = {"agent_ids": str(AGENT)}
+    plans = await client.get("/internal/schedules", headers=auth, params=params)
+    assert plans.json()["data"]["total"] == 0
+    response = await client.get(PENDING, headers=auth, params=params)
+    human, attention = response.json()["data"]["items"]
+    assert human["interaction_id"] == str(questions[0]) and attention["reason"] == "REVISION_MISSING"
+    badge = await client.get(BADGES, headers=auth, params=params)
+    assert badge.json()["data"] == {"pending_human": 1, "needs_attention": 1}
+
+
+@pytest.mark.parametrize("change", ["deleted", "agent", "owner", "schedule", "closed"])
+async def test_human_pending_requires_same_visible_execution_and_schedule(
+    client: AsyncClient, tenant: TenantContext, change: str
+) -> None:
+    schedule, revision = await seed_schedule(tenant)
+    execution = await seed_execution(tenant, schedule, revision, status="WAITING_HUMAN")
+    question = await seed_interaction(tenant, execution)
+    update = sa.update(TaskExecution).where(TaskExecution.id == execution)
+    async with tenant.session_factory.begin() as db:
+        await db.execute({
+            "deleted": update.values(is_deleted=True),
+            "agent": update.values(agent_id=uuid.uuid4()),
+            "owner": update.values(actor_user_id=uuid.uuid4()),
+            "schedule": sa.update(TaskSchedule).where(TaskSchedule.id == schedule).values(is_deleted=True),
+            "closed": sa.update(TaskHumanInteraction).where(TaskHumanInteraction.id == question)
+            .values(status="CANCELLED"),
+        }[change])
+    auth = _gateway_headers(tenant)
+    params = {"agent_ids": str(AGENT)}
+    response = await client.get(PENDING, headers=auth, params=params)
+    assert response.json()["data"]["items"] == [] and response.json()["data"]["total"] == 0
+    badge = await client.get(BADGES, headers=auth, params=params)
+    assert badge.json()["data"] == {"pending_human": 0, "needs_attention": 0}
+
+
+@pytest.mark.parametrize(("size", "page"), [(0, 1), (3, 1), (3, 2), (2, 2)])
+async def test_history_count_page_and_oldest_share_one_snapshot(
+    tenant: TenantContext, client: AsyncClient, size: int, page: int
+) -> None:
+    schedule, revision = await seed_schedule(tenant)
+    expected = [
+        str(await seed_fire(tenant, schedule, revision, at=NOW - timedelta(hours=i)))
+        for i in range(size)
+    ]
+    path = f"/internal/schedules/{schedule}/fires"
+    params = {"agent_ids": f"{uuid.uuid4()},{AGENT}", "page": str(page), "page_size": "2"}
+    auth = _gateway_headers(tenant)
+    engine = get_engine().sync_engine
+    async with tenant.session_factory() as writer:
+        writer.add(ScheduleFire(
+            tenant_id=tenant.tenant_id, schedule_id=schedule, schedule_revision_id=revision,
+            scheduled_at=NOW - timedelta(days=1), status="SKIPPED", skip_reason="MISFIRE",
+        ))
+        await writer.flush()
+        writing = (await writer.connection()).sync_connection
+        reads = 0
+
+        def commit_after_read(conn: sa.Connection, _: object, sql: str, *_args: object) -> None:
+            nonlocal reads
+            if "task.schedule_fire" in sql and sql.startswith(("SELECT", "WITH")):
+                reads += 1
+                if reads == 1:
+                    assert conn is not writing
+                    writer.sync_session.commit()
+
+        sa.event.listen(engine, "after_cursor_execute", commit_after_read)
+        try:
+            response = await client.get(path, headers=auth, params=params)
+        finally:
+            sa.event.remove(engine, "after_cursor_execute", commit_after_read)
+        assert reads == 1
+    data = response.json()["data"]
+    assert data["total"] == size
+    assert [item["fire_id"] for item in data["items"]] == expected[2 * page - 2 : 2 * page]
+    oldest = data["retention"]["oldest_retained_at"]
+    assert (datetime.fromisoformat(oldest) if oldest else None) == (
+        NOW - timedelta(hours=size - 1) if size else None
+    )
+    later = (await client.get(path, headers=auth, params=params)).json()["data"]
+    assert later["total"] == size + 1
+    assert datetime.fromisoformat(later["retention"]["oldest_retained_at"]) == NOW - timedelta(days=1)

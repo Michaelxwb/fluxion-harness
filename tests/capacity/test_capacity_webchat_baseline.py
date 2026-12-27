@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import UTC, datetime
+
 import pytest
 
+from scripts.probe_runtime_pg import PgCounters, PgEdge, PgSampleError, PgWindow, StatementTotals
 from tests.capacity.metrics import (
     LatencySummary,
     MetricsError,
-    PostgresRate,
     PostgresSnapshot,
     postgres_rate,
 )
@@ -116,84 +119,215 @@ def test_slo_refuses_missing_latency_samples_instead_of_treating_them_as_zero() 
     assert {"admission_p95_ms", "first_delta_p95_ms"} <= failed
 
 
+def _edge() -> PgEdge:
+    return PgEdge(
+        target_oid=42, server_started_us=100, stats_reset_us=None,
+        flush_started_at=8.0, flushed_at=9.5, observed_at=10.0,
+        counters=PgCounters(
+            xact_commit=1000, xact_rollback=1, blks_hit=100, blks_read=50, temp_bytes=10,
+            tup_returned=0, tup_fetched=0, tup_inserted=0, tup_updated=0, tup_deleted=0,
+            deadlocks=0, wal_instance_bytes=4096,
+        ),
+        statements=StatementTotals(10, 4.0, 100, 0),
+    )
+
+
+def _closing_edge(before: PgEdge) -> PgEdge:
+    return replace(
+        before,
+        flush_started_at=10.5, flushed_at=11.7, observed_at=12.0,
+        counters=replace(
+            before.counters, xact_commit=1400, blks_hit=150, blks_read=51, wal_instance_bytes=13096,
+        ),
+        statements=StatementTotals(11, 6.0, 100, 0),
+    )
+
+
+def _snapshot() -> PostgresSnapshot:
+    return PostgresSnapshot(
+        edge=_edge(), observed_at=8.0, server_time=datetime(2026, 1, 1, tzinfo=UTC),
+        connections_total=40, connections_active=4, locks_granted=10, locks_waiting=0,
+        database_bytes=1024, runs_by_status={}, waiting_runs=0, running_runs=0,
+        event_rows=200, event_bytes=4096, connections_idle=30,
+        connections_idle_in_transaction=2, connections_waiting=0,
+    )
+
+
+@pytest.mark.unit
 def test_postgres_rate_uses_real_elapsed_time_and_never_divides_by_zero() -> None:
-    """commits/s 与 WAL/s 从两次真实采样差值 + 真实 elapsed 计算；零窗口显式失败。"""
-    before = PostgresSnapshot(
-        observed_at=10.0,
-        connections_total=40,
-        connections_active=4,
-        locks_granted=10,
-        locks_waiting=0,
-        xact_commit=1000,
-        deadlocks=0,
-        temp_bytes=0,
-        database_bytes=1024,
-        wal_lsn="0/1000",
-        runs_by_status={},
-        waiting_runs=0,
-        running_runs=0,
-        event_rows=200,
-        event_bytes=4096,
-        connections_idle=30,
-        connections_idle_in_transaction=2,
-        connections_waiting=0,
-    )
-    after = PostgresSnapshot(
-        observed_at=12.0,
-        connections_total=42,
-        connections_active=5,
-        locks_granted=12,
-        locks_waiting=1,
-        xact_commit=1400,
-        deadlocks=0,
-        temp_bytes=0,
-        database_bytes=2048,
-        wal_lsn="0/2000",
-        runs_by_status={"COMPLETED": 3},
-        waiting_runs=0,
-        running_runs=1,
-        event_rows=260,
-        event_bytes=8192,
-        connections_idle=30,
-        connections_idle_in_transaction=4,
-        connections_waiting=1,
-    )
-    rate = postgres_rate(before, after, wal_growth_bytes=9000)
-    assert rate == PostgresRate(
-        elapsed_sec=2.0,
-        commits_per_sec=200.0,
-        wal_bytes_per_sec=4500.0,
-        event_rows_per_sec=30.0,
-        connections_delta=2,
-    )
-
+    before = _snapshot()
+    after = replace(before, edge=_closing_edge(before.edge), connections_total=42, event_rows=260)
+    rate = postgres_rate(before, after)
+    assert (rate.elapsed_sec, rate.commits_per_sec, rate.wal_bytes_per_sec) == (2.0, 200.0, 4500.0)
+    assert (rate.event_rows_per_sec, rate.connections_delta) == (30.0, 2)
+    assert rate.delta.counters.blks_hit == 50
+    assert rate.delta.counters.blks_read == 1
+    assert rate.delta.counters.logical_blocks == 51
+    assert rate.delta.statement_calls == 1
+    assert rate.delta.server_exec_ms == 2.0
     with pytest.raises(MetricsError):
-        postgres_rate(after, before, wal_growth_bytes=1)
+        postgres_rate(after, before)
+    with pytest.raises(MetricsError, match="事件"):
+        postgres_rate(before, replace(after, event_rows=199))
 
 
-def test_postgres_state_breakdown_is_explicit_and_total_consistent() -> None:
-    """连接状态是四个互斥桶：idle + idle-in-tx + active + 其它 = total。"""
-    snapshot = PostgresSnapshot(
-        observed_at=1.0,
-        connections_total=100,
-        connections_active=10,
-        locks_granted=1,
-        locks_waiting=0,
-        xact_commit=0,
-        deadlocks=0,
-        temp_bytes=0,
-        database_bytes=1,
-        wal_lsn="0/1",
-        runs_by_status={},
-        waiting_runs=0,
-        running_runs=0,
-        event_rows=0,
-        event_bytes=0,
-        connections_idle=80,
-        connections_idle_in_transaction=5,
-        connections_waiting=2,
+@pytest.mark.unit
+def test_postgres_window_refuses_changed_target_resets_and_negative_deltas() -> None:
+    before = _edge()
+    after = _closing_edge(before)
+    assert after.statements is not None
+    invalid = (
+        replace(after, target_oid=43),
+        replace(after, server_started_us=101),
+        replace(after, stats_reset_us=99),
+        replace(after, statements=None),
+        replace(after, statements=replace(after.statements, stats_reset_us=101)),
+        replace(after, statements=replace(after.statements, dealloc=1)),
+        replace(after, statements=replace(after.statements, calls=9)),
+        replace(after, statements=replace(after.statements, total_exec_ms=3.9)),
+        replace(after, counters=replace(after.counters, blks_read=49)),
+        replace(after, counters=replace(after.counters, blks_hit=99)),
+        replace(after, counters=replace(after.counters, xact_rollback=0)),
+        replace(after, counters=replace(after.counters, wal_instance_bytes=4095)),
+        replace(after, flushed_at=10.3),
+        replace(after, observed_at=float("nan")),
     )
-    assert snapshot.connections_idle_in_transaction == 5
-    assert snapshot.connections_waiting == 2
-    assert snapshot.idle_connections_outside_transaction == 80
+    for edge in invalid:
+        with pytest.raises(PgSampleError):
+            PgWindow(before, 10.1, 10.4, edge).delta()
+    for start, end in ((9.9, 10.1), (10.1, 10.6), (10.2, 10.2)):
+        with pytest.raises(PgSampleError, match="业务窗"):
+            PgWindow(before, start, end, after).delta()
+
+
+@pytest.mark.unit
+def test_postgres_no_extension_never_invents_server_timing() -> None:
+    before = replace(_edge(), statements=None)
+    after = replace(_closing_edge(before), statements=None)
+    delta = PgWindow(before, 10.1, 10.4, after).delta()
+    assert delta.statement_calls is None and delta.server_exec_ms is None
+    assert "全进程" in delta.statement_source and "客户端耗时" in delta.statement_source
+
+
+@pytest.mark.unit
+def test_postgres_state_breakdown_is_explicit_and_total_consistent() -> None:
+    snapshot = _snapshot()
+    assert snapshot.connections_idle_in_transaction == 2
+    assert snapshot.connections_waiting == 0
+    assert snapshot.idle_connections_outside_transaction == 30
     assert snapshot.state_buckets_total <= snapshot.connections_total
+
+
+@pytest.mark.unit
+def test_loop_costs_use_totals_and_reject_ambiguous_or_missing_outcomes() -> None:
+    from tests.capacity.loop_comparison import Observation, evaluate_round, summarize
+
+    window = PgWindow(_edge(), 10, 10.5, _closing_edge(_edge()))
+    row = Observation("tenant", "run", "COMPLETED", "COMPLETED", 1, True, 8)
+    one = evaluate_round(window, [row], 1, "stable")
+    bigger = [replace(row, ref=str(i), latency_ms=10) for i in range(4)]
+    two = evaluate_round(replace(window, finished_at=10.25), bigger, 4, "stable")
+    total = summarize([one, two])
+    assert total.rate == pytest.approx(5 / .75)
+    assert total.blocks == 102 / 5
+    assert total.p95 == 10 and total.success_rate == 1
+    assert evaluate_round(window, [row, row], 2, "stable").succeeded == 0
+    assert evaluate_round(window, [row, replace(row, tenant="other")], 2, "stable").succeeded == 2
+    for invalid in (replace(row, persisted="FAILED"), replace(row, visible="CANCELLED"),
+                    replace(row, terminals=2), replace(row, failure="TIMEOUT"),
+                    replace(row, failure="SKIPPED"), replace(row, matched=False)):
+        bad = evaluate_round(window, [invalid], 1, "stable")
+        with pytest.raises(ValueError):
+            summarize([bad])
+    for missing in (replace(row, latency_ms=None), replace(row, latency_ms=-1),
+                    replace(row, backpressure=True)):
+        with pytest.raises(ValueError):
+            evaluate_round(window, [missing], 1, "stable")
+    with pytest.raises(ValueError):
+        evaluate_round(window, [row], 2, "stable")
+    with pytest.raises(ValueError):
+        evaluate_round(window, [row], 1, "")
+
+
+@pytest.mark.unit
+def test_paired_resampling_rejects_order_bias_and_average_throughput_trap() -> None:
+    from tests.capacity.loop_comparison import Round, paired_gain, summarize
+
+    base = Round(2, 2, 20, (8, 8))
+    fast = Round(2, .1, 10, (5, 5))
+    slow = Round(2, 5, 12, (5, 5))
+    assert summarize([fast, slow]).rate < summarize([base, base]).rate
+    assert not paired_gain([(base, fast, True), (base, slow, False)]).stable
+    assert paired_gain([(base, fast, True), (base, fast, False)]).stable
+    with pytest.raises(ValueError):
+        paired_gain([(base, fast, True)])
+    with pytest.raises(ValueError):
+        paired_gain([(base, fast, True), (base, replace(fast, planned=3), False)])
+    with pytest.raises(ValueError):
+        summarize([replace(base, seconds=0)])
+
+
+@pytest.mark.unit
+def test_execution_gain_refuses_a_faster_local_path_with_a_costlier_database_or_tail() -> None:
+    from tests.capacity.loop_comparison import Round, paired_gain
+
+    before = Round(20, 2, 100, (2,) * 20)
+    for after in (
+        Round(20, 1, 101, (1,) * 20),
+        Round(20, 1, 90, (1,) * 18 + (3, 4)),
+        Round(20, 2.1, 90, (1,) * 20),
+    ):
+        assert not paired_gain([(before, after, True), (before, after, False)]).stable
+
+
+@pytest.mark.unit
+def test_campaign_rejects_missing_stale_or_reused_build_evidence() -> None:
+    from tests.capacity.loop_comparison import verify_build_pairs
+
+    frozen = ("a", "b", "c")
+    ab, bc, ac = ("a", "b", "b", "a"), ("b", "c", "c", "b"), ("a", "c", "c", "a")
+    verify_build_pairs(frozen, (ab, bc, ac))
+    for comparisons in (
+        (ab, bc), (ab, bc, ab), (ab, bc, ac[:-1]), (ab, bc, ("c", "a", "c", "a")),
+        (("a", "b-old", "b-old", "a"), bc, ac),
+    ):
+        with pytest.raises(ValueError):
+            verify_build_pairs(frozen, comparisons)
+    with pytest.raises(ValueError):
+        verify_build_pairs(("a", "a", "c"), (("a",) * 4, ac, ac))
+
+
+@pytest.mark.unit
+def test_entry_coverage_needs_every_stop_receipt_and_refresh_exactly_once() -> None:
+    from tests.capacity.loop_comparison import verify_operations
+
+    planned = ("stop1", "stop2", "part1", "part2", "read", "refresh")
+    verify_operations(planned, tuple(reversed(planned)))
+    for observed in (planned[1:], planned[:-1], (*planned, "part1"), ("stop2", *planned[1:])):
+        with pytest.raises(ValueError):
+            verify_operations(planned, observed)
+    with pytest.raises(ValueError):
+        verify_operations(("id", "id"), ("id", "id"))
+    with pytest.raises(ValueError):
+        verify_operations((), ())
+
+
+@pytest.mark.unit
+def test_entry_regressions_compare_each_size_and_both_orders_separately() -> None:
+    from tests.capacity.loop_comparison import Round, entry_regressions
+
+    old = Round(100, 2, 800, (2,) * 100)
+    better = Round(100, 1, 500, (1,) * 100)
+    assert not entry_regressions([(old, better, True), (old, better, False)])
+    slower = replace(better, samples=(1,) * 98 + (3, 3))
+    assert "p99" in entry_regressions([(old, better, True), (old, slower, False)])
+    costlier = replace(better, logical_blocks=801)
+    assert "blocks" in entry_regressions([(old, costlier, True), (old, better, False)])
+    for sample in (float("nan"), -1, float("inf")):
+        invalid = replace(better, samples=(sample,) * 100)
+        with pytest.raises(ValueError):
+            entry_regressions([(old, invalid, True), (old, better, False)])
+    with pytest.raises(ValueError):
+        entry_regressions([(old, better, True)])
+    with pytest.raises(ValueError):
+        entry_regressions([(old, better, True), (old, replace(better, samples=(1,)), False)])

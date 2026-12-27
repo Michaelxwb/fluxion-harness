@@ -12,9 +12,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import pytest
 from fakes import FakeConsoleClient
 from httpx import ASGITransport, AsyncClient
-from muad_contracts import AttachmentRef, ChannelResolveResponse
+from muad_contracts import AttachmentRef, ChannelResolveResponse, DeliveryRouteInput
 from muad_im_gateway.api.deps import (
     get_artifact_resolver,
     get_console_client,
@@ -32,7 +33,10 @@ from muad_im_gateway.channels.base import (
     ChannelRegistry,
 )
 from muad_im_gateway.channels.fake import FakeChannelAdapter
-from muad_im_gateway.infrastructure.artifact_resolver import ArtifactGoneError
+from muad_im_gateway.infrastructure.artifact_resolver import (
+    ArtifactGoneError,
+    ArtifactResolveError,
+)
 from muad_im_gateway.infrastructure.dedupe import InMemoryDedupeStore
 from muad_im_gateway.main import app
 
@@ -65,14 +69,14 @@ class _ArtifactAdapter(FakeChannelAdapter):
     def __init__(self, outcome: ArtifactDeliveryOutcome) -> None:
         super().__init__()
         self.outcome = outcome
-        self.received: list[tuple[Any, AttachmentRef]] = []
+        self.received: list[tuple[DeliveryRouteInput, AttachmentRef, str | None, bool]] = []
 
-    def route_key(self, route: Any) -> str:
+    def route_key(self, route: DeliveryRouteInput) -> str:
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def deliver_artifact(
         self,
-        route: Any,
+        route: DeliveryRouteInput,
         artifact: AttachmentRef,
         *,
         tenant_id: str,
@@ -86,12 +90,12 @@ class _ArtifactAdapter(FakeChannelAdapter):
 class _FailingArtifactAdapter(FakeChannelAdapter):
     """渠道侧发不出去（含上传失败）：**必须翻译成渠道中立的 `ArtifactDeliveryError`**。"""
 
-    def route_key(self, route: Any) -> str:
+    def route_key(self, route: DeliveryRouteInput) -> str:
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def deliver_artifact(
         self,
-        route: Any,
+        route: DeliveryRouteInput,
         artifact: AttachmentRef,
         *,
         tenant_id: str,
@@ -498,3 +502,141 @@ async def test_a_completed_delivery_survives_a_late_release_from_an_expired_hold
         replay = await client.post(DELIVERIES_URL, json=body)
 
     assert replay.json()["data"]["deduplicated"] is True
+
+
+@pytest.mark.parametrize("failed_part", [1, 2])
+async def test_local_attachment_resolution_precedes_text_and_all_file_sends(failed_part: int) -> None:
+    ids = [uuid.uuid4() for _ in range(3)]
+
+    class Interrupted(_ArtifactResolver):
+        async def resolve(self, artifact_id: uuid.UUID, *, tenant_id: str) -> AttachmentRef:
+            result = await super().resolve(artifact_id, tenant_id=tenant_id)
+            if len(self.calls) == failed_part:
+                raise ArtifactResolveError("http_503")
+            return result
+
+    body = _body(ids[0])
+    body["delivery_key"] = f"run:{uuid.uuid4()}:message:{uuid.uuid4()}"
+    body["message"] = {
+        "type": "message",
+        "text": "result",
+        "attachments": [_artifact(item).model_dump(mode="json") for item in ids],
+    }
+    adapter = _ArtifactAdapter(ArtifactDeliveryOutcome(outcome=ARTIFACT_DELIVERED))
+    store, console, resolver = InMemoryDedupeStore(), FakeConsoleClient(), Interrupted()
+    async with _client(adapter, store, console, resolver) as client:
+        first = await client.post(DELIVERIES_URL, json=body)
+        assert first.status_code == 200 and first.json()["data"]["outcome"] == "NOT_SENT"
+        assert not adapter.sent and not adapter.received and not console.delivery_audit_calls
+        assert not await store.exists(f"muad:delivery:dedupe:{body['delivery_key']}")
+        assert (await client.post(DELIVERIES_URL, json=body)).json()["data"]["delivered"]
+        assert (await client.post(DELIVERIES_URL, json=body)).json()["data"]["deduplicated"]
+    assert resolver.calls == [(item, GATEWAY_TENANT) for item in ids[:failed_part] + ids]
+    assert len(adapter.sent) == 1
+    assert [item[1].artifact_id for item in adapter.received] == ids
+
+
+@pytest.mark.parametrize("error", [TimeoutError, ArtifactResolveError])
+async def test_local_attachment_lost_ack_is_never_a_preflight_retry(error: type[Exception]) -> None:
+    class LostAck(_ArtifactAdapter):
+        async def deliver_artifact(
+            self,
+            route: DeliveryRouteInput,
+            artifact: AttachmentRef,
+            *,
+            tenant_id: str,
+            run_id: str | None = None,
+            file_only: bool = False,
+        ) -> ArtifactDeliveryOutcome:
+            await super().deliver_artifact(
+                route, artifact, tenant_id=tenant_id, run_id=run_id, file_only=file_only
+            )
+            raise error("lost after send")
+
+    adapter = LostAck(ArtifactDeliveryOutcome(outcome=ARTIFACT_DELIVERED))
+    body = _body(uuid.uuid4())
+    async with _client(adapter, InMemoryDedupeStore()) as client:
+        first = await client.post(DELIVERIES_URL, json=body)
+        replay = await client.post(DELIVERIES_URL, json=body)
+    assert first.status_code == replay.status_code == 200
+    assert first.json()["data"]["outcome"] == replay.json()["data"]["outcome"] == "UNKNOWN"
+    assert replay.json()["data"]["deduplicated"] and len(adapter.received) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "at", "status"),
+    [("rejected", 1, "FAILED"), ("rejected", 2, "FAILED"),
+     ("timeout", 2, "UNKNOWN"), ("failed_result", 2, "FAILED")],
+)
+async def test_local_failure_after_text_preserves_delivered_parts_and_stops(
+    failure: str, at: int, status: str
+) -> None:
+    ids = [uuid.uuid4() for _ in range(3)]
+    attempts: list[uuid.UUID | None] = []
+
+    class Interrupted(_ArtifactAdapter):
+        async def deliver_artifact(
+            self, route: DeliveryRouteInput, artifact: AttachmentRef, *, tenant_id: str,
+            run_id: str | None = None, file_only: bool = False,
+        ) -> ArtifactDeliveryOutcome:
+            attempts.append(artifact.artifact_id)
+            if len(attempts) == at:
+                if failure == "timeout":
+                    raise TimeoutError("ack lost")
+                if failure == "rejected":
+                    raise ArtifactDeliveryError("ARTIFACT_TOO_SMALL")
+                return ArtifactDeliveryOutcome(outcome="FAILED", reason_code="BAD_MEDIA")
+            return await super().deliver_artifact(
+                route, artifact, tenant_id=tenant_id, run_id=run_id, file_only=file_only,
+            )
+
+    body = _body(ids[0])
+    body["delivery_key"] = f"run:{uuid.uuid4()}:message:{uuid.uuid4()}"
+    body["message"] = {
+        "type": "message", "text": "result",
+        "attachments": [_artifact(item).model_dump(mode="json") for item in ids],
+    }
+    console, store = FakeConsoleClient(), InMemoryDedupeStore()
+    adapter = Interrupted(ArtifactDeliveryOutcome(outcome="DELIVERED"))
+    async with _client(adapter, store, console) as client:
+        response = await client.post(DELIVERIES_URL, json=body)
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        replay = (await client.post(DELIVERIES_URL, json=body)).json()["data"]
+    expected = ["DELIVERED"] * (at - 1) + [status] + ["CANCELLED"] * (len(ids) - at)
+    assert data["outcome"] == status and not data["delivered"]
+    assert [item["status"] for item in data["parts"]] == ["DELIVERED", *expected]
+    assert replay["deduplicated"] and replay["parts"] == data["parts"]
+    assert [(item.artifact_id, item.outcome) for item, _ in console.delivery_audit_calls] == list(
+        zip(ids, expected, strict=True)
+    )
+    assert attempts == ids[:at] and len(adapter.sent) == 1
+
+
+@pytest.mark.parametrize("error", ["missing_route", "write_failed"])
+async def test_route_and_audit_faults_cannot_undo_or_repeat_a_send(
+    error: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from muad_api import metrics
+    from muad_contracts import ArtifactDeliveryAuditRequest
+
+    class BadRoute(_ArtifactAdapter):
+        def route_key(self, route: DeliveryRouteInput) -> str:
+            raise RuntimeError("adapter unavailable after sending")
+
+    class BadAudit(FakeConsoleClient):
+        async def delivery_audit(self, request: ArtifactDeliveryAuditRequest, tenant_id: str) -> None:
+            await super().delivery_audit(request, tenant_id)
+            raise TimeoutError("lost audit ack")
+
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    adapter_type = BadRoute if error == "missing_route" else _ArtifactAdapter
+    adapter = adapter_type(ArtifactDeliveryOutcome(outcome="DELIVERED"))
+    body, console = _body(uuid.uuid4()), BadAudit()
+    async with _client(adapter, InMemoryDedupeStore(), console) as client:
+        first = (await client.post(DELIVERIES_URL, json=body)).json()["data"]
+        replay = (await client.post(DELIVERIES_URL, json=body)).json()["data"]
+    assert first["delivered"] and replay["deduplicated"] and replay["delivered"]
+    assert len(adapter.received) == 1 and len(console.delivery_audit_calls) == int(error == "write_failed")
+    assert f"delivery_audit_{error}" in caplog.text
+    assert f'im_background_delivery_audit_total{{status="{error}"}} 1' in metrics.render_metrics()

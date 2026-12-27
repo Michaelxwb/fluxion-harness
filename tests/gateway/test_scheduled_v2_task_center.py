@@ -27,7 +27,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -196,6 +196,7 @@ class _WorkerProbe:
     calls: list[_Recorded] = field(default_factory=list)
     #: resume 被准入拒绝：真实 Worker 用 200 + `admission_error` 表达"没生效"。
     refuse_resume: bool = False
+    failed_path: str | None = None
     confirm_calls: int = 0
 
     def __post_init__(self) -> None:
@@ -258,11 +259,11 @@ class _WorkerProbe:
         )
         return item
 
-    def _pending_items(self, *, actor: UUID, agent_id: UUID, kind: str | None) -> list[dict[str, Any]]:
+    def _pending_items(self, *, actor: UUID, agents: set[UUID], kind: str | None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if kind in (None, "HUMAN"):
             for interaction in self.interactions.values():
-                if interaction.owner != actor or interaction.agent_id != agent_id:
+                if interaction.owner != actor or interaction.agent_id not in agents:
                     continue
                 schedule = self.schedules[interaction.schedule_id]
                 items.append(
@@ -279,7 +280,7 @@ class _WorkerProbe:
                 )
         if kind in (None, "NEEDS_ATTENTION"):
             for schedule in self.schedules.values():
-                if schedule.owner != actor or schedule.agent_id != agent_id:
+                if schedule.owner != actor or schedule.agent_id not in agents:
                     continue
                 if schedule.status != "NEEDS_ATTENTION":
                     continue
@@ -302,13 +303,20 @@ class _WorkerProbe:
             return None
         return schedule
 
+    def _visible(self, raw_id: str, request: Request) -> _Schedule | None:
+        schedule = self._owned(raw_id, request)
+        allowed = request.query_params.get("agent_ids", "").split(",")
+        return schedule if schedule and str(schedule.agent_id) in allowed else None
+
     # -- 路由 --------------------------------------------------------------
 
     def _build_app(self) -> FastAPI:
         probe_app = FastAPI()
 
         @probe_app.middleware("http")
-        async def _record(request: Request, call_next: Any) -> Response:
+        async def _record(
+            request: Request, call_next: Callable[[Request], Awaitable[Response]]
+        ) -> Response:
             # 真实内部面只认受信服务身份：网关漏带时用例必须红。
             if request.headers.get("x-internal-service") != INTERNAL_TOKEN:
                 return _error(str(ErrorCode.FORBIDDEN), 403)
@@ -322,18 +330,30 @@ class _WorkerProbe:
                     body=json.loads(raw) if raw else None,
                 )
             )
+            if self.failed_path == request.url.path:
+                return _error(str(ErrorCode.COMMON_INTERNAL_ERROR), 500)
             return await call_next(request)
 
+        self._schedule_routes(probe_app)
+        self._action_routes(probe_app)
+        self._execution_routes(probe_app)
+        self._pending_routes(probe_app)
+        self._submission_routes(probe_app)
+        return probe_app
+
+    def _schedule_routes(self, probe_app: FastAPI) -> None:
         @probe_app.get("/internal/schedules")
         async def _list_schedules(request: Request) -> Response:
             actor = UUID(request.headers["x-actor-user-id"])
-            agent_filter = request.query_params.get("agent_id")
+            allowed = request.query_params.get("agent_ids", "").split(",")
+            mode_filter = request.query_params.get("mode")
             status_filter = request.query_params.get("status")
             rows = [
                 schedule
                 for schedule in self.schedules.values()
                 if schedule.owner == actor
-                and (agent_filter is None or str(schedule.agent_id) == agent_filter)
+                and str(schedule.agent_id) in allowed
+                and (mode_filter is None or schedule.mode == mode_filter)
                 and (status_filter is None or schedule.status == status_filter)
             ]
             rows.sort(key=lambda schedule: (-schedule.order, str(schedule.schedule_id)))
@@ -351,14 +371,15 @@ class _WorkerProbe:
 
         @probe_app.get("/internal/schedules/{schedule_id}")
         async def _get_schedule(schedule_id: str, request: Request) -> Response:
-            schedule = self._owned(schedule_id, request)
+            schedule = self._visible(schedule_id, request)
             if schedule is None:
                 return _error(str(ErrorCode.SCHEDULE_NOT_FOUND), 404)
             return _json(self._detail(schedule))
 
         @probe_app.get("/internal/schedules/{schedule_id}/fires")
         async def _list_fires(schedule_id: str, request: Request) -> Response:
-            if self._owned(schedule_id, request) is None:
+            schedule = self._visible(schedule_id, request)
+            if schedule is None:
                 return _error(str(ErrorCode.SCHEDULE_NOT_FOUND), 404)
             history = self.fires.get(UUID(schedule_id), [])
             return _json(
@@ -371,6 +392,7 @@ class _WorkerProbe:
                 }
             )
 
+    def _action_routes(self, probe_app: FastAPI) -> None:
         @probe_app.post("/internal/schedules/{schedule_id}/{action}")
         async def _schedule_action(schedule_id: str, action: str, request: Request) -> Response:
             schedule = self._owned(schedule_id, request)
@@ -393,6 +415,7 @@ class _WorkerProbe:
             payload["applied_scope"] = body.get("scope")
             return _json(payload)
 
+    def _execution_routes(self, probe_app: FastAPI) -> None:
         @probe_app.get("/internal/executions/{execution_id}")
         async def _get_execution(execution_id: str, request: Request) -> Response:
             execution = self.executions.get(UUID(execution_id))
@@ -418,12 +441,13 @@ class _WorkerProbe:
                 }
             )
 
+    def _pending_routes(self, probe_app: FastAPI) -> None:
         @probe_app.get("/internal/task-center/pending")
         async def _pending(request: Request) -> Response:
             actor = UUID(request.headers["x-actor-user-id"])
-            agent = UUID(request.query_params["agent_id"])
+            agents = set(map(UUID, request.query_params["agent_ids"].split(",")))
             kind = request.query_params.get("kind")
-            items = self._pending_items(actor=actor, agent_id=agent, kind=kind)
+            items = self._pending_items(actor=actor, agents=agents, kind=kind)
             items.sort(key=lambda item: (item["kind"], item["schedule_id"]))
             page = int(request.query_params.get("page", "1"))
             size = int(request.query_params.get("page_size", "20"))
@@ -439,8 +463,8 @@ class _WorkerProbe:
         @probe_app.get("/internal/task-center/badges")
         async def _badges(request: Request) -> Response:
             actor = UUID(request.headers["x-actor-user-id"])
-            agent = UUID(request.query_params["agent_id"])
-            items = self._pending_items(actor=actor, agent_id=agent, kind=None)
+            agents = set(map(UUID, request.query_params["agent_ids"].split(",")))
+            items = self._pending_items(actor=actor, agents=agents, kind=None)
             return _json(
                 {
                     "pending_human": sum(1 for item in items if item["kind"] == "HUMAN"),
@@ -450,14 +474,15 @@ class _WorkerProbe:
                 }
             )
 
+    def _submission_routes(self, probe_app: FastAPI) -> None:
         @probe_app.post("/internal/human-interactions/{interaction_id}/respond")
         async def _respond(interaction_id: str, request: Request) -> Response:
             interaction = self.interactions.get(UUID(interaction_id))
             actor = UUID(request.headers["x-actor-user-id"])
-            agent = request.headers.get("x-agent-id")
+            agents = request.query_params["agent_ids"].split(",")
             if interaction is None or interaction.owner != actor:
                 return _error(str(ErrorCode.TASK_ACCESS_DENIED), 403)
-            if agent is not None and str(interaction.agent_id) != agent:
+            if str(interaction.agent_id) not in agents:
                 return _error(str(ErrorCode.TASK_ACCESS_DENIED), 403)
             return _json(
                 {
@@ -487,8 +512,6 @@ class _WorkerProbe:
                     "next_fire_at": _at(5).isoformat(),
                 }
             )
-
-        return probe_app
 
     def start(self) -> None:
         with socket.socket() as sock:
@@ -647,7 +670,11 @@ async def api(
 
 
 async def test_list_filters_by_authorized_agents(api: AsyncClient, worker_probe: _WorkerProbe) -> None:
-    response = await api.get(f"{BASE}/schedules", headers=_chat_headers())
+    response = await api.get(
+        f"{BASE}/schedules",
+        headers={**_chat_headers(), "X-Actor-User-Id": str(USER_B)},
+        params={"agent_ids": str(AGENT_REVOKED), "actor_user_id": str(USER_B)},
+    )
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
@@ -672,7 +699,7 @@ async def test_list_filters_by_authorized_agents(api: AsyncClient, worker_probe:
     assert call.headers["x-internal-service"] == INTERNAL_TOKEN
     assert call.headers["x-tenant-id"] == GATEWAY_TENANT
     assert call.headers["x-actor-user-id"] == str(USER_A)
-    assert "agent_id" not in call.query
+    assert call.query == {"agent_ids": f"{AGENT_A1},{AGENT_A2}", "page": "1", "page_size": "20"}
 
 
 async def test_list_mode_status_and_paging_are_exact(
@@ -696,26 +723,78 @@ async def test_list_mode_status_and_paging_are_exact(
         f"{BASE}/schedules", headers=_chat_headers(), params={"agent_id": str(AGENT_A2)}
     )
     assert [item["schedule_id"] for item in by_agent.json()["data"]["items"]] == [str(S2), str(S5)]
-    assert worker_probe.calls[-1].query["agent_id"] == str(AGENT_A2)
+    assert worker_probe.calls[-1].query["agent_ids"] == str(AGENT_A2)
+    assert worker_probe.calls[0].query["mode"] == "AGENTIC"
+    assert worker_probe.calls[1].query["status"] == "ACTIVE"
+    assert len(worker_probe.calls) == 4
 
 
-async def test_list_reads_every_worker_page_before_slicing(
+async def test_list_reads_only_the_requested_worker_page(
     api: AsyncClient, worker_probe: _WorkerProbe
 ) -> None:
-    """范围超过单页上限时，网关按同一稳定顺序读完全段再分页（否则首页会缺项）。"""
+    """超过单页上限仍只向 Worker 请求目标页，禁止扫描中间页。"""
     for index in range(6, 106):
         schedule_id = UUID(f"10000000-0000-4000-8000-{index:012d}")
         worker_probe.schedules[schedule_id] = _Schedule(
             schedule_id, USER_A, AGENT_A1, f"批量任务 {index}", "REMINDER", "ACTIVE", order=-index
         )
 
-    response = await api.get(f"{BASE}/schedules", headers=_chat_headers(), params={"page_size": 100})
+    response = await api.get(
+        f"{BASE}/schedules", headers=_chat_headers(), params={"page": 7, "page_size": 15}
+    )
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert data["total"] == 103, "100 条历史 + 3 条授权范围既有任务"
-    assert len(data["items"]) == 100
-    assert len([path for path in worker_probe.paths() if path == "/internal/schedules"]) == 2
+    assert len(data["items"]) == 13
+    assert worker_probe.paths() == ["/internal/schedules"]
+    assert worker_probe.calls[0].query == {
+        "agent_ids": f"{AGENT_A1},{AGENT_A2}", "page": "7", "page_size": "15"
+    }
+
+
+async def test_no_schedule_reads_for_empty_grants_or_explicit_denial(
+    api: AsyncClient, principal: _PrincipalProbe, worker_probe: _WorkerProbe
+) -> None:
+    path = f"{BASE}/schedules"
+    denied = await api.get(path, headers=_chat_headers(), params={"agent_id": str(AGENT_REVOKED)})
+    assert denied.status_code == 404
+    principal.agents.clear()
+    empty = await api.get(path, headers=_chat_headers(), params={"page": 4})
+    assert empty.json()["data"] == {"items": [], "page": 4, "page_size": 20, "total": 0}
+    assert (await api.get(f"{path}/{S1}", headers=_chat_headers())).status_code == 404
+    assert (await api.get(f"{path}/{S1}/fires", headers=_chat_headers())).status_code == 404
+    assert not worker_probe.calls
+
+
+async def test_refresh_reads_owner_once_per_resource_with_current_grants(
+    api: AsyncClient, worker_probe: _WorkerProbe, principal: _PrincipalProbe
+) -> None:
+    path, history = f"/schedules/{S1}", f"/schedules/{S1}/fires"
+    for target in (path, history, f"/executions/{E1}"):
+        before = len(worker_probe.calls)
+        response = await api.get(
+            f"{BASE}{target}", headers=_chat_headers(),
+            params={"agent_ids": str(AGENT_REVOKED), "page_size": 10},
+        )
+        assert response.status_code == 200
+        assert worker_probe.paths()[before:] == [f"/internal{target}"]
+    assert worker_probe.calls[1].query == {
+        "agent_ids": f"{AGENT_A1},{AGENT_A2}", "page": "1", "page_size": "10"
+    }
+    assert worker_probe.calls[1].headers["x-actor-user-id"] == str(USER_A)
+    worker_probe.failed_path = f"/internal{history}"
+    failure = await api.get(f"{BASE}{history}", headers=_chat_headers())
+    assert failure.is_server_error
+    assert worker_probe.paths()[3:] == [worker_probe.failed_path]
+    worker_probe.failed_path = None
+    principal.agents.pop(0)
+    denied = await api.get(
+        f"{BASE}{history}", headers=_chat_headers(), params={"agent_ids": str(AGENT_A1)}
+    )
+    assert denied.status_code == 404
+    assert worker_probe.paths()[4:] == [f"/internal{history}"]
+    assert worker_probe.calls[-1].query["agent_ids"] == str(AGENT_A2)
 
 
 async def test_detail_and_fires_are_agent_scoped(api: AsyncClient, principal: _PrincipalProbe) -> None:
@@ -723,6 +802,11 @@ async def test_detail_and_fires_are_agent_scoped(api: AsyncClient, principal: _P
     assert detail.status_code == 200, detail.text
     assert detail.json()["data"]["agent_id"] == str(AGENT_A1)
     assert detail.json()["data"]["revision_no"] == 1
+    assert "actor_user_id" not in detail.json()["data"]
+    narrowed = await api.get(
+        f"{BASE}/schedules/{S1}", headers=_chat_headers(), params={"agent_id": str(AGENT_A2)}
+    )
+    assert narrowed.status_code == 404
 
     fires = await api.get(f"{BASE}/schedules/{S1}/fires", headers=_chat_headers())
     assert fires.status_code == 200, fires.text
@@ -757,7 +841,9 @@ async def test_execution_detail_is_owner_scoped(api: AsyncClient) -> None:
 # --- 待处理 / 徽标 ------------------------------------------------------------------------
 
 
-async def test_pending_merges_agents_and_keeps_one_scope(api: AsyncClient) -> None:
+async def test_pending_merges_agents_and_keeps_one_scope(
+    api: AsyncClient, worker_probe: _WorkerProbe
+) -> None:
     response = await api.get(f"{BASE}/pending", headers=_chat_headers())
 
     assert response.status_code == 200, response.text
@@ -777,9 +863,17 @@ async def test_pending_merges_agents_and_keeps_one_scope(api: AsyncClient) -> No
     paged = await api.get(f"{BASE}/pending", headers=_chat_headers(), params={"page": 2, "page_size": 1})
     assert [item["kind"] for item in paged.json()["data"]["items"]] == ["NEEDS_ATTENTION"]
     assert paged.json()["data"]["total"] == 2
+    assert len(worker_probe.calls) == 4
+    assert worker_probe.calls[1].query["kind"] == "HUMAN"
+    assert worker_probe.calls[2].query["agent_ids"] == str(AGENT_A2)
+    assert worker_probe.calls[3].query == {
+        "agent_ids": f"{AGENT_A1},{AGENT_A2}", "page": "2", "page_size": "1"
+    }
 
 
-async def test_badges_match_list_scope(api: AsyncClient, principal: _PrincipalProbe) -> None:
+async def test_badges_match_list_scope(
+    api: AsyncClient, principal: _PrincipalProbe, worker_probe: _WorkerProbe
+) -> None:
     badges = await api.get(f"{BASE}/badges", headers=_chat_headers())
     assert badges.status_code == 200, badges.text
     assert badges.json()["data"] == {"pending_human": 1, "needs_attention": 1}
@@ -794,6 +888,11 @@ async def test_badges_match_list_scope(api: AsyncClient, principal: _PrincipalPr
     principal.agents = []
     empty = await api.get(f"{BASE}/badges", headers=_chat_headers())
     assert empty.json()["data"] == {"pending_human": 0, "needs_attention": 0}
+    empty_page = await api.get(f"{BASE}/pending", headers=_chat_headers(), params={"page": 3})
+    assert empty_page.json()["data"] == {"items": [], "page": 3, "page_size": 20, "total": 0}
+    assert [call.query for call in worker_probe.calls] == [
+        {"agent_ids": f"{AGENT_A1},{AGENT_A2}"}, {"agent_ids": str(AGENT_A1)}
+    ]
 
 
 # --- 回答 / 动作 / 确认（写） --------------------------------------------------------------
@@ -818,7 +917,7 @@ async def test_respond_human_carries_actor_and_idempotency(
     call = worker_probe.calls[-1]
     assert call.headers["x-actor-user-id"] == str(USER_A)
     assert call.headers["idempotency-key"] == "respond-key-1"
-    # 两个授权 Agent 时不能替调用方声明归属（由 Worker 按 owner 裁决）。
+    assert call.query == {"agent_ids": f"{AGENT_A1},{AGENT_A2}"}
     assert "x-agent-id" not in call.headers
     assert call.body == {"response": {"customer": "A"}}
 
@@ -829,7 +928,7 @@ async def test_respond_human_carries_actor_and_idempotency(
         json={"response": {"customer": "A"}},
     )
     assert declared.status_code == 200, declared.text
-    assert worker_probe.calls[-1].headers["x-agent-id"] == str(AGENT_A1)
+    assert worker_probe.calls[-1].query == {"agent_ids": str(AGENT_A1)}
 
     missing_key = await api.post(
         f"{BASE}/human-interactions/{I1}/respond",
@@ -1006,3 +1105,39 @@ async def test_task_center_never_writes_delivery_or_notifications(
     body = listing.text
     assert str(USER_A) not in body and GATEWAY_TENANT not in body, "主体/租户字段不进响应"
     assert CHAT_PRINCIPAL_FIELDS.isdisjoint(json.loads(body)["data"]["items"][0])
+
+
+@pytest.mark.parametrize("failed", ["pending", "badges"])
+async def test_pending_and_badges_fail_independently_in_one_worker_call_each(
+    api: AsyncClient, worker_probe: _WorkerProbe, failed: str
+) -> None:
+    worker_probe.failed_path = f"/internal/task-center/{failed}"
+    for endpoint in ("pending", "badges"):
+        response = await api.get(
+            f"{BASE}/{endpoint}", headers=_chat_headers(),
+            params={"agent_ids": str(AGENT_REVOKED), "actor_user_id": str(USER_B)},
+        )
+        assert response.status_code == (500 if endpoint == failed else 200)
+    assert len(worker_probe.calls) == 2
+    for call in worker_probe.calls:
+        assert call.query["agent_ids"] == f"{AGENT_A1},{AGENT_A2}"
+        assert call.headers["x-actor-user-id"] == str(USER_A)
+
+
+async def test_answer_forwards_current_grants_even_when_replaying_an_old_key(
+    api: AsyncClient, principal: _PrincipalProbe, worker_probe: _WorkerProbe
+) -> None:
+    path = f"{BASE}/human-interactions/{I1}/respond"
+    auth = {**_chat_headers(), "Idempotency-Key": "replayed"}
+    body = {"response": {"customer": "A"}}
+    valid = await api.post(path, headers=auth, json=body)
+    assert valid.status_code == 200
+    principal.agents = [
+        principal.agents[1], {"agent_id": str(AGENT_REVOKED), "key": "agent-3", "name": "助手三"}
+    ]
+    denied = await api.post(path, headers=auth, json=body, params={"agent_ids": str(AGENT_A1)})
+    assert denied.status_code == 403 and "execution_id" not in denied.text
+    assert worker_probe.calls[-1].query == {"agent_ids": f"{AGENT_A2},{AGENT_REVOKED}"}
+    narrowed = await api.post(path, headers=auth, json=body, params={"agent_id": str(AGENT_A1)})
+    assert narrowed.status_code == 404
+    assert len(worker_probe.calls) == 2

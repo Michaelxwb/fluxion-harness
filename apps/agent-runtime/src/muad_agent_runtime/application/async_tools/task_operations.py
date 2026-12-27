@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import cache
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -20,11 +21,26 @@ from muad_contracts import (
     TerminalStatus,
 )
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import Select, func, select, text
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    Nullable,
+    Select,
+    String,
+    Subquery,
+    Uuid,
+    and_,
+    bindparam,
+    false,
+    func,
+    select,
+    text,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, load_only
 
 from ...infrastructure.models.async_tools import ToolOperation, ToolResultInbox
-from ..tool_result_receipts import OP_TERMINAL
+from ..tool_result_receipts import INBOX_TASK_EVENT, OP_TERMINAL
 from .operations import add_cancel_command
 from .task_facts import TASK_OWNER, require_task_execution
 
@@ -33,6 +49,11 @@ JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 #: 此时还没有调用内容，提交到达后再补真实身份；比较时显式识别，不当作真实指纹。
 TASK_OPERATION_TOMBSTONE_HASH = "sha256:" + "0" * 64
 TERMINAL_EXECUTION = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+_RESULT_COLUMNS = load_only(
+    ToolResultInbox.event_id, ToolResultInbox.receipt_event_id, ToolResultInbox.task_event_seq,
+    ToolResultInbox.payload_json, ToolResultInbox.late, raiseload=True,
+)
+_NEWEST_RESULT = (ToolResultInbox.create_time.desc(), ToolResultInbox.id.desc())
 
 
 async def _lock_identity(
@@ -216,19 +237,32 @@ async def cancel(
     )
 
 
+def _matches_result(operation: ToolOperation | type[ToolOperation]) -> ColumnElement[bool]:
+    """旧操作的终态指针可能为空或过期，按收件自身的完整归属匹配。"""
+    return and_(
+        ToolResultInbox.tenant_id == operation.tenant_id,
+        ToolResultInbox.operation_id == operation.id,
+        ToolResultInbox.task_execution_id == operation.owner_task_execution_id,
+        ToolResultInbox.task_id == operation.task_id,
+        ToolResultInbox.receipt_event_type == INBOX_TASK_EVENT,
+        ToolResultInbox.is_deleted == false(),
+    )
+
+
 async def view(session: AsyncSession, operation: ToolOperation) -> TaskToolOperationView:
     """读模型：operation 事实 + 至多一份就绪结果；读取本身不改任何行。"""
-    inbox = await session.scalar(
-        select(ToolResultInbox)
-        .where(
-            ToolResultInbox.tenant_id == operation.tenant_id,
-            ToolResultInbox.operation_id == operation.id,
-            ToolResultInbox.is_deleted.is_(False),
+    inbox = None
+    if operation.task_id is not None:
+        inbox = await session.scalar(
+            select(ToolResultInbox).options(_RESULT_COLUMNS)
+            .where(_matches_result(operation)).order_by(*_NEWEST_RESULT).limit(1)
         )
-        .order_by(ToolResultInbox.create_time.desc(), ToolResultInbox.id.desc())
-        .limit(1)
-    )
-    tool_name = operation.submission_json.get("tool_name")
+    return _operation_view(operation, inbox, operation.submission_json.get("tool_name"))
+
+
+def _operation_view(
+    operation: ToolOperation, inbox: ToolResultInbox | None, tool_name: JsonValue,
+) -> TaskToolOperationView:
     assert operation.owner_task_execution_id is not None
     return TaskToolOperationView(
         operation_id=operation.id,
@@ -258,27 +292,60 @@ def _result_view(inbox: ToolResultInbox) -> TaskToolOperationResult:
     )
 
 
-def _owner_statement(
-    *, tenant_id: str, task_execution_id: UUID, ready: bool | None
-) -> Select[tuple[ToolOperation]]:
-    received = (
-        select(ToolResultInbox.operation_id)
-        .where(
-            ToolResultInbox.tenant_id == tenant_id,
-            ToolResultInbox.is_deleted.is_(False),
+def _with_results(
+    operations: Subquery,
+) -> Select[tuple[ToolOperation, ToolResultInbox | None, JsonValue]]:
+    """一次关联后按操作取最新有效收件。只投影工具名，不加载冻结入参。"""
+    op = aliased(ToolOperation, operations)
+    order = (op.create_time, op.id)
+    return (
+        select(op, Nullable(ToolResultInbox), operations.c.tool_name)
+        .outerjoin(ToolResultInbox, _matches_result(op))
+        .options(
+            load_only(
+                op.owner_task_execution_id, op.source_tool_call_id, op.completion_mode,
+                op.status, op.cancel_requested, op.task_id, raiseload=True,
+            ),
+            _RESULT_COLUMNS,
         )
-        .scalar_subquery()
+        .distinct(*order)
+        .order_by(*order, *_NEWEST_RESULT)
     )
-    statement = select(ToolOperation).where(
-        ToolOperation.tenant_id == tenant_id,
-        ToolOperation.owner_task_execution_id == task_execution_id,
-        ToolOperation.is_deleted.is_(False),
+
+
+@cache
+def _list_queries(
+    ready: bool | None,
+) -> tuple[Select[tuple[int]], Select[tuple[ToolOperation, ToolResultInbox | None, JsonValue]]]:
+    """仅复用三种查询结构，每次执行重新绑定租户、父执行和页边界。"""
+    limit = bindparam("page_size", type_=Integer())
+    offset = bindparam("page_offset", type_=Integer())
+    owner = (
+        ToolOperation.tenant_id == bindparam("tenant_id", type_=String()),
+        ToolOperation.owner_task_execution_id == bindparam("task_execution_id", type_=Uuid()),
+        ToolOperation.is_deleted == false(),
     )
-    if ready is True:
-        statement = statement.where(ToolOperation.id.in_(received))
-    elif ready is False:
-        statement = statement.where(ToolOperation.id.not_in(received))
-    return statement
+    count = select(func.count()).select_from(ToolOperation).where(*owner)
+    operations = select(
+        ToolOperation.id, ToolOperation.create_time, ToolOperation.tenant_id,
+        ToolOperation.owner_task_execution_id, ToolOperation.source_tool_call_id,
+        ToolOperation.completion_mode, ToolOperation.status, ToolOperation.cancel_requested,
+        ToolOperation.task_id, ToolOperation.submission_json["tool_name"].label("tool_name"),
+    ).where(*owner)
+    if ready is None:
+        # 先限操作页，空页不扫收件箱，多收件也不会挤掉下一项。
+        limited = operations.order_by(ToolOperation.create_time, ToolOperation.id).limit(limit).offset(offset)
+        return count, _with_results(limited.subquery())
+
+    received = select(ToolResultInbox.id).where(_matches_result(ToolOperation)).exists()
+    count = count.where(received if ready else ~received)
+    result_id = ToolResultInbox.operation_id
+    page = (
+        _with_results(operations.subquery())
+        .where(result_id.is_not(None) if ready else result_id.is_(None))
+        .limit(limit).offset(offset)
+    )
+    return count, page
 
 
 async def list_operations(
@@ -298,23 +365,11 @@ async def list_operations(
     await require_task_execution(
         session, tenant_id=tenant_id, task_execution_id=task_execution_id, actor_user_id=actor_user_id
     )
-    statement = _owner_statement(
-        tenant_id=tenant_id, task_execution_id=task_execution_id, ready=ready
-    )
-    total = int(
-        await session.scalar(
-            select(func.count()).select_from(statement.order_by(None).subquery())
-        )
-        or 0
-    )
-    operations = list(
-        await session.scalars(
-            statement.order_by(ToolOperation.create_time, ToolOperation.id)
-            .limit(limit)
-            .offset(offset)
-        )
-    )
-    return [await view(session, operation) for operation in operations], total
+    count, page = _list_queries(ready)
+    owner = {"tenant_id": tenant_id, "task_execution_id": task_execution_id}
+    total = await session.scalar(count, owner)
+    rows = await session.execute(page, {**owner, "page_size": limit, "page_offset": offset})
+    return [_operation_view(operation, inbox, tool) for operation, inbox, tool in rows], int(total or 0)
 
 
 async def get_recovery(

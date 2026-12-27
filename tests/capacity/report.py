@@ -27,11 +27,14 @@ import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from scripts import check_agent_capacity_deployment as preflight
+from scripts.probe_runtime_pg import PgSampleError, PgWindow
 from tests.capacity.driver import FailureKind, LoadReport, RunKind
 from tests.capacity.metrics import MetricsError, summarize_latencies
 from tests.capacity.profile import CapacityProfile, HardwareSpec, ResourceProfile
@@ -240,8 +243,12 @@ class PostgresEvidence:
     connections_peak: int
     connections_active_peak: int
     locks_waiting_peak: int
-    wal_growth_bytes: int
     database_bytes: int
+    window: PgWindow
+
+    @property
+    def wal_growth_bytes(self) -> int:
+        return self.window.delta().counters.wal_instance_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +257,8 @@ class ResourceEvidence:
 
     hardware: Mapping[str, HardwareSpec]
     process_counts: Mapping[str, int]
+    slots_per_process: Mapping[str, int]
+    nginx_replicas: int
     replica_counts: Mapping[str, int]
     max_replica_counts: Mapping[str, int]
     pg_connection_budget: int
@@ -521,7 +530,13 @@ def _execution_payload(execution: ExecutionEvidence) -> dict[str, object]:
 
 
 def _postgres_payload(postgres: PostgresEvidence) -> dict[str, object]:
+    delta = postgres.window.delta()
     return {
+        "window": asdict(postgres.window),
+        "delta": asdict(delta),
+        "logical_blocks": delta.counters.logical_blocks,
+        "statement_source": delta.statement_source,
+        "wal_scope": "instance",
         "connections_peak": postgres.connections_peak,
         "connections_active_peak": postgres.connections_active_peak,
         "locks_waiting_peak": postgres.locks_waiting_peak,
@@ -560,6 +575,8 @@ def _resources_payload(resources: ResourceEvidence) -> dict[str, object]:
             }
             for unit in UNITS
         },
+        "slots_per_process": dict(resources.slots_per_process),
+        "nginx_replicas": resources.nginx_replicas,
         "process_counts": {unit: resources.process_counts[unit] for unit in UNITS},
         "replica_counts": {unit: resources.replica_counts[unit] for unit in UNITS},
         "max_replica_counts": {unit: resources.max_replica_counts[unit] for unit in UNITS},
@@ -727,7 +744,7 @@ def _parse_execution(value: object) -> ExecutionEvidence:
             f"{path}.peak_active_streams", _require(mapping, "peak_active_streams", path)
         ),
         sample_count=_positive_int(f"{path}.sample_count", _require(mapping, "sample_count", path)),
-        wall_seconds=_finite_number(
+        wall_seconds=_positive_number(
             f"{path}.wall_seconds", _require(mapping, "wall_seconds", path)
         ),
     )
@@ -735,18 +752,15 @@ def _parse_execution(value: object) -> ExecutionEvidence:
 
 def _parse_postgres(value: object) -> PostgresEvidence:
     path = "evidence.postgres"
-    mapping = _strict_object(
-        path,
-        value,
-        (
-            "connections_peak",
-            "connections_active_peak",
-            "locks_waiting_peak",
-            "wal_growth_bytes",
-            "database_bytes",
-        ),
-    )
-    return PostgresEvidence(
+    mapping = _string_keyed_object(path, value)
+    try:
+        window = TypeAdapter(PgWindow).validate_json(
+            json.dumps(_require(mapping, "window", path), allow_nan=False), strict=True,
+        )
+        window.delta()
+    except (ValueError, TypeError) as exc:
+        raise EvidenceError("PG 统计边界或增量无效") from exc
+    evidence = PostgresEvidence(
         connections_peak=_non_negative_int(
             f"{path}.connections_peak", _require(mapping, "connections_peak", path)
         ),
@@ -756,13 +770,19 @@ def _parse_postgres(value: object) -> PostgresEvidence:
         locks_waiting_peak=_non_negative_int(
             f"{path}.locks_waiting_peak", _require(mapping, "locks_waiting_peak", path)
         ),
-        wal_growth_bytes=_non_negative_int(
-            f"{path}.wal_growth_bytes", _require(mapping, "wal_growth_bytes", path)
-        ),
         database_bytes=_non_negative_int(
             f"{path}.database_bytes", _require(mapping, "database_bytes", path)
         ),
+        window=window,
     )
+    # 导出值必须与两侧原始计数逐项一致，同时拒绝额外字段与 bool 冒充计数。
+    try:
+        actual = json.dumps(mapping, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise EvidenceError("PG 采样包含非法值") from exc
+    if actual != json.dumps(_postgres_payload(evidence), sort_keys=True):
+        raise EvidenceError("PG 原始采样与导出值不符")
+    return evidence
 
 
 def _parse_model(value: object) -> ModelBoundary:
@@ -865,24 +885,14 @@ def _parse_unit_deployment(path: str, value: object) -> UnitDeploymentFacts:
 
 def _parse_resources(value: object) -> ResourceEvidence:
     path = "evidence.resources"
-    mapping = _strict_object(
-        path,
-        value,
-        (
-            "hardware",
-            "process_counts",
-            "replica_counts",
-            "max_replica_counts",
-            "pg_connection_budget",
-            "fd_budget",
-            "pg_connections_per_process",
-            "storage_event_bytes_per_day",
-            "storage_retention_days",
-            "storage_artifact_bytes",
-        ),
-    )
+    mapping = _strict_object(path, value, tuple(field.name for field in fields(ResourceEvidence)))
     return ResourceEvidence(
         hardware=_parse_hardware_map(f"{path}.hardware", _require(mapping, "hardware", path)),
+        slots_per_process=_unit_counts(
+            f"{path}.slots_per_process", _require(mapping, "slots_per_process", path),
+            units=tuple(preflight.SLOT_KEYS),
+        ),
+        nginx_replicas=_non_negative_int(f"{path}.nginx_replicas", _require(mapping, "nginx_replicas", path)),
         process_counts=_unit_counts(
             f"{path}.process_counts", _require(mapping, "process_counts", path)
         ),
@@ -1094,12 +1104,25 @@ def capture_evidence(
 
 
 def _latency_evidence(load: LoadReport) -> tuple[LatencyEvidence, ...]:
+    if len(load.turns) != load.planned_attempts:
+        raise EvidenceError("实际记录与计划轮次不符")
+    seen: set[tuple[int, int]] = set()
     samples: dict[str, list[float]] = {}
     for turn in load.turns:
-        if turn.admission_ms is not None:
-            samples.setdefault("admission_ms", []).append(float(turn.admission_ms))
-        if turn.first_delta_ms is not None:
-            samples.setdefault("first_delta_ms", []).append(float(turn.first_delta_ms))
+        key = turn.user_index, turn.turn_index
+        if (key in seen or not 0 <= turn.user_index < load.effective_users
+                or not 0 <= turn.turn_index < load.effective_turns or turn.backpressure):
+            raise EvidenceError("计划轮次重复、越界或驱动背压")
+        seen.add(key)
+        if turn.failure is None:
+            start = _finite_number("started_at", turn.started_at)
+            duration = _finite_number("stream_ms", turn.stream_ms)
+            if start + duration / 1000 > load.wall_seconds():
+                raise EvidenceError("成功请求的终态超出业务墙钟")
+        for metric, value in (("admission_ms", turn.admission_ms), ("first_delta_ms", turn.first_delta_ms),
+                              ("stream_ms", turn.stream_ms)):
+            if value is not None:
+                samples.setdefault(metric, []).append(float(value))
     return tuple(
         LatencyEvidence(metric=metric, samples_ms=tuple(values))
         for metric, values in sorted(samples.items())
@@ -1130,12 +1153,16 @@ def _execution_evidence(
 
 def _postgres_evidence(load: LoadReport) -> PostgresEvidence:
     before, after = load.postgres_before, load.postgres_after
+    window = PgWindow(before.edge, load.started_at, load.finished_at, after.edge)
+    if window.delta().counters.wal_instance_bytes != load.wal_growth_bytes:
+        raise EvidenceError("WAL 增量与原始采样不一致")
+    points = (before, *load.samples, after)
     return PostgresEvidence(
-        connections_peak=max(before.connections_total, after.connections_total),
-        connections_active_peak=max(before.connections_active, after.connections_active),
-        locks_waiting_peak=max(before.locks_waiting, after.locks_waiting),
-        wal_growth_bytes=load.wal_growth_bytes,
+        connections_peak=load.max_connections_total,
+        connections_active_peak=max(point.connections_active for point in points),
+        locks_waiting_peak=max(point.locks_waiting for point in points),
         database_bytes=after.database_bytes,
+        window=window,
     )
 
 
@@ -1168,6 +1195,8 @@ def _resource_evidence(
         raise EvidenceError(f"缺每进程 PG 连接上限（{', '.join(missing)}）：无法核算总预算")
     return ResourceEvidence(
         hardware=dict(resources.hardware),
+        slots_per_process=dict(resources.slots_per_process),
+        nginx_replicas=resources.nginx_replicas,
         process_counts=dict(resources.process_counts),
         replica_counts=dict(resources.replica_counts),
         max_replica_counts=dict(resources.max_replica_counts),
@@ -1238,16 +1267,13 @@ def _unit_deployment_facts(view: preflight.DeploymentView) -> UnitDeploymentFact
 
 
 def _execution_concurrency(view: preflight.DeploymentView) -> int | None:
-    key = {
-        "agent-runtime": "RUNTIME_EXECUTION_CONCURRENCY",
-        "agent-worker": "WORKER_EXECUTION_CONCURRENCY",
-    }.get(view.name)
+    key = preflight.SLOT_KEYS.get(view.name)
     if key is None:
         return None
-    item = view.env().get(key)
-    if item is None or "value" not in item:
+    value = view.effective().get(key)
+    if value is None:
         raise ReportError(f"{view.name}: 清单缺执行槽字面量 {key}（启动固定值必须显式）")
-    return _literal_int(f"{view.name}.{key}", item["value"])
+    return _literal_int(f"{view.name}.{key}", value)
 
 
 def _outbound_connections(view: preflight.DeploymentView) -> int:
@@ -1300,6 +1326,13 @@ def build_report(
     """从证据包生成报告；所有数字来自证据，缺证据显式失败或只给诊断结论。"""
     if pg_maintenance_reserve < 0:
         raise ReportError(f"PG 维护保留量必须 ≥ 0，收到 {pg_maintenance_reserve}")
+    window = evidence.postgres.window
+    try:
+        window.delta()
+    except PgSampleError as exc:
+        raise EvidenceError(str(exc)) from exc
+    if window.finished_at - window.started_at != evidence.execution.wall_seconds:
+        raise EvidenceError("执行墙钟与 PG 对照的业务窗不一致")
     _verify_config_hash(evidence)
     latencies = _latency_facts(evidence)
     error_counts, error_ratio = _error_accounting(evidence)
@@ -1339,6 +1372,8 @@ def _verify_config_hash(evidence: CapacityEvidence) -> None:
 def _latency_facts(evidence: CapacityEvidence) -> tuple[PercentileFact, ...]:
     facts: list[PercentileFact] = []
     for item in evidence.latencies:
+        for value in item.samples_ms:
+            _finite_number(item.metric, value)
         try:
             summary = summarize_latencies(item.samples_ms)
         except MetricsError as exc:
@@ -1716,9 +1751,16 @@ def _notes(
             f"{evidence.resources.storage_retention_days} 天 + 制品 "
             f"{evidence.resources.storage_artifact_bytes} 字节（磁盘另计索引/WAL/备份）"
         )
+    window = evidence.postgres.window
+    delta = window.delta()
     notes.append(
-        f"真实观测：WAL 增长 {evidence.postgres.wal_growth_bytes} 字节、库大小 "
-        f"{evidence.postgres.database_bytes} 字节、并发采样 {evidence.execution.sample_count} 次"
+        f"目标库 OID {window.before.target_oid}，PG 统计窗 {window.before.observed_at} 至 "
+        f"{window.after.observed_at}，业务窗 {window.started_at} 至 {window.finished_at}。"
+        f"命中 {delta.counters.blks_hit} 块，读取 {delta.counters.blks_read} 块，"
+        f"逻辑访问 {delta.counters.logical_blocks} 块，锁等待峰值 {evidence.postgres.locks_waiting_peak}，"
+        f"实例级 WAL 增长 {evidence.postgres.wal_growth_bytes} 字节，库大小 "
+        f"{evidence.postgres.database_bytes} 字节，并发采样 {evidence.execution.sample_count} 次。"
+        f"{delta.statement_source}"
     )
     return tuple(notes)
 

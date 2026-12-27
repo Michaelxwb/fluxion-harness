@@ -1,0 +1,8040 @@
+{
+  "tag": "calibration-A",
+  "seconds": 18.009466457995586,
+  "idle": [
+    {
+      "fingerprint": "74b4358c78cb7e19",
+      "tables": [
+        "runtime.memory_consolidation_job",
+        "runtime.run_record"
+      ],
+      "calls": 8.0,
+      "blocks": 1792.0,
+      "reads": 0.0,
+      "database_ms": 6.0632,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d13d0423d761e84a",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 6.0,
+      "blocks": 588.0,
+      "reads": 0.0,
+      "database_ms": 1.4745,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1a2ef058cf1e4c62",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 6.0,
+      "blocks": 528.0,
+      "reads": 0.0,
+      "database_ms": 1.3499,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5aea2fdc0f1ff48b",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 222.0,
+      "reads": 0.0,
+      "database_ms": 0.3685,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "235c7d638ce18661",
+      "tables": [
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox",
+        "runtime.canonical_event"
+      ],
+      "calls": 142.0,
+      "blocks": 142.0,
+      "reads": 0.0,
+      "database_ms": 1.3216,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2265f01d43888cce",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 112.0,
+      "reads": 0.0,
+      "database_ms": 0.115,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d1676e0fab54512d",
+      "tables": [
+        "task.task_execution",
+        "task.task_delivery",
+        "task.runtime_result_outbox",
+        "task.message_outbox"
+      ],
+      "calls": 1.0,
+      "blocks": 88.0,
+      "reads": 0.0,
+      "database_ms": 0.1669,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "92db647390be08e6",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 16.0,
+      "blocks": 48.0,
+      "reads": 0.0,
+      "database_ms": 0.2389,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "56a82f2ea24d43c2",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 36.0,
+      "blocks": 38.0,
+      "reads": 0.0,
+      "database_ms": 0.5172,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "94efe20d7029a77d",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 36.0,
+      "blocks": 38.0,
+      "reads": 0.0,
+      "database_ms": 1.4206,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ebe0f87222b34dc1",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 12.0,
+      "blocks": 36.0,
+      "reads": 0.0,
+      "database_ms": 0.8749,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "23b949172fa655ba",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 28.0,
+      "reads": 0.0,
+      "database_ms": 0.0364,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e8bcb15e6e6c1181",
+      "tables": [
+        "runtime.learning_job"
+      ],
+      "calls": 28.0,
+      "blocks": 28.0,
+      "reads": 0.0,
+      "database_ms": 0.2966,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a96765912422055a",
+      "tables": [
+        "task.task_delivery",
+        "task.task_execution",
+        "task.task_schedule_revision",
+        "task.delivery_route",
+        "task.runtime_result_outbox",
+        "task.task_human_interaction"
+      ],
+      "calls": 13.0,
+      "blocks": 26.0,
+      "reads": 0.0,
+      "database_ms": 0.1331,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e35fe78cd9ef760a",
+      "tables": [
+        "task.task_delivery",
+        "task.task_human_interaction",
+        "task.task_execution",
+        "task.task_schedule_revision"
+      ],
+      "calls": 13.0,
+      "blocks": 26.0,
+      "reads": 0.0,
+      "database_ms": 0.1795,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "82f5b84b74e8e1f9",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 12.0,
+      "blocks": 24.0,
+      "reads": 0.0,
+      "database_ms": 0.1339,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0f796a0fa3d893b7",
+      "tables": [
+        "runtime.run_interrupt"
+      ],
+      "calls": 18.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.183,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1bdae4424e495819",
+      "tables": [
+        "runtime.user_memory"
+      ],
+      "calls": 18.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.2204,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "72b1d08b8c878366",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 1.0,
+      "blocks": 12.0,
+      "reads": 0.0,
+      "database_ms": 0.0227,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "60d05fc188ec57a6",
+      "tables": [
+        "control.platform_setting"
+      ],
+      "calls": 3.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0628,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3eedfd91af9e78bf",
+      "tables": [
+        "task.task_schedule",
+        "task.task_schedule_revision",
+        "task.delivery_route"
+      ],
+      "calls": 6.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0674,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d551ecdb0e9296aa",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 1.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.006,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "be3a0c74eab12273",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 3.0,
+      "blocks": 3.0,
+      "reads": 0.0,
+      "database_ms": 0.0054,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c6245e5317a73ead",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 3.0,
+      "blocks": 3.0,
+      "reads": 0.0,
+      "database_ms": 0.0177,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8e6aee4f939a725a",
+      "tables": [
+        "control.model_definition",
+        "control.model_credential",
+        "control.model_quota_group"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0135,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "86692877cd2c74dd",
+      "tables": [
+        "task.task_human_interaction"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0073,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bfc8dc2dcd629ba2",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0049,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a1ab12b49d76d4cc",
+      "tables": [
+        "runtime.channel_upload"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7c38ffeb2ac5746a",
+      "tables": [
+        "task.task_schedule_draft"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0037,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2c935f753cabfd1c",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0046,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "371a29cac4c286f4",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0087,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b8f4ada5299f5924",
+      "tables": [
+        "runtime.artifact",
+        "task.task_execution"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ffbab557110274e0",
+      "tables": [
+        "task.task_schedule_draft"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "eeb4e1a1fb0f2dba",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0074,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "db688ae13b183d71",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 1.0,
+      "reads": 0.0,
+      "database_ms": 0.0073,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e06ff80a5d4faa00",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 1.0,
+      "blocks": 1.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a7f1c2a18979e316",
+      "tables": [
+        "task.schedule_fire",
+        "task.task_execution"
+      ],
+      "calls": 1.0,
+      "blocks": 1.0,
+      "reads": 0.0,
+      "database_ms": 0.0047,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a779a6b5cb5da6dd",
+      "tables": [
+        "runtime.runtime_snapshot",
+        "runtime.run_record",
+        "runtime.run_continuation",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 1.0,
+      "blocks": 1.0,
+      "reads": 0.0,
+      "database_ms": 0.0052,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e6234d55476ba772",
+      "tables": [
+        "task.message_outbox"
+      ],
+      "calls": 12.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.1498,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7fb4b5a7dca2722f",
+      "tables": [],
+      "calls": 173.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 1.2378,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a8402858d4f1e1d2",
+      "tables": [],
+      "calls": 1885.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.7107,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "300d0bbf6c73bc1d",
+      "tables": [],
+      "calls": 184.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.4365,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7b1c1005114388a0",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 143.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 1.7245,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "733890174bf9454d",
+      "tables": [
+        "runtime.tool_control_outbox"
+      ],
+      "calls": 144.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 1.6054,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "165a22d8eabe300a",
+      "tables": [],
+      "calls": 22.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.069,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0b54e596a2ef21b5",
+      "tables": [
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 142.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 1.5854,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "79663c1d3b43ceaf",
+      "tables": [],
+      "calls": 458.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.1655,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a51db0b4424aa7e5",
+      "tables": [
+        "runtime.tool_result_inbox",
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 144.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 2.6412,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "587fa628a9fe4642",
+      "tables": [],
+      "calls": 1600.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.4116,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d20b37ae44f2804c",
+      "tables": [],
+      "calls": 1.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6582a02248850a63",
+      "tables": [
+        "task.runtime_result_outbox"
+      ],
+      "calls": 72.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.8579,
+      "wal": 0.0
+    }
+  ],
+  "prior": [
+    {
+      "fingerprint": "92db647390be08e6",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 1235.0,
+      "blocks": 519899.0,
+      "reads": 0.0,
+      "database_ms": 175.3558,
+      "wal": 22518.0
+    },
+    {
+      "fingerprint": "c52ba7872f20e38b",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 22375.0,
+      "blocks": 381456.0,
+      "reads": 3.0,
+      "database_ms": 8644.903,
+      "wal": 22925435.0
+    },
+    {
+      "fingerprint": "d915613a951ef11a",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 4473.0,
+      "blocks": 369269.0,
+      "reads": 0.0,
+      "database_ms": 1997.5419,
+      "wal": 56242.0
+    },
+    {
+      "fingerprint": "5554201f3c589280",
+      "tables": [
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 60.0,
+      "blocks": 182580.0,
+      "reads": 0.0,
+      "database_ms": 54.3106,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "982e494fa7eb0271",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 528.0,
+      "blocks": 133216.0,
+      "reads": 0.0,
+      "database_ms": 36.3297,
+      "wal": 4260.0
+    },
+    {
+      "fingerprint": "1c862f20c2923c0b",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 10129.0,
+      "blocks": 125497.0,
+      "reads": 0.0,
+      "database_ms": 1879.6079,
+      "wal": 4657892.0
+    },
+    {
+      "fingerprint": "a4cdaa8709cb5a73",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.conversation"
+      ],
+      "calls": 11582.0,
+      "blocks": 120338.0,
+      "reads": 0.0,
+      "database_ms": 2867.0113,
+      "wal": 26106.0
+    },
+    {
+      "fingerprint": "e46cc996aa75b313",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.schedule_fire",
+        "task.task_schedule_revision"
+      ],
+      "calls": 528.0,
+      "blocks": 115067.0,
+      "reads": 0.0,
+      "database_ms": 43.7496,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "235c7d638ce18661",
+      "tables": [
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox",
+        "runtime.canonical_event"
+      ],
+      "calls": 5741.0,
+      "blocks": 94036.0,
+      "reads": 0.0,
+      "database_ms": 164.2695,
+      "wal": 7692.0
+    },
+    {
+      "fingerprint": "f0e89376f86f557d",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.schedule_fire",
+        "task.task_schedule_revision"
+      ],
+      "calls": 1.0,
+      "blocks": 89739.0,
+      "reads": 0.0,
+      "database_ms": 15.1394,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a10f953143f32239",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 5149.0,
+      "blocks": 87482.0,
+      "reads": 0.0,
+      "database_ms": 922.4108,
+      "wal": 3445946.0
+    },
+    {
+      "fingerprint": "da47b93a8c6b13f9",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 1146.0,
+      "blocks": 77852.0,
+      "reads": 0.0,
+      "database_ms": 742.2189,
+      "wal": 67666.0
+    },
+    {
+      "fingerprint": "a51db0b4424aa7e5",
+      "tables": [
+        "runtime.tool_result_inbox",
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 5601.0,
+      "blocks": 71858.0,
+      "reads": 0.0,
+      "database_ms": 189.547,
+      "wal": 2312.0
+    },
+    {
+      "fingerprint": "b5fbe657469935d0",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 2025.0,
+      "blocks": 70234.0,
+      "reads": 2.0,
+      "database_ms": 993.0578,
+      "wal": 3271367.0
+    },
+    {
+      "fingerprint": "67d7c1276bb767b1",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2025.0,
+      "blocks": 63371.0,
+      "reads": 0.0,
+      "database_ms": 395.9328,
+      "wal": 24758.0
+    },
+    {
+      "fingerprint": "bc4a99c3e2cc36f0",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2025.0,
+      "blocks": 56475.0,
+      "reads": 2.0,
+      "database_ms": 1169.9779,
+      "wal": 3631821.0
+    },
+    {
+      "fingerprint": "eff26ce399fe8230",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 4.0,
+      "blocks": 55464.0,
+      "reads": 0.0,
+      "database_ms": 14.5214,
+      "wal": 365618.0
+    },
+    {
+      "fingerprint": "1ec65eb26cc7c5ac",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 4046.0,
+      "blocks": 54952.0,
+      "reads": 0.0,
+      "database_ms": 760.7172,
+      "wal": 1720.0
+    },
+    {
+      "fingerprint": "b2dfb0499607e5d6",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2025.0,
+      "blocks": 53872.0,
+      "reads": 0.0,
+      "database_ms": 557.856,
+      "wal": 3136595.0
+    },
+    {
+      "fingerprint": "5a4c74d896b7cf8f",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 2448.0,
+      "blocks": 44446.0,
+      "reads": 2.0,
+      "database_ms": 958.2536,
+      "wal": 2514949.0
+    },
+    {
+      "fingerprint": "8a633e8fbbd872f3",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2021.0,
+      "blocks": 43629.0,
+      "reads": 0.0,
+      "database_ms": 499.8764,
+      "wal": 3000306.0
+    },
+    {
+      "fingerprint": "10e0954f57927893",
+      "tables": [
+        "runtime.run_continuation",
+        "runtime.canonical_event"
+      ],
+      "calls": 2021.0,
+      "blocks": 42261.0,
+      "reads": 2.0,
+      "database_ms": 811.5113,
+      "wal": 1946232.0
+    },
+    {
+      "fingerprint": "ace3010f67c8e806",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 522.0,
+      "blocks": 41301.0,
+      "reads": 0.0,
+      "database_ms": 19.1672,
+      "wal": 228969.0
+    },
+    {
+      "fingerprint": "02de1eea0748db20",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 1602.0,
+      "blocks": 40362.0,
+      "reads": 0.0,
+      "database_ms": 96.6545,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "adb3e6adfb946496",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "control.bot_account"
+      ],
+      "calls": 4050.0,
+      "blocks": 39309.0,
+      "reads": 0.0,
+      "database_ms": 534.8465,
+      "wal": 7908.0
+    },
+    {
+      "fingerprint": "1e869ba6521d6db0",
+      "tables": [
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 522.0,
+      "blocks": 38985.0,
+      "reads": 0.0,
+      "database_ms": 17.2036,
+      "wal": 2358.0
+    },
+    {
+      "fingerprint": "302f41b633fb623c",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 2025.0,
+      "blocks": 38973.0,
+      "reads": 0.0,
+      "database_ms": 577.3909,
+      "wal": 306917.0
+    },
+    {
+      "fingerprint": "fbd5d9574c77bf9a",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 522.0,
+      "blocks": 37777.0,
+      "reads": 0.0,
+      "database_ms": 11.0053,
+      "wal": 3606.0
+    },
+    {
+      "fingerprint": "efc1dba8f3fb9cca",
+      "tables": [
+        "task.schedule_fire",
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 35194.0,
+      "reads": 4.0,
+      "database_ms": 107.5251,
+      "wal": 3000381.0
+    },
+    {
+      "fingerprint": "518dc1c22c8d3661",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 62.0,
+      "blocks": 34517.0,
+      "reads": 0.0,
+      "database_ms": 173.9781,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "93f15fadf3a85f79",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 1528.0,
+      "blocks": 31652.0,
+      "reads": 0.0,
+      "database_ms": 16.4705,
+      "wal": 1089120.0
+    },
+    {
+      "fingerprint": "74b4358c78cb7e19",
+      "tables": [
+        "runtime.memory_consolidation_job",
+        "runtime.run_record"
+      ],
+      "calls": 192.0,
+      "blocks": 31183.0,
+      "reads": 0.0,
+      "database_ms": 111.9325,
+      "wal": 398.0
+    },
+    {
+      "fingerprint": "ebb17257dd196408",
+      "tables": [
+        "runtime.tool_result_inbox",
+        "runtime.tool_operation",
+        "runtime.canonical_event",
+        "runtime.run_record"
+      ],
+      "calls": 2021.0,
+      "blocks": 28187.0,
+      "reads": 0.0,
+      "database_ms": 78.2943,
+      "wal": 596.0
+    },
+    {
+      "fingerprint": "170411860ecf1878",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2021.0,
+      "blocks": 27599.0,
+      "reads": 0.0,
+      "database_ms": 221.2638,
+      "wal": 1285189.0
+    },
+    {
+      "fingerprint": "db8f4ddbcf25d839",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 1530.0,
+      "blocks": 27580.0,
+      "reads": 0.0,
+      "database_ms": 120.739,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "515dc73d92a90d9d",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2025.0,
+      "blocks": 25628.0,
+      "reads": 0.0,
+      "database_ms": 369.0283,
+      "wal": 346336.0
+    },
+    {
+      "fingerprint": "d13d0423d761e84a",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 286.0,
+      "blocks": 25309.0,
+      "reads": 0.0,
+      "database_ms": 63.9927,
+      "wal": 5562.0
+    },
+    {
+      "fingerprint": "a787b445771c1dbe",
+      "tables": [
+        "runtime.run_record",
+        "runtime.canonical_event",
+        "runtime.conversation"
+      ],
+      "calls": 2025.0,
+      "blocks": 24854.0,
+      "reads": 0.0,
+      "database_ms": 388.8936,
+      "wal": 4338.0
+    },
+    {
+      "fingerprint": "0e97943393c36876",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 24191.0,
+      "reads": 0.0,
+      "database_ms": 52.141,
+      "wal": 1038119.0
+    },
+    {
+      "fingerprint": "2d71becd3c16b524",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 2547.0,
+      "blocks": 24002.0,
+      "reads": 3.0,
+      "database_ms": 521.1723,
+      "wal": 1987862.0
+    },
+    {
+      "fingerprint": "70b4283a010047c7",
+      "tables": [
+        "runtime.model_invocation_audit"
+      ],
+      "calls": 2025.0,
+      "blocks": 23507.0,
+      "reads": 2.0,
+      "database_ms": 388.4936,
+      "wal": 1477851.0
+    },
+    {
+      "fingerprint": "946e6e645db53459",
+      "tables": [
+        "task.task_schedule",
+        "task.schedule_fire",
+        "task.task_execution"
+      ],
+      "calls": 60.0,
+      "blocks": 23160.0,
+      "reads": 0.0,
+      "database_ms": 18.1335,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4ad7dd3e952e20c5",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 1602.0,
+      "blocks": 22450.0,
+      "reads": 0.0,
+      "database_ms": 316.7357,
+      "wal": 1027552.0
+    },
+    {
+      "fingerprint": "f21a6e4619aaa777",
+      "tables": [
+        "control.model_deployment",
+        "control.model_credential",
+        "control.model_definition"
+      ],
+      "calls": 3471.0,
+      "blocks": 21648.0,
+      "reads": 0.0,
+      "database_ms": 239.5726,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "00d51dd47101b1cc",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 2021.0,
+      "blocks": 20795.0,
+      "reads": 0.0,
+      "database_ms": 462.4247,
+      "wal": 1354499.0
+    },
+    {
+      "fingerprint": "1a2ef058cf1e4c62",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 286.0,
+      "blocks": 20334.0,
+      "reads": 0.0,
+      "database_ms": 54.1324,
+      "wal": 1428.0
+    },
+    {
+      "fingerprint": "a5f9f060751c82ee",
+      "tables": [
+        "task.task_schedule_revision"
+      ],
+      "calls": 1528.0,
+      "blocks": 20331.0,
+      "reads": 2.0,
+      "database_ms": 32.5821,
+      "wal": 1197639.0
+    },
+    {
+      "fingerprint": "dc6612632c051d12",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 8.0,
+      "blocks": 18426.0,
+      "reads": 0.0,
+      "database_ms": 8.7874,
+      "wal": 600850.0
+    },
+    {
+      "fingerprint": "ebe0f87222b34dc1",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 570.0,
+      "blocks": 18199.0,
+      "reads": 0.0,
+      "database_ms": 14.1733,
+      "wal": 238.0
+    },
+    {
+      "fingerprint": "4eb040a59e5c78d3",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 4437.0,
+      "blocks": 17922.0,
+      "reads": 0.0,
+      "database_ms": 506.6297,
+      "wal": 250095.0
+    },
+    {
+      "fingerprint": "c5e48c0599f2f9b6",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 4437.0,
+      "blocks": 17849.0,
+      "reads": 0.0,
+      "database_ms": 253.6056,
+      "wal": 243215.0
+    },
+    {
+      "fingerprint": "8512693c443502e0",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2021.0,
+      "blocks": 17599.0,
+      "reads": 0.0,
+      "database_ms": 144.3393,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f102dc771931b6aa",
+      "tables": [
+        "runtime.conversation",
+        "runtime.canonical_event"
+      ],
+      "calls": 2025.0,
+      "blocks": 17587.0,
+      "reads": 0.0,
+      "database_ms": 374.0128,
+      "wal": 1718.0
+    },
+    {
+      "fingerprint": "4829aa66a4a74fd9",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 4050.0,
+      "blocks": 17537.0,
+      "reads": 0.0,
+      "database_ms": 336.8462,
+      "wal": 222961.0
+    },
+    {
+      "fingerprint": "bbfac18c8fd420c9",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_interrupt"
+      ],
+      "calls": 2025.0,
+      "blocks": 17421.0,
+      "reads": 0.0,
+      "database_ms": 98.53,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "018ae8908e216d5e",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2021.0,
+      "blocks": 17092.0,
+      "reads": 0.0,
+      "database_ms": 98.3925,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1d0e90422e18b4b3",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2025.0,
+      "blocks": 16991.0,
+      "reads": 0.0,
+      "database_ms": 125.3016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6881375ce3d3b61e",
+      "tables": [
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 2296.0,
+      "blocks": 16814.0,
+      "reads": 0.0,
+      "database_ms": 443.2097,
+      "wal": 214003.0
+    },
+    {
+      "fingerprint": "1934131e004a8683",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 1528.0,
+      "blocks": 16284.0,
+      "reads": 2.0,
+      "database_ms": 19.0599,
+      "wal": 1162790.0
+    },
+    {
+      "fingerprint": "8b614b552db7cdfa",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 16220.0,
+      "reads": 0.0,
+      "database_ms": 42.5322,
+      "wal": 961547.0
+    },
+    {
+      "fingerprint": "f1ffe5bfc1b5a000",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 4050.0,
+      "blocks": 16114.0,
+      "reads": 0.0,
+      "database_ms": 640.0722,
+      "wal": 225112.0
+    },
+    {
+      "fingerprint": "2d85ddfe5abe3a19",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 2.0,
+      "blocks": 16031.0,
+      "reads": 0.0,
+      "database_ms": 8.738,
+      "wal": 669531.0
+    },
+    {
+      "fingerprint": "5731e95f522d4772",
+      "tables": [
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 2021.0,
+      "blocks": 15786.0,
+      "reads": 0.0,
+      "database_ms": 264.3471,
+      "wal": 221612.0
+    },
+    {
+      "fingerprint": "103c6f4d77b02c84",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 15288.0,
+      "reads": 0.0,
+      "database_ms": 35.8016,
+      "wal": 3368.0
+    },
+    {
+      "fingerprint": "bee1bdbb2078aebe",
+      "tables": [
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 2025.0,
+      "blocks": 15286.0,
+      "reads": 0.0,
+      "database_ms": 271.1991,
+      "wal": 8738.0
+    },
+    {
+      "fingerprint": "9decedf21857e88f",
+      "tables": [
+        "control.model_deployment",
+        "control.model_definition",
+        "control.model_credential"
+      ],
+      "calls": 2547.0,
+      "blocks": 15282.0,
+      "reads": 0.0,
+      "database_ms": 122.9664,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bbbd1a27821bfa7a",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 4050.0,
+      "blocks": 14968.0,
+      "reads": 0.0,
+      "database_ms": 237.6879,
+      "wal": 115461.0
+    },
+    {
+      "fingerprint": "5e638d4a0f9d2f83",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2025.0,
+      "blocks": 14767.0,
+      "reads": 2.0,
+      "database_ms": 441.0186,
+      "wal": 150589.0
+    },
+    {
+      "fingerprint": "666477ed7614e843",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 1566.0,
+      "blocks": 14315.0,
+      "reads": 0.0,
+      "database_ms": 65.9965,
+      "wal": 1353679.0
+    },
+    {
+      "fingerprint": "f3be1726704542de",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 2025.0,
+      "blocks": 13149.0,
+      "reads": 0.0,
+      "database_ms": 185.7974,
+      "wal": 753060.0
+    },
+    {
+      "fingerprint": "114cc6fe5e4193af",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2025.0,
+      "blocks": 12703.0,
+      "reads": 0.0,
+      "database_ms": 408.2824,
+      "wal": 120035.0
+    },
+    {
+      "fingerprint": "f1a135b4c45b96ed",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 25.0,
+      "blocks": 12626.0,
+      "reads": 0.0,
+      "database_ms": 15.3725,
+      "wal": 2460.0
+    },
+    {
+      "fingerprint": "dbc2ddc7dc530b76",
+      "tables": [
+        "control.agent_access_grant",
+        "control.agent_definition"
+      ],
+      "calls": 2976.0,
+      "blocks": 12586.0,
+      "reads": 0.0,
+      "database_ms": 75.2438,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b13658adc9cd26f8",
+      "tables": [
+        "runtime.channel_notification_feed"
+      ],
+      "calls": 2025.0,
+      "blocks": 12106.0,
+      "reads": 2.0,
+      "database_ms": 428.8851,
+      "wal": 426857.0
+    },
+    {
+      "fingerprint": "5214e2804e286333",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2021.0,
+      "blocks": 11480.0,
+      "reads": 0.0,
+      "database_ms": 236.0966,
+      "wal": 250302.0
+    },
+    {
+      "fingerprint": "9b1694edb94d7635",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 11434.0,
+      "reads": 0.0,
+      "database_ms": 29.5294,
+      "wal": 30934.0
+    },
+    {
+      "fingerprint": "780230ce8af527cf",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_submission"
+      ],
+      "calls": 2025.0,
+      "blocks": 11371.0,
+      "reads": 0.0,
+      "database_ms": 82.992,
+      "wal": 1514.0
+    },
+    {
+      "fingerprint": "f1fa8add093cd372",
+      "tables": [
+        "runtime.conversation",
+        "runtime.canonical_event"
+      ],
+      "calls": 2025.0,
+      "blocks": 11151.0,
+      "reads": 0.0,
+      "database_ms": 77.6158,
+      "wal": 4336.0
+    },
+    {
+      "fingerprint": "38fa8bcf1f52cc55",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 522.0,
+      "blocks": 11141.0,
+      "reads": 0.0,
+      "database_ms": 20.637,
+      "wal": 386335.0
+    },
+    {
+      "fingerprint": "028b435f681703ca",
+      "tables": [
+        "runtime.run_record",
+        "runtime.canonical_event"
+      ],
+      "calls": 18.0,
+      "blocks": 11074.0,
+      "reads": 0.0,
+      "database_ms": 25.8832,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "58d87556c93b34a1",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2024.0,
+      "blocks": 10647.0,
+      "reads": 0.0,
+      "database_ms": 346.5931,
+      "wal": 284517.0
+    },
+    {
+      "fingerprint": "1660152cd9b20d76",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 17.0,
+      "blocks": 10555.0,
+      "reads": 0.0,
+      "database_ms": 27.5813,
+      "wal": 1820.0
+    },
+    {
+      "fingerprint": "435c09f11bfd8ac4",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2025.0,
+      "blocks": 10481.0,
+      "reads": 0.0,
+      "database_ms": 84.2064,
+      "wal": 946.0
+    },
+    {
+      "fingerprint": "ee77985db284fa67",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 2088.0,
+      "blocks": 10381.0,
+      "reads": 0.0,
+      "database_ms": 31.086,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "559b3f8aca9963fa",
+      "tables": [],
+      "calls": 301.0,
+      "blocks": 10286.0,
+      "reads": 0.0,
+      "database_ms": 40.0956,
+      "wal": 198.0
+    },
+    {
+      "fingerprint": "525d90521e4c1a26",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 1050.0,
+      "blocks": 9848.0,
+      "reads": 2.0,
+      "database_ms": 36.9543,
+      "wal": 917535.0
+    },
+    {
+      "fingerprint": "6f85982f403f886d",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 62.0,
+      "blocks": 9633.0,
+      "reads": 0.0,
+      "database_ms": 39.6316,
+      "wal": 504.0
+    },
+    {
+      "fingerprint": "2b1f088ff98dc37d",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 522.0,
+      "blocks": 9455.0,
+      "reads": 0.0,
+      "database_ms": 19.6998,
+      "wal": 1278565.0
+    },
+    {
+      "fingerprint": "155af9547644bc4d",
+      "tables": [
+        "control.agent_access_grant"
+      ],
+      "calls": 555.0,
+      "blocks": 9436.0,
+      "reads": 2.0,
+      "database_ms": 16.0192,
+      "wal": 310057.0
+    },
+    {
+      "fingerprint": "743c0a5d710e6597",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 2025.0,
+      "blocks": 9277.0,
+      "reads": 0.0,
+      "database_ms": 52.5127,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "64ed9010e74dcb44",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 624.0,
+      "blocks": 9018.0,
+      "reads": 0.0,
+      "database_ms": 12.9462,
+      "wal": 3150.0
+    },
+    {
+      "fingerprint": "74dc1539724266d8",
+      "tables": [
+        "control.chat_session"
+      ],
+      "calls": 197.0,
+      "blocks": 8785.0,
+      "reads": 2.0,
+      "database_ms": 40.0279,
+      "wal": 167480.0
+    },
+    {
+      "fingerprint": "c0f521300bf403c2",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 4437.0,
+      "blocks": 8460.0,
+      "reads": 0.0,
+      "database_ms": 41.5337,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "60d05fc188ec57a6",
+      "tables": [
+        "control.platform_setting"
+      ],
+      "calls": 3958.0,
+      "blocks": 8315.0,
+      "reads": 0.0,
+      "database_ms": 70.4792,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30b6dee322abcbb0",
+      "tables": [
+        "runtime.memory_scope",
+        "runtime.user_memory",
+        "runtime.learning_family_control"
+      ],
+      "calls": 2025.0,
+      "blocks": 8235.0,
+      "reads": 0.0,
+      "database_ms": 32.3223,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0c3ed8f4bf109546",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 4050.0,
+      "blocks": 8066.0,
+      "reads": 0.0,
+      "database_ms": 54.8283,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "535aa973afbe6b9e",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_submission"
+      ],
+      "calls": 495.0,
+      "blocks": 8033.0,
+      "reads": 0.0,
+      "database_ms": 39.615,
+      "wal": 424.0
+    },
+    {
+      "fingerprint": "2d6b39899b89b844",
+      "tables": [
+        "control.chat_access_token"
+      ],
+      "calls": 548.0,
+      "blocks": 8006.0,
+      "reads": 2.0,
+      "database_ms": 23.1644,
+      "wal": 558238.0
+    },
+    {
+      "fingerprint": "0d1a9e14cf84eaeb",
+      "tables": [
+        "runtime.runtime_snapshot",
+        "runtime.run_submission"
+      ],
+      "calls": 1530.0,
+      "blocks": 7963.0,
+      "reads": 0.0,
+      "database_ms": 75.2466,
+      "wal": 5280.0
+    },
+    {
+      "fingerprint": "7baabe728581f1ea",
+      "tables": [
+        "control.model_deployment"
+      ],
+      "calls": 2547.0,
+      "blocks": 7641.0,
+      "reads": 0.0,
+      "database_ms": 131.6923,
+      "wal": 157606.0
+    },
+    {
+      "fingerprint": "a3091571558189a1",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 2547.0,
+      "blocks": 7641.0,
+      "reads": 0.0,
+      "database_ms": 285.5458,
+      "wal": 209108.0
+    },
+    {
+      "fingerprint": "e7312461252a6092",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 2547.0,
+      "blocks": 7641.0,
+      "reads": 0.0,
+      "database_ms": 127.3856,
+      "wal": 153830.0
+    },
+    {
+      "fingerprint": "10cd48ce82bd0e17",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2025.0,
+      "blocks": 7638.0,
+      "reads": 0.0,
+      "database_ms": 224.7568,
+      "wal": 109674.0
+    },
+    {
+      "fingerprint": "87013a234d12cf35",
+      "tables": [
+        "task.task_execution_checkpoint"
+      ],
+      "calls": 522.0,
+      "blocks": 7320.0,
+      "reads": 2.0,
+      "database_ms": 40.2157,
+      "wal": 539940.0
+    },
+    {
+      "fingerprint": "986ebc001c64414d",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 50.0,
+      "blocks": 7264.0,
+      "reads": 0.0,
+      "database_ms": 31.1832,
+      "wal": 2860.0
+    },
+    {
+      "fingerprint": "c51c9449196b8a6d",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 14.0,
+      "blocks": 7046.0,
+      "reads": 0.0,
+      "database_ms": 4.7912,
+      "wal": 2130.0
+    },
+    {
+      "fingerprint": "4a73a441db1212e1",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1946.0,
+      "blocks": 6967.0,
+      "reads": 0.0,
+      "database_ms": 136.3003,
+      "wal": 2520.0
+    },
+    {
+      "fingerprint": "5bd1398bc261638b",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 13.0,
+      "blocks": 6722.0,
+      "reads": 0.0,
+      "database_ms": 3.7566,
+      "wal": 1862.0
+    },
+    {
+      "fingerprint": "76478a083af25449",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2025.0,
+      "blocks": 6438.0,
+      "reads": 0.0,
+      "database_ms": 325.8418,
+      "wal": 108254.0
+    },
+    {
+      "fingerprint": "87c52e2295bc2623",
+      "tables": [
+        "control.skill",
+        "control.agent_skill_binding",
+        "control.skill_artifact",
+        "control.skill_user_grant"
+      ],
+      "calls": 2976.0,
+      "blocks": 6396.0,
+      "reads": 0.0,
+      "database_ms": 29.5577,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5aa13c049d5df67e",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 825.0,
+      "blocks": 6074.0,
+      "reads": 0.0,
+      "database_ms": 26.2788,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3329390a6af71de7",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2021.0,
+      "blocks": 6063.0,
+      "reads": 0.0,
+      "database_ms": 271.5015,
+      "wal": 251839.0
+    },
+    {
+      "fingerprint": "5879975a02134275",
+      "tables": [
+        "control.agent_definition"
+      ],
+      "calls": 2976.0,
+      "blocks": 5952.0,
+      "reads": 0.0,
+      "database_ms": 48.998,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c376f595730872ac",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 423.0,
+      "blocks": 5660.0,
+      "reads": 0.0,
+      "database_ms": 55.8648,
+      "wal": 279821.0
+    },
+    {
+      "fingerprint": "607fa1b7dab53cd1",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 522.0,
+      "blocks": 5550.0,
+      "reads": 0.0,
+      "database_ms": 35.8654,
+      "wal": 344366.0
+    },
+    {
+      "fingerprint": "de720947f8ba4d87",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2025.0,
+      "blocks": 5492.0,
+      "reads": 0.0,
+      "database_ms": 61.994,
+      "wal": 8054.0
+    },
+    {
+      "fingerprint": "5227160af2a3a287",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 492.0,
+      "blocks": 5188.0,
+      "reads": 0.0,
+      "database_ms": 83.1124,
+      "wal": 72295.0
+    },
+    {
+      "fingerprint": "a83e57fad711bff9",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 449.0,
+      "blocks": 5158.0,
+      "reads": 0.0,
+      "database_ms": 32.0173,
+      "wal": 62.0
+    },
+    {
+      "fingerprint": "d1eabfcc064474d1",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.schedule_fire",
+        "task.task_schedule_revision"
+      ],
+      "calls": 2.0,
+      "blocks": 5087.0,
+      "reads": 0.0,
+      "database_ms": 1.7923,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9a2f7d8483c59bba",
+      "tables": [
+        "control.chat_session",
+        "control.chat_access_token",
+        "control.platform_user"
+      ],
+      "calls": 197.0,
+      "blocks": 4941.0,
+      "reads": 0.0,
+      "database_ms": 6.7835,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0e385fb8ecb1f51d",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 2448.0,
+      "blocks": 4896.0,
+      "reads": 0.0,
+      "database_ms": 58.7254,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f5a64f56f8069066",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 624.0,
+      "blocks": 4547.0,
+      "reads": 0.0,
+      "database_ms": 22.2119,
+      "wal": 28638.0
+    },
+    {
+      "fingerprint": "c5063c0204bb9a8c",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 495.0,
+      "blocks": 4420.0,
+      "reads": 0.0,
+      "database_ms": 19.6732,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "06981bdb47b6b19f",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 1044.0,
+      "blocks": 4348.0,
+      "reads": 0.0,
+      "database_ms": 7.6291,
+      "wal": 61608.0
+    },
+    {
+      "fingerprint": "772b3f73d6924c2e",
+      "tables": [
+        "control.model_deployment"
+      ],
+      "calls": 2025.0,
+      "blocks": 4278.0,
+      "reads": 0.0,
+      "database_ms": 68.8376,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2265f01d43888cce",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 24.0,
+      "blocks": 4259.0,
+      "reads": 0.0,
+      "database_ms": 3.8021,
+      "wal": 56.0
+    },
+    {
+      "fingerprint": "9e2088e7d23bc978",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 1044.0,
+      "blocks": 4170.0,
+      "reads": 0.0,
+      "database_ms": 16.4962,
+      "wal": 61090.0
+    },
+    {
+      "fingerprint": "0105a74ad8992f84",
+      "tables": [
+        "runtime.artifact",
+        "runtime.canonical_event",
+        "runtime.message_delivery"
+      ],
+      "calls": 2025.0,
+      "blocks": 4116.0,
+      "reads": 0.0,
+      "database_ms": 22.2453,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f8b0f95ad8db909e",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2025.0,
+      "blocks": 4114.0,
+      "reads": 0.0,
+      "database_ms": 149.0925,
+      "wal": 3318.0
+    },
+    {
+      "fingerprint": "2c3bf5627c3c4410",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 2021.0,
+      "blocks": 4069.0,
+      "reads": 0.0,
+      "database_ms": 14.5769,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "84487e9833587b5f",
+      "tables": [
+        "runtime.run_admission_policy"
+      ],
+      "calls": 2026.0,
+      "blocks": 4052.0,
+      "reads": 0.0,
+      "database_ms": 24.502,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "285e98aaffc9764e",
+      "tables": [
+        "runtime.memory_scope"
+      ],
+      "calls": 2025.0,
+      "blocks": 4050.0,
+      "reads": 0.0,
+      "database_ms": 13.6546,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9616eabde2bd6eee",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2025.0,
+      "blocks": 4050.0,
+      "reads": 0.0,
+      "database_ms": 4.6781,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b446aaaa095dc931",
+      "tables": [
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 2021.0,
+      "blocks": 4042.0,
+      "reads": 0.0,
+      "database_ms": 12.1935,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ede9a8cdef7176d4",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 2021.0,
+      "blocks": 4042.0,
+      "reads": 0.0,
+      "database_ms": 9.3774,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "15fe50229022f0b0",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 2021.0,
+      "blocks": 3811.0,
+      "reads": 0.0,
+      "database_ms": 27.9807,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9c7e4f250974e494",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 492.0,
+      "blocks": 3789.0,
+      "reads": 0.0,
+      "database_ms": 42.3677,
+      "wal": 64185.0
+    },
+    {
+      "fingerprint": "e03ca632453b99b0",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 2025.0,
+      "blocks": 3769.0,
+      "reads": 0.0,
+      "database_ms": 26.0643,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d6bca3202abe094f",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 423.0,
+      "blocks": 3671.0,
+      "reads": 2.0,
+      "database_ms": 44.4063,
+      "wal": 348202.0
+    },
+    {
+      "fingerprint": "7c54632ede64b08c",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 18.0,
+      "blocks": 3547.0,
+      "reads": 0.0,
+      "database_ms": 4.7325,
+      "wal": 2522.0
+    },
+    {
+      "fingerprint": "179e35ca9f69bf8a",
+      "tables": [
+        "control.platform_user"
+      ],
+      "calls": 548.0,
+      "blocks": 3546.0,
+      "reads": 2.0,
+      "database_ms": 10.0045,
+      "wal": 319174.0
+    },
+    {
+      "fingerprint": "473b0bd300f2d35b",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 57.0,
+      "blocks": 3409.0,
+      "reads": 0.0,
+      "database_ms": 6.1876,
+      "wal": 4158.0
+    },
+    {
+      "fingerprint": "ae8bb38eb6d36373",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 3203.0,
+      "reads": 0.0,
+      "database_ms": 18.6081,
+      "wal": 2466.0
+    },
+    {
+      "fingerprint": "11aa09ba8c7a95bb",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 449.0,
+      "blocks": 2931.0,
+      "reads": 0.0,
+      "database_ms": 22.2866,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c1727d2332c17010",
+      "tables": [
+        "runtime.channel_conversation"
+      ],
+      "calls": 195.0,
+      "blocks": 2897.0,
+      "reads": 3.0,
+      "database_ms": 40.2647,
+      "wal": 149073.0
+    },
+    {
+      "fingerprint": "d16a7dd3eb2e5ba4",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 1.0,
+      "blocks": 2892.0,
+      "reads": 0.0,
+      "database_ms": 1.3202,
+      "wal": 94824.0
+    },
+    {
+      "fingerprint": "1b00b7deb0e659bf",
+      "tables": [
+        "task.schedule_fire"
+      ],
+      "calls": 522.0,
+      "blocks": 2880.0,
+      "reads": 0.0,
+      "database_ms": 7.6198,
+      "wal": 28188.0
+    },
+    {
+      "fingerprint": "5193e6152582724f",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 60.0,
+      "blocks": 2657.0,
+      "reads": 0.0,
+      "database_ms": 5.5511,
+      "wal": 7938.0
+    },
+    {
+      "fingerprint": "7ec3d6c8d42a94be",
+      "tables": [
+        "control.agent_definition",
+        "control.agent_access_grant"
+      ],
+      "calls": 197.0,
+      "blocks": 2594.0,
+      "reads": 0.0,
+      "database_ms": 4.0439,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d27ca15f6d44dcea",
+      "tables": [
+        "runtime.channel_conversation"
+      ],
+      "calls": 228.0,
+      "blocks": 2496.0,
+      "reads": 0.0,
+      "database_ms": 17.8894,
+      "wal": 60215.0
+    },
+    {
+      "fingerprint": "b340b247daee6af6",
+      "tables": [
+        "runtime.channel_conversation"
+      ],
+      "calls": 846.0,
+      "blocks": 2474.0,
+      "reads": 0.0,
+      "database_ms": 24.1302,
+      "wal": 20616.0
+    },
+    {
+      "fingerprint": "1be17b2191314bc9",
+      "tables": [
+        "runtime.runtime_snapshot",
+        "runtime.run_submission"
+      ],
+      "calls": 495.0,
+      "blocks": 2453.0,
+      "reads": 0.0,
+      "database_ms": 13.948,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "724490eeb6adcaf0",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 495.0,
+      "blocks": 2365.0,
+      "reads": 0.0,
+      "database_ms": 85.861,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8db472b4c9b12589",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 10.0,
+      "blocks": 2301.0,
+      "reads": 0.0,
+      "database_ms": 16.1177,
+      "wal": 1282.0
+    },
+    {
+      "fingerprint": "966cee34cbc52147",
+      "tables": [
+        "control.model_deployment",
+        "control.model_credential"
+      ],
+      "calls": 528.0,
+      "blocks": 2112.0,
+      "reads": 0.0,
+      "database_ms": 3.9906,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "673f542818a06518",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 154.0,
+      "blocks": 2100.0,
+      "reads": 0.0,
+      "database_ms": 23.4433,
+      "wal": 25382.0
+    },
+    {
+      "fingerprint": "035e96c59cd2c5b7",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 2082.0,
+      "reads": 0.0,
+      "database_ms": 7.0092,
+      "wal": 30096.0
+    },
+    {
+      "fingerprint": "59b596dd1274c95f",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 2080.0,
+      "reads": 0.0,
+      "database_ms": 3.4172,
+      "wal": 29372.0
+    },
+    {
+      "fingerprint": "8278d6cc53140d22",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 522.0,
+      "blocks": 2066.0,
+      "reads": 0.0,
+      "database_ms": 6.6326,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "66d78e3593e43352",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 522.0,
+      "blocks": 2033.0,
+      "reads": 0.0,
+      "database_ms": 5.529,
+      "wal": 2130.0
+    },
+    {
+      "fingerprint": "a86e8fbd50c95564",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 11.0,
+      "blocks": 1996.0,
+      "reads": 0.0,
+      "database_ms": 28.2707,
+      "wal": 1458.0
+    },
+    {
+      "fingerprint": "fc4e78162ce7d1c0",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.schedule_fire",
+        "task.task_schedule_revision"
+      ],
+      "calls": 9.0,
+      "blocks": 1911.0,
+      "reads": 0.0,
+      "database_ms": 1.4908,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e693a59a354649ab",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 11.0,
+      "blocks": 1876.0,
+      "reads": 0.0,
+      "database_ms": 6.6274,
+      "wal": 1528.0
+    },
+    {
+      "fingerprint": "5aea2fdc0f1ff48b",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 12.0,
+      "blocks": 1818.0,
+      "reads": 0.0,
+      "database_ms": 4.5755,
+      "wal": 62.0
+    },
+    {
+      "fingerprint": "d66db291d0c6f979",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 14.0,
+      "blocks": 1793.0,
+      "reads": 0.0,
+      "database_ms": 2.2251,
+      "wal": 1664.0
+    },
+    {
+      "fingerprint": "3fa8b40a29374a4d",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 492.0,
+      "blocks": 1786.0,
+      "reads": 0.0,
+      "database_ms": 4.8904,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9fc76cbd3a0b5121",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 154.0,
+      "blocks": 1767.0,
+      "reads": 0.0,
+      "database_ms": 8.5742,
+      "wal": 25014.0
+    },
+    {
+      "fingerprint": "77af20d0a389b96a",
+      "tables": [
+        "control.chat_access_token"
+      ],
+      "calls": 197.0,
+      "blocks": 1724.0,
+      "reads": 0.0,
+      "database_ms": 9.8148,
+      "wal": 10638.0
+    },
+    {
+      "fingerprint": "d1676e0fab54512d",
+      "tables": [
+        "task.task_execution",
+        "task.task_delivery",
+        "task.runtime_result_outbox",
+        "task.message_outbox"
+      ],
+      "calls": 24.0,
+      "blocks": 1678.0,
+      "reads": 0.0,
+      "database_ms": 3.6391,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4c4e3295a6e6abf6",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 7.0,
+      "blocks": 1530.0,
+      "reads": 0.0,
+      "database_ms": 1.4731,
+      "wal": 756.0
+    },
+    {
+      "fingerprint": "a7dea02a60e06666",
+      "tables": [
+        "control.chat_access_token"
+      ],
+      "calls": 197.0,
+      "blocks": 1527.0,
+      "reads": 0.0,
+      "database_ms": 6.3048,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "56a82f2ea24d43c2",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 1365.0,
+      "blocks": 1494.0,
+      "reads": 0.0,
+      "database_ms": 20.9507,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "31b8566390e92c1f",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 21.0,
+      "blocks": 1487.0,
+      "reads": 0.0,
+      "database_ms": 4.2981,
+      "wal": 2166.0
+    },
+    {
+      "fingerprint": "d85859c3aa39e62b",
+      "tables": [
+        "runtime.channel_notification_feed"
+      ],
+      "calls": 825.0,
+      "blocks": 1485.0,
+      "reads": 0.0,
+      "database_ms": 12.3092,
+      "wal": 226.0
+    },
+    {
+      "fingerprint": "68a1d66f62887330",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 7.0,
+      "blocks": 1478.0,
+      "reads": 0.0,
+      "database_ms": 14.4442,
+      "wal": 1390.0
+    },
+    {
+      "fingerprint": "94efe20d7029a77d",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 1365.0,
+      "blocks": 1453.0,
+      "reads": 0.0,
+      "database_ms": 59.8926,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3eedfd91af9e78bf",
+      "tables": [
+        "task.task_schedule",
+        "task.task_schedule_revision",
+        "task.delivery_route"
+      ],
+      "calls": 290.0,
+      "blocks": 1429.0,
+      "reads": 0.0,
+      "database_ms": 5.054,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "15473e057f20076e",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 6.0,
+      "blocks": 1391.0,
+      "reads": 0.0,
+      "database_ms": 2.6794,
+      "wal": 648.0
+    },
+    {
+      "fingerprint": "db688ae13b183d71",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 23.0,
+      "blocks": 1373.0,
+      "reads": 0.0,
+      "database_ms": 1.429,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "428c0b2fc23c21fb",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 7.0,
+      "blocks": 1321.0,
+      "reads": 0.0,
+      "database_ms": 1.2871,
+      "wal": 822.0
+    },
+    {
+      "fingerprint": "ffa27a90326e9118",
+      "tables": [
+        "task.task_schedule_revision"
+      ],
+      "calls": 522.0,
+      "blocks": 1308.0,
+      "reads": 0.0,
+      "database_ms": 3.2895,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1eba7b14a6cc704f",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 423.0,
+      "blocks": 1299.0,
+      "reads": 0.0,
+      "database_ms": 6.3628,
+      "wal": 176.0
+    },
+    {
+      "fingerprint": "a96765912422055a",
+      "tables": [
+        "task.task_delivery",
+        "task.task_execution",
+        "task.task_schedule_revision",
+        "task.delivery_route",
+        "task.runtime_result_outbox",
+        "task.task_human_interaction"
+      ],
+      "calls": 569.0,
+      "blocks": 1207.0,
+      "reads": 0.0,
+      "database_ms": 4.9654,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e8bcb15e6e6c1181",
+      "tables": [
+        "runtime.learning_job"
+      ],
+      "calls": 1135.0,
+      "blocks": 1159.0,
+      "reads": 0.0,
+      "database_ms": 11.7095,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e35fe78cd9ef760a",
+      "tables": [
+        "task.task_delivery",
+        "task.task_human_interaction",
+        "task.task_execution",
+        "task.task_schedule_revision"
+      ],
+      "calls": 569.0,
+      "blocks": 1153.0,
+      "reads": 0.0,
+      "database_ms": 6.0139,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "23b949172fa655ba",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 24.0,
+      "blocks": 1144.0,
+      "reads": 0.0,
+      "database_ms": 2.8563,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "82f5b84b74e8e1f9",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 570.0,
+      "blocks": 1122.0,
+      "reads": 0.0,
+      "database_ms": 6.0029,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7b1c1005114388a0",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 5600.0,
+      "blocks": 1120.0,
+      "reads": 0.0,
+      "database_ms": 104.8297,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9a085de313ff4156",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 47.0,
+      "blocks": 1114.0,
+      "reads": 0.0,
+      "database_ms": 3.0306,
+      "wal": 10216.0
+    },
+    {
+      "fingerprint": "8f75674ad405e544",
+      "tables": [
+        "runtime.memory_scope"
+      ],
+      "calls": 528.0,
+      "blocks": 1056.0,
+      "reads": 0.0,
+      "database_ms": 1.0248,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4858b6bb0c22e8e3",
+      "tables": [
+        "runtime.user_memory"
+      ],
+      "calls": 528.0,
+      "blocks": 1056.0,
+      "reads": 0.0,
+      "database_ms": 1.2201,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3b969673884ced48",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 528.0,
+      "blocks": 1056.0,
+      "reads": 0.0,
+      "database_ms": 4.4384,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2ede5dff66a3331a",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 4.0,
+      "blocks": 1013.0,
+      "reads": 0.0,
+      "database_ms": 0.8107,
+      "wal": 496.0
+    },
+    {
+      "fingerprint": "14c4cdab9943f0a3",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 11.0,
+      "blocks": 872.0,
+      "reads": 0.0,
+      "database_ms": 13.213,
+      "wal": 1462.0
+    },
+    {
+      "fingerprint": "6d1db3fe8f492ead",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 154.0,
+      "blocks": 861.0,
+      "reads": 0.0,
+      "database_ms": 2.3487,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "28f54e4f075259c8",
+      "tables": [
+        "task.task_execution_checkpoint"
+      ],
+      "calls": 522.0,
+      "blocks": 843.0,
+      "reads": 0.0,
+      "database_ms": 3.7032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d4b8f44c0f91c208",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 6.0,
+      "blocks": 841.0,
+      "reads": 0.0,
+      "database_ms": 0.9825,
+      "wal": 704.0
+    },
+    {
+      "fingerprint": "51e47fbd08fdfa2c",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 3.0,
+      "blocks": 818.0,
+      "reads": 0.0,
+      "database_ms": 0.8819,
+      "wal": 660.0
+    },
+    {
+      "fingerprint": "cfa2d32444207971",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 299.0,
+      "blocks": 818.0,
+      "reads": 0.0,
+      "database_ms": 2.1212,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "72f7058590435de3",
+      "tables": [
+        "control.platform_user"
+      ],
+      "calls": 197.0,
+      "blocks": 789.0,
+      "reads": 0.0,
+      "database_ms": 5.3557,
+      "wal": 10638.0
+    },
+    {
+      "fingerprint": "84e89cee20f37b63",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 47.0,
+      "blocks": 782.0,
+      "reads": 0.0,
+      "database_ms": 4.1604,
+      "wal": 10218.0
+    },
+    {
+      "fingerprint": "c0ceba302164fb17",
+      "tables": [
+        "task.task_execution",
+        "task.task_delivery"
+      ],
+      "calls": 8.0,
+      "blocks": 754.0,
+      "reads": 0.0,
+      "database_ms": 1.9792,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7ba47beeaac68338",
+      "tables": [
+        "task.schedule_fire",
+        "task.task_execution"
+      ],
+      "calls": 8.0,
+      "blocks": 705.0,
+      "reads": 0.0,
+      "database_ms": 2.7104,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1bdae4424e495819",
+      "tables": [
+        "runtime.user_memory"
+      ],
+      "calls": 689.0,
+      "blocks": 695.0,
+      "reads": 0.0,
+      "database_ms": 8.5745,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0f796a0fa3d893b7",
+      "tables": [
+        "runtime.run_interrupt"
+      ],
+      "calls": 689.0,
+      "blocks": 689.0,
+      "reads": 0.0,
+      "database_ms": 6.3805,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "339211da92fab5ab",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 55.0,
+      "blocks": 522.0,
+      "reads": 0.0,
+      "database_ms": 17.6716,
+      "wal": 1412.0
+    },
+    {
+      "fingerprint": "e3d1de5184d9b3c6",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 2.0,
+      "blocks": 482.0,
+      "reads": 0.0,
+      "database_ms": 0.4161,
+      "wal": 274.0
+    },
+    {
+      "fingerprint": "7c6d8af9e39fa8de",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 99.0,
+      "blocks": 462.0,
+      "reads": 0.0,
+      "database_ms": 16.1754,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e1fabc1144c2e96c",
+      "tables": [
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox",
+        "runtime.canonical_event"
+      ],
+      "calls": 4.0,
+      "blocks": 447.0,
+      "reads": 0.0,
+      "database_ms": 2.6776,
+      "wal": 116.0
+    },
+    {
+      "fingerprint": "f6aa4a082d236560",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 8.0,
+      "blocks": 442.0,
+      "reads": 0.0,
+      "database_ms": 2.2498,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0c10da2959b70108",
+      "tables": [
+        "control.agent_mcp_binding",
+        "control.mcp_server",
+        "control.mcp_user_grant"
+      ],
+      "calls": 2976.0,
+      "blocks": 411.0,
+      "reads": 0.0,
+      "database_ms": 59.4199,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1ed9300a99f4e548",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 10.0,
+      "blocks": 410.0,
+      "reads": 0.0,
+      "database_ms": 0.6941,
+      "wal": 18776.0
+    },
+    {
+      "fingerprint": "b56ded20d509db79",
+      "tables": [
+        "task.task_schedule",
+        "task.task_schedule_revision",
+        "task.delivery_route"
+      ],
+      "calls": 10.0,
+      "blocks": 394.0,
+      "reads": 0.0,
+      "database_ms": 0.3603,
+      "wal": 182.0
+    },
+    {
+      "fingerprint": "7291e150037c6a35",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 22.0,
+      "blocks": 394.0,
+      "reads": 0.0,
+      "database_ms": 0.7385,
+      "wal": 64.0
+    },
+    {
+      "fingerprint": "c7188f75f133724d",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 24.0,
+      "blocks": 352.0,
+      "reads": 0.0,
+      "database_ms": 0.8078,
+      "wal": 1734.0
+    },
+    {
+      "fingerprint": "80fec79e789e4f75",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 53.0,
+      "blocks": 345.0,
+      "reads": 0.0,
+      "database_ms": 0.9526,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a5a9b74ad7202fda",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 39.0,
+      "blocks": 336.0,
+      "reads": 0.0,
+      "database_ms": 0.7925,
+      "wal": 224.0
+    },
+    {
+      "fingerprint": "1250630113452473",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 1.0,
+      "blocks": 332.0,
+      "reads": 0.0,
+      "database_ms": 1.4395,
+      "wal": 382.0
+    },
+    {
+      "fingerprint": "15c39998560e1825",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 15.0,
+      "blocks": 329.0,
+      "reads": 0.0,
+      "database_ms": 3.3933,
+      "wal": 4206.0
+    },
+    {
+      "fingerprint": "877ccf62f0688d1c",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 47.0,
+      "blocks": 314.0,
+      "reads": 0.0,
+      "database_ms": 0.673,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "008ddecb527dd179",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 15.0,
+      "blocks": 305.0,
+      "reads": 0.0,
+      "database_ms": 0.6878,
+      "wal": 4108.0
+    },
+    {
+      "fingerprint": "e8edccff2332e0e1",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 38.0,
+      "blocks": 297.0,
+      "reads": 0.0,
+      "database_ms": 4.0027,
+      "wal": 112.0
+    },
+    {
+      "fingerprint": "a58663c896635482",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 1.0,
+      "blocks": 295.0,
+      "reads": 0.0,
+      "database_ms": 1.1515,
+      "wal": 164.0
+    },
+    {
+      "fingerprint": "c6245e5317a73ead",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 192.0,
+      "blocks": 281.0,
+      "reads": 0.0,
+      "database_ms": 1.5512,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b7c0651df3890b77",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 1.0,
+      "blocks": 281.0,
+      "reads": 2.0,
+      "database_ms": 0.2518,
+      "wal": 13348.0
+    },
+    {
+      "fingerprint": "4d581bef76026ec3",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 24.0,
+      "blocks": 268.0,
+      "reads": 0.0,
+      "database_ms": 5.4236,
+      "wal": 66.0
+    },
+    {
+      "fingerprint": "c7c6a2576df96821",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 31.0,
+      "blocks": 264.0,
+      "reads": 0.0,
+      "database_ms": 0.5426,
+      "wal": 80.0
+    },
+    {
+      "fingerprint": "8f8d1ac35a430a4c",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 18.0,
+      "blocks": 264.0,
+      "reads": 0.0,
+      "database_ms": 0.4832,
+      "wal": 56.0
+    },
+    {
+      "fingerprint": "eeb4e1a1fb0f2dba",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 24.0,
+      "blocks": 257.0,
+      "reads": 0.0,
+      "database_ms": 0.3383,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1fa7aec75df5c8cd",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 1.0,
+      "blocks": 251.0,
+      "reads": 0.0,
+      "database_ms": 0.2245,
+      "wal": 224.0
+    },
+    {
+      "fingerprint": "9d50659e8863aa82",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 13.0,
+      "blocks": 247.0,
+      "reads": 0.0,
+      "database_ms": 0.8984,
+      "wal": 11258.0
+    },
+    {
+      "fingerprint": "afc6834472b8825e",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 9.0,
+      "blocks": 232.0,
+      "reads": 0.0,
+      "database_ms": 25.2817,
+      "wal": 84.0
+    },
+    {
+      "fingerprint": "bc431db8795b755e",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 18.0,
+      "blocks": 211.0,
+      "reads": 0.0,
+      "database_ms": 0.365,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4985ba0f9b4da166",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 6.0,
+      "blocks": 208.0,
+      "reads": 0.0,
+      "database_ms": 0.5231,
+      "wal": 526.0
+    },
+    {
+      "fingerprint": "e25aba0b18d9069d",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 64.0,
+      "blocks": 205.0,
+      "reads": 0.0,
+      "database_ms": 0.6979,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "be3a0c74eab12273",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 192.0,
+      "blocks": 191.0,
+      "reads": 0.0,
+      "database_ms": 0.4396,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e6234d55476ba772",
+      "tables": [
+        "task.message_outbox"
+      ],
+      "calls": 570.0,
+      "blocks": 185.0,
+      "reads": 0.0,
+      "database_ms": 7.3105,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "af19e289c09eaad5",
+      "tables": [
+        "control.agent_definition"
+      ],
+      "calls": 7.0,
+      "blocks": 174.0,
+      "reads": 0.0,
+      "database_ms": 0.3338,
+      "wal": 3685.0
+    },
+    {
+      "fingerprint": "6331a7b28abc44ab",
+      "tables": [
+        "control.model_deployment"
+      ],
+      "calls": 1.0,
+      "blocks": 160.0,
+      "reads": 0.0,
+      "database_ms": 0.2157,
+      "wal": 1021.0
+    },
+    {
+      "fingerprint": "66b107d0800c4773",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 3.0,
+      "blocks": 154.0,
+      "reads": 0.0,
+      "database_ms": 0.3878,
+      "wal": 80.0
+    },
+    {
+      "fingerprint": "3a8bce04c8ca3027",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 7.0,
+      "blocks": 154.0,
+      "reads": 0.0,
+      "database_ms": 0.297,
+      "wal": 58.0
+    },
+    {
+      "fingerprint": "3ab27f7e66480fbc",
+      "tables": [
+        "control.agent_definition"
+      ],
+      "calls": 1.0,
+      "blocks": 143.0,
+      "reads": 0.0,
+      "database_ms": 0.2316,
+      "wal": 908.0
+    },
+    {
+      "fingerprint": "ee3dbae10ad28731",
+      "tables": [
+        "task.schedule_fire"
+      ],
+      "calls": 6.0,
+      "blocks": 143.0,
+      "reads": 0.0,
+      "database_ms": 0.567,
+      "wal": 3942.0
+    },
+    {
+      "fingerprint": "ba0a1f2eee6c5c9a",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 7.0,
+      "blocks": 134.0,
+      "reads": 0.0,
+      "database_ms": 0.2648,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4a3d4cccbb6cef93",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 1.0,
+      "blocks": 124.0,
+      "reads": 0.0,
+      "database_ms": 0.149,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6582a02248850a63",
+      "tables": [
+        "task.runtime_result_outbox"
+      ],
+      "calls": 2825.0,
+      "blocks": 123.0,
+      "reads": 0.0,
+      "database_ms": 39.308,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ff8d287a76a210ef",
+      "tables": [
+        "task.task_execution",
+        "task.task_human_interaction"
+      ],
+      "calls": 60.0,
+      "blocks": 120.0,
+      "reads": 0.0,
+      "database_ms": 0.0712,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c8021d58e82129ff",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 3.0,
+      "blocks": 117.0,
+      "reads": 0.0,
+      "database_ms": 0.1871,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9af0161084003962",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 48.0,
+      "blocks": 114.0,
+      "reads": 0.0,
+      "database_ms": 0.3189,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b01bdbdab8a4a7c7",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 15.0,
+      "blocks": 112.0,
+      "reads": 0.0,
+      "database_ms": 0.2428,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "733890174bf9454d",
+      "tables": [
+        "runtime.tool_control_outbox"
+      ],
+      "calls": 5606.0,
+      "blocks": 111.0,
+      "reads": 0.0,
+      "database_ms": 142.9121,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0b54e596a2ef21b5",
+      "tables": [
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 5583.0,
+      "blocks": 108.0,
+      "reads": 0.0,
+      "database_ms": 154.7416,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b4e2aa4b07491d41",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 108.0,
+      "reads": 0.0,
+      "database_ms": 0.2195,
+      "wal": 66.0
+    },
+    {
+      "fingerprint": "958f8fd198991277",
+      "tables": [],
+      "calls": 35.0,
+      "blocks": 105.0,
+      "reads": 0.0,
+      "database_ms": 0.3893,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d9da28cb299d56e5",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 1.0,
+      "blocks": 102.0,
+      "reads": 0.0,
+      "database_ms": 0.172,
+      "wal": 1079.0
+    },
+    {
+      "fingerprint": "d551ecdb0e9296aa",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 24.0,
+      "blocks": 99.0,
+      "reads": 0.0,
+      "database_ms": 0.1485,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0ba5988a5c642351",
+      "tables": [
+        "task.task_human_interaction",
+        "task.task_execution",
+        "task.task_schedule"
+      ],
+      "calls": 48.0,
+      "blocks": 96.0,
+      "reads": 0.0,
+      "database_ms": 0.0784,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "45d1f4f7ae114e13",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 1.0,
+      "blocks": 93.0,
+      "reads": 0.0,
+      "database_ms": 0.1687,
+      "wal": 779.0
+    },
+    {
+      "fingerprint": "1553df80a4cca94b",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.schedule_fire",
+        "task.task_schedule_revision"
+      ],
+      "calls": 2.0,
+      "blocks": 89.0,
+      "reads": 0.0,
+      "database_ms": 0.1934,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c8a7fef18cbd0edc",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 6.0,
+      "blocks": 87.0,
+      "reads": 0.0,
+      "database_ms": 0.1603,
+      "wal": 3012.0
+    },
+    {
+      "fingerprint": "1c5f3e55d336c212",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 3.0,
+      "blocks": 86.0,
+      "reads": 0.0,
+      "database_ms": 0.2518,
+      "wal": 1260.0
+    },
+    {
+      "fingerprint": "72b1d08b8c878366",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 7.0,
+      "blocks": 84.0,
+      "reads": 0.0,
+      "database_ms": 0.2001,
+      "wal": 112.0
+    },
+    {
+      "fingerprint": "aa2f91da85e79c39",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 4.0,
+      "blocks": 84.0,
+      "reads": 0.0,
+      "database_ms": 16.6372,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "355bf19f3d8bdf18",
+      "tables": [
+        "control.platform_setting"
+      ],
+      "calls": 1.0,
+      "blocks": 82.0,
+      "reads": 0.0,
+      "database_ms": 0.2151,
+      "wal": 861.0
+    },
+    {
+      "fingerprint": "5a0a55259c6d53f4",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 4.0,
+      "blocks": 80.0,
+      "reads": 0.0,
+      "database_ms": 0.3014,
+      "wal": 4778.0
+    },
+    {
+      "fingerprint": "fa7f757a961b9260",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 1.0,
+      "blocks": 78.0,
+      "reads": 0.0,
+      "database_ms": 0.1835,
+      "wal": 822.0
+    },
+    {
+      "fingerprint": "b7ba2566826d04e5",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record"
+      ],
+      "calls": 5.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 0.2505,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1454fb6b99fc30bd",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 5.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 0.1652,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c681df5ccda7c8a7",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 3.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 0.1568,
+      "wal": 972.0
+    },
+    {
+      "fingerprint": "acb20c177b0e214f",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 65.0,
+      "reads": 0.0,
+      "database_ms": 0.1384,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "058f53a5413fb27f",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 64.0,
+      "reads": 0.0,
+      "database_ms": 0.0703,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dfe3de3b8e1af44f",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 13.0,
+      "blocks": 58.0,
+      "reads": 0.0,
+      "database_ms": 0.2968,
+      "wal": 774.0
+    },
+    {
+      "fingerprint": "edc94f8e8addc81d",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 58.0,
+      "reads": 0.0,
+      "database_ms": 0.1092,
+      "wal": 92.0
+    },
+    {
+      "fingerprint": "86692877cd2c74dd",
+      "tables": [
+        "task.task_human_interaction"
+      ],
+      "calls": 24.0,
+      "blocks": 54.0,
+      "reads": 0.0,
+      "database_ms": 0.179,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "29e58bbb73ca5a3e",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 15.0,
+      "blocks": 50.0,
+      "reads": 0.0,
+      "database_ms": 0.3399,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bfc8dc2dcd629ba2",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 24.0,
+      "blocks": 48.0,
+      "reads": 0.0,
+      "database_ms": 0.1278,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7c38ffeb2ac5746a",
+      "tables": [
+        "task.task_schedule_draft"
+      ],
+      "calls": 24.0,
+      "blocks": 48.0,
+      "reads": 0.0,
+      "database_ms": 0.1113,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ffbab557110274e0",
+      "tables": [
+        "task.task_schedule_draft"
+      ],
+      "calls": 24.0,
+      "blocks": 48.0,
+      "reads": 0.0,
+      "database_ms": 0.0606,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8e6aee4f939a725a",
+      "tables": [
+        "control.model_definition",
+        "control.model_credential",
+        "control.model_quota_group"
+      ],
+      "calls": 23.0,
+      "blocks": 46.0,
+      "reads": 0.0,
+      "database_ms": 0.3895,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a1ab12b49d76d4cc",
+      "tables": [
+        "runtime.channel_upload"
+      ],
+      "calls": 23.0,
+      "blocks": 46.0,
+      "reads": 0.0,
+      "database_ms": 0.0426,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b8f4ada5299f5924",
+      "tables": [
+        "runtime.artifact",
+        "task.task_execution"
+      ],
+      "calls": 23.0,
+      "blocks": 46.0,
+      "reads": 0.0,
+      "database_ms": 0.0755,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2c935f753cabfd1c",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 23.0,
+      "blocks": 45.0,
+      "reads": 0.0,
+      "database_ms": 0.1342,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "371a29cac4c286f4",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 23.0,
+      "blocks": 45.0,
+      "reads": 0.0,
+      "database_ms": 0.154,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "417aafa82da62e7c",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 4.0,
+      "blocks": 42.0,
+      "reads": 0.0,
+      "database_ms": 0.1022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6957b1700316acad",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 4.0,
+      "blocks": 40.0,
+      "reads": 0.0,
+      "database_ms": 0.2677,
+      "wal": 2096.0
+    },
+    {
+      "fingerprint": "cedb837dfe104472",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 3.0,
+      "blocks": 36.0,
+      "reads": 0.0,
+      "database_ms": 0.0402,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1a89f1d3f6ff6c59",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 36.0,
+      "reads": 0.0,
+      "database_ms": 0.0549,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "585de152d258e384",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 1.0,
+      "blocks": 35.0,
+      "reads": 0.0,
+      "database_ms": 0.1125,
+      "wal": 378.0
+    },
+    {
+      "fingerprint": "91f2cd609d999d53",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 4.0,
+      "blocks": 35.0,
+      "reads": 0.0,
+      "database_ms": 0.1067,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8f0ad55c37d75b05",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 32.0,
+      "reads": 0.0,
+      "database_ms": 0.0584,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4a29998df96c3a5c",
+      "tables": [],
+      "calls": 31.0,
+      "blocks": 31.0,
+      "reads": 0.0,
+      "database_ms": 6.8559,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e72460b32f3f8e1b",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 30.0,
+      "reads": 0.0,
+      "database_ms": 0.0318,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a7f1c2a18979e316",
+      "tables": [
+        "task.schedule_fire",
+        "task.task_execution"
+      ],
+      "calls": 24.0,
+      "blocks": 30.0,
+      "reads": 0.0,
+      "database_ms": 0.1622,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8b0b274813ea0de3",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 28.0,
+      "reads": 0.0,
+      "database_ms": 0.0588,
+      "wal": 378.0
+    },
+    {
+      "fingerprint": "244342b8aec81de2",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 27.0,
+      "reads": 0.0,
+      "database_ms": 0.041,
+      "wal": 62.0
+    },
+    {
+      "fingerprint": "0009101b96de183c",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 27.0,
+      "reads": 0.0,
+      "database_ms": 0.048,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e06ff80a5d4faa00",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 24.0,
+      "blocks": 24.0,
+      "reads": 0.0,
+      "database_ms": 0.0684,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a779a6b5cb5da6dd",
+      "tables": [
+        "runtime.runtime_snapshot",
+        "runtime.run_record",
+        "runtime.run_continuation",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 23.0,
+      "blocks": 22.0,
+      "reads": 0.0,
+      "database_ms": 0.1384,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "befe3034f0317e55",
+      "tables": [],
+      "calls": 21.0,
+      "blocks": 21.0,
+      "reads": 0.0,
+      "database_ms": 0.109,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b936d7b0cd8a5af1",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 1.0,
+      "blocks": 21.0,
+      "reads": 0.0,
+      "database_ms": 0.6498,
+      "wal": 205.0
+    },
+    {
+      "fingerprint": "4853d36334567707",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 1.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.0184,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "15063e95c08398ca",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 3.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.042,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "286664394eab851b",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 4.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.056,
+      "wal": 388.0
+    },
+    {
+      "fingerprint": "2017cf23840e6af7",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 8.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.0888,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6625c434f3b7aa3f",
+      "tables": [
+        "runtime.run_admission_policy"
+      ],
+      "calls": 1.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.102,
+      "wal": 515.0
+    },
+    {
+      "fingerprint": "3fa5788e94ebf7b6",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 1.0,
+      "blocks": 15.0,
+      "reads": 0.0,
+      "database_ms": 0.0182,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8b027238e22e3214",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 1.0,
+      "blocks": 14.0,
+      "reads": 0.0,
+      "database_ms": 0.0161,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2d54a1afb11678e2",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 13.0,
+      "reads": 0.0,
+      "database_ms": 0.04,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5f7c643580d97da4",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 12.0,
+      "reads": 0.0,
+      "database_ms": 0.0189,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3e77e6c5da17d26d",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 4.0,
+      "blocks": 12.0,
+      "reads": 0.0,
+      "database_ms": 0.0453,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ad25e0b763064795",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 10.0,
+      "reads": 0.0,
+      "database_ms": 0.0135,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ea982df0a47d99bd",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 5.0,
+      "blocks": 10.0,
+      "reads": 0.0,
+      "database_ms": 0.0371,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2a3c308509239559",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 9.0,
+      "reads": 0.0,
+      "database_ms": 0.0242,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "103f99f23a72d326",
+      "tables": [
+        "runtime.tool_call_audit"
+      ],
+      "calls": 4.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0131,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8d94f5a2ea9dd845",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0137,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "824a149e1b67c7fc",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0217,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7e055b7e1c3b1dc8",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0119,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "917c0b0c65ec8bea",
+      "tables": [],
+      "calls": 5.0,
+      "blocks": 5.0,
+      "reads": 0.0,
+      "database_ms": 0.0211,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30281a4861731ef2",
+      "tables": [
+        "control.auth_cache_sync_state"
+      ],
+      "calls": 4.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0143,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "53c98ea1b293338c",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0123,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5eba96d341a95083",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0143,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e8a3679bcae6c89e",
+      "tables": [
+        "control.agent_definition"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0097,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "21674a425b00808a",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0203,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "78f501db4f70014e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0bdf949d7ac6d6dd",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3875f3a570cd7547",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2e932aa7a4a45387",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6040d281da60c515",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "97a1e6faf43fa744",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "22e695f0c74c1dbc",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8ad733ede7e7736e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "db43eca781a9c606",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2791288c1d251bba",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "85bf3b70d668d15a",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ee66dc149a43cd36",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "49fe8b5dd6fd14b5",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "673a3ed9ebb4ae08",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0dc1b668740cab49",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d17b3eeb24058eaf",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0039,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5e646cfb012b4bba",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2af6f02548af8dfd",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e19447fb74237fb4",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0039,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f4b18579bef88a8d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ebe1c7aa1ff41b54",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ab08a232caf67665",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ef17b232b81f0e10",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "06e241a1f62a7d17",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0d357ae507320bfd",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "27ce7fbeb312feb9",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0b032cbc42d99526",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e63f5570cf8541ea",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8e5edd4eb70b314c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "68f8edaaa8231952",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "53969c6105df6a37",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.003,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4973c7451137b4d5",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "45a80fb468c6cdc8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1553fff64665bdf0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "95469452cb9c11a4",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ffe7741a9ac43369",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a87101fb74407a33",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "828237eb05d62519",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c23b6aead99806bb",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "63cb6f7206d2a053",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e12e71fbc3dbeef3",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f5f74e43bb6a967b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0029,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8bd7e8c90b1e77b0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c82cfcc15b057112",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "75bd4eb8f48c1b05",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30489df2f8d643e8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "60f787f405aa85a1",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bec05074df267621",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9dcde3cae1177f7f",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dfacaaf14920ce9f",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c9ec685cf2c8661e",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e8fa6c9ebe019c15",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2ab453ee45d466d0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b906b93003b25f9e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1d3607242dfbc15b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "12800570e6e0d2de",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7fb4b5a7dca2722f",
+      "tables": [],
+      "calls": 11988.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 63.6074,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "43d59e0284854289",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fff4ca2e8ff2bd01",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.003,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a83745f24726618a",
+      "tables": [],
+      "calls": 217.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.422,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ec5945a143c85257",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bc72a956bd233a12",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d6b93ee4b6da5435",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7a104fb26b2b4a4b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "288cffe6a8454371",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "97e981e689e73d81",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "af2e5bab15bc6051",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "80882b9aa155274d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f99e8b2970f7653e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "deee51e806db83fa",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0531f27aaf8571bd",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1a27f36b05bb1ed7",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "59bc94897bd49bf9",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0006,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "50ce4a10998eb7a6",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7629b4c2186a8ff2",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f60f0cebb6f994b9",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6958c7fb2b89c250",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7b559025a24e93f7",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "675a1070364a6c6b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "de2bdac76603016e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8d29c2acf32c8bbc",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fc393e1d2c886df0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0c74c2deba29d695",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a6f8129e55759826",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0038,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "21e01283cfd39b9a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6d5e41816641b49f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bb5a6638e5974bd5",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5d746cda8e832b13",
+      "tables": [],
+      "calls": 35.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0787,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b68a97dac1d640e1",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "edf238715e05cd48",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9063c27da5b46938",
+      "tables": [],
+      "calls": 35.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.1668,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ff7467f2045010dd",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "46f0b8da6ade5ab5",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "da2a8b587e0676ec",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "81566a004b665687",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "68ffb046e8bb466a",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e7285d4a6455621f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "faa4e0a5f0099b3f",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4652e9a93ad25cb8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c8af7fc6b1dbd7d4",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0027,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "57c89993e21d6947",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a8402858d4f1e1d2",
+      "tables": [],
+      "calls": 208197.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 67.1555,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "57bb0758e090ed7b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a5bd4abb2b72eb7d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1323d0ad19542664",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "18073fecc8788926",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0006,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dd513c4e463a3f8b",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.003,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2c75e6477bf62824",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0034,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4042643c202fff0e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "cc5b8b29566eefda",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0e622b8cbcca7c0b",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "deec64eac96f5a38",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0228,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a7f3c813fde62ae8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1aaf2f830980ce7a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "23cb0366489e0ab0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8519a0f353d96e1c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "300d0bbf6c73bc1d",
+      "tables": [],
+      "calls": 21148.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 35.0785,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "737d5d4eef4c1515",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c0e05b9566d25327",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "417e063ca39da6cd",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c96c0e75b0317284",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "04b348e251bb113e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0085,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e8cfb238a2047e41",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "90f6fa2c5520288b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "51ef0e58b6f4223d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0031,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "11c842a42a42f627",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fb06b476e1e1c592",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "78d1514920908d85",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d8519a6c5af62973",
+      "tables": [],
+      "calls": 423.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 5.5712,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5983ca6c57cd19d7",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2ad497b2ab703fa4",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8f193d8328fdaa8b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "34925b66d413c98f",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2cd993e1649e452e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "28128430be5f87f8",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c40e4d815f20bcf4",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "21142eae5326501d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1e9f05c64d37b92e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d2aa47647719c3ba",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2f70971059d59a62",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3fd2a839bc4e0562",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5bc1dbe6271071a6",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6d4312d2632f5739",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "acfb47c4fd41c6c6",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "447d31d3b0709024",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0027,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "832e497e1242ca4b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2e1eb03a8c91613d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "596a241e69958e1b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "12adc7d17afe1549",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0006,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c81e13c3e147cf85",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "118ace31f818fe1c",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "87b4ab49d59646f5",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "45dfe2bc90fd1e23",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2f047ebf64a05c7d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b4beb8989a257181",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0006,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "768beaeef0c32b96",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3f58b4408304999b",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0027,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "84a1c76e7757d567",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "63855f2df7b986ba",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "35a874dadea4ebe3",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4eb4ff40ab7bc18b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5b1222777d3ee8ef",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d1ae8c3bdff90349",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bb9e2171c4f7ed24",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d3f98b54a533a792",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6a31554e8f7e54fc",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f580f383c672e0c0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "db6511dfb7aad629",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0029,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e4d8093d4e1a8eaa",
+      "tables": [],
+      "calls": 217.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.1634,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "af76e2add72ecbcd",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a548a9f2a873ee82",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0045,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "77b17acbc0b785f7",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0033,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dd2b4e0c9b460f9d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "398d5d75b70edde1",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fd5b0d88b8b46c6a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "233a7e7d2a4a8157",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "74c8bc6f4c597723",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30279ef232b37093",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "01e4fc5a4bbd3c97",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3025a2c739821c16",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a49c5ebdd4fb5eeb",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "360b49d479a24065",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "581f8eea8eecfd82",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3cbc997502a3f566",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8124e26482c62cec",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5822df77e3b6db6e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3dabd9355e213e3b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "cf26c64511d3fe39",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3772e97edd02195b",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "956fc7ad7e85767e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0026,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4ae565e4edd8c438",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0035,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "debf53fe8c094219",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0026,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e1fda31e3c61fe3f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7f34aababae95733",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1fe4d5f329604fb8",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f775dbe68dc885e8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5aa598dd2d532f61",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8e5ebb98d28b05a5",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "af21d2fdd74031d8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ba07be4b6d2d545a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "98c78a5f4c5dcf7f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fac9ccaf93967827",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f5507dcc0a42e1e6",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ed83def79e3552ac",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30d19e439250cc82",
+      "tables": [],
+      "calls": 301.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 1.678,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b57356b848a39b82",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ac4ec9bacafdbe88",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "257d02e6b9d628bd",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "18a0487ad68931d0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "88eeaf4a5eac7191",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "cc3e3bf26008b42d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9dff366bce6a6270",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4cb155507ac3ed4f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "22b59978c83e98b1",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e5dfa96d044a0acb",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "90ffcaf933d22bbe",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a9b89ff9808dafc0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dc204cec6d602bea",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "227e07e8987e8155",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c6f2acaae10dd39a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "165a22d8eabe300a",
+      "tables": [],
+      "calls": 995.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 2.4363,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dc986c78acb877a2",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "632cfe93d9d0a12e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "65bfcb5ec3bb2a33",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0d4e46bde4bcec22",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9a6ffed4ccd332d7",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e332ff8a1223acae",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dfd6cecd54d3b454",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "88b7aa9288ac62d6",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "00c4870b52222208",
+      "tables": [],
+      "calls": 528.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 1.8571,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1e54ffdc12d2a637",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2770d6258b4b18b0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e44c9ea140b5665c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "317c32d2b9b0746b",
+      "tables": [
+        "control.console_account"
+      ],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0159,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "82c482a1fc2fbf24",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "63241b1d80a8f628",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "87ac7ca0cde652bc",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "158cf8100682de54",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.003,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b3fe76f25e4a934a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ce8f7cfd8f166321",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2e8bb02faa35784e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b12295e11bdc0c9a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "eb6580b47170ea3f",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "23c9bad70c1cc9b8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fb6b4689ba74a5f7",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "79663c1d3b43ceaf",
+      "tables": [],
+      "calls": 51633.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 19.5568,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "59b80625e2312901",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0026,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6b008bb6fd1760e0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f8be0d1267097be2",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e968b2bada3ed951",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ec461d0059324335",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e2b55407862f6880",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "83edea7d7091d7ba",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "776a19e838e8994d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f97f84e940fba75a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "52d6bead14b15340",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a33d6eab7713e8f7",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4f27341625e90b8e",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0039,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9fbf5cad650c2952",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4be08d342d9294b9",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c46a2b8ec7ba7c12",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c253f5800d816187",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "439afdab627f4af2",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "08b3f303d62a4ee4",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0089,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2d89ecad847fd551",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bd0237ba829d4aa0",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4b3f80b3601ffdb5",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0863129545a88ec3",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "55d22733cb9586aa",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d9293614953ab954",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5af50c2a5ddf4f21",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "12d6118908847fe5",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "19e0767bf3bfe827",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f55e0e74b19a277c",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c6b52ba8dae9050f",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bd803b0ee7a1e428",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "90bd95c3c8b05f69",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c0786b7079dcdef8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f4951c968d0e662e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4ec77cac629573fa",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "876a8c1f7968befd",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dd4d98b989f1c68c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "025437c219963ef8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "502169c2e07f6d08",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b677087365c400a1",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0d3cc60c012b0756",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5191f18a6293f7da",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0029,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e94cf0166a3756aa",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6a1c4de9d43eb46e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2b9cc5da5c763199",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9641e1b046cbad77",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0034,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "efd1d71c653905d4",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0035,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "307e9092f8bdce13",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "296272c02ddc2d17",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f2900b6e0fd27b07",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f5ba06a73f3f8c39",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "36de9bc215eac92c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ce4e55f1eee2501b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f114a04d19b44fab",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9982ae514ca4216f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e71d2572d039749a",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "aa919af1fe2cdf5a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "59d148d2c9b41cf8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d84ce20480c45c99",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e36194be952a03f3",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b5476cbe943f191b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4d2cc6bef42da8c3",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "61fbd8b63efe5721",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5ade61391dac6f14",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "57e0a4a5dfe83dc4",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dc871e7a68f560db",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "25fd3c4ee5dd064b",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0035,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "df967eb4afc9b10e",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "882f413571837a75",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0047,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f435b2a09f677509",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bebe725ef8e48a6c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bd17e417b163f2de",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0059d65a7ea16d2a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "587fa628a9fe4642",
+      "tables": [],
+      "calls": 168552.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 52.1909,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "edbc5ec7333cf053",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0029,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "20391e8c3ff78692",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "55b37ff1f9dd1855",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "492a78cad90361e9",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "41fc57fab5ade15f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "24e524598aafd5fe",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "09531af18cba8495",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "cac49f3b23f0f148",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "825c9a97a47a2f4b",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4a6181ab9d071ee3",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b2e0091ee77f69a0",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b2333c360de50ffd",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "045e3ce7c3ebf047",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b56d96aff8f6a99d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d10dd7b3e86ee460",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0024,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f40ec79440ea0f3d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dee6cb9905344691",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "125e5d7576917479",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "830c74f5c165ee84",
+      "tables": [],
+      "calls": 20.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0235,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1b81b252743860a4",
+      "tables": [],
+      "calls": 35.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0355,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dcd438cf6a9b530c",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "401a3c33067a2031",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "85f8c8b3f82da2b9",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "047724d2e13b85f4",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8a031454042c6f32",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3cf8411e4d294d71",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e35429539727a306",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "250d01c5dffa9d69",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "53d8846e62fc4550",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "affd9ee487fe66c3",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5ae824d5b0d8eae5",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ba9b55851ffd365b",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f312af64d4b62940",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "00f14617f469cfab",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9fe09580aeeddc59",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "aabc261f173cf005",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d20b37ae44f2804c",
+      "tables": [],
+      "calls": 418.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.5134,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fcc87e24b40cc44c",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2b3f5e61e6c5bf44",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "89365800f4605a75",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5d54b91b8209b817",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0027,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9e22e2587dc65093",
+      "tables": [],
+      "calls": 301.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 2.3855,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6738b84bbeb5b112",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "23079da7a095956a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "06765dc25c5016c8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a4e8e277a4bffdf7",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "13e06fdf18d44a96",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "085b64e934e9a7cd",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0007,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "dc2a887285533281",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c19d9d23e1f80b26",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ef4b2fac285ba5d4",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0016,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "386a6f1b8fd51c57",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "cb7c5ff14376b50a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "124723303671a481",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "aec1198235b843f1",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0023,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fbc9639ba9eb9494",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c5365be911acef96",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b466918d70055b5a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ecf5a24606a7aa02",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0018,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8f5e1ed1a8ebd86c",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f1a15f08469a9898",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0033,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "740bced944858b20",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0012,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7e443667966298eb",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0009,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a76a4396cd00dfcf",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ea358e39f8d2623a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "057ae184daa9d5ed",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "698596bdd7c22596",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5262beb3b68d5450",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1561be179641be2d",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a43ae0abaad6714a",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "710649f2c5a8569a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2b5e4653eadabb59",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "99f76fafa93df86d",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0013,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "414c79e6cc182d66",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1da2bd8599574d66",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ed64127e83c6abf8",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0021,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "aeca71682ea40949",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "61db8953bd67a5d8",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bd054d5ada61e01e",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0008,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "474499ff7ec80024",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.002,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fef95368fa3f9aaf",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0019,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b92b23f8d93c190f",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "945c4e0aedb7d8b6",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ca4f836ebbec4a8e",
+      "tables": [],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0022,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f7f40d2bf06ed090",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0011,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7db0385b6cb0d02a",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "679cbf0a852c0807",
+      "tables": [],
+      "calls": 3.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.001,
+      "wal": 0.0
+    }
+  ]
+}

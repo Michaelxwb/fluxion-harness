@@ -7,7 +7,6 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -35,12 +34,14 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     MemoryScope,
     MessageDelivery,
     RunRecord,
+    RunSubmission,
 )
 from muad_contracts import RunStatus
 from muad_contracts.platform_settings import MemoryPolicySettings
 from muad_message_delivery import run_terminal_key
 from sqlalchemy import event, select, text
 from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
 
@@ -157,7 +158,7 @@ async def _seed_run(
         return SeededRun(run.id, conversation.id, submission.id, tenant.platform_user_id)
 
 
-def _service(session: Any, fake_resolve: FakeResolveClient) -> RunService:
+def _service(session: AsyncSession, fake_resolve: FakeResolveClient) -> RunService:
     return RunService(
         session,
         fake_resolve,
@@ -179,22 +180,7 @@ async def _counter(tenant_id: str) -> int:
     return int(value or 0)
 
 
-async def test_finalize_run_merges_lock_admission_notification_sql(
-    tenant: TenantContext, fake_resolve: FakeResolveClient
-) -> None:
-    seed = await _seed_run(tenant, fake_resolve, counter=2)
-    async with get_session_factory()() as session:
-        run = await session.get(RunRecord, seed.run_id)
-        service = _service(session, fake_resolve)
-        with _capture_sql() as statements:
-            first = await service._finalize_run(
-                run,
-                seed.submission_id,
-                "done",
-                agent_key="agent",
-            )
-    assert first.type == "run.completed" and first.seq == 2
-
+def _assert_terminal_writes(statements: list[str]) -> None:
     run_selects = [
         statement
         for statement in statements
@@ -211,39 +197,35 @@ async def test_finalize_run_merges_lock_admission_notification_sql(
     feed_statements = [s for s in statements if "channel_notification_feed" in s]
     assert len(feed_statements) == 1 and "last_seq" in feed_statements[0]
     assert "FOR UPDATE" not in feed_statements[0]
-    assert not any("channel_notification_feed" in s and "FOR UPDATE" in s for s in statements)
     updates = [s for s in statements if "UPDATE runtime.conversation SET" in s]
     assert len(updates) == 1
     assert "last_seq" in updates[0] and "last_message_at" in updates[0]
 
-    factory = get_session_factory()
-    async with factory() as session:
+
+async def _assert_single_completion(tenant: TenantContext, seed: SeededRun) -> None:
+    async with get_session_factory()() as session:
         run = await session.get(RunRecord, seed.run_id)
         assert run is not None
         assert run.status == "COMPLETED" and run.admission_released_at is not None
         assert run.lease_owner is None and run.lease_until is None
-        events = list(
-            await session.scalars(
-                select(CanonicalEvent)
-                .where(CanonicalEvent.run_id == seed.run_id)
-                .order_by(CanonicalEvent.seq)
-            )
+        submission = await session.get(RunSubmission, seed.submission_id)
+        assert submission is not None and submission.status == "CLOSED" and submission.last_seq == 2
+        events = await session.execute(
+            select(CanonicalEvent.seq, CanonicalEvent.event_type)
+            .where(CanonicalEvent.run_id == seed.run_id)
+            .order_by(CanonicalEvent.seq)
         )
-        assert [(e.seq, e.event_type) for e in events] == [
+        assert events.all() == [
             (1, "ASSISTANT_MESSAGE"),
             (2, "RUN_COMPLETED"),
         ]
         conversation = await session.get(Conversation, seed.conversation_id)
         assert conversation is not None and conversation.last_seq == 2
         assert conversation.last_message_at is not None
-        notifications = list(
-            await session.scalars(
-                select(ChannelNotification).where(
-                    ChannelNotification.run_id == seed.run_id
-                )
-            )
+        notifications = await session.scalars(
+            select(ChannelNotification.seq).where(ChannelNotification.run_id == seed.run_id)
         )
-        assert len(notifications) == 1 and notifications[0].seq == 1
+        assert notifications.all() == [1]
         feed = await session.scalar(
             select(ChannelNotificationFeed).where(
                 ChannelNotificationFeed.tenant_id == tenant.tenant_id,
@@ -253,34 +235,109 @@ async def test_finalize_run_merges_lock_admission_notification_sql(
         assert feed is not None and feed.last_seq == 1
     assert await _counter(tenant.tenant_id) == 1
 
+
+async def test_finalize_run_merges_lock_admission_notification_sql(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    seed = await _seed_run(tenant, fake_resolve, counter=2)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
+        service = _service(session, fake_resolve)
+        with _capture_sql() as statements:
+            first = await service._finalize_run(
+                run,
+                seed.submission_id,
+                "done",
+                agent_key="agent",
+            )
+    assert first.type == "run.completed" and first.seq == 2
+
+    _assert_terminal_writes(statements)
+    await _assert_single_completion(tenant, seed)
+
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
+        service = _service(session, fake_resolve)
+        with _capture_sql() as replay_sql:
+            replay = await service._finalize_run(
+                run,
+                seed.submission_id,
+                "rewritten",
+                agent_key="agent",
+            )
+    assert not any("UPDATE runtime.conversation SET" in sql for sql in replay_sql)
+    assert replay.seq == first.seq and replay.data["final_text"] == "done"
+    await _assert_single_completion(tenant, seed)
+
+
+@pytest.mark.parametrize(
+    "after_write", ["UPDATE runtime.run_record ", "INSERT INTO runtime.channel_notification "]
+)
+async def test_finalize_write_failure_rolls_back_then_retries_once(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, after_write: str
+) -> None:
+    seed = await _seed_run(tenant, fake_resolve, counter=2)
+    factory = get_session_factory()
+    engine = runtime_db.get_engine().sync_engine
+
+    def fail_write(conn: Connection, _cursor: object, sql: str, *_args: object) -> None:
+        if after_write in sql:
+            conn.exec_driver_sql("SELECT 1 / 0")  # 让 PG 真正中止此事务。
+
     async with factory() as session:
         service = _service(session, fake_resolve)
-        replay = await service._finalize_run(
-            await session.get(RunRecord, seed.run_id),
-            seed.submission_id,
-            "rewritten",
-            agent_key="agent",
-        )
-    assert replay.seq == first.seq and replay.data["final_text"] == "done"
-    assert await _counter(tenant.tenant_id) == 1
+        run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
+        event.listen(engine, "after_cursor_execute", fail_write)
+        try:
+            with pytest.raises(sa.exc.DBAPIError) as caught:
+                await service._finalize_run_once(run, seed.submission_id, "done", agent_key="agent")
+            assert caught.value.orig.sqlstate == "22012"
+        finally:
+            event.remove(engine, "after_cursor_execute", fail_write)
+
+    assert await _counter(tenant.tenant_id) == 2
     async with factory() as session:
-        assert await session.scalar(
-            select(sa.func.count())
-            .select_from(CanonicalEvent)
-            .where(CanonicalEvent.run_id == seed.run_id)
-        ) == 2
-        assert await session.scalar(
-            select(sa.func.count())
-            .select_from(ChannelNotification)
-            .where(ChannelNotification.run_id == seed.run_id)
-        ) == 1
-        feed = await session.scalar(
-            select(ChannelNotificationFeed).where(
-                ChannelNotificationFeed.tenant_id == tenant.tenant_id,
-                ChannelNotificationFeed.user_id == seed.user_id,
-            )
+        run = await session.get(RunRecord, seed.run_id)
+        assert run is not None and run.status == "RUNNING" and run.admission_released_at is None
+        submission = await session.get(RunSubmission, seed.submission_id)
+        assert submission is not None and submission.status == "OPEN" and submission.last_seq is None
+        conversation = await session.get(Conversation, seed.conversation_id)
+        assert conversation is not None and conversation.last_seq == 0
+        assert conversation.last_message_at is None
+        for model in (CanonicalEvent, ChannelNotification, ChannelNotificationFeed):
+            assert await session.scalar(
+                select(model.id).where(model.tenant_id == tenant.tenant_id).limit(1)
+            ) is None, model.__name__
+        service = _service(session, fake_resolve)
+        completed = await service._finalize_run(run, seed.submission_id, "done", agent_key="agent")
+        assert completed.type == "run.completed" and completed.seq == 2
+    await _assert_single_completion(tenant, seed)
+
+
+async def test_already_published_answer_finishes_without_duplicating_the_message(
+    tenant: TenantContext, fake_resolve: FakeResolveClient,
+) -> None:
+    seed = await _seed_run(tenant, fake_resolve, counter=2)
+    factory = get_session_factory()
+    async with factory() as session:
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id, conversation_id=seed.conversation_id,
+            run_id=seed.run_id, submission_id=seed.submission_id,
+            event_type="ASSISTANT_MESSAGE", payload={"text": "published"},
         )
-        assert feed is not None and feed.last_seq == 1
+        await session.commit()
+        run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
+        with _capture_sql() as statements:
+            done = await _service(session, fake_resolve)._finalize_run(
+                run, seed.submission_id, None, agent_key="agent"
+            )
+        assert done.seq == 2 and done.data["final_text"] == ""
+    _assert_terminal_writes(statements)
+    await _assert_single_completion(tenant, seed)
 
 
 async def test_finalize_run_ignores_replayed_family_from_previous_epoch(
@@ -465,6 +522,7 @@ async def test_run_output_attachments_uses_single_query(
             )
     assert [item["artifact_id"] for item in attachments] == [str(new.id)]
     assert attachments[0]["filename"] == "new.txt"
+    assert attachments[0]["version"] == new.version
     selects = [s for s in statements if s.lstrip().upper().startswith("SELECT") or "WITH latest" in s]
     assert len(selects) == 1
     assert "WITH latest AS" in selects[0]

@@ -1582,3 +1582,14 @@ async def test_search_resource_reports_invalid_utf8_after_hit_limit(tmp_path: Pa
         {"skill_key": SKILL_KEY, "path": path, "query": "hit", "max_hits": 1},
     )
     assert _error_code(payload) == "SKILL_RESOURCE_NOT_TEXT"
+
+
+
+def test_skill_targets_are_frozen_platforms_even_if_the_call_claims_other_keys(skill_env: SkillEnv) -> None:
+    skill = skill_env.skill.model_copy(update={"frontmatter": {"platforms": [" one ", "two", "one"]}})
+    registry = build_skill_registry(cache=skill_env.cache, skills=(skill,), policy=AgentPolicy())
+    targets = registry.get("execute").write_targets
+    assert targets is not None
+    assert targets({"target": "skill", "skill_key": f" {skill.key} ", "platforms": ["other"]}) == {
+        f"skill:{skill.key}", "platform:one", "platform:two",
+    }

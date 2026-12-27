@@ -2,7 +2,7 @@
 
 架构事实（TASK-009 起与生产同构）：Gateway 是**请求面**，入站经 `im.inbound` 消费组、
 出站经 `im.outbound` 命令流；`im.outbound` 的可靠性与 bot 长连接都在 Redis 之后。于是
-Redis 不可用时 Gateway 的正确行为是**显式不可用**（就绪 503、投递 500），而不是假装送达；
+Redis 不可用时 Gateway 的正确行为是**显式不可用**（就绪 503、投递 NOT_SENT），而不是假装送达；
 入站事实由 Connector 持久化在 Stream 里，恢复后照常被消费（不丢消息）。
 
 不得 Mock 的真实边界：真实 Gateway 进程（可用/不可用 Redis 两套）、真实 Redis、真实
@@ -166,7 +166,7 @@ async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable
     assert envelope["code"] == "0"
     assert envelope["data"]["outcome"] == "NOT_SENT"
     assert envelope["data"]["delivered"] is False
-    assert envelope["data"]["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
+    assert envelope["data"]["error_code"] == "DELIVERY_DEDUPE_UNAVAILABLE"
     await asyncio.sleep(1.0)
     assert len(_sent_texts(gateway_stack)) == delivered_before, "Redis 不可用时不得真实发出任何消息"
 

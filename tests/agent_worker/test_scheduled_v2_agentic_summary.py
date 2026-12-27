@@ -13,6 +13,7 @@ from muad_agent_core.context.plan import ContextPlan, render_context
 from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole
 from muad_agent_worker.application.agentic import compaction as compaction_module
 from muad_agent_worker.application.agentic import run as run_module
+from muad_agent_worker.application.agentic.model import ModelTarget
 from muad_agent_worker.application.agentic.run import _compactor
 from muad_agent_worker.metrics import CONTEXT_COMPACTION_METRIC
 from muad_contracts import (
@@ -182,7 +183,9 @@ async def test_complete_frozen_summary_target_is_actually_used() -> None:
     provider = _Provider(content=_summary_payload())
     pool = _Pool(provider)
     artifacts = _Artifacts()
-    compactor = _compactor(_frozen(), SimpleNamespace(artifacts=artifacts), pool)
+    frozen = _frozen()
+    target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
+    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), pool, target)
 
     outbound = render_context(await compactor.compact_plan(_plan()))
 
@@ -216,7 +219,9 @@ async def test_unparseable_existing_summary_snapshot_degrades_visibly(
     )
     frozen = _frozen(malformed_summary=True, budget=100_000)
     artifacts = _Artifacts()
-    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), _Pool(None))
+    target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
+    assert target is None
+    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), _Pool(None), target)
 
     plan = _plan()
     compacted = await compactor.compact_plan(plan)
@@ -257,7 +262,8 @@ async def test_runtime_summary_failure_degrades_with_visible_metrics(
     )
     frozen = _frozen(budget=1)
     artifacts = _Artifacts()
-    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), _Pool(provider))
+    target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
+    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), _Pool(provider), target)
     original = _plan()
 
     compacted = await compactor.compact_plan(original)

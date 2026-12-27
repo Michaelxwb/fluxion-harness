@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -396,8 +397,12 @@ class IdleRuntime(FakeRuntimeClient):
         tenant_id: str,
         trace_id: str = "",
         idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
     ):
         self.run_requests.append(request)
+        if on_admitted is not None:
+            await on_admitted(self._run_id())
         for event in self.events:
             yield event
         await self._release.wait()

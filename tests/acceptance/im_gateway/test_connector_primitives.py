@@ -47,6 +47,7 @@ from muad_im_connector.outbound import (
 from muad_im_connector.reply_store import ReplyStore
 from muad_im_core import InboundPublisher, PublishOutcome
 from muad_im_gateway.channels.base import ARTIFACT_TOO_SMALL, ArtifactDeliveryError
+from muad_message_delivery import delivery_fingerprint
 from redis.asyncio import Redis
 
 pytestmark = pytest.mark.integration
@@ -887,14 +888,15 @@ async def test_stale_epoch_is_degraded_and_not_sent_to_old_callback(redis: Redis
     assert lease.epoch == 11
     replies = ReplyStore(redis)
     await replies.remember_message(
-        tenant_id=TENANT, bot_id=BOT, message_id="m-1", reply_ref="req-1", epoch=lease.epoch
+        tenant_id=TENANT, bot_id=BOT, message_id="stale-message", reply_ref="stale-callback",
+        epoch=lease.epoch
     )
     channel = RecordingChannel()
     executor = CommandExecutor(
         adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
     )
     command = _command(
-        DeliveryKind.TEXT, reply_ref="req-1", epoch=lease.epoch - 1, text="old"
+        DeliveryKind.TEXT, reply_ref="stale-callback", epoch=lease.epoch - 1, text="old"
     )
     result = await executor.execute(command)
     assert result.status is CommandStatus.DEGRADED
@@ -966,13 +968,7 @@ async def test_same_delivery_key_fans_out_to_each_target(redis: Redis) -> None:
     assert second.status is CommandStatus.DELIVERED
     assert channel.actives == ["first", "second"], "两个目标都必须真实发送"
 
-    replay_command = _command(
-        DeliveryKind.TEXT,
-        text="first",
-        delivery_key=key,
-        target_key="WECOM:first",
-        epoch=lease.epoch,
-    )
+    replay_command = first_command.model_copy(update={"command_id": uuid.uuid4()})
     replay = await executor.execute(replay_command)
     assert replay.status is CommandStatus.DELIVERED
     assert channel.actives == ["first", "second"], "同一目标的重放不得再次发送"
@@ -1374,6 +1370,7 @@ async def test_partial_failed_receipt_replays_parts_and_blocks_resend(redis: Red
         replay_upgraded = await executor.execute(upgraded)
         assert replay_upgraded.status is CommandStatus.FAILED
         assert replay_upgraded.parts == first.parts
+        await _assert_identity_fenced(executor, upgraded)
         assert channel.actives == ["正文"]
         assert len(channel.artifacts or ()) == 2
     finally:
@@ -1517,7 +1514,6 @@ async def test_corrupt_or_insufficient_receipt_is_unknown_and_blocks_resend(
     )
     key = f"execution:{uuid.uuid4()}:final"
     target = "WECOM:corrupt"
-    await redis.hset(replies.delivery_key(TENANT, key, target), mapping=mapping)
     command = _command(
         DeliveryKind.TEXT,
         text="must-not-send",
@@ -1526,6 +1522,8 @@ async def test_corrupt_or_insufficient_receipt_is_unknown_and_blocks_resend(
         delivery_epoch=2,
         epoch=lease.epoch,
     )
+    mapping["ordered_fingerprint"] = delivery_fingerprint(command)
+    await redis.hset(replies.delivery_key(TENANT, key, target), mapping=mapping)
     try:
         result = await executor.execute(command)
         assert result.status is CommandStatus.UNKNOWN
@@ -1810,13 +1808,23 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
     runner.set_bots(((TENANT, BOT),))
     key = f"execution:{uuid.uuid4()}:final"
     target = "WECOM:stale-epoch"
+    attachments = (_artifact_ref("stale-x.pdf"), _artifact_ref("stale-y.pdf"))
+    old = _command(
+        DeliveryKind.TEXT,
+        text="",
+        attachments=attachments,
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=2,
+        epoch=lease.epoch,
+    )
     assert await replies.start_delivery_attempt(
-        tenant_id=TENANT, delivery_key=key, target_key=target,
+        tenant_id=TENANT, delivery_key=key, target_key=target, fingerprint=delivery_fingerprint(old),
         owner="seed-owner", delivery_epoch=5, command_id="seed-command",
         bot_lease_epoch=lease.epoch,
     )
     assert await replies.finish_delivery_attempt(
-        tenant_id=TENANT, delivery_key=key, target_key=target,
+        tenant_id=TENANT, delivery_key=key, target_key=target, fingerprint=delivery_fingerprint(old),
         owner="seed-owner", delivery_epoch=5,
         status="FAILED",
         code="40008",
@@ -1836,16 +1844,6 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
             ),
         ),
         dispatched=True,
-    )
-    attachments = (_artifact_ref("stale-x.pdf"), _artifact_ref("stale-y.pdf"))
-    old = _command(
-        DeliveryKind.TEXT,
-        text="",
-        attachments=attachments,
-        delivery_key=key,
-        target_key=target,
-        delivery_epoch=2,
-        epoch=lease.epoch,
     )
     stale = old.model_copy(update={"command_id": uuid.uuid4(), "delivery_epoch": 3})
     stream_key = outbound_stream_key_for(TENANT, BOT)
@@ -1956,7 +1954,6 @@ async def test_incomplete_or_contradictory_receipt_blocks_resend(
     }
     if fallback_url is not None:
         mapping["fallback_url"] = fallback_url
-    await redis.hset(replies.delivery_key(TENANT, key, target), mapping=mapping)
     command = _command(
         DeliveryKind.TEXT,
         text=text,
@@ -1966,6 +1963,8 @@ async def test_incomplete_or_contradictory_receipt_blocks_resend(
         delivery_epoch=2,
         epoch=lease.epoch,
     )
+    mapping["ordered_fingerprint"] = delivery_fingerprint(command)
+    await redis.hset(replies.delivery_key(TENANT, key, target), mapping=mapping)
     try:
         result = await executor.execute(command)
         assert result.status is CommandStatus.UNKNOWN
@@ -3855,3 +3854,63 @@ async def test_advance_rejects_stale_lease_epoch_from_execution_context(redis: R
         current = await manager.read(TENANT, BOT)
         if current is not None:
             await manager.release(current)
+
+
+async def _assert_identity_fenced(executor: CommandExecutor, original: DeliveryCommand) -> None:
+    a, b = original.attachments
+    for change in (
+        {"attachments": (b, a)},
+        {"attachments": (a, _artifact_ref("changed.pdf"))},
+        {"external_user_id": "other-user"},
+        {"file_only": True},
+        {"text": ""},
+    ):
+        other = original.model_copy(update={**change, "command_id": uuid.uuid4()})
+        for result in (await executor.execute(other), await executor.replay_expired(other)):
+            assert result is not None and result.status is CommandStatus.FAILED
+            assert result.code == "IDEMPOTENCY_MISMATCH" and not result.parts
+
+
+@pytest.mark.parametrize("phase", ["intent", "final"])
+async def test_ordered_identity_survives_gateway_marker_loss(redis: Redis, phase: str) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    key = f"execution:{uuid.uuid4()}:final"
+    command = _command(
+        DeliveryKind.TEXT, text="before", attachments=(_artifact_ref("a"), _artifact_ref("b")),
+        delivery_key=key, delivery_epoch=1, epoch=lease.epoch,
+    )
+    receipt_key = replies.delivery_key(TENANT, key)
+    try:
+        if phase == "intent":
+            assert await replies.start_delivery_attempt(
+                tenant_id=TENANT, delivery_key=key, fingerprint=delivery_fingerprint(command),
+                owner="seed", delivery_epoch=1, command_id=str(command.command_id),
+                bot_lease_epoch=lease.epoch,
+            )
+        else:
+            result = await executor.execute(command)
+            assert result.status is CommandStatus.DELIVERED and len(result.parts) == 3
+        record = await redis.hgetall(receipt_key)
+        replay = command.model_copy(
+            update={"command_id": uuid.uuid4(), "text": "after", "delivery_epoch": 2}
+        )
+        await _assert_identity_fenced(executor, replay)
+        same = await executor.execute(replay)
+        if phase == "intent":
+            assert same.status is CommandStatus.RETRY
+        else:
+            assert same.parts == result.parts
+        assert record == await redis.hgetall(receipt_key)
+        await redis.hdel(receipt_key, "ordered_fingerprint")
+        assert (await executor.execute(replay)).status is CommandStatus.UNKNOWN
+        expired = await executor.replay_expired(replay)
+        assert expired is not None and expired.status is CommandStatus.UNKNOWN
+        assert len(channel.artifacts or ()) == (2 if phase == "final" else 0)
+    finally:
+        await redis.delete(receipt_key)
+        await manager.release(lease)

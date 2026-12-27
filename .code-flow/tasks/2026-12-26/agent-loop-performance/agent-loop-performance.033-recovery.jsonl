@@ -1,0 +1,2 @@
+{"cold_ready": false, "cold_outcome": "NOT_SENT", "cold_enqueued": 0, "recovered_ready": true, "requests": 32, "enqueued": 1, "delivered": 32, "replayed": 31}
+{"cold_ready": false, "cold_outcome": "NOT_SENT", "cold_enqueued": 0, "recovered_ready": true, "requests": 32, "enqueued": 1, "delivered": 32, "replayed": 31}

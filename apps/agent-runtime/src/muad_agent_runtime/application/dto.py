@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from muad_contracts import CancelSource, ChannelContext, RunStatus, WaitReason
+from muad_contracts.im import StopCommand
 from pydantic import BaseModel, ConfigDict
 
 from ..infrastructure.models.runtime import Conversation, RunRecord, RuntimeSnapshot
@@ -30,6 +31,7 @@ class CancelActiveRequest(BaseModel):
     platform_user_id: uuid.UUID
     #: 来源身份：只取消**该来源**的活跃 Run（不猜「用户+Agent 最新 Run」）。
     source: CancelSource
+    command: StopCommand
 
 
 class CreateConversationRequest(BaseModel):

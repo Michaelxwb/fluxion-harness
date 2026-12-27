@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,14 +17,22 @@ from muad_api.context import current_trace_id
 from muad_contracts import (
     ArtifactDeliveryAuditRequest,
     AttachmentRef,
-    DeliveryAuditOutcome,
+    DeliveryMessage,
     DeliveryPart,
     DeliveryRequest,
+    DeliveryResponse,
     canonical_json,
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS
-from muad_contracts.im import DeliveryCommand, DeliveryKind
+from muad_contracts.im import DeliveryCommand
 from muad_logging import get_logger
+from muad_message_delivery import (
+    delivery_evidence,
+    delivery_fingerprint,
+    delivery_kind,
+    is_delivery_fingerprint,
+)
+from muad_message_delivery.receipts import cancelled_attachments, judge_receipt
 
 from ..application.delivery_permission import ConsoleDeliveryPermission
 from ..application.platform_settings import resolve_platform_settings
@@ -42,8 +50,13 @@ from ..channels.base import (
     LocalDeliverySurface,
     OutboundArtifactDelivery,
 )
-from ..infrastructure.artifact_resolver import ArtifactGoneError, ArtifactResolverPort
+from ..infrastructure.artifact_resolver import (
+    ArtifactGoneError,
+    ArtifactResolveError,
+    ArtifactResolverPort,
+)
 from ..infrastructure.dedupe import (
+    IN_FLIGHT_PREFIX,
     DedupeStore,
     DedupeStoreError,
     delivered_value,
@@ -68,13 +81,12 @@ router = APIRouter(prefix="/internal/deliveries", tags=["delivery"])
 DELIVERY_ENDPOINT = "/internal/deliveries"
 DELIVERY_DEDUPE_PREFIX = "muad:delivery:dedupe"
 DELIVERY_DEDUPE_TTL_SEC = 604800
-# 占位（in-flight）TTL 远短于送达标记：进程在占位后崩溃时占位会自动过期，
-# 允许 Worker 的重试真正补发，而不是被占位永久挡住。
+# 进程崩溃后占位会自动过期。过期本身不能证明没有发送。
 DELIVERY_IN_FLIGHT_TTL_SEC = 30
 # 长发送期间的续租节拍：上传大文件可能比占位 TTL 还长，不续租就等于放弃去重。
 # 取 TTL 的 1/3 —— 偶发的一次失败不至于让占位在发送途中过期。
 DELIVERY_IN_FLIGHT_RENEW_SEC = 10.0
-# 已在处理中（占位存在但尚无成功键）时的有界等待：超时回可重试错误，不把占位当成功。
+# 进行中只做有界等待，超时保留 UNKNOWN。
 DELIVERY_IN_FLIGHT_WAIT_SEC = 2.0
 BACKGROUND_DELIVERY_METRIC = "im_background_delivery_total"
 DELIVERY_IN_FLIGHT_POLL_SEC = 0.1
@@ -96,16 +108,28 @@ class _Reservation:
 _Held = tuple[DedupeStore, _Reservation]
 
 
-@dataclass(frozen=True, slots=True)
-class DeliveryEnvelope:
-    """One delivery outcome: success/failure/unknown plus bounded part evidence."""
+_UNKNOWN = DeliveryResponse(
+    accepted=False, delivered=False, deduplicated=False, outcome="UNKNOWN",
+    error_code="DELIVERY_OUTCOME_UNKNOWN",
+)
 
-    accepted: bool
-    delivered: bool
-    outcome: str | None = None
-    fallback_url: str | None = None
-    error_code: str | None = None
-    parts: tuple[DeliveryPart, ...] = ()
+
+def _not_sent(code: str) -> DeliveryResponse:
+    return DeliveryResponse(
+        accepted=False, delivered=False, deduplicated=False, outcome="NOT_SENT", error_code=code,
+    )
+
+
+class _Interrupted(asyncio.CancelledError):
+    """Cancellation with a known partial or complete receipt to persist before propagating."""
+
+    def __init__(self, receipt: DeliveryResponse) -> None:
+        super().__init__()
+        self.receipt = receipt
+
+
+class _Rejected(AppError):
+    """Explicit rejection. Only this error allows releasing the dispatch reservation."""
 
 
 @router.post("")
@@ -121,102 +145,70 @@ async def deliver(
     resolver: ArtifactResolverDep,
     _internal: InternalServiceDep,
 ) -> ApiResponse[Any]:
-    """受信服务（Runtime / Worker）投递一条消息给终端用户。
-
-    **三重校验**（2026-10-06 加固）：① 服务身份；② 租户必须是本网关部署的租户；③ 产物
-    必须能按 `artifact_id` 在本租户内解析出来且存储键一致。
-
-    **投递路径按适配器能力选择**（design §3.2）：
-
-    - 适配器声明 `LocalDeliverySurface`（WebChat 的持久入箱/SSE 面）⇒ 本进程直接发送；
-    - 其余通道 ⇒ `im.outbound` 入队 + **有界等待结果**：请求面进程不持有渠道连接/secret，
-      Web-Com 之类的有状态通道由 Connector 消费。超时回可重试错误，不把"已入队"当"已送达"。
-    """
-    key = _dedupe_key(body)
-    trace_id = current_trace_id() or ""
-    settings_client = getattr(request.app.state, "settings_client", None)
+    """Only authorized callers with an owned reservation may dispatch."""
     _require_gateway_tenant(body, gateway_tenant)
-    # 有主动投递能力（IM 绑定）的入口才做发送前复核：撤权/换人一律不发。
-    # WebChat 等通道的授权走 CHAT 身份与持久入箱，不经 `ChannelIdentity`；
-    # 用 IM 的 resolve 去复核会把合法的 WebChat 交付误判为未绑定。
-    if body.route.channel in OUTBOUND_CHANNELS:
-        permitted = await ConsoleDeliveryPermission(console).may_deliver(
-            body.route,
-            tenant_id=body.tenant_id,
-            agent_id=body.agent_id,
-            platform_user_id=body.platform_user_id,
-        )
-        if not permitted:
-            # 被拒绝也是一次失败的投递：计数口径与实际结果一致（聚合断言读这个计数）。
-            _count_delivery("failed")
-            raise AppError(ErrorCode.FORBIDDEN)
-    use_stream = _uses_outbound_stream(registry, body.route.channel)
+    await _check_receiver(body, console)
+    key = _dedupe_key(body)
     fingerprint = _fingerprint(body)
+    catalog = request.app.state.message_catalog
     try:
         owner = await dedupe.reserve(key, DELIVERY_IN_FLIGHT_TTL_SEC)
     except DedupeStoreError as exc:
-        # No dispatch has happened yet: return a recoverable NOT_SENT instead of sending
-        # without dedupe evidence (RULE-015: unknown must not be blindly retried/resubmitted).
-        logger.warning(
-            "delivery_dedupe_unavailable delivery_key=%s error=%s", body.delivery_key, exc
-        )
+        logger.warning("delivery_dedupe_unavailable error=%s", type(exc).__name__)
         _count_delivery("failed")
-        return ok(
-            request.app.state.message_catalog,
-            _result(
-                DeliveryEnvelope(
-                    accepted=False,
-                    delivered=False,
-                    outcome="NOT_SENT",
-                    error_code="DELIVERY_DEDUPE_UNAVAILABLE",
-                )
-            ),
-        )
+        outcome = _not_sent("DELIVERY_DEDUPE_UNAVAILABLE")
+        return ok(catalog, _result(outcome))
     if owner is None:
-        return await _replay(request, dedupe, key, fingerprint)
-    held: _Held = (dedupe, _Reservation(key=key, owner=owner))
+        return await _replay(catalog, dedupe, body, fingerprint)
+    held = (dedupe, _Reservation(key=key, owner=owner))
     renew = asyncio.create_task(_keep_placeholder(dedupe, key, owner))
     try:
         outcome = await _dispatch(
-            registry,
-            console,
-            streams,
-            body,
-            resolver=resolver,
-            held=held,
-            trace_id=trace_id,
-            use_stream=use_stream,
-            catalog=request.app.state.message_catalog,
-            settings_client=settings_client,
+            registry, console, streams, body, resolver=resolver, held=held,
+            catalog=catalog, settings_client=getattr(request.app.state, "settings_client", None),
             stream_wait_sec=stream_wait_sec,
         )
+        if outcome.outcome == "NOT_SENT":
+            if not await _release(held, body.delivery_key):
+                outcome = _UNKNOWN
+        else:
+            await _remember(held, body.delivery_key, fingerprint, outcome)
+    except _Rejected:
+        await _release(held, body.delivery_key)
+        _count_delivery("failed")
+        raise
     finally:
         renew.cancel()
         with suppress(asyncio.CancelledError):
             await renew
-    if outcome.outcome == "NOT_SENT":
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        return ok(request.app.state.message_catalog, _result(outcome))
-    record = {
-        "fingerprint": fingerprint,
-        "accepted": outcome.accepted,
-        "delivered": outcome.delivered,
-        "outcome": outcome.outcome,
-        "fallback_url": outcome.fallback_url,
-        "error_code": outcome.error_code,
-        "parts": [part.model_dump(mode="json") for part in outcome.parts],
-    }
-    try:
-        # CAS 升级：占位已被别人接管（我们发得太久、占位过期）时这一步不改键，只留痕
-        # —— 东西确实发出去了，如实回报成功；但去重记录可能已落到别的请求名下。
-        if not await dedupe.mark(key, owner, delivered_value(record), DELIVERY_DEDUPE_TTL_SEC):
-            logger.warning("delivery_dedupe_mark_lost_ownership delivery_key=%s", body.delivery_key)
-    except DedupeStoreError as exc:
-        # 已真实发送：保留短 TTL 占位，最坏情况按 at-least-once 重复投递。
-        logger.warning("delivery_dedupe_mark_failed delivery_key=%s error=%s", body.delivery_key, exc)
     _count_delivery("accepted" if outcome.delivered else "failed")
-    return ok(request.app.state.message_catalog, _result(outcome))
+    return ok(catalog, _result(outcome))
+
+
+async def _check_receiver(body: DeliveryRequest, console: ConsoleClientDep) -> None:
+    if body.route.channel in OUTBOUND_CHANNELS and not await ConsoleDeliveryPermission(
+        console
+    ).may_deliver(
+        body.route, tenant_id=body.tenant_id, agent_id=body.agent_id,
+        platform_user_id=body.platform_user_id,
+    ):
+        _count_delivery("failed")
+        raise AppError(ErrorCode.FORBIDDEN)
+
+
+async def _remember(
+    held: _Held, delivery_key: str, fingerprint: str, outcome: DeliveryResponse
+) -> None:
+    dedupe, reservation = held
+    record = outcome.model_dump(mode="json", exclude={"duplicate", "deduplicated"})
+    record["ordered_fingerprint"] = fingerprint
+    try:
+        if not await dedupe.mark(
+            reservation.key, reservation.owner, delivered_value(record), DELIVERY_DEDUPE_TTL_SEC
+        ):
+            logger.warning("delivery_dedupe_mark_lost_ownership delivery_key=%s", delivery_key)
+    except DedupeStoreError as exc:
+        logger.warning("delivery_dedupe_mark_failed delivery_key=%s error=%s", delivery_key, exc)
 
 
 def _require_gateway_tenant(body: DeliveryRequest, gateway_tenant: str) -> None:
@@ -240,41 +232,17 @@ def _dedupe_key(body: DeliveryRequest) -> str:
 
 
 def _fingerprint(body: DeliveryRequest) -> str:
-    """请求指纹（`RULE-api-002`）：规范化 JSON 的 SHA256，**含 endpoint 与 tenant_id**。
-
-    指纹取的是**交付身份**——租户、交付键、路由、载荷形态、产物——**不含正文文本**。
-    正文是任务/模型产出的**再渲染**：Worker 每次尝试都按当下的平台设置默认语言重新渲染
-    （`build_delivery_message(task, locale)`），语言一变，同一任务同一个 delivery_key 就有
-    了不同的文案。把正文算进指纹，会让一次**无害的重试**变成不可重试的 `409`（投递永久失败）。
-
-    而"同键换了收件人 / 换了产物"是实打实的另一个请求：那种情况必须报
-    `IDEMPOTENCY_MISMATCH`，而不是拿上一次的成功冒充这一次。
-    """
-    artifact = body.message.artifact
-    identity: dict[str, object] = {
+    identity = {
         "endpoint": DELIVERY_ENDPOINT,
         "tenant_id": body.tenant_id,
-        "delivery_key": body.delivery_key,
-        "target_key": body.target_key,
-        "route": body.route.model_dump(mode="json"),
+        "delivery": delivery_fingerprint(body),
         "message_type": body.message.type,
+        "task_id": str(body.task_id) if body.task_id else None,
+        "agent_id": str(body.agent_id) if body.agent_id else None,
+        "platform_user_id": str(body.platform_user_id) if body.platform_user_id else None,
         "artifact_ids": sorted(str(value) for value in body.artifact_ids),
-        "artifact_id": str(artifact.artifact_id) if artifact is not None else None,
-        "artifact_storage_key": artifact.storage_key if artifact is not None else None,
-        # 多附件消息的交付身份必须包含每一条附件；否则同键换附件会被当成无害重试。
-        "attachments": sorted(
-            [
-                str(item.artifact_id),
-                item.storage_key,
-                item.checksum,
-            ]
-            for item in body.message.attachments
-        ),
     }
-    if body.file_only:
-        identity["file_only"] = True
-    canonical = canonical_json(identity)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_json(identity).encode()).hexdigest()
 
 
 async def _keep_placeholder(dedupe: DedupeStore, key: str, owner: str) -> None:
@@ -315,23 +283,38 @@ async def _dispatch(
     body: DeliveryRequest,
     *,
     resolver: ArtifactResolverPort,
-    held: _Held | None,
-    trace_id: str,
-    use_stream: bool,
+    held: _Held,
     stream_wait_sec: float,
     catalog: MessageCatalog,
     settings_client: PlatformSettingsClient | None,
-) -> DeliveryEnvelope:
-    if use_stream:
-        return await _deliver_via_stream(
-            streams, console, body, resolver=resolver, held=held,
-            trace_id=trace_id, wait_sec=stream_wait_sec, catalog=catalog,
-            settings_client=settings_client,
+) -> DeliveryResponse:
+    # Resolve the whole frozen message before sending any text, file or command.
+    try:
+        verified = await _verified_body(body, resolver)
+    except ArtifactGoneError as exc:
+        logger.warning("delivery_artifact_rejected delivery_key=%s", body.delivery_key)
+        raise _Rejected(ErrorCode.COMMON_NOT_FOUND) from exc
+    except ArtifactResolveError as exc:
+        logger.warning("delivery_artifact_unavailable delivery_key=%s error=%s", body.delivery_key, exc)
+        return _not_sent("DELIVERY_ARTIFACT_UNAVAILABLE")
+    except asyncio.CancelledError:
+        await _release(held, body.delivery_key)
+        raise
+    try:
+        trace_id = current_trace_id() or ""
+        if _uses_outbound_stream(registry, verified.route.channel):
+            return await _deliver_via_stream(
+                streams, console, verified, held=held, trace_id=trace_id,
+                wait_sec=stream_wait_sec, catalog=catalog, settings_client=settings_client,
+            )
+        return await _send_audited(
+            registry, console, verified, held=held, trace_id=trace_id,
+            catalog=catalog, settings_client=settings_client,
         )
-    return await _send_audited(
-        registry, console, body, resolver=resolver, held=held, trace_id=trace_id,
-        catalog=catalog, settings_client=settings_client,
-    )
+    except asyncio.CancelledError as exc:
+        outcome = exc.receipt if isinstance(exc, _Interrupted) else _UNKNOWN
+        await _remember(held, body.delivery_key, _fingerprint(body), outcome)
+        raise
 
 
 async def _deliver_via_stream(
@@ -339,90 +322,71 @@ async def _deliver_via_stream(
     console: ConsoleClientDep,
     body: DeliveryRequest,
     *,
-    resolver: ArtifactResolverPort,
-    held: _Held | None,
+    held: _Held,
     trace_id: str,
     wait_sec: float,
     catalog: MessageCatalog,
     settings_client: PlatformSettingsClient | None,
-) -> DeliveryEnvelope:
-    """校验产物归属 → XADD `im.outbound` → **有界等待**结果；超时不宣称送达。"""
-    try:
-        verified = await _verified_body(body, resolver)
-    except ArtifactGoneError as exc:
-        logger.warning("delivery_artifact_unresolved delivery_key=%s error=%s", body.delivery_key, exc)
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
-    command = await _build_command(verified, catalog, settings_client)
-    try:
-        await streams.enqueue(command)
-    except DeliveryStreamsError as exc:
-        if exc.uncertain:
-            logger.warning(
-                "delivery_stream_enqueue_uncertain delivery_key=%s error=%s",
-                body.delivery_key,
-                exc,
-            )
-            return DeliveryEnvelope(
-                accepted=False,
-                delivered=False,
-                outcome="UNKNOWN",
-                error_code="DELIVERY_OUTCOME_UNKNOWN",
-            )
-        logger.warning("delivery_stream_enqueue_failed delivery_key=%s error=%s", body.delivery_key, exc)
-        await _release(held, body.delivery_key)
-        return DeliveryEnvelope(
-            accepted=False,
-            delivered=False,
-            outcome="NOT_SENT",
-            error_code="DELIVERY_STREAM_UNAVAILABLE",
-        )
-    try:
-        result = await streams.await_result(command.command_id, timeout_sec=wait_sec)
-    except DeliveryStreamsError as exc:
-        logger.warning("delivery_stream_result_failed delivery_key=%s error=%s", body.delivery_key, exc)
-        return DeliveryEnvelope(
-            accepted=False,
-            delivered=False,
-            outcome="UNKNOWN",
-            error_code="DELIVERY_OUTCOME_UNKNOWN",
-        )
-    if result is None:
-        logger.warning("delivery_stream_result_timeout delivery_key=%s", body.delivery_key)
-        return DeliveryEnvelope(
-            accepted=False,
-            delivered=False,
-            outcome="UNKNOWN",
-            error_code="DELIVERY_OUTCOME_UNKNOWN",
-        )
-    envelope = _stream_envelope(result)
-    audit_outcome: DeliveryAuditOutcome = (
-        "DEGRADED"
-        if envelope.outcome == "DEGRADED"
-        else "DELIVERED"
-        if envelope.outcome in (None, "DELIVERED")
-        else "FAILED"
-    )
+) -> DeliveryResponse:
+    """已核属的出站命令入队后只做有界等待，超时不宣称送达。"""
+    command = await _build_command(body, catalog, settings_client)
+    if not await _still_owned(held, body):
+        return _UNKNOWN
+    result = await _enqueue_and_wait(streams, command, wait_sec)
+    if isinstance(result, DeliveryResponse):
+        return result
+    if result.get("code") == "IDEMPOTENCY_MISMATCH":
+        raise _Rejected(ErrorCode.IDEMPOTENCY_MISMATCH)
+    envelope = _stream_envelope(body, result)
     await _audit_delivery(
-        None,
-        console,
-        body,
-        outcome=audit_outcome,
-        reason_code=envelope.error_code or "",
-        trace_id=trace_id,
-        route_key=_route_key_from(result),
+        console, body, envelope, route_key=result.get("route_key"), trace_id=trace_id,
     )
     return envelope
 
 
+async def _still_owned(held: _Held, body: DeliveryRequest) -> bool:
+    # No intervening I/O for plain text. Resolution and locale lookup may outlive a lease.
+    message = body.message
+    if not (message.attachments or message.artifact or message.type == "terminal"):
+        return True
+    dedupe, reservation = held
+    try:
+        if await dedupe.renew(reservation.key, reservation.owner, DELIVERY_IN_FLIGHT_TTL_SEC):
+            return True
+    except DedupeStoreError as exc:
+        logger.warning("delivery_reservation_unavailable error=%s", type(exc).__name__)
+    logger.warning("delivery_reservation_unproven key=%s", reservation.key)
+    return False
+
+
+async def _enqueue_and_wait(
+    streams: DeliveryStreams, command: DeliveryCommand, wait_sec: float
+) -> dict[str, Any] | DeliveryResponse:
+    try:
+        await streams.enqueue(command)
+    except DeliveryStreamsError as exc:
+        logger.warning("delivery_stream_enqueue_failed uncertain=%s error=%s", exc.uncertain, exc)
+        if exc.uncertain:
+            return _UNKNOWN
+        return _not_sent("DELIVERY_STREAM_UNAVAILABLE")
+    try:
+        result = await streams.await_result(command.command_id, timeout_sec=wait_sec)
+    except DeliveryStreamsError as exc:
+        logger.warning("delivery_stream_result_failed error=%s", exc)
+        return _UNKNOWN
+    if result is None:
+        logger.warning("delivery_stream_result_timeout delivery_key=%s", command.delivery_key)
+        return _UNKNOWN
+    return result
+
+
 async def _render_message(
-    message: Any,
+    message: DeliveryMessage,
     catalog: MessageCatalog,
     *,
     settings_client: PlatformSettingsClient | None,
     tenant_id: str,
-) -> Any:
+) -> DeliveryMessage:
     """终态空正文按 status/error_code 渲染（消息目录是 Gateway 的资产）。"""
     if message.type != "terminal" or str(message.text).strip():
         return message
@@ -487,10 +451,6 @@ async def _build_command(
         settings_client=settings_client,
         tenant_id=body.tenant_id,
     )
-    if message.type in ("terminal", "question"):
-        kind = DeliveryKind.TERMINAL
-    else:
-        kind = DeliveryKind.ARTIFACT if artifact is not None else DeliveryKind.TEXT
     return DeliveryCommand(
         command_id=uuid4(),
         channel=body.route.channel,
@@ -500,7 +460,7 @@ async def _build_command(
         message_id=body.message_id,
         external_conversation_id=body.route.external_conversation_id,
         external_user_id=body.route.external_user_id,
-        kind=kind,
+        kind=delivery_kind(body),
         text=message.text,
         payload={"question": True} if message.type == "question" else {},
         artifact=artifact,
@@ -514,71 +474,20 @@ async def _build_command(
     )
 
 
-def _stream_envelope(result: dict[str, Any]) -> DeliveryEnvelope:
-    """Connector result → one strict delivery envelope, preserving part evidence."""
-    status = str(result.get("status", ""))
-    parts = _parts_from(result)
-    code = str(result.get("code") or "") or None
-    reason = code or status or "CONNECTOR_RESULT_UNAVAILABLE"
-    if parts is None:
-        return DeliveryEnvelope(
-            accepted=False,
-            delivered=False,
-            outcome="UNKNOWN",
-            error_code="DELIVERY_PARTS_INVALID",
-        )
-    if status == "DELIVERED":
-        return DeliveryEnvelope(True, True, None, parts=parts)
-    if status == "DEGRADED":
-        fallback = result.get("fallback_url")
-        return DeliveryEnvelope(
-            True,
-            True,
-            "DEGRADED",
-            fallback_url=fallback if isinstance(fallback, str) else None,
-            error_code=code,
-            parts=parts,
-        )
-    if status == "CANCELLED":
-        return DeliveryEnvelope(False, False, "CANCELLED", error_code=reason, parts=parts)
-    if status == "FAILED":
-        return DeliveryEnvelope(False, False, "FAILED", error_code=reason, parts=parts)
-    return DeliveryEnvelope(
-        False, False, "UNKNOWN", error_code=reason, parts=parts
+def _stream_envelope(body: DeliveryRequest, result: Mapping[str, object]) -> DeliveryResponse:
+    status = result.get("status")
+    code = result.get("code")
+    if status == "UNKNOWN" and not result.get("parts") and not result.get("route_key"):
+        return _UNKNOWN
+    if not code and status in ("FAILED", "CANCELLED", "UNKNOWN"):
+        code = status
+    receipt = judge_receipt(
+        body, status=status, parts=result.get("parts", []),
+        code=code, fallback_url=result.get("fallback_url"),
     )
-
-
-def _parts_from(result: Mapping[str, Any]) -> tuple[DeliveryPart, ...] | None:
-    raw = result.get("parts")
-    if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        return None
-    try:
-        return tuple(DeliveryPart.model_validate(item) for item in raw)
-    except ValueError:
-        return None
-
-
-def _success_envelope(
-    outcome: ArtifactDeliveryOutcome | None,
-    parts: tuple[DeliveryPart, ...] = (),
-) -> DeliveryEnvelope:
-    if outcome is None:
-        return DeliveryEnvelope(True, True, parts=parts)
-    return DeliveryEnvelope(
-        accepted=outcome.outcome != "FAILED",
-        delivered=outcome.outcome != "FAILED",
-        outcome=outcome.outcome,
-        fallback_url=outcome.fallback_url,
-        error_code=outcome.reason_code or None,
-        parts=parts,
-    )
-
-
-def _route_key_from(result: dict[str, Any]) -> str | None:
-    value = result.get("route_key")
-    return value if isinstance(value, str) and value else None
+    if receipt.outcome == "DELIVERED":
+        return receipt.model_copy(update={"outcome": None, "error_code": None})
+    return receipt
 
 
 async def _send_audited(
@@ -586,107 +495,106 @@ async def _send_audited(
     console: ConsoleClientDep,
     body: DeliveryRequest,
     *,
-    resolver: ArtifactResolverPort,
-    held: _Held | None,
+    held: _Held,
     trace_id: str,
     catalog: MessageCatalog,
     settings_client: PlatformSettingsClient | None,
-) -> DeliveryEnvelope:
-    """发送 + 写交付审计（设计 §3.6 跳 5）。
-
-    **审计写不进去不阻断已完成的交付**——东西已经送到用户手里了，为了一条记录去回滚送达
-    是把事情做反了；但必须留 ERROR 痕迹（"交付过却查不到"比失败更难查）。
-    """
+) -> DeliveryResponse:
+    """Only a known pre-dispatch or standalone rejection may release the reservation."""
     try:
-        outcome, parts = await _send(
-            registry,
-            body,
-            resolver=resolver,
-            held=held,
-            catalog=catalog,
-            settings_client=settings_client,
+        adapter = registry.get(body.route.channel)
+        message = await _render_message(
+            body.message, catalog, settings_client=settings_client, tenant_id=body.tenant_id,
         )
-    except AppError as exc:
-        # 失败也要留痕：这正是 E-06 断言"审计记 FAILED"的来源
+        if not await _still_owned(held, body):
+            return _UNKNOWN
+        receipt = await _deliver(adapter, body, message)
+    except _Interrupted as exc:
         await _audit_delivery(
-            registry, console, body, outcome="FAILED",
-            reason_code=str(exc.code), trace_id=trace_id,
+            console, body, exc.receipt, route_key=_local_route(adapter, body), trace_id=trace_id,
         )
         raise
-    await _audit_delivery(
-        registry,
-        console,
-        body,
-        outcome=outcome.outcome if outcome is not None else "DELIVERED",
-        reason_code=outcome.reason_code if outcome is not None else "",
-        trace_id=trace_id,
+    except ChannelBotNotFound as exc:
+        logger.warning("delivery_bot_not_found delivery_key=%s error=%s", body.delivery_key, exc)
+        raise _Rejected(ErrorCode.BOT_NOT_FOUND) from exc
+    except ArtifactDeliveryError as exc:
+        logger.warning("delivery_artifact_failed delivery_key=%s code=%s", body.delivery_key, exc.code)
+        receipt = judge_receipt(body, status="FAILED", parts=[], code=exc.code)
+        await _audit_delivery(
+            console, body, receipt, route_key=_local_route(adapter, body), trace_id=trace_id,
+        )
+        raise _Rejected(ErrorCode.ARTIFACT_DELIVERY_FAILED) from exc
+    except (ChannelRegistryError, ChannelAdapterUnavailable) as exc:
+        logger.warning("delivery_send_failed delivery_key=%s error=%s", body.delivery_key, exc)
+        raise _Rejected(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+    except Exception as exc:
+        logger.warning("delivery_send_error delivery_key=%s error=%s", body.delivery_key, type(exc).__name__)
+        if not (body.message.artifact or body.message.attachments):
+            raise _Rejected(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        return _UNKNOWN
+    if body.message.artifact or body.message.attachments:
+        await _audit_delivery(
+            console, body, receipt, route_key=_local_route(adapter, body), trace_id=trace_id,
+        )
+    return receipt
+
+
+def _local_route(adapter: ChannelAdapter, body: DeliveryRequest) -> str | None:
+    if not isinstance(adapter, OutboundArtifactDelivery):
+        return None
+    try:
+        return adapter.route_key(body.route)
+    except Exception as exc:
+        logger.warning("delivery_route_lookup_failed error=%s", type(exc).__name__)
+        return None
+
+
+def _audit_problem(status: Literal["missing_route", "write_failed"], error: str = "") -> None:
+    logger.warning("delivery_audit_%s error=%s", status, error)
+    metrics.inc_counter(
+        "im_background_delivery_audit_total", 1, {"status": status},
+        help="Background delivery audit errors by status",
     )
-    return _success_envelope(outcome, parts)
+
+
+def _artifacts(message: DeliveryMessage) -> Sequence[AttachmentRef]:
+    return message.attachments or ((message.artifact,) if message.artifact else ())
 
 
 async def _audit_delivery(
-    registry: ChannelRegistry | None,
-    console: ConsoleClientDep,
-    body: DeliveryRequest,
-    *,
-    outcome: DeliveryAuditOutcome,
-    reason_code: str,
-    trace_id: str,
-    route_key: str | None = None,
+    console: ConsoleClientDep, body: DeliveryRequest, receipt: DeliveryResponse, *,
+    route_key: object, trace_id: str,
 ) -> None:
-    """写一条交付审计。**只对产物形态**——审计表要求 `artifact_id`，而文本投递没有
-    "把哪个产物交付给哪个路由"这件事可言，硬记一行只会把那张表灌满噪声。
-
-    `route_key` **由适配器产出**（渠道私有形状不进应用层）：本进程有适配器就问它；
-    经 `im.outbound` 交付时由 Connector 侧适配器在结果里回传。两处都拿不到就跳过并留痕，
-    不自己拼一个"看起来像"的串。
-    """
-    artifacts = [
-        item
-        for item in (body.message.artifact, *body.message.attachments)
-        if item is not None and item.artifact_id is not None
-    ]
+    """Use the adapter's route and each original slot, including slots without an audit id."""
+    artifacts = _artifacts(body.message)
     if not artifacts:
         return
-    if route_key is None:
-        if registry is None:
-            logger.warning("delivery_audit_skipped_no_adapter delivery_key=%s", body.delivery_key)
-            return
-        try:
-            adapter = registry.get(body.route.channel)
-        except (ChannelRegistryError, ChannelBotNotFound):
-            logger.warning("delivery_audit_skipped_no_adapter delivery_key=%s", body.delivery_key)
-            return
-        if not isinstance(adapter, OutboundArtifactDelivery):
-            logger.warning("delivery_audit_skipped_no_capability delivery_key=%s", body.delivery_key)
-            return
-        route_key = adapter.route_key(body.route)
-    for artifact in artifacts:
-        artifact_id = artifact.artifact_id
-        if artifact_id is None:  # 上面的过滤已保证；这里给类型检查一个明确收窄
+    if not isinstance(route_key, str) or not route_key.strip() or len(route_key) > 256:
+        _audit_problem("missing_route")
+        return
+    for part in receipt.parts:
+        if part.kind != "ATTACHMENT":
+            continue
+        artifact_id = artifacts[part.ordinal - 1].artifact_id
+        if artifact_id is None:
             continue
         try:
             await console.delivery_audit(
                 ArtifactDeliveryAuditRequest(
-                    artifact_id=artifact_id,
-                    channel=body.route.channel,
-                    route_key=route_key,
-                    delivery_key=body.delivery_key,
-                    outcome=outcome,
-                    reason_code=reason_code,
-                    trace_id=trace_id or None,
+                    artifact_id=artifact_id, channel=body.route.channel, route_key=route_key,
+                    delivery_key=body.delivery_key, outcome=part.status,
+                    reason_code=part.reason_code or "", trace_id=trace_id or None,
                 ),
                 body.tenant_id,
             )
-        except AppError as exc:
-            logger.error(
-                "delivery_audit_write_failed delivery_key=%s code=%s",
-                body.delivery_key,
-                exc.code,
-            )
+        except asyncio.CancelledError as exc:
+            _audit_problem("write_failed", type(exc).__name__)
+            raise _Interrupted(receipt) from exc
+        except Exception as exc:
+            _audit_problem("write_failed", type(exc).__name__)
 
 
-def _result(envelope: DeliveryEnvelope) -> dict[str, Any]:
+def _result(envelope: DeliveryResponse) -> dict[str, Any]:
     """Delivery response body: success, definite failure and unknown share one envelope."""
     payload: dict[str, Any] = {
         "accepted": envelope.accepted,
@@ -713,277 +621,156 @@ def _count_delivery(status: str) -> None:
 
 
 async def _replay(
-    request: Request, dedupe: DedupeStore, key: str, fingerprint: str
+    catalog: MessageCatalog, dedupe: DedupeStore, body: DeliveryRequest, fingerprint: str
 ) -> ApiResponse[Any]:
-    """已存在占位/成功键：仅成功键算成功；只有占位时有界等待，超时报可重试错误。
-
-    成功键里存着**首次交付的结果**（`outcome`/`fallback_url`）：调用方那一次没收到响应时，
-    重放必须能拿回"用户实际收到了什么"——降级链接只在那一次响应里出现过，丢了就永远查不到。
-    """
+    key = _dedupe_key(body)
     deadline = time.monotonic() + DELIVERY_IN_FLIGHT_WAIT_SEC
-    record = await _read_record(dedupe, key)
-    while record is None:
-        if time.monotonic() >= deadline:
-            logger.warning("delivery_in_flight_timeout key=%s", key)
-            _count_delivery("failed")
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        await asyncio.sleep(DELIVERY_IN_FLIGHT_POLL_SEC)
-        record = await _read_record(dedupe, key)
-    stored = record.get("fingerprint")
-    if isinstance(stored, str) and stored != fingerprint:
-        # 同 key 不同请求：不能拿上一次的成功冒充这一次
-        logger.warning("delivery_idempotency_mismatch key=%s", key)
-        raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-    _count_delivery("deduplicated")
-    payload: dict[str, Any] = {
-        "accepted": bool(record.get("accepted", True)),
-        "duplicate": True,
-        "delivered": bool(record.get("delivered", True)),
-        "deduplicated": True,
-    }
-    outcome = record.get("outcome")
-    if isinstance(outcome, str) and outcome:
-        payload["outcome"] = outcome
-        payload["fallback_url"] = record.get("fallback_url")
-    error_code = record.get("error_code")
-    if isinstance(error_code, str) and error_code:
-        payload["error_code"] = error_code
-    parts = record.get("parts")
-    if isinstance(parts, list) and parts:
-        payload["parts"] = parts
-    return ok(request.app.state.message_catalog, payload)
-
-
-async def _read_record(dedupe: DedupeStore, key: str) -> dict[str, object] | None:
-    """读送达标记；**占位不算送达**（返回 None，调用方继续有界等待）。"""
     try:
         value = await dedupe.get_value(key)
-    except DedupeStoreError as exc:
-        logger.warning("delivery_dedupe_read_failed key=%s error=%s", key, exc)
+        while value and value.startswith(IN_FLIGHT_PREFIX) and time.monotonic() < deadline:
+            await asyncio.sleep(DELIVERY_IN_FLIGHT_POLL_SEC)
+            value = await dedupe.get_value(key)
+        record = parse_delivered(value)
+        if not record or not is_delivery_fingerprint(record.get("ordered_fingerprint")):
+            raise ValueError("missing or unverified ordered receipt")
+        if record.pop("ordered_fingerprint") != fingerprint:
+            raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+        outcome = _stored_outcome(record, body)
+    except (DedupeStoreError, ValueError) as exc:
+        logger.warning("delivery_replay_unverified key=%s error=%s", key, type(exc).__name__)
         _count_delivery("failed")
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    return parse_delivered(value)
+        return ok(catalog, _result(_UNKNOWN))
+    _count_delivery("deduplicated")
+    return ok(catalog, {**_result(outcome), "duplicate": True, "deduplicated": True})
 
 
-async def _send(
-    registry: ChannelRegistry,
-    body: DeliveryRequest,
-    *,
-    resolver: ArtifactResolverPort,
-    held: _Held | None,
-    catalog: MessageCatalog,
-    settings_client: PlatformSettingsClient | None,
-) -> tuple[ArtifactDeliveryOutcome | None, tuple[DeliveryPart, ...]]:
-    """真实发送；失败时释放占位（若有）让调用方重试，未送达不宣称成功。
-
-    两个形态共用一个出口：文本走既有的 `adapter.send`，产物走**可选出站能力**。
-    产物在发送前先做**归属解析**（见 `deliver` 的文档串第 ③ 条）。
-    """
-    try:
-        verified = await _verified_body(body, resolver)
-        adapter = registry.get(verified.route.channel)
-        outcome, parts = await _deliver(
-            adapter, verified, catalog=catalog, settings_client=settings_client
-        )
-    except ArtifactGoneError as exc:
-        logger.warning("delivery_artifact_unresolved delivery_key=%s error=%s", body.delivery_key, exc)
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
-    except ChannelBotNotFound as exc:
-        # 未配置/已停用 bot：与"暂时不可用"区分（设计 API-05 错误码）
-        logger.warning("delivery_bot_not_found delivery_key=%s error=%s", body.delivery_key, exc)
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        raise AppError(ErrorCode.BOT_NOT_FOUND) from exc
-    except ArtifactDeliveryError as exc:
-        # 渠道侧发不出去（含"本通道根本没有发产物的能力"）：显式失败 + 释放占位。
-        # **不得静默丢**——静默丢等于告诉调用方"发成功了"。
-        logger.warning("delivery_artifact_failed delivery_key=%s code=%s", body.delivery_key, exc.code)
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        raise AppError(ErrorCode.ARTIFACT_DELIVERY_FAILED) from exc
-    except (ChannelRegistryError, ChannelAdapterUnavailable) as exc:
-        logger.warning("delivery_send_failed delivery_key=%s error=%s", body.delivery_key, exc)
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    except Exception as exc:
-        # 官方 SDK 以任意异常回传发送失败（实测 RuntimeError: Reply ack error）；占位必须释放
-        # 让 Worker 能重试，且不得宣称 accepted/delivered。
-        logger.warning("delivery_send_error delivery_key=%s error=%s", body.delivery_key, type(exc).__name__)
-        await _release(held, body.delivery_key)
-        _count_delivery("failed")
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    return outcome, parts
+def _stored_outcome(record: dict[str, object], body: DeliveryRequest) -> DeliveryResponse:
+    if record.keys() != {"accepted", "delivered", "outcome", "fallback_url", "error_code", "parts"}:
+        raise ValueError("invalid delivery record")
+    response = DeliveryResponse.model_validate(
+        {**record, "parts": [], "deduplicated": True}, strict=True,
+    )
+    status = response.outcome or "DELIVERED"
+    success = status in ("DELIVERED", "DEGRADED")
+    if response.accepted != success or response.delivered != success or status == "NOT_SENT":
+        raise ValueError("inconsistent delivery outcome")
+    if status == "UNKNOWN" and record["parts"] == [] and response.fallback_url is None:
+        return response
+    receipt = judge_receipt(
+        body, status=status, parts=record["parts"], code=response.error_code,
+        fallback_url=response.fallback_url,
+    )
+    if receipt.outcome == "DELIVERED" and response.outcome is None:
+        return receipt.model_copy(update={"outcome": None})
+    return receipt
 
 
 async def _verified_body(body: DeliveryRequest, resolver: ArtifactResolverPort) -> DeliveryRequest:
-    """产物形态投递的**归属校验**：按 `artifact_id` 在本租户内解析，用解析结果覆盖调用方声明。
-
-    存储键从此**只有一个来源**（Runtime 的解析端点，与取件直链、Console 取件走同一处口径）；
-    调用方给的那份只用来**比对**——不一致说明它要么搞错了自己发的是什么，要么在指一件它没有
-    权利交付的东西。文本形态原样返回（没有产物就没有可校验的东西）。
-    """
+    """核对冻结身份并只使用 Runtime 返回的引用，保留原附件顺序。"""
     message = body.message
-    resolved_artifact = message.artifact
-    if resolved_artifact is not None:
-        resolved_artifact = await _resolve_attachment(
-            resolved_artifact, resolver=resolver, tenant_id=body.tenant_id, body=body
-        )
-    resolved_attachments = [
-        await _resolve_attachment(
-            item, resolver=resolver, tenant_id=body.tenant_id, body=body
-        )
-        for item in message.attachments
-    ]
-    if resolved_artifact is message.artifact and not message.attachments:
+    if not message.artifact and not message.attachments:
         return body
-    # 用**解析出来的**引用往下走：存储键、类型、文件名从此只有一个来源（Runtime 的解析端点）
-    return body.model_copy(
-        update={
-            "message": message.model_copy(
-                update={
-                    "artifact": resolved_artifact,
-                    "attachments": resolved_attachments,
-                }
-            )
-        }
-    )
+    artifact = message.artifact
+    if artifact is not None:
+        artifact = await _resolve_attachment(artifact, resolver, body.tenant_id)
+    attachments = [
+        await _resolve_attachment(item, resolver, body.tenant_id) for item in message.attachments
+    ]
+    verified = message.model_copy(update={"artifact": artifact, "attachments": attachments})
+    return body.model_copy(update={"message": verified})
 
 
 async def _resolve_attachment(
-    artifact: AttachmentRef,
-    *,
-    resolver: ArtifactResolverPort,
-    tenant_id: str,
-    body: DeliveryRequest,
+    artifact: AttachmentRef, resolver: ArtifactResolverPort, tenant_id: str
 ) -> AttachmentRef:
-    """产物/附件归属校验：必须带 `artifact_id`，存储键以解析结果为准。"""
     if artifact.artifact_id is None:
-        # 契约允许 artifact_id 为空（入站方向就没有），但**交付方向必须有**：没有它就无法
-        # 证明这份字节属于本租户，而降级取件链接也拼不出来。
         raise ArtifactGoneError("artifact delivery requires artifact_id")
     resolved = await resolver.resolve(artifact.artifact_id, tenant_id=tenant_id)
-    if resolved.storage_key != artifact.storage_key:
-        logger.warning(
-            "delivery_artifact_storage_key_mismatch delivery_key=%s artifact_id=%s",
-            body.delivery_key,
-            artifact.artifact_id,
-        )
-        raise ArtifactGoneError("declared storage_key does not belong to the artifact")
+    if (
+        resolved.artifact_id != artifact.artifact_id
+        or resolved.storage_key != artifact.storage_key
+        or resolved.checksum != artifact.checksum
+        or (artifact.version is not None and resolved.version != artifact.version)
+    ):
+        raise ArtifactGoneError("resolved artifact does not match the frozen reference")
     return resolved
 
 
 async def _deliver(
     adapter: ChannelAdapter,
     body: DeliveryRequest,
-    *,
-    catalog: MessageCatalog,
-    settings_client: PlatformSettingsClient | None,
-) -> tuple[ArtifactDeliveryOutcome | None, tuple[DeliveryPart, ...]]:
-    """按载荷形态分发。**渠道差异只活在适配器里**（RULE-im-002）：这里只问"你能不能发"。
-
-    适配器没实现 `OutboundArtifactDelivery` = 本通道不会发产物 —— **显式失败**而不是悄悄
-    换成一段文字（那会让用户以为文件发了）。降级成取件链接是**适配器内部**的决定（它会返回
-    `DEGRADED` + `fallback_url`），不是这里的兜底。
-    """
-    message = await _render_message(
-        body.message,
-        catalog,
-        settings_client=settings_client,
-        tenant_id=body.tenant_id,
-    )
-    if message.attachments:
-        return await _deliver_with_attachments(adapter, body, message)
-    if message.type in ("text", "terminal", "question"):
-        local = (
-            message.model_copy(update={"type": "text"})
-            if message.type == "question"
-            else message
-        )
+    message: DeliveryMessage,
+) -> DeliveryResponse:
+    artifacts = _artifacts(message)
+    if not artifacts:
+        local = message.model_copy(update={"type": "text"}) if message.type == "question" else message
         await adapter.send(body.route, local)
-        return None, ()
-    artifact = message.artifact
-    if artifact is None:  # 契约已保证 type != text 时 artifact 必填；这里是纵深防御
-        raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
-    if not isinstance(adapter, OutboundArtifactDelivery):
-        raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
-    outcome = await adapter.deliver_artifact(
-        body.route,
-        artifact,
-        tenant_id=body.tenant_id,
-        run_id=body.run_id,
-        file_only=body.file_only,
-    )
-    part_status: Literal["DELIVERED", "DEGRADED"] = (
-        "DEGRADED" if outcome.outcome == "DEGRADED" else "DELIVERED"
-    )
-    part = DeliveryPart(
-        kind="ATTACHMENT",
-        ordinal=1,
-        status=part_status,
-        reason_code=outcome.reason_code or None,
-    )
-    return outcome, (part,)
-
-
-async def _deliver_with_attachments(
-    adapter: ChannelAdapter, body: DeliveryRequest, message: Any
-) -> tuple[ArtifactDeliveryOutcome | None, tuple[DeliveryPart, ...]]:
-    """一条消息多个附件：先发正文，再逐条发附件；保留完整分项证据。"""
+        return DeliveryResponse(accepted=True, delivered=True, deduplicated=False)
     if not isinstance(adapter, OutboundArtifactDelivery):
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
     parts: list[DeliveryPart] = []
-    if message.text or message.type == "terminal":
-        await adapter.send(
-            body.route,
-            message.model_copy(
-                update={
-                    "type": "terminal" if message.type == "terminal" else "text",
-                    "attachments": [],
-                }
-            ),
-        )
+    if delivery_evidence(body)[1]:
+        local_type = "terminal" if message.type == "terminal" else "text"
+        await adapter.send(body.route, message.model_copy(update={"type": local_type, "attachments": []}))
         parts.append(DeliveryPart(kind="TEXT", ordinal=0, status="DELIVERED"))
-    degraded: list[ArtifactDeliveryOutcome] = []
-    for index, attachment in enumerate(message.attachments, start=1):
-        outcome = await adapter.deliver_artifact(
-            body.route,
-            attachment,
-            tenant_id=body.tenant_id,
-            run_id=body.run_id,
-            file_only=body.file_only,
-        )
-        part_status: Literal["DELIVERED", "DEGRADED"] = (
-            "DEGRADED" if outcome.outcome == "DEGRADED" else "DELIVERED"
-        )
-        parts.append(
-            DeliveryPart(
-                kind="ATTACHMENT",
-                ordinal=index,
-                status=part_status,
-                reason_code=outcome.reason_code or None,
+    outcome = ArtifactDeliveryOutcome(outcome="DELIVERED")
+    cancelled = None
+    for index, artifact in enumerate(artifacts, start=1):
+        try:
+            result = await _send_file(adapter, body, artifact)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            result = ArtifactDeliveryOutcome(outcome="UNKNOWN", reason_code="DELIVERY_OUTCOME_UNKNOWN")
+        parts.append(DeliveryPart(
+            kind="ATTACHMENT", ordinal=index, status=result.outcome, reason_code=result.reason_code or None,
+        ))
+        if result.outcome not in ("DELIVERED", "DEGRADED"):
+            parts.extend(cancelled_attachments(len(artifacts), index + 1))
+            outcome = ArtifactDeliveryOutcome(
+                outcome=result.outcome, reason_code=result.reason_code, fallback_url=outcome.fallback_url,
             )
+            break
+        if result.outcome == "DEGRADED" and outcome.outcome == "DELIVERED":
+            outcome = result
+    receipt = judge_receipt(
+        body, status=outcome.outcome, parts=parts, code=outcome.reason_code,
+        fallback_url=outcome.fallback_url,
+    )
+    if cancelled:
+        raise _Interrupted(receipt) from cancelled
+    if receipt.outcome == "DELIVERED" and message.attachments:
+        return receipt.model_copy(update={"outcome": None})
+    return receipt
+
+
+async def _send_file(
+    adapter: OutboundArtifactDelivery, body: DeliveryRequest, artifact: AttachmentRef,
+) -> ArtifactDeliveryOutcome:
+    try:
+        return await adapter.deliver_artifact(
+            body.route, artifact, tenant_id=body.tenant_id,
+            run_id=body.run_id, file_only=body.file_only,
         )
-        if outcome.outcome == "DEGRADED":
-            degraded.append(outcome)
-    if degraded:
-        return ArtifactDeliveryOutcome(
-            outcome="DEGRADED",
-            fallback_url=degraded[0].fallback_url,
-            reason_code=degraded[0].reason_code,
-        ), tuple(parts)
-    return None, tuple(parts)
+    except ArtifactDeliveryError as exc:
+        if not body.message.attachments:
+            raise
+        return ArtifactDeliveryOutcome(outcome="FAILED", reason_code=exc.code)
+    except (ChannelBotNotFound, ChannelRegistryError, ChannelAdapterUnavailable):
+        if not body.message.attachments:
+            raise
+        return ArtifactDeliveryOutcome(outcome="FAILED", reason_code="ARTIFACT_DELIVERY_FAILED")
+    except Exception as exc:
+        logger.warning("delivery_artifact_unconfirmed error=%s", type(exc).__name__)
+        return ArtifactDeliveryOutcome(outcome="UNKNOWN", reason_code="DELIVERY_OUTCOME_UNKNOWN")
 
 
-async def _release(held: _Held | None, delivery_key: str) -> None:
-    """释放**自己的**占位（CAS）：占位已过期并被别人接管时什么都不做。"""
-    if held is None:
-        return
+async def _release(held: _Held, delivery_key: str) -> bool:
+    """Only an acknowledged owner-checked deletion permits a NOT_SENT retry."""
     dedupe, reservation = held
     try:
-        await dedupe.release(reservation.key, reservation.owner)
+        if await dedupe.release(reservation.key, reservation.owner):
+            return True
+        logger.warning("delivery_dedupe_release_lost_ownership delivery_key=%s", delivery_key)
     except DedupeStoreError as exc:
-        # 释放失败只能等占位 TTL 过期；此时不宣称已送达，Worker 会重试。
         logger.warning("delivery_dedupe_release_failed delivery_key=%s error=%s", delivery_key, exc)
+    return False

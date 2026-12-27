@@ -5,11 +5,13 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fakes import admission_headers
 from muad_api import AppError
 from muad_contracts import CancelSource, ChannelContext, MessageInput, RunRequest
-from muad_im_gateway.application.runtime_client import RuntimeClient
+from muad_im_gateway.application.runtime_client import AdmissionUnknown, RuntimeClient
 
 from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN
+from tests.stop_command import stop_command
 
 SSE_BODY = (
     ": heartbeat\n"
@@ -41,7 +43,7 @@ async def test_create_run_parses_sse_and_sends_headers() -> None:
         captured.append(request)
         return httpx.Response(
             200,
-            headers={"content-type": "text/event-stream"},
+            headers={"content-type": "text/event-stream", **admission_headers()},
             content=SSE_BODY.encode("utf-8"),
         )
 
@@ -174,7 +176,7 @@ async def test_cancel_active_maps_no_active_run() -> None:
                 uuid4(),
                 uuid4(),
                 tenant_id="tenant-1",
-                source=CancelSource(entry_id=uuid4(), external_thread_id="user-1"),
+                command=stop_command(), source=CancelSource(entry_id=uuid4(), external_thread_id="user-1"),
             )
     finally:
         await client.aclose()
@@ -218,7 +220,6 @@ from muad_api.context import set_request_context as _set_request_context  # noqa
 from muad_contracts import ChannelContext as _ChannelContext  # noqa: E402
 from muad_contracts import MessageInput as _MessageInput  # noqa: E402
 from muad_contracts import RunRequest as _RunRequest  # noqa: E402
-from muad_im_gateway.application import runtime_client as _runtime_client  # noqa: E402
 from muad_im_gateway.application.runtime_client import RuntimeClient as _RuntimeClient  # noqa: E402
 
 B113_MESSAGE_ID = "msg-b113"
@@ -251,7 +252,7 @@ class _RuntimeStub:
                 yield 'event: run.created\ndata: {"run_id": "run-1", "resumed": false}\n\n'
                 yield 'event: run.completed\ndata: {"status": "COMPLETED", "final_text": "ok"}\n\n'
 
-            return _StreamingResponse(_stream(), media_type="text/event-stream")
+            return _StreamingResponse(_stream(), media_type="text/event-stream", headers=admission_headers())
 
         self._app = app
         self._server: _Any = None
@@ -334,20 +335,82 @@ async def test_b113_error_envelope_is_distinguished_from_stream() -> None:
     assert excinfo.value.code == "RUN_BUSY"
 
 
-async def test_b113_stream_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 流式读取超时由 STREAM_TIMEOUT_SEC 决定（不是构造函数 timeout_sec，见 create_run 的显式覆盖）；
-    # 常量默认 300s，此处注入小值以驱动“上游挂起 → 有界失败”的真实路径
-    monkeypatch.setattr(_runtime_client, "STREAM_TIMEOUT_SEC", 0.2)
+async def test_b113_stream_timeout_is_bounded() -> None:
     stub = _RuntimeStub()
     stub.start()
     stub.delay_sec = 1.0
-    client = _RuntimeClient(stub.url)
+    client = _RuntimeClient(stub.url, timeout_sec=0.2)
     started = _time.monotonic()
     try:
-        with pytest.raises(AppError):
+        with pytest.raises(AdmissionUnknown) as unknown:
             async for _event in client.create_run(_b113_request(), tenant_id="tenant-b113"):
                 pass
+        assert isinstance(unknown.value.__cause__, httpx.ReadTimeout)
     finally:
         await client.aclose()
         stub.stop()
     assert _time.monotonic() - started < 3.0  # 超时有界，不无限等待
+
+
+async def _run_all_stream_paths(client: RuntimeClient) -> None:
+    request, run_id = _run_request(), uuid4()
+    assert len([x async for x in client.create_run(request, tenant_id="t")]) == 3
+    assert len([x async for x in client.open_events(str(run_id), tenant_id="t", after_seq=5)]) == 3
+    async with client.open_event_stream(run_id, tenant_id="t", after_seq=5) as stream:
+        assert len([x async for x in stream]) == 3
+    await client.submit_run(request, tenant_id="t", idempotency_key=request.message.id)
+
+
+async def test_all_runtime_stream_paths_use_the_injected_pool_budget_and_close() -> None:
+    budget = httpx.Timeout(connect=.41, read=47, write=.42, pool=.43)
+    replies: list[httpx.Response] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.extensions["timeout"] == budget.as_dict()
+        if request.method == "GET":
+            assert request.url.params["after_seq"] == "5"
+        minimal = request.headers.get("Prefer") == "return=minimal"
+        response = httpx.Response(
+            202 if minimal else 200, headers=admission_headers(),
+            content=b"" if minimal else SSE_BODY.encode(),
+        )
+        replies.append(response)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), timeout=budget) as stream:
+        client = RuntimeClient("http://runtime.test", stream_client=stream)
+        try:
+            await _run_all_stream_paths(client)
+        finally:
+            await client.aclose()
+        assert not stream.is_closed
+    assert [r.status_code for r in replies] == [200, 200, 200, 202]
+    assert all(r.is_closed for r in replies)
+
+
+async def test_pool_timeout_is_charged_to_stream_once_per_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muad_api import metrics
+
+    from scripts.capacity.diag import parse_metrics
+
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.PoolTimeout("busy", request=request)
+
+    client = RuntimeClient("http://runtime.test", transport=httpx.MockTransport(timeout))
+    run_id = uuid4()
+    try:
+        with pytest.raises(AppError, match="RUN_CAPACITY_EXCEEDED"):
+            await anext(client.open_events(str(run_id), tenant_id="t"))
+        with pytest.raises(AppError, match="RUN_CAPACITY_EXCEEDED"):
+            async with client.open_event_stream(run_id, tenant_id="t"):
+                pytest.fail("must fail before yielding a response")
+        with pytest.raises(AppError, match="RUN_CAPACITY_EXCEEDED"):
+            await anext(client.create_run(_run_request(), tenant_id="t"))
+        with pytest.raises(AppError, match="RUN_CAPACITY_EXCEEDED"):
+            await client.submit_run(_run_request(), tenant_id="t", idempotency_key="key")
+    finally:
+        await client.aclose()
+    waits = [x for x in parse_metrics(metrics.render_metrics()) if x.name == "gateway_http_pool_wait_total"]
+    assert [(x.labels, x.value) for x in waits] == [({"pool": "stream"}, 4)]

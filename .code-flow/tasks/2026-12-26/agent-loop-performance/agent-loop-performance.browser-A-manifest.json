@@ -1,0 +1,16 @@
+{
+  "A": {
+    "tag": "browserA",
+    "staticAndServer": "sha256:b587074e30a0be4a5f0ee598c4d86cbb3e3db08579252215e0edb99899be3795",
+    "probe": "938c842a8e4d9cb462b5963d0e4eb19cb9b5d3191ba96036b6a40ca7e2b3185c",
+    "seed": "ba25b8b8ba998d169c92c7d19452b4a6558d2f74f01ca41257a4f54654529a8a",
+    "version": "153.0.8010.12",
+    "rounds": 11,
+    "assets_sha256": "83835e4d5c877e58f44b6d47d32ad4b896927cffd3a36ed01715a8997da0d56c",
+    "bytes": 4868793,
+    "nginx": {
+      "nginx_sha256": "99599cdd8f52a4d25dce90a520e6ccab82a85cb54ccbae5d2d65b6090c0ca26c",
+      "ready": 2
+    }
+  }
+}

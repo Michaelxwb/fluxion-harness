@@ -1,8 +1,10 @@
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,9 +18,12 @@ from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation, ToolOperation
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
+    ChannelNotification,
     Conversation,
+    RunAdmissionCounter,
     RunInterrupt,
     RunRecord,
+    RunSubmission,
     RuntimeSnapshot,
 )
 from muad_agent_runtime.infrastructure.runtime_snapshot_store import (
@@ -39,8 +44,10 @@ from muad_contracts.webchat import (
 )
 from sqlalchemy import event, select
 
+from agent_runtime import test_capacity_webchat_upload_runtime_api as uploads
 from agent_runtime.conftest import FakeResolveClient, TenantContext, parse_sse
 from tests.internal_service import service_headers
+from tests.stop_command import stop_command, stop_request
 
 ENTRY_ID = uuid.uuid4()
 
@@ -291,12 +298,18 @@ async def test_minimal_admission_skips_sse_and_preserves_execution_and_replay(
     assert accepted.headers[ADMISSION_RUN_STATUS_HEADER] == "CREATED"
     assert json.loads(accepted.headers[ADMISSION_EXECUTION_STATUS_HEADER])["stage"] == "WAITING_RUNTIME"
 
+    # 模拟首次回执丢失，调用方还没有 Run 身份，原请求直接重投。
+    recovered = await client.post("/v1/runs", json=payload, headers=headers)
+    assert recovered.status_code == 202 and recovered.headers[ADMISSION_RUN_ID_HEADER] == run_id
+    conversation_id = recovered.headers[ADMISSION_CONVERSATION_ID_HEADER]
+    assert conversation_id == accepted.headers[ADMISSION_CONVERSATION_ID_HEADER]
+
     # 即使带有同一偏好，GET 仍重放完整事件，后台执行不依赖 POST 订阅。
     stream = await client.get(f"/v1/runs/{run_id}/events", headers=headers)
     assert stream.status_code == 200, stream.text
     events = parse_sse(stream.text)
     assert events[0]["type"] == "run.created"
-    assert events[0]["data"]["conversation_id"] == accepted.headers[ADMISSION_CONVERSATION_ID_HEADER]
+    assert events[0]["data"]["conversation_id"] == conversation_id
     assert events[-1]["type"] == "run.completed"
 
     replay = await client.post("/v1/runs", json=payload, headers=headers)
@@ -307,6 +320,19 @@ async def test_minimal_admission_skips_sse_and_preserves_execution_and_replay(
     conflict = await client.post("/v1/runs", json=payload, headers=headers)
     assert conflict.status_code == 409 and conflict.json()["code"] == "IDEMPOTENCY_MISMATCH"
     assert len(fake_resolve.calls) == 1
+    await _assert_single_settlement(tenant.tenant_id)
+
+
+async def _assert_single_settlement(tenant_id: str) -> None:
+    async with get_session_factory()() as session:
+        notices = await session.scalars(
+            select(ChannelNotification.seq).where(ChannelNotification.tenant_id == tenant_id)
+        )
+        assert notices.all() == [1]
+        counts = await session.scalars(
+            select(RunAdmissionCounter.open_run_count).where(RunAdmissionCounter.tenant_id == tenant_id)
+        )
+        assert not any(counts)
 
 
 async def test_create_run_returns_busy_when_active_run_exists(
@@ -733,7 +759,14 @@ async def test_create_run_idempotency_key_replays_persisted_stream(
     first_events = parse_sse(first.text)
     inserts = [s for s in statements if "INSERT INTO runtime.run_record " in s]
     assert len(inserts) == 1 and "snapshot_id" in inserts[0]
-    assert not any("UPDATE runtime.run_record SET snapshot_id" in s for s in statements)
+    snapshots = [s for s in statements if "INSERT INTO runtime.runtime_snapshot " in s]
+    assert len(snapshots) == 1 and statements.index(snapshots[0]) < statements.index(inserts[0])
+    # 即使回填藏在多列 SET 的末尾也应拦截，WHERE 或 RETURNING 投影不算写入。
+    assert not any(
+        re.search(r"\bsnapshot_id\s*=", sql.partition(" WHERE ")[0])
+        for sql in statements
+        if "UPDATE runtime.run_record SET " in sql
+    )
     statements.clear()
     second = await _capture_sql(statements, submit)
     assert not any("INSERT INTO runtime.runtime_snapshot" in s for s in statements)
@@ -750,6 +783,54 @@ async def test_create_run_idempotency_key_replays_persisted_stream(
         assert count == 1
         run = await session.get(RunRecord, run_id)
         assert run is not None and run.snapshot_id is not None
+
+
+async def test_first_event_failure_rolls_back_admission_and_published_upload(
+    client: AsyncClient, tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARTIFACT_ROOT", str(tmp_path))
+    entry = await uploads._seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    try:
+        upload_id = await uploads._register(client, tenant, tmp_path, entry_id=entry)
+        conversation = await uploads._seed_conversation(tenant, entry_id=entry)
+        body = uploads._run_payload(
+            tenant, conversation_id=conversation, entry_id=entry, upload_ids=[upload_id]
+        )
+        headers = {**_headers(tenant), "Idempotency-Key": uuid.uuid4().hex}
+        published: list[Path] = []
+
+        def fail_first_event(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+            if "INSERT INTO runtime.canonical_event " in sql:
+                published.extend(path for path in (tmp_path / "runs").rglob("*") if path.is_file())
+                raise AppError(ErrorCode.RUN_BUSY)
+
+        engine = get_engine().sync_engine
+        event.listen(engine, "after_cursor_execute", fail_first_event)
+        try:
+            failed = await client.post("/v1/runs", json=body, headers=headers)
+        finally:
+            event.remove(engine, "after_cursor_execute", fail_first_event)
+        assert failed.status_code == 409 and failed.json()["code"] == "RUN_BUSY"
+        assert len(published) == 1 and not published[0].exists()
+        assert await uploads._artifact_rows(tenant.tenant_id) == []
+        async with get_session_factory()() as session:
+            for model in (
+                RunRecord, RuntimeSnapshot, RunSubmission, CanonicalEvent,
+                RunAdmissionCounter, ChannelNotification,
+            ):
+                assert await session.scalar(
+                    select(model.id).where(model.tenant_id == tenant.tenant_id).limit(1)
+                ) is None, model.__name__
+            row = await session.get(Conversation, conversation)
+            assert row is not None and row.last_seq == 0 and row.last_run_id is None
+
+        retried = await client.post("/v1/runs", json=body, headers=headers)
+        assert retried.status_code == 200 and parse_sse(retried.text)[-1]["type"] == "run.completed"
+        await _assert_single_settlement(tenant.tenant_id)
+        (artifact,) = await uploads._artifact_rows(tenant.tenant_id)
+        assert (tmp_path / artifact.storage_key).read_bytes() == uploads.DOC_BYTES
+    finally:
+        await uploads._purge_tenant(tenant.tenant_id)
 
 
 async def test_create_run_same_key_different_fingerprint_conflicts(
@@ -827,12 +908,11 @@ async def test_cancel_active_without_active_run_returns_not_found(
 ) -> None:
     response = await client.post(
         "/v1/runs/cancel-active",
-        json={
+        **stop_request(_headers(tenant), {
             "agent_id": str(tenant.agent_id),
             "platform_user_id": str(tenant.platform_user_id),
             "source": {"entry_id": str(ENTRY_ID), "external_thread_id": "ext-1"},
-        },
-        headers=_headers(tenant),
+        }),
     )
     assert response.status_code == 404
     assert response.json()["code"] == "NO_ACTIVE_RUN"
@@ -845,12 +925,11 @@ async def test_cancel_active_cancels_waiting_input_run_immediately(
     _, run_id = await _insert_run(tenant, "WAITING_INPUT", with_interrupt=True)
     response = await client.post(
         "/v1/runs/cancel-active",
-        json={
+        **stop_request(_headers(tenant), {
             "agent_id": str(tenant.agent_id),
             "platform_user_id": str(tenant.platform_user_id),
             "source": {"entry_id": str(ENTRY_ID), "external_thread_id": "ext-1"},
-        },
-        headers=_headers(tenant),
+        }),
     )
     assert response.status_code == 200
     data = response.json()["data"]
@@ -1432,3 +1511,102 @@ async def test_web_plain_message_consumes_a_waiting_question(
             "input": "2",
             "selections": [{"number": 2, "id": "device-2", "label": "设备二"}],
         }
+
+
+def _stop_payload(tenant: TenantContext) -> dict[str, object]:
+    return {
+        "agent_id": str(tenant.agent_id),
+        "platform_user_id": str(tenant.platform_user_id),
+        "source": {"entry_id": str(ENTRY_ID), "external_thread_id": "ext-1"},
+    }
+
+
+async def _assert_untouched(run_id: uuid.UUID) -> None:
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None and not run.cancel_requested and run.status == "WAITING_INPUT"
+
+
+async def test_same_stop_concurrently_replays_first_target_without_starting_new_segment(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    from muad_agent_runtime.application.run_service import read_segment_start
+
+    conversation_id, first = await _insert_run(tenant, "WAITING_INPUT", with_interrupt=True)
+    original = uuid.uuid4()
+    async with get_session_factory()() as session:
+        session.add(RunSubmission(
+            id=original, tenant_id=tenant.tenant_id, idempotency_key=uuid.uuid4().hex,
+            endpoint="create-run", request_fingerprint="original", actor_user_id=tenant.platform_user_id,
+            run_id=first, conversation_id=conversation_id,
+        ))
+        await session.commit()
+    command = stop_command()
+    data = stop_request(_headers(tenant), _stop_payload(tenant), command)
+    path = "/v1/runs/cancel-active"
+    results = await asyncio.gather(*(client.post(path, **data) for _ in range(4)))
+    for response in results:
+        assert response.status_code == 200
+        assert response.json()["data"] == {"run_id": str(first), "status": "CANCELLED"}
+    async with get_session_factory()() as session:
+        row = (await session.scalars(select(RunSubmission).where(
+            RunSubmission.tenant_id == tenant.tenant_id, RunSubmission.endpoint == "cancel-active",
+        ))).one()
+        assert row.run_id is None and row.conversation_id is None and row.status == "CLOSED"
+        assert row.terminal_result_json == results[0].json()["data"]
+        target = await session.get(RunRecord, first)
+        assert target and (await read_segment_start(session, target))[0] == original
+    _, later = await _insert_run(tenant, "WAITING_INPUT", with_interrupt=True)
+    for verify in (True, False):
+        repeated = command.model_copy(update={"received_at": datetime.now(UTC), "verify_only": verify})
+        replay = await client.post(path, **stop_request(_headers(tenant), _stop_payload(tenant), repeated))
+        assert replay.json()["data"] == results[0].json()["data"]
+    await _assert_untouched(later)
+
+
+async def test_no_active_stop_is_durable_and_rebinding_conflicts(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    path = "/v1/runs/cancel-active"
+    command = stop_command()
+    data = stop_request(_headers(tenant), _stop_payload(tenant), command)
+    assert (await client.post(path, **data)).status_code == 404
+    _, later = await _insert_run(tenant, "WAITING_INPUT", with_interrupt=True)
+    assert (await client.post(path, **data)).json()["code"] == "NO_ACTIVE_RUN"
+    for field in ("agent_id", "platform_user_id", "source"):
+        changed = _stop_payload(tenant)
+        changed[field] = {"entry_id": str(uuid.uuid4())} if field == "source" else str(uuid.uuid4())
+        conflict = await client.post(path, **stop_request(_headers(tenant), changed, command))
+        assert conflict.status_code == 409 and conflict.json()["code"] == "IDEMPOTENCY_MISMATCH"
+    await _assert_untouched(later)
+    async with get_session_factory()() as session:
+        row = (await session.scalars(select(RunSubmission).where(
+            RunSubmission.tenant_id == tenant.tenant_id, RunSubmission.endpoint == "cancel-active",
+        ))).one()
+        assert row.status == "REJECTED" and row.run_id is None and row.conversation_id is None
+        row.is_deleted = True
+        await session.commit()
+    assert (await client.post(path, **data)).status_code == 204
+    await _assert_untouched(later)
+    other = command.model_copy(update={"bot_id": "other"})
+    assert other.key(tenant.tenant_id) != command.key(tenant.tenant_id)
+    accepted = await client.post(path, **stop_request(_headers(tenant), _stop_payload(tenant), other))
+    assert accepted.json()["data"]["run_id"] == str(later)
+
+
+async def test_only_fresh_original_stop_can_make_a_decision(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    _, later = await _insert_run(tenant, "WAITING_INPUT", with_interrupt=True)
+    path = "/v1/runs/cancel-active"
+    command = stop_command()
+    for delta in (
+        {"verify_only": True}, {"received_at": datetime.fromtimestamp(0, UTC)},
+        {"received_at": None}, {"received_at": datetime.now(UTC) + timedelta(days=2)},
+    ):
+        data = stop_request(_headers(tenant), _stop_payload(tenant), command.model_copy(update=delta))
+        assert (await client.post(path, **data)).status_code == 204
+    invalid = stop_request(_headers(tenant), _stop_payload(tenant), command)
+    invalid["headers"]["Idempotency-Key"] = "unrelated"
+    assert (await client.post(path, **invalid)).status_code in (400, 409, 422)
+    await _assert_untouched(later)

@@ -114,6 +114,7 @@ class RemoteCancel:
 
 @dataclass(frozen=True, slots=True)
 class LifecycleOutcome:
+    resumed: bool = False
     schedule: TaskSchedule | None = None
     execution: TaskExecution | None = None
     remote_cancels: tuple[RemoteCancel, ...] = ()
@@ -537,13 +538,15 @@ class ScheduleService:
             config_version=expected_version,
             revision_id=expected_revision_id,
         )
+        if schedule.status == ACTIVE:
+            return LifecycleOutcome(schedule=schedule)
         schedule.fire_lease_owner = None
         schedule.fire_lease_until = None
         if not outcome.accepted:
             return await self._refuse_resume(schedule, revision, outcome.error)
         await self._activate(schedule, advance, reason)
         await self._session.flush()
-        return LifecycleOutcome(schedule=schedule)
+        return LifecycleOutcome(schedule=schedule, resumed=schedule.status == ACTIVE)
 
     async def cancel(
         self,

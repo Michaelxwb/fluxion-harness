@@ -259,29 +259,19 @@ async def test_b102_append_many_allocates_contiguous_seqs_in_one_update(conversa
         seqs = await EventWriter(session).append_many(entries)
         await session.commit()
     assert seqs == (1, 2)
+    # 重放不取新序号，即使调用方传了活动时间也不能刷新会话。
     async with get_session_factory()() as session:
-        assert await session.scalar(
-            sa.select(Conversation.last_seq).where(Conversation.id == conv_id)
-        ) == 2
-        rows = (
-            await session.execute(
-                sa.select(CanonicalEvent.seq, CanonicalEvent.event_type).where(
-                    CanonicalEvent.conversation_id == conv_id
-                ).order_by(CanonicalEvent.seq)
-            )
-        ).all()
-    assert [(int(seq), event_type) for seq, event_type in rows] == [
-        (1, "RUN_CREATED"),
-        (2, "RUN_STAGE"),
-    ]
-    # 同 source_event_id 重放：返回既有 seq，不新增行
-    async with get_session_factory()() as session:
-        replay = await EventWriter(session).append_many(entries[:1])
+        before = await session.get(Conversation, conv_id)
+        assert before is not None and before.last_seq == 2 and before.last_message_at is None
+        replay = await EventWriter(session).append_many(entries[:1], last_message_at=datetime.now(UTC))
         await session.commit()
     assert replay == (1,)
     async with get_session_factory()() as session:
-        assert await session.scalar(
-            sa.select(sa.func.count()).select_from(CanonicalEvent).where(
-                CanonicalEvent.conversation_id == conv_id
-            )
-        ) == 2
+        row = await session.get(Conversation, conv_id)
+        assert row is not None and row.last_seq == 2 and row.last_message_at is None
+        events = await session.execute(
+            sa.select(CanonicalEvent.seq, CanonicalEvent.event_type)
+            .where(CanonicalEvent.conversation_id == conv_id)
+            .order_by(CanonicalEvent.seq)
+        )
+        assert events.all() == [(1, "RUN_CREATED"), (2, "RUN_STAGE")]

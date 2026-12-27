@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from muad_agent_worker.application.task_service import TaskService
 from muad_agent_worker.infrastructure.models.task import TaskExecution
+from muad_agent_worker.infrastructure.wakeup_hint import NullWakeupNotifier
 from muad_agent_worker.scheduler.service import TASK_DEADLINE_EXCEEDED, DeadlineSweeper
 from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_agent_worker.worker.service import WorkerLoop
@@ -240,7 +241,12 @@ class _FakeLoop:
         self.sweep_started = asyncio.Event()
         self.sweep_stopped = False
         self._forever = asyncio.Event()
+        self.closed = False
         _FakeLoop.instances.append(self)
+
+    async def aclose(self) -> None:
+        assert self.stopped and self.maintenance_stopped and self.sweep_stopped
+        self.closed = True
 
     async def run_forever(self) -> None:
         self.started.set()
@@ -301,12 +307,9 @@ class _FakeWorkspaceLoop:
             raise
 
 
-class _FakeNotifier:
+class _FakeNotifier(NullWakeupNotifier):
     def __init__(self) -> None:
         self.closed = False
-
-    async def notify(self) -> None:
-        return None
 
     async def aclose(self) -> None:
         self.closed = True
@@ -362,11 +365,19 @@ async def test_b122_lifespan_runs_and_stops_all_background_loops(
         assert not workspace_fake.stopped
         assert main_module.app.state.wakeup_notifier is notifier
         assert main_module.app.state.workspace_maintenance is workspace_fake
+        budgets = {item.name: item.stale_after_sec for item in main_module.app.state.loop_supervisor._loops}
+        settings = main_module.app.state.settings
+        assert budgets["worker.results"] >= (
+            settings.async_tool_dispatch_timeout_sec + settings.async_tool_dispatch_poll_sec
+            + settings.db_pool_timeout_sec
+        )
+        assert budgets["worker.claim"] >= settings.db_pool_timeout_sec + settings.worker_poll_interval_sec
 
     assert all(loop.stopped for loop in _FakeLoop.instances), "退出必须取消并等待后台任务"
     assert worker_fake.maintenance_stopped, "维护循环同样随退出停止"
     assert worker_fake.sweep_stopped, "补扫循环同样随退出停止"
     assert workspace_fake.stopped, "workspace 清理循环同样随退出停止"
+    assert worker_fake.closed is True
     assert notifier.closed is True
     leftover = [task for task in asyncio.all_tasks() - before if not task.done()]
     assert leftover == [], f"存在悬挂后台任务: {leftover}"

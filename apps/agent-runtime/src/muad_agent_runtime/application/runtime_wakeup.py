@@ -312,11 +312,6 @@ def runtime_wakeup_hint() -> RuntimeWakeupHint | None:
     return _RUNTIME_WAKEUP
 
 
-def notify_runtime_wakeup_local(topic: str) -> None:
-    if _RUNTIME_WAKEUP is not None:
-        _RUNTIME_WAKEUP.wake_local(topic)
-
-
 def arm_runtime_wakeup_on_commit(session: AsyncSession, *topics: str) -> None:
     """在会话最外层事务成功提交后发布指定 topic（嵌套 SAVEPOINT 不提前发布）。"""
     values = _require_topics(topics)
@@ -348,6 +343,5 @@ __all__ = [
     "arm_runtime_wakeup_on_commit",
     "configure_runtime_wakeup",
     "create_runtime_wakeup_hint",
-    "notify_runtime_wakeup_local",
     "runtime_wakeup_hint",
 ]

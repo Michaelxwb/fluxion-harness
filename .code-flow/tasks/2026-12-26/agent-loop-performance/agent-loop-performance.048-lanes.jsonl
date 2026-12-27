@@ -1,0 +1,1 @@
+{"streams": 2, "input_paused": true, "pending_at_handoff": [0, 1], "reclaimed": 1, "stale_ack": 0, "stale_retry": 0, "dead": 0, "final_pending": [0, 0], "pending_lease": 0, "synthetic_previous_ttl_s": 2, "previous_attempts_untouched": 4, "previous_key_expired": true, "checked_after_ms": 2129.8, "active_ttl_s": 86400}

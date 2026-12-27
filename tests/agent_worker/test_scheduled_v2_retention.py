@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
-from muad_agent_worker.application.human_interactions import HumanInteractionService
+from muad_agent_worker.application.human_interactions import HumanAnswerTarget, HumanInteractionService
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.schedule_read import HistoryWindow, ScheduleReadService
 from muad_agent_worker.application.schedule_retention import (
@@ -418,10 +418,7 @@ async def test_concurrent_answer_keeps_recovery_material(tenant: TenantContext) 
     factory = get_session_factory()
     async with factory() as session, session.begin():
         await HumanInteractionService(session, now=NOW).respond(
-            interaction_id,
-            tenant_id=tenant.tenant_id,
-            actor_user_id=OWNER,
-            agent_id=AGENT,
+            HumanAnswerTarget(interaction_id, tenant.tenant_id, OWNER, (AGENT,)),
             response={"value": "继续"},
         )
 
@@ -642,12 +639,10 @@ async def test_fire_history_paging_keeps_every_retained_record(tenant: TenantCon
 
     async with get_session_factory()() as session:
         service = ScheduleReadService(session)
-        schedule = await session.get(TaskSchedule, schedule_id)
-        assert schedule is not None
         seen: list[str] = []
         for page in (1, 2, 3):
             history = await service.fire_history(
-                schedule=schedule,
+                tenant_id=tenant.tenant_id, schedule_id=schedule_id, timezone="Asia/Shanghai",
                 page=page,
                 page_size=2,
                 window=HistoryWindow(fire_history_days=7, execution_history_days=30),

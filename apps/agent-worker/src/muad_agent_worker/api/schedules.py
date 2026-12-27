@@ -18,7 +18,13 @@ from fastapi import APIRouter, Depends, Query, Request
 from muad_api import ApiResponse, AppError, ok, paginate
 from muad_api.error_codes import ErrorCode
 from muad_api.security import require_internal_service
-from muad_contracts import CancelScope, ScheduleActionRequest, ScheduleStatus, delivery_target_key
+from muad_contracts import (
+    CancelScope,
+    ScheduleActionRequest,
+    ScheduleMode,
+    ScheduleStatus,
+    delivery_target_key,
+)
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,7 +38,7 @@ from ..application.schedule_lifecycle import (
     LifecycleOutcome,
     ScheduleService,
 )
-from ..application.schedule_read import HistoryWindow, ScheduleReadService
+from ..application.schedule_read import HistoryWindow, ScheduleReadService, visible_schedules
 from ..application.submissions import (
     IDEMPOTENCY_HEADER,
     SubmissionEndpoint,
@@ -42,21 +48,19 @@ from ..application.submissions import (
 )
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
-from ..infrastructure.models.task import (
-    ScheduleFire,
-    TaskExecution,
-    TaskSchedule,
-    TaskScheduleRevision,
-)
+from ..infrastructure.models.task import TaskSchedule, TaskScheduleRevision
+from ..infrastructure.wakeup_hint import Wakeup
 from ..scheduler.client import ScheduleMaterialsProtocol
 from .deps import (
     ActorUserId,
     AgentId,
+    AgentIds,
     ChannelTargetsClientDep,
     PlatformSettingsClientDep,
     RequiredActorUserId,
     ScheduleMaterialsClientDep,
     ToolOperationCancellerDep,
+    commit_and_wake,
     ensure_tenant_consistent,
     get_tenant_id,
 )
@@ -100,20 +104,6 @@ def _payload(schedule: TaskSchedule) -> dict[str, Any]:
     }
 
 
-def _fire_payload(fire: ScheduleFire, execution_status: str | None) -> dict[str, Any]:
-    return {
-        "fire_id": str(fire.id),
-        "scheduled_at": fire.scheduled_at.isoformat(),
-        "status": fire.status,
-        "skip_reason": fire.skip_reason,
-        "missed_count": fire.missed_count,
-        "dst_resolution": fire.dst_resolution,
-        "admission_error_code": fire.admission_error_code,
-        "execution_id": str(fire.execution_id) if fire.execution_id else None,
-        "execution_status": execution_status,
-    }
-
-
 async def load_schedule(
     session: AsyncSession,
     *,
@@ -132,23 +122,6 @@ async def load_schedule(
     if schedule is None or (owner_user_id is not None and schedule.owner_user_id != owner_user_id):
         raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
     return schedule
-
-
-async def load_current_revision(
-    session: AsyncSession, *, schedule: TaskSchedule
-) -> TaskScheduleRevision:
-    """当前 Revision：详情/Draft 预览都读它；缺失说明确认事务尚未提交，按 404 处理。"""
-    if schedule.current_revision_id is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    revision = await session.scalar(
-        select(TaskScheduleRevision).where(
-            TaskScheduleRevision.id == schedule.current_revision_id,
-            TaskScheduleRevision.tenant_id == schedule.tenant_id,
-        )
-    )
-    if revision is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    return revision
 
 
 async def page_schedules(
@@ -224,44 +197,6 @@ async def delivery_targets(
             }
         )
     return ok(request.app.state.message_catalog, {"items": items})
-
-
-async def page_fires(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    page: int = 1,
-    page_size: int = 20,
-) -> tuple[list[tuple[ScheduleFire, str | None]], int]:
-    rows = await session.execute(
-        select(ScheduleFire, TaskExecution.status)
-        .outerjoin(
-            TaskExecution,
-            (TaskExecution.id == ScheduleFire.execution_id)
-            & (TaskExecution.tenant_id == ScheduleFire.tenant_id),
-        )
-        .where(
-            ScheduleFire.tenant_id == schedule.tenant_id,
-            ScheduleFire.schedule_id == schedule.id,
-            ScheduleFire.is_deleted.is_(False),
-        )
-        .order_by(ScheduleFire.scheduled_at.desc(), ScheduleFire.id)
-        .limit(page_size)
-        .offset((page - 1) * page_size)
-    )
-    total = (
-        await session.scalar(
-            select(func.count())
-            .select_from(ScheduleFire)
-            .where(
-                ScheduleFire.tenant_id == schedule.tenant_id,
-                ScheduleFire.schedule_id == schedule.id,
-                ScheduleFire.is_deleted.is_(False),
-            )
-        )
-        or 0
-    )
-    return [(row[0], row[1]) for row in rows.all()], int(total)
 
 
 def parse_action(body: dict[str, Any], action: str) -> ScheduleActionRequest:
@@ -367,7 +302,7 @@ async def run_action(
         response=payload,
         schedule_id=schedule_id,
     )
-    await session.commit()
+    await commit_and_wake(session, request, Wakeup.SCHEDULE if outcome.resumed else None)
     await dispatch_remote_cancels(
         session,
         tenant_id=tenant_id,
@@ -397,9 +332,11 @@ async def list_schedules(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
     actor_user_id: Annotated[uuid.UUID | None, Query()] = None,
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
     status: Annotated[ScheduleStatus | None, Query()] = None,
+    mode: Annotated[ScheduleMode | None, Query()] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ApiResponse[Any]:
@@ -408,7 +345,9 @@ async def list_schedules(
         # Runtime 代表用户查询时只能看到自己的 Schedule，忽略 query 里的 actor。
         owner_user_id=caller_actor or actor_user_id,
         agent_id=agent_id,
+        agent_ids=agent_ids,
         status=status,
+        mode=mode,
         page=page,
         page_size=page_size,
     )
@@ -430,11 +369,13 @@ async def get_schedule(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
 ) -> ApiResponse[Any]:
-    schedule = await load_schedule(
-        session, tenant_id=tenant_id, schedule_id=schedule_id, owner_user_id=caller_actor
-    )
-    revision = await load_current_revision(session, schedule=schedule)
+    query = visible_schedules(tenant_id, caller_actor, agent_ids).where(TaskSchedule.id == schedule_id)
+    row = (await session.execute(query)).one_or_none()
+    if row is None:
+        raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+    schedule, revision = row
     detail = await ScheduleReadService(session).detail(schedule=schedule, revision=revision)
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
 
@@ -446,19 +387,21 @@ async def list_fires(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
     settings_client: PlatformSettingsClientDep,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ApiResponse[Any]:
-    schedule = await load_schedule(
-        session, tenant_id=tenant_id, schedule_id=schedule_id, owner_user_id=caller_actor
-    )
+    query = visible_schedules(tenant_id, caller_actor, agent_ids).where(TaskSchedule.id == schedule_id)
+    timezone = await session.scalar(query.with_only_columns(TaskScheduleRevision.timezone))
+    if timezone is None:
+        raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
     # 保留口径是**读面**的事实（B-10）：设置只在授权判定之后取一次，不为不可见的 Schedule 花钱；
     # 取不到设置就显式失败，不拿 schema 默认值冒充租户配置。
     snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
     schedule_settings = resolve_platform_settings(snapshot).schedule
     history = await ScheduleReadService(session).fire_history(
-        schedule=schedule,
+        tenant_id=tenant_id, schedule_id=schedule_id, timezone=timezone,
         page=page,
         page_size=page_size,
         window=HistoryWindow(

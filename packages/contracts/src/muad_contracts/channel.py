@@ -21,9 +21,9 @@ UnsupportedMedia = Literal["VOICE", "VIDEO", "OTHER"]
 #: 入站审计的三种结局（设计 API-10）。
 InboundAuditOutcome = Literal["RECEIVED", "REJECTED", "FAILED"]
 
-#: 交付审计的三种结局（设计 API-03）。`DELIVERED` 是**终态**：同一产物对同一路由一旦交付成功，
+#: 逐件交付审计结局（设计 API-03）。`DELIVERED` 是**终态**：同一产物对同一路由一旦交付成功，
 #: 该行不再被后续写覆盖（失败重试成功是把同一行从 FAILED 更新成 DELIVERED，不是新增一行）。
-DeliveryAuditOutcome = Literal["DELIVERED", "FAILED", "DEGRADED"]
+DeliveryAuditOutcome = Literal["DELIVERED", "DEGRADED", "FAILED", "UNKNOWN", "CANCELLED"]
 
 
 class PageMeta(ContractModel):
@@ -69,6 +69,7 @@ class AttachmentRef(ContractModel):
     source_channel: ChannelName | None = Field(default=None, min_length=1)
     #: 出站方向必填；入站方向拿不到（AD-1-B）
     artifact_id: UUID | None = None
+    version: int | None = Field(default=None, ge=1)
 
 
 class AttachmentFailure(ContractModel):

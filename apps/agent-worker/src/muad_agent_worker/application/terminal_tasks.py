@@ -27,7 +27,9 @@ from muad_logging import get_logger
 from muad_logging.redaction import redact_text, redact_value
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..infrastructure.models.runtime_operations import RuntimeOperation, RuntimeResultOutbox
@@ -45,7 +47,7 @@ from ..metrics import (
     record_gauge,
     record_outcome,
 )
-from .task_events import EntityType, TaskEventType, append_event
+from .task_events import TaskEventType, transition_with_event
 from .task_message_outbox import enqueue_task_message_outbox
 
 logger = get_logger(__name__)
@@ -107,18 +109,7 @@ async def _lock_row(
     )
 
 
-async def lock_task_tree(session: AsyncSession, task: TaskExecution) -> None:
-    """统一锁入口：operation → Schedule → Fire → root → parent。"""
-    root_id = task.root_id or task.parent_id or task.id
-    root = await session.scalar(
-        select(TaskExecution).where(
-            TaskExecution.id == root_id,
-            TaskExecution.tenant_id == task.tenant_id,
-            TaskExecution.is_deleted.is_(False),
-        )
-    )
-    if root is None:
-        return
+async def _lock_root_predecessors(session: AsyncSession, root: TaskExecution) -> None:
     if root.source_operation_id is not None:
         await session.execute(
             select(RuntimeOperation.id)
@@ -133,6 +124,32 @@ async def lock_task_tree(session: AsyncSession, task: TaskExecution) -> None:
         await _lock_row(session, TaskSchedule, root.schedule_id, root.tenant_id)
     if root.schedule_fire_id is not None:
         await _lock_row(session, ScheduleFire, root.schedule_fire_id, root.tenant_id)
+
+
+async def lock_task_ancestors(session: AsyncSession, task: TaskExecution) -> None:
+    """建子时由 lock_active 锁定当前执行。根任务复用领取时的不可变来源，避免重读和重复取锁。"""
+    if (task.root_id or task.parent_id or task.id) == task.id:
+        await _lock_root_predecessors(session, task)
+    else:
+        await lock_task_tree(session, task)
+
+
+async def lock_task_tree(session: AsyncSession, task: TaskExecution) -> None:
+    """统一锁入口：operation → Schedule → Fire → root → parent。"""
+    root_id = task.root_id or task.parent_id or task.id
+    root = await session.scalar(
+        select(TaskExecution).options(load_only(
+            TaskExecution.tenant_id, TaskExecution.source_operation_id,
+            TaskExecution.schedule_id, TaskExecution.schedule_fire_id,
+        )).where(
+            TaskExecution.id == root_id,
+            TaskExecution.tenant_id == task.tenant_id,
+            TaskExecution.is_deleted.is_(False),
+        )
+    )
+    if root is None:
+        return
+    await _lock_root_predecessors(session, root)
     await session.execute(
         select(TaskExecution.id)
         .where(
@@ -184,6 +201,7 @@ def _event_payload(
     payload: dict[str, Any] = {"attempt": task.attempt}
     if event_payload:
         payload.update(event_payload)
+        payload.pop("result_reference", None)
     if change.error_code is not None and "error_code" not in payload:
         payload["error_code"] = change.error_code
     try:
@@ -218,27 +236,6 @@ def _bounded_error_message(task: TaskExecution, value: str | None) -> str | None
     return redacted[: MAX_TOOL_ERROR_MESSAGE_CHARS - 1] + "…"
 
 
-def _payload(task: TaskExecution, change: TerminalChange, moment: datetime, seq: int) -> ToolResultRequest:
-    if task.source_operation_id is None or task.source_run_id is None:
-        raise ValueError("JOIN root requires operation and source Run identities")
-    result = change.outbox_result if change.outbox_result is not None else change.result
-    return ToolResultRequest(
-        event_id=uuid5(NAMESPACE_URL, f"muad:task-result:{task.tenant_id}:{task.id}:{seq}"),
-        operation_id=task.source_operation_id,
-        task_id=task.id,
-        task_event_seq=seq,
-        owner=RunToolOperationOwner(run_id=task.source_run_id),
-        actor_user_id=task.actor_user_id,
-        task_snapshot_hash=task.snapshot_hash,
-        terminal_status=change.status,
-        completed_at=moment,
-        result=result if change.status is TerminalStatus.COMPLETED else None,
-        error_code=change.error_code
-        or ("TASK_CANCELLED" if change.status is TerminalStatus.CANCELLED else None),
-        error_message=_bounded_error_message(task, change.error_message),
-    )
-
-
 def _task_owned_result(change: TerminalChange) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """子 Task 的信封解包：模型只该看到 Skill 的结构化结果，而不是执行器元数据。"""
     if change.status is not TerminalStatus.COMPLETED:
@@ -259,27 +256,49 @@ def _task_owned_result(change: TerminalChange) -> tuple[dict[str, Any] | None, s
     return (dict(payload) if isinstance(payload, Mapping) else {}), None, None
 
 
-def _task_owned_payload(
-    task: TaskExecution, change: TerminalChange, moment: datetime, seq: int
-) -> ToolResultRequest:
-    """Task-owned ASYNC Skill 的子 Task：结果回给父 Execution 的操作收件箱。"""
-    if task.source_operation_id is None or task.parent_id is None:
-        raise ValueError("task-owned child requires operation and parent identities")
-    result, error_code, error_message = _task_owned_result(change)
-    return ToolResultRequest(
-        event_id=uuid5(NAMESPACE_URL, f"muad:task-result:{task.tenant_id}:{task.id}:{seq}"),
+def has_result_owner(task: TaskExecution) -> bool:
+    if task.source_operation_id is None:
+        return False
+    if task.parent_id is None:
+        return task.source_run_id is not None
+    return task.source_run_id is None and task.completion_mode is CompletionMode.JOIN
+
+
+def result_values(task: TaskExecution, change: TerminalChange, event: TaskEvent) -> dict[str, object]:
+    """The same terminal event must produce an identical outbox entry on every path."""
+    if not has_result_owner(task) or task.source_operation_id is None:
+        raise ValueError("terminal event has no operation owner")
+    owner: TaskToolOperationOwner | RunToolOperationOwner
+    if task.parent_id is not None:
+        owner = TaskToolOperationOwner(task_execution_id=task.parent_id)
+        result, code, message = _task_owned_result(change)
+    elif task.source_run_id is not None:
+        owner = RunToolOperationOwner(run_id=task.source_run_id)
+        result = change.outbox_result if change.outbox_result is not None else change.result
+        code, message = change.error_code, change.error_message
+    else:
+        raise ValueError("terminal event has no source Run")
+    payload = ToolResultRequest(
+        event_id=uuid5(NAMESPACE_URL, f"muad:task-result:{task.tenant_id}:{task.id}:{event.seq}"),
         operation_id=task.source_operation_id,
         task_id=task.id,
-        task_event_seq=seq,
-        owner=TaskToolOperationOwner(task_execution_id=task.parent_id),
+        task_event_seq=event.seq,
+        owner=owner,
         actor_user_id=task.actor_user_id,
         task_snapshot_hash=task.snapshot_hash,
         terminal_status=change.status,
-        completed_at=moment,
-        result=result,
-        error_code=error_code,
-        error_message=_bounded_error_message(task, error_message),
+        completed_at=event.occurred_at.astimezone(UTC),
+        result=result if change.status is TerminalStatus.COMPLETED else None,
+        error_code=code or ("TASK_CANCELLED" if change.status is TerminalStatus.CANCELLED else None),
+        error_message=_bounded_error_message(task, message),
     )
+    body = JSON_OBJECT.validate_python(redact_value(payload.model_dump(mode="json")))
+    return {
+        "tenant_id": task.tenant_id, "task_id": task.id, "task_event_id": event.id,
+        "operation_id": payload.operation_id, "task_snapshot_hash": task.snapshot_hash,
+        "event_id": payload.event_id, "payload_json": body, "not_before": event.occurred_at,
+        "payload_hash": "sha256:" + sha256(canonical_json(body).encode()).hexdigest(),
+    }
 
 
 def _terminal_values(
@@ -303,15 +322,11 @@ def _terminal_values(
     }
 
 
-async def _fenced_terminal_update(
-    session: AsyncSession,
-    task: TaskExecution,
-    change: TerminalChange,
-    moment: datetime,
-    stored_error: str | None,
-    fence: LeaseFence,
-    conditions: Sequence[ColumnElement[bool]],
-) -> UUID | None:
+def _terminal_conditions(
+    task: TaskExecution, fence: LeaseFence | None, conditions: Sequence[ColumnElement[bool]],
+) -> Sequence[ColumnElement[bool]]:
+    if fence is None:
+        return (TaskExecution.status.in_(NON_TERMINAL), *conditions)
     now_expr = func.clock_timestamp()
     locked = (
         select(
@@ -345,14 +360,7 @@ async def _fenced_terminal_update(
         outer_conditions.append(
             locked.c.deadline_at.is_(None) | (locked.c.deadline_at > now_expr)
         )
-    updated_id: UUID | None = await session.scalar(
-        update(TaskExecution)
-        .where(*outer_conditions)
-        .values(**_terminal_values(change, moment, stored_error))
-        .returning(TaskExecution.id)
-        .execution_options(synchronize_session="fetch")
-    )
-    return updated_id
+    return outer_conditions
 
 
 async def write_terminal(
@@ -369,44 +377,26 @@ async def write_terminal(
     """状态 CAS + finished_at + TaskEvent + JOIN outbox + PUSH 意图，同一事务。"""
     await lock_task_tree(session, task)
     stored_error = None if change.error_message is None else redact_text(change.error_message)
-    if lease_fence is not None:
-        updated = await _fenced_terminal_update(
-            session, task, change, moment, stored_error, lease_fence, conditions
-        )
-    else:
-        updated = await session.scalar(
-            update(TaskExecution)
-            .where(
-                TaskExecution.id == task.id,
-                TaskExecution.tenant_id == task.tenant_id,
-                TaskExecution.is_deleted.is_(False),
-                TaskExecution.status.in_(NON_TERMINAL),
-                *conditions,
-            )
-            .values(**_terminal_values(change, moment, stored_error))
-            .returning(TaskExecution.id)
-            .execution_options(synchronize_session="fetch")
-        )
-    if updated is None:
-        return False
-    event = await append_event(
-        session,
-        tenant_id=task.tenant_id,
-        entity_type=EntityType.EXECUTION,
-        entity_id=task.id,
-        event_type=event_type or TaskEventType(change.status.value),
-        payload=_event_payload(task, change, event_payload),
-        occurred_at=moment,
+    event = await transition_with_event(
+        session, task, values=_terminal_values(change, moment, stored_error),
+        conditions=_terminal_conditions(task, lease_fence, conditions),
+        event_type=event_type or TaskEventType(change.status.value), moment=moment,
+        payload=lambda: _event_payload(task, change, event_payload),
     )
+    if event is None:
+        return False
     await session.flush()  # outbox 与 delivery 都要看到已落库的事件/实体行。
-    try:
-        async with session.begin_nested():
-            await _enqueue_result(session, task, change, moment, event)
-    except Exception as exc:  # noqa: BLE001 - 发件失败不得回滚已验证的终态
-        logger.warning(
-            "task_result_publish_failed",
-            extra={"task_id": str(task.id), "error_type": type(exc).__name__},
-        )
+    await publish_results(session, [task], change, [event])
+    await _publish_message(session, task, change, moment)
+    await _remember_meaningful_result(session, task, change)
+    await session.flush()
+    _record_terminal(task, change, moment)
+    return True
+
+
+async def _publish_message(
+    session: AsyncSession, task: TaskExecution, change: TerminalChange, moment: datetime,
+) -> None:
     try:
         async with session.begin_nested():
             await enqueue_task_message_outbox(
@@ -417,9 +407,9 @@ async def write_terminal(
             "task_message_outbox_write_failed",
             extra={"task_id": str(task.id), "error_type": type(exc).__name__},
         )
-    if change.status is TerminalStatus.COMPLETED:
-        await _remember_meaningful_result(session, task, change)
-    await session.flush()
+
+
+def _record_terminal(task: TaskExecution, change: TerminalChange, moment: datetime) -> None:
     record_outcome(TASKS_METRIC, change.status.value, {"type": task.task_type})
     if task.started_at is not None:
         record_gauge(
@@ -427,7 +417,6 @@ async def write_terminal(
             max(0.0, (moment - task.started_at).total_seconds()),
             {"type": task.task_type},
         )
-    return True
 
 
 def _result_status(result: Mapping[str, JsonValue] | None) -> str | None:
@@ -490,54 +479,74 @@ async def _remember_meaningful_result(
     )
 
 
-async def _enqueue_result(
-    session: AsyncSession, task: TaskExecution, change: TerminalChange, moment: datetime, event: TaskEvent
+async def publish_results(
+    session: AsyncSession, tasks: Sequence[TaskExecution], change: TerminalChange,
+    events: Sequence[TaskEvent],
 ) -> None:
-    """Run-owned 根任务（JOIN/DETACH）都把结果交回 Runtime；Task-owned 子 Task 回父收件箱。"""
-    if task.parent_id is not None:
-        if (
-            task.source_run_id is not None
-            or task.source_operation_id is None
-            or task.completion_mode is not CompletionMode.JOIN
-        ):
+    """Keep terminal state even if outbox publication fails. Pair RETURNING rows by identity."""
+    by_task = {(event.tenant_id, event.entity_id): event for event in events}
+    rows: list[dict[str, object]] = []
+    pending: list[TaskEvent] = []
+    for task in tasks:
+        if not has_result_owner(task):
+            if task.parent_id is None and task.source_run_id is not None:
+                logger.warning("task_result_publish_not_applicable", extra={"task_id": str(task.id)})
+            continue
+        event = by_task[task.tenant_id, task.id]
+        try:
+            rows.append(result_values(task, change, event))
+            pending.append(event)
+        except Exception as exc:  # noqa: BLE001 - 仅本条投影失败，保留同批其他发件
+            _publish_failed(event, exc)
+            if change.outbox_result is not None:
+                await _retain_reference(session, event, change.outbox_result)
+    if not rows:
+        return
+    try:
+        async with session.begin_nested():
+            await session.execute(pg_insert(RuntimeResultOutbox).values(rows))
+    except Exception as exc:  # noqa: BLE001 - 保留终态，回传由补扫或定向修复恢复
+        for event in pending:
+            _publish_failed(event, exc)
+            if change.outbox_result is not None:
+                await _retain_reference(session, event, change.outbox_result)
+
+
+def _publish_failed(event: TaskEvent, exc: Exception) -> None:
+    logger.warning("task_result_publish_failed", extra={
+        "tenant_id": event.tenant_id, "task_id": str(event.entity_id),
+        "task_event_id": str(event.id), "error_type": type(exc).__name__,
+    })
+
+
+async def _retain_reference(
+    session: AsyncSession, event: TaskEvent, projection: Mapping[str, JsonValue]
+) -> None:
+    """Only an externalized artifact identity cannot be derived from the persisted task."""
+    artifact = projection.get("artifact")
+    try:
+        if isinstance(artifact, dict):
+            checksum = artifact["checksum"]
+            if not isinstance(checksum, str) or len(checksum) != 71:
+                raise ValueError("invalid result artifact checksum")
+            reference = {
+                "artifact_id": str(UUID(str(artifact["artifact_id"]))),
+                "checksum": checksum, "size": artifact["size"],
+            }
+        elif projection.get("truncated") is True:
+            reference = {"size": projection["original_bytes"]}
+        else:
             return
-        payload = _task_owned_payload(task, change, moment, event.seq)
-        body = JSON_OBJECT.validate_python(redact_value(payload.model_dump(mode="json")))
-        session.add(
-            RuntimeResultOutbox(
-                tenant_id=task.tenant_id,
-                event_id=payload.event_id,
-                task_id=task.id,
-                task_event_id=event.id,
-                operation_id=payload.operation_id,
-                task_snapshot_hash=task.snapshot_hash,
-                payload_json=body,
-                payload_hash="sha256:" + sha256(canonical_json(body).encode()).hexdigest(),
-                not_before=moment,
+        size = reference["size"]
+        if type(size) is not int or size < 0:
+            raise ValueError("invalid result reference size")
+        async with session.begin_nested():
+            await session.execute(
+                update(TaskEvent)
+                .where(TaskEvent.id == event.id, TaskEvent.tenant_id == event.tenant_id)
+                .values(payload_json={**event.payload_json, "result_reference": reference})
             )
-        )
-        return
-    if task.source_run_id is None:
-        # 定时任务没有 source Run；文件/文本由任务中心或既有 Schedule 投递读取。
-        return
-    if task.source_operation_id is None:
-        logger.warning(
-            "task_result_publish_not_applicable",
-            extra={"task_id": str(task.id), "reason": "missing_source_operation"},
-        )
-        return
-    payload = _payload(task, change, moment, event.seq)
-    body = JSON_OBJECT.validate_python(redact_value(payload.model_dump(mode="json")))
-    session.add(
-        RuntimeResultOutbox(
-            tenant_id=task.tenant_id,
-            event_id=payload.event_id,
-            task_id=task.id,
-            task_event_id=event.id,
-            operation_id=payload.operation_id,
-            task_snapshot_hash=task.snapshot_hash,
-            payload_json=body,
-            payload_hash="sha256:" + sha256(canonical_json(body).encode()).hexdigest(),
-            not_before=moment,
-        )
-    )
+    except Exception as exc:  # noqa: BLE001 - 发件证据失败仍不得回滚业务
+        logger.warning("task_result_reference_failed", extra={
+            "task_event_id": str(event.id), "error_type": type(exc).__name__,
+        })

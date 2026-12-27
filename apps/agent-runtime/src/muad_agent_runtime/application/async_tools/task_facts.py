@@ -13,9 +13,11 @@ from uuid import UUID
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import TaskStatus
+from muad_contracts import CompletionMode, TaskStatus, ToolResultRequest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from ...infrastructure.models.async_tools import ToolOperation
 
 TASK_OWNER = "TASK"
 #: Task 结果回执挂载的实体类型：终态事件永远属于被执行的那个 Execution。
@@ -25,14 +27,15 @@ _TASK_EXECUTION_SQL = text(
     "SELECT actor_user_id, status, cancel_requested FROM task.task_execution "
     "WHERE tenant_id = :tenant_id AND id = :task_execution_id AND is_deleted = false"
 )
-_TASK_EVENT_SQL = text(
-    "SELECT id FROM task.task_event "
-    "WHERE tenant_id = :tenant_id AND entity_type = :entity_type "
-    "AND entity_id = :entity_id AND seq = :seq AND is_deleted = false"
-)
-_TASK_EXECUTION_SNAPSHOT_SQL = text(
-    "SELECT snapshot_hash FROM task.task_execution "
-    "WHERE tenant_id = :tenant_id AND id = :task_execution_id AND is_deleted = false"
+_RECEIPT_EVENT_SQL = text(
+    "SELECT e.id FROM task.task_execution t JOIN task.task_event e "
+    "ON e.tenant_id = t.tenant_id AND e.entity_type = :entity_type AND e.entity_id = t.id "
+    "AND e.seq = :seq AND e.is_deleted = false "
+    "WHERE t.tenant_id = :tenant AND t.id = :child AND t.is_deleted = false "
+    "AND t.actor_user_id = :actor AND t.parent_id = :parent AND t.source_run_id IS NULL "
+    "AND t.source_operation_id = :operation AND t.source_tool_call_id = :call "
+    "AND t.completion_mode = :mode AND t.snapshot_hash = :snapshot AND t.status = :status "
+    "AND (e.event_type = t.status OR (t.status = 'FAILED' AND e.event_type = 'DEADLINE_EXCEEDED'))"
 )
 
 
@@ -61,37 +64,20 @@ async def read_task_execution(
     )
 
 
-async def read_task_event(
-    session: AsyncSession, *, tenant_id: str, entity_id: UUID, seq: int
-) -> UUID | None:
-    """回执事实来源：`(tenant, EXECUTION, entity_id, seq)` 定位到唯一的 `task_event`。
-
-    返回事件 id；不存在即 `None`。回执的 `receipt_event_id` 由这里解析，调用方不能自己声明。
-    """
-    return cast(
-        UUID | None,
-        await session.scalar(
-            _TASK_EVENT_SQL,
-            {
-                "tenant_id": tenant_id,
-                "entity_type": TASK_EVENT_ENTITY,
-                "entity_id": entity_id,
-                "seq": seq,
-            },
-        ),
-    )
-
-
-async def read_task_execution_snapshot(
-    session: AsyncSession, *, tenant_id: str, task_execution_id: UUID
-) -> str | None:
-    return cast(
-        str | None,
-        await session.scalar(
-            _TASK_EXECUTION_SNAPSHOT_SQL,
-            {"tenant_id": tenant_id, "task_execution_id": task_execution_id},
-        ),
-    )
+async def require_receipt_event(
+    session: AsyncSession, operation: ToolOperation, request: ToolResultRequest,
+) -> UUID:
+    """首次绑定从已锁操作证明子执行和终态事件，返回源事件主键。"""
+    event_id = await session.scalar(_RECEIPT_EVENT_SQL, {
+        "entity_type": TASK_EVENT_ENTITY, "seq": request.task_event_seq,
+        "tenant": operation.tenant_id, "child": request.task_id, "actor": operation.actor_user_id,
+        "parent": operation.owner_task_execution_id, "operation": operation.id,
+        "call": operation.source_tool_call_id, "mode": CompletionMode.JOIN.value,
+        "snapshot": request.task_snapshot_hash, "status": request.terminal_status.value,
+    })
+    if not isinstance(event_id, UUID):
+        raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+    return event_id
 
 
 async def require_task_execution(

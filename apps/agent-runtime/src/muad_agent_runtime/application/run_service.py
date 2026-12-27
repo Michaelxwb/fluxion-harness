@@ -7,10 +7,10 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
@@ -24,9 +24,11 @@ from muad_agent_core.agent import (
     RunnerVerificationExhausted,
 )
 from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.agent.recovery import prepared_fact
 from muad_agent_core.agent.runner import AgentRunStatus, RunnerDeadlineExceeded
 from muad_agent_core.agent.termination import TerminationReason, TerminationSnapshot
 from muad_agent_core.model import ModelMessage
+from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_core.sandbox.workspace import workspace_layout_from_settings
 from muad_api import AppError
 from muad_api.activity_messages import activity_messages
@@ -57,6 +59,7 @@ from muad_contracts import (
     tool_waiting_reason,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget, resolve_egress_budget
+from muad_contracts.im import STOP_RETENTION_SEC
 from muad_contracts.memory import MemoryResumeRef
 from muad_contracts.platform_settings import (
     AgentSettings,
@@ -70,6 +73,7 @@ from muad_contracts.platform_settings import (
     parse_platform_settings,
     validate_task_execution_timeout,
 )
+from muad_contracts.tool_events import confirmed_event_group
 from muad_contracts.webchat import WebchatExecutionStatus
 from muad_logging import get_logger
 from muad_message_delivery import run_message_key, run_terminal_key
@@ -106,7 +110,7 @@ from ..infrastructure.models.runtime import (
     RuntimeSnapshot,
     ToolCallAudit,
 )
-from ..infrastructure.notification_publisher import get_notification_publisher
+from ..infrastructure.notification_publisher import get_notification_publisher, invalidate_notifications
 from ..infrastructure.runtime_snapshot_store import (
     RuntimeSnapshotStore,
     RuntimeSnapshotUnavailable,
@@ -151,7 +155,7 @@ from .async_tools.continuation_service import (
     renew_execution,
     reset_execution_lifecycle,
 )
-from .async_tools.supervisor import ExecutionSupervisor
+from .async_tools.supervisor import ClaimedExecution, ExecutionSupervisor
 from .attachments.final_media import FinalMediaRegistrar
 from .attachments.immutable_store import discard_written
 from .attachments.inbound import (
@@ -220,15 +224,15 @@ from .conversation_policy import (
     conversation_policy_from_settings,
 )
 from .delivery_routes import delivery_route_of
+from .dispatch_history import VERIFIED_WRITES
 from .draft_authorization import DraftActionAuthorization, resolve_draft_action
-from .dto import RunWaitSummary
+from .dto import CancelActiveRequest, RunWaitSummary, run_cancel_view
 from .event_batcher import EventBatchEntry, get_event_batcher
 from .event_tail_hub import (
     MISSING_RUN_STATUS,
     TERMINAL_RUN_STATUSES,
     CanonicalEventView,
     EventTailHub,
-    TailBatch,
     event_view,
     get_event_tail_hub,
 )
@@ -315,15 +319,16 @@ from .run_resume import (
     transition_human_resume,
 )
 from .run_submission import (
+    ENDPOINT_CANCEL_ACTIVE,
     ENDPOINT_CREATE_CONVERSATION,
     ENDPOINT_CREATE_RUN,
     SUBMISSION_CLOSED,
     SUBMISSION_REJECTED,
     ReplayedRunRejection,
     RunSubmissionService,
+    stop_submission_id,
     submission_fingerprint,
 )
-from .runtime_wakeup import notify_runtime_wakeup_local
 from .task_family import read_run_task_family
 from .tool_result_receipts import OP_TERMINAL
 
@@ -844,6 +849,148 @@ class SegmentResult:
     #: 确认/拒绝工具的用户可见回执：模型没有正文时兜底成一条可见回答。
     receipt_text: str = ""
     preview_published: bool = False
+    call_attempt_id: uuid.UUID | None = None
+
+
+def _track_dispatch(event: ExecutorEvent) -> None:
+    lifecycle = current_execution_lifecycle()
+    if lifecycle is None or lifecycle.dispatches is None:
+        return
+    if event.type == "assistant.turn":
+        lifecycle.dispatches.declare(
+            call["id"] for call in event.data.get("tool_calls", ()) if isinstance(call, dict) and "id" in call
+        )
+        return
+    key = event.data.get("tool_call_id")
+    if not isinstance(key, str) or not key:
+        lifecycle.dispatches = None
+    elif event.type == "tool.started":
+        lifecycle.dispatches.start(prepared_fact(key, event.data))
+    elif event.data.get("state") == "COMPLETED":
+        lifecycle.dispatches.complete(key, event.data)
+
+
+def _terminal_status(target: RunStatus) -> dict[str, object]:
+    # Only a fully committed execution reaches successful finalization. An interrupted run has no proof.
+    lifecycle = current_execution_lifecycle()
+    writes = lifecycle.dispatches if lifecycle else None
+    result: dict[str, object] = {"status": str(target)}
+    if target == RunStatus.COMPLETED and writes is not None and not (writes.pending or writes.earlier):
+        result[VERIFIED_WRITES] = True
+    return result
+
+
+def _check_event_boundary(pending: Sequence[ExecutorEvent], event: ExecutorEvent) -> None:
+    if pending and pending[0].group_id != event.group_id:
+        raise AppError(ErrorCode.RUN_EVENT_PERSISTENCE_FAILED)
+    if event.group_id is None:
+        if event.group_last:
+            raise AppError(ErrorCode.RUN_EVENT_PERSISTENCE_FAILED)
+    elif not event.group_id or event.seq is not None or event.type == "runner.outcome":
+        raise AppError(ErrorCode.RUN_EVENT_PERSISTENCE_FAILED)
+
+
+@dataclass(frozen=True, slots=True)
+class _AdmissionPrecheck:
+    run_id: uuid.UUID | None
+    waiting: bool = False
+    has_question: bool = False
+    interrupt_id: uuid.UUID | None = None
+
+
+@dataclass(slots=True)
+class _AdmissionTiming:
+    started: float
+    precheck: float = 0.0
+    materials: float = 0.0
+    wait: float = 0.0
+    claim_ms: int = 0
+    resolve_ms: int = 0
+
+    def record(self, tenant_id: str) -> None:
+        t_precheck, t_materials = self.precheck, self.materials
+        claim_ms, wait_seconds = self.claim_ms, self.wait
+        t_write = time.monotonic() - self.started - t_precheck - t_materials - wait_seconds
+        record_latency(RUN_ADMISSION_STAGE_SECONDS, t_precheck, {"stage": "precheck"})
+        record_latency(RUN_ADMISSION_STAGE_SECONDS, t_materials, {"stage": "materials"})
+        record_latency(RUN_ADMISSION_STAGE_SECONDS, wait_seconds, {"stage": "wait"})
+        record_latency(RUN_ADMISSION_STAGE_SECONDS, claim_ms / 1000.0, {"stage": "claim"})
+        record_latency(
+            RUN_ADMISSION_STAGE_SECONDS,
+            max(0.0, t_write - claim_ms / 1000.0),
+            {"stage": "write"},
+        )
+        if t_precheck + t_materials + wait_seconds + t_write > 1.0:
+            logger.warning(
+                "admission_stage_slow",
+                extra={
+                    "tenant_id": tenant_id,
+                    "precheck_ms": int(t_precheck * 1000),
+                    "materials_ms": int(t_materials * 1000),
+                    "wait_ms": int(wait_seconds * 1000),
+                    "write_ms": int(t_write * 1000),
+                    "claim_ms": claim_ms,
+                    "resolve_ms": self.resolve_ms,
+                },
+            )
+
+
+@dataclass(slots=True)
+class _ConsumeTiming:
+    """执行器消费耗时。失败或取消前的持久化等待也归入 persist。"""
+
+    started: float
+    persist_seconds: float = 0.0
+    event_seen: bool = False
+    delta_seen: bool = False
+
+    def observe(self, run: RunRecord, event_type: str) -> bool:
+        if not self.event_seen:
+            self.event_seen = True
+            self.first_event(run, event_type)
+        if event_type != "message.delta" or self.delta_seen:
+            return False
+        self.delta_seen = True
+        self.first_delta(run)
+        return True
+
+    def first_event(self, run: RunRecord, event_type: str) -> None:
+        elapsed = time.monotonic() - self.started
+        record_latency(RUN_CONSUME_SECONDS, elapsed, {"stage": "first_event"})
+        elapsed_ms = int(elapsed * 1000)
+        if elapsed_ms > 5000:
+            logger.warning(
+                "run_first_event_slow",
+                extra={
+                    "tenant_id": run.tenant_id,
+                    "run_id": str(run.id),
+                    "event_type": event_type,
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+
+    def first_delta(self, run: RunRecord) -> None:
+        elapsed_ms = int((time.monotonic() - self.started) * 1000)
+        if elapsed_ms > 5000:
+            logger.warning(
+                "run_first_delta_slow",
+                extra={"tenant_id": run.tenant_id, "run_id": str(run.id), "elapsed_ms": elapsed_ms},
+            )
+
+    async def persist(self, operation: Awaitable[object]) -> None:
+        started = time.monotonic()
+        try:
+            await operation
+        finally:
+            elapsed = time.monotonic() - started
+            self.persist_seconds += elapsed
+            record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
+
+    def finish(self) -> None:
+        total = time.monotonic() - self.started
+        record_latency(RUN_CONSUME_SECONDS, total, {"stage": "total"})
+        record_latency(RUN_CONSUME_SECONDS, self.persist_seconds, {"stage": "persist"})
+        record_latency(RUN_CONSUME_SECONDS, total - self.persist_seconds, {"stage": "wait"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1992,7 +2139,7 @@ _RUN_OUTPUT_ATTACHMENTS_SQL = sa.text(
     """
     WITH latest AS (
         SELECT DISTINCT ON (a.logical_file_id)
-            a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json,
+            a.id, a.version, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json,
             a.logical_file_id
         FROM runtime.artifact a
         WHERE a.tenant_id = :tenant_id
@@ -2001,7 +2148,7 @@ _RUN_OUTPUT_ATTACHMENTS_SQL = sa.text(
           AND a.is_deleted = false
         ORDER BY a.logical_file_id, a.version DESC
     )
-    SELECT l.id, l.storage_key, l.media_type, l.size, l.checksum, l.metadata_json
+    SELECT l.id, l.version, l.storage_key, l.media_type, l.size, l.checksum, l.metadata_json
     FROM latest l
     WHERE NOT EXISTS (
         SELECT 1
@@ -2213,14 +2360,18 @@ class RunService:
         self._assert_replay_owner(replay, request.platform_user_id, request.conversation_id)
         return await self._replay_start(replay)
 
-    async def _admit(self, request: RunRequest, tenant_id: str, key: str, fingerprint: str) -> RunStart:
-        """一次受理尝试：重放预检 →（事务外）定义/设置/凭据 → 短事务：同键串行化 + 建 Run。
+    async def replay_admission(
+        self, request: RunRequest, tenant_id: str, idempotency_key: str | None,
+    ) -> RunStart | None:
+        """核对丢失的受理响应。缺证时不触发新建、续跑或裁决。"""
+        return await self._find_submission(
+            request, tenant_id, idempotency_key or request.message.id,
+            _creation_fingerprint(request, tenant_id),
+        )
 
-        网络调用全部在写事务**之外**：预检后先 `rollback` 把连接还给池，再取 Console 材料；
-        进入写事务后只剩 DB 语句。这样每进程的 DB 池按"并发 × 毫秒级持有"排队，而不是按
-        3 次 Console 往返排队。
-        """
-        t0 = time.monotonic()
+    async def _find_submission(
+        self, request: RunRequest, tenant_id: str, key: str, fingerprint: str,
+    ) -> RunStart | None:
         replay = await self._submissions.find_replay_in(
             self._session,
             tenant_id=tenant_id,
@@ -2231,153 +2382,84 @@ class RunService:
         if replay is not None:
             self._assert_replay_owner(replay, request.platform_user_id, request.conversation_id)
             return await self._replay_start(replay)
-        # 只读预检：已有活跃 Run 的请求走 resume / RUN_BUSY，**不得**重新 resolve 定义与设置
-        # （快照续跑的铁律）。指针的登记或切换仅在写事务内执行。
+        return None
+
+    async def _precheck_active(self, request: RunRequest, tenant_id: str) -> _AdmissionPrecheck:
+        """只允许预检时同一执行中的同一问题消费本条消息。"""
         if request.conversation_id is not None:
-            _, precheck_active = await self._resolve_conversation(request, tenant_id)
+            _, active = await self._resolve_conversation(request, tenant_id)
         else:
-            precheck_active = await precheck_pointer_active_run(
-                self._session, scope_of(request, tenant_id)
-            )
-        # 受理时观察到的 Run 与待答中断身份：后面写事务必须复核**同一条 Run、同一道题**，
-        # 不能把这条消息交给预检之后才出现的另一条 Run/另一道题。
-        precheck_run_id = None if precheck_active is None else precheck_active.id
-        precheck_status = None if precheck_active is None else precheck_active.status
-        precheck_has_question = False
-        precheck_waiting_id: uuid.UUID | None = None
-        if precheck_active is not None and precheck_active.status == RunStatus.WAITING_INPUT:
-            precheck_now = await database_now(self._session)
-            waiting = _effective_waiting(
-                await self._run_interrupts(precheck_active), precheck_now
-            )
-            precheck_has_question = bool(waiting)
-            if len(waiting) == 1:
-                precheck_waiting_id = waiting[0].id
-        # 预检到此结束：后面的 Console 读取不得占用 DB 连接（池按并发而非 RTT 排队）。
-        await self._session.rollback()
-        t_precheck = time.monotonic() - t0
-        materials_started = time.monotonic()
-        materials = (
-            None
-            if precheck_active is not None
-            else await self._admission_materials(request, tenant_id)
+            active = await precheck_pointer_active_run(self._session, scope_of(request, tenant_id))
+        if active is None or active.status != RunStatus.WAITING_INPUT:
+            return _AdmissionPrecheck(active.id if active else None)
+        now = await database_now(self._session)
+        waiting = _effective_waiting(await self._run_interrupts(active), now)
+        return _AdmissionPrecheck(
+            active.id, waiting=True, has_question=bool(waiting),
+            interrupt_id=waiting[0].id if len(waiting) == 1 else None,
         )
-        t_materials = time.monotonic() - materials_started
-        # 同键请求先经事务 advisory 锁串行化（RULE-api-002）：同键事务只在 advisory 锁上
-        # 排队；锁内复查首次提交 ⇒ 落败者直接重放，不建第二个 Run。
+
+    async def _admit(self, request: RunRequest, tenant_id: str, key: str, fingerprint: str) -> RunStart:
+        """重放预检、事务外获取材料，再以原提交身份核对活跃执行。"""
+        timing = _AdmissionTiming(time.monotonic())
+        started = await self._find_submission(request, tenant_id, key, fingerprint)
+        if started is not None:
+            return started
+        original = await self._precheck_active(request, tenant_id)
+        await self._session.rollback()
+        timing.precheck = time.monotonic() - timing.started
+        materials_started = time.monotonic()
+        materials = None if original.run_id else await self._admission_materials(request, tenant_id)
+        timing.materials = time.monotonic() - materials_started
         claim_started = time.monotonic()
         replay = await self._submissions.claim_in(
-            self._session,
-            tenant_id=tenant_id,
-            idempotency_key=key,
-            endpoint=ENDPOINT_CREATE_RUN,
-            fingerprint=fingerprint,
+            self._session, tenant_id=tenant_id, idempotency_key=key,
+            endpoint=ENDPOINT_CREATE_RUN, fingerprint=fingerprint,
         )
-        claim_ms = int((time.monotonic() - claim_started) * 1000)
+        timing.claim_ms = int((time.monotonic() - claim_started) * 1000)
         if replay is not None:
             self._assert_replay_owner(replay, request.platform_user_id, request.conversation_id)
             return await self._replay_start(replay)
-        resolve_ms = 0
-        wait_seconds = 0.0
-        waited_terminal = False
+        return await self._admit_current(request, tenant_id, key, fingerprint, original, materials, timing)
+
+    async def _admit_current(
+        self, request: RunRequest, tenant_id: str, key: str, fingerprint: str,
+        original: _AdmissionPrecheck, materials: _AdmissionMaterials | None, timing: _AdmissionTiming,
+    ) -> RunStart:
+        waited = False
         while True:
             resolve_started = time.monotonic()
             conversation, active = await self._resolve_conversation(request, tenant_id)
-            resolve_ms = int((time.monotonic() - resolve_started) * 1000)
+            timing.resolve_ms = int((time.monotonic() - resolve_started) * 1000)
+            if active is None and materials is None:
+                # 原执行刚结束。释放指针和连接后再取 Console 材料，随后重读会话。
+                await self._session.rollback()
+                materials_started = time.monotonic()
+                materials = await self._admission_materials(request, tenant_id)
+                timing.materials += time.monotonic() - materials_started
+                continue
+            if active is not None or waited:
+                replay = await self._find_submission(request, tenant_id, key, fingerprint)
+                if replay is not None:
+                    return replay
             if active is None:
-                if materials is None:
-                    # 预检时还有活跃 Run，但它在进入循环前已经终态（或被等待窗口跨过）：
-                    # 这条消息按新 Run 受理。先结束读事务、释放指针行锁，再走 Console；
-                    # 之后回到循环重新取会话，避免拿旧对象建 Run，也不让网络调用占连接。
-                    await self._session.rollback()
-                    materials_started = time.monotonic()
-                    materials = await self._admission_materials(request, tenant_id)
-                    t_materials += time.monotonic() - materials_started
-                    continue
-                if waited_terminal:
-                    # 只有真正跨过终态边界的请求才多查一次同键回执；普通受理不多这一条 SQL。
-                    replay_after_wait = await self._submissions.find_replay_in(
-                        self._session,
-                        tenant_id=tenant_id,
-                        idempotency_key=key,
-                        endpoint=ENDPOINT_CREATE_RUN,
-                        fingerprint=fingerprint,
-                    )
-                    if replay_after_wait is not None:
-                        self._assert_replay_owner(
-                            replay_after_wait,
-                            request.platform_user_id,
-                            request.conversation_id,
-                        )
-                        return await self._replay_start(replay_after_wait)
-                break
-            # 同键并发：赢家的 Run 可能在本次请求的开环预检（`find_replay_in`）与 `claim_in`
-            # 之后才提交——那两处都读不到行，落到这里时活跃 Run 已存在。此时必须先按同键复查
-            # 一次，命中就重放；否则「同键重试」会被 `_resume_active` 误判成第二个 Run 并抛
-            # `RUN_BUSY`（慢机器放大该窗口，实测 b126 并发用例偶发）。
-            replay_under_active = await self._submissions.find_replay_in(
-                self._session,
-                tenant_id=tenant_id,
-                idempotency_key=key,
-                endpoint=ENDPOINT_CREATE_RUN,
-                fingerprint=fingerprint,
-            )
-            if replay_under_active is not None:
-                self._assert_replay_owner(
-                    replay_under_active, request.platform_user_id, request.conversation_id
-                )
-                return await self._replay_start(replay_under_active)
-            if precheck_run_id is None or active.id != precheck_run_id:
-                # 这条消息发出时没有这条 Run（或预检看到的是另一条）：预检之后才出现的
-                # Run 不能消费它，更不能让它在别人的等待题上答题。
+                assert materials is not None
+                result = await self._create_run(request, tenant_id, conversation, materials, key, fingerprint)
+                timing.record(tenant_id)
+                return result
+            if waited or active.id != original.run_id:
                 raise AppError(ErrorCode.RUN_BUSY)
-            if waited_terminal:
-                # 等待的旧 Run 已到终态；此时仍活跃的是另一条 Run（同会话的另一条消息
-                # 抢先受理）。这条先前发出的消息不是它的答案，也不能建第二个 Run。
-                raise AppError(ErrorCode.RUN_BUSY)
-            # 等待期间不持连接：先把后续仍要读的会话行移出 Session，再交给有界终态等待。
             self.detach(conversation)
             wait_started = time.monotonic()
             resumed = await self._resume_active(
-                active,
-                request,
-                key,
-                fingerprint,
-                admitted_waiting=precheck_status == RunStatus.WAITING_INPUT,
-                admitted_has_question=precheck_has_question,
-                expected_interrupt_id=precheck_waiting_id,
+                active, request, key, fingerprint,
+                admitted_waiting=original.waiting, admitted_has_question=original.has_question,
+                expected_interrupt_id=original.interrupt_id,
             )
-            wait_seconds += time.monotonic() - wait_started
+            timing.wait += time.monotonic() - wait_started
             if resumed is not None:
                 return resumed
-            waited_terminal = True
-            # 旧 Run 在等待窗口内进入终态：回到循环重新取会话与活跃状态；下一轮没有任何活跃
-            # Run 时，刚取到的 conversation 是挂在本 Session 上的新对象，指针/标题才会落库。
-        started = await self._create_run(request, tenant_id, conversation, materials, key, fingerprint)
-        t_write = time.monotonic() - t0 - t_precheck - t_materials - wait_seconds
-        record_latency(RUN_ADMISSION_STAGE_SECONDS, t_precheck, {"stage": "precheck"})
-        record_latency(RUN_ADMISSION_STAGE_SECONDS, t_materials, {"stage": "materials"})
-        record_latency(RUN_ADMISSION_STAGE_SECONDS, wait_seconds, {"stage": "wait"})
-        record_latency(RUN_ADMISSION_STAGE_SECONDS, claim_ms / 1000.0, {"stage": "claim"})
-        record_latency(
-            RUN_ADMISSION_STAGE_SECONDS,
-            max(0.0, t_write - claim_ms / 1000.0),
-            {"stage": "write"},
-        )
-        if t_precheck + t_materials + wait_seconds + t_write > 1.0:
-            logger.warning(
-                "admission_stage_slow",
-                extra={
-                    "tenant_id": tenant_id,
-                    "precheck_ms": int(t_precheck * 1000),
-                    "materials_ms": int(t_materials * 1000),
-                    "wait_ms": int(wait_seconds * 1000),
-                    "write_ms": int(t_write * 1000),
-                    "claim_ms": claim_ms,
-                    "resolve_ms": resolve_ms,
-                },
-            )
-        return started
+            waited = True
 
     async def _admission_materials(self, request: RunRequest, tenant_id: str) -> _AdmissionMaterials:
         """受理边界取齐的全部**非 DB**材料：一次 Console 请求取回定义、设置快照与认证值。
@@ -2600,22 +2682,93 @@ class RunService:
         return await self._cancel(run, origin="api.cancel_run")
 
     async def cancel_active(
-        self,
-        agent_id: uuid.UUID,
-        platform_user_id: uuid.UUID,
-        tenant_id: str,
-        *,
-        source: CancelSource,
-    ) -> RunRecord:
-        """停止命令：按**来源身份**定位该来源的活跃 Run（RISK-F03：不用「用户+Agent 最新 Run」）。
+        self, request: CancelActiveRequest, tenant_id: str, key: str,
+    ) -> dict[str, object] | None:
+        command = request.command
+        if key != command.key(tenant_id):
+            raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+        fingerprint = submission_fingerprint(
+            endpoint=ENDPOINT_CANCEL_ACTIVE, message_id=key,
+            key_payload={"tenant_id": tenant_id, **request.model_dump(mode="json", exclude={"command"})},
+        )
+        await self._submissions.lock_identity(
+            self._session, tenant_id=tenant_id, idempotency_key=key, endpoint=ENDPOINT_CANCEL_ACTIVE,
+        )
+        prior = await self._submissions.find_replay_in(
+            self._session, tenant_id=tenant_id, idempotency_key=key,
+            endpoint=ENDPOINT_CANCEL_ACTIVE, fingerprint=fingerprint,
+        )
+        if prior is not None:
+            return self._stop_decision(prior)
+        if command.verify_only or command.received_at is None or not (
+            timedelta(0) <= _utcnow() - command.received_at < timedelta(seconds=STOP_RETENTION_SEC)
+        ):
+            logger.warning("stop_original_decision_unavailable")
+            return None
+        return await self._decide_stop(request, tenant_id, key, fingerprint)
 
-        `source` 必填：只在该来源的会话里找活跃 Run —— 同 Agent/用户的其他会话
-        （网页 vs 企微、两个入口）完全不受影响。
-        """
-        run = await self._active_run_for(agent_id, platform_user_id, tenant_id, source)
-        if run is None:
-            raise AppError(ErrorCode.NO_ACTIVE_RUN)
-        return await self._cancel(run, origin=f"api.cancel_active:{source.entry_id}")
+    @staticmethod
+    def _stop_decision(row: RunSubmission) -> dict[str, object] | None:
+        result = row.terminal_result_json
+        if (
+            not row.is_deleted
+            and row.run_id is None
+            and row.conversation_id is None
+            and isinstance(result, dict)
+        ):
+            if row.status == SUBMISSION_REJECTED and row.response_status == 404 and result == {
+                "code": str(ErrorCode.NO_ACTIVE_RUN)
+            }:
+                raise AppError(ErrorCode.NO_ACTIVE_RUN)
+            if (
+                row.status == SUBMISSION_CLOSED
+                and row.response_status == 200
+                and (
+                    result.get("status") in (RunStatus.CANCELLED, "CANCELLING")
+                    and isinstance(result.get("run_id"), str)
+                )
+            ):
+                try:
+                    target = uuid.UUID(result["run_id"])
+                except ValueError:
+                    logger.warning("stop_invalid_target")
+                    return None
+                return {"run_id": str(target), "status": result["status"]}
+        logger.warning("stop_incomplete_decision")
+        return None
+
+    async def _decide_stop(
+        self, request: CancelActiveRequest, tenant_id: str, key: str, fingerprint: str,
+    ) -> dict[str, object] | None:
+        run = await self._active_run_for(
+            request.agent_id, request.platform_user_id, tenant_id, request.source
+        )
+        cooperative = None
+        if run is not None:
+            run, cooperative = await self._cancel_in(
+                run, origin=f"api.cancel_active:{request.source.entry_id}"
+            )
+        applied = run is not None and cooperative is not None
+        row = RunSubmission(
+            id=stop_submission_id(key),
+            tenant_id=tenant_id,
+            actor_user_id=request.platform_user_id,
+            endpoint=ENDPOINT_CANCEL_ACTIVE,
+            idempotency_key=key,
+            request_fingerprint=fingerprint,
+            status=SUBMISSION_CLOSED if applied else SUBMISSION_REJECTED,
+            response_status=200 if applied else 404,
+            terminal_result_json=(
+                run_cancel_view(run)
+                if run is not None and applied
+                else {"code": str(ErrorCode.NO_ACTIVE_RUN)}
+            ),
+        )
+        self._session.add(row)
+        await self._session.commit()
+        if run is not None and cooperative is not None:
+            await self._notify_cancel(run, cooperative)
+        return self._stop_decision(row)
 
     async def _active_run_for(
         self,
@@ -3959,7 +4112,6 @@ class RunService:
         settings = self._settings
         if settings.local_skill_pressure_grace_ms < settings.local_skill_inline_grace_ms:
             self._supervisor.note_queued(run_id, ttl_sec=settings.local_skill_inline_grace_ms / 1000)
-        notify_runtime_wakeup_local("continuation")
 
     @db_stage_scope("turn")
     async def _launch_execution(
@@ -3983,10 +4135,9 @@ class RunService:
                 async for _ in stream:
                     pass
 
-        async def claim(
-            excluded: frozenset[uuid.UUID],
-        ) -> tuple[uuid.UUID, Callable[[], Awaitable[object]]] | None:
+        async def claim(excluded: frozenset[uuid.UUID]) -> ClaimedExecution | None:
             if candidate.id in excluded:
+                self._supervisor.defer_if_active(candidate.id, self._supervisor.request_scan)
                 return None
             claimed = await claim_candidate(
                 get_session_factory(), candidate, self._instance_id, self._settings.run_lease_sec
@@ -3995,7 +4146,7 @@ class RunService:
                 return None
             run.status, run.execution_epoch = claimed.status, claimed.execution_epoch
             run.lease_owner, run.lease_until = claimed.lease_owner, claimed.lease_until
-            return run.id, consume
+            return ClaimedExecution(run.id, claimed.execution_epoch, consume)
 
         with db_stage("turn:claim"):
             admitted = await self._supervisor.claim_and_submit(
@@ -4202,12 +4353,20 @@ class RunService:
         return resolved.model
 
     async def _cancel(self, run: RunRecord, *, origin: str = "unknown") -> RunRecord:
+        run, cooperative = await self._cancel_in(run, origin=origin)
+        if cooperative is not None:
+            await self._session.commit()
+            await self._notify_cancel(run, cooperative)
+            await self._session.refresh(run)
+        return run
+
+    async def _cancel_in(self, run: RunRecord, *, origin: str) -> tuple[RunRecord, bool | None]:
         from .async_tools.operations import cancel_operations
         from .tool_result_receipts import lock_run_source
 
         run, _ = await lock_run_source(self._session, run.tenant_id, run)
         if run.status in TERMINAL_RUN_STATUSES:
-            return run
+            return run, None
         # 取消是可观测性关键点：记录「谁在什么状态下取消」是定位「确认后被兜底逻辑误取消」
         # 这类竞态的唯一抓手——上游看到的只是一个终态，没有这条日志就无法区分是用户主动
         # 取消、API 取消，还是续跑泵在 WAITING_INPUT→RUNNING 的接管窗口里误杀。
@@ -4242,15 +4401,15 @@ class RunService:
             )
         else:
             await finalize_cancelled_run(self._session, run, now, expected_status=run.status)
-        await self._session.commit()
+        return run, cooperative
+
+    async def _notify_cancel(self, run: RunRecord, cooperative: bool) -> None:
         self._supervisor.forget_queued(run.id)
         if cooperative:
             await self._safe_set_cancel_hint(run.id)
         else:
             # 取消事件与终态已提交，立即唤醒订阅方。
             await self._wake_tail(run.tenant_id, run.conversation_id, state_change=True)
-        await self._session.refresh(run)
-        return run
 
     async def _safe_set_cancel_hint(self, run_id: uuid.UUID) -> None:
         try:
@@ -4845,91 +5004,49 @@ class RunService:
         self, run: RunRecord, submission_id: uuid.UUID, executor: RunExecutor
     ) -> SegmentResult:
         text, outcome = "", AgentRunStatus.COMPLETED
-        terminal_seen = False
+        terminal_seen = preview_published = False
+        attempt = None
         snapshot: TerminationSnapshot | None = None
         receipt_text = ""
-        preview_published = False
-        consume_started = time.monotonic()
-        first_event = True
-        first_delta_ms: int | None = None
-        persist_seconds = 0.0
+        timing = _ConsumeTiming(time.monotonic())
         pending_group: list[ExecutorEvent] = []
         try:
-            async for event in executor.run():
-                if first_event:
-                    first_event = False
-                    first_ms = int((time.monotonic() - consume_started) * 1000)
-                    record_latency(RUN_CONSUME_SECONDS, first_ms / 1000.0, {"stage": "first_event"})
-                    if first_ms > 5000:
-                        logger.warning(
-                            "run_first_event_slow",
-                            extra={
-                                "tenant_id": run.tenant_id,
-                                "run_id": str(run.id),
-                                "event_type": event.type,
-                                "elapsed_ms": first_ms,
-                            },
+            async with aclosing(executor.run()) as events:
+                async for event in events:
+                    _check_event_boundary(pending_group, event)
+                    if event.type in ("assistant.turn", "tool.started", "tool.completed"):
+                        _track_dispatch(event)
+                    is_first_delta = timing.observe(run, event.type)
+                    if event.type == "runner.outcome":
+                        outcome = AgentRunStatus(event.data["status"])
+                        text = str(event.data.get("final_text", text))
+                        snapshot = TerminationSnapshot.from_payload(event.data.get("termination"))
+                        receipt_text = str(event.data.get("receipt_text") or "")
+                        preview_published = event.data.get("preview_published") is True
+                        attempt = event.data.get("call_attempt_id")
+                        terminal_seen = True
+                        continue
+                    if event.type == "message.delta":
+                        text += str(event.data.get("delta", ""))
+                    if event.group_id is not None:
+                        pending_group.append(event)
+                        if event.group_last:
+                            write_group = self._persist_event_group(run, submission_id, pending_group)
+                            await timing.persist(write_group)
+                            pending_group = []
+                    elif event.seq is None:
+                        write = self._persist_event(
+                            run, submission_id, event.type, event.data, flush_now=is_first_delta
                         )
-                if event.type == "runner.outcome":
-                    outcome = AgentRunStatus(event.data["status"])
-                    text = str(event.data.get("final_text", text))
-                    snapshot = TerminationSnapshot.from_payload(event.data.get("termination"))
-                    receipt_text = str(event.data.get("receipt_text") or "")
-                    preview_published = event.data.get("preview_published") is True
-                    terminal_seen = True
-                    continue
-                is_first_delta = event.type == "message.delta" and first_delta_ms is None
-                if event.type == "message.delta":
-                    if first_delta_ms is None:
-                        first_delta_ms = int((time.monotonic() - consume_started) * 1000)
-                        if first_delta_ms > 5000:
-                            logger.warning(
-                                "run_first_delta_slow",
-                                extra={
-                                    "tenant_id": run.tenant_id,
-                                    "run_id": str(run.id),
-                                    "elapsed_ms": first_delta_ms,
-                                },
-                            )
-                    text += str(event.data.get("delta", ""))
-                if event.group_id is not None:
-                    pending_group.append(event)
-                    if event.group_last:
-                        persist_started = time.monotonic()
-                        await self._persist_event_group(run, submission_id, pending_group)
-                        pending_group = []
-                        elapsed = time.monotonic() - persist_started
-                        persist_seconds += elapsed
-                        record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
-                    continue
+                        await timing.persist(write)
                 if pending_group:
-                    persist_started = time.monotonic()
-                    await self._persist_event_group(run, submission_id, pending_group)
-                    pending_group = []
-                    elapsed = time.monotonic() - persist_started
-                    persist_seconds += elapsed
-                    record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
-                if event.seq is None:
-                    persist_started = time.monotonic()
-                    await self._persist_event(
-                        run, submission_id, event.type, event.data, flush_now=is_first_delta
-                    )
-                    elapsed = time.monotonic() - persist_started
-                    persist_seconds += elapsed
-                    record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
+                    raise AppError(ErrorCode.RUN_EVENT_PERSISTENCE_FAILED)
         finally:
-            # 分段计时（容量诊断）：total 与 wait 在失败路径同样要落样本，否则慢的那次正好看不见。
-            total = time.monotonic() - consume_started
-            record_latency(RUN_CONSUME_SECONDS, total, {"stage": "total"})
-            record_latency(RUN_CONSUME_SECONDS, persist_seconds, {"stage": "persist"})
-            record_latency(RUN_CONSUME_SECONDS, max(0.0, total - persist_seconds), {"stage": "wait"})
+            timing.finish()
         return SegmentResult(
-            outcome,
-            text,
-            terminal_seen=terminal_seen,
-            snapshot=snapshot,
-            receipt_text=receipt_text,
-            preview_published=preview_published,
+            outcome, text, terminal_seen=terminal_seen, snapshot=snapshot,
+            receipt_text=receipt_text, preview_published=preview_published,
+            call_attempt_id=uuid.UUID(attempt) if attempt else None,
         )
 
     async def _timed_finalize(self, finalize: Awaitable[ExecutorEvent]) -> ExecutorEvent:
@@ -4940,76 +5057,42 @@ class RunService:
         finally:
             record_latency(RUN_FINALIZE_SECONDS, time.monotonic() - started)
 
+    @staticmethod
+    def _segment_failure(result: SegmentResult) -> Exception | None:
+        if result.failure is not None:
+            return result.failure
+        if result.outcome == AgentRunStatus.BUDGET_EXCEEDED:
+            return RunnerBudgetExceeded("frozen budget exhausted")
+        if result.outcome == AgentRunStatus.NO_PROGRESS:
+            return RunnerNoProgress("identical tool failures reached the configured limit")
+        if result.outcome == AgentRunStatus.TOOL_FAILURE:
+            return RunnerToolFailureUnresolved("tool failure remained unresolved")
+        if (
+            result.outcome == AgentRunStatus.COMPLETED and not result.preview_published
+            and result.terminal_seen and not result.final_text.strip() and not result.receipt_text.strip()
+        ):
+            return RunnerEmptyReply("empty reply")
+        return None
+
     async def _finish_segment(
         self, run: RunRecord, submission_id: uuid.UUID, agent_key: str, result: SegmentResult
     ) -> ExecutorEvent | None:
         lifecycle = current_execution_lifecycle()
         if lifecycle is not None and lifecycle.stop_reason is not None:
             return None
-        if result.failure is not None:
+        failure = self._segment_failure(result)
+        if failure is not None:
             return await self._timed_finalize(
                 self._finalize_failed(
-                    run,
-                    submission_id,
-                    result.failure,
-                    agent_key=agent_key,
-                    snapshot=result.snapshot,
+                    run, submission_id, failure, agent_key=agent_key, snapshot=result.snapshot,
                 )
             )
         if result.outcome in (AgentRunStatus.WAITING_TOOL, AgentRunStatus.WAITING_INPUT):
             return None
-        if result.outcome == AgentRunStatus.BUDGET_EXCEEDED:
-            return await self._timed_finalize(
-                self._finalize_failed(
-                    run,
-                    submission_id,
-                    RunnerBudgetExceeded("frozen budget exhausted"),
-                    agent_key=agent_key,
-                    snapshot=result.snapshot,
-                )
-            )
-        if result.outcome == AgentRunStatus.NO_PROGRESS:
-            return await self._timed_finalize(
-                self._finalize_failed(
-                    run,
-                    submission_id,
-                    RunnerNoProgress("identical tool failures reached the configured limit"),
-                    agent_key=agent_key,
-                    snapshot=result.snapshot,
-                )
-            )
-        if result.outcome == AgentRunStatus.TOOL_FAILURE:
-            return await self._timed_finalize(
-                self._finalize_failed(
-                    run,
-                    submission_id,
-                    RunnerToolFailureUnresolved("tool failure remained unresolved"),
-                    agent_key=agent_key,
-                    snapshot=result.snapshot,
-                )
-            )
         if result.preview_published and result.outcome == AgentRunStatus.COMPLETED:
             # None 表示本轮的助手消息及出站意图均已由预览事务持久化。
             return await self._timed_finalize(
                 self._finalize_run(run, submission_id, None, agent_key=agent_key)
-            )
-        if (
-            result.outcome == AgentRunStatus.COMPLETED
-            and result.terminal_seen
-            and not result.final_text.strip()
-            and not result.receipt_text.strip()
-        ):
-            # 成功必须有可见正文。空回复从产生端已被 RunnerEmptyReply 拦住，这里是同一不变量
-            # 的持久化边界断言（resume 等旁路仍可能直接给出空正文）——绝不能落一条空
-            # ASSISTANT_MESSAGE，让用户看到空气泡、让历史记成一个"成功但没说话"的回答。
-            return await self._timed_finalize(
-                self._finalize_failed(
-                    run,
-                    submission_id,
-                    RunnerEmptyReply("empty reply"),
-                    agent_key=agent_key,
-                    snapshot=result.snapshot,
-                )
             )
         final_text = (
             result.final_text if result.final_text.strip() else result.receipt_text
@@ -5022,7 +5105,9 @@ class RunService:
                     run, result.snapshot, final_text, submission_id=submission_id
                 )
         return await self._timed_finalize(
-            self._finalize_run(run, submission_id, final_text, agent_key=agent_key)
+            self._finalize_run(
+                run, submission_id, final_text, agent_key=agent_key, call_attempt_id=result.call_attempt_id,
+            )
         )
 
     async def _append_pending_failure(
@@ -5085,6 +5170,8 @@ class RunService:
         )
         try:
             seq = await get_event_batcher(get_session_factory).submit(entry)
+            if type(seq) is not int or seq < 1:
+                raise AppError(ErrorCode.RUN_EVENT_PERSISTENCE_FAILED)
         except SQLAlchemyError as exc:
             raise AppError(
                 ErrorCode.RUN_EVENT_PERSISTENCE_FAILED, data={"event_type": entry.event_type},
@@ -5125,7 +5212,7 @@ class RunService:
                 ErrorCode.RUN_EVENT_PERSISTENCE_FAILED,
                 data={"event_type": entries[-1].event_type},
             ) from exc
-        if len(seqs) != len(entries):
+        if not confirmed_event_group(seqs, len(entries)):
             raise AppError(
                 ErrorCode.RUN_EVENT_PERSISTENCE_FAILED,
                 data={"event_type": entries[-1].event_type},
@@ -5215,12 +5302,13 @@ class RunService:
         )
 
     async def _finalize_run(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str,
+        call_attempt_id: uuid.UUID | None = None,
     ) -> ExecutorEvent:
         lifecycle = await self._begin_terminal_intent()
         commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
             lambda: self._finalize_run_once(
-                run, submission_id, final_text, agent_key=agent_key
+                run, submission_id, final_text, agent_key=agent_key, call_attempt_id=call_attempt_id,
             ),
             run_id=run.id,
             operation_name="run_completed",
@@ -5270,6 +5358,8 @@ class RunService:
         try:
             await asyncio.wait_for(operation, timeout=_POST_COMMIT_NOTICE_BUDGET_SEC)
         except Exception as exc:  # noqa: BLE001 - 提交后提示失败不得改变终态
+            if stage == "notification":
+                invalidate_notifications(run.tenant_id, run.user_id)
             record_counter(RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL)
             logger.warning(
                 "run_post_commit_notice_failed",
@@ -5307,7 +5397,8 @@ class RunService:
 
     @db_stage_scope("finalize")
     async def _finalize_run_once(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str,
+        call_attempt_id: uuid.UUID | None = None,
     ) -> _TerminalCommit:
         async with get_session_factory()() as session:
             claim = await self._lock_terminal_source(
@@ -5323,7 +5414,7 @@ class RunService:
                 now=now,
                 identity=identity,
                 submission_id=submission_id,
-                final_text=final_text,
+                final_text=final_text, call_attempt_id=call_attempt_id,
             )
 
     async def _finalize_run_in_session(
@@ -5336,6 +5427,7 @@ class RunService:
         identity: ExecutionIdentity,
         submission_id: uuid.UUID,
         final_text: str | None,
+        call_attempt_id: uuid.UUID | None,
     ) -> _TerminalCommit:
         applied = await self._apply_success_terminal_row(
             session, run=run, row=row, now=now, identity=identity, submission_id=submission_id
@@ -5349,7 +5441,7 @@ class RunService:
             target=target,
             now=now,
             locale=locale,
-            final_text=final_text,
+            final_text=final_text, call_attempt_id=call_attempt_id,
             submission_id=submission_id,
         )
         await self._submissions.finalize_in(
@@ -5357,7 +5449,7 @@ class RunService:
             submission_id,
             status=SUBMISSION_CLOSED,
             last_seq=seq,
-            terminal_result_json={"status": str(target)},
+            terminal_result_json=_terminal_status(target),
             now=now,
         )
         receipt = await self._write_success_notification(
@@ -5421,6 +5513,7 @@ class RunService:
         locale: str | None,
         final_text: str | None,
         submission_id: uuid.UUID,
+        call_attempt_id: uuid.UUID | None = None,
     ) -> tuple[int, dict[str, Any], uuid.UUID]:
         cancelled = target == RunStatus.CANCELLED
         terminal_event_id = uuid.uuid4()
@@ -5432,6 +5525,8 @@ class RunService:
                 session, row=row, target=target, cancelled=cancelled,
                 locale=locale, final_text=final_text or "",
             )
+            if not cancelled and call_attempt_id:
+                assistant_payload["call_attempt_id"] = str(call_attempt_id)
             entries.append(EventAppend(
                 tenant_id=row.tenant_id, conversation_id=row.conversation_id, run_id=row.id,
                 event_type=CANCEL_EVENT if cancelled else ASSISTANT_MESSAGE_EVENT,
@@ -5500,6 +5595,7 @@ class RunService:
             delivery_key=run_terminal_key(row.id),
             event_id=terminal_event_id,
             push_messages=not already_published and not detached,
+            publish_inline=True,
         )
 
     async def _finalization_facts(
@@ -5944,31 +6040,11 @@ class RunService:
         self, session: AsyncSession, *, tenant_id: str, run_id: uuid.UUID
     ) -> list[dict[str, Any]]:
         """Run 终态消息的附件：单查询取每个逻辑文件最新版本，排除已显式交付的产物。"""
-        rows = (
-            await session.execute(
-                _RUN_OUTPUT_ATTACHMENTS_SQL,
-                {
-                    "tenant_id": tenant_id,
-                    "run_id": run_id,
-                    "artifact_type": OUTPUT_ARTIFACT_TYPE,
-                },
-            )
-        ).mappings().all()
-        attachments: list[dict[str, Any]] = []
-        for row in rows:
-            metadata = row["metadata_json"]
-            if isinstance(metadata, str):
-                metadata = json.loads(metadata)
-            artifact = SimpleNamespace(
-                id=uuid.UUID(str(row["id"])),
-                storage_key=row["storage_key"],
-                media_type=row["media_type"],
-                size=int(row["size"]),
-                checksum=row["checksum"],
-                metadata_json=metadata if isinstance(metadata, dict) else {},
-            )
-            attachments.append(attachment_ref(cast(Any, artifact)).model_dump(mode="json"))
-        return attachments
+        rows = await session.scalars(
+            sa.select(Artifact).from_statement(_RUN_OUTPUT_ATTACHMENTS_SQL),
+            {"tenant_id": tenant_id, "run_id": run_id, "artifact_type": OUTPUT_ARTIFACT_TYPE},
+        )
+        return [attachment_ref(row).model_dump(mode="json") for row in rows]
 
     def _replay_events(self, submission: RunSubmission) -> AsyncIterator[ExecutorEvent]:
         """重放已持久化事件并接续未结束流；不调用 LLM/Tool，不分配新序号。
@@ -6063,31 +6139,40 @@ class RunService:
         - 读取会话在 yield 之前关闭（慢 SSE 不占数据库连接；design §3.6）；
         - 心跳由 HTTP 层产出、不经过本游标（心跳不推进业务游标）。
         """
-        async for batch in self._tail_hub.tail(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            after_seq=max(0, after_seq),
-            run_id=run_id,
-        ):
-            rows = [row for row in batch.rows if row.run_id == run_id and row.stream_type is not None]
-            for row in rows:
-                yield _executor_event(row)
-                if row.stream_type in TERMINAL_STREAM_TYPES:
+        cursor = max(0, after_seq)
+        stream = self._tail_hub.tail(
+            tenant_id=tenant_id, conversation_id=conversation_id, after_seq=cursor, run_id=run_id,
+        )
+        async with aclosing(stream):
+            async for batch in stream:
+                if batch.rows:
+                    cursor = batch.rows[-1].seq
+                delivered = False
+                for row in batch.rows:
+                    if row.run_id != run_id or row.stream_type is None:
+                        continue
+                    delivered = True
+                    yield _executor_event(row)
+                    if row.stream_type in TERMINAL_STREAM_TYPES:
+                        return
+                # 未追平的空批表示缺口，末段可能已被清理。只能按实际消费位置核对终态。
+                if batch.rows and not batch.caught_up:
+                    continue
+                if terminal_at_open:
+                    stop = await self._terminal_tail_stop(cursor, run_id, tenant_id)
+                elif (
+                    delivered
+                    and self._tail_hub.cached_run_status(tenant_id, run_id) not in TERMINAL_RUN_STATUSES
+                ):
+                    continue
+                else:
+                    stop = await self._tail_stop(cursor, run_id, tenant_id)
+                if stop.event is not None:
+                    yield stop.event
+                if stop.stop:
                     return
-            if not batch.caught_up:
-                continue
-            if terminal_at_open:
-                stop = await self._terminal_tail_stop(batch, run_id, tenant_id)
-            elif rows and self._tail_hub.cached_run_status(tenant_id, run_id) not in TERMINAL_RUN_STATUSES:
-                continue
-            else:
-                stop = await self._tail_stop(batch, run_id, tenant_id)
-            if stop.event is not None:
-                yield stop.event
-            if stop.stop:
-                return
 
-    async def _tail_stop(self, batch: TailBatch, run_id: uuid.UUID, tenant_id: str) -> _TailStop:
+    async def _tail_stop(self, cursor: int, run_id: uuid.UUID, tenant_id: str) -> _TailStop:
         """追平后只在共享缓存缺失时批量刷新，活跃 Run 空闲轮不查库。"""
         status = self._tail_hub.cached_run_status(tenant_id, run_id)
         if status is None:
@@ -6099,10 +6184,10 @@ class RunService:
             return _TailStop(stop=True)
         if status is not None and status not in TERMINAL_RUN_STATUSES:
             return _TailStop(stop=False)
-        return await self._terminal_tail_stop(batch, run_id, tenant_id)
+        return await self._terminal_tail_stop(cursor, run_id, tenant_id)
 
     async def _terminal_tail_stop(
-        self, batch: TailBatch, run_id: uuid.UUID, tenant_id: str
+        self, cursor: int, run_id: uuid.UUID, tenant_id: str
     ) -> _TailStop:
         """同一快照复核 Run 及尚未投递的行。已读区间只需区分是否已有持久终态。"""
         last = (
@@ -6114,7 +6199,7 @@ class RunService:
                 CanonicalEvent.is_deleted.is_(False),
                 CanonicalEvent.stream_type.is_not(None),
                 sa.or_(
-                    CanonicalEvent.seq > batch.through_seq,
+                    CanonicalEvent.seq > cursor,
                     CanonicalEvent.stream_type.in_(TERMINAL_STREAM_TYPES),
                 ),
             )
@@ -6138,8 +6223,8 @@ class RunService:
         if status not in TERMINAL_RUN_STATUSES:
             return _TailStop(stop=False)
         if seq is None:
-            return _TailStop(stop=True, event=_synthetic_terminal(status, error_code, batch.through_seq))
-        if seq > batch.through_seq:
+            return _TailStop(stop=True, event=_synthetic_terminal(status, error_code, cursor))
+        if seq > cursor:
             self._tail_hub.advance_watermark(tenant_id, conversation_id, seq)
             return _TailStop(stop=False)
         return _TailStop(stop=True)
@@ -6186,6 +6271,8 @@ def _error_code_for(exc: Exception) -> str:
         return str(ErrorCode.MODEL_EMPTY_REPLY)
     if isinstance(exc, AppError):
         return str(exc.code)
+    if isinstance(exc, ModelOutcomeUnknown):
+        return str(ErrorCode.MODEL_CALL_OUTCOME_UNKNOWN)
     if isinstance(exc, RunnerModelError):
         return str(ErrorCode.MODEL_UNAVAILABLE)
     return str(ErrorCode.COMMON_INTERNAL_ERROR)

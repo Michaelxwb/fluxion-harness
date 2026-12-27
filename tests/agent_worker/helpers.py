@@ -4,7 +4,8 @@ import asyncio
 import hashlib
 import uuid
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.task_events import EntityType
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution, TaskSchedule
 from muad_agent_worker.worker.service import WorkerLoop
 from muad_contracts import (
@@ -33,7 +35,7 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import default_platform_settings
 from muad_contracts.snapshot import snapshot_hash
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from agent_worker.conftest import TEST_INTERNAL_SERVICE_TOKEN, TenantContext
 
@@ -420,3 +422,20 @@ async def count_tasks(tenant: TenantContext, **filters: Any) -> int:
                 )
             ).scalar_one()
         )
+
+
+@contextmanager
+def capture_statements(*, fail_outbox: bool = False) -> Iterator[list[str]]:
+    captured: list[str] = []
+
+    def observe(_conn: object, _cursor: object, sql: str, *_rest: object) -> None:
+        captured.append(sql)
+        if fail_outbox and sql.startswith("INSERT INTO task.runtime_result_outbox"):
+            raise RuntimeError("injected result outbox write failure")
+
+    engine = get_engine().sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        yield captured
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)

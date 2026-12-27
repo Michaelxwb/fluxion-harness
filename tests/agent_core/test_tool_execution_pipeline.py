@@ -599,3 +599,77 @@ async def test_validation_dialect_error_selection_and_schema_failure() -> None:
         await pipeline.execute(good)
     assert [event["status"] for event in audit.events] == ["SUCCEEDED", "FAILED", "FAILED"]
     assert CALLS == [{"text": "plain"}]
+
+
+async def test_interleaved_validation_is_private_and_checks_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_agent_core.hooks import HookContext, HookEvent, HookPipeline
+    from muad_agent_core.tools import pipeline as module
+    from muad_agent_core.tools.pipeline import ArgumentValidators, RunnableToolCall
+    from muad_agent_core.tools.result import ToolExecutionResult
+
+    registry, hooks, audit = _registry(), HookPipeline(), RecordingAudit()
+    schema = registry.get("echo").input_schema
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def suspend(context: HookContext) -> None:
+        if context.payload["call_id"] == "a":
+            ready.set()
+            await release.wait()
+
+    build = Mock(wraps=module._argument_validator)
+    monkeypatch.setattr(module, "_argument_validator", build)
+    hooks.register(HookEvent.PRE_TOOL_USE, suspend)
+    policy = AsyncMock(side_effect=[ToolPolicyDecision(False, "no"), ToolPolicyDecision(True)])
+    pipe = ToolExecutionPipeline(registry=registry, hooks=hooks, policy=policy, audit=audit)
+    validators = ArgumentValidators()
+
+    async def prepare(key: str) -> RunnableToolCall | ToolExecutionResult:
+        call = pipe.prepare(call_id=key, tool_name="echo", arguments={"text": key})
+        return await pipe.prepare_execution(call, validators=validators)
+
+    first = asyncio.create_task(prepare("a"))
+    await asyncio.wait_for(ready.wait(), 1)
+    # The source nested object can change and be replaced while the first hook yields.
+    original = schema["properties"]
+    schema["properties"] = json.loads(json.dumps(original))
+    original["text"]["type"] = "integer"
+    try:
+        denied = await prepare("b")
+        assert isinstance(denied, ToolExecutionResult) and denied.status == "POLICY_DENIED"
+    finally:
+        release.set()
+    allowed = await first
+    assert isinstance(allowed, RunnableToolCall)
+    assert (await pipe.run_prepared(allowed)).status == "SUCCEEDED"
+    assert build.call_count == 1 and policy.await_count == 2
+    assert CALLS == [{"text": "a"}]
+    assert [row["status"] for row in audit.events] == ["POLICY_DENIED", "SUCCEEDED"]
+
+
+async def test_schema_change_and_non_json_extensions_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from muad_agent_core.tools import pipeline as module
+    from muad_agent_core.tools.pipeline import ArgumentValidators
+
+    registry, validators = _registry(), ArgumentValidators()
+    schema = registry.get("echo").input_schema
+    build = Mock(wraps=module._argument_validator)
+    monkeypatch.setattr(module, "_argument_validator", build)
+    pipe = ToolExecutionPipeline(registry=registry)
+    call = pipe.prepare(call_id="a", tool_name="echo", arguments={"text": "ok"})
+    await pipe.prepare_execution(call, validators=validators)
+    schema["$schema"] = "http://json-schema.org/draft-04/schema#"
+    await pipe.prepare_execution(call, validators=validators)
+    assert build.call_count == 2
+    schema["properties"]["text"]["type"] = "integer"
+    denied = await pipe.prepare_execution(call, validators=validators)
+    assert denied.result.outcome.error_code == "SCHEMA_INVALID"
+    assert build.call_count == 3
+    schema["properties"]["text"]["type"] = "string"
+    schema["extension"] = object()
+    await pipe.prepare_execution(call, validators=validators)
+    assert build.call_count == 5 and not CALLS

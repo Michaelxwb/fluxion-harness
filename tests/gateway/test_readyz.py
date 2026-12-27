@@ -243,9 +243,7 @@ def _install_gateway_env(
     artifact_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("ARTIFACT_ROOT", str(artifact_root))
     monkeypatch.setenv("CONSOLE_PLATFORM_URL", console_url)
-    # Redis 指向不可达端口：本文件的用例不投递/不消费 Stream；入站消费任务按退避重试，
-    # 绝不碰共享 dev Redis 的真实事件。
-    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    # 测试夹具提供隔离 Redis，持久外发依赖其就绪。
     monkeypatch.setenv("GATEWAY_WEBHOOK_CHANNELS", "")
 
 
@@ -320,6 +318,7 @@ async def test_b107_liveness_only_and_missing_console_is_not_ready(
         console_url=f"http://127.0.0.1:{_free_port()}",  # 不可达的 Console
         artifact_root=tmp_path / "artifacts",
     )
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
     baseline = _gateway_tasks()
     async with running_gateway() as client:
         healthz = await client.get("/healthz")
@@ -329,7 +328,7 @@ async def test_b107_liveness_only_and_missing_console_is_not_ready(
         readyz = await client.get("/readyz")
         data = readyz.json()["data"]
         assert readyz.status_code == 503
-        assert data["failed"] == ["console"]  # 只有整体必需条件缺失才 503
+        assert set(data["failed"]) == {"console", "dedupe"}
         assert data["adapters"] == {"WEBCHAT": True}  # 请求面适配器已初始化
         assert data["bots_revision"] is None
     assert await _wait_gateway_tasks_drained(baseline) == set()

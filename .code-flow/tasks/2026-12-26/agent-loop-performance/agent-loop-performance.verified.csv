@@ -1,0 +1,49 @@
+task_id,title,status,tests,dirty,tests_changed,verified_head,verification
+TASK-001,按目标配置核验生产副本、进程与采样覆盖,done,1,True,False,c51b7bd40b79,- 2026-12-26T15:18:27.702Z PASS commands=1/1 executed=1 deduped=0 elapsed=101616ms tests=dd1c7c315d78 head=c51b7bd40b79 dirty=1
+TASK-002,校准现有连接池取还与事件组等待计时,done,1,True,False,c51b7bd40b79,- 2026-12-26T15:20:44.381Z PASS commands=1/1 executed=1 deduped=0 elapsed=10317ms tests=1d9ae17a039e head=c51b7bd40b79 dirty=1
+TASK-003,从独立监控库采集业务库同窗增量,done,1,True,False,c51b7bd40b79,- 2026-12-26T15:23:04.263Z PASS commands=1/1 executed=1 deduped=0 elapsed=72757ms tests=0b5082b4aefa head=c51b7bd40b79 dirty=1
+TASK-004,按逻辑输入记录超时、实际到达与排空,done,1,True,False,c51b7bd40b79,- 2026-12-26T15:28:40.391Z PASS commands=1/1 executed=1 deduped=0 elapsed=64691ms tests=34d9c46ee09d head=c51b7bd40b79 dirty=1
+TASK-005,校准判定、分阶段剖析 CPU 并冻结原业务基线,done,1,True,False,c51b7bd40b79,- 2026-12-26T15:58:37.572Z PASS commands=1/1 executed=1 deduped=0 elapsed=136907ms tests=408ae64fe61d head=c51b7bd40b79 dirty=1
+TASK-006,为工具声明分配执行内唯一身份并保持协议配对,done,1,True,False,c51b7bd40b79,- 2026-12-26T16:02:35.932Z PASS commands=1/1 executed=1 deduped=0 elapsed=27652ms tests=b1e08f8596d9 head=c51b7bd40b79 dirty=1
+TASK-007,在两宿主确认整组提交后才允许派发,done,1,True,True,c51b7bd40b79,- 2026-12-26T16:18:09.597Z PASS commands=1/1 executed=1 deduped=0 elapsed=62604ms tests=f12282b176fd head=c51b7bd40b79 dirty=1 tests-changed
+TASK-008,按真实派发折叠审批与写入事实，保护跨 Run 证据,done,1,True,True,c51b7bd40b79,- 2026-12-26T17:22:47.224Z PASS commands=1/1 executed=1 deduped=0 elapsed=52513ms tests=eb63df48694f head=c51b7bd40b79 dirty=1 tests-changed
+TASK-009,统一 Skill、Workspace 和 MCP 的实际资源门禁,done,1,True,True,c51b7bd40b79,- 2026-12-26T17:37:58.523Z PASS commands=1/1 executed=1 deduped=0 elapsed=54995ms tests=93c6bffc8d9c head=c51b7bd40b79 dirty=1 tests-changed
+TASK-010,按原发送键、交付目标与产物核实附件重入,done,1,True,True,c51b7bd40b79,- 2026-12-26T17:19:49.561Z PASS commands=1/1 executed=1 deduped=0 elapsed=60374ms tests=07a8ba40aa08 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-011,让 Worker 按真实进展监督领取、心跳与停机,done,1,True,True,0ee8ad20a0f7,- 2026-12-26T17:09:38.601Z PASS commands=1/1 executed=1 deduped=0 elapsed=31780ms tests=85a800fd7197 head=0ee8ad20a0f7 dirty=1 tests-changed
+TASK-012,补齐 JOIN 取消回传并按原终态事件修复缺件,done,1,True,True,0ee8ad20a0f7,- 2026-12-26T17:15:18.064Z PASS commands=1/1 executed=1 deduped=0 elapsed=35219ms tests=6c8652c5ce26 head=0ee8ad20a0f7 dirty=1 tests-changed
+TASK-013,按到期队首并发回传并隔离迟到确认,done,1,True,True,b9f3b17c00c6,- 2026-12-26T17:29:18.904Z PASS commands=1/1 executed=1 deduped=0 elapsed=33794ms tests=72f0f4862c26 head=b9f3b17c00c6 dirty=1 tests-changed
+TASK-014,领取时跳过被锁计划，推进前复核原执行权,done,1,True,True,b9f3b17c00c6,- 2026-12-26T17:38:22.487Z PASS commands=1/1 executed=1 deduped=0 elapsed=89885ms tests=d05b6d2a4b14 head=b9f3b17c00c6 dirty=1 tests-changed
+TASK-015,按最近到期时间唤醒调度并在 Fire 锁后授租,done,1,True,True,c51b7bd40b79,- 2026-12-26T18:07:52.341Z PASS commands=1/1 executed=1 deduped=0 elapsed=222449ms tests=1ad60f0d8222 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-016,补齐混合游标与空洞处理，回归连续窗口淘汰,done,1,True,False,3293d4fb9ad7,- 2026-12-26T18:25:27.861Z PASS commands=1/1 executed=1 deduped=0 elapsed=41998ms tests=a78a6eb823d8 head=3293d4fb9ad7 dirty=1
+TASK-017,按原对象和 epoch 回收 Runtime 槽并协调直领,done,1,True,True,3293d4fb9ad7,- 2026-12-26T18:26:37.226Z PASS commands=1/1 executed=1 deduped=0 elapsed=107773ms tests=84547fb82a60 head=3293d4fb9ad7 dirty=1 tests-changed
+TASK-018,按页选择可锁会话并轮转被锁队头,done,1,True,True,c51b7bd40b79,- 2026-12-26T18:43:32.633Z PASS commands=1/1 executed=1 deduped=0 elapsed=102413ms tests=8ec8c405ccca head=c51b7bd40b79 dirty=1 tests-changed
+TASK-019,用一次事实联查校验首次子任务回执,done,1,True,True,c51b7bd40b79,- 2026-12-26T18:46:53.825Z PASS commands=1/1 executed=1 deduped=0 elapsed=24359ms tests=e425f869f198 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-020,先核对存量绑定，再消除结果列表逐项查询,done,1,True,False,464b07891939,- 2026-12-26T19:00:38.308Z PASS commands=1/1 executed=1 deduped=0 elapsed=21700ms tests=2a36fe0b79eb head=464b07891939 dirty=1
+TASK-021,合并取消水位并串行化子任务创建与取消,done,1,True,True,464b07891939,- 2026-12-26T19:07:14.442Z PASS commands=1/1 executed=1 deduped=0 elapsed=55393ms tests=05077f67e9f5 head=464b07891939 dirty=1 tests-changed
+TASK-022,跨页恢复第 101 项并消除无进展补扫写入,done,1,True,True,c51b7bd40b79,- 2026-12-26T19:18:26.551Z PASS commands=1/1 executed=1 deduped=0 elapsed=31335ms tests=b9e95995dc35 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-023,提供只读模型尝试核实接口和可信容量拒因,done,1,True,False,c51b7bd40b79,- 2026-12-26T19:24:22.637Z PASS commands=1/1 executed=1 deduped=0 elapsed=25616ms tests=65294fe1cfb1 head=c51b7bd40b79 dirty=1
+TASK-024,关联模型逻辑调用和实际尝试，阻止接管后重发,done,1,True,True,c51b7bd40b79,- 2026-12-26T19:57:53.843Z PASS commands=1/1 executed=1 deduped=0 elapsed=141177ms tests=a52b6ab682b5 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-025,按完整输入预占并绕过已证实受限的资源,done,1,True,True,c51b7bd40b79,- 2026-12-26T20:20:26.873Z PASS commands=1/1 executed=1 deduped=0 elapsed=85851ms tests=5693ba403397 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-026,验证 Runtime 受理与收尾的写入上限,done,1,True,False,60339b149a30,- 2026-12-26T20:37:24.734Z PASS commands=1/1 executed=1 deduped=0 elapsed=29318ms tests=36c5afb1fd27 head=60339b149a30 dirty=1
+TASK-027,验证历史按页估算与空事件读取上限,done,1,True,False,60339b149a30,- 2026-12-26T20:40:50.837Z PASS commands=1/1 executed=1 deduped=0 elapsed=19925ms tests=fa1701cb432a head=60339b149a30 dirty=1
+TASK-028,复用 Worker 受锁行并原子写回合末事件与检查点,done,1,True,False,60339b149a30,- 2026-12-26T20:38:17.247Z PASS commands=1/1 executed=1 deduped=0 elapsed=52302ms tests=11993e600696 head=60339b149a30 dirty=1
+TASK-029,验证多工具 Schema 成本，仅保留实测有效的复用,done,1,True,True,60339b149a30,- 2026-12-26T20:33:27.035Z PASS commands=1/1 executed=1 deduped=0 elapsed=21269ms tests=032d26c29382 head=60339b149a30 dirty=1 tests-changed
+TASK-030,固定原入口核验执行收益与故障恢复，冻结候选 B,done,1,True,True,c51b7bd40b79,- 2026-12-26T22:15:35.144Z PASS commands=1/1 executed=1 deduped=0 elapsed=104018ms tests=c649298f660a head=c51b7bd40b79 dirty=1 tests-changed
+TASK-031,按受理事实判定重试，按流和条目隔离死信与确认,done,1,True,True,a01f122d561c,- 2026-12-26T23:02:45.983Z PASS commands=1/1 executed=1 deduped=0 elapsed=61871ms tests=360f5e3acef8 head=a01f122d561c dirty=1 tests-changed
+TASK-032,让停止命令只作用于原目标并保障双副本受理顺序,done,1,True,False,0fda5fb19b67,- 2026-12-26T23:51:00.140Z PASS commands=1/1 executed=1 deduped=0 elapsed=100087ms tests=6245da169134 head=0fda5fb19b67 dirty=1
+TASK-033,统一 Gateway 与 Connector 的有序交付身份和重放校验,done,1,True,True,1b681f5f1097,- 2026-12-26T22:31:48.409Z PASS commands=1/1 executed=1 deduped=0 elapsed=81654ms tests=eb5bf19e3eef head=1b681f5f1097 dirty=1 tests-changed
+TASK-034,按真实发送边界区分附件未发送与送达未知,done,1,True,False,a01f122d561c,- 2026-12-26T23:05:23.780Z PASS commands=1/1 executed=1 deduped=0 elapsed=14830ms tests=a9329ab2057b head=a01f122d561c dirty=1
+TASK-035,用原始附件顺序校验分项回执并保护已送达审计,done,1,True,True,0fda5fb19b67,- 2026-12-26T23:37:02.701Z PASS commands=1/1 executed=1 deduped=0 elapsed=30025ms tests=e5ea0a8e2a34 head=0fda5fb19b67 dirty=1 tests-changed
+TASK-036,修正通知跨页补读、未读基准和失效恢复,done,1,True,False,1b681f5f1097,- 2026-12-26T22:46:20.136Z PASS commands=1/1 executed=1 deduped=0 elapsed=78449ms tests=9bb56027a30e head=1b681f5f1097 dirty=1
+TASK-037,让 WebChat 在订阅后校准通知并只标读可见会话,done,1,True,False,a01f122d561c,- 2026-12-26T23:16:48.609Z PASS commands=1/1 executed=1 deduped=0 elapsed=14985ms tests=a496083ae5b1 head=a01f122d561c dirty=1
+TASK-038,在上传发布前确认写入与关闭，安全处理登记未知,done,1,True,False,a01f122d561c,- 2026-12-26T23:16:17.995Z PASS commands=1/1 executed=1 deduped=0 elapsed=31647ms tests=2ffdd765f6a2 head=a01f122d561c dirty=1
+TASK-039,取消可丢进度的无用回执等待并保留窗口确认,done,1,True,True,d81167219988,- 2026-12-26T23:59:19.419Z PASS commands=1/1 executed=1 deduped=0 elapsed=22750ms tests=8ab3b7139be3 head=d81167219988 dirty=1 tests-changed
+TASK-040,按可信助手集合分页读取可见计划与精确总数,done,1,True,True,d81167219988,- 2026-12-27T00:12:50.220Z PASS commands=1/1 executed=1 deduped=0 elapsed=38496ms tests=d0173356f955 head=d81167219988 dirty=1 tests-changed
+TASK-041,按可信范围分页待处理、统计徽标并核实回答权限,done,1,True,True,21944380e88f,- 2026-12-27T00:37:58.889Z PASS commands=1/1 executed=1 deduped=0 elapsed=42717ms tests=4aaa1e27c053 head=21944380e88f dirty=1 tests-changed
+TASK-042,合并触发历史核属并消除选中执行重复刷新,done,1,True,True,4664226f6542,- 2026-12-27T00:59:28.091Z PASS commands=1/1 executed=1 deduped=0 elapsed=42026ms tests=efd94eedc20f head=4664226f6542 dirty=1 tests-changed
+TASK-043,将任务产物授权与版本校验收口到一次解析,done,1,True,True,c51b7bd40b79,- 2026-12-27T01:04:36.648Z PASS commands=1/1 executed=1 deduped=0 elapsed=24057ms tests=bf7a91f6bd5d head=c51b7bd40b79 dirty=1 tests-changed
+TASK-044,统一会话选择并在详情与历史读取中完成授权裁决,done,1,True,True,c51b7bd40b79,- 2026-12-27T01:16:20.778Z PASS commands=1/1 executed=1 deduped=0 elapsed=57353ms tests=e6bf722f46b1 head=c51b7bd40b79 dirty=1 tests-changed
+TASK-045,让流式与受理请求遵守分池预算并校准归因,done,1,True,False,c51b7bd40b79,- 2026-12-27T01:21:47.504Z PASS commands=1/1 executed=1 deduped=0 elapsed=68948ms tests=8d7da6f44467 head=c51b7bd40b79 dirty=1
+TASK-046,在一致快照下读取机器人配置，跳过版本未变的后续页,done,1,True,True,21944380e88f,- 2026-12-27T00:19:53.485Z PASS commands=1/1 executed=1 deduped=0 elapsed=22335ms tests=5bfe36ceac52 head=21944380e88f dirty=1 tests-changed
+TASK-047,按声明渠道管理入站消费与 Webhook 连接生命周期,done,1,True,True,4664226f6542,- 2026-12-27T00:50:20.025Z PASS commands=1/1 executed=1 deduped=0 elapsed=24572ms tests=d92192172257 head=4664226f6542 dirty=1 tests-changed
+TASK-048,对照三组构建并核验完整链路与发布条件,done,2,True,True,c51b7bd40b79,- 2026-12-27T02:56:00.856Z PASS commands=2/2 executed=2 deduped=0 elapsed=154458ms tests=590dafa294ee head=c51b7bd40b79 dirty=1 tests-changed

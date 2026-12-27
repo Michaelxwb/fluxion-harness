@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,6 +12,7 @@ from muad_agent_runtime.infrastructure.model_control_lua import SCRIPTS
 from muad_agent_runtime.infrastructure.model_control_store import (
     Candidate,
     ModelControlRedisStore,
+    ModelControlRejected,
     ReserveSpec,
 )
 from muad_contracts.model_control import (
@@ -114,6 +116,12 @@ async def test_cluster_reserve_renew_settle_uses_same_slot_explicit_keys(cluster
     attempt = uuid.uuid4()
     spec = _spec(attempt)
     grant = await store.reserve(tenant, spec)
+    full = replace(spec.candidates[0], key_max_inflight=1)
+    limit = replace(full, quota_group_id=uuid.uuid4(), group_max_inflight=1, group_tpm=1)
+    for candidate, reason in ((full, "KEY_BUSY"), (limit, "REQUEST_TOO_LARGE")):
+        with pytest.raises(ModelControlRejected) as exc:
+            await store.reserve(tenant, replace(_spec(uuid.uuid4()), candidates=(candidate,)))
+        assert exc.value.reason == reason
     keys = (
         meta_key(tenant),
         lease_key(tenant, attempt),

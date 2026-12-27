@@ -191,7 +191,7 @@ _BOT_ACCOUNT = sa.table(
 
 
 def channel_types_condition(
-    tenant_id: str, entry_id: uuid.UUID, channel_types: tuple[str, ...] | None
+    tenant_id: str, entry_id: uuid.UUID | None, channel_types: tuple[str, ...] | None
 ) -> ColumnElement[bool] | None:
     """来源通道 allowlist：只允许 allowlist 内的来源；同一入口在来源行缺失时兼容放行。
 
@@ -201,15 +201,18 @@ def channel_types_condition(
     """
     if not channel_types:
         return None
-    source_has_account = (
+    account = (
         sa.select(_BOT_ACCOUNT.c.id)
         .where(
             _BOT_ACCOUNT.c.id == Conversation.channel_account_id,
             _BOT_ACCOUNT.c.tenant_id == tenant_id,
         )
         .correlate(Conversation)
-        .exists()
     )
+    if entry_id is None:
+        # 会话本身的来源无需跨入口探测。沿用同入口的缺行语义，有来源行则必须属于 Web。
+        blocked = sa.or_(_BOT_ACCOUNT.c.channel.is_(None), _BOT_ACCOUNT.c.channel.not_in(channel_types))
+        return sa.and_(Conversation.channel_account_id.is_not(None), ~account.where(blocked).exists())
     web_source = Conversation.channel_account_id.in_(
         sa.select(_BOT_ACCOUNT.c.id).where(
             _BOT_ACCOUNT.c.tenant_id == tenant_id,
@@ -217,7 +220,7 @@ def channel_types_condition(
         )
     )
     return sa.or_(
-        sa.and_(Conversation.channel_account_id == entry_id, ~source_has_account),
+        sa.and_(Conversation.channel_account_id == entry_id, ~account.exists()),
         web_source,
     )
 

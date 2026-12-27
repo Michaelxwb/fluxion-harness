@@ -8,7 +8,7 @@
 
 import { IconCopy } from '@douyinfe/semi-icons';
 import { Banner, Button, Empty, Skeleton, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { DateTimeText } from '../../../components/common/DateTimeText';
@@ -303,6 +303,25 @@ function executionAsFire(execution: ExecutionState): FireItem | null {
   };
 }
 
+function ExecutionFeedback(props: { execution: ExecutionState; onRetry(): void }) {
+  const { t } = useTranslation();
+  if (props.execution.phase === 'LOADING') {
+    return <Skeleton placeholder={<Skeleton.Paragraph rows={4} />} loading />;
+  }
+  if (props.execution.phase !== 'ERROR') return null;
+  return (
+    <div className="chat-task-center-error" data-testid="chat-task-execution-load-error">
+      <Banner type="danger" closeIcon={null} description={t('chat.taskCenter.execution.loadFailed')} />
+      <Button size="small" data-testid="chat-task-execution-retry" onClick={props.onRetry}>
+        {t('chat.taskCenter.list.retry')}
+      </Button>
+      <span className="chat-task-center-error-code">
+        {t('chat.taskCenter.error.codeSuffix', { code: props.execution.errorCode })}
+      </span>
+    </div>
+  );
+}
+
 function RunDetail(props: {
   fire: FireItem | null;
   execution: ExecutionState;
@@ -312,11 +331,12 @@ function RunDetail(props: {
 }) {
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const fire = props.fire ?? executionAsFire(props.execution);
-  if (fire === null) {
-    return <Empty description={t('chat.taskCenter.detail.selectRun')} />;
-  }
   const execution = props.execution;
+  const feedback = <ExecutionFeedback execution={execution} onRetry={props.onRetry} />;
+  const fire = props.fire ?? executionAsFire(execution);
+  if (fire === null) {
+    return execution.executionId ? feedback : <Empty description={t('chat.taskCenter.detail.selectRun')} />;
+  }
   const waiting = execution.detail;
   const result = waiting === null ? '' : resultText(waiting.result);
   const copyResult = async () => {
@@ -340,24 +360,7 @@ function RunDetail(props: {
         <RunStatusTag fire={fire} />
       </header>
 
-      {execution.phase === 'LOADING' ? (
-        <Skeleton placeholder={<Skeleton.Paragraph rows={4} />} loading />
-      ) : null}
-      {execution.phase === 'ERROR' ? (
-        <div className="chat-task-center-error" data-testid="chat-task-execution-load-error">
-          <Banner
-            type="danger"
-            closeIcon={null}
-            description={t('chat.taskCenter.execution.loadFailed')}
-          />
-          <Button size="small" data-testid="chat-task-execution-retry" onClick={props.onRetry}>
-            {t('chat.taskCenter.list.retry')}
-          </Button>
-          <span className="chat-task-center-error-code">
-            {t('chat.taskCenter.error.codeSuffix', { code: execution.errorCode })}
-          </span>
-        </div>
-      ) : null}
+      {feedback}
       {execution.phase === 'READY' && waiting !== null ? (
         <>
           <div
@@ -822,37 +825,11 @@ export function ScheduleDetailPanel(props: ScheduleDetailPanelProps) {
   const [techOpen, setTechOpen] = useState(false);
   const notFound = isNotFoundCode(state.errorCode) && state.detail === null;
   const firstLoad = state.phase === 'LOADING' && state.detail === null;
-  const selectedFire =
-    state.fires.items.find((fire) => fire.fire_id === selectedFireId) ?? null;
-
-  useEffect(() => {
-    const items = state.fires.items;
-    if (items.length === 0) {
-      if (selectedFireId !== null) setSelectedFireId(null);
-      return;
-    }
-    if (selectedFireId !== null && items.some((fire) => fire.fire_id === selectedFireId)) {
-      return;
-    }
-    const byExecution =
-      state.execution.executionId === null
-        ? undefined
-        : items.find((fire) => fire.execution_id === state.execution.executionId);
-    const next =
-      byExecution ?? items.find((fire) => fire.execution_id !== null) ?? items[0];
-    setSelectedFireId(next.fire_id);
-    if (next.execution_id !== null && state.execution.executionId !== next.execution_id) {
-      props.onOpenExecution(next.execution_id);
-    } else if (next.execution_id === null && state.execution.executionId !== null) {
-      props.onCloseExecution();
-    }
-  }, [
-    state.fires.items,
-    state.execution.executionId,
-    selectedFireId,
-    props.onOpenExecution,
-    props.onCloseExecution
-  ]);
+  const { items } = state.fires;
+  const selectedFire = state.execution.executionId === null
+    ? items.find((fire) => fire.fire_id === selectedFireId && fire.execution_id === null) ??
+      items.find((fire) => fire.execution_id === null)
+    : items.find((fire) => fire.execution_id === state.execution.executionId);
 
   return (
     <section
@@ -971,7 +948,7 @@ export function ScheduleDetailPanel(props: ScheduleDetailPanelProps) {
           <div className="chat-task-detail-split">
             <FireHistory
               fires={state.fires}
-              selectedFireId={selectedFireId}
+              selectedFireId={selectedFire?.fire_id ?? null}
               onSelect={(fire) => {
                 setSelectedFireId(fire.fire_id);
                 if (fire.execution_id === null) {
@@ -988,7 +965,7 @@ export function ScheduleDetailPanel(props: ScheduleDetailPanelProps) {
                 <Skeleton placeholder={<Skeleton.Paragraph rows={6} />} loading />
               ) : (
                 <RunDetail
-                  fire={selectedFire}
+                  fire={selectedFire ?? null}
                   execution={state.execution}
                   downloads={props.downloads}
                   onDownloadArtifact={props.onDownloadArtifact}

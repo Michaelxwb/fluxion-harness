@@ -74,6 +74,7 @@ from tests.agent_runtime.memory_confirmation_support import (
 from tests.agent_runtime.memory_confirmation_support import (
     service as confirmation_service,
 )
+from tests.stop_command import stop_request
 
 pytestmark = pytest.mark.integration
 
@@ -364,8 +365,11 @@ async def _post(
     url: str, path: str, tenant_id: str, payload: dict[str, Any], **extra: Any
 ) -> httpx.Response:
     async with httpx.AsyncClient(timeout=30.0) as client:
+        headers = {**_headers(tenant_id), **extra}
+        if path == "/v1/runs/cancel-active":
+            return await client.post(f"{url}{path}", **stop_request(headers, payload))
         return await client.post(
-            f"{url}{path}", headers={**_headers(tenant_id), **extra}, json=payload
+            f"{url}{path}", headers=headers, json=payload
         )
 
 
@@ -547,8 +551,7 @@ async def test_b256_cancelled_waiting_run_closes_the_confirmation(
                 headers=_headers(run.tenant_id),
                 params={
                     "user_id": str(run.user_id),
-                    "agent_id": str(run.agent_id),
-                    "entry_id": str(ENTRY_A),
+                    "agent_ids": str(run.agent_id),
                 },
             )
         assert detail.status_code == 200, detail.text

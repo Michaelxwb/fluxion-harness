@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall, ToolRegistry
+from muad_agent_runtime.application.attachments.reference import attachment_ref
 from muad_agent_runtime.application.attachments.tools import AttachmentToolSet
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
@@ -219,8 +220,12 @@ async def test_task_output_already_delivered_is_not_sent_again(
         channel="WECOM", bot_id="bot-1", external_user_id="ext-1"
     )
     async with get_session_factory()() as session:
+        artifact = await session.get(Artifact, artifact_id)
+        assert artifact is not None
         session.add(
             MessageDelivery(
+                platform_user_id=tenant.platform_user_id,
+                agent_id=tenant.agent_id,
                 tenant_id=tenant.tenant_id,
                 owner_type="TASK",
                 owner_id=execution_id,
@@ -230,7 +235,7 @@ async def test_task_output_already_delivered_is_not_sent_again(
                 route_json=route.model_dump(mode="json"),
                 payload_json={
                     "text": "done",
-                    "attachments": [{"artifact_id": str(artifact_id)}],
+                    "attachments": [attachment_ref(artifact).model_dump(mode="json")],
                 },
                 status="DELIVERED",
                 attempt_count=1,

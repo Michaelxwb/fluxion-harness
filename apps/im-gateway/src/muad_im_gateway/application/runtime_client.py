@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
@@ -10,7 +10,7 @@ import httpx
 from muad_api import AppError
 from muad_api.context import current_request_id
 from muad_api.error_codes import ErrorCode
-from muad_api.security import INTERNAL_SERVICE_HEADER
+from muad_api.security import INTERNAL_SERVICE_HEADER, agent_scope_query
 from muad_common import SharedSettings
 from muad_contracts import (
     CancelSource,
@@ -18,6 +18,7 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_contracts.im import StopCommand
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
     ADMISSION_EXECUTION_STATUS_HEADER,
@@ -74,7 +75,6 @@ CANCEL_ACTIVE_PATH = "/v1/runs/cancel-active"
 #: 受信聊天路由端口（TASK-025）：入站文本先判「是不是 Human 回答」，NONE 才继续建 Run。
 #: 受信 API-18 协调端口（TASK-067）：Run 终态交付按稳定 delivery_key 的 reserve/ack。
 REQUEST_TIMEOUT_SEC = 10.0
-STREAM_TIMEOUT_SEC = 300.0
 CALLER_SERVICE = "muad-im-gateway"
 
 
@@ -119,6 +119,29 @@ def _transport_failure(exc: httpx.HTTPError, pool: GatewayPool) -> AppError:
     return AppError(ErrorCode.COMMON_INTERNAL_ERROR)
 
 
+class AdmissionUnknown(AppError):
+    """POST 可能已生效，只能核对原提交。"""
+
+    def __init__(self) -> None:
+        super().__init__(ErrorCode.COMMON_INTERNAL_ERROR)
+
+
+async def _stream_admission(response: httpx.Response) -> RunAdmission:
+    if response.status_code >= 400:
+        payload = await decode_error_payload(response)
+        code = error_code_from_payload(payload)
+        if response.status_code >= 500 or code == str(ErrorCode.COMMON_INTERNAL_ERROR):
+            raise AdmissionUnknown
+        raise AppError(
+            code, data=error_data_from_payload(payload),
+            rendered_message=rendered_message_from_payload(payload),
+        )
+    admission = _admission_from_headers(response.headers)
+    if response.status_code != 200 or admission is None:
+        raise AdmissionUnknown
+    return admission
+
+
 class RuntimeClientPort(Protocol):
     def create_run(
         self,
@@ -127,6 +150,8 @@ class RuntimeClientPort(Protocol):
         tenant_id: str,
         trace_id: str = "",
         idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
     ) -> AsyncIterator[SseEvent]:
         """提交 Run 并订阅它的 SSE。
 
@@ -165,6 +190,7 @@ class RuntimeClientPort(Protocol):
         tenant_id: str = "",
         trace_id: str = "",
         source: CancelSource,
+        command: StopCommand,
     ) -> dict[str, Any]: ...
 
 
@@ -195,29 +221,8 @@ def build_headers(
     return headers
 
 
-def _read_scope(
-    user_id: UUID,
-    agent_id: UUID,
-    entry_id: UUID,
-    *,
-    entry_agnostic: bool = False,
-    channel_types: Sequence[str] | None = None,
-) -> dict[str, str]:
-    """入口显式读取的核属维度（与 TASK-050 内部端点的查询参数同形）。
-
-    `entry_agnostic=True` 时按 user + Agent 核属/聚合（跨入口共享会话），入口只作来源；
-    `channel_types` 是来源通道 allowlist（逗号分隔），Web 面只共享 WEBCHAT/MSSWWEB。
-    """
-    params = {
-        "user_id": str(user_id),
-        "agent_id": str(agent_id),
-        "entry_id": str(entry_id),
-    }
-    if entry_agnostic:
-        params["entry_agnostic"] = "true"
-    if channel_types:
-        params["channel_types"] = ",".join(channel_types)
-    return params
+def _read_scope(user_id: UUID, agent_ids: tuple[UUID, ...]) -> dict[str, str]:
+    return {"user_id": str(user_id), **agent_scope_query(agent_ids, allow_empty=True)}
 
 
 def _admission_from_headers(headers: httpx.Headers) -> RunAdmission | None:
@@ -226,6 +231,8 @@ def _admission_from_headers(headers: httpx.Headers) -> RunAdmission | None:
     raw_conversation = headers.get(ADMISSION_CONVERSATION_ID_HEADER)
     raw_status = headers.get(ADMISSION_RUN_STATUS_HEADER)
     raw_execution = headers.get(ADMISSION_EXECUTION_STATUS_HEADER)
+    if headers.get(ADMISSION_RESUMED_HEADER) not in {"0", "1"}:
+        return None
     if not (raw_run_id and raw_conversation and raw_status and raw_execution):
         return None
     try:
@@ -283,36 +290,34 @@ class RuntimeClient:
         tenant_id: str,
         trace_id: str = "",
         idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
     ) -> AsyncIterator[SseEvent]:
-        # 稳定幂等键：默认使用原 channel message id（可重试提交不重复建 Run）；
-        # 调用方显式传键时以它为准（`RuntimeClientPort.create_run`）。
         headers = build_headers(
-            tenant_id,
-            trace_id,
-            idempotency_key=idempotency_key or request.message.id,
+            tenant_id, trace_id, idempotency_key=idempotency_key or request.message.id,
             service_token=self._service_token,
         )
         headers["Accept"] = "text/event-stream"
+        if replay_only:
+            headers["Prefer"] = "replay-only"
+        admitted = False
         try:
             async with self._stream_client.stream(
-                "POST",
-                self._url(RUNS_PATH),
-                json=request.model_dump(mode="json"),
-                headers=headers,
-                timeout=httpx.Timeout(STREAM_TIMEOUT_SEC, connect=REQUEST_TIMEOUT_SEC),
+                "POST", self._url(RUNS_PATH),
+                json=request.model_dump(mode="json"), headers=headers,
             ) as response:
-                if response.status_code >= 400:
-                    payload = await decode_error_payload(response)
-                    raise AppError(
-                        error_code_from_payload(payload),
-                        data=error_data_from_payload(payload),
-                        rendered_message=rendered_message_from_payload(payload),
-                    )
-                # 分片文本（非行原子）：解析器自行切行，跨 chunk 的帧不丢
+                decision = await _stream_admission(response)
+                admitted = True
+                if on_admitted is not None:
+                    await on_admitted(str(decision.run_id))
                 async for event in iter_sse_events(response.aiter_text()):
                     yield event
         except httpx.HTTPError as exc:
-            raise _transport_failure(exc, "egress") from exc
+            unsent = isinstance(exc, (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError))
+            if not admitted and not unsent:
+                logger.warning("gateway_admission_unknown error=%s", type(exc).__name__)
+                raise AdmissionUnknown from exc
+            raise _transport_failure(exc, "stream") from exc
 
     async def open_events(
         self,
@@ -322,33 +327,17 @@ class RuntimeClient:
         after_seq: int = 0,
         trace_id: str = "",
     ) -> AsyncIterator[SseEvent]:
-        """按已确认 seq 重连既有 Run 的持久事件流；不创建 Run、不重复执行。"""
-        headers = build_headers(tenant_id, trace_id, service_token=self._service_token)
-        headers["Accept"] = "text/event-stream"
-        try:
-            async with self._stream_client.stream(
-                "GET",
-                self._url(RUN_EVENTS_PATH.format(run_id=run_id)),
-                params={"after_seq": str(max(0, after_seq))},
-                headers=headers,
-                timeout=httpx.Timeout(STREAM_TIMEOUT_SEC, connect=REQUEST_TIMEOUT_SEC),
-            ) as response:
-                if response.status_code >= 400:
-                    payload = await decode_error_payload(response)
-                    raise AppError(
-                        error_code_from_payload(payload),
-                        data=error_data_from_payload(payload),
-                        rendered_message=rendered_message_from_payload(payload),
-                    )
-                async for event in iter_sse_events(response.aiter_text()):
-                    yield event
-        except httpx.HTTPError as exc:
-            raise _transport_failure(exc, "egress") from exc
+        """按已确认 seq 重连既有 Run，与公开订阅共用连接和游标校验。"""
+        async with self.open_event_stream(
+            run_id, tenant_id=tenant_id, after_seq=after_seq, trace_id=trace_id
+        ) as events:
+            async for event in events:
+                yield event
 
     @asynccontextmanager
     async def open_event_stream(
         self,
-        run_id: UUID,
+        run_id: UUID | str,
         *,
         tenant_id: str,
         after_seq: int = 0,
@@ -368,10 +357,8 @@ class RuntimeClient:
                 self._url(RUN_EVENTS_PATH.format(run_id=run_id)),
                 params={"after_seq": str(max(0, after_seq))},
                 headers=headers,
-                timeout=httpx.Timeout(STREAM_TIMEOUT_SEC, connect=REQUEST_TIMEOUT_SEC),
             ) as response:
                 if response.status_code >= 400:
-                    raw = await response.aread()
                     payload = await decode_error_payload(response)
                     code = error_code_from_payload(payload)
                     logger.warning(
@@ -380,7 +367,6 @@ class RuntimeClient:
                             "status": response.status_code,
                             "content_type": response.headers.get("content-type", ""),
                             "code": code,
-                            "body": raw[:200].decode("utf-8", "replace"),
                         },
                     )
                     raise AppError(
@@ -390,7 +376,7 @@ class RuntimeClient:
                     )
                 yield iter_sse_events(response.aiter_text())
         except httpx.HTTPError as exc:
-            raise _transport_failure(exc, "egress") from exc
+            raise _transport_failure(exc, "stream") from exc
 
     async def create_conversation(
         self,
@@ -434,7 +420,6 @@ class RuntimeClient:
                 self._url(RUNS_PATH),
                 json=request.model_dump(mode="json"),
                 headers=headers,
-                timeout=httpx.Timeout(STREAM_TIMEOUT_SEC, connect=REQUEST_TIMEOUT_SEC),
             ) as response:
                 if response.status_code >= 400:
                     error_payload = await decode_error_payload(response)
@@ -514,22 +499,13 @@ class RuntimeClient:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
-        entry_id: UUID,
-        entry_agnostic: bool = False,
-        channel_types: Sequence[str] | None = None,
+        agent_ids: tuple[UUID, ...],
     ) -> dict[str, Any]:
-        """API-15 会话详情（入口显式核属后的公开投影；跨入口时按 user + Agent）。"""
+        """API-15 会话详情（由 Runtime 在可见来源范围内核属）。"""
         return await self._get_internal_json(
             INTERNAL_CONVERSATION_PATH.format(conversation_id=conversation_id),
             tenant_id,
-            _read_scope(
-                user_id,
-                agent_id,
-                entry_id,
-                entry_agnostic=entry_agnostic,
-                channel_types=channel_types,
-            ),
+            _read_scope(user_id, agent_ids),
         )
 
     async def list_messages(
@@ -538,23 +514,14 @@ class RuntimeClient:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
-        entry_id: UUID,
+        agent_ids: tuple[UUID, ...],
         page: int,
         page_size: int | None,
         through_seq: int | None,
-        entry_agnostic: bool = False,
-        channel_types: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """API-09 固定水位分页（首屏冻结、后页沿用；游标语义由 Owner 裁决，跨入口按 user + Agent）。"""
         params = {
-            **_read_scope(
-                user_id,
-                agent_id,
-                entry_id,
-                entry_agnostic=entry_agnostic,
-                channel_types=channel_types,
-            ),
+            **_read_scope(user_id, agent_ids),
             "page": str(page),
         }
         if page_size is not None:
@@ -568,7 +535,7 @@ class RuntimeClient:
     async def resolve_conversation_scope(
         self, conversation_id: UUID, *, tenant_id: str, user_id: UUID
     ) -> dict[str, Any]:
-        """公共路径的归属解析（API-09/15）：只带受信主体，入口/Agent 由 Owner 从行导出。"""
+        """标记已读等独立操作的归属解析：只带受信主体，入口/Agent 由 Owner 从行导出。"""
         return await self._get_internal_json(
             INTERNAL_SCOPE_PATH.format(conversation_id=conversation_id),
             tenant_id,
@@ -630,7 +597,7 @@ class RuntimeClient:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
+        agent_ids: tuple[UUID, ...],
         version: str,
         checksum: str,
     ) -> dict[str, Any]:
@@ -643,7 +610,7 @@ class RuntimeClient:
         return await self._get_internal_json(
             TASK_ARTIFACT_VERSION_PATH.format(artifact_id=artifact_id, version=version),
             tenant_id,
-            {"user_id": str(user_id), "agent_id": str(agent_id), "checksum": checksum},
+            {"user_id": str(user_id), **agent_scope_query(agent_ids), "checksum": checksum},
         )
 
     async def list_notifications(
@@ -805,13 +772,17 @@ class RuntimeClient:
         tenant_id: str = "",
         trace_id: str = "",
         source: CancelSource,
+        command: StopCommand,
     ) -> dict[str, Any]:
         payload = {
             "agent_id": str(agent_id),
             "platform_user_id": str(platform_user_id),
             "source": source.model_dump(mode="json"),
+            "command": command.model_dump(mode="json"),
         }
-        return await self._post_json(CANCEL_ACTIVE_PATH, payload, tenant_id, trace_id)
+        return await self._post_json(
+            CANCEL_ACTIVE_PATH, payload, tenant_id, trace_id, idempotency_key=command.key(tenant_id)
+        )
 
     async def _post_json(
         self,
@@ -829,6 +800,8 @@ class RuntimeClient:
             response = await self._client.post(self._url(path), json=payload, headers=headers)
         except httpx.HTTPError as exc:
             raise _transport_failure(exc, "egress") from exc
+        if path == CANCEL_ACTIVE_PATH and response.status_code == 204:
+            raise AdmissionUnknown
         body = decode_json(response)
         if response.status_code >= 400:
             raise AppError(

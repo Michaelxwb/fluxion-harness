@@ -356,7 +356,8 @@ class _FailingNotifier:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def notify(self) -> None:
+    async def notify(self, purpose: str) -> None:
+        assert purpose == "1"
         self.calls += 1
         raise RuntimeError("redis unavailable")
 

@@ -971,15 +971,14 @@ async def test_worker_terminal_lock_wait_does_not_commit_after_lease_or_deadline
                     completion.cancel()
 
         stored = await fetch_task(tenant, task.id)
-        assert stored.status == "RUNNING", "锁等待跨过期/期限后不得写 COMPLETED"
-        assert stored.lease_owner == "worker-a"
         events = await fetch_events(tenant, task.id)
-        terminal = [
-            event.event_type
-            for event in events
-            if event.event_type in {"COMPLETED", "FAILED", "CANCELLED"}
-        ]
-        assert terminal == []
+        assert stored.result_json is None
+        if rejected_by == "lease":
+            assert stored.status == "RUNNING" and stored.lease_owner == "worker-a"
+            assert events == []
+        else:
+            assert stored.status == "FAILED" and stored.error_code == "TASK_DEADLINE_EXCEEDED"
+            assert [item.event_type for item in events] == ["DEADLINE_EXCEEDED"]
 
 
 @pytest.mark.parametrize("expired", ["lease", "deadline"])
@@ -1050,3 +1049,48 @@ async def test_expired_wait_is_not_requeued_or_misclassified(
     assert stored.status == ("CANCELLED" if cancelled else "FAILED")
     if not cancelled:
         assert stored.error_code == "TASK_DEADLINE_EXCEEDED"
+
+
+@pytest.mark.parametrize(
+    "loss", ["cancel_requested", "deadline_at", "lease_until", "lease_epoch", "lease_owner"],
+)
+async def test_original_execution_is_required_before_dispatch_and_reload(
+    tenant: TenantContext, loss: str,
+) -> None:
+    from muad_agent_worker.application.agentic.cancellation import CancellationProbe
+    from muad_agent_worker.application.execution_lease import ExecutionIdentity
+
+    started: list[uuid.UUID] = []
+
+    class Executor:
+        async def execute(self, task: TaskExecution) -> dict[str, object]:
+            started.append(task.id)
+            return {"status": "SUCCEEDED", "result": {"ok": True}}
+
+    await persist_task(tenant)
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, executor=Executor(), instance_id="owner")
+    task = await worker._claimer.claim_one("owner")
+    assert task is not None and await worker._reload_task(task) is not None
+    expired = await _now_pg(tenant) - timedelta(seconds=1)
+    values = {
+        "deadline_at": expired, "lease_until": expired, "lease_epoch": task.lease_epoch + 1,
+        "lease_owner": "replacement", "cancel_requested": True,
+    }
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(sa.update(TaskExecution).where(TaskExecution.id == task.id).values(
+            {loss: values[loss]}
+        ))
+    async with CancellationProbe(tenant.session_factory, identity=ExecutionIdentity.from_task(task)) as probe:
+        assert probe.is_cancelled()
+    assert await worker._reload_task(task) is None
+    assert not await worker._supervise_segment(task, now=None)
+    await worker._handle_success(task, {"stale": True}, now=None)
+    assert not started
+    stored = await fetch_task(tenant, task.id)
+    assert stored.result_json is None
+    assert stored.status == {"cancel_requested": "CANCELLED", "deadline_at": "FAILED"}.get(loss, "RUNNING")
+    if loss == "deadline_at":
+        assert stored.error_code == "TASK_DEADLINE_EXCEEDED"
+    if loss == "lease_epoch":
+        assert stored.lease_epoch == task.lease_epoch + 1
+    await worker.aclose()

@@ -101,6 +101,7 @@ from agent_runtime.model_control_support import (
     seed_model,
 )
 from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+from tests.async_tool_slots import occupy_slot
 
 pytestmark = pytest.mark.integration
 
@@ -576,7 +577,7 @@ async def test_review_waits_for_local_skill_before_model(
 
 async def _occupy_other_slots(supervisor: ExecutionSupervisor) -> None:
     for _ in range(supervisor.slot_limit - 1):
-        assert await supervisor.submit(uuid.uuid4(), asyncio.Event().wait)
+        assert await occupy_slot(supervisor, uuid.uuid4(), asyncio.Event().wait)
 
 
 def _hold_pressure_check(supervisor: ExecutionSupervisor, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:

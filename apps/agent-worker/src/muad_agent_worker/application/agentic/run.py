@@ -11,6 +11,7 @@ WorkerLoop 落等待状态。
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -42,6 +43,8 @@ from muad_agent_core.context.compactor import split_groups
 from muad_agent_core.context.plan import RunInput
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import ModelMessage, ModelRole, ModelUsage
+from muad_agent_core.model.attempt_recovery import AttemptEvent, ModelRecovery, recover_attempts
+from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_core.prompt import PromptSkill, resolve_zone
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore
 from muad_agent_core.skill import SkillArtifactResolver, SkillExecutor
@@ -58,11 +61,18 @@ from muad_agent_tools.shared.attachments import (
 )
 from muad_api import AppError
 from muad_common import SharedSettings
-from muad_contracts import OperationWatermark
+from muad_contracts import (
+    ModelAttemptFact,
+    ModelAttemptRef,
+    OperationWatermark,
+    TaskAttemptCheck,
+    TaskCapacityOwner,
+    TaskToolOperationView,
+)
 from muad_logging import get_logger
 from muad_platform_sdk.egress_audit_store import EgressAuditIdentity
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
-from sqlalchemy import select, text
+from sqlalchemy import literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.console_credentials import ConsoleCredentialClient
@@ -70,28 +80,31 @@ from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
 from ...infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
-from ...infrastructure.task_capacity_client import TaskCapacityClient
+from ...infrastructure.task_capacity_client import TaskCapacityClient, TaskCapacityError
 from ...infrastructure.task_operation_client import (
     TaskOperationClient,
     TaskOperationError,
-    operation_result_content,
 )
 from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ...metrics import CONTEXT_COMPACTION_METRIC, record_document_parse, record_outcome
+from ..execution_lease import ExecutionIdentity
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
 from ..skill_command_adjudication import raise_run_effective_risk
 from ..task_events import EntityType, TaskEventType
 from ..task_outputs import load_task_outputs
 from .artifacts import TaskArtifactRoundWriter
+from .async_dispatch import AsyncCallDispatcher, EnsureChild
 from .async_results import (
     DeclaredCall,
     OperationReader,
+    merge_watermark,
     read_operations,
-    watermark_of,
+    verify_bindings,
+    watermarks_from_payload,
 )
 from .cancellation import CancellationProbe
-from .checkpoints import ExecutionIdentity, TaskCheckpointStore, checkpoint_from_state
+from .checkpoints import TaskCheckpointStore, checkpoint_from_state
 from .compaction import SummaryGenerator, TaskContextCompactor, compaction_settings
 from .errors import AgenticError
 from .events import TaskEventSink
@@ -415,16 +428,12 @@ async def execute_agentic(
         provider_factory=deps.provider_factory,
     )
     suspension = AgenticSuspension(execution_id=frozen.execution_id)
+    summary_target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
     events = TaskEventSink(
-        deps.sessions,
-        tenant_id=frozen.tenant_id,
-        execution_id=frozen.execution_id,
-        model_id=target.model_name,
-        identity=identity,
+        deps.sessions, identity=identity, model=target, deadline_at=frozen.deadline_at,
+        summary=summary_target,
     )
-    checkpoints = TaskCheckpointStore(
-        deps.sessions, identity, before_persist=events.flush
-    )
+    checkpoints = TaskCheckpointStore(deps.sessions, identity, events=events)
     platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
     recorder = ResultRecorder()
     platform = (
@@ -536,7 +545,7 @@ async def execute_agentic(
             registry=agentic_tools.registry, policy=agentic_tools.policy
         ),
         tool_round_results=_round_writer(frozen, deps),
-        context_compactor=_compactor(frozen, deps, pool),
+        context_compactor=_compactor(frozen, deps, pool, summary_target),
         runtime_events=checkpoints,
         tool_suspension=suspension,
         answer_verifier=build_verifier(frozen.output_contract),
@@ -567,14 +576,7 @@ async def execute_agentic(
         params=dict(target.params),
         deadline_at=frozen.deadline_at,
     )
-    probe = CancellationProbe(
-        deps.sessions,
-        tenant_id=frozen.tenant_id,
-        execution_id=frozen.execution_id,
-        owner=identity.owner,
-        epoch=identity.epoch,
-        deadline_at=frozen.deadline_at,
-    )
+    probe = CancellationProbe(deps.sessions, identity=identity)
     async with probe:
         try:
             result = await _run_kernel(
@@ -750,12 +752,12 @@ def _worker_history_meta(
 
 
 def _compactor(
-    frozen: FrozenAgenticExecution, deps: AgenticDependencies, pool: CapacityModelPool
+    frozen: FrozenAgenticExecution, deps: AgenticDependencies, pool: CapacityModelPool,
+    summary_target: ModelTarget | None,
 ) -> TaskContextCompactor:
     settings = compaction_settings(frozen.snapshot.policy)
     summary: SummaryGenerator | None = None
     if settings.summary.enabled:
-        summary_target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
         if summary_target is not None:
             summary = SummaryGenerator(
                 _LazyProvider(pool, summary_target),
@@ -849,6 +851,31 @@ class FoldedHistory:
     tool_calls: int = 0
     failure_state: dict[str, Any] | None = None
     consumed_event_seq: int = 0
+    model_events: tuple[AttemptEvent, ...] = ()
+
+
+async def _check_attempts(
+    frozen: FrozenAgenticExecution, capacity: TaskCapacityClient | None,
+    events: tuple[AttemptEvent, ...], checkpoint: RunnerCheckpoint,
+) -> ModelRecovery:
+    async def verify(refs: tuple[ModelAttemptRef, ...]) -> dict[UUID, ModelAttemptFact]:
+        if capacity is None:
+            raise ModelOutcomeUnknown()
+        try:
+            return await capacity.verify(
+                tenant_id=frozen.tenant_id, actor_user_id=frozen.actor_user_id,
+                request=TaskAttemptCheck(
+                    owner=TaskCapacityOwner(task_execution_id=frozen.execution_id), attempts=refs,
+                ),
+            )
+        except TaskCapacityError as exc:
+            raise ModelOutcomeUnknown() from exc
+
+    result = await recover_attempts(events, verify, checkpoint=checkpoint.call_attempt_id)
+    if result.skip_summary:
+        logger.warning("task_summary_outcome_unknown", extra={"execution_id": str(frozen.execution_id)})
+        record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "summary"})
+    return result
 
 
 async def load_resume_state(
@@ -856,128 +883,102 @@ async def load_resume_state(
     frozen: FrozenAgenticExecution,
     *,
     operations: OperationReader | None,
-    ensure_child: Callable[[str, Any, str, Mapping[str, Any]], Any] | None = None,
+    capacity: TaskCapacityClient | None = None,
+    ensure_child: EnsureChild | None = None,
 ) -> ResumeState | None:
-    """按事件事实恢复同一执行；checkpoint 只是可选的水位，不是恢复入口。
-
-    先 fold 出每个 assistant 回合与其声明/ prepared / completed 事实，再按 `call_id` 对账：
-    没有 checkpoint 也要恢复；声明窗口补显式 `NOT_EXECUTED`，不重跑模型、不重放原始参数。
-    """
+    """从事件历史恢复。检查点提供预算和等待集合，补扫可能已在执行行推进各自水位。"""
     task = frozen.task
-    checkpoint = RunnerCheckpoint()
-    has_checkpoint = False
-    async with sessions() as session:
-        row = await session.scalar(
-            select(TaskExecutionCheckpoint)
-            .where(
-                TaskExecutionCheckpoint.execution_id == task.id,
-                TaskExecutionCheckpoint.tenant_id == task.tenant_id,
-            )
-            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
-            .limit(1)
-        )
-    if row is not None:
-        checkpoint = checkpoint_from_state(row.state_json)
-        has_checkpoint = True
     async_tools = _async_skill_tools(frozen)
-    folded = await _history_from_events(
-        sessions,
-        task,
-        async_tools=async_tools,
+    checkpoint, folded = await _history_from_events(
+        sessions, task, async_tools=async_tools,
         max_identical_failures=agent_policy(frozen).max_identical_failures,
     )
-    if has_checkpoint:
-        checkpoint = replace(
-            checkpoint,
-            turns=max(checkpoint.turns, folded.turns),
-            tool_calls=max(checkpoint.tool_calls, folded.tool_calls),
-            consumed_event_seq=max(checkpoint.consumed_event_seq, folded.consumed_event_seq),
-            # 事件 fold 从 seq 0 重放，是失败事实的唯一权威；checkpoint 只在没有任何事件时
-            # 才有意义。用"空状态字典"做兜底会让 checkpoint 的旧状态遮住后续失败。
-            failure_state=(
-                folded.failure_state
-                if folded.consumed_event_seq
-                else checkpoint.failure_state
-            ),
-        )
-    else:
-        checkpoint = RunnerCheckpoint(
-            turns=folded.turns,
-            tool_calls=folded.tool_calls,
-            consumed_event_seq=folded.consumed_event_seq,
-            failure_state=folded.failure_state,
-        )
-    messages = list(folded.messages)
-    pending = list(checkpoint.pending_tool_calls)
-    has_history = has_checkpoint or bool(folded.messages)
-    if operations is not None and (has_history or pending):
-        try:
-            views = await read_operations(
-                operations,
-                tenant_id=task.tenant_id,
-                actor_user_id=task.actor_user_id,
-                execution_id=task.id,
-            )
-        except TaskOperationError as exc:
-            # 读失败与"调用冲突"必须分开：读失败可以等下一次，冲突不能。
-            if not pending:
-                raise AgenticError(
-                    "TOOL_OPERATION_UNAVAILABLE", f"operation read failed: {exc.code}", retryable=True
-                ) from exc
-            logger.warning(
-                "agentic_resume_operation_read_failed",
-                extra={"execution_id": str(task.id), "code": exc.code},
-            )
-            return ResumeState(checkpoint=checkpoint, messages=tuple(messages), pending=tuple(pending))
-        if views:
-            has_history = True
-        by_call = {item.call_id: item for item in pending}
-        declared_by_id = {call.call_id: call for call in folded.declared}
-        for call_id, view in list(views.items()):
-            if view.result is None and view.task_id is None and ensure_child is not None:
-                recovery = await operations.get_recovery(
-                    tenant_id=task.tenant_id,
-                    actor_user_id=task.actor_user_id,
-                    execution_id=task.id,
-                    call_id=call_id,
-                )
-                declared_call = declared_by_id.get(call_id)
-                if (
-                    declared_call is None
-                    or declared_call.prepared_args_hash is None
-                    or declared_call.prepared_args_hash != recovery.input_hash
-                ):
-                    raise AgenticError(
-                        "TOOL_OPERATION_INPUT_MISMATCH",
-                        "operation arguments do not match the prepared call",
-                        retryable=False,
-                    )
-                await ensure_child(
-                    call_id,
-                    view.operation_id,
-                    recovery.tool_name or "",
-                    recovery.arguments,
-                )
-                view = await operations.get(
-                    tenant_id=task.tenant_id,
-                    actor_user_id=task.actor_user_id,
-                    operation_id=view.operation_id,
-                )
-                views[call_id] = view
-            if view.result is not None:
-                _replace_tool_message(messages, call_id, operation_result_content(view.result))
-                by_call.pop(call_id, None)
-            else:
-                by_call[call_id] = watermark_of(view)
-        pending = [by_call[call_id] for call_id in sorted(by_call)]
-    if not has_history and not pending:
+    if checkpoint is None and not folded.messages and not folded.model_events:
         return None
-    return ResumeState(
-        checkpoint=checkpoint,
-        messages=tuple(messages),
-        pending=tuple(pending),
-        active_skills=folded.active_skills,
+    checkpoint = checkpoint or RunnerCheckpoint()
+    recovery = await _check_attempts(frozen, capacity, folded.model_events, checkpoint)
+    checkpoint = replace(
+        checkpoint, model_retry=recovery.retry, skip_summary=recovery.skip_summary,
+        turns=max(checkpoint.turns, folded.turns),
+        tool_calls=max(checkpoint.tool_calls, folded.tool_calls),
+        consumed_event_seq=max(checkpoint.consumed_event_seq, folded.consumed_event_seq),
+        failure_state=folded.failure_state if folded.consumed_event_seq else checkpoint.failure_state,
+        used_call_ids=frozenset(call.call_id for call in folded.declared),
     )
+    pending = checkpoint.pending_tool_calls
+    messages = folded.messages
+    if operations is not None and (folded.declared or pending):
+        views = await _read_resume_operations(operations, task, pending)
+        if views is not None:
+            messages, pending = await _resolve_calls(
+                task, folded, pending, views, async_tools,
+                AsyncCallDispatcher(operations, ensure_child=ensure_child),
+            )
+    return ResumeState(
+        checkpoint=replace(checkpoint, pending_tool_calls=pending),
+        messages=messages, pending=pending, active_skills=folded.active_skills,
+    )
+
+
+async def _read_resume_operations(
+    operations: OperationReader, task: TaskExecution, pending: Sequence[OperationWatermark],
+) -> dict[str, TaskToolOperationView] | None:
+    try:
+        return await read_operations(
+            operations, tenant_id=task.tenant_id,
+            actor_user_id=task.actor_user_id, execution_id=task.id,
+        )
+    except TaskOperationError as exc:
+        if not pending:
+            raise AgenticError(
+                "TOOL_OPERATION_UNAVAILABLE", f"operation read failed: {exc.code}", retryable=True,
+            ) from exc
+        logger.warning(
+            "agentic_resume_operation_read_failed",
+            extra={"execution_id": str(task.id), "code": exc.code},
+        )
+        return None
+
+
+async def _resolve_calls(
+    task: TaskExecution, folded: FoldedHistory, pending: Sequence[OperationWatermark],
+    views: Mapping[str, TaskToolOperationView], async_tools: Collection[str],
+    dispatcher: AsyncCallDispatcher,
+) -> tuple[tuple[ModelMessage, ...], tuple[OperationWatermark, ...]]:
+    declared = {call.call_id: call for call in folded.declared}
+    if len(declared) != len(folded.declared):
+        duplicates = {key for key, n in Counter(c.call_id for c in folded.declared).items() if n > 1}
+        if duplicates.intersection(views):
+            raise AgenticError("TOOL_OPERATION_INPUT_MISMATCH", "ambiguous declaration", retryable=False)
+    verify_bindings(pending, views)
+    waiting = {mark.call_id: mark for mark in pending}
+    for mark in watermarks_from_payload(task.wait_payload_json):
+        previous = waiting.get(mark.call_id)
+        if previous is not None:
+            waiting[mark.call_id] = merge_watermark(previous, mark)
+    replacements: dict[str, str] = {}
+    for call_id, view in views.items():
+        call = declared.get(call_id)
+        if call is None:
+            continue
+        name = view.tool_name if call.tool_name == "execute" else call.tool_name
+        state = await dispatcher.ensure(
+            view, tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+            call_id=call_id, previous=waiting.get(call_id), prepared_hash=call.prepared_args_hash,
+            tool_name=name if name in async_tools else None,
+        )
+        if state.content is None:
+            waiting[call_id] = state.mark
+        else:
+            waiting.pop(call_id, None)
+            replacements[call_id] = state.content
+    # fold 已为每条声明保留唯一工具消息。仅在原位置替换，孤立回执不追加到历史中。
+    messages = tuple(
+        replace(message, content=replacements[message.tool_call_id])
+        if message.role is ModelRole.TOOL and message.tool_call_id in replacements else message
+        for message in folded.messages
+    )
+    return messages, tuple(waiting[key] for key in sorted(waiting))
 
 
 def _async_skill_tools(frozen: FrozenAgenticExecution) -> frozenset[str]:
@@ -1002,52 +1003,47 @@ async def _history_from_events(
     *,
     async_tools: Collection[str] = (),
     max_identical_failures: int,
-) -> FoldedHistory:
-    async with sessions() as session:
-        rows = list(
-            await session.scalars(
-                select(TaskEvent)
-                .where(
-                    TaskEvent.tenant_id == task.tenant_id,
-                    TaskEvent.entity_type == EntityType.EXECUTION.value,
-                    TaskEvent.entity_id == task.id,
-                    TaskEvent.event_type.in_(
-                        (TaskEventType.ASSISTANT_TURN.value, TaskEventType.TOOL_CALL.value)
-                    ),
-                    TaskEvent.is_deleted.is_(False),
-                )
-                .order_by(TaskEvent.seq)
-            )
+) -> tuple[RunnerCheckpoint | None, FoldedHistory]:
+    """用同一条语句读取回合事实与最新检查点，避免两次读取跨越提交。"""
+    events = select(TaskEvent.event_type, TaskEvent.payload_json, TaskEvent.seq).where(
+        TaskEvent.tenant_id == task.tenant_id,
+        TaskEvent.entity_type == EntityType.EXECUTION.value,
+        TaskEvent.entity_id == task.id,
+        TaskEvent.event_type.in_((
+            TaskEventType.ASSISTANT_TURN.value, TaskEventType.TOOL_CALL.value, TaskEventType.MODEL_CALL.value,
+        )),
+        TaskEvent.is_deleted.is_(False),
+    )
+    # 事件序号和类型均非空。检查点独占末行，避免每条事件重复携带整份检查点。
+    latest = (
+        select(literal(None), TaskExecutionCheckpoint.state_json, literal(None))
+        .where(
+            TaskExecutionCheckpoint.tenant_id == task.tenant_id,
+            TaskExecutionCheckpoint.execution_id == task.id,
         )
-    return _fold_events(
-        rows,
-        async_tools=async_tools,
-        consumed_event_seq=max((row.seq for row in rows), default=0),
-        max_identical_failures=max_identical_failures,
+        .order_by(TaskExecutionCheckpoint.checkpoint_no.desc()).limit(1)
+    )
+    async with sessions() as session:
+        rows = list((await session.execute(events.union_all(latest).order_by("seq"))).tuples())
+    checkpoint = checkpoint_from_state(rows.pop()[1]) if rows and rows[-1][0] is None else None
+    return checkpoint, _fold_events(
+        rows, async_tools=async_tools, max_identical_failures=max_identical_failures,
     )
 
 
 def _fold_events(
-    rows: Sequence[TaskEvent],
+    rows: Sequence[tuple[str, Mapping[str, object], int]],
     *,
     async_tools: Collection[str] = (),
-    consumed_event_seq: int = 0,
     max_identical_failures: int = 2,
 ) -> FoldedHistory:
     """事件 → 合法历史：保留**所有** assistant 声明，每个声明都有显式结果。"""
-    events = [
-        {"event_type": row.event_type, "payload": row.payload_json or {}}
-        for row in rows
-    ]
-    fold = fold_events(events)
+    fold = fold_events([{"event_type": kind, "payload": payload or {}} for kind, payload, _ in rows])
     messages = history_messages(fold, async_tools=async_tools)
     declared = tuple(
         DeclaredCall(
             call.declaration.call_id,
             call.declaration.tool_name,
-            dict(call.declaration.arguments),
-            completed=call.completed is not None,
-            prepared=call.prepared is not None,
             prepared_args_hash=call.prepared.args_hash if call.prepared is not None else None,
         )
         for call in fold.calls
@@ -1056,31 +1052,18 @@ def _fold_events(
     return FoldedHistory(
         messages,
         declared,
+        model_events=tuple(
+            (kind, payload or {}) for kind, payload, _ in rows
+            if kind in (TaskEventType.MODEL_CALL.value, TaskEventType.ASSISTANT_TURN.value)
+        ),
         active_skills=folded_active_skills(fold),
         turns=len(fold.turns),
-        tool_calls=sum(1 for call in fold.calls if call.prepared or call.completed),
+        tool_calls=fold.attempts,
         failure_state=(
             None if failure_state == FailureState() else failure_state.as_payload()
         ),
-        consumed_event_seq=consumed_event_seq,
+        consumed_event_seq=rows[-1][2] if rows else 0,
     )
-
-
-def _completed_content(payload: Mapping[str, Any]) -> str:
-    artifact_id = payload.get("artifact_id")
-    if isinstance(artifact_id, str) and artifact_id:
-        return json.dumps({"artifact": {"artifact_id": artifact_id}}, ensure_ascii=False)
-    result = payload.get("result")
-    return result if isinstance(result, str) else ""
-
-
-def _replace_tool_message(messages: list[ModelMessage], call_id: str, content: str) -> None:
-    """把某个 `call_id` 的 tool 消息换成真实结果（缺则补一条）；重复恢复是幂等的。"""
-    for index, message in enumerate(messages):
-        if message.role is ModelRole.TOOL and message.tool_call_id == call_id:
-            messages[index] = ModelMessage(role=ModelRole.TOOL, content=content, tool_call_id=call_id)
-            return
-    messages.append(ModelMessage(role=ModelRole.TOOL, content=content, tool_call_id=call_id))
 
 
 __all__ = [

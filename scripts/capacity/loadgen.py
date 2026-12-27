@@ -35,16 +35,20 @@ import json
 import sys
 import uuid
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from scripts import check_agent_capacity_deployment as preflight  # noqa: E402
 from tests.acceptance.capacity.delivery_harness import exchange_chat_session  # noqa: E402
 from tests.capacity.driver import (  # noqa: E402
     ChatCredential,
+    DriverError,
     LoadDriver,
     LoadReport,
     LoadScale,
@@ -216,6 +220,9 @@ def build_driver(config: Mapping[str, Any], profile: CapacityProfile) -> LoadDri
             ramp_sec=int(scale["ramp_sec"]),
             steady_sec=int(scale["steady_sec"]),
             turns_per_user=int(scale["turns_per_user"]),
+            arrivals_per_sec=scale.get("arrivals_per_sec"),
+            max_drift_ms=scale.get("max_drift_ms"),
+            drain_sec=scale.get("drain_sec", 0.0),
         ),
         metrics=metrics,
         unit_targets=normalize_unit_targets(config.get("unit_targets")),
@@ -242,6 +249,17 @@ def summarize_report(report: LoadReport) -> dict[str, Any]:
         "turns_per_user": report.effective_turns,
         "attempts": report.attempts(),
         "planned_attempts": report.planned_attempts,
+        "dispatched": sum(t.dispatched_at is not None for t in report.turns),
+        "submitted": sum(t.started_at is not None for t in report.turns),
+        "backpressure": sum(t.backpressure for t in report.turns),
+        "arrivals": [
+            {"user": t.user_index, "turn": t.turn_index, "planned": t.planned_at, "actual": t.dispatched_at,
+             "submitted": t.started_at, "failure": t.failure, "terminal": t.terminal_status,
+             "persisted": t.persisted_status, "drift_ms": (
+                 (t.dispatched_at - t.planned_at) * 1000
+                 if t.dispatched_at is not None and t.planned_at is not None else None
+             )} for t in report.turns
+        ],
         "wall_seconds": round(report.wall_seconds(), 2),
         "admission": _latency(report.admission_latency()),
         "first_delta": _latency(report.first_delta_latency()),
@@ -332,20 +350,58 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_checked(config: Mapping[str, Any], profile: CapacityProfile) -> tuple[LoadReport, str | None]:
+    namespace = config.get("live_namespace")
+    if not namespace:
+        if profile.resources and profile.resources.nginx_replicas:
+            raise LoadgenError("内网压测须声明 live_namespace")
+        return build_driver(config, profile).run(), None
+    manifest = config.get("helm_rendered")
+    render = preflight.run_preflight(
+        profile=profile, helm_rendered=Path(manifest) if manifest else None,
+        migration_versions=config.get("migration_versions", []),
+    )
+    if render.violations:
+        raise LoadgenError("，".join(v.message for v in render.violations))
+    before = preflight.live_snapshot(namespace, profile, render.units)
+    stop = Event()
+
+    def monitor() -> str:
+        while True:
+            last = stop.wait(5)
+            current = preflight.live_snapshot(namespace, profile, render.units)
+            digest = preflight.window_identity(before, current)
+            if last:
+                return digest
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        check = pool.submit(monitor)
+        try:
+            report = build_driver(config, profile).run()
+        finally:
+            stop.set()
+        return report, check.result()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         config = load_config(args.config)
         profile = load_profile(args.profile)
-        report = build_driver(config, profile).run()
-    except LoadgenError as exc:
+        report, identity = _run_checked(config, profile)
+    except (DriverError, LoadgenError, preflight.PreflightError) as exc:
         print(f"loadgen: {exc}", file=sys.stderr)
         return 2
     summary = summarize_report(report)
+    if identity:
+        summary["topology_digest"] = identity
     _print_summary(summary)
     failed = evaluate(report, profile)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    if summary["backpressure"] or report.pool_timeout_count:
+        print("驱动背压，保留全部输入，计量无效", file=sys.stderr)
+        return 4
     if args.require_slo and failed:
         print("SLO 未通过：" + "; ".join(failed), file=sys.stderr)
         return 3

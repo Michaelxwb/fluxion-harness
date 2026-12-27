@@ -89,6 +89,9 @@ DeliveryStatus = Literal["delivered", "deduplicated", "failed"]
 
 #: 目录：(指标名, 类型, label 名, help)。help 与使用处 `inc_counter/set_gauge` 的 `help` 一致。
 CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
+    ("gateway_http_pool_active", GAUGE, ("pool",), "Currently acquired outbound HTTP connections"),
+    ("gateway_http_pool_peak", GAUGE, ("pool",), "Peak acquired outbound connections since startup"),
+    ("gateway_http_pool_acquire_seconds", "histogram", ("pool", "status"), "Wait for HTTP pool assignment"),
     (MESSAGES_METRIC, COUNTER, ("type",), "Inbound IM messages by type"),
     (DEDUPE_HITS_METRIC, COUNTER, (), "Inbound dedupe hits"),
     (MESSAGE_FAILURES_METRIC, COUNTER, ("reason",), "IM message failures"),

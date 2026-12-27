@@ -2,10 +2,14 @@
 
 from .identity import (
     HUMAN_KEY_PREFIX,
+    delivery_evidence,
+    delivery_fingerprint,
+    delivery_kind,
     execution_final_key,
     execution_message_key,
     human_question_key,
     interaction_id_from_key,
+    is_delivery_fingerprint,
     run_artifact_key,
     run_message_key,
     run_terminal_key,
@@ -24,6 +28,10 @@ from .receipts import (
 
 __all__ = [
     "HUMAN_KEY_PREFIX",
+    "delivery_evidence",
+    "delivery_fingerprint",
+    "delivery_kind",
+    "is_delivery_fingerprint",
     "execution_final_key",
     "execution_message_key",
     "human_question_key",

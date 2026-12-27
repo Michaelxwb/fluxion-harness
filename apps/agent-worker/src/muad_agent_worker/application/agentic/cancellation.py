@@ -10,14 +10,13 @@ Kernel 的 `is_cancelled` 是**同步**回调（每个模型/工具回合都会�
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
-from uuid import UUID
 
 from muad_logging import get_logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.models.task import TaskExecution
+from ..execution_lease import ExecutionIdentity
 
 logger = get_logger("muad_agent_worker.application.agentic.cancellation")
 
@@ -31,19 +30,11 @@ class CancellationProbe:
         self,
         factory: async_sessionmaker[AsyncSession],
         *,
-        tenant_id: str,
-        execution_id: UUID,
-        owner: str,
-        epoch: int,
-        deadline_at: datetime,
+        identity: ExecutionIdentity,
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
     ) -> None:
         self._factory = factory
-        self._tenant_id = tenant_id
-        self._execution_id = execution_id
-        self._owner = owner
-        self._epoch = epoch
-        self._deadline_at = deadline_at
+        self._identity = identity
         self._poll_interval_sec = poll_interval_sec
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -85,37 +76,30 @@ class CancellationProbe:
                 return
 
     async def _should_stop(self) -> bool:
-        if datetime.now(UTC) >= self._deadline_at:
-            self._reason = "DEADLINE"
-            return True
+        moment = func.statement_timestamp()
         try:
             async with self._factory() as session:
-                row = (
-                    await session.execute(
-                        select(
-                            TaskExecution.cancel_requested,
-                            TaskExecution.status,
-                            TaskExecution.lease_owner,
-                            TaskExecution.lease_epoch,
-                        ).where(
-                            TaskExecution.id == self._execution_id,
-                            TaskExecution.tenant_id == self._tenant_id,
-                            TaskExecution.is_deleted.is_(False),
-                        )
+                row = (await session.execute(
+                    select(
+                        self._identity.active_at(moment),
+                        TaskExecution.deadline_at <= moment,
+                    ).where(
+                        TaskExecution.id == self._identity.execution_id,
+                        TaskExecution.tenant_id == self._identity.tenant_id,
+                        TaskExecution.is_deleted.is_(False),
                     )
-                ).one_or_none()
+                )).one_or_none()
         except Exception as exc:  # noqa: BLE001 —— 读不到就不停止本地执行，但要留痕
             logger.warning(
                 "agentic_cancel_probe_failed",
-                extra={"execution_id": str(self._execution_id), "error_type": type(exc).__name__},
+                extra={"execution_id": str(self._identity.execution_id), "error_type": type(exc).__name__},
             )
             return False
         if row is None:
             self._reason = "MISSING"
             return True
-        cancel_requested, status, owner, epoch = row
-        if cancel_requested or status != "RUNNING" or owner != self._owner or epoch != self._epoch:
-            self._reason = "CANCELLED"
+        if not row[0]:
+            self._reason = "DEADLINE" if row[1] else "CANCELLED"
             return True
         return False
 

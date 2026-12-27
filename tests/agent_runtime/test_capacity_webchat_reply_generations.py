@@ -48,9 +48,10 @@ import pytest
 import sqlalchemy as sa
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from muad_agent_core.agent import AgentRunner
 from muad_agent_core.model import (
+    ModelOutcomeUnknown,
     ModelProvider,
     ModelRequest,
     ModelResponse,
@@ -188,7 +189,7 @@ class OkRound:
 
 @dataclass(frozen=True, slots=True)
 class CutRound:
-    """已外发部分正文后**真实切断连接**：没有收尾信号，传输层断流（可重试失败）。"""
+    """已外发部分正文后**真实切断连接**：没有收尾信号，传输层断流，远端结论未知。"""
 
     chunks: tuple[str, ...]
 
@@ -202,24 +203,28 @@ class ToolCallRound:
     input_data: dict[str, Any]
 
 
+class LimitedRound:
+    """明确拒绝，没有任何内容。"""
+
+
 class ReplyProbe:
     """真实模型探针：按脚本决定每个回合的响应形态，并记录真实请求。"""
 
     def __init__(self) -> None:
-        self.script: list[OkRound | CutRound | ToolCallRound] = []
+        self.script: list[OkRound | CutRound | ToolCallRound | LimitedRound] = []
         self.calls: list[ProbeCall] = []
         #: 超过 `hold_after_calls` 个请求后先等闸门再响应（给测试读取中途事实的窗口）。
         self.hold_after_calls: int | None = None
         self.hold_gate = asyncio.Event()
 
-    def expect(self, *rounds: OkRound | CutRound | ToolCallRound) -> None:
+    def expect(self, *rounds: OkRound | CutRound | ToolCallRound | LimitedRound) -> None:
         self.script.extend(rounds)
 
     @property
     def authorization_keys(self) -> list[str]:
         return [call.authorization.removeprefix("Bearer ") for call in self.calls]
 
-    async def _next_round(self) -> OkRound | CutRound | ToolCallRound:
+    async def _next_round(self) -> OkRound | CutRound | ToolCallRound | LimitedRound:
         if self.hold_after_calls is not None and len(self.calls) > self.hold_after_calls:
             await self.hold_gate.wait()
         return self.script.pop(0) if self.script else OkRound(chunks=("probe-default",))
@@ -274,7 +279,7 @@ def _probe_app(probe: ReplyProbe) -> FastAPI:
     app = FastAPI()
 
     @app.post("/v1/chat/completions")
-    async def completions(request: Request) -> StreamingResponse:
+    async def completions(request: Request) -> Response:
         body = await request.json()
         probe.calls.append(
             ProbeCall(
@@ -284,9 +289,10 @@ def _probe_app(probe: ReplyProbe) -> FastAPI:
                 tools=list(body.get("tools") or []),
             )
         )
-        return StreamingResponse(
-            _round_frames(await probe._next_round()), media_type="text/event-stream"
-        )
+        entry = await probe._next_round()
+        if isinstance(entry, LimitedRound):
+            return Response(status_code=429, headers={"Retry-After": "0"})
+        return StreamingResponse(_round_frames(entry), media_type="text/event-stream")
 
     return app
 
@@ -642,72 +648,36 @@ async def _wait_until(
 
 
 # --------------------------------------------------------------------------------------
-# 场景 1：部分正文失败 → 重试显式分代（持久 snapshot 替换），不同 Key 不拼正文
-# --------------------------------------------------------------------------------------
+# 场景 1：明确拒绝才可重试，重试不产生虚假分代
 
 
-async def test_b262_partial_output_failure_retries_as_new_generation_with_snapshot(
-    reply_tenant: ReplyTenant,
-    credentials: ConsoleCredentialsClient,
-    supervisor: Any,
+async def test_confirmed_rate_limit_retries_with_distinct_audit_and_same_logical_id(
+    reply_tenant: ReplyTenant, credentials: ConsoleCredentialsClient, supervisor: Any,
 ) -> None:
-    """第一回合外发部分正文后断流 ⇒ 重试回合换 Key 并以持久 snapshot 开启新代。"""
     probe = ReplyProbe()
-    probe.expect(CutRound(chunks=(OLD_PARTIAL_TEXT,)), OkRound(chunks=(NEW_GENERATION_TEXT,)))
+    probe.expect(LimitedRound(), OkRound(chunks=(NEW_GENERATION_TEXT,)))
     async with _serve(_probe_app(probe)) as model_url:
         tenant = await _seed_members(reply_tenant, model_url)
         run_id, _events = await _start_run(
-            tenant,
-            model_base_url=model_url,
-            credentials=credentials,
-            supervisor=supervisor,
+            tenant, model_base_url=model_url, credentials=credentials, supervisor=supervisor,
             agent=AgentSettings(max_model_retries=2),
         )
-
     rows = await _canonical_rows(run_id)
-    deltas = _rows_of(rows, DELTA_STREAM_TYPE)
-    snapshots = _rows_of(rows, SNAPSHOT_STREAM_TYPE)
-    terminals = [row for row in rows if row.stream_type in TERMINAL_STREAM_TYPES]
-
-    # ① 旧代正文只落一份（已确认字节不重复、不重放），新代正文只落新代
-    assert _delta_text(rows, 0) == OLD_PARTIAL_TEXT, "已外发的部分正文必须唯一落库"
-    assert _delta_text(rows, 1) == NEW_GENERATION_TEXT
-    assert all(_payload(row).get("reply_generation") in (0, 1) for row in deltas), (
-        "每行增量都显式携带生成代号"
-    )
-    assert all(isinstance(_payload(row).get("delta"), str) for row in deltas)
-
-    # ② 新代以**持久 snapshot** 开启：整组替换语义，正文从此代重建
-    assert len(snapshots) == 1, "显式分代必须在持久层留下唯一一条替换边界"
-    snapshot = snapshots[0]
-    assert _payload(snapshot) == {"reply_generation": 1, "text": ""}, (
-        "替换边界属于新代：先以空正文整组替换旧代，再由 delta 继续构建"
-    )
-    first_new_delta = next(row for row in deltas if _payload(row).get("reply_generation") == 1)
-    last_old_delta = next(
-        row for row in reversed(deltas) if _payload(row).get("reply_generation") == 0
-    )
-    assert last_old_delta.seq < snapshot.seq < first_new_delta.seq, (
-        "顺序：旧代正文 → 新代替换边界 → 新代正文"
-    )
-
-    # ③ 终态排在全部正文之后；终态正文与新代一致
-    assert len(terminals) == 1 and terminals[0].stream_type == "run.completed"
-    assert _payload(terminals[0]).get("status") == "COMPLETED"
-    assert _payload(terminals[0]).get("final_text") == NEW_GENERATION_TEXT
-    assert terminals[0].seq > max(row.seq for row in [*deltas, *snapshots])
-    run = await _run_row(run_id)
-    assert run is not None and run.status == RunStatus.COMPLETED
-
-    # ④ 公开投影按代替换：可见正文只等于新代，旧代被 fence
     assert _visible_body(rows) == NEW_GENERATION_TEXT
-    assert OLD_PARTIAL_TEXT not in _visible_body(rows)
-    snapshot_event = project_public_stream_event(snapshot, {})
-    assert isinstance(snapshot_event, WebchatSnapshotEvent)
-    assert snapshot_event.data.reply_generation == 1 and snapshot_event.data.text == ""
-    assert snapshot_event.seq == snapshot.seq
-
-    # ⑤ 不同 Key/attempt：两次尝试各用一名成员（另一把 Key），型号与上下文一致
+    assert not _rows_of(rows, SNAPSHOT_STREAM_TYPE)
+    starts = [_payload(row) for row in rows if row.event_type == "MODEL_CALL_STARTED"]
+    ends = [_payload(row) for row in rows if row.event_type == "MODEL_CALL_COMPLETED"]
+    assert [item["attempt_no"] for item in starts] == [1, 2]
+    assert len({item["logical_call_id"] for item in starts + ends}) == 1
+    assert len({item["call_attempt_id"] for item in starts}) == 2
+    assert [item["outcome"] for item in ends] == ["RATE_LIMITED", "SUCCEEDED"]
+    reply = next(row for row in rows if row.event_type == "ASSISTANT_MESSAGE")
+    assert _payload(reply)["call_attempt_id"] == ends[-1]["call_attempt_id"]
+    assert all("call_attempt_id" not in str(project_public_stream_event(row, {})) for row in rows)
+    for start, end in zip(starts, ends, strict=True):
+        assert start["model_audit_id"] == start["call_attempt_id"] == end["call_attempt_id"]
+        assert end["settled"] is True
+    # 不同 Key/attempt：两次尝试各用一名成员（另一把 Key），型号与上下文一致
     assert len(probe.calls) == 2, "重试必须真的再发一次上游调用"
     sent_keys = probe.authorization_keys
     assert sent_keys[0] != sent_keys[1], "重试回合必须换到另一名成员（另一把 Key）"
@@ -718,13 +688,13 @@ async def test_b262_partial_output_failure_retries_as_new_generation_with_snapsh
     )
     assert probe.calls[0].tools == probe.calls[1].tools
 
-    # ⑥ 租约与逐 attempt 审计：两次尝试各自结算，失败尝试保留 UNKNOWN 占用
+    # 结算和审计都明确区分两次尝试
     leases = await _lease_rows(tenant.tenant_id, run_id)
-    assert [lease["state"] for lease in leases] == ["UNKNOWN", "SETTLED"]
+    assert [lease["state"] for lease in leases] == ["SETTLED", "SETTLED"]
     assert leases[0]["key_resource_id"] != leases[1]["key_resource_id"], "两次尝试用了不同的 Key 身份"
     audits = await _audit_rows(tenant.tenant_id, run_id)
     assert [(audit["attempt"], audit["status"], audit["retry_reason"]) for audit in audits] == [
-        (0, "RETRY", "UNAVAILABLE"),
+        (0, "RETRY", "RATE_LIMITED"),
         (1, "OK", None),
     ]
 
@@ -734,12 +704,14 @@ async def test_b262_partial_output_failure_retries_as_new_generation_with_snapsh
 # --------------------------------------------------------------------------------------
 
 
-async def test_b262_exhausted_retry_budget_terminates_without_new_generation(
+@pytest.mark.parametrize("retries", [0, 2])
+async def test_partial_output_does_not_authorize_a_new_generation(
+    retries: int,
     reply_tenant: ReplyTenant,
     credentials: ConsoleCredentialsClient,
     supervisor: Any,
 ) -> None:
-    """`agent.max_model_retries=0`：已产生正文后的可重试失败直接终止，不开启新代。"""
+    """断流后只保留已确认的正文，剩余预算不能授权重发。"""
     probe = ReplyProbe()
     probe.expect(CutRound(chunks=(OLD_PARTIAL_TEXT,)))
     async with _serve(_probe_app(probe)) as model_url:
@@ -749,7 +721,7 @@ async def test_b262_exhausted_retry_budget_terminates_without_new_generation(
             model_base_url=model_url,
             credentials=credentials,
             supervisor=supervisor,
-            agent=AgentSettings(max_model_retries=0),
+            agent=AgentSettings(max_model_retries=retries),
         )
 
     rows = await _canonical_rows(run_id)
@@ -761,11 +733,14 @@ async def test_b262_exhausted_retry_budget_terminates_without_new_generation(
     assert body.count(OLD_PARTIAL_TEXT) == 1, "终止前已确认正文保持唯一一份"
     assert all(_payload(row).get("reply_generation") == 0 for row in deltas)
     assert len(terminals) == 1 and terminals[0].stream_type == "run.failed"
-    assert _payload(terminals[0]).get("error_code") == "MODEL_UNAVAILABLE"
+    assert _payload(terminals[0]).get("error_code") == "MODEL_CALL_OUTCOME_UNKNOWN"
     assert terminals[0].seq > max(row.seq for row in deltas)
     run = await _run_row(run_id)
     assert run is not None and run.status == RunStatus.FAILED
-    assert len(probe.calls) == 1, "重试预算耗尽不得再发上游调用"
+    assert len(probe.calls) == 1
+    assert [row["state"] for row in await _lease_rows(tenant.tenant_id, run_id)] == ["UNKNOWN"]
+    audits = await _audit_rows(tenant.tenant_id, run_id)
+    assert [(a["status"], a["retry_reason"]) for a in audits] == [("ERROR", "UNAVAILABLE")]
     assert _visible_body(rows) == _payload(terminals[0])["final_text"] == body
 
 
@@ -778,7 +753,7 @@ def test_b262_ledger_opens_new_generation_only_after_partial_output_failure() ->
     """只在"已产生正文后失败"时递增；未产生正文的失败与正常回合都不分代。"""
     trace = ModelCallTrace(audit_enabled=False)
     assert trace.reply_generation == 0
-    first = trace.begin()
+    first = trace.begin(uuid.uuid4())
     assert (first.generation, first.supersedes) == (0, False)
     assert trace.accepts_output() is True, "回合内接受正文输出"
     trace.note_delta()
@@ -786,20 +761,20 @@ def test_b262_ledger_opens_new_generation_only_after_partial_output_failure() ->
     assert trace.accepts_output() is False, "回合结束后的迟到输出被 fence"
 
     trace.note_failure_after_output()
-    second = trace.begin()
+    second = trace.begin(uuid.uuid4())
     assert (second.generation, second.supersedes) == (1, True), "已产生正文后失败 ⇒ 显式分代"
     trace.close_round()
 
-    third = trace.begin()
+    third = trace.begin(uuid.uuid4())
     assert (third.generation, third.supersedes) == (1, False), "无正文失败的后续回合不再分代"
     trace.close_round()
     trace.note_failure_after_output()
-    fourth = trace.begin()
+    fourth = trace.begin(uuid.uuid4())
     assert (fourth.generation, fourth.supersedes) == (1, False), "未产生正文的失败不分代"
 
     audit_trace = ModelCallTrace()
-    assert "model_audit_id" in audit_trace.begin().event_fields
-    assert ModelCallTrace(audit_enabled=False).begin().event_fields == {}, (
+    assert "model_audit_id" in audit_trace.begin(uuid.uuid4()).event_fields
+    assert ModelCallTrace(audit_enabled=False).begin(uuid.uuid4()).event_fields == {}, (
         "无审计关联的调用点不得在事件里冒充审计身份"
     )
 
@@ -924,10 +899,10 @@ async def test_b262_late_output_after_round_close_is_fenced(
     assert "reply_delta_fenced" in caplog.text, "围栏必须可见（warning），不是静默吞掉"
 
 
-async def test_b262_abandoned_attempt_output_is_fenced_across_retry(
+async def test_b262_abandoned_attempt_output_is_fenced_without_resend(
     reply_tenant: ReplyTenant,
 ) -> None:
-    """被放弃尝试的迟到输出在新回合进行中到达时同样被 fence；新代以 snapshot 开启。"""
+    """断流不能证明远端停止。旧尝试回调仍须拒绝，不能新发模型。"""
     late_gate, late_done = asyncio.Event(), asyncio.Event()
     provider = _AbandoningProvider(
         late_text="旧尝试迟到输出。", late_gate=late_gate, late_done=late_done
@@ -946,24 +921,12 @@ async def test_b262_abandoned_attempt_output_is_fenced_across_retry(
         model="probe",
         model_trace=trace,
     )
-    events: list[ExecutorEvent] = []
-
-    async def drain() -> None:
-        events.extend(await _drive_executor(audited, trace=trace))
-
-    task = asyncio.create_task(drain())
-    await _wait_until(lambda: provider.attempts == 2, what="重试回合已开始")
-    late_gate.set()  # 迟到输出在新回合进行中到达（回合开着，只有尝试围栏能挡它）
+    with pytest.raises(ModelOutcomeUnknown):
+        await _drive_executor(audited, trace=trace)
+    late_gate.set()
     await asyncio.wait_for(late_done.wait(), timeout=5)
-    await asyncio.wait_for(task, timeout=WAIT_TIMEOUT_SEC)
-
-    deltas = [event for event in events if event.type == DELTA_STREAM_TYPE]
-    assert [event.data["delta"] for event in deltas] == ["第一尝试正文。", "第二尝试正文。"]
-    assert [event.data["reply_generation"] for event in deltas] == [0, 1]
-    snapshots = [event for event in events if event.type == SNAPSHOT_STREAM_TYPE]
-    assert [event.data for event in snapshots] == [{"reply_generation": 1, "text": ""}]
-    assert all("迟到" not in json.dumps(event.data, ensure_ascii=False) for event in events)
-    assert trace.reply_generation == 1
+    assert provider.attempts == 1 and not trace.accepts_output()
+    assert trace.reply_generation == 0
 
 
 # --------------------------------------------------------------------------------------
@@ -1010,7 +973,7 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     tool_round = ToolCallRound(call_id="call-1", skill_key=SKILL_KEY, input_data={"x": 1})
     probe.expect(
         tool_round,
-        CutRound(chunks=(OLD_PARTIAL_TEXT,)),
+        LimitedRound(),
         tool_round,  # 重试回合重发同一个工具调用（模型重复自己）
         OkRound(chunks=(NEW_GENERATION_TEXT,)),
     )
