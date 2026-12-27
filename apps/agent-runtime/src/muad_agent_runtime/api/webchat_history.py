@@ -28,7 +28,7 @@ from muad_api.security import parse_agent_scope, require_internal_service
 from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX
 from muad_common import process_settings
 from muad_contracts import BUILTIN_CHANNEL_NAMES, MAX_PAGE_SIZE, external_platform_channels
-from muad_contracts.platform_settings import WebchatSettings, parse_platform_settings
+from muad_contracts.platform_settings import PlatformSettingsClient, WebchatSettings, parse_platform_settings
 from muad_contracts.webchat import (
     WebchatMarkReadRequest,
     WebchatUpload,
@@ -47,7 +47,6 @@ from ..application.channel_uploads import (
 )
 from ..application.conversation_deletion import ConversationDeletionService
 from ..application.conversation_policy import ConversationPolicy
-from ..application.ports import PlatformSettingsClient
 from ..application.run_service import stream_scope_gate
 from ..application.webchat_artifacts import resolve_webchat_artifact
 from ..application.webchat_history import HistoryReader, HistoryScope, WebchatHistoryService
@@ -216,7 +215,7 @@ async def register_staged_upload_endpoint(
         checksum=body.checksum,
         filename=body.filename,
         size=body.size,
-        limits=upload_limits_from_settings(snapshot.settings),
+        limits=upload_limits_from_settings(parse_platform_settings(snapshot.settings).webchat),
     )
     await session.commit()
     return ok(request.app.state.message_catalog, _upload_view(row))

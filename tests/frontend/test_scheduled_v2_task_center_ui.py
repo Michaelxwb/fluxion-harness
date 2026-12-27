@@ -22,16 +22,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
-from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE, SRC, bundle, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 TASK_CENTER = MODULE / "task-center"
 STATE_TS = TASK_CENTER / "taskCenterState.ts"
@@ -46,9 +43,6 @@ DATETIME_TSX = SRC / "components/common/DateTimeText.tsx"
 PAGINATION_TSX = SRC / "components/common/PaginationFooter.tsx"
 STATUS_TAG_TSX = SRC / "components/common/StatusTag.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 SCHEDULE_A = "11111111-1111-4111-8111-111111111111"
 SCHEDULE_B = "22222222-2222-4222-8222-222222222222"
@@ -70,35 +64,8 @@ GOAL_SECRET = "INTERNAL-NORMALIZED-GOAL-MUST-NOT-RENDER"
 CHECKSUM = "sha256:" + "b" * 64
 LONG_RESULT_TEXT = "LONG-RESULT-" + "x" * 1600
 
-
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
-def _bundle(
-    tmp_path: Path, entry: Path, outfile: str, with_stub: bool
-) -> None:
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    if with_stub:
-        command.append(f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}")
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-
-
-SEMI_STUB = """export const Button = () => null;
+SEMI_STUB = """export const buttons = new Map();
+export const Button = props => { buttons.set(props['data-testid'], props.onClick); return null; };
 export const Banner = () => null;
 export const Empty = () => null;
 export const Skeleton = Object.assign(() => null, { Paragraph: () => null, Title: () => null });
@@ -143,6 +110,14 @@ LOGIC_ENTRY = """export {
   createScheduleDetailController,
   isNotFoundCode
 } from '__STATE__';
+export { createBackgroundTaskListController } from '__BACKGROUND__';
+export { WebchatTaskCenterPage } from '__PAGE__';
+export { createRoot } from 'react-dom/client';
+export { createElement } from 'react';
+export { flushSync } from 'react-dom';
+import '__I18N__';
+export { MemoryRouter, useNavigate } from 'react-router-dom';
+export { buttons } from '@douyinfe/semi-ui';
 export { api } from '__CLIENT__';
 export { setChatContextId } from '__AUTH_SCOPE__';
 export { createTaskCenterClient } from '__TASK_CENTER__';
@@ -449,6 +424,95 @@ const observations = {};
   list.dispose();
 }
 
+// 同一组分页动作经过两种真实客户端。逐次记录订阅快照，不能只看最后一帧。
+const listFactories = {
+  schedules: createScheduleListController, tasks: mod.createBackgroundTaskListController
+};
+const listFrame = (s) => [
+  s.phase, s.page, s.pageSize, s.filters.agentId, s.items.map(row => row.agent_id), s.total,
+  s.errorCode, s.badges?.pending_human, s.badgesErrorCode
+];
+for (const [kind, create] of Object.entries(listFactories)) {
+  const list = create({ port: client });
+  const trace = observations[kind] = {};
+  const frames = [];
+  const unsubscribe = list.subscribe(state => frames.push(listFrame(state)));
+  const read = async (name, action, error, badge = 2) => {
+    http.requests = [];
+    http.handler = ({ url, params: q }) => {
+      if (url.endsWith('/badges')) {
+        return badge === null ? fail(500, 'BADGE') : ok({ pending_human: badge, needs_attention: 0 });
+      }
+      if (error === 'COMMON_NOT_FOUND') {
+        const data = {...envelope(null), code: error, msg: 'Gone'};
+        return Promise.resolve({status: 200, config: {}, data});
+      }
+      if (error) return fail(error === 'FORBIDDEN' ? 403 : 500, error);
+      return ok(pageOf([{agent_id: q.agent_id}], {
+        page: Math.min(q.page, 3), page_size: Math.min(q.page_size, 30), total: 38
+      }));
+    };
+    await action();
+    trace[name] = { frames: frames.splice(0), calls: http.requests.map(r => r.params) };
+  };
+  await read('first', () => list.setFilter({ agentId: 'A' }));
+  await read('fail', () => list.setPage(2), 'OFFLINE');
+  await read('retry', () => list.setPage(2));
+  await read('skip', async () => { await list.setPage(2); await list.setPageSize(15); });
+  await read('refresh', () => list.refresh(), 'OFFLINE');
+  await read('sameSize', () => list.setPageSize(15), null, null);
+  await read('switch', () => list.setFilter({ agentId: 'B' }), 'OFFLINE', 7);
+  await read('reload', () => list.refresh());
+  await read('last', () => list.setPage(4));
+  await read('clamped', () => list.setPage(-2.5));
+  await read('size', () => list.setPageSize(50));
+  await read('hidden', () => list.refresh(), 'COMMON_NOT_FOUND');
+  await read('restore', () => list.refresh());
+  await read('denied', () => list.refresh(), 'FORBIDDEN');
+  if (kind === 'schedules') {
+    await read('other', () => list.setPage(2));
+    await read('mode', () => list.setFilter({status: 'ACTIVE', mode: 'REMINDER'}));
+  }
+  unsubscribe();
+  http.requests = [];
+  await list.load();
+  trace.afterUnsubscribe = { frames, calls: http.requests.map(r => r.params) };
+  list.dispose();
+}
+
+// A 未返回时切到 B、隐藏或退出，独立控制列表与徽标的结算顺序。
+observations.listRaces = {};
+for (const [kind, create] of Object.entries(listFactories)) {
+  for (const action of ['lateSuccess', 'lateFailure', 'hide', 'identity', 'dispose']) {
+    const late = deferred();
+    const arrivals = [];
+    async function read({ agent_id: id }, badge = false) {
+      arrivals.push(id);
+      if (id === 'A') await late.promise;
+      if ((id === 'A' && action === 'lateFailure') || (id === 'B' && action === 'lateSuccess')) {
+        return fail(500, 'OFFLINE');
+      }
+      return badge ? { pending_human: 3 } : pageOf([{ agent_id: id }]);
+    }
+    const list = create({ port: { listTasks: read, listSchedules: read, getBadges: q => read(q, true) } });
+    const stale = list.setFilter({ agentId: 'A' });
+    const started = arrivals.length;
+    if (action.startsWith('late')) await list.setFilter({ agentId: 'B' });
+    if (action === 'hide') list.invalidate();
+    if (action === 'identity') setChatContextId(null);
+    if (action === 'dispose') list.dispose();
+    const before = list.snapshot();
+    late.resolve();
+    await stale;
+    observations.listRaces[kind + action] = [
+      started, list.snapshot() === before, before.phase,
+      before.items[0]?.agent_id, before.badges?.pending_human
+    ];
+    list.dispose();
+    setChatContextId('88888888-8888-4888-8888-888888888888');
+  }
+}
+
 // 8) 详情：先读详情再读第一页 Fire；无可选执行时仅手动打开才读取 Execution。
 {
   http.requests = [];
@@ -537,6 +601,7 @@ const observations = {};
   };
   const detail = createScheduleDetailController({ port: client });
   await detail.open(SCHEDULE_A);
+  await detail.loadFires(0);
   await detail.loadFires(2);
   const state = detail.snapshot();
   observations.firePages = {
@@ -735,6 +800,121 @@ for (const step of ['detail', 'history']) {
   for (const action of ['choose', 'close', 'page', 'scope', 'dispose', 'identity', 'newer', 'hide']) {
     observations.staleRefresh[step + '-' + action] = await compete(step, action);
   }
+}
+
+// 同一执行重读时，只有访问权失效才应撤销在途下载。
+observations.executionDenied = {};
+for (const [status, code] of [[403, 'FORBIDDEN'], [404, 'COMMON_NOT_FOUND'], [500, 'OFFLINE']]) {
+  let resets = 0;
+  const detail = createScheduleDetailController({port: client, onExecutionChange() { resets++; }});
+  const read = url => scheduleResponse(url, [run(EXECUTION_1)]);
+  http.handler = ({url}) => read(url);
+  await detail.open(SCHEDULE_A);
+  resets = 0;
+  http.handler = ({url}) => url.includes('/executions/') ? fail(status, code) : read(url);
+  await detail.refresh();
+  observations.executionDenied[code] = [resets, detail.snapshot().execution.errorCode];
+  detail.dispose();
+}
+
+// 用 React 实际挂载和退订工作区，宿主节点仅提供提交所需接口。
+{
+  const {createRoot, flushSync, createElement: h, MemoryRouter, useNavigate, WebchatTaskCenterPage} = mod;
+  class Element {
+    ownerDocument = document;
+    nodeType = 1; tagName = 'DIV'; nodeName = 'DIV'; style = {setProperty() {}};
+    appendChild(child) { child.parentNode = this; }
+    removeChild(child) { child.parentNode = null; }
+    insertBefore(child) { this.appendChild(child); }
+    setAttribute() {} removeAttribute() {} addEventListener() {} removeEventListener() {}
+  }
+  window.HTMLIFrameElement = Element;
+  Object.assign(document, {
+    addEventListener() {}, createElement: () => new Element(), createElementNS: () => new Element(),
+    createTextNode: text => ({nodeType: 3, nodeValue: text})
+  });
+  const root = createRoot(new Element());
+  let navigate, offline = true;
+  function Page() {
+    navigate = useNavigate();
+    return h(WebchatTaskCenterPage, {onOpenConversation() {}});
+  }
+  const future = {v7_startTransition: false, v7_relativeSplatPath: false};
+  const mount = () => root.render(h(MemoryRouter, {initialEntries: ['/chat/tasks'], future}, h(Page)));
+  http.handler = ({url}) => url.endsWith('/badges') ? ok({pending_human: 0, needs_attention: 0}) :
+    offline ? fail(500, 'OFFLINE') : ok(pageOf([]));
+  observations.workspace = [];
+  async function step(click) {
+    http.requests = [];
+    mod.buttons.clear();
+    flushSync(click);
+    await new Promise(setImmediate);
+    observations.workspace.push(http.requests.map(r => r.url.split('/').pop()));
+  }
+  for (const id of ['chat-task-center', 'chat-background']) {
+    offline = true;
+    await step(id === 'chat-task-center' ? mount : () => navigate('/chat/tasks?view=background'));
+    offline = false;
+    await step(mod.buttons.get(id + '-retry'));
+    await step(mod.buttons.get(id + '-refresh'));
+  }
+  await step(() => navigate('/chat/tasks'));
+  await step(() => root.render(null));
+  await step(mount);
+
+  // 历史导航绕开面板返回按钮。让旧文件在新目标已挂载后才到达，同 ID 的新下载仍应独立成功。
+  const route = id => '/chat/tasks?view=background&taskId=' + id;
+  const download = 'chat-task-artifact-download';
+  const saved = [], revoked = [], created = [];
+  URL.createObjectURL = blob => { created.push(blob); return String(created.length); };
+  URL.revokeObjectURL = url => revoked.push(url);
+  Element.prototype.click = function () { saved.push([this.download, this.href]); };
+  async function act(action) {
+    flushSync(action);
+    await new Promise(setImmediate);
+  }
+  async function downloadThenLeave(action) {
+    const old = deferred(), current = deferred();
+    let denied = false, request = old;
+    http.handler = ({url}) => {
+      if (url.includes('/artifacts/')) return request.promise;
+      if (url.endsWith('/badges')) return ok({pending_human: 0, needs_attention: 0});
+      if (!url.includes('/executions/')) return ok(pageOf([]));
+      if (denied) return fail(403, 'FORBIDDEN');
+      return ok(executionOf({
+        execution_id: url.split('/').pop(), agent_id: AGENT_A, task_type: 'SKILL', skill_name: 'weekly',
+        status: 'COMPLETED', wait_kind: null, parent_id: null, item_key: null, partial_failure: false,
+        children: pageOf([]), artifact_total: 1, counts: {total: 0, succeeded: 0, failed: 0, cancelled: 0}
+      }));
+    };
+    await act(() => navigate('/chat/tasks'));
+    http.requests = [];
+    mod.buttons.clear();
+    await act(() => navigate(route(EXECUTION_1)));
+    const single = mod.buttons.get(download);
+    await act(() => { single(); single(); mod.buttons.get('chat-background-download-all')(); });
+    if (action === 'back') await act(() => navigate(-1));
+    if (action === 'group') await act(() => navigate('/chat/tasks?view=pending'));
+    if (action === 'denied') {
+      denied = true;
+      await act(mod.buttons.get('chat-background-detail-refresh'));
+    }
+    if (action === 'switch') {
+      request = current;
+      mod.buttons.clear();
+      await act(() => navigate(route(EXECUTION_2)));
+      await act(mod.buttons.get(download));
+      current.resolve({status: 200, data: new Blob(['new']), headers: {}, config: {}});
+    }
+    old.resolve({status: 200, data: new Blob(['old']), headers: {}, config: {}});
+    await new Promise(setImmediate);
+    return requestsTo('/artifacts/').length;
+  }
+  const calls = {};
+  for (const action of ['back', 'group', 'denied', 'switch']) calls[action] = await downloadThenLeave(action);
+  const bytes = await Promise.all(created.map(blob => blob.text()));
+  observations.downloadNavigation = {calls, saved, revoked, bytes};
+  await step(() => root.unmount());
 }
 
 console.log(JSON.stringify(observations));
@@ -1144,6 +1324,9 @@ SCENARIOS = (
     {"id": "list-empty-zh", "locale": "zh-CN", "state": {"items": []}},
     {"id": "list-single-page-zh", "locale": "zh-CN",
      "state": {"items": [LIST_ITEMS[0]], "page": 1, "pageSize": 20, "total": 1}},
+    {"id": "list-loading", "locale": "zh-CN", "state": {"items": [], "phase": "LOADING"}},
+    {"id": "list-refresh-en", "locale": "en-US",
+     "state": {"items": [LIST_ITEMS[0]], "phase": "READY", "errorCode": "NETWORK_ERROR"}},
     {"id": "list-error-zh", "locale": "zh-CN",
      "state": {"items": [], "phase": "ERROR", "errorCode": "NETWORK_ERROR"}},
     {"id": "list-notfound-zh", "locale": "zh-CN",
@@ -1224,23 +1407,24 @@ def _fill(source: str) -> str:
 
 @pytest.fixture(scope="module")
 def task_center_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("task-center-logic")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
     entry = tmp_path / "logic.entry.ts"
     entry.write_text(
         _fill(
             LOGIC_ENTRY.replace("__STATE__", str(STATE_TS))
+            .replace("__BACKGROUND__", str(TASK_CENTER / "backgroundState.ts"))
+            .replace("__PAGE__", str(PAGE_TSX))
+            .replace("__I18N__", str(SRC / "i18n"))
             .replace("__TASK_CENTER__", str(TASK_CENTER_TS))
             .replace("__CLIENT__", str(CLIENT_TS))
             .replace("__AUTH_SCOPE__", str(AUTH_SCOPE_TS))
         ),
         encoding="utf-8",
     )
-    _bundle(tmp_path, entry, "logic.mjs", with_stub=True)
+    bundle(tmp_path, entry, "logic.mjs", aliases=(f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",))
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS), encoding="utf-8")
     completed = subprocess.run(
         [str(NODE), str(tmp_path / "harness.mjs")],
@@ -1248,18 +1432,18 @@ def task_center_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
         text=True,
         cwd=tmp_path,
         env=dict(os.environ),
+        timeout=30,
     )
     assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
+    assert "Warning:" not in completed.stderr, completed.stderr
     return json.loads(completed.stdout)
 
 
 @pytest.fixture(scope="module")
 def task_center_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("task-center-render")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     entry = tmp_path / "render.entry.tsx"
     entry.write_text(
         _fill(
@@ -1271,19 +1455,12 @@ def task_center_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
         ),
         encoding="utf-8",
     )
-    _bundle(tmp_path, entry, "render.mjs", with_stub=False)
+    bundle(tmp_path, entry, "render.mjs")
     (tmp_path / "scenarios.json").write_text(
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
     (tmp_path / "harness.mjs").write_text(RENDER_HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def _tag(markup: str, testid: str) -> str:
@@ -1327,6 +1504,94 @@ def test_pagination_keeps_the_server_page_size(task_center_logic: dict[str, Any]
     state = page2["state"]
     assert [row["schedule_id"] for row in state["items"]] == [SCHEDULE_B]
     assert state["page"] == 2 and state["total"] == 3
+
+
+class ListRead(TypedDict):
+    frames: list[list[object]]
+    calls: list[dict[str, int | str]]
+
+
+@pytest.mark.parametrize("kind", ["schedules", "tasks"])
+def test_page_transitions_belong_to_one_query(
+    task_center_logic: dict[str, dict[str, ListRead]], kind: str,
+) -> None:
+    trace = task_center_logic[kind]
+    for name, page, size, agent in (
+        ("first", 1, 15, "A"), ("fail", 2, 15, "A"), ("retry", 2, 15, "A"),
+        ("refresh", 2, 15, "A"), ("sameSize", 2, 15, "A"), ("switch", 1, 15, "B"),
+        ("reload", 1, 15, "B"), ("last", 4, 15, "B"),
+        ("clamped", 1, 15, "B"), ("size", 1, 50, "B"),
+        ("denied", 1, 30, "B"),
+    ):
+        calls, frames = trace[name]["calls"], trace[name]["frames"]
+        expected = [{"page": page, "page_size": size, "agent_id": agent}]
+        if kind == "schedules":
+            expected.append({"agent_id": agent})
+        assert calls == expected, name
+        assert len(frames) == 1 + len(calls), name
+        if name not in {"refresh", "sameSize", "denied"}:
+            assert frames[0][:7] == ["LOADING", page, size, agent, [], 0, None], name
+            assert all(frame[4] == [] and frame[5] == 0 for frame in frames if frame[0] != "READY")
+        if name in {"fail", "switch", "denied"}:
+            code = "FORBIDDEN" if name == "denied" else "OFFLINE"
+            assert frames[-1][:7] == ["ERROR", page, size, agent, [], 0, code], name
+        else:
+            error = "OFFLINE" if name == "refresh" else None
+            assert frames[-1][:7] == ["READY", min(page, 3), min(size, 30), agent, [agent], 38, error]
+    assert trace["hidden"]["frames"][-1][:7] == ["ERROR", 1, 30, "B", [], 0, "COMMON_NOT_FOUND"]
+    assert trace["restore"]["frames"][-1][:7] == ["READY", 1, 30, "B", ["B"], 38, None]
+    assert trace["skip"] == {"frames": [], "calls": []}
+    assert trace["afterUnsubscribe"]["frames"] == []
+    if kind == "schedules":
+        assert trace["sameSize"]["frames"][-1][7:] == [2, "BADGE"]
+        assert trace["switch"]["frames"][0][7:] == [None, None]
+        assert trace["switch"]["frames"][-1][7:] == [7, None]
+        assert trace["mode"]["frames"][0] == ["LOADING", 1, 30, "B", [], 0, None, 2, None]
+        assert trace["mode"]["calls"] == [
+            {"agent_id": "B", "status": "ACTIVE", "mode": "REMINDER", "page": 1, "page_size": 30},
+            {"agent_id": "B"},
+        ]
+
+
+def test_superseded_list_and_badges_cannot_publish(
+    task_center_logic: dict[str, dict[str, list[object]]],
+) -> None:
+    races = task_center_logic["listRaces"]
+    for kind, calls, count in (("tasks", 1, None), ("schedules", 2, 3)):
+        assert races[kind + "lateSuccess"] == [calls, True, "ERROR", None, None]
+        assert races[kind + "lateFailure"] == [calls, True, "READY", "B", count]
+        for action in ("hide", "dispose", "identity"):
+            assert races[kind + action][:2] == [calls, True]
+
+
+def test_task_tab_reads_once_per_action_and_stops_on_unmount(
+    task_center_logic: dict[str, list[list[str]]],
+) -> None:
+    scheduled = ["schedules", "badges"]
+    assert task_center_logic["workspace"] == [scheduled] * 3 + [["tasks"]] * 3 + [
+        scheduled, [], scheduled, [],
+    ]
+
+
+def test_schedule_execution_access_loss_invalidates_pending_downloads(
+    task_center_logic: dict[str, object],
+) -> None:
+    assert task_center_logic["executionDenied"] == {
+        "FORBIDDEN": [1, "FORBIDDEN"],
+        "COMMON_NOT_FOUND": [1, "COMMON_NOT_FOUND"],
+        "OFFLINE": [0, "OFFLINE"],
+    }
+
+
+def test_only_the_active_background_task_can_save_a_download(
+    task_center_logic: dict[str, object],
+) -> None:
+    assert task_center_logic["downloadNavigation"] == {
+        "calls": {"back": 1, "group": 1, "denied": 1, "switch": 2},
+        "bytes": ["new"],
+        "saved": [["weekly.md", "1"]],
+        "revoked": ["1"],
+    }
 
 
 def test_filter_race_drops_the_stale_response(task_center_logic: dict[str, Any]) -> None:
@@ -1406,6 +1671,7 @@ def test_fire_history_pages_and_keeps_dst_events_separate(
     assert (pages["page"], pages["total"]) == (2, 3)
     assert pages["params"] == [
         {"page": 1, "page_size": 10},
+        {"page": 1, "page_size": 2},
         {"page": 2, "page_size": 2},
     ], "首屏固定 10 条，翻页沿用服务端 page_size"
 
@@ -1487,6 +1753,11 @@ def test_list_states_are_real(task_center_render: dict[str, Any]) -> None:
     assert "去对话创建" in markup["list-empty-zh"] or "在对话里说出计划" in markup["list-empty-zh"]
     assert 'data-testid="chat-task-center-error"' in markup["list-error-zh"]
     assert 'data-testid="chat-task-center-retry"' in markup["list-error-zh"]
+    assert 'data-testid="chat-task-center-loading"' in markup["list-loading"]
+    for case in ("list-loading", "list-error-zh", "list-notfound-zh", "list-refresh-en"):
+        assert 'data-testid="chat-task-center-empty"' not in markup[case]
+    assert 'data-testid="chat-schedule-row"' in markup["list-refresh-en"]
+    assert "Retry" in markup["list-refresh-en"] and "NETWORK_ERROR" in markup["list-refresh-en"]
     assert "（NETWORK_ERROR）" in markup["list-error-zh"], "未知/通用错误码有可读兜底"
     assert 'data-testid="chat-task-center-not-found"' in markup["list-notfound-zh"]
     assert 'data-testid="chat-schedule-list"' not in markup["list-notfound-zh"]

@@ -1,13 +1,17 @@
 """B-08/B-09 and B-07 auxiliary: real PostgreSQL plus actual model HTTP bodies."""
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import Literal
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_core.agent import AgentRunner, AgentRunRequest
 from muad_agent_core.memory.render import render_experience_block
-from muad_agent_core.model import ModelMessage, ModelRole
+from muad_agent_core.model import ModelMessage, ModelOutcomeUnknown, ModelRole, ModelUnavailableError
 from muad_agent_core.tools import ToolCall, ToolError
 from muad_api import render_metrics
 from muad_contracts.memory import (
@@ -15,6 +19,7 @@ from muad_contracts.memory import (
     MemoryCategory,
 )
 from muad_contracts.platform_settings import MemoryPolicySettings
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.agent_runtime.memory_cache_support import queries, query_counts
 from tests.agent_runtime.memory_context_support import executor_request, loader, memory_text, request_round
@@ -313,8 +318,10 @@ async def test_b08_memory_redesign_default_executor_registers_loader_with_frozen
     assert events[-1].data["status"] == "COMPLETED"
 
 
-async def test_b08_memory_redesign_http_retry_refreshes_facts_again_before_resending(async_tool_database):
-    from muad_agent_core.agent import AgentRunner, AgentRunRequest
+@asynccontextmanager
+async def _memory_change_on_model_error(
+    async_tool_database: AsyncEngine, first_error: Literal[429, 503],
+) -> AsyncIterator[tuple[AgentRunner, AgentRunRequest, list[dict[str, object]]]]:
     from muad_agent_core.model import OpenAICompatibleProvider
     from muad_agent_core.tools import ToolRegistry
 
@@ -325,28 +332,41 @@ async def test_b08_memory_redesign_http_retry_refreshes_facts_again_before_resen
     await service.execute(ctx, command(upsert(value="old_before_retry")))
     memory = loader(async_tool_database, ctx)
 
-    async def mutate(index):
+    async def mutate(index: int) -> None:
         if index == 1:
             await service.execute(
                 ctx,
                 command(commands().MemoryMutation(action="DELETE", memory_key="color", expected_version=1)),
             )
 
-    async with model_endpoint([], on_request=mutate, fail_first=True) as (url, captured):
+    async with model_endpoint([], on_request=mutate, first_error=first_error) as (url, captured):
         provider = OpenAICompatibleProvider(base_url=url, model="probe", api_key=None)
         try:
             runner = AgentRunner(provider=provider, registry=ToolRegistry(), context_loader=memory)
-            await runner.run(
-                AgentRunRequest(
-                    model_id="probe",
-                    instructions="fixed instructions",
-                    messages=(ModelMessage(ModelRole.USER, "你好"),),
-                )
+            request = AgentRunRequest(
+                model_id="probe", instructions="fixed instructions",
+                messages=(ModelMessage(ModelRole.USER, "你好"),),
             )
+            yield runner, request, captured
         finally:
             await provider.aclose()
+
+
+async def test_b08_memory_redesign_http_retry_refreshes_facts_again_before_resending(
+    async_tool_database: AsyncEngine,
+) -> None:
+    async with _memory_change_on_model_error(async_tool_database, 429) as (runner, request, captured):
+        await runner.run(request)
     assert len(captured) == 2 and "old_before_retry" in memory_text(captured[0])
     assert memory_text(captured[1]) is None
+
+
+async def test_b08_http_503_does_not_replay_an_unknown_model_call(async_tool_database: AsyncEngine) -> None:
+    async with _memory_change_on_model_error(async_tool_database, 503) as (runner, request, captured):
+        with pytest.raises(ModelOutcomeUnknown) as failure:
+            await runner.run(request)
+    assert isinstance(failure.value.__cause__, ModelUnavailableError)
+    assert len(captured) == 1 and "old_before_retry" in memory_text(captured[0])
 
 
 async def test_b07_aux_memory_redesign_failed_forget_suppresses_the_rest_of_this_run(async_tool_database):

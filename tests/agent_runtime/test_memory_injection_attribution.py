@@ -18,7 +18,6 @@ from muad_agent_runtime.application.memory_context import (
 )
 from muad_agent_runtime.application.memory_injection_log import MemoryInjectionLog
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -28,11 +27,11 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     UserMemory,
 )
 from muad_contracts import ResolveDefinitionResponse
-from muad_contracts.platform_settings import MemoryPolicySettings
+from muad_contracts.platform_settings import MemoryPolicySettings, NullPlatformSettingsClient
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 from agent_runtime.test_context_protection import _seed_checkpoint
+from tests.sql_capture import capture_sql
 
 
 async def _seed(tenant: str, user: uuid.UUID) -> None:
@@ -187,7 +186,7 @@ async def test_resume_reuses_only_latest_attribution_and_still_loads_current_mem
         assert restored.active_skills == ("weather",)
         memory = _memory_runtime_for(restored)
         assert memory is not None
-        with _capture_sql(get_engine()) as statements:
+        with capture_sql(get_engine()) as statements:
             assert await memory.loader.refresh() is not None
         return statements
 

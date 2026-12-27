@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from muad_common import SharedSettings
-from muad_common.redis_client import create_redis_client
+from muad_common.redis_client import create_redis_client, split_cluster_seeds
 from muad_contracts.model_control import (
     live_cred_key,
     live_group_key,
@@ -21,7 +21,7 @@ def create_console_redis_client() -> Any:
     return create_redis_client(
         settings.redis_url,
         mode=settings.redis_mode,
-        seeds=[item.strip() for item in (settings.redis_cluster_seeds or "").split(",") if item.strip()],
+        seeds=split_cluster_seeds(settings.redis_cluster_seeds),
         decode_responses=True,
     )
 

@@ -10,6 +10,7 @@ import httpx
 from muad_api import AppError
 from muad_api.context import current_request_id
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none, nested_or_top_error_code
 from muad_api.security import INTERNAL_SERVICE_HEADER, agent_scope_query
 from muad_common import SharedSettings
 from muad_contracts import (
@@ -32,8 +33,6 @@ from muad_logging import get_logger
 
 from .envelope import (
     decode_error_payload,
-    decode_json,
-    error_code_from_payload,
     error_data_from_payload,
     rendered_message_from_payload,
     require_data_dict,
@@ -129,7 +128,7 @@ class AdmissionUnknown(AppError):
 async def _stream_admission(response: httpx.Response) -> RunAdmission:
     if response.status_code >= 400:
         payload = await decode_error_payload(response)
-        code = error_code_from_payload(payload)
+        code = nested_or_top_error_code(payload)
         if response.status_code >= 500 or code == str(ErrorCode.COMMON_INTERNAL_ERROR):
             raise AdmissionUnknown
         raise AppError(
@@ -360,7 +359,7 @@ class RuntimeClient:
             ) as response:
                 if response.status_code >= 400:
                     payload = await decode_error_payload(response)
-                    code = error_code_from_payload(payload)
+                    code = nested_or_top_error_code(payload)
                     logger.warning(
                         "gateway_owner_events_error",
                         extra={
@@ -424,7 +423,7 @@ class RuntimeClient:
                 if response.status_code >= 400:
                     error_payload = await decode_error_payload(response)
                     raise AppError(
-                        error_code_from_payload(error_payload),
+                        nested_or_top_error_code(error_payload),
                         rendered_message=rendered_message_from_payload(error_payload),
                     )
                 if response.status_code == 202:
@@ -680,9 +679,9 @@ class RuntimeClient:
             )
         except httpx.HTTPError as exc:
             raise _transport_failure(exc, pool) from exc
-        body = decode_json(response)
+        body = decode_json_or_none(response)
         if response.status_code >= 400:
-            code = error_code_from_payload(body)
+            code = nested_or_top_error_code(body)
             logger.warning(
                 "gateway_owner_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},
@@ -710,11 +709,11 @@ class RuntimeClient:
             )
         except httpx.HTTPError as exc:
             raise _transport_failure(exc, "egress") from exc
-        body = decode_json(response)
+        body = decode_json_or_none(response)
         if response.status_code >= 400:
             data = error_data_from_payload(body) if with_error_data else None
             raise AppError(
-                error_code_from_payload(body),
+                nested_or_top_error_code(body),
                 data=data,
                 rendered_message=rendered_message_from_payload(body),
             )
@@ -729,9 +728,9 @@ class RuntimeClient:
             response = await self._client.delete(self._url(path), params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise _transport_failure(exc, "egress") from exc
-        body = decode_json(response)
+        body = decode_json_or_none(response)
         if response.status_code >= 400:
-            code = error_code_from_payload(body)
+            code = nested_or_top_error_code(body)
             logger.warning(
                 "gateway_runtime_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},
@@ -756,10 +755,10 @@ class RuntimeClient:
             )
         except httpx.HTTPError as exc:
             raise _transport_failure(exc, "egress") from exc
-        body = decode_json(response)
+        body = decode_json_or_none(response)
         if response.status_code >= 400:
             raise AppError(
-                error_code_from_payload(body),
+                nested_or_top_error_code(body),
                 rendered_message=rendered_message_from_payload(body),
             )
         return require_data_dict(body)
@@ -802,10 +801,10 @@ class RuntimeClient:
             raise _transport_failure(exc, "egress") from exc
         if path == CANCEL_ACTIVE_PATH and response.status_code == 204:
             raise AdmissionUnknown
-        body = decode_json(response)
+        body = decode_json_or_none(response)
         if response.status_code >= 400:
             raise AppError(
-                error_code_from_payload(body),
+                nested_or_top_error_code(body),
                 rendered_message=rendered_message_from_payload(body),
             )
         return require_data_dict(body)

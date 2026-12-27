@@ -1,0 +1,23 @@
+{
+  "cli_status": {
+    "task_id": "TASK-022",
+    "status": "done",
+    "dirty": true,
+    "tests_changed": false
+  },
+  "result": {
+    "status": "PASSED",
+    "errors": [],
+    "counts": {
+      "collected": 45,
+      "executed": 45,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "pytest_exit": 0
+  },
+  "log": "simp-017-TASK-022-1798347480.json",
+  "command_elapsed_ms": 10846.108625,
+  "duration_limit": "Truncated output and 74 durations hidden. No before/after performance claim."
+}

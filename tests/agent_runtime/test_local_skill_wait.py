@@ -65,7 +65,6 @@ from muad_agent_runtime.application.local_skill_supervisor import (
     close_local_skill_supervisor,
     local_skill_supervisor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
@@ -92,6 +91,8 @@ from muad_contracts import (
     ToolEventOutcome,
 )
 from muad_contracts.enums import SkillExecutionMode
+from muad_contracts.platform_settings import NullPlatformSettingsClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
 from agent_runtime.model_control_support import (
@@ -100,8 +101,8 @@ from agent_runtime.model_control_support import (
     seed_member,
     seed_model,
 )
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 from tests.async_tool_slots import occupy_slot
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -778,7 +779,7 @@ async def _assert_committed_skill(
 async def _assert_resumed_skill(
     local_env: dict[str, Any], run_id: uuid.UUID, operation: ToolOperation, pad: int,
 ) -> None:
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         await _resume_run(local_env, run_id)
     run = await _run_row(run_id)
     assert run.status is RunStatus.COMPLETED
@@ -1146,7 +1147,7 @@ async def test_local_skill_probe_and_renew_batches_are_single_statement_and_fenc
     tenant: TenantContext,
 ) -> None:
     owners = await _claim_pair(tenant)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         probes = await probe_local_skills_batch(get_session_factory(), owners)
     assert len(statements) == 1 and "unnest(" in statements[0]
     assert len(probes) == 2 and all(not p.cancel for p in probes.values())
@@ -1158,7 +1159,7 @@ async def test_local_skill_probe_and_renew_batches_are_single_statement_and_fenc
     rejected = await probe_local_skills_batch(get_session_factory(), invalid)
     assert set(rejected) == {owner.operation_id for owner in invalid}
     assert all(probe.cancel and probe.reason == "CANCELLED" for probe in rejected.values())
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         renewed = await renew_local_skills_batch(
             get_session_factory(), [(owner, 60.0) for owner in owners]
         )
@@ -1918,7 +1919,7 @@ async def test_recovery_pre_commit_trust_revalidates_verified_workspace_outputs(
             .where(ToolOperation.id == op.id)
             .values(execution_lease_until=sa.func.now() - sa.text("interval '1 second'"))
         )
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         assert await recover_expired_local_skills(get_session_factory()) == 1
     artifacts = await _artifact_rows(tenant.tenant_id, run.id)
     assert len(artifacts) == 1
@@ -2552,6 +2553,43 @@ async def test_cancelled_commit_after_success_preserves_artifacts(
         await supervisor._batcher.aclose()  # noqa: SLF001
 
 
+def _add_referenced_artifacts(
+    session: AsyncSession, tenant: TenantContext, run: RunRecord, paths: dict[uuid.UUID, Path],
+    artifact_root: Path, payload_id: uuid.UUID,
+) -> None:
+    for item, path in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"artifact")
+        session.add(
+            Artifact(
+                id=item,
+                tenant_id=tenant.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                agent_id=tenant.agent_id,
+                user_id=tenant.platform_user_id,
+                artifact_type="OUTPUT",
+                storage_key=path.relative_to(artifact_root).as_posix(),
+                media_type="text/plain",
+                size=8,
+                checksum="sha256:" + uuid.uuid4().hex[:64].ljust(64, "c"),
+                metadata_json={
+                    "workspace_relative_path": f"outputs/exec-refs/{item}.txt"
+                },
+            )
+        )
+    session.add(
+        CanonicalEvent(
+            tenant_id=tenant.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            seq=1,
+            event_type="TOOL_CALL",
+            payload_json={"artifacts": [{"artifact_id": str(payload_id)}]},
+        )
+    )
+
+
 async def test_discard_preserves_artifacts_referenced_in_payload_or_trust(
     local_env: dict[str, Any],
 ) -> None:
@@ -2568,37 +2606,7 @@ async def test_discard_preserves_artifacts_referenced_in_payload_or_trust(
         item: artifact_root / f"outbound/{run.id}/{item}/v1" for item in ids
     }
     async with get_session_factory()() as session, session.begin():
-        for item, path in paths.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"artifact")
-            session.add(
-                Artifact(
-                    id=item,
-                    tenant_id=tenant.tenant_id,
-                    run_id=run.id,
-                    conversation_id=run.conversation_id,
-                    agent_id=tenant.agent_id,
-                    user_id=tenant.platform_user_id,
-                    artifact_type="OUTPUT",
-                    storage_key=path.relative_to(artifact_root).as_posix(),
-                    media_type="text/plain",
-                    size=8,
-                    checksum="sha256:" + uuid.uuid4().hex[:64].ljust(64, "c"),
-                    metadata_json={
-                        "workspace_relative_path": f"outputs/exec-refs/{item}.txt"
-                    },
-                )
-            )
-        session.add(
-            CanonicalEvent(
-                tenant_id=tenant.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                seq=1,
-                event_type="TOOL_CALL",
-                payload_json={"artifacts": [{"artifact_id": str(payload_id)}]},
-            )
-        )
+        _add_referenced_artifacts(session, tenant, run, paths, artifact_root, payload_id)
         operation = await claim_local_skill_operation(
             get_session_factory(),
             ExecutionIdentity(tenant.tenant_id, run.id, "owner-a", 1),
@@ -2613,9 +2621,8 @@ async def test_discard_preserves_artifacts_referenced_in_payload_or_trust(
             lease_sec=60,
         )
         del operation
-    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         await discard_local_completion_artifacts(
             get_session_factory,
             artifact_root,
@@ -2773,7 +2780,7 @@ async def test_local_skill_persists_recovery_facts_before_registration_and_only_
         return await register(registrar, output, workspace_relative_path=workspace_relative_path, guard=guard)
 
     monkeypatch.setattr(SkillOutputArtifactRegistrar, "register_skill_output", observe)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         run_id = await _start_run(local_env)
         await _wait_until(lambda: _operation_completed(tenant_id))
     writes = [

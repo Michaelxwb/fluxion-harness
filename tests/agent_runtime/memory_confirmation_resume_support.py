@@ -13,7 +13,6 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_runtime.api.deps import get_run_service
 from muad_agent_runtime.api.runs import router
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService, snapshot_policy
 from muad_agent_runtime.infrastructure.console_client import ConsoleCredentialsClient
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -30,7 +29,7 @@ from muad_contracts import (
     ResolveModelResponse,
     RunRequest,
 )
-from muad_contracts.platform_settings import MemoryPolicySettings
+from muad_contracts.platform_settings import MemoryPolicySettings, NullPlatformSettingsClient
 from muad_im_gateway.application.runtime_client import RuntimeClient
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker

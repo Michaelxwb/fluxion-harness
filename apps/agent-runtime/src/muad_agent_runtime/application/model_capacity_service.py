@@ -22,8 +22,16 @@ import sqlalchemy as sa
 from muad_agent_core.model.reservation import reserve_or_release
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_common import process_settings
-from muad_common.redis_client import RedisConfigError, create_redis_client
+from muad_common import SharedSettings, process_settings
+from muad_common.redis_client import (
+    RedisCache,
+    RedisClient,
+    RedisConfigError,
+    close_redis_cache,
+    create_redis_client,
+    redis_cache_key,
+    split_cluster_seeds,
+)
 from muad_contracts import TaskCapacityReservationRequest
 from muad_contracts.model_control import (
     CapacityReason,
@@ -200,11 +208,15 @@ def process_pool_lock_gate(limit: int = 64) -> PoolLockGate:
     return gate
 
 
-_DEFAULT_STORES: dict[tuple[int, str, str, str], ModelControlRedisStore] = {}
+_DEFAULT_STORES: RedisCache[ModelControlRedisStore] = {}
 
 
-def _create_model_control_client(settings: Any, seeds: str) -> Any:
-    seed_list = [item.strip() for item in seeds.split(",") if item.strip()]
+async def close_model_control_stores() -> None:
+    await close_redis_cache(_DEFAULT_STORES)
+
+
+def _create_model_control_client(settings: SharedSettings, seeds: str) -> RedisClient:
+    seed_list = split_cluster_seeds(seeds)
     if settings.redis_mode != "standalone":
         return create_redis_client(
             settings.redis_url,
@@ -214,11 +226,11 @@ def _create_model_control_client(settings: Any, seeds: str) -> Any:
             max_connections=settings.redis_max_connections,
         )
     pool = BlockingConnectionPool.from_url(
-        settings.redis_url,
+        settings.require_redis_url(),
         decode_responses=True,
         max_connections=settings.redis_max_connections,
     )
-    return Redis(connection_pool=pool)
+    return Redis.from_pool(pool)
 
 
 def default_model_control_store() -> ModelControlRedisStore:
@@ -226,20 +238,17 @@ def default_model_control_store() -> ModelControlRedisStore:
     settings = process_settings()
     if not settings.redis_url:
         raise ModelControlUnavailable("redis_not_configured")
+    seeds = settings.redis_cluster_seeds or ""
+    key = redis_cache_key(settings.redis_url, settings.redis_mode, seeds)
+    cached = _DEFAULT_STORES.get(key)
+    if cached is not None:
+        return cached[0]
     try:
-        loop_id = id(asyncio.get_running_loop())
-    except RuntimeError:
-        loop_id = 0
-    seeds = str(settings.redis_cluster_seeds or "")
-    key = (loop_id, settings.redis_url, str(settings.redis_mode), seeds)
-    store = _DEFAULT_STORES.get(key)
-    if store is None:
-        try:
-            client = _create_model_control_client(settings, seeds)
-        except (RedisConfigError, ValueError) as exc:
-            raise ModelControlUnavailable(type(exc).__name__) from exc
-        store = ModelControlRedisStore(cast(Any, client))
-        _DEFAULT_STORES[key] = store
+        client = _create_model_control_client(settings, seeds)
+    except (RedisConfigError, ValueError) as exc:
+        raise ModelControlUnavailable(type(exc).__name__) from exc
+    store = ModelControlRedisStore(client)
+    _DEFAULT_STORES[key] = store, client
     return store
 
 
@@ -328,9 +337,18 @@ def _task_actor(owner: ModelCallOwner, actor: uuid.UUID | None) -> uuid.UUID | N
     return None
 
 
-def _verify_request_target(
-    request: ModelCapacityReservationRequest, candidate: Candidate
-) -> None:
+async def _read_explicit_candidate(
+    reader: ModelConfigReader, tenant_id: str, request: ModelCapacityReservationRequest
+) -> Candidate:
+    try:
+        candidate = await reader.read_task_candidate(
+            tenant_id=tenant_id,
+            model_id=request.model_id,
+            deployment_id=request.deployment_id,
+            credential_id=request.credential_id,
+        )
+    except ModelConfigMissing as exc:
+        raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
     if (
         candidate.deployment_id != request.deployment_id
         or candidate.credential_id != request.credential_id
@@ -342,6 +360,7 @@ def _verify_request_target(
         or candidate.quota_group_id != request.quota_group_id
     ):
         raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED)
+    return candidate
 
 
 def _require_grant_identity(
@@ -522,7 +541,6 @@ class ModelControlService:
         """reserve：配置 FOR SHARE → Redis RESERVE → 同事务 evidence 提交。"""
         selected_policy = policy or _default_policy()
         actor = _task_actor(request.owner, task_actor_user_id)
-        explicit = candidates is None
 
         async def resolver(
             session: AsyncSession,
@@ -537,31 +555,11 @@ class ModelControlService:
                 )
                 if request.workload != "BACKGROUND":
                     raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-            if explicit:
-                try:
-                    candidate = await reader.read_task_candidate(
-                        tenant_id=tenant_id,
-                        model_id=request.model_id,
-                        deployment_id=request.deployment_id,
-                        credential_id=request.credential_id,
-                    )
-                except ModelConfigMissing as exc:
-                    raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
-                _verify_request_target(request, candidate)
+            if candidates is None:
+                candidate = await _read_explicit_candidate(reader, tenant_id, request)
                 return request, (candidate,)
-            assert candidates is not None
-            refs = [
-                item
-                if isinstance(item, MemberRef)
-                else MemberRef(
-                    deployment_id=item.deployment_id,
-                    credential_id=item.credential_id,
-                    weight=item.weight,
-                )
-                for item in candidates
-            ]
             configured = await reader.read_candidates_for_reserve(
-                tenant_id=tenant_id, model_id=request.model_id, members=refs
+                tenant_id=tenant_id, model_id=request.model_id, members=tuple(candidates)
             )
             if not configured or not any(candidate.enabled for candidate in configured):
                 raise AppError(ErrorCode.CREDENTIAL_MISSING)

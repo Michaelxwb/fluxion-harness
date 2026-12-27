@@ -1,0 +1,980 @@
+{
+  "scope": "In-process CPU and elapsed windows, 12 AB/BA pairs per scenario. 8 parameter pairs per iteration in helper microbenchmarks. Runtime frozen or schema defaults. Worker assembles actual model targets, MCP tools, dependencies, agent and request using recording credential client. No database, HTTP, model inference or polling. Equality assertions compare the complete normalized execution request.",
+  "base": "31792f3901d1d7c0a07a78a1f647ce713c522145",
+  "python": "3.12.13",
+  "implementation_diff_sha256": "3e1c8609d36f75a206b3e3104307b67c45bdda5aeed2265c51b3429c40aa3748",
+  "results": {
+    "runtime_8_main_param_pairs": {
+      "raw": [
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 37214875,
+          "cpu_ns": 37189000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32619792,
+          "cpu_ns": 32606000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32616667,
+          "cpu_ns": 32599000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 38088125,
+          "cpu_ns": 38073000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32450375,
+          "cpu_ns": 32432000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 37987125,
+          "cpu_ns": 37943000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 38151750,
+          "cpu_ns": 38134000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32108209,
+          "cpu_ns": 32079000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 37567500,
+          "cpu_ns": 37546000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32368833,
+          "cpu_ns": 32338000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31652042,
+          "cpu_ns": 31626000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 36686375,
+          "cpu_ns": 36665000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31869750,
+          "cpu_ns": 31848000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 37145750,
+          "cpu_ns": 37128000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 36921958,
+          "cpu_ns": 36886000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31971000,
+          "cpu_ns": 31961000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 36934917,
+          "cpu_ns": 36914000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31509708,
+          "cpu_ns": 31459000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31884125,
+          "cpu_ns": 31862000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 37291250,
+          "cpu_ns": 37248000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 34087708,
+          "cpu_ns": 34059000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 37381375,
+          "cpu_ns": 37366000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 36772917,
+          "cpu_ns": 36756000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32955209,
+          "cpu_ns": 32941000
+        }
+      ],
+      "summary": {
+        "before": {
+          "wall_ns_mean": 829.8961425925926,
+          "wall_ns_median": 827.8458333333333,
+          "cpu_ns_mean": 829.3481481481482,
+          "cpu_ns_median": 827.0777777777778
+        },
+        "after": {
+          "wall_ns_mean": 718.6915148148149,
+          "wall_ns_median": 716.4115777777778,
+          "cpu_ns_mean": 718.1666666666666,
+          "cpu_ns_median": 715.7444444444445
+        }
+      }
+    },
+    "worker_8_main_param_pairs": {
+      "raw": [
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39385125,
+          "cpu_ns": 39362000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31822042,
+          "cpu_ns": 31797000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31923791,
+          "cpu_ns": 31897000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39306333,
+          "cpu_ns": 39283000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31983208,
+          "cpu_ns": 31959000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39839000,
+          "cpu_ns": 39812000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39955375,
+          "cpu_ns": 39932000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31867291,
+          "cpu_ns": 31847000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39961542,
+          "cpu_ns": 39929000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31518791,
+          "cpu_ns": 31496000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31612958,
+          "cpu_ns": 31602000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39297000,
+          "cpu_ns": 39278000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31954583,
+          "cpu_ns": 31941000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39315833,
+          "cpu_ns": 39301000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 38772250,
+          "cpu_ns": 38757000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31385291,
+          "cpu_ns": 31371000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 38096875,
+          "cpu_ns": 38093000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 35299500,
+          "cpu_ns": 35297000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31762291,
+          "cpu_ns": 31751000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39756542,
+          "cpu_ns": 39733000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 31970250,
+          "cpu_ns": 31957000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 40458708,
+          "cpu_ns": 40423000
+        },
+        {
+          "version": "before",
+          "iterations": 45000,
+          "wall_ns": 39725292,
+          "cpu_ns": 39691000
+        },
+        {
+          "version": "after",
+          "iterations": 45000,
+          "wall_ns": 32075750,
+          "cpu_ns": 32057000
+        }
+      ],
+      "summary": {
+        "before": {
+          "wall_ns_mean": 877.5368055555556,
+          "wall_ns_median": 879.0046333333333,
+          "cpu_ns_mean": 877.0259259259259,
+          "cpu_ns_median": 878.3666666666667
+        },
+        "after": {
+          "wall_ns_mean": 713.2884185185185,
+          "wall_ns_median": 708.7898,
+          "cpu_ns_mean": 712.911111111111,
+          "cpu_ns_median": 708.2666666666667
+        }
+      }
+    },
+    "runtime_request_fallback": {
+      "raw": [
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76893750,
+          "cpu_ns": 76841000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 48983041,
+          "cpu_ns": 48949000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 49179208,
+          "cpu_ns": 49142000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 77386125,
+          "cpu_ns": 77338000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 49031417,
+          "cpu_ns": 49000000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76458583,
+          "cpu_ns": 76407000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76531500,
+          "cpu_ns": 76467000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 49117417,
+          "cpu_ns": 49081000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76424416,
+          "cpu_ns": 76370000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 48963458,
+          "cpu_ns": 48928000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 48900167,
+          "cpu_ns": 48853000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76694041,
+          "cpu_ns": 76634000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 48979292,
+          "cpu_ns": 48947000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 77086583,
+          "cpu_ns": 77037000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 77028750,
+          "cpu_ns": 76976000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 48885542,
+          "cpu_ns": 48853000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76965417,
+          "cpu_ns": 76915000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 49040042,
+          "cpu_ns": 48982000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 48889125,
+          "cpu_ns": 48849000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76806000,
+          "cpu_ns": 76751000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 49054542,
+          "cpu_ns": 49026000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76971917,
+          "cpu_ns": 76913000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 76909542,
+          "cpu_ns": 76866000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 49076292,
+          "cpu_ns": 49042000
+        }
+      ],
+      "summary": {
+        "before": {
+          "wall_ns_mean": 11822.52082051282,
+          "wall_ns_median": 11831.022461538461,
+          "cpu_ns_mean": 11814.294871794873,
+          "cpu_ns_median": 11823.615384615385
+        },
+        "after": {
+          "wall_ns_mean": 7539.73773076923,
+          "wall_ns_median": 7539.573692307692,
+          "cpu_ns_mean": 7534.0,
+          "cpu_ns_median": 7533.153846153846
+        }
+      }
+    },
+    "runtime_request_frozen": {
+      "raw": [
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17436708,
+          "cpu_ns": 17418000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17281792,
+          "cpu_ns": 17263000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17238666,
+          "cpu_ns": 17236000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17360083,
+          "cpu_ns": 17347000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17046500,
+          "cpu_ns": 17045000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 18168375,
+          "cpu_ns": 18164000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17936958,
+          "cpu_ns": 17918000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17511125,
+          "cpu_ns": 17492000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17981292,
+          "cpu_ns": 17970000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17417417,
+          "cpu_ns": 17399000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17399625,
+          "cpu_ns": 17382000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17822500,
+          "cpu_ns": 17812000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17458958,
+          "cpu_ns": 17439000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17751541,
+          "cpu_ns": 17739000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17654042,
+          "cpu_ns": 17640000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17391208,
+          "cpu_ns": 17376000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17635000,
+          "cpu_ns": 17601000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17490333,
+          "cpu_ns": 17478000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17367833,
+          "cpu_ns": 17346000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17550333,
+          "cpu_ns": 17535000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17398667,
+          "cpu_ns": 17378000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17511250,
+          "cpu_ns": 17498000
+        },
+        {
+          "version": "before",
+          "iterations": 6500,
+          "wall_ns": 17505167,
+          "cpu_ns": 17492000
+        },
+        {
+          "version": "after",
+          "iterations": 6500,
+          "wall_ns": 17216875,
+          "cpu_ns": 17205000
+        }
+      ],
+      "summary": {
+        "before": {
+          "wall_ns_mean": 2721.9647307692308,
+          "wall_ns_median": 2714.5416923076923,
+          "cpu_ns_mean": 2719.6666666666665,
+          "cpu_ns_median": 2710.846153846154
+        },
+        "after": {
+          "wall_ns_mean": 2669.474346153846,
+          "wall_ns_median": 2676.1442307692305,
+          "cpu_ns_mean": 2667.1666666666665,
+          "cpu_ns_median": 2673.3846153846152
+        }
+      }
+    },
+    "worker_assembly_resume_artifacts": {
+      "raw": [
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 119824292,
+          "cpu_ns": 87432000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 102827417,
+          "cpu_ns": 81121000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 106729916,
+          "cpu_ns": 82875000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 106970500,
+          "cpu_ns": 83927000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 109851334,
+          "cpu_ns": 84381000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 109880167,
+          "cpu_ns": 83547000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 120050708,
+          "cpu_ns": 84900000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 116705333,
+          "cpu_ns": 81491000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 105581959,
+          "cpu_ns": 83499000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 103199250,
+          "cpu_ns": 80514000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 108234916,
+          "cpu_ns": 82272000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 104413125,
+          "cpu_ns": 83088000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 104245167,
+          "cpu_ns": 82881000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 105348166,
+          "cpu_ns": 83737000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 113749834,
+          "cpu_ns": 85915000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 102804250,
+          "cpu_ns": 82302000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 104500708,
+          "cpu_ns": 82665000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 104029958,
+          "cpu_ns": 80542000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 108683875,
+          "cpu_ns": 83499000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 95263083,
+          "cpu_ns": 82973000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 92099125,
+          "cpu_ns": 79286000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 92884791,
+          "cpu_ns": 79217000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 89391334,
+          "cpu_ns": 77974000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 87807333,
+          "cpu_ns": 76297000
+        }
+      ],
+      "summary": {
+        "before": {
+          "wall_ns_mean": 211309.77783333333,
+          "wall_ns_median": 210930.125,
+          "cpu_ns_mean": 166479.0,
+          "cpu_ns_median": 167046.0
+        },
+        "after": {
+          "wall_ns_mean": 207869.64566666668,
+          "wall_ns_median": 208275.125,
+          "cpu_ns_mean": 162910.16666666666,
+          "cpu_ns_median": 163763.0
+        }
+      }
+    },
+    "worker_assembly_start": {
+      "raw": [
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 41900041,
+          "cpu_ns": 41873000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41732958,
+          "cpu_ns": 41693000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41338792,
+          "cpu_ns": 41303000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 42181208,
+          "cpu_ns": 42151000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41524375,
+          "cpu_ns": 41503000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 42039417,
+          "cpu_ns": 42013000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 41846167,
+          "cpu_ns": 41816000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41725292,
+          "cpu_ns": 41705000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 42122708,
+          "cpu_ns": 42104000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41310917,
+          "cpu_ns": 41290000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 40698875,
+          "cpu_ns": 40678000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 42132333,
+          "cpu_ns": 42111000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41553208,
+          "cpu_ns": 41531000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 41898708,
+          "cpu_ns": 41862000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 43289417,
+          "cpu_ns": 43135000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41422666,
+          "cpu_ns": 41388000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 41972042,
+          "cpu_ns": 41954000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41285375,
+          "cpu_ns": 41271000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 42641458,
+          "cpu_ns": 42578000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 42689209,
+          "cpu_ns": 42651000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41780792,
+          "cpu_ns": 41751000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 42363958,
+          "cpu_ns": 42326000
+        },
+        {
+          "version": "before",
+          "iterations": 500,
+          "wall_ns": 41769542,
+          "cpu_ns": 41756000
+        },
+        {
+          "version": "after",
+          "iterations": 500,
+          "wall_ns": 41818375,
+          "cpu_ns": 41784000
+        }
+      ],
+      "summary": {
+        "before": {
+          "wall_ns_mean": 84367.45833333333,
+          "wall_ns_median": 84162.125,
+          "cpu_ns_mean": 84292.0,
+          "cpu_ns_median": 84117.0
+        },
+        "after": {
+          "wall_ns_mean": 83138.84716666666,
+          "wall_ns_median": 83077.583,
+          "cpu_ns_mean": 83079.16666666667,
+          "cpu_ns_median": 83034.0
+        }
+      }
+    }
+  }
+}

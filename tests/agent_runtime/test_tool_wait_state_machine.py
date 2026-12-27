@@ -1,8 +1,9 @@
 """B-04/B-05: real PostgreSQL generations, checkpoints and execution guards."""
 
 import asyncio
+import json
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -12,8 +13,9 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.runner import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunStatus
-from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole
-from muad_agent_core.tools import ToolCall, ToolRegistry, ToolResult
+from muad_agent_core.model import ModelMessage, ModelRequest, ModelResponse, ModelRole, ModelToolCall
+from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolRegistry, ToolResult
+from muad_agent_runtime.application import run_service
 from muad_agent_runtime.application.async_tools import continuation_pump
 from muad_agent_runtime.application.async_tools.continuation_pump import ContinuationPump
 from muad_agent_runtime.application.async_tools.continuation_service import (
@@ -32,9 +34,18 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
 )
 from muad_agent_runtime.application.async_tools.materialization import materialize_results
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.execution_checkpoint import checkpoint_of
+from muad_agent_runtime.application.executor import (
+    AgentRunnerExecutor,
+    ExecutorEvent,
+    ExecutorFactory,
+    ExecutorRequest,
+)
+from muad_agent_runtime.application.run_submission import ENDPOINT_CREATE_RUN, RunSubmissionService
 from muad_agent_runtime.application.runtime_wakeup import RuntimeWakeupHint
-from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation
+from muad_agent_runtime.application.task_client import TaskSubmissionContext
+from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation, ToolOperation
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     Conversation,
@@ -42,10 +53,12 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunSubmission,
     RuntimeSnapshot,
 )
-from muad_contracts import OperationWatermark, RunStatus
+from muad_contracts import OperationWatermark, ResolvedSkill, RunStatus
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from agent_runtime.conftest import FakeResolveClient
 from tests.async_tool_continuations import operation, receipt, running_source
 from tests.async_tool_slots import occupy_slot
 
@@ -912,30 +925,26 @@ async def test_b05_checkpoint_rejects_incomplete_tool_round(async_tool_database)
 
 
 async def test_b05_exhausted_restored_budget_persists_failed_and_cancels_join(
-    async_tool_database, monkeypatch, fake_resolve
-):
-    from uuid import uuid4
-
-    from muad_agent_runtime.application import run_service
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-    from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
-    from muad_agent_runtime.application.executor import AgentRunnerExecutor
-    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
-    from muad_agent_runtime.application.run_submission import ENDPOINT_CREATE_RUN, RunSubmissionService
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch, fake_resolve: FakeResolveClient
+) -> None:
     from muad_agent_runtime.infrastructure.models.async_tools import ToolControlOutbox
     from muad_contracts import ControlCommand
+
     factory, context, skill, run, identity = await running_source(async_tool_database)
     await operation(factory, context, skill)
     await checkpoint_execution(factory, identity, RunnerCheckpoint(turns=3, tool_calls=1, input_tokens=None))
     monkeypatch.setattr(run_service, "get_session_factory", lambda: factory)
+
     class MustNotCall:
-        async def complete(self, request):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
             raise AssertionError("restored exhausted budget must prevent model invocation")
-    async def executor_factory(request):
+
+    async def executor_factory(request: ExecutorRequest) -> AgentRunnerExecutor:
         runner = AgentRunner(
             provider=MustNotCall(), registry=ToolRegistry(), runtime_events=request.runtime_events
         )
         return AgentRunnerExecutor(runner=runner, request=request)
+
     agent = context.agent.model_copy(update={"runtime_config": {"max_turns": 3}})
     supervisor = ExecutionSupervisor()
     async with factory() as session:
@@ -963,43 +972,29 @@ async def test_b05_exhausted_restored_budget_persists_failed_and_cancels_join(
     await supervisor.close()
 
 
-async def test_b04_real_runner_waits_then_reconstructs_without_duplicate_tool_response(
-    async_tool_database, monkeypatch, fake_resolve
-):
-    import json
-    from uuid import uuid4
-
-    from muad_agent_core.model import ModelToolCall
-    from muad_agent_core.tools import ToolDefinition, ToolEffect
-    from muad_agent_runtime.application import run_service
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-    from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
-    from muad_agent_runtime.application.executor import AgentRunnerExecutor
-    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
-    from muad_agent_runtime.application.run_submission import ENDPOINT_CREATE_RUN, RunSubmissionService
-    factory, context, skill, source, identity = await running_source(async_tool_database)
-    monkeypatch.setattr(run_service, "get_session_factory", lambda: factory)
-    submitted, requests = [], []
-    async def submit(arguments, *, call: ToolCall):
+def _background_executor(
+    factory: async_sessionmaker[AsyncSession],
+    context: TaskSubmissionContext,
+    skill: ResolvedSkill,
+    submitted: list[ToolOperation],
+    requests: list[ModelRequest],
+) -> ExecutorFactory:
+    async def submit(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
         op = await operation(factory, context, skill, call=call.call_id)
         submitted.append(op)
         return ToolResult(
-            json.dumps(
-                {
-                    "operation_id": str(op.id),
-                    "submission_status": "PENDING",
-                    "task_id": None,
-                }
-            )
+            json.dumps({"operation_id": str(op.id), "submission_status": "PENDING", "task_id": None})
         )
+
     registry = ToolRegistry()
     registry.register(
         ToolDefinition(
             "execute_skill", "submit", {"type": "object", "properties": {}}, ToolEffect.EXTERNAL, submit
         )
     )
+
     class Provider:
-        async def complete(self, request):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
             requests.append(request)
             if len(requests) == 1:
                 call = ModelToolCall("original-call", "execute_skill", {})
@@ -1011,61 +1006,78 @@ async def test_b04_real_runner_waits_then_reconstructs_without_duplicate_tool_re
             ]
             final = str(external[-1].content) if external else "working"
             return ModelResponse(content=final, finish_reason="stop")
+
     provider = Provider()
-    async def executor_factory(request):
+
+    async def executor_factory(request: ExecutorRequest) -> AgentRunnerExecutor:
         runner = AgentRunner(provider=provider, registry=registry, runtime_events=request.runtime_events)
         return AgentRunnerExecutor(runner=runner, request=request)
+
+    return executor_factory
+
+
+async def _collect_background_run(
+    service: run_service.RunService, run: RunRecord, context: TaskSubmissionContext, submission: UUID,
+    *, resumed: bool,
+) -> list[ExecutorEvent]:
+    return [
+        event
+        async for event in service._stream_run(
+            run=run,
+            agent=context.agent,
+            model=context.model,
+            skills=(),
+            mcp_servers=(),
+            mcp_secrets={},
+            history=() if resumed else (ModelMessage(ModelRole.USER, "do the work"),),
+            submission_id=submission,
+            resumed=resumed,
+        )
+    ]
+
+
+async def test_b04_real_runner_waits_then_reconstructs_without_duplicate_tool_response(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch, fake_resolve: FakeResolveClient
+) -> None:
+    factory, context, skill, source, identity = await running_source(async_tool_database)
+    monkeypatch.setattr(run_service, "get_session_factory", lambda: factory)
+    submitted: list[ToolOperation] = []
+    requests: list[ModelRequest] = []
+    executor_factory = _background_executor(factory, context, skill, submitted, requests)
     supervisor = ExecutionSupervisor()
-    async with factory() as session:
-        run = await session.get(RunRecord, source.id)
-        submission = await RunSubmissionService(lambda: factory).record_in(session, tenant_id=run.tenant_id,
-            idempotency_key=str(uuid4()), endpoint=ENDPOINT_CREATE_RUN, actor_user_id=run.user_id,
-            run_id=run.id, conversation_id=run.conversation_id, request_fingerprint="sha256:" + "d" * 64)
-        await session.commit()
-        service = run_service.RunService(session, fake_resolve, identity.owner, NullPlatformSettingsClient(),
-            supervisor=supervisor, executor_factory=executor_factory,
-            context_builder=DbBackedContextBuilder(session_factory=lambda: factory))
-        first = [
-            event
-            async for event in service._stream_run(
-                run=run,
-                agent=context.agent,
-                model=context.model,
-                skills=(),
-                mcp_servers=(),
-                mcp_secrets={},
-                history=(ModelMessage(ModelRole.USER, "do the work"),),
-                submission_id=submission.id,
-                resumed=False,
+    try:
+        async with factory() as session:
+            run = await session.get(RunRecord, source.id)
+            assert run is not None
+            submission = await RunSubmissionService(lambda: factory).record_in(
+                session, tenant_id=run.tenant_id, idempotency_key=str(uuid4()), endpoint=ENDPOINT_CREATE_RUN,
+                actor_user_id=run.user_id, run_id=run.id, conversation_id=run.conversation_id,
+                request_fingerprint="sha256:" + "d" * 64,
             )
-        ]
-        assert not any(event.type == "run.completed" for event in first)
-        async with factory() as inspect_session:
-            saved = await inspect_session.get(RunRecord, run.id)
-            cp = (await inspect_session.scalars(select(RunContinuation))).one()
-            assert saved.status == RunStatus.WAITING_TOOL and saved.lease_owner is None
-            assert (cp.turns, cp.tool_calls) == (2, 1)
-        await receipt(factory, source, submitted[0], {"actual_result": "from PostgreSQL"})
-        restored = await claim_continuation(factory, instance_id="restorer", lease_sec=60)
-        second = [
-            event
-            async for event in service._stream_run(
-                run=restored,
-                agent=context.agent,
-                model=context.model,
-                skills=(),
-                mcp_servers=(),
-                mcp_secrets={},
-                history=(),
-                submission_id=submission.id,
-                resumed=True,
+            await session.commit()
+            service = run_service.RunService(
+                session, fake_resolve, identity.owner, NullPlatformSettingsClient(),
+                supervisor=supervisor, executor_factory=executor_factory,
+                context_builder=DbBackedContextBuilder(session_factory=lambda: factory),
             )
-        ]
-        assert second[-1].type == "run.completed" and "from PostgreSQL" in second[-1].data["final_text"]
-    assert sum(message.role == ModelRole.TOOL for message in requests[-1].messages) == 1
-    assert sum("BACKGROUND_RESULT" in str(message.content) for message in requests[-1].messages) == 1
-    assert len(submitted) == 1
-    await supervisor.close()
+            first = await _collect_background_run(service, run, context, submission.id, resumed=False)
+            assert not any(event.type == "run.completed" for event in first)
+            async with factory() as inspect_session:
+                saved = await inspect_session.get(RunRecord, run.id)
+                cp = (await inspect_session.scalars(select(RunContinuation))).one()
+                assert saved is not None
+                assert saved.status == RunStatus.WAITING_TOOL and saved.lease_owner is None
+                assert (cp.turns, cp.tool_calls) == (2, 1)
+            await receipt(factory, source, submitted[0], {"actual_result": "from PostgreSQL"})
+            restored = await claim_continuation(factory, instance_id="restorer", lease_sec=60)
+            assert restored is not None
+            second = await _collect_background_run(service, restored, context, submission.id, resumed=True)
+            assert second[-1].type == "run.completed" and "from PostgreSQL" in second[-1].data["final_text"]
+        assert sum(message.role == ModelRole.TOOL for message in requests[-1].messages) == 1
+        assert sum("BACKGROUND_RESULT" in str(message.content) for message in requests[-1].messages) == 1
+        assert len(submitted) == 1
+    finally:
+        await supervisor.close()
 
 
 async def test_idle_completion_never_scans_and_lost_hint_recovers_once(

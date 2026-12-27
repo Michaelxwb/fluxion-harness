@@ -1,0 +1,18 @@
+{
+  "mode": "real task artifact version identity allocation, in-process only, no database or storage call",
+  "samples": 100,
+  "distinct_artifacts": 100,
+  "distinct_logical_files": 1,
+  "distinct_storage_keys": 100,
+  "identity_sha256_16": "7c0b1b2dac729014",
+  "read_sha256_16": "75dcb7ff16475be0",
+  "resolver_sha256_16": "8ef5f14f4f2dd54e",
+  "read_selects_latest_per_logical_file": true,
+  "resolver_checks": {
+    "version": true,
+    "checksum": true,
+    "tenant": true,
+    "owner": true,
+    "active": true
+  }
+}

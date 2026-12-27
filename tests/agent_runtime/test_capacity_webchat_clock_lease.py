@@ -44,7 +44,6 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     renew_execution,
 )
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import RunService, reap_abandoned_runs
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -90,7 +89,11 @@ from muad_contracts.model_pool import (
     ProbeCallOwner,
     derive_model_key_resource_id,
 )
-from muad_contracts.platform_settings import default_platform_settings
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettingsSnapshot,
+    default_platform_settings,
+)
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 

@@ -48,6 +48,8 @@ def pool_limits(settings: SharedSettings, pool: HttpPoolName) -> httpx.Limits:
         return httpx.Limits(
             max_connections=settings.control_http_max_connections,
             max_keepalive_connections=settings.control_http_max_keepalive,
+            # 在内部 Uvicorn 的空闲期限前回收，避免 POST 复用到正在关闭的连接。
+            keepalive_expiry=4.0,
         )
     if pool == "model":
         return httpx.Limits(

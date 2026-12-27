@@ -48,6 +48,7 @@ from typing import Any, cast
 import sqlalchemy as sa
 from muad_common.leader_election import LeaderElector
 from muad_contracts import TaskStatus
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_logging import get_logger
 from sqlalchemy import Row
 from sqlalchemy.engine import CursorResult
@@ -69,7 +70,6 @@ from ..infrastructure.models.task import (
 from ..infrastructure.models.task_submission import TaskSubmission
 from ..metrics import record_loop_tick, record_schedule_retention
 from .platform_settings import resolve_platform_settings
-from .ports import PlatformSettingsClient
 from .result_repair import missing_result
 from .task_events import EntityType
 from .task_message_outbox import OUTBOX_PENDING

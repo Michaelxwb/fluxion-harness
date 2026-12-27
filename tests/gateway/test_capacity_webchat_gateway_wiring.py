@@ -1344,3 +1344,29 @@ async def test_inbound_requires_declared_channel_even_with_empty_snapshot(
                 assert result.status_code == 200
         assert not console_probe.principal_calls
     assert all(task.done() for task in live.values())
+
+
+async def test_registry_failure_closes_only_owned_redis_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_im_gateway import main
+    from muad_im_gateway.infrastructure.http_clients import build_gateway_http_pools
+
+    monkeypatch.setenv("CONSOLE_PLATFORM_URL", "http://console.invalid")
+    settings = SharedSettings()
+    pools = build_gateway_http_pools(settings)
+    redis, pubsub = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(main, "_build_redis", lambda settings: redis)
+    monkeypatch.setattr(main, "_build_pubsub_redis", AsyncMock(return_value=pubsub))
+    monkeypatch.setattr(main, "verify_redis_topology", AsyncMock())
+    monkeypatch.setattr(main, "build_channel_registry", Mock(side_effect=ValueError("bad registry")))
+    try:
+        with pytest.raises(ValueError, match="bad registry"):
+            await main._build_resources(settings, app.state.message_catalog, pools)
+        redis.aclose.assert_awaited_once_with()
+        pubsub.aclose.assert_awaited_once_with()
+        assert not pools.control.is_closed
+    finally:
+        await pools.aclose()

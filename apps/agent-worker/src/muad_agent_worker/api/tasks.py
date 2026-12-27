@@ -3,11 +3,11 @@ from __future__ import annotations
 import uuid
 from collections import Counter
 from datetime import datetime
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
-from muad_api import ApiResponse, AppError, ok, paginate
-from muad_api.error_codes import ErrorCode
+from muad_api import ApiResponse, ok, paginate
 from muad_api.security import require_internal_service
 from muad_contracts import CreateTaskRequest, TaskStatus, TaskType, TriggerType
 from muad_logging import get_logger
@@ -17,17 +17,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.submissions import (
-    ENDPOINT_CREATE_TASK,
     IDEMPOTENCY_HEADER,
+    SubmissionEndpoint,
     TaskSubmissionService,
     resolve_idempotency_key,
     submission_fingerprint,
 )
-from ..application.task_command_preflight import (
-    payload_adjudication_settings,
-    payload_skill_risk,
-    scan_task_payload,
-)
+from ..application.task_command_preflight import check_task_commands
 from ..application.task_service import TERMINAL_STATUSES, TaskProgress, TaskService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
@@ -225,40 +221,27 @@ async def create_task(
     settings_client: PlatformSettingsClientDep,
 ) -> ApiResponse[Any]:
     ensure_tenant_consistent(request, body.tenant_id)
-    command_decision = scan_task_payload(
-        body.execution_snapshot,
-        settings=payload_adjudication_settings(body.execution_snapshot),
-        skill_risk=payload_skill_risk(body.execution_snapshot),
-    )
-    if command_decision is not None:
-        # RULE-05：显式声明的命令在受理期拒绝；动态生成的命令由运行期审核兜底。
-        raise AppError(
-            ErrorCode.COMMON_VALIDATION_ERROR,
-            data={"reason": "TASK_COMMAND_BLOCKED", "decision": command_decision},
-        )
+    check_task_commands(body.execution_snapshot)
     submissions = TaskSubmissionService(session)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), body.idempotency_key)
     fingerprint = submission_fingerprint(
-        endpoint=ENDPOINT_CREATE_TASK,
+        endpoint=SubmissionEndpoint.TASKS,
         tenant_id=body.tenant_id,
         actor_user_id=body.actor_user_id,
         action=body,
     )
 
-    async def replay() -> ApiResponse[Any] | None:
-        row = await submissions.find_replay(
-            tenant_id=body.tenant_id,
-            idempotency_key=idempotency_key,
-            endpoint=ENDPOINT_CREATE_TASK,
-            fingerprint=fingerprint,
-        )
-        if row is None:
-            return None
-        return ok(request.app.state.message_catalog, row.response_json)
+    replay = partial(
+        submissions.find_replay,
+        tenant_id=body.tenant_id,
+        idempotency_key=idempotency_key,
+        endpoint=SubmissionEndpoint.TASKS,
+        fingerprint=fingerprint,
+    )
 
     already = await replay()
     if already is not None:
-        return already
+        return ok(request.app.state.message_catalog, already.response_json)
 
     try:
         async with session.begin_nested():
@@ -267,7 +250,7 @@ async def create_task(
             await submissions.record_in(
                 tenant_id=body.tenant_id,
                 idempotency_key=idempotency_key,
-                endpoint=ENDPOINT_CREATE_TASK,
+                endpoint=SubmissionEndpoint.TASKS,
                 actor_user_id=body.actor_user_id,
                 request_fingerprint=fingerprint,
                 response=response,
@@ -278,7 +261,7 @@ async def create_task(
         already = await replay()
         if already is None:
             raise
-        return already
+        return ok(request.app.state.message_catalog, already.response_json)
     await commit_and_wake(session, request, Wakeup.SUBMITTED)
     return ok(request.app.state.message_catalog, response)
 

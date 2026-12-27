@@ -1,0 +1,635 @@
+{
+ "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+ "method": "Console TCP with separate process registry, ephemeral PG, SQLAlchemy cursor and pool events; idle is before this case, server count cumulative; authentication precedes settings read",
+ "data": {
+  "runtime/owned": {
+   "idle": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {}
+    }
+   },
+   "success": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server_added": {
+     "runtime/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 2
+     }
+    },
+    "server_added": {
+     "runtime/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "runtime/shared": {
+   "idle": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 1,
+      "runtime/ok": 1
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server_added": {
+     "runtime/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 2
+     }
+    },
+    "server_added": {
+     "runtime/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "worker/owned": {
+   "idle": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 2,
+      "runtime/ok": 2
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server_added": {
+     "worker/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "worker/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "worker/failed": 2
+     }
+    },
+    "server_added": {
+     "worker/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "worker/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "worker/shared": {
+   "idle": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 2,
+      "runtime/ok": 2,
+      "worker/failed": 1,
+      "worker/ok": 1
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server_added": {
+     "worker/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "worker/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "worker/failed": 2
+     }
+    },
+    "server_added": {
+     "worker/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "worker/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "gateway/owned": {
+   "idle": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "runtime/failed": 2,
+      "runtime/ok": 2,
+      "worker/failed": 2,
+      "worker/ok": 2
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server_added": {
+     "gateway/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 2
+     }
+    },
+    "server_added": {
+     "gateway/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "gateway/shared": {
+   "idle": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 1,
+      "gateway/ok": 1,
+      "runtime/failed": 2,
+      "runtime/ok": 2,
+      "worker/failed": 2,
+      "worker/ok": 2
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": true,
+     "counts": {}
+    },
+    "server_added": {
+     "gateway/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 2
+     }
+    },
+    "server_added": {
+     "gateway/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "connector/owned": {
+   "idle": {
+    "client": {
+     "declared": false,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 2,
+      "gateway/ok": 2,
+      "runtime/failed": 2,
+      "runtime/ok": 2,
+      "worker/failed": 2,
+      "worker/ok": 2
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": false,
+     "counts": {}
+    },
+    "server_added": {
+     "runtime/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "connector/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "connector/failed": 2
+     }
+    },
+    "server_added": {
+     "runtime/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "connector/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  },
+  "connector/shared": {
+   "idle": {
+    "client": {
+     "declared": false,
+     "counts": {}
+    },
+    "server": {
+     "declared": true,
+     "counts": {
+      "gateway/failed": 2,
+      "gateway/ok": 2,
+      "runtime/failed": 3,
+      "runtime/ok": 3,
+      "worker/failed": 2,
+      "worker/ok": 2
+     }
+    }
+   },
+   "success": {
+    "client": {
+     "declared": false,
+     "counts": {}
+    },
+    "server_added": {
+     "runtime/ok": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "success",
+    "transport_error": null,
+    "GET": 1
+   },
+   "unauthorized": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "connector/failed": 1
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "FORBIDDEN",
+    "transport_error": null,
+    "GET": 1
+   },
+   "failure": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "connector/failed": 2
+     }
+    },
+    "server_added": {
+     "runtime/failed": 1
+    },
+    "db_added": {
+     "checkout": 1,
+     "select": 1,
+     "checkin": 1
+    },
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": null,
+    "GET": 1
+   },
+   "disconnect": {
+    "client": {
+     "declared": true,
+     "counts": {
+      "connector/failed": 3
+     }
+    },
+    "server_added": {},
+    "db_added": {},
+    "outcome": "COMMON_INTERNAL_ERROR",
+    "transport_error": "ConnectError",
+    "GET": 1
+   }
+  }
+ }
+}

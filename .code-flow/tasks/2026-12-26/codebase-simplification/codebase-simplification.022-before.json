@@ -1,0 +1,486 @@
+{
+  "commit": "e90d6d6cef0458e2ee23765646423a26bba5c43a",
+  "python": "3.12.13",
+  "pytest": "8.4.2",
+  "files": {
+    "core": {
+      "path": "tests/agent_core/test_skill_package.py",
+      "sha256": "65d446c7c02ddb3d9565d7c7652e4ad93aa3d22dc20fb15952dcd8cb8a7de5f5",
+      "lines": 256,
+      "tests": {
+        "test_agent_core_reexports_skill_sdk_names": 1,
+        "test_loads_manifest_from_frontmatter": 1,
+        "test_loads_invocation_contract_from_frontmatter": 1,
+        "test_invalid_invocation_contract_is_rejected": 1,
+        "test_manifest_version_is_read_from_legacy_json": 1,
+        "test_manifest_version_must_be_a_bounded_string": 1,
+        "test_execution_defaults_to_sync_and_label_is_optional": 1,
+        "test_missing_skill_md_is_rejected": 1,
+        "test_frontmatter_is_required": 1,
+        "test_unterminated_frontmatter_is_rejected": 1,
+        "test_bad_yaml_is_rejected": 1,
+        "test_missing_required_fields_are_rejected": 1,
+        "test_invalid_execution_mode_is_rejected": 1,
+        "test_scripts_are_sorted_and_filtered": 1,
+        "test_resources_include_references_and_assets": 1,
+        "test_scripts_empty_without_scripts_dir": 1,
+        "test_multiline_description_is_rejected": 1,
+        "test_multiline_name_and_platform_label_are_rejected": 1,
+        "test_oversized_description_is_rejected": 1,
+        "test_legacy_chinese_description_loads_without_editing_skill": 1,
+        "test_catalog_field_maxima_are_byte_based_and_inclusive": 1,
+        "test_catalog_fields_are_stripped": 1
+      }
+    },
+    "sdk": {
+      "path": "tests/sdk/test_skill_package.py",
+      "sha256": "48dee388fe5972221684d4ca8bb0655ad098fc1a25002ba2f02a632327b651cb",
+      "lines": 252,
+      "tests": {
+        "test_loads_manifest_and_instructions_from_skill_md": 1,
+        "test_execution_defaults_to_sync_and_label_is_optional": 1,
+        "test_missing_skill_md_is_rejected": 1,
+        "test_frontmatter_is_required": 1,
+        "test_unterminated_frontmatter_is_rejected": 1,
+        "test_bad_yaml_is_rejected": 1,
+        "test_missing_required_fields_are_rejected": 1,
+        "test_invalid_execution_mode_is_rejected": 1,
+        "test_scripts_are_sorted_and_filtered": 1,
+        "test_resources_include_references_and_assets": 1,
+        "test_scripts_and_resources_are_empty_without_directories": 1,
+        "test_javascript_scripts_are_discoverable": 1,
+        "test_invalid_manifest_entrypoint_is_rejected": 7,
+        "test_invalid_script_manifest_is_rejected": 3,
+        "test_entrypoint_with_nul_byte_is_a_package_error": 1,
+        "test_declared_entrypoint_missing_falls_back_instead_of_killing_the_package": 1,
+        "test_script_extension_check_is_case_insensitive": 1,
+        "test_result_contract_requires_supported_profile_and_exact_entrypoint": 5
+      }
+    }
+  },
+  "exports": {
+    "core": {
+      "SkillPackage": true,
+      "SkillManifest": true,
+      "SkillPackageError": true
+    },
+    "sdk": {
+      "SkillPackage": true,
+      "SkillManifest": true,
+      "SkillPackageError": true
+    }
+  },
+  "writer_ast": "48f3c184cab5de782e31017e8698859c7dff04962cc7ba388d6d4d7c3eef1564",
+  "identical_pairs": {
+    "test_missing_skill_md_is_rejected": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_missing_skill_md_is_rejected",
+      "to": "tests/sdk/test_skill_package.py::test_missing_skill_md_is_rejected",
+      "ast": "abde71ac33b1bc4bb03ee1c0940609dec4d97c6292b87b8341c3851775a6431f",
+      "conditions": [
+        "assert 'SKILL.md' in str(error.value)",
+        "pytest.raises(SkillPackageError)"
+      ],
+      "files": {},
+      "observed": [
+        {
+          "path": "missing",
+          "error": "SkillPackageError",
+          "message": "missing SKILL.md"
+        }
+      ]
+    },
+    "test_frontmatter_is_required": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_frontmatter_is_required",
+      "to": "tests/sdk/test_skill_package.py::test_frontmatter_is_required",
+      "ast": "90f5916d1bae949599d9787b42378b33929923de9c973b7b75dc872daa04a986",
+      "conditions": [
+        "pytest.raises(SkillPackageError)"
+      ],
+      "files": {
+        "skill": "directory",
+        "skill/SKILL.md": {
+          "size": 17,
+          "sha256": "06253f40993cd1b0dfff49d3cf08d63d02127d4c163f7ffebc1934bd76948eb1"
+        }
+      },
+      "observed": [
+        {
+          "path": "skill",
+          "error": "SkillPackageError",
+          "message": "SKILL.md must start with YAML frontmatter"
+        }
+      ]
+    },
+    "test_unterminated_frontmatter_is_rejected": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_unterminated_frontmatter_is_rejected",
+      "to": "tests/sdk/test_skill_package.py::test_unterminated_frontmatter_is_rejected",
+      "ast": "554ad8968d86dcf514c667d3f4ea5ee89f754c75a61176dd0398dc3318c9d7e2",
+      "conditions": [
+        "pytest.raises(SkillPackageError)"
+      ],
+      "files": {
+        "skill": "directory",
+        "skill/SKILL.md": {
+          "size": 15,
+          "sha256": "7f218c32d026326cb804662315fb45e13e4570c44f51fd0d9528b36bca43e91c"
+        }
+      },
+      "observed": [
+        {
+          "path": "skill",
+          "error": "SkillPackageError",
+          "message": "SKILL.md frontmatter is not terminated"
+        }
+      ]
+    },
+    "test_bad_yaml_is_rejected": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_bad_yaml_is_rejected",
+      "to": "tests/sdk/test_skill_package.py::test_bad_yaml_is_rejected",
+      "ast": "d2d3380a21b0fb035ae3a2574ae722f9ed245d5394b7dae771a591aaf2205525",
+      "conditions": [
+        "pytest.raises(SkillPackageError)"
+      ],
+      "files": {
+        "skill": "directory",
+        "skill/SKILL.md": {
+          "size": 39,
+          "sha256": "7a444976064537cd4e6f73b1d725f92fad9bc93ccff8cca94bd67f6d1a83c9ad"
+        }
+      },
+      "observed": [
+        {
+          "path": "skill",
+          "error": "SkillPackageError",
+          "message": "SKILL.md frontmatter is not valid YAML"
+        }
+      ]
+    },
+    "test_missing_required_fields_are_rejected": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_missing_required_fields_are_rejected",
+      "to": "tests/sdk/test_skill_package.py::test_missing_required_fields_are_rejected",
+      "ast": "06f69a6f61f72761f5107ef2b9c409d29194e73244710b2a63bfc53b028e3750",
+      "conditions": [
+        "pytest.raises(SkillPackageError)",
+        "pytest.raises(SkillPackageError)"
+      ],
+      "files": {
+        "a": "directory",
+        "a/SKILL.md": {
+          "size": 38,
+          "sha256": "780b8763e39d40b0bb1379cfe0bec303b10c19d9d5263bdc94bd91c20bbe303c"
+        },
+        "b": "directory",
+        "b/SKILL.md": {
+          "size": 38,
+          "sha256": "b3b9ea71356c0c648e2de8e95314f6c22ce0b38e2f51c147a181b6230fb13f34"
+        }
+      },
+      "observed": [
+        {
+          "path": "a",
+          "error": "SkillPackageError",
+          "message": "frontmatter requires a non-empty 'name'"
+        },
+        {
+          "path": "b",
+          "error": "SkillPackageError",
+          "message": "frontmatter requires a non-empty 'description'"
+        }
+      ]
+    },
+    "test_invalid_execution_mode_is_rejected": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_invalid_execution_mode_is_rejected",
+      "to": "tests/sdk/test_skill_package.py::test_invalid_execution_mode_is_rejected",
+      "ast": "c83614ab32b89694f9f397ff25013eb51793f3fcb1333b28602abc9786540f06",
+      "conditions": [
+        "pytest.raises(SkillPackageError)"
+      ],
+      "files": {
+        "skill": "directory",
+        "skill/SKILL.md": {
+          "size": 63,
+          "sha256": "0a8a04fd15004bc8f982f82043cc4cc5302568a1c63683864edb0246dc7f43e4"
+        }
+      },
+      "observed": [
+        {
+          "path": "skill",
+          "error": "SkillPackageError",
+          "message": "unsupported execution mode: later"
+        }
+      ]
+    },
+    "test_scripts_are_sorted_and_filtered": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_scripts_are_sorted_and_filtered",
+      "to": "tests/sdk/test_skill_package.py::test_scripts_are_sorted_and_filtered",
+      "ast": "7ff9eac5ce92eec54ab49c421136e849f43919729debf2576a41a1bc712e33e8",
+      "conditions": [
+        "assert names == ['a.py', 'b.py']"
+      ],
+      "files": {
+        "skill": "directory",
+        "skill/SKILL.md": {
+          "size": 46,
+          "sha256": "3e79bff6a991a70376c414756f6ef638c0c412b9fb696cfa9ba5a334cda5b63d"
+        },
+        "skill/scripts": "directory",
+        "skill/scripts/a.py": {
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "skill/scripts/b.py": {
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "skill/scripts/notes.txt": {
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "observed": [
+        {
+          "path": "skill",
+          "scripts": [
+            "a.py",
+            "b.py"
+          ],
+          "resources": [],
+          "execution": "SYNC",
+          "label": null,
+          "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+        }
+      ]
+    },
+    "test_resources_include_references_and_assets": {
+      "from_path": "tests/agent_core/test_skill_package.py::test_resources_include_references_and_assets",
+      "to": "tests/sdk/test_skill_package.py::test_resources_include_references_and_assets",
+      "ast": "83f8a962387132d8ec7541e04d068187770d5154c33b9cc25c4c4eb82948c813",
+      "conditions": [
+        "assert names == ['template.txt', 'guide.md']"
+      ],
+      "files": {
+        "skill": "directory",
+        "skill/SKILL.md": {
+          "size": 46,
+          "sha256": "3e79bff6a991a70376c414756f6ef638c0c412b9fb696cfa9ba5a334cda5b63d"
+        },
+        "skill/assets": "directory",
+        "skill/assets/template.txt": {
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "skill/references": "directory",
+        "skill/references/guide.md": {
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "skill/scripts": "directory",
+        "skill/scripts/main.py": {
+          "size": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "observed": [
+        {
+          "path": "skill",
+          "scripts": [
+            "main.py"
+          ],
+          "resources": [
+            "template.txt",
+            "guide.md"
+          ],
+          "execution": "SYNC",
+          "label": null,
+          "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+        }
+      ]
+    }
+  },
+  "retained": {
+    "test_loads_manifest_from_frontmatter": {
+      "reason": "different markdown body and instructions assertion",
+      "core": {
+        "files": {
+          "policy-check": "directory",
+          "policy-check/SKILL.md": {
+            "size": 113,
+            "sha256": "4aee006e2c14b68092bfd410c32c101ac154036794fd5fbb788671990f41c7ae"
+          }
+        },
+        "observed": [
+          {
+            "path": "policy-check",
+            "scripts": [],
+            "resources": [],
+            "execution": "ASYNC",
+            "label": "example-platform",
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+          }
+        ]
+      },
+      "sdk": {
+        "files": {
+          "policy-check": "directory",
+          "policy-check/SKILL.md": {
+            "size": 139,
+            "sha256": "115df6489ad35d34e5604e2ddc2ada5887d3139e1ca3348d3225c810487330ff"
+          }
+        },
+        "observed": [
+          {
+            "path": "policy-check",
+            "scripts": [],
+            "resources": [],
+            "execution": "ASYNC",
+            "label": "example-platform",
+            "instructions_sha256": "d0e870f6986291b24d9b36931efec52dc2ddcc97414e7d6071c4eb1aa860a8cf"
+          }
+        ]
+      },
+      "sdk_name": "test_loads_manifest_and_instructions_from_skill_md"
+    },
+    "test_execution_defaults_to_sync_and_label_is_optional": {
+      "reason": "additional SDK SkillManifest type assertion",
+      "core": {
+        "files": {
+          "skill": "directory",
+          "skill/SKILL.md": {
+            "size": 52,
+            "sha256": "465481613687e077af7d42b8743d15c762dcbfd6dbfa2745038137ca1e2fb940"
+          }
+        },
+        "observed": [
+          {
+            "path": "skill",
+            "scripts": [],
+            "resources": [],
+            "execution": "SYNC",
+            "label": null,
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+          }
+        ]
+      },
+      "sdk": {
+        "files": {
+          "skill": "directory",
+          "skill/SKILL.md": {
+            "size": 52,
+            "sha256": "465481613687e077af7d42b8743d15c762dcbfd6dbfa2745038137ca1e2fb940"
+          }
+        },
+        "observed": [
+          {
+            "path": "skill",
+            "scripts": [],
+            "resources": [],
+            "execution": "SYNC",
+            "label": null,
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+          }
+        ]
+      },
+      "sdk_name": "test_execution_defaults_to_sync_and_label_is_optional"
+    },
+    "test_scripts_empty_without_scripts_dir": {
+      "reason": "two separate loads in core, one shared object in SDK",
+      "core": {
+        "files": {
+          "skill": "directory",
+          "skill/SKILL.md": {
+            "size": 46,
+            "sha256": "3e79bff6a991a70376c414756f6ef638c0c412b9fb696cfa9ba5a334cda5b63d"
+          }
+        },
+        "observed": [
+          {
+            "path": "skill",
+            "scripts": [],
+            "resources": [],
+            "execution": "SYNC",
+            "label": null,
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+          },
+          {
+            "path": "skill",
+            "scripts": [],
+            "resources": [],
+            "execution": "SYNC",
+            "label": null,
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+          }
+        ]
+      },
+      "sdk": {
+        "files": {
+          "skill": "directory",
+          "skill/SKILL.md": {
+            "size": 46,
+            "sha256": "3e79bff6a991a70376c414756f6ef638c0c412b9fb696cfa9ba5a334cda5b63d"
+          }
+        },
+        "observed": [
+          {
+            "path": "skill",
+            "scripts": [],
+            "resources": [],
+            "execution": "SYNC",
+            "label": null,
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979"
+          }
+        ]
+      },
+      "sdk_name": "test_scripts_and_resources_are_empty_without_directories"
+    },
+    "test_loads_invocation_contract_from_frontmatter": {
+      "reason": "Core-only invocation contract",
+      "core": {
+        "files": {
+          "policy-check": "directory",
+          "policy-check/SKILL.md": {
+            "size": 251,
+            "sha256": "32aa36aad494f7f77a3d0be4592bee599cff67e092cf18b777ce9a36a3f13f14"
+          }
+        },
+        "observed": [
+          {
+            "path": "policy-check",
+            "scripts": [],
+            "resources": [],
+            "execution": "SYNC",
+            "label": null,
+            "instructions_sha256": "e2151f8490121dc5e6fd36c1d4e00b6da5593595e3eb8ece76c1d0ec3f310979",
+            "contract_kind": "argv",
+            "required": [
+              "company-id"
+            ]
+          }
+        ]
+      }
+    },
+    "test_invalid_invocation_contract_is_rejected": {
+      "reason": "Core-only invocation contract",
+      "core": {
+        "files": {
+          "policy-check": "directory",
+          "policy-check/SKILL.md": {
+            "size": 182,
+            "sha256": "2ed99769363d746383000100a16c6c6f241c95d81ff7472ec93e503c4a8adea9"
+          }
+        },
+        "observed": [
+          {
+            "path": "policy-check",
+            "error": "SkillPackageError",
+            "message": "frontmatter 'invocation_contract' is invalid: invocation: Input should be 'argv' or 'stdin'"
+          }
+        ]
+      }
+    }
+  },
+  "notes": [
+    "CI fast (Agent Core) and runtime (SDK) both execute in check.yml.",
+    "Core inherits no_datastore, SDK original markers unchanged. No suite-level skip, xfail, domain-specific tmp_path fixture or test dependency.",
+    "Only filesystem fixtures were constructed outside task finish. Actual pytest invocation is reserved for finish."
+  ]
+}

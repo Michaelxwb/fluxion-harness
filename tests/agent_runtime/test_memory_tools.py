@@ -299,7 +299,7 @@ async def test_memory_definitions_isolate_nested_schemas_and_handlers(async_tool
 
 
 async def test_recall_preserves_utf8_item_and_envelope_budget(async_tool_database):
-    from muad_agent_runtime.application.memory_tools import _recall_payload, _recall_selection, _record
+    from muad_agent_runtime.application.memory_tools import _recall_payload, _recall_selection
 
     from tests.agent_runtime.memory_cache_support import cache, queries, query_counts
 
@@ -309,7 +309,7 @@ async def test_recall_preserves_utf8_item_and_envelope_budget(async_tool_databas
         snapshot = await queries(async_tool_database).read_snapshot(cache(async_tool_database, ctx).scope)
     assert counts == {"full": 1, "head": 0}
     rows = {row.memory_key: row for row in snapshot.rows}
-    selected = _recall_selection([_record(row) for row in rows.values()], None, "LIST", 3, snapshot.as_of)
+    selected = _recall_selection([row.as_record() for row in rows.values()], None, "LIST", 3, snapshot.as_of)
     del rows[selected[1].record.memory_key]
     text = _recall_payload(selected, rows, max_bytes=8192)
     items = json.loads(text)["items"]

@@ -3,6 +3,7 @@ import json
 import re
 import uuid
 from collections.abc import Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,6 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_agent_core.adjudication.settings import AdjudicationSettings
-from muad_agent_runtime.application.context_settings import frozen_learning_payload
 from muad_agent_runtime.application.run_service import snapshot_policy
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
@@ -35,6 +35,7 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import CompletionMode, OperationStatus, ResolveDefinitionResponse
 from muad_contracts.egress_budget import EffectiveEgressBudget
+from muad_contracts.platform_settings import LearningSettings
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
     ADMISSION_EXECUTION_STATUS_HEADER,
@@ -83,12 +84,16 @@ def _attachment_ref(storage_key: str) -> dict[str, Any]:
     }
 
 
-def _expected_hash(resolved: ResolveDefinitionResponse) -> str:
-    from muad_agent_runtime.infrastructure.runtime_snapshot_store import snapshot_content_hash
+def _expected_policy() -> dict[str, object]:
+    # 真实创建路径还冻结成员事实，该租户的模型没有成员。
+    return {
+        **snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env()),
+        "learning": asdict(LearningSettings()),
+        "egress_budget": EffectiveEgressBudget().model_dump(mode="json"),
+    }
 
-    policy = snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env())
-    policy["learning"] = frozen_learning_payload({})
-    policy["egress_budget"] = EffectiveEgressBudget().model_dump(mode="json")
+
+def _expected_hash(resolved: ResolveDefinitionResponse) -> str:
     return snapshot_content_hash(
         {
             "schema_version": 1,
@@ -100,7 +105,7 @@ def _expected_hash(resolved: ResolveDefinitionResponse) -> str:
             },
             "skill_catalog_json": [skill.model_dump(mode="json") for skill in resolved.skills],
             "mcp_catalog_json": [server.model_dump(mode="json") for server in resolved.mcp_servers],
-            "policy_json": policy,
+            "policy_json": _expected_policy(),
             "prompt_template_version": "1",
         }
     )
@@ -184,12 +189,7 @@ async def _insert_run(
         return conversation.id, run.id
 
 
-async def test_create_run_streams_events_and_persists_records(
-    client: AsyncClient,
-    tenant: TenantContext,
-    resolved: ResolveDefinitionResponse,
-) -> None:
-    response = await client.post("/v1/runs", json=_payload(tenant), headers=_headers(tenant))
+def _assert_admission_stream(response: Response) -> tuple[uuid.UUID, uuid.UUID]:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.headers["cache-control"] == "no-cache"
@@ -217,9 +217,30 @@ async def test_create_run_streams_events_and_persists_records(
     assert events[-1]["data"]["status"] == "COMPLETED"
     assert events[-1]["data"]["final_text"]
 
-    run_id = uuid.UUID(first["run_id"])
-    conversation_id = uuid.UUID(first["data"]["conversation_id"])
+    return uuid.UUID(first["run_id"]), uuid.UUID(first["data"]["conversation_id"])
 
+
+def _assert_snapshot(
+    snapshot: RuntimeSnapshot, tenant: TenantContext, resolved: ResolveDefinitionResponse,
+) -> None:
+    assert snapshot.tenant_id == tenant.tenant_id
+    assert snapshot.prompt_template_version == "1"
+    assert snapshot.policy_json == _expected_policy()
+    assert snapshot.agent_revision == resolved.agent.revision
+    assert snapshot.model_revision == resolved.model.revision
+    assert snapshot.agent_json["key"] == resolved.agent.key
+    assert snapshot.skill_catalog_json[0]["key"] == resolved.skills[0].key
+    assert snapshot.mcp_catalog_json[0]["key"] == resolved.mcp_servers[0].key
+    assert snapshot.content_hash == _expected_hash(resolved)
+
+
+async def test_create_run_streams_events_and_persists_records(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+) -> None:
+    response = await client.post("/v1/runs", json=_payload(tenant), headers=_headers(tenant))
+    run_id, conversation_id = _assert_admission_stream(response)
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, run_id)
         assert run is not None
@@ -231,19 +252,7 @@ async def test_create_run_streams_events_and_persists_records(
 
         snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
         assert snapshot is not None
-        assert snapshot.tenant_id == tenant.tenant_id
-        assert snapshot.prompt_template_version == "1"
-        # 真实创建路径的 policy_json = 直构策略 + 冻结的成员事实（该租户模型没有成员 ⇒ 空列表）
-        expected = snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env())
-        expected["learning"] = frozen_learning_payload({})
-        expected["egress_budget"] = EffectiveEgressBudget().model_dump(mode="json")
-        assert snapshot.policy_json == expected
-        assert snapshot.agent_revision == resolved.agent.revision
-        assert snapshot.model_revision == resolved.model.revision
-        assert snapshot.agent_json["key"] == resolved.agent.key
-        assert snapshot.skill_catalog_json[0]["key"] == resolved.skills[0].key
-        assert snapshot.mcp_catalog_json[0]["key"] == resolved.mcp_servers[0].key
-        assert snapshot.content_hash == _expected_hash(resolved)
+        _assert_snapshot(snapshot, tenant, resolved)
 
         rows = (
             await session.scalars(

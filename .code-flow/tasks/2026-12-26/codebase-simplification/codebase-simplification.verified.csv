@@ -1,0 +1,37 @@
+task_id,title,status,tests,dirty,tests_changed,verified_head,verification
+TASK-001,核对改动归属并校准容量采集,done,1,True,False,c51b7bd40b79,- 2026-12-27T03:00:33.762Z PASS commands=1/1 executed=1 deduped=0 elapsed=106434ms tests=a19d56dbea2c head=c51b7bd40b79 dirty=1
+TASK-002,冻结真实 Worker 工作区负载及全链路基线,done,1,True,False,b69a5b2a5b89,- 2026-12-27T03:33:39.828Z PASS commands=1/1 executed=1 deduped=0 elapsed=67466ms tests=70e71aea5f0b head=b69a5b2a5b89 dirty=1
+TASK-003,让工作区结算与释放只接受本次有效租约,done,2,True,True,418788137ca7,- 2026-12-27T03:43:34.440Z PASS commands=2/2 executed=2 deduped=0 elapsed=59120ms tests=195d9b98cc0e head=418788137ca7 dirty=1 tests-changed
+TASK-004,保护新建和续跑中已提交或结果未知的附件,done,1,True,False,418788137ca7,- 2026-12-27T03:48:37.855Z PASS commands=1/1 executed=1 deduped=0 elapsed=27638ms tests=ea171fe73d00 head=418788137ca7 dirty=1
+TASK-005,让 TASK 导出准确报告来源事件截断,done,1,True,False,418788137ca7,- 2026-12-27T03:44:16.310Z PASS commands=1/1 executed=1 deduped=0 elapsed=15022ms tests=f93436fa6f9e head=418788137ca7 dirty=1
+TASK-006,工具结果部分外置失败时整轮内联且只计一次,done,1,True,False,418788137ca7,- 2026-12-27T03:44:01.069Z PASS commands=1/1 executed=1 deduped=0 elapsed=26399ms tests=c505fe56a10e head=418788137ca7 dirty=1
+TASK-007,统一设置快照读侧校验，拒绝合并受理中的非法物料,done,2,True,True,735152c6d10a,- 2026-12-27T03:59:52.158Z PASS commands=2/2 executed=2 deduped=0 elapsed=92386ms tests=551b5ee9ebe4 head=735152c6d10a dirty=1 tests-changed
+TASK-008,修复 Skill 和 MCP 授权的读写权限与单次反馈,done,1,True,False,735152c6d10a,- 2026-12-27T04:04:36.608Z PASS commands=1/1 executed=1 deduped=0 elapsed=18164ms tests=ea42a1ccae4a head=735152c6d10a dirty=1
+TASK-009,让后台任务和定时任务的页码、行与重试状态一致,done,1,True,False,0134eb3a897a,- 2026-12-27T04:52:38.429Z PASS commands=1/1 executed=1 deduped=0 elapsed=18788ms tests=b0938ba84d2f head=0134eb3a897a dirty=1
+TASK-010,统一实时、恢复与外置结果的 UTF-8 预览,done,1,True,True,0134eb3a897a,- 2026-12-27T04:27:51.677Z PASS commands=1/1 executed=1 deduped=0 elapsed=25703ms tests=1b2868a3f3bd head=0134eb3a897a dirty=1 tests-changed
+TASK-011,统一主模型与 Worker 摘要的数值参数读取,done,1,True,True,31792f3901d1,- 2026-12-27T05:26:55.582Z PASS commands=1/1 executed=1 deduped=0 elapsed=106747ms tests=90ac1d92ef94 head=31792f3901d1 dirty=1 tests-changed
+TASK-012,统一平台会话报告中明确失败的平台识别,done,1,True,True,b69a5b2a5b89,- 2026-12-27T05:28:52.898Z PASS commands=1/1 executed=1 deduped=0 elapsed=39839ms tests=2813073d2a42 head=b69a5b2a5b89 dirty=1 tests-changed
+TASK-013,用两次有序写入减少工作区获取和配额查询,done,2,True,True,9efb68ed82fd,- 2026-12-27T04:28:53.419Z PASS commands=2/2 executed=2 deduped=0 elapsed=30724ms tests=ce2399bee91d head=9efb68ed82fd dirty=1 tests-changed
+TASK-014,对新建与续跑的暂存附件批量核属并保留首错,done,1,True,False,0134eb3a897a,- 2026-12-27T04:51:45.023Z PASS commands=1/1 executed=1 deduped=0 elapsed=42237ms tests=3a7d927e659b head=0134eb3a897a dirty=1
+TASK-015,仅在可证明为空时省去导出子查询和保存点,done,1,True,False,735152c6d10a,- 2026-12-27T04:06:30.163Z PASS commands=1/1 executed=1 deduped=0 elapsed=17815ms tests=68d60d28c2bb head=735152c6d10a dirty=1
+TASK-016,共用延迟累计桶及预计算后缀，逐桶核对两宿主,done,1,True,True,b69a5b2a5b89,- 2026-12-27T05:30:41.300Z PASS commands=1/1 executed=1 deduped=0 elapsed=83105ms tests=5e6a389aa018 head=b69a5b2a5b89 dirty=1 tests-changed
+TASK-017,统一 Redis 种子文本拆分并保留各端连接归属,done,1,True,True,e90d6d6cef04,- 2026-12-27T04:58:06.712Z PASS commands=1/1 executed=1 deduped=0 elapsed=106460ms tests=4e5e58ec82f4 head=e90d6d6cef04 dirty=1 tests-changed
+TASK-018,按两种取码规则复用 HTTP 响应处理,done,1,True,True,31792f3901d1,- 2026-12-27T05:22:25.326Z PASS commands=1/1 executed=1 deduped=0 elapsed=81448ms tests=d8d71298bc9a head=31792f3901d1 dirty=1 tests-changed
+TASK-019,合并四身份设置 GET 客户端并切换全部消费点,done,4,True,True,ab93d1fba8c5,- 2026-12-27T06:33:26.423Z PASS commands=4/4 executed=4 deduped=0 elapsed=564699ms tests=da4dd1252c38 head=ab93d1fba8c5 dirty=1 tests-changed
+TASK-020,复用同域的真实 HTTP 监听和服务退出夹具,done,1,True,True,9acbd4bc96d5,- 2026-12-27T06:58:21.032Z PASS commands=1/1 executed=1 deduped=0 elapsed=110042ms tests=9fc8ed18a10d head=9acbd4bc96d5 dirty=1 tests-changed
+TASK-021,共用四域表结构测试的三类差异比较,done,1,True,True,e90d6d6cef04,- 2026-12-27T04:52:03.760Z PASS commands=1/1 executed=1 deduped=0 elapsed=18539ms tests=e2452514431f head=e90d6d6cef04 dirty=1 tests-changed
+TASK-022,核对 SkillPackage 八对解析用例并保留宿主集成覆盖,done,1,True,False,e90d6d6cef04,- 2026-12-27T04:58:17.759Z PASS commands=1/1 executed=1 deduped=0 elapsed=10846ms tests=4bacc5a05683 head=e90d6d6cef04 dirty=1
+TASK-023,收敛前端五组检查、打包和编译辅助,done,1,True,True,31792f3901d1,- 2026-12-27T05:25:08.637Z PASS commands=1/1 executed=1 deduped=0 elapsed=60301ms tests=d9843cec7944 head=31792f3901d1 dirty=1 tests-changed
+TASK-024,保留九个 Playwright 入口并按域复用启动配置,done,1,True,False,735152c6d10a,- 2026-12-27T04:04:04.632Z PASS commands=1/1 executed=1 deduped=0 elapsed=15383ms tests=96582d7c21ed head=735152c6d10a dirty=1
+TASK-025,核对并收敛授权名单的读取与搜索,done,1,True,False,ab93d1fba8c5,- 2026-12-27T06:01:33.459Z PASS commands=1/1 executed=1 deduped=0 elapsed=20695ms tests=029a61fc0620 head=ab93d1fba8c5 dirty=1
+TASK-026,按名单字段核验 Skill 和 MCP 用户查询成本,done,1,True,True,31792f3901d1,- 2026-12-27T05:35:18.799Z PASS commands=1/1 executed=1 deduped=0 elapsed=15561ms tests=f1b2cd9c4d22 head=31792f3901d1 dirty=1 tests-changed
+TASK-027,复核两张任务列表与触发历史的分页计算,done,1,True,True,ab93d1fba8c5,- 2026-12-27T05:57:11.311Z PASS commands=1/1 executed=1 deduped=0 elapsed=23837ms tests=e8e555744ef1 head=ab93d1fba8c5 dirty=1 tests-changed
+TASK-028,验证不可变文件下载并复用单项保存反馈,done,1,True,True,f8906070f87a,- 2026-12-27T06:49:10.314Z PASS commands=1/1 executed=1 deduped=0 elapsed=22161ms tests=cdb50a34a5a8 head=f8906070f87a dirty=1 tests-changed
+TASK-029,核对 Console 凭据与配额的幂等回执边界,done,2,True,True,b69a5b2a5b89,- 2026-12-27T05:35:03.013Z PASS commands=2/2 executed=2 deduped=0 elapsed=31414ms tests=39808b16a50c head=b69a5b2a5b89 dirty=1 tests-changed
+TASK-030,在一次受理的同一修订内复用完整设置解析,done,2,True,True,9acbd4bc96d5,- 2026-12-27T07:11:54.633Z PASS commands=2/2 executed=2 deduped=0 elapsed=249636ms tests=4f60767a6592 head=9acbd4bc96d5 dirty=1 tests-changed
+TASK-031,核对 Fire 权威复查的两条分支与租约反转,done,1,True,True,9acbd4bc96d5,- 2026-12-27T07:14:55.007Z PASS commands=1/1 executed=1 deduped=0 elapsed=158814ms tests=13e98a46a959 head=9acbd4bc96d5 dirty=1 tests-changed
+TASK-032,按真实授权、聚合与回执验证 IM 局部复用,done,2,True,True,2ae5a56d885e,- 2026-12-27T07:29:45.701Z PASS commands=2/2 executed=2 deduped=0 elapsed=212037ms tests=81339ee5b6eb head=2ae5a56d885e dirty=1 tests-changed
+TASK-033,把审核策略的工具原名查找交给现有注册表,done,1,True,True,f8906070f87a,- 2026-12-27T06:23:28.328Z PASS commands=1/1 executed=1 deduped=0 elapsed=26553ms tests=042056294e85 head=f8906070f87a dirty=1 tests-changed
+TASK-034,复核上期已移除的四项与现存四处 Python 删除候选,done,1,True,True,b69a5b2a5b89,- 2026-12-27T07:52:57.709Z PASS commands=1/1 executed=1 deduped=0 elapsed=230935ms tests=da8bc1ca74af head=b69a5b2a5b89 dirty=1 tests-changed
+TASK-035,先迁移样式契约再裁决占位页和双语词条,done,1,True,True,6c0f725ba688,- 2026-12-27T07:12:15.993Z PASS commands=1/1 executed=1 deduped=0 elapsed=21158ms tests=79762ef3a99c head=6c0f725ba688 dirty=1 tests-changed
+TASK-036,用最初基线验收完整候选、净减量与回退,done,2,True,True,b69a5b2a5b89,- 2026-12-27T09:27:56.781Z PASS commands=2/2 executed=2 deduped=0 elapsed=168336ms tests=5b0713ef42d7 head=b69a5b2a5b89 dirty=1 tests-changed

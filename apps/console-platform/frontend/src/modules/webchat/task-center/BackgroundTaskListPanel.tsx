@@ -119,13 +119,49 @@ function TaskRow(props: {
   );
 }
 
+function ListFeedback(props: BackgroundTaskListPanelProps) {
+  const { t } = useTranslation();
+  const { state } = props;
+  if (isNotFoundCode(state.errorCode)) {
+    return (
+      <div className="chat-task-center-state" data-testid="chat-task-center-not-found" role="alert">
+        {t('chat.taskCenter.error.notFound')}
+      </div>
+    );
+  }
+  if (state.errorCode !== null) {
+    return (
+      <div className="chat-task-center-error" data-testid="chat-background-error">
+        <Banner type="danger" closeIcon={null} description={t('chat.taskCenter.background.loadFailed')} />
+        <Button size="small" data-testid="chat-background-retry" onClick={props.onRefresh}>
+          {t('chat.taskCenter.list.retry')}
+        </Button>
+        <span className="chat-task-center-error-code">
+          {t('chat.taskCenter.error.codeSuffix', { code: state.errorCode })}
+        </span>
+      </div>
+    );
+  }
+  if (state.items.length > 0) return null;
+  if (state.phase === 'LOADING') {
+    return (
+      <div className="chat-task-center-loading" data-testid="chat-task-center-loading">
+        <Skeleton placeholder={<Skeleton.Paragraph rows={3} />} loading />
+      </div>
+    );
+  }
+  if (state.phase !== 'READY') return null;
+  return (
+    <div className="chat-task-center-empty" data-testid="chat-background-empty">
+      <Empty description={t('chat.taskCenter.background.empty')} />
+      <p>{t('chat.taskCenter.background.emptyHint')}</p>
+    </div>
+  );
+}
+
 export function BackgroundTaskListPanel(props: BackgroundTaskListPanelProps) {
   const { t } = useTranslation();
   const { state } = props;
-  const showError = state.errorCode !== null && !isNotFoundCode(state.errorCode);
-  const notFound = isNotFoundCode(state.errorCode);
-  const firstLoad = state.phase === 'LOADING' && state.items.length === 0;
-
   return (
     <section
       className="chat-task-center"
@@ -138,11 +174,7 @@ export function BackgroundTaskListPanel(props: BackgroundTaskListPanelProps) {
         {props.agents === undefined || props.agents.length === 0 ? (
           <span className="chat-task-center-agent-scope">{t('chat.taskCenter.agentFilter.all')}</span>
         ) : (
-          <AgentFilter
-            agents={props.agents}
-            agentId={state.filters.agentId}
-            onChange={props.onAgentChange}
-          />
+          <AgentFilter agents={props.agents} agentId={state.filters.agentId} onChange={props.onAgentChange} />
         )}
         <Button
           size="small"
@@ -154,56 +186,14 @@ export function BackgroundTaskListPanel(props: BackgroundTaskListPanelProps) {
           {t('chat.taskCenter.list.refresh')}
         </Button>
       </header>
-
-      {notFound ? (
-        <div className="chat-task-center-state" data-testid="chat-task-center-not-found" role="alert">
-          {t('chat.taskCenter.error.notFound')}
-        </div>
-      ) : null}
-      {showError ? (
-        <div className="chat-task-center-error" data-testid="chat-background-error">
-          <Banner
-            type="danger"
-            closeIcon={null}
-            description={t('chat.taskCenter.background.loadFailed')}
-          />
-          <Button size="small" data-testid="chat-background-retry" onClick={props.onRefresh}>
-            {t('chat.taskCenter.list.retry')}
-          </Button>
-          {state.errorCode === null ? null : (
-            <span className="chat-task-center-error-code">
-              {t('chat.taskCenter.error.codeSuffix', { code: state.errorCode })}
-            </span>
-          )}
-        </div>
-      ) : null}
-
-      {firstLoad ? (
-        <div className="chat-task-center-loading" data-testid="chat-task-center-loading">
-          <Skeleton placeholder={<Skeleton.Paragraph rows={3} />} loading />
-        </div>
-      ) : null}
-
-      {!firstLoad && !notFound && state.items.length === 0 ? (
-        <div className="chat-task-center-empty" data-testid="chat-background-empty">
-          <Empty description={t('chat.taskCenter.background.empty')} />
-          <p>{t('chat.taskCenter.background.emptyHint')}</p>
-        </div>
-      ) : null}
-
+      <ListFeedback {...props} />
       {state.items.length > 0 ? (
         <ul className="chat-schedule-list" data-testid="chat-background-task-list" role="list">
           {state.items.map((item) => (
-            <TaskRow
-              key={item.task_id}
-              item={item}
-              agents={props.agents}
-              onOpen={props.onOpen}
-            />
+            <TaskRow key={item.task_id} item={item} agents={props.agents} onOpen={props.onOpen} />
           ))}
         </ul>
       ) : null}
-
       {state.items.length > 0 && state.pageSize > 0 ? (
         <PaginationFooter
           page={state.page}

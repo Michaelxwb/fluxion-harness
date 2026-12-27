@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -31,7 +31,6 @@ from muad_contracts import (
     RunStatus,
     web_surface_channels_from_settings,
 )
-from muad_contracts.platform_settings import parse_platform_settings
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only
@@ -151,11 +150,6 @@ def derive_title(text: str, *, has_attachments: bool, locale: str) -> str | None
 def display_title(title: str | None) -> str:
     """空会话的读取层显示占位（不落库、不改写行）。"""
     return title if title else NEW_CONVERSATION_TITLE
-
-
-def title_locale_of(settings: Mapping[str, Any] | None) -> str:
-    """标题占位 locale：与执行默认同一份平台设置快照；坏文档在此显式失败，不静默回退。"""
-    return parse_platform_settings(settings).locale.default_locale
 
 
 def conversation_recency_key() -> ColumnElement[datetime]:

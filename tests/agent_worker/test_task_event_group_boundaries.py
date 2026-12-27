@@ -40,7 +40,7 @@ from muad_agent_worker.infrastructure import db as worker_db
 from muad_agent_worker.infrastructure.models.task import TaskExecution, TaskExecutionCheckpoint
 from muad_contracts import TaskStatus, ToolRetrySafety
 from sqlalchemy import event, func, select, text, update
-from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from agent_worker.conftest import TenantContext
@@ -100,6 +100,13 @@ async def _payloads(tenant: TenantContext, execution_id: uuid.UUID) -> list[dict
     return [dict(item.payload_json) for item in await fetch_events(tenant, execution_id)]
 
 
+def _model_events(tenant: TenantContext, task: TaskExecution) -> tuple[TaskEventSeed, TaskEventSeed]:
+    return (
+        _seed(tenant, task.id, TaskEventType.MODEL_CALL, {"state": "STARTED"}),
+        _seed(tenant, task.id, TaskEventType.MODEL_CALL, {"state": "COMPLETED"}),
+    )
+
+
 async def test_task_event_batcher_merges_ready_groups_with_continuous_seq_and_wake_dedupe(
     tenant: TenantContext,
 ) -> None:
@@ -111,29 +118,10 @@ async def test_task_event_batcher_merges_ready_groups_with_continuous_seq_and_wa
         wakes.append((tenant_id, execution_id))
 
     batcher = TaskEventBatcher(tenant.session_factory, wake=wake, max_batch=32)
-    engine = worker_db.get_engine().sync_engine
-    selects = [0]
-
-    def listener(
-        conn: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        del conn, cursor, parameters, context, executemany
-        if "FROM task.task_execution" in statement and "FOR UPDATE" in statement:
-            selects[0] += 1
-
-    event.listen(engine, "before_cursor_execute", listener)
-    try:
+    with capture_statements() as statements:
         group_first_a = batcher.submit_group(
             ExecutionIdentity.from_task(first),
-            (
-                _seed(tenant, first.id, TaskEventType.MODEL_CALL, {"state": "STARTED"}),
-                _seed(tenant, first.id, TaskEventType.MODEL_CALL, {"state": "COMPLETED"}),
-            ),
+            _model_events(tenant, first),
         )
         group_first_b = batcher.submit_group(
             ExecutionIdentity.from_task(first),
@@ -146,13 +134,12 @@ async def test_task_event_batcher_merges_ready_groups_with_continuous_seq_and_wa
         first_a, first_b, second_result = await asyncio.gather(
             group_first_a, group_first_b, group_second
         )
-    finally:
-        event.remove(engine, "before_cursor_execute", listener)
 
     assert first_a == (1, 2)
     assert first_b == (3,)
     assert second_result == (1,)
-    assert selects[0] == 1, "同批多 Execution 只发一次 TaskExecution 校验/锁查询"
+    selects = [sql for sql in statements if "FROM task.task_execution" in sql and "FOR UPDATE" in sql]
+    assert len(selects) == 1, "同批多 Execution 只发一次 TaskExecution 校验/锁查询"
     assert [int(row.seq) for row in await fetch_events(tenant, first.id)] == [1, 2, 3]
     assert [int(row.seq) for row in await fetch_events(tenant, second.id)] == [1]
     assert sorted(wakes) == sorted(
@@ -160,8 +147,32 @@ async def test_task_event_batcher_merges_ready_groups_with_continuous_seq_and_wa
     )
 
 
+async def _assert_insert_rollback(
+    tenant: TenantContext, batcher: TaskEventBatcher, task: TaskExecution
+) -> None:
+    engine = worker_db.get_engine().sync_engine
+    failed = False
+
+    def blow_up(conn: object, cursor: object, statement: str, *_: object) -> None:
+        nonlocal failed
+        if not failed and "INSERT INTO task.task_event" in statement:
+            failed = True
+            raise RuntimeError("injected task_event insert failure")
+
+    event.listen(engine, "before_cursor_execute", blow_up)
+    try:
+        with pytest.raises(RuntimeError, match="injected"):
+            await batcher.submit_group(
+                ExecutionIdentity.from_task(task),
+                _model_events(tenant, task),
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", blow_up)
+    assert await fetch_events(tenant, task.id) == []
+
+
 async def test_task_event_batcher_rejects_lost_lease_and_rolls_back_group(
-    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch
+    tenant: TenantContext,
 ) -> None:
     task = await _running_task(tenant)
     batcher = TaskEventBatcher(tenant.session_factory)
@@ -171,10 +182,7 @@ async def test_task_event_batcher_rejects_lost_lease_and_rolls_back_group(
     with pytest.raises(TaskEventLeaseLost):
         await batcher.submit_group(
             wrong_identity,
-            (
-                _seed(tenant, task.id, TaskEventType.MODEL_CALL, {"state": "STARTED"}),
-                _seed(tenant, task.id, TaskEventType.MODEL_CALL, {"state": "COMPLETED"}),
-            ),
+            _model_events(tenant, task),
         )
     assert await fetch_events(tenant, task.id) == []
 
@@ -193,41 +201,10 @@ async def test_task_event_batcher_rejects_lost_lease_and_rolls_back_group(
     assert await fetch_events(tenant, expired.id) == []
 
     task2 = await _running_task(tenant)
-    engine = worker_db.get_engine().sync_engine
-    failed = {"done": False}
-
-    def blow_up(
-        conn: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        del conn, cursor, parameters, context, executemany
-        if not failed["done"] and "INSERT INTO task.task_event" in statement:
-            failed["done"] = True
-            raise RuntimeError("injected task_event insert failure")
-
-    event.listen(engine, "before_cursor_execute", blow_up)
-    try:
-        with pytest.raises(RuntimeError, match="injected"):
-            await batcher.submit_group(
-                ExecutionIdentity.from_task(task2),
-                (
-                    _seed(tenant, task2.id, TaskEventType.MODEL_CALL, {"state": "STARTED"}),
-                    _seed(tenant, task2.id, TaskEventType.MODEL_CALL, {"state": "COMPLETED"}),
-                ),
-            )
-    finally:
-        event.remove(engine, "before_cursor_execute", blow_up)
-    assert await fetch_events(tenant, task2.id) == []
+    await _assert_insert_rollback(tenant, batcher, task2)
     seqs = await batcher.submit_group(
         ExecutionIdentity.from_task(task2),
-        (
-            _seed(tenant, task2.id, TaskEventType.MODEL_CALL, {"state": "STARTED"}),
-            _seed(tenant, task2.id, TaskEventType.MODEL_CALL, {"state": "COMPLETED"}),
-        ),
+        _model_events(tenant, task2),
     )
     assert seqs == (1, 2)
     await batcher.aclose()

@@ -22,6 +22,8 @@ from fastapi import FastAPI
 from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
 from muad_agent_core.model.model_images import ModelImageOutcome
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
+from muad_api.metrics import record_duration
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 from muad_logging import get_logger
 
 logger = get_logger("muad_agent_worker.metrics")
@@ -56,8 +58,6 @@ SANDBOX_OUTPUT_LIMIT_METRIC: Final = "sandbox_output_limit_total"
 #: 输出根链被 symlink/越界拒绝：不登记 artifact，但必须可见。
 SKILL_OUTPUT_PATH_INVALID_METRIC: Final = "skill_output_path_invalid_total"
 SANDBOX_TIMEOUT_METRIC: Final = "sandbox_timeout_total"
-#: 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
-PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
 #: workspace 维护循环结局（TASK-013 指标目录；TASK-006 清理实现消费）。
 WORKSPACE_CLEANUP_METRIC: Final = "workspace_cleanup_total"
 #: workspace 配额拒绝（无 label：拒绝本身就是唯一维度，资源 ID 不进 label）。
@@ -75,24 +75,6 @@ COUNTER: Final = "counter"
 GAUGE: Final = "gauge"
 HISTOGRAM: Final = "histogram"
 
-#: 时长桶上界（秒）：与 Runtime `record_latency` 同口径（累计语义，样本 <= 上界进桶）。
-LATENCY_BUCKETS_SECONDS: Final = (
-    0.0005,
-    0.001,
-    0.002,
-    0.005,
-    0.01,
-    0.02,
-    0.05,
-    0.1,
-    0.25,
-    0.5,
-    1.0,
-    2.0,
-    5.0,
-    10.0,
-    30.0,
-)
 #: 结构化日志 extra 白名单：仅非密钥定位 ID、reason/code、版本与计数。
 #: 禁止 payload/prompt/key/secret/body/route_id 等内部身份或正文。
 SCHEDULE_LOG_FIELDS: Final = frozenset(
@@ -573,25 +555,11 @@ def record_gauge(name: str, amount: float, labels: Mapping[str, str] | None = No
     set_gauge(name, amount, labels)
 
 
-def _bound_suffix(bound: float) -> str:
-    """桶上界 → 指标名后缀（`500us`/`50ms`/`1s`，与 Runtime 同口径）。"""
-    if bound < 1.0:
-        micros = round(bound * 1_000_000)
-        return f"{micros // 1000}ms" if micros % 1000 == 0 else f"{micros}us"
-    return f"{bound:g}s"
-
-
 def record_latency(
     name: str, seconds: float, labels: Mapping[str, str] | None = None
 ) -> None:
     """记一次时长：累计桶 `<name>_le_<上界>` + `<name>_sum` + `<name>_count`。"""
-    value = max(0.0, float(seconds))
-    base = dict(labels or {})
-    for bound in LATENCY_BUCKETS_SECONDS:
-        if value <= bound:
-            inc_counter(f"{name}_le_{_bound_suffix(bound)}", 1, base)
-    inc_counter(f"{name}_sum", value, base)
-    inc_counter(f"{name}_count", 1, base)
+    record_duration(name, max(0.0, float(seconds)), labels)
 
 
 def record_label(name: str, label: str, value: str) -> None:

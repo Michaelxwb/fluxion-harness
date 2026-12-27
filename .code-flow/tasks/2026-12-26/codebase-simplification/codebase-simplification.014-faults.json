@@ -1,0 +1,527 @@
+{
+  "base": "0134eb3a897a2eb98ea8e940093e6a721776ddfa",
+  "original": "5d53283037c618c6595635f87389726e9c045183b416e404e493e7294e44b1fa",
+  "candidate": "1452a329ef8e062b4cfb0a80a8f75cb9ee55ff4d0d58461f79b721b76e44e99c",
+  "method": [
+    "T7 Runtime real HTTP loopback and PG isolated fault diagnostics. Definitions and model execution are test fixtures. A original, B candidate, A reverted. Fresh equivalent uploads and conversation per case. No browser or four-pod fleet.",
+    "Before: independent cleanup committed before resolution. After: independent cleanup committed after resolution before publication. Injected faults affect last attachment. Soft deletion, files and accepted history, message, submission, artifact and Run counts checked.",
+    "Unknown: injected commit failure without durable proof. Lost ack: true commit then disconnect. Terminal recovery and cancellation covered by separate declared integration cases. No recovery loop started for this diagnostic, only compare committed receipts and files.",
+    "Lock proxy in microseconds from first FOR UPDATE or advisory lock SQL completion to connection check-in. lock_statement_us includes the whole statement. Includes commits of injected faults; no per-event payload retained."
+  ],
+  "cases": {
+    "create_retention_before": [
+      {
+        "side": "A",
+        "sql": 8,
+        "validation": 3,
+        "upload_reads": 2,
+        "flushes": 0,
+        "artifact_flush_rows": [],
+        "links": 0,
+        "checksums": 0,
+        "checksum_bytes": 0,
+        "settings_parses": 4,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          6403,
+          4447
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 1520,
+        "response_us": 17334,
+        "status": 404,
+        "new_files": 0,
+        "error": "COMMON_NOT_FOUND",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "B",
+        "sql": 7,
+        "validation": 2,
+        "upload_reads": 1,
+        "flushes": 0,
+        "artifact_flush_rows": [],
+        "links": 0,
+        "checksums": 0,
+        "checksum_bytes": 0,
+        "settings_parses": 4,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          2542,
+          11845
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 8473,
+        "response_us": 19214,
+        "status": 404,
+        "new_files": 0,
+        "error": "COMMON_NOT_FOUND",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "A",
+        "sql": 8,
+        "validation": 3,
+        "upload_reads": 2,
+        "flushes": 0,
+        "artifact_flush_rows": [],
+        "links": 0,
+        "checksums": 0,
+        "checksum_bytes": 0,
+        "settings_parses": 4,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          2656,
+          3422
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 933,
+        "response_us": 11570,
+        "status": 404,
+        "new_files": 0,
+        "error": "COMMON_NOT_FOUND",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      }
+    ],
+    "create_retention_after": [
+      {
+        "side": "A",
+        "sql": 22,
+        "validation": 3,
+        "upload_reads": 5,
+        "flushes": 4,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 1,
+        "checksum_bytes": 66,
+        "settings_parses": 6,
+        "checkouts": 4,
+        "locks_us": [
+          4326
+        ],
+        "lock_statement_us": [
+          1323
+        ],
+        "hold_us": [
+          1803,
+          2421,
+          6600,
+          32631
+        ],
+        "commits": 2,
+        "rollbacks": 2,
+        "resolver_us": 842,
+        "response_us": 39415,
+        "status": 410,
+        "new_files": 0,
+        "error": "UPLOAD_EXPIRED",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "B",
+        "sql": 21,
+        "validation": 2,
+        "upload_reads": 4,
+        "flushes": 4,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 1,
+        "checksum_bytes": 66,
+        "settings_parses": 6,
+        "checkouts": 4,
+        "locks_us": [
+          2583
+        ],
+        "lock_statement_us": [
+          210
+        ],
+        "hold_us": [
+          1655,
+          1754,
+          3456,
+          33647
+        ],
+        "commits": 2,
+        "rollbacks": 2,
+        "resolver_us": 7163,
+        "response_us": 40061,
+        "status": 410,
+        "new_files": 0,
+        "error": "UPLOAD_EXPIRED",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "A",
+        "sql": 22,
+        "validation": 3,
+        "upload_reads": 5,
+        "flushes": 4,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 1,
+        "checksum_bytes": 66,
+        "settings_parses": 6,
+        "checkouts": 4,
+        "locks_us": [
+          2493
+        ],
+        "lock_statement_us": [
+          240
+        ],
+        "hold_us": [
+          2133,
+          1891,
+          3470,
+          15945
+        ],
+        "commits": 2,
+        "rollbacks": 2,
+        "resolver_us": 1075,
+        "response_us": 23860,
+        "status": 410,
+        "new_files": 0,
+        "error": "UPLOAD_EXPIRED",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      }
+    ],
+    "create_staging_before": [
+      {
+        "side": "A",
+        "sql": 8,
+        "validation": 3,
+        "upload_reads": 2,
+        "flushes": 0,
+        "artifact_flush_rows": [],
+        "links": 0,
+        "checksums": 0,
+        "checksum_bytes": 0,
+        "settings_parses": 4,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          1739,
+          3492
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 1073,
+        "response_us": 10023,
+        "status": 404,
+        "new_files": 0,
+        "error": "COMMON_NOT_FOUND",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "B",
+        "sql": 7,
+        "validation": 2,
+        "upload_reads": 1,
+        "flushes": 0,
+        "artifact_flush_rows": [],
+        "links": 0,
+        "checksums": 0,
+        "checksum_bytes": 0,
+        "settings_parses": 4,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          1925,
+          2671
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 614,
+        "response_us": 9328,
+        "status": 404,
+        "new_files": 0,
+        "error": "COMMON_NOT_FOUND",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "A",
+        "sql": 8,
+        "validation": 3,
+        "upload_reads": 2,
+        "flushes": 0,
+        "artifact_flush_rows": [],
+        "links": 0,
+        "checksums": 0,
+        "checksum_bytes": 0,
+        "settings_parses": 4,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          1759,
+          3401
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 835,
+        "response_us": 10468,
+        "status": 404,
+        "new_files": 0,
+        "error": "COMMON_NOT_FOUND",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      }
+    ],
+    "create_staging_after": [
+      {
+        "side": "A",
+        "sql": 21,
+        "validation": 3,
+        "upload_reads": 5,
+        "flushes": 4,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 1,
+        "checksum_bytes": 66,
+        "settings_parses": 6,
+        "checkouts": 4,
+        "locks_us": [
+          2101
+        ],
+        "lock_statement_us": [
+          214
+        ],
+        "hold_us": [
+          1948,
+          1866,
+          2804,
+          13700
+        ],
+        "commits": 2,
+        "rollbacks": 2,
+        "resolver_us": 831,
+        "response_us": 20380,
+        "status": 410,
+        "new_files": 0,
+        "error": "UPLOAD_EXPIRED",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "B",
+        "sql": 20,
+        "validation": 2,
+        "upload_reads": 4,
+        "flushes": 4,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 1,
+        "checksum_bytes": 66,
+        "settings_parses": 6,
+        "checkouts": 4,
+        "locks_us": [
+          1761
+        ],
+        "lock_statement_us": [
+          220
+        ],
+        "hold_us": [
+          1666,
+          1721,
+          2468,
+          13028
+        ],
+        "commits": 2,
+        "rollbacks": 2,
+        "resolver_us": 628,
+        "response_us": 19249,
+        "status": 410,
+        "new_files": 0,
+        "error": "UPLOAD_EXPIRED",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "A",
+        "sql": 21,
+        "validation": 3,
+        "upload_reads": 5,
+        "flushes": 4,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 1,
+        "checksum_bytes": 66,
+        "settings_parses": 6,
+        "checkouts": 4,
+        "locks_us": [
+          1927
+        ],
+        "lock_statement_us": [
+          212
+        ],
+        "hold_us": [
+          1725,
+          1888,
+          2608,
+          13489
+        ],
+        "commits": 2,
+        "rollbacks": 2,
+        "resolver_us": 804,
+        "response_us": 20312,
+        "status": 410,
+        "new_files": 0,
+        "error": "UPLOAD_EXPIRED",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      }
+    ],
+    "create_tampered": [
+      {
+        "side": "A",
+        "sql": 17,
+        "validation": 3,
+        "upload_reads": 2,
+        "flushes": 3,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 2,
+        "checksum_bytes": 73,
+        "settings_parses": 6,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          1671,
+          9035
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 904,
+        "response_us": 15180,
+        "status": 409,
+        "new_files": 0,
+        "error": "COMMON_CONFLICT",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "B",
+        "sql": 16,
+        "validation": 2,
+        "upload_reads": 1,
+        "flushes": 3,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 2,
+        "checksum_bytes": 73,
+        "settings_parses": 6,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          1687,
+          7785
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 681,
+        "response_us": 14112,
+        "status": 409,
+        "new_files": 0,
+        "error": "COMMON_CONFLICT",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      },
+      {
+        "side": "A",
+        "sql": 17,
+        "validation": 3,
+        "upload_reads": 2,
+        "flushes": 3,
+        "artifact_flush_rows": [
+          1
+        ],
+        "links": 1,
+        "checksums": 2,
+        "checksum_bytes": 73,
+        "settings_parses": 6,
+        "checkouts": 2,
+        "locks_us": [],
+        "lock_statement_us": [],
+        "hold_us": [
+          1733,
+          7940
+        ],
+        "commits": 0,
+        "rollbacks": 2,
+        "resolver_us": 835,
+        "response_us": 14781,
+        "status": 409,
+        "new_files": 0,
+        "error": "COMMON_CONFLICT",
+        "runs": 0,
+        "messages": 0,
+        "submissions": 0,
+        "artifacts": 0
+      }
+    ]
+  }
+}

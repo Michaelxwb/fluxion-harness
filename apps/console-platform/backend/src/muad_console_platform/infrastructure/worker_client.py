@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none, top_level_error_code
 from muad_logging import get_logger
 
 logger = get_logger(__name__)
@@ -26,21 +27,6 @@ TENANT_HEADER = "X-Tenant-Id"
 TRACE_HEADER = "X-Trace-Id"
 ACTOR_HEADER = "X-Actor-User-Id"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
-
-
-def _error_code(payload: Any) -> str:
-    if isinstance(payload, dict):
-        code = payload.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return str(ErrorCode.COMMON_INTERNAL_ERROR)
-
-
-def _decode(response: httpx.Response) -> Any:
-    try:
-        return response.json()
-    except ValueError:
-        return None
 
 
 class WorkerAdminClient:
@@ -197,9 +183,9 @@ class WorkerAdminClient:
             # 只记录方法与路径，不带上游正文/URL 查询串。
             logger.warning("worker_admin_request_failed method=%s path=%s", method, path)
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from None
-        payload = _decode(response)
+        payload = decode_json_or_none(response)
         if response.status_code >= 400:
-            raise AppError(_error_code(payload))
+            raise AppError(top_level_error_code(payload))
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             logger.warning("worker_admin_envelope_invalid method=%s path=%s", method, path)

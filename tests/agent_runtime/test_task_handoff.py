@@ -28,7 +28,6 @@ from muad_agent_tools.runtime.tasks import (
     LIST_SCHEDULES_TOOL,
     PAUSE_SCHEDULE_TOOL,
 )
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.infrastructure.models.task import (
     DeliveryRoute,
@@ -52,6 +51,7 @@ from muad_contracts import (
     ScheduleModelMaterials,
     SkillExecutionMode,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import func, select, text
 
 TOKEN = "runtime-worker-token"

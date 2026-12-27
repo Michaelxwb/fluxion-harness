@@ -36,7 +36,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -46,7 +45,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 from muad_agent_core.agent import AgentRunner
@@ -58,6 +56,7 @@ from muad_agent_core.model import (
     ModelUnavailableError,
 )
 from muad_agent_core.tools import ToolRegistry
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     AuditedModelProvider,
@@ -92,6 +91,7 @@ from muad_contracts.webchat_events import (
 
 from agent_runtime.conftest import FakeResolveClient
 from agent_runtime.model_control_support import ready_control
+from tests.agent_runtime.http_server import serve_bound
 from tests.async_tool_submissions import FIXTURE_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
@@ -297,36 +297,6 @@ def _probe_app(probe: ReplyProbe) -> FastAPI:
     return app
 
 
-@asynccontextmanager
-async def _serve(app: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口（真实 socket，非 ASGI 内存传输）。"""
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            await asyncio.sleep(0.01)
-        assert server.started
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=10)
-        listener.close()
-
-
-@pytest.fixture
-async def console_url() -> AsyncIterator[str]:
-    """真实 Console 应用（真实 API-09 路由 + 真实服务身份门控 + 隔离 PG）。"""
-    from muad_console_platform.main import app as console_app
-
-    async with _serve(console_app) as url:
-        yield url
-
-
 @pytest.fixture
 async def credentials(console_url: str) -> AsyncIterator[ConsoleCredentialsClient]:
     token = SharedSettings().internal_service_token
@@ -432,10 +402,10 @@ class _PgSettingsClient:
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
         from dataclasses import asdict
 
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
         from muad_console_platform.application.platform_settings_service import (
             PlatformSettingsService,
         )
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         async with get_session_factory()() as session:
             current = await PlatformSettingsService(session).read_current(tenant_id)
@@ -492,7 +462,7 @@ async def _start_run(
     *,
     model_base_url: str,
     credentials: ConsoleCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     agent: AgentSettings,
 ) -> tuple[uuid.UUID, list[ExecutorEvent]]:
     """真实 RunService.start：真实快照/受理/池化执行装配，跑完整个执行片段。"""
@@ -517,17 +487,6 @@ async def _start_run(
         start: RunStart = await service.start(request, tenant.tenant_id)
         events = [event async for event in start.events]
     return start.run_id, events
-
-
-@pytest.fixture
-async def supervisor() -> AsyncIterator[Any]:
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-
-    instance = ExecutionSupervisor()
-    try:
-        yield instance
-    finally:
-        await instance.close()
 
 
 # --------------------------------------------------------------------------------------
@@ -652,11 +611,11 @@ async def _wait_until(
 
 
 async def test_confirmed_rate_limit_retries_with_distinct_audit_and_same_logical_id(
-    reply_tenant: ReplyTenant, credentials: ConsoleCredentialsClient, supervisor: Any,
+    reply_tenant: ReplyTenant, credentials: ConsoleCredentialsClient, supervisor: ExecutionSupervisor,
 ) -> None:
     probe = ReplyProbe()
     probe.expect(LimitedRound(), OkRound(chunks=(NEW_GENERATION_TEXT,)))
-    async with _serve(_probe_app(probe)) as model_url:
+    async with serve_bound(_probe_app(probe)) as model_url:
         tenant = await _seed_members(reply_tenant, model_url)
         run_id, _events = await _start_run(
             tenant, model_base_url=model_url, credentials=credentials, supervisor=supervisor,
@@ -709,12 +668,12 @@ async def test_partial_output_does_not_authorize_a_new_generation(
     retries: int,
     reply_tenant: ReplyTenant,
     credentials: ConsoleCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """断流后只保留已确认的正文，剩余预算不能授权重发。"""
     probe = ReplyProbe()
     probe.expect(CutRound(chunks=(OLD_PARTIAL_TEXT,)))
-    async with _serve(_probe_app(probe)) as model_url:
+    async with serve_bound(_probe_app(probe)) as model_url:
         tenant = await _seed_members(reply_tenant, model_url)
         run_id, _events = await _start_run(
             tenant,
@@ -953,14 +912,8 @@ def _operation_identity(row: dict[str, Any]) -> _OperationIdentity:
     )
 
 
-@pytest.mark.parametrize("confirmed", [True, False], ids=["worker-rejection", "unknown-response"])
-async def test_b262_committed_tool_operation_business_key_survives_model_retry(
-    reply_tenant: ReplyTenant,
-    credentials: ConsoleCredentialsClient,
-    supervisor: Any,
-    confirmed: bool,
-) -> None:
-    """控制面失败仍可继续回复，模型重试不改变已提交操作的身份。"""
+@asynccontextmanager
+async def _rejecting_worker(confirmed: bool) -> AsyncIterator[None]:
     from httpx import AsyncClient
     from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
     from muad_agent_runtime.application.async_tools.runtime import (
@@ -968,6 +921,29 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
         set_control_dispatcher,
     )
 
+    try:
+        previous = get_control_dispatcher()
+    except RuntimeError:
+        previous = None
+    async with AsyncClient() as client:
+        try:
+            async with serve_bound(_worker_reject_app(confirmed)) as worker_url:
+                set_control_dispatcher(
+                    ControlDispatcher(get_session_factory(), client, worker_url, service_token=None)
+                )
+                yield
+        finally:
+            set_control_dispatcher(previous)
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["worker-rejection", "unknown-response"])
+async def test_b262_committed_tool_operation_business_key_survives_model_retry(
+    reply_tenant: ReplyTenant,
+    credentials: ConsoleCredentialsClient,
+    supervisor: ExecutionSupervisor,
+    confirmed: bool,
+) -> None:
+    """控制面失败仍可继续回复，模型重试不改变已提交操作的身份。"""
     skill = _async_skill()
     probe = ReplyProbe()
     tool_round = ToolCallRound(call_id="call-1", skill_key=SKILL_KEY, input_data={"x": 1})
@@ -979,18 +955,10 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     )
     probe.hold_after_calls = 1  # 第二个请求（失败回合）先停住，等测试读完已提交事实
 
-    previous = get_control_dispatcher() if _dispatcher_running() else None
-    client = AsyncClient()
-    try:
-        async with (
-            _serve(_worker_reject_app(confirmed)) as worker_url,
-            _serve(_probe_app(probe)) as model_url,
-        ):
-            set_control_dispatcher(
-                ControlDispatcher(get_session_factory(), client, worker_url, service_token=None)
-            )
-            tenant = await _seed_members(reply_tenant, model_url, skill=skill)
-            running = asyncio.create_task(
+    async with _rejecting_worker(confirmed), serve_bound(_probe_app(probe)) as model_url:
+        tenant = await _seed_members(reply_tenant, model_url, skill=skill)
+        async with asyncio.TaskGroup() as group:
+            running = group.create_task(
                 _start_run(
                     tenant,
                     model_base_url=model_url,
@@ -999,19 +967,23 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
                     agent=AgentSettings(max_model_retries=2),
                 )
             )
-            await _wait_until(
-                lambda: len(probe.calls) == 2 or running.done(),
-                what="失败回合到达探针（或整段提前结束）",
-            )
-            assert not running.done(), "失败回合应停在探针闸门，而不是整段提前结束"
-            before = await _wait_operation(tenant.tenant_id, running)
-            probe.hold_gate.set()
+            try:
+                await _wait_until(
+                    lambda: len(probe.calls) == 2 or running.done(),
+                    what="失败回合到达探针（或整段提前结束）",
+                )
+                assert not running.done(), "失败回合应停在探针闸门，而不是整段提前结束"
+                before = await _wait_operation(tenant.tenant_id, running)
+            finally:
+                probe.hold_gate.set()
             run_id, _events = await asyncio.wait_for(running, timeout=WAIT_TIMEOUT_SEC)
-    finally:
-        set_control_dispatcher(previous)
-        await client.aclose()
+    await _assert_retry_outcome(tenant.tenant_id, run_id, before, confirmed)
 
-    after = await _operation_rows(tenant.tenant_id, run_id)
+
+async def _assert_retry_outcome(
+    tenant_id: str, run_id: uuid.UUID, before: _OperationIdentity, confirmed: bool,
+) -> None:
+    after = await _operation_rows(tenant_id, run_id)
     assert len(after) == 1, "重试不得为已提交工具操作生成第二份操作/业务键"
     identity_after = _operation_identity(after[0])
     assert identity_after == before, "已提交工具操作的业务键（operation id / idempotency key）不被重试更换"
@@ -1084,7 +1056,7 @@ async def test_rejection_after_uncertain_dispatch_keeps_cancel_intent(async_tool
     context, skill, _ = await seed_submission(factory)
     op = await reserve_operation(factory, context, skill=skill, input_data={}, call_id="c1",
                                  completion_mode=CompletionMode.DETACH)
-    async with _serve(app) as url, AsyncClient() as client:
+    async with serve_bound(app) as url, AsyncClient() as client:
         dispatcher = ControlDispatcher(factory, client, url)
         await dispatcher.dispatch_operation(op.id)
         await dispatcher.run_once(now=datetime.now(UTC) + timedelta(minutes=1))
@@ -1098,17 +1070,9 @@ async def test_rejection_after_uncertain_dispatch_keeps_cancel_intent(async_tool
         assert set(commands) == {ControlCommand.SUBMIT, ControlCommand.CANCEL_OPERATION}
 
 
-def _dispatcher_running() -> bool:
-    from muad_agent_runtime.application.async_tools.runtime import get_control_dispatcher
-
-    try:
-        get_control_dispatcher()
-    except RuntimeError:
-        return False
-    return True
-
-
-async def _wait_operation(tenant_id: str, running: asyncio.Task[Any]) -> _OperationIdentity:
+async def _wait_operation(
+    tenant_id: str, running: asyncio.Task[tuple[uuid.UUID, list[ExecutorEvent]]],
+) -> _OperationIdentity:
     """等工具回合的真实操作提交；任务提前失败时把原因带进失败信息（不静默超时）。"""
     deadline = time.monotonic() + WAIT_TIMEOUT_SEC
     while time.monotonic() < deadline:

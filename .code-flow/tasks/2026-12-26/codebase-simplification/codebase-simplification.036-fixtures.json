@@ -1,0 +1,18 @@
+{
+ "report_inputs": {
+  "calls": 24,
+  "sample_count": 26,
+  "before": "64377e5766e468a020517559eefb2e28a3ae801b4833c31db569ab73cb7c0c5a",
+  "after": "64377e5766e468a020517559eefb2e28a3ae801b4833c31db569ab73cb7c0c5a"
+ },
+ "test_capacity_webchat_capacity_report.py": {
+  "tests": 13,
+  "before": "98dc5744d920d7af363733778cbef783ebfaa318990637bd63209cc33ad7ac78",
+  "after": "98dc5744d920d7af363733778cbef783ebfaa318990637bd63209cc33ad7ac78"
+ },
+ "test_capacity_webchat_load_driver.py": {
+  "tests": 13,
+  "before": "8b2694b648727147b85c49d04b2c148f15e5560200bcf2d35c8d307f08f5d8e7",
+  "after": "8b2694b648727147b85c49d04b2c148f15e5560200bcf2d35c8d307f08f5d8e7"
+ }
+}

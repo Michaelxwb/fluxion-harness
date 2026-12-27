@@ -13,9 +13,9 @@ from muad_agent_runtime.application.learning_replay import (
     ArmMetrics,
     ReplayDecision,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import LearningJob, UserMemory
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from tests.agent_runtime.learning_wiring_support import cleanup, seed_experience
 

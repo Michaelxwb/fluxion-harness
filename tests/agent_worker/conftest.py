@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory
 from muad_agent_worker.infrastructure.wakeup_hint import NullWakeupNotifier, Wakeup
 from muad_agent_worker.main import app
@@ -16,6 +15,7 @@ from muad_contracts import (
     ScheduleGrantMaterials,
     ScheduleModelMaterials,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 

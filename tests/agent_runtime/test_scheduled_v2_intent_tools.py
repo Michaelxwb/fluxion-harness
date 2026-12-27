@@ -53,7 +53,6 @@ from muad_agent_tools.runtime.tasks import (
     REJECT_SCHEDULE_DRAFT_TOOL,
     RESUME_SCHEDULE_TOOL,
 )
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.main import app as worker_app
 from muad_api import AppError
@@ -72,6 +71,7 @@ from muad_contracts import (
     SkillExecutionMode,
     delivery_target_key,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import text
 
 from agent_runtime.conftest import TenantContext

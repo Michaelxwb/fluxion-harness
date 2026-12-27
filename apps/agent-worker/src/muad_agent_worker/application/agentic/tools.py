@@ -51,7 +51,6 @@ from muad_agent_core.tools import (
     ToolEffect,
     ToolError,
     ToolHandler,
-    ToolNotFoundError,
     ToolPolicyDecision,
     ToolRegistry,
     ToolResult,
@@ -519,6 +518,27 @@ class _TaskScopeAdjudicationPolicy:
         return await policy(call)
 
 
+def _task_adjudication_backend(
+    settings: AdjudicationSettings, mcp_adjudicator: AdjudicationBackend | None,
+) -> AdjudicationBackend | None:
+    if settings.backend is AdjudicationBackendKind.SO:
+        return build_so_backend(settings.so_path, timeout_seconds=settings.so_timeout_seconds)
+    if settings.backend is AdjudicationBackendKind.BUILTIN:
+        return BuiltinVerifyAdjudicationBackend()
+    if settings.backend is AdjudicationBackendKind.MCP:
+        if mcp_adjudicator is None:
+            _LOGGER.warning(
+                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; "
+                "normal calls unreviewed, high risk fail-closed"
+            )
+        return mcp_adjudicator
+    _LOGGER.warning(
+        "task adjudication backend=%s not wired; normal calls unreviewed, high risk fail-closed",
+        settings.backend.value,
+    )
+    return None
+
+
 def _build_task_adjudication(
     registry: ToolRegistry,
     *,
@@ -531,45 +551,14 @@ def _build_task_adjudication(
     """任务通道审核策略：白名单先过，再按无人值守与域档位收敛。"""
     # 优先使用任务快照冻结的设置；旧快照无分段时回退当前环境。
     settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
-    backend: AdjudicationBackend | None = None
-    backend_unavailable = False
-    if settings.backend is AdjudicationBackendKind.SO:
-        # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
-        backend = build_so_backend(
-            settings.so_path, timeout_seconds=settings.so_timeout_seconds
-        )
-    elif settings.backend is AdjudicationBackendKind.BUILTIN:
-        backend = BuiltinVerifyAdjudicationBackend()
-    elif settings.backend is AdjudicationBackendKind.MCP:
-        # 由 run.py 从冻结 MCP catalog 里按 COMMAND_ADJUDICATOR 角色解析并装好；没有则不可用。
-        backend = mcp_adjudicator
-        backend_unavailable = backend is None
-        if backend_unavailable:
-            _LOGGER.warning(
-                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; "
-                "normal calls unreviewed, high risk fail-closed"
-            )
-    else:
-        backend_unavailable = True
-        _LOGGER.warning(
-            "task adjudication backend=%s not wired; normal calls unreviewed, "
-            "high risk fail-closed",
-            settings.backend.value,
-        )
-
-    def resolve_definition(name: str) -> ToolDefinition | None:
-        try:
-            return registry.get(name)
-        except ToolNotFoundError:
-            return None
-
+    backend = _task_adjudication_backend(settings, mcp_adjudicator)
     policy = AdjudicationPolicy(
         base_policy=base_policy,
         backend=backend,
         adjudicator_ref=(
             backend_adjudicator_ref(backend) if backend is not None else "task:unavailable"
         ),
-        resolve_definition=resolve_definition,
+        resolve_definition=registry.find,
         settings=settings,
         unattended=True,
     )
@@ -592,7 +581,7 @@ def _build_task_adjudication(
         base=base_policy,
         skills=_frozen_skills(frozen),
         effective_risk=seeded_effective_risk,
-        backend_unavailable=backend_unavailable,
+        backend_unavailable=backend is None,
         persist_effective_risk=persist_effective_risk,
     )
 

@@ -1,0 +1,80 @@
+{
+  "window": {
+    "before": {
+      "target_oid": 879458,
+      "server_started_us": 1798300580365609,
+      "stats_reset_us": null,
+      "flush_started_at": 727000.9547985,
+      "flushed_at": 727002.055148541,
+      "observed_at": 727002.063651291,
+      "counters": {
+        "xact_commit": 6,
+        "xact_rollback": 0,
+        "blks_read": 0,
+        "blks_hit": 3118,
+        "tup_returned": 1653,
+        "tup_fetched": 1563,
+        "tup_inserted": 0,
+        "tup_updated": 0,
+        "tup_deleted": 0,
+        "temp_bytes": 0,
+        "deadlocks": 0,
+        "wal_instance_bytes": 108819430824
+      },
+      "statements": {
+        "calls": 4,
+        "total_exec_ms": 0.915628,
+        "stats_reset_us": 1798339998127250,
+        "dealloc": 0
+      }
+    },
+    "started_at": 727002.06368225,
+    "finished_at": 727002.079543083,
+    "after": {
+      "target_oid": 879458,
+      "server_started_us": 1798300580365609,
+      "stats_reset_us": null,
+      "flush_started_at": 727002.081401041,
+      "flushed_at": 727003.182577791,
+      "observed_at": 727003.1919355,
+      "counters": {
+        "xact_commit": 10,
+        "xact_rollback": 0,
+        "blks_read": 2,
+        "blks_hit": 3588,
+        "tup_returned": 1824,
+        "tup_fetched": 1732,
+        "tup_inserted": 24,
+        "tup_updated": 0,
+        "tup_deleted": 13,
+        "temp_bytes": 0,
+        "deadlocks": 0,
+        "wal_instance_bytes": 108819432120
+      },
+      "statements": {
+        "calls": 6,
+        "total_exec_ms": 0.983795,
+        "stats_reset_us": 1798339998127250,
+        "dealloc": 0
+      }
+    }
+  },
+  "delta": {
+    "counters": {
+      "xact_commit": 4,
+      "xact_rollback": 0,
+      "blks_read": 2,
+      "blks_hit": 470,
+      "tup_returned": 171,
+      "tup_fetched": 169,
+      "tup_inserted": 24,
+      "tup_updated": 0,
+      "tup_deleted": 13,
+      "temp_bytes": 0,
+      "deadlocks": 0,
+      "wal_instance_bytes": 1296
+    },
+    "statement_calls": 2,
+    "server_exec_ms": 0.06816699999999998
+  }
+}

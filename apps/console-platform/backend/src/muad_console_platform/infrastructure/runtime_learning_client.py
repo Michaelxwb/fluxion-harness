@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.response import top_level_error_code
 from muad_contracts.learning_admin import LearningActionItem, LearningJobItem
 from muad_logging import get_logger
 
@@ -20,14 +21,6 @@ TENANT_HEADER = "X-Tenant-Id"
 TRACE_HEADER = "X-Trace-Id"
 ACTOR_HEADER = "X-Actor-Id"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
-
-
-def _error_code(payload: Any) -> str:
-    if isinstance(payload, dict):
-        code = payload.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return str(ErrorCode.COMMON_INTERNAL_ERROR)
 
 
 class RuntimeLearningClient:
@@ -203,7 +196,7 @@ class RuntimeLearningClient:
         except ValueError:
             payload = None
         if response.status_code >= 400:
-            raise AppError(_error_code(payload))
+            raise AppError(top_level_error_code(payload))
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             logger.warning("runtime_learning_envelope_invalid method=%s path=%s", method, path)

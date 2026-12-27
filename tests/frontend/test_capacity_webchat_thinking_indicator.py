@@ -14,24 +14,18 @@
 
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
+from tests.frontend.toolchain import FRONTEND, NODE_BANNER, build_esm, run_harness, toolchain_problem
+
 MODULE = FRONTEND / "src" / "modules/webchat"
 THINKING_TSX = MODULE / "components/ChatThinking.tsx"
 CLOCK_TS = MODULE / "hooks/useRunClock.ts"
 RUN_ACTIONS_TSX = MODULE / "components/RunActions.tsx"
 CHAT_PAGE_TSX = MODULE / "ChatPage.tsx"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 ENTRY = """export { thinkingAnchorOf, formatElapsed, elapsedSecondsSince } from '__THINKING__';
 """
@@ -81,50 +75,26 @@ console.log(JSON.stringify({
 """
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "缺少 node"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci"
-    return None
-
-
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
 def thinking_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem(short=True)) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("thinking")
     entry = tmp_path / "entry.ts"
     entry.write_text(ENTRY.replace("__THINKING__", str(THINKING_TSX)), encoding="utf-8")
-    bundled = subprocess.run(
-        [
-            str(ESBUILD),
-            str(entry),
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            f"--outfile={tmp_path / 'thinking.mjs'}",
-            "--log-level=warning",
-            "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        entry,
+        "--platform=node",
+        f"--outfile={tmp_path / 'thinking.mjs'}",
+        "--log-level=warning",
+        NODE_BANNER,
     )
-    assert bundled.returncode == 0, f"esbuild 转译失败：{bundled.stderr}"
     (tmp_path / "harness.mjs").write_text(HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def test_b283_thinking_placeholder_only_covers_the_waiting_phase(

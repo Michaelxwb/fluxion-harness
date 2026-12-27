@@ -8,7 +8,6 @@ from hashlib import sha256
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
-from muad_agent_worker.application.agentic.artifacts import preview_head_tail
 from muad_agent_worker.application.result_repair import repair_result
 from muad_agent_worker.application.schedule_retention import ScheduleRetentionService
 from muad_agent_worker.application.task_cancel import cancel_children
@@ -17,6 +16,7 @@ from muad_agent_worker.application.terminal_tasks import TerminalChange, write_t
 from muad_agent_worker.infrastructure.models.runtime_operations import RuntimeResultOutbox
 from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution
 from muad_agent_worker.worker.async_sweep import AsyncResultSweeper
+from muad_agent_worker.worker.service import WorkerLoop
 from muad_contracts import (
     CompletionMode,
     ControlOutboxStatus,
@@ -259,11 +259,15 @@ async def test_reference_rebuild_verifies_unmodified_body_without_copy(tenant: T
         source_tool_call_id="call", completion_mode=CompletionMode.JOIN,
     )
     data = {"text": "我" * 110000}
-    text = canonical_json(data)
+    body = canonical_json(data).encode()
+    # 2048 字节扣除 JSON 首尾后，分别能放下 679、682 个完整的汉字。
+    preview = '{"text":"' + "我" * 679 + "\n…（中间 325917 字节已省略）…\n" + "我" * 682 + '"}'
+    fallback = await WorkerLoop(tenant.session_factory)._bounded_outbox_result(task, data)
+    assert fallback == {"truncated": True, "original_bytes": len(body), "preview": preview}
     artifact = {
-        "artifact_id": str(uuid4()), "size": len(text.encode()),
-        "checksum": "sha256:" + sha256(text.encode()).hexdigest(),
-        "preview": preview_head_tail(text, head_bytes=2048, tail_bytes=2048),
+        "artifact_id": str(uuid4()), "size": len(body),
+        "checksum": "sha256:" + sha256(body).hexdigest(),
+        "preview": preview,
     }
     fact = await _failed_publish(tenant, task, TerminalChange(
         TerminalStatus.COMPLETED, result=data, outbox_result={"artifact": artifact},

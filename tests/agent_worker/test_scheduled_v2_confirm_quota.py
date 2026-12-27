@@ -7,7 +7,6 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.models.task import (
     TaskEvent,
     TaskExecution,
@@ -21,6 +20,7 @@ from muad_contracts import (
     ScheduleAdmissionRequest,
     ScheduleModelMaterials,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from agent_worker.conftest import TenantContext
 from agent_worker.test_scheduled_v2_confirm import (

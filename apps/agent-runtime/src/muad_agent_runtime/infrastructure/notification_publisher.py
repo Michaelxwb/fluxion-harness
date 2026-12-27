@@ -14,7 +14,7 @@ from muad_common.notification_keys import (
     NOTIFICATION_WATERMARK_TTL_SEC,
     notification_watermark_key,
 )
-from muad_common.redis_client import create_redis_client
+from muad_common.redis_client import create_redis_client, split_cluster_seeds
 from muad_logging import get_logger
 from redis.asyncio.cluster import RedisCluster
 from redis.exceptions import RedisClusterException, RedisError
@@ -192,11 +192,7 @@ def get_notification_publisher() -> NotificationPublisher | NullNotificationPubl
         if not settings.redis_url:
             _publisher = NullNotificationPublisher()
         else:
-            seeds = [
-                item.strip()
-                for item in (settings.redis_cluster_seeds or "").split(",")
-                if item.strip()
-            ]
+            seeds = split_cluster_seeds(settings.redis_cluster_seeds)
             mode = settings.redis_mode
             _publisher = NotificationPublisher(
                 create_redis_client(

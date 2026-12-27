@@ -20,13 +20,12 @@ from muad_agent_runtime.application.async_tools.supervisor import ExecutionSuper
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.context_compaction import RuntimeContextCompactor
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.models.async_tools import ToolResultInbox
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, CanonicalEvent, RunRecord
 from muad_api.metrics import render_metrics
 from muad_contracts import canonical_json
-from muad_contracts.platform_settings import CompactionSettings, SummarySettings
+from muad_contracts.platform_settings import CompactionSettings, NullPlatformSettingsClient, SummarySettings
 from muad_platform_sdk.types import SecretValue
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker

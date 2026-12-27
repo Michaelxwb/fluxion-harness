@@ -335,9 +335,17 @@ export async function listAllSkillAgents(id: string): Promise<SkillAgentItem[]> 
 }
 
 export async function addSelectedUser(id: string, userId: string): Promise<void> {
-  await unwrap(await api.post<ApiResponse<Record<string, unknown>>>(`/skills/${id}/users/${userId}`));
+  const { data: body } = await api.post<ApiResponse<SkillGrantItem>>(
+    `/skills/${id}/users/${userId}`, undefined, { errorTip: 'never' }
+  );
+  if (body?.code !== '0' || body.data?.user_id !== userId) throw new Error('Grant not confirmed');
 }
 
 export async function removeSelectedUser(id: string, userId: string): Promise<void> {
-  await unwrap(await api.delete<ApiResponse<Record<string, unknown>>>(`/skills/${id}/users/${userId}`));
+  const { data: body } = await api.delete<ApiResponse<{ deleted: boolean }>>(
+    `/skills/${id}/users/${userId}`, { errorTip: 'never' }
+  );
+  if (body?.code !== '0' || body.data?.deleted !== true) {
+    throw new Error('Grant removal not confirmed');
+  }
 }

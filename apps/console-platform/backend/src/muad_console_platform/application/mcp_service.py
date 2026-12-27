@@ -653,6 +653,7 @@ class McpService:
         conditions = (
             McpUserGrant.mcp_server_id == server.id,
             McpUserGrant.is_deleted.is_(False),
+            PlatformUser.tenant_id == tenant_id,
             PlatformUser.is_deleted.is_(False),
         )
         total = await self._session.scalar(

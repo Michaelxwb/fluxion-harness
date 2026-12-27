@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,13 +13,14 @@ from muad_agent_core.sandbox import (
     SandboxResult,
     SandboxSpec,
     WorkspaceLayout,
-    WorkspaceLeaseRecord,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
     build_bwrap_argv,
 )
 from muad_agent_core.skill import SandboxedSkillExecutor, SkillExecutionRequest
+
+from tests.workspace_metadata import MemoryWorkspaceMetadata
 
 pytestmark = pytest.mark.unit
 
@@ -34,22 +34,6 @@ class _CaptureSandboxRunner:
     async def run(self, spec: SandboxSpec) -> SandboxResult:
         self.specs.append(spec)
         return SandboxResult(0, "{}", "", 1, process_completed=True)
-
-
-class _MemoryMetadata:
-    async def acquire(
-        self, *, tenant_id: str, user_id: str, agent_id: str, execution_id: str,
-        run_id: str, task_id: str, lease_sec: float,
-    ) -> WorkspaceLeaseRecord:
-        return WorkspaceLeaseRecord(
-            id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
-            execution_id=execution_id,
-            lease_until=datetime.now(UTC) + timedelta(seconds=lease_sec),
-        )
-
-    async def release(self, lease_id: uuid.UUID) -> None:
-        del lease_id
 
 
 def _layout(root: Path) -> WorkspaceLayout:
@@ -100,7 +84,7 @@ async def test_workspace_shell_hides_draft_dirs_but_keeps_shared_data(tmp_path: 
     (agent_root / "draft-tests" / str(uuid.uuid4()) / "data").mkdir(parents=True)
     capture = _CaptureSandboxRunner()
     runner = WorkspaceShellRunner(
-        store=WorkspaceStore(layout=_layout(tmp_path / "workspaces"), metadata=_MemoryMetadata()),
+        store=WorkspaceStore(layout=_layout(tmp_path / "workspaces"), metadata=MemoryWorkspaceMetadata()),
         runner_factory=lambda: capture,
         policy=SandboxPolicy(profile=SandboxProfile.UNTRUSTED, network=True),
     )

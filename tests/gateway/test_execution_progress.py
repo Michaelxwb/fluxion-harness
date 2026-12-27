@@ -6,16 +6,21 @@ from uuid import uuid4
 
 import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, FakeWeComSdkFactory, make_envelope, resolved_response
+from muad_api.activity_messages import ActivityMessages as ApiMessages
 from muad_api.catalog import MessageCatalog
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import AttachmentRef, BotSnapshotItem, DeliveryRouteInput
-from muad_contracts.platform_settings import parse_platform_settings
+from muad_contracts.platform_settings import PlatformSettingsSnapshot, parse_platform_settings
 from muad_im_connector.channels.wecom.adapter import WeComAdapter
 from muad_im_connector.channels.wecom.reply import ReplySession, StatusBudget
 from muad_im_connector.channels.wecom.sdk_port import WeComInboundMessage
 from muad_im_gateway.application.inbound import InboundPipeline
-from muad_im_gateway.application.ports import PlatformSettingsSnapshot
-from muad_im_gateway.application.progress import ExecutionProgress, ProgressPhase, iter_with_ticks
+from muad_im_gateway.application.progress import (
+    ActivityMessages,
+    ExecutionProgress,
+    ProgressPhase,
+    iter_with_ticks,
+)
 from muad_im_gateway.application.sse import SseEvent
 from muad_im_gateway.channels.base import ARTIFACT_DELIVERED, ChannelAdapterUnavailable
 from muad_im_gateway.channels.fake import FakeChannelAdapter
@@ -41,6 +46,19 @@ from tests.gateway.test_stream_renderer import (
 #: 本文件里不经 WS 探针的适配器用例（回复目标/产物）用这套身份。
 PROGRESS_BOT = "bot-progress"
 PROGRESS_EXTERNAL_USER = "ext-progress"
+
+
+def test_fixed_receipt_templates_keep_separate_loading_policies(tmp_path: Path) -> None:
+    path = tmp_path / "messages.yaml"
+    path.write_text('activity_messages: {fixed: {item: {en-US: "Hi {name}"}}}')
+    for catalog in (ApiMessages(str(path), "fr"), ActivityMessages(path, "fr")):
+        assert catalog.fixed("unknown") == "unknown"
+        assert catalog.fixed("item", name="IM") == "Hi IM"
+        with pytest.raises(KeyError):
+            catalog.fixed("item", other="IM")
+    path.write_text("activity_messages: {}")
+    assert ActivityMessages(path, "fr").fixed("item") == "item"
+    assert ApiMessages(str(path), "fr").fixed("item") == "Hi {name}"
 
 
 def test_b401_real_elapsed_and_parallel_tools():

@@ -30,7 +30,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E_TESTS = ROOT / "e2e" / "tests"
-E2E_CONFIGS = sorted((ROOT / "e2e").glob("playwright.*.config.ts"))
+E2E = ROOT / "e2e"
+E2E_CONFIGS = sorted(E2E.glob("playwright.*.config.ts"))
+SHARED_CONFIGS = sorted((E2E / "support").glob("*-config.ts"))
+# 九入口的时区、命令、环境和项目按求值结果验证，见 test_browser_entry_contract。
+EVALUATED_CONFIGS = {
+    E2E / f"playwright.{domain}{suite}.config.ts"
+    for domain in ("webchat", "run-observability", "task-schedule")
+    for suite in ("", "-e2e", "-regression")
+}
 FRONTEND_SRC = ROOT / "apps" / "console-platform" / "frontend" / "src"
 MAKEFILE = ROOT / "Makefile"
 
@@ -83,7 +91,7 @@ def test_e2e_testids_are_defined_in_frontend_source() -> None:
 def test_domain_configs_serve_built_frontend() -> None:
     """域配置的前端必须是构建产物（vite preview），不是 dev server。"""
     offenders: list[str] = []
-    for config in E2E_CONFIGS:
+    for config in (*E2E_CONFIGS, *SHARED_CONFIGS):
         text = config.read_text(encoding="utf-8")
         if "run dev" in text:
             offenders.append(f"{config.name}: 前端跑的是 dev server（未打包源码），须改 `run preview`")
@@ -110,7 +118,7 @@ def test_domain_configs_pin_browser_timezone() -> None:
     offenders = [
         config.name
         for config in E2E_CONFIGS
-        if "timezoneId" not in config.read_text(encoding="utf-8")
+        if config not in EVALUATED_CONFIGS and "timezoneId" not in config.read_text(encoding="utf-8")
     ]
     assert not offenders, (
         "以下域配置未钉浏览器时区（`use.timezoneId`）：断言里的绝对时间会随机器时区漂移，"
@@ -122,7 +130,7 @@ def test_domain_configs_pin_frontend_api_target() -> None:
     """同时起真实 Console 与前端时，必须注入 MUAD_API_TARGET 把前端流量钉到本域实例。"""
     offenders = [
         config.name
-        for config in E2E_CONFIGS
+        for config in (*E2E_CONFIGS, *SHARED_CONFIGS)
         if (text := config.read_text(encoding="utf-8")).count("muad_console_platform.main:app") > 0
         and "run preview" in text
         and "MUAD_API_TARGET=" not in text
@@ -148,7 +156,7 @@ def test_domain_configs_keep_interpolation_out_of_single_quotes() -> None:
     """
     assert E2E_CONFIGS, "未发现任何域配置：glob 规则可能已与目录结构脱节"
     offenders: list[str] = []
-    for config in E2E_CONFIGS:
+    for config in (*E2E_CONFIGS, *SHARED_CONFIGS):
         for number, line in enumerate(config.read_text(encoding="utf-8").splitlines(), start=1):
             for literal in _SINGLE_QUOTED.findall(line):
                 if "${" in literal:

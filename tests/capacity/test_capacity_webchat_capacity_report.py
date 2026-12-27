@@ -18,39 +18,21 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
-import httpx
 import pytest
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_worker.infrastructure import db as worker_db
 from muad_common import SharedSettings
-from muad_console_platform.application.chat_token_service import (
-    generate_chat_token,
-    hash_chat_token,
-)
 from muad_console_platform.infrastructure import db as console_db
-from muad_console_platform.infrastructure.models.auth import ChatAccessToken
-from muad_console_platform.infrastructure.models.channel import BotAccount
-from muad_console_platform.infrastructure.models.control import (
-    AgentAccessGrant,
-    AgentDefinition,
-    ModelCredential,
-    ModelDefinition,
-    ModelDeployment,
-    PlatformUser,
-)
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from scripts.probe_runtime_pg import PgCounters, PgEdge, PgWindow
-from tests.acceptance.capacity.delivery_harness import bind_probe_credential
+from tests.acceptance.capacity.delivery_harness import bind_probe_credential, set_probe_behavior
 from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.capacity.stack import (
     UNITS,
@@ -58,7 +40,6 @@ from tests.acceptance.capacity.stack import (
     acquire_datastore,
     query_value,
     read_process_environ,
-    run_async,
 )
 from tests.capacity import report as capacity_report
 from tests.capacity.driver import (
@@ -105,6 +86,7 @@ from tests.capacity.report import (
     render_markdown,
     write_evidence,
 )
+from tests.capacity.webchat_seed import SeededTenant, exchange_sessions, seed_console
 
 pytestmark = pytest.mark.integration
 
@@ -200,7 +182,7 @@ _FIXTURE_PROFILE_HASH = "0" * 64
 _FIXTURE_FILE_DIGEST = "1" * 64
 
 
-def _fixture_window() -> PgWindow:
+def _fixture_postgres(connections_peak: int) -> PostgresEvidence:
     counts = PgCounters(
         xact_commit=1, xact_rollback=0, blks_hit=12, blks_read=3, temp_bytes=0,
         tup_returned=0, tup_fetched=0, tup_inserted=0, tup_updated=0, tup_deleted=0,
@@ -211,89 +193,85 @@ def _fixture_window() -> PgWindow:
         42, 100, None, 64.0, 65.2, 65.3,
         replace(counts, blks_hit=21, blks_read=4, wal_instance_bytes=1049600), None,
     )
-    return PgWindow(before, 2.0, 63.0, after)
+    return PostgresEvidence(
+        connections_peak=connections_peak,
+        connections_active_peak=3,
+        locks_waiting_peak=0,
+        window=PgWindow(before, 2.0, 63.0, after),
+        database_bytes=10485760,
+    )
+
+
+_WORKLOAD = WorkloadEvidence(
+    users=1000,
+    active_runs_per_user=1,
+    ramp_sec=60,
+    steady_sec=600,
+    turns_per_user=8,
+    effective_users=1000,
+    attempts=8000,
+    scale_users=None,
+)
+
+
+def _execution(
+    slots: Mapping[str, int] | None, running: int, waiting: int, admitted: int
+) -> ExecutionEvidence:
+    return ExecutionEvidence(
+        slots_per_process=dict(_RESOURCES.slots_per_process if slots is None else slots),
+        measured_replicas=dict(_RESOURCES.replica_counts),
+        peak_running_runs=running,
+        peak_waiting_runs=waiting,
+        peak_admitted_runs=admitted,
+        peak_active_streams=16,
+        sample_count=12,
+        wall_seconds=61.0,
+    )
 
 
 def _evidence(
     *,
     run_kind: RunKind = RunKind.ACCEPTANCE,
-    users: int = 1000,
-    effective_users: int = 1000,
-    scale_users: int | None = None,
-    attempts: int = 8000,
+    workload: WorkloadEvidence = _WORKLOAD,
     admission_samples: tuple[float, ...] = tuple(float(value) for value in range(1, 101)),
-    first_delta_samples: tuple[float, ...] = (900.0, 1100.0, 1200.0),
     failure_counts: Mapping[str, int] | None = None,
     slots: Mapping[str, int] | None = None,
-    replicas: Mapping[str, int] | None = None,
     peak_running: int = 16,
     peak_waiting: int = 0,
     peak_admitted: int = 16,
-    peak_streams: int = 16,
     model_mode: ModelMode = ModelMode.CONTROLLED_PROBE,
     model_max_inflight: int | None = 16,
     model_observed_concurrency: int = 2,
     connections_peak: int = 20,
     resources: ResourceEvidence | None = _RESOURCES,
     slo: SloEvidence | None = _SLO,
-    deployment: DeploymentFacts | None = _DEPLOYMENT,
+    deployment: DeploymentFacts = _DEPLOYMENT,
     profile_hash_value: str = _FIXTURE_PROFILE_HASH,
 ) -> CapacityEvidence:
     """手工输入夹具（不是测量证据）：只用于报告纯逻辑分支；真实结论只来自真实运行。"""
-    resolved_slots = {"agent-runtime": 8, "agent-worker": 4} if slots is None else dict(slots)
-    resolved_replicas = (
-        {"console-platform": 1, "agent-runtime": 2, "agent-worker": 2, "im-gateway": 1}
-        if replicas is None
-        else dict(replicas)
-    )
-    resolved_deployment = _DEPLOYMENT if deployment is None else deployment
     return CapacityEvidence(
         captured_at="2026-10-19T00:00:00+00:00",
         run_kind=run_kind,
         profile_hash=profile_hash_value,
         profile_file_digest=_FIXTURE_FILE_DIGEST,
-        config_hash=config_hash(profile_hash_value, resolved_deployment),
-        workload=WorkloadEvidence(
-            users=users,
-            active_runs_per_user=1,
-            ramp_sec=60,
-            steady_sec=600,
-            turns_per_user=8,
-            effective_users=effective_users,
-            attempts=attempts,
-            scale_users=scale_users,
-        ),
+        config_hash=config_hash(profile_hash_value, deployment),
+        workload=workload,
         latencies=(
             LatencyEvidence(metric="admission_ms", samples_ms=admission_samples),
-            LatencyEvidence(metric="first_delta_ms", samples_ms=first_delta_samples),
+            LatencyEvidence(metric="first_delta_ms", samples_ms=(900.0, 1100.0, 1200.0)),
         ),
         failure_counts=dict(failure_counts or {}),
-        execution=ExecutionEvidence(
-            slots_per_process=resolved_slots,
-            measured_replicas=resolved_replicas,
-            peak_running_runs=peak_running,
-            peak_waiting_runs=peak_waiting,
-            peak_admitted_runs=peak_admitted,
-            peak_active_streams=peak_streams,
-            sample_count=12,
-            wall_seconds=61.0,
-        ),
-        postgres=PostgresEvidence(
-            connections_peak=connections_peak,
-            connections_active_peak=3,
-            locks_waiting_peak=0,
-            window=_fixture_window(),
-            database_bytes=10485760,
-        ),
+        execution=_execution(slots, peak_running, peak_waiting, peak_admitted),
+        postgres=_fixture_postgres(connections_peak),
         model=ModelBoundary(
             mode=model_mode,
             credential_refs=("env:MUAD_CAPACITY_MODEL_KEY",) if model_mode is ModelMode.REAL else (),
             declared_max_inflight=model_max_inflight,
-            observed_calls=attempts,
+            observed_calls=workload.attempts,
             observed_max_concurrency=model_observed_concurrency,
             faults={},
         ),
-        deployment=resolved_deployment,
+        deployment=deployment,
         resources=resources,
         slo=slo,
         shared=_SHARED,
@@ -374,7 +352,7 @@ def test_b317_report_numbers_come_only_from_recorded_samples_and_failure_counts(
     """断言②：P50/P95/P99 与错误率只由证据包里的真实样本/失败账目算出（可独立复算）。"""
     evidence = _evidence(
         failure_counts={"TRANSPORT_ERROR": 3, "ADMISSION_REJECTED": 5},
-        attempts=800,
+        workload=replace(_WORKLOAD, attempts=800),
     )
     report = build_report(evidence, pg_maintenance_reserve=PG_MAINTENANCE_RESERVE)
     by_metric = {fact.metric: fact for fact in report.latencies}
@@ -557,7 +535,8 @@ def test_b317_missing_slo_or_resources_never_yields_a_production_pass() -> None:
 
     scaled = build_report(
         _evidence(
-            run_kind=RunKind.VERIFICATION, effective_users=6, scale_users=6, attempts=6,
+            run_kind=RunKind.VERIFICATION,
+            workload=replace(_WORKLOAD, effective_users=6, scale_users=6, attempts=6),
             failure_counts={},
         ),
         pg_maintenance_reserve=PG_MAINTENANCE_RESERVE,
@@ -661,16 +640,6 @@ def test_b317_report_marks_probe_and_real_model_boundaries_separately() -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class SeededTenant:
-    tenant_id: str
-    model_id: uuid.UUID
-    credential_id: uuid.UUID
-    entry_id: uuid.UUID
-    user_ids: tuple[uuid.UUID, ...]
-    tokens: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class ReportHarness:
     """真实容量栈 + 本轮种子 + 一次真实负载 + 由它采集的证据包（落盘后再读回）。"""
 
@@ -696,173 +665,53 @@ def report_harness(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ReportH
         datastore=datastore,
         service_env=SERVICE_ENV,
     )
-    seeded = _seed_console(datastore.database_url, stack.tenant_id)
+    seeded = seed_console(
+        datastore.database_url, stack.tenant_id, users=SEEDED_USERS, probe_key=PROBE_KEY,
+        max_inflight=MODEL_MAX_INFLIGHT, prefix="capacity-report", name="Capacity Report",
+        entry_name="Capacity Report Entry", bot_prefix="capacity-report",
+        # 限额测试只统计交互调用，后台记忆提炼另有共享额度场景。
+        runtime_config={"max_model_retries": 1, "memory_write": False},
+    )
     prepare_model_control(stack.tenant_id, redis_url=datastore.redis_url)
     stack.start()
-    bind_probe_credential(datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1")
     try:
-        sessions = _exchange_sessions(stack.proxy.url, seeded)
-        _set_probe_behavior(stack.model_probe.url)
+        bind_probe_credential(
+            datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1"
+        )
+        sessions = exchange_sessions(stack.proxy.url, seeded)
+        set_probe_behavior(
+            stack.model_probe.url, {"latency_ms": PROBE_LATENCY_MS, "deltas": ["容量", "报告"]}
+        )
         load = _run_load(stack, seeded, sessions)
-        evidence = capture_evidence(
-            load=load,
-            profile=profile,
-            profile_file_digest=file_digest(PROFILE_PATH),
-            deployment=deployment_facts_from_manifests(BASE),
-            measured_slots_per_process=_measured_slots(stack),
-            measured_replicas={unit: len(stack.instances(unit)) for unit in UNITS},
-            shared=_shared_budget_facts(),
-            pg_connections_per_process=_pg_connections_per_process(),
-            model_declared_max_inflight=_credential_max_inflight(
-                datastore.database_url, seeded.credential_id
-            ),
-            captured_at=datetime.now(UTC).isoformat(),
-        )
-        evidence_path = tmp_path_factory.mktemp("capacity-report-evidence") / "evidence.json"
-        write_evidence(evidence_path, evidence)
-        parsed = load_evidence(evidence_path)
-        assert parsed == evidence, "落盘再读回必须逐字段相等（报告只消费这份证据）"
-        yield ReportHarness(
-            stack=stack, seeded=seeded, load=load, evidence=parsed, evidence_path=evidence_path
-        )
+        yield _record_report(stack, seeded, load, tmp_path_factory)
     finally:
         stack.teardown()
 
 
-def _seed_console(database_url: str, tenant_id: str) -> SeededTenant:
-    """真实 PG 种子：模型/凭据/Agent/网页入口 + 每虚拟用户一份用户/授权/Token。"""
-    tokens = tuple(generate_chat_token() for _ in range(SEEDED_USERS))
-    ids: dict[str, Any] = {}
-
-    async def seed() -> None:
-        engine = create_async_engine(database_url)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with factory() as session:
-                model = ModelDefinition(
-                    tenant_id=tenant_id,
-                    key=f"capacity-report-model-{uuid.uuid4().hex[:8]}",
-                    name="Capacity Report Model",
-                    model_id="gpt-4o-mini",
-                    provider_key="openai",
-                    params_json={"temperature": 0.0, "max_tokens": 128},
-                )
-                session.add(model)
-                await session.flush()
-                credential = ModelCredential(
-                    tenant_id=tenant_id,
-                    key=f"capacity-report-cred-{uuid.uuid4().hex[:8]}",
-                    provider_key="openai",
-                    base_url="http://127.0.0.1:1/v1",
-                    api_key=PROBE_KEY,
-                    api_key_digest=hashlib.sha256(PROBE_KEY.encode()).hexdigest(),
-                    max_inflight=MODEL_MAX_INFLIGHT,
-                )
-                session.add(credential)
-                await session.flush()
-                session.add(
-                    ModelDeployment(
-                        tenant_id=tenant_id,
-                        key=f"capacity-report-member-{uuid.uuid4().hex[:8]}",
-                        model_id=model.id,
-                        credential_id=credential.id,
-                        weight=1,
-                    )
-                )
-                agent = AgentDefinition(
-                    tenant_id=tenant_id,
-                    key=f"capacity-report-agent-{uuid.uuid4().hex[:8]}",
-                    name="Capacity Report Agent",
-                    instructions="You are a capacity report agent.",
-                    model_id=model.id,
-                    # 限额测试只统计交互调用，后台记忆提炼另有共享额度场景。
-                    runtime_config={"max_model_retries": 1, "memory_write": False},
-                )
-                session.add(agent)
-                await session.flush()
-                entry = BotAccount(
-                    tenant_id=tenant_id,
-                    channel="WEBCHAT",
-                    name="Capacity Report Entry",
-                    bot_id=f"capacity-report-{uuid.uuid4().hex[:8]}",
-                    agent_id=agent.id,
-                    enabled=True,
-                    config_json={},
-                )
-                session.add(entry)
-                await session.flush()
-                user_ids: list[uuid.UUID] = []
-                for index, token in enumerate(tokens):
-                    user = PlatformUser(
-                        tenant_id=tenant_id,
-                        user_code=f"capacity-report-user-{index}-{uuid.uuid4().hex[:8]}",
-                        display_name=f"Capacity Report User {index}",
-                    )
-                    session.add(user)
-                    await session.flush()
-                    session.add(
-                        AgentAccessGrant(user_id=user.id, agent_id=agent.id, granted_by=user.id)
-                    )
-                    session.add(
-                        ChatAccessToken(
-                            tenant_id=tenant_id,
-                            platform_user_id=user.id,
-                            token_hash=hash_chat_token(token),
-                            revision=1,
-                            issued_at=datetime.now(UTC),
-                            expires_at=datetime.now(UTC) + timedelta(days=30),
-                        )
-                    )
-                    user_ids.append(user.id)
-                await session.commit()
-                ids.update(
-                    model_id=model.id,
-                    credential_id=credential.id,
-                    entry_id=entry.id,
-                    user_ids=tuple(user_ids),
-                )
-        finally:
-            await engine.dispose()
-
-    run_async(seed)
-    return SeededTenant(
-        tenant_id=tenant_id,
-        model_id=ids["model_id"],
-        credential_id=ids["credential_id"],
-        entry_id=ids["entry_id"],
-        user_ids=ids["user_ids"],
-        tokens=tokens,
+def _record_report(
+    stack: CapacityStack, seeded: SeededTenant, load: LoadReport, tmp_path_factory: pytest.TempPathFactory
+) -> ReportHarness:
+    evidence = capture_evidence(
+        load=load,
+        profile=stack.profile,
+        profile_file_digest=file_digest(PROFILE_PATH),
+        deployment=deployment_facts_from_manifests(BASE),
+        measured_slots_per_process=_measured_slots(stack),
+        measured_replicas={unit: len(stack.instances(unit)) for unit in UNITS},
+        shared=_shared_budget_facts(),
+        pg_connections_per_process=_pg_connections_per_process(),
+        model_declared_max_inflight=_credential_max_inflight(
+            stack.database_url, seeded.credential_id
+        ),
+        captured_at=datetime.now(UTC).isoformat(),
     )
-
-
-def _exchange_sessions(proxy_url: str, seeded: SeededTenant) -> tuple[ChatCredential, ...]:
-    """真实 Token 交换（经入口代理 → Console API-04）：每用户一份 CHAT Cookie 与上下文身份。"""
-    credentials: list[ChatCredential] = []
-    with httpx.Client(base_url=proxy_url, timeout=15.0, trust_env=False) as client:
-        for index, token in enumerate(seeded.tokens):
-            response = client.post("/api/v1/webchat/auth/exchange", json={"token": token})
-            assert response.status_code == 200, f"第 {index} 份 Token 交换失败：{response.text}"
-            data = response.json()["data"]
-            assert data["user_id"] == str(seeded.user_ids[index]), "交换必须导出来源 Token 的用户"
-            cookie = response.cookies.get("muad_chat_session")
-            assert cookie, "交换必须写独立 CHAT Cookie"
-            credentials.append(
-                ChatCredential(cookie=cookie, context=data["session_id"], user_id=data["user_id"])
-            )
-    return tuple(credentials)
-
-
-def _set_probe_behavior(probe_url: str) -> None:
-    """真实探针行为注入：首块延迟 = 800ms（在飞窗口足够长，模型容量上限可被真实触到）。"""
-    with httpx.Client(timeout=10.0, trust_env=False) as client:
-        response = client.post(
-            f"{probe_url}/__probe__/behavior",
-            json={
-                "api_key": None,
-                "behavior": {"latency_ms": PROBE_LATENCY_MS, "deltas": ["容量", "报告"]},
-            },
-        )
-        assert response.status_code == 200, response.text
+    evidence_path = tmp_path_factory.mktemp("capacity-report-evidence") / "evidence.json"
+    write_evidence(evidence_path, evidence)
+    parsed = load_evidence(evidence_path)
+    assert parsed == evidence, "落盘再读回必须逐字段相等（报告只消费这份证据）"
+    return ReportHarness(
+        stack=stack, seeded=seeded, load=load, evidence=parsed, evidence_path=evidence_path
+    )
 
 
 def _run_load(

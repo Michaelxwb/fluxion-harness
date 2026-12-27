@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-import type { APIRequestContext, Page, Playwright } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
 import { request as playwrightRequest, test as base, expect } from '@playwright/test';
 
 /** 仓库根：`uv run` 与 PG 脚本都在这里执行（与其它域 spec 的 `execFileSync` 同口径）。 */
@@ -774,7 +774,7 @@ export async function seedMultiUserEntries(
  * 真实运行事实，新建入口在下一拍才可见。用真实 API 轮询（不是测试钩子），并保留显式超时失败。
  */
 export async function awaitEntryVisible(
-  playwright: Playwright,
+  playwright: PlaywrightRequester,
   stack: WebchatStack,
   token: string,
   entryId: string,

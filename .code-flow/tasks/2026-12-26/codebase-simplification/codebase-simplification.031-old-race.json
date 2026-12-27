@@ -1,0 +1,22 @@
+{
+  "revision": "old-race",
+  "head": "9acbd4bc96d57273eef968b0c412cd7a6fa69508",
+  "python": "3.12.13",
+  "sqlalchemy": "2.0.52",
+  "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+  "mode": "isolated real PG database, separate monitor, unique Redis test DB, authenticated Uvicorn HTTP loopback, lifespan off",
+  "race": {
+    "statuses": [
+      200,
+      200
+    ],
+    "rows_schedule_revision_submission": [
+      2,
+      2,
+      2
+    ],
+    "wakeups": 2,
+    "statement_count": 44
+  },
+  "cleanup": "isolated datastore released"
+}

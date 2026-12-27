@@ -46,7 +46,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -59,7 +58,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 from muad_api import install_api_foundation
 from muad_common import SharedSettings
 from muad_contracts import RunStatus
-from muad_contracts.platform_settings import MemoryPolicySettings
+from muad_contracts.platform_settings import MemoryPolicySettings, NullPlatformSettingsClient
 from muad_contracts.webchat import WebchatConversationDetail
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from uvicorn import Config as UvicornConfig
@@ -137,7 +136,7 @@ class _SuiteSettings:
     """设置源：无平台设置（revision 0）；本套件不经过新 Run 受理路径。"""
 
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         return PlatformSettingsSnapshot(revision=0, settings={})
 

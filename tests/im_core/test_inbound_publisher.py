@@ -10,7 +10,14 @@ import pytest
 from muad_contracts import InboundEvent
 from muad_contracts.im import inbound_dedupe_key
 from muad_im_core.ingress import InboundLeaseLost, InboundPublisher, PublishOutcome
+from muad_im_core.streams import stream_text
 from redis.asyncio import Redis
+
+
+def test_stream_text_preserves_missing_values_and_strict_decoding() -> None:
+    assert [stream_text(value) for value in (None, 0, "消息", "消息".encode())] == ["", "0", "消息", "消息"]
+    with pytest.raises(UnicodeDecodeError):
+        stream_text(b"\xff")
 
 
 class _FakePipeline:

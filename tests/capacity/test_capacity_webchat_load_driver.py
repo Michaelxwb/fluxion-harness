@@ -18,40 +18,22 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
-from muad_console_platform.application.chat_token_service import (
-    generate_chat_token,
-    hash_chat_token,
-)
-from muad_console_platform.infrastructure.models.auth import ChatAccessToken
-from muad_console_platform.infrastructure.models.channel import BotAccount
-from muad_console_platform.infrastructure.models.control import (
-    AgentAccessGrant,
-    AgentDefinition,
-    ModelCredential,
-    ModelDefinition,
-    ModelDeployment,
-    PlatformUser,
-)
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.acceptance.capacity.delivery_harness import bind_probe_credential, set_probe_behavior
 from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.capacity.stack import (
     UNITS,
     CapacityStack,
     acquire_datastore,
     query_value,
-    run_async,
 )
 from tests.capacity.driver import (
     ChatCredential,
@@ -78,6 +60,7 @@ from tests.capacity.metrics import (
     summarize_latencies,
 )
 from tests.capacity.profile import load_profile, profile_hash
+from tests.capacity.webchat_seed import SeededTenant, exchange_sessions, seed_console
 
 pytestmark = pytest.mark.integration
 
@@ -214,17 +197,6 @@ def test_b309_acceptance_run_refuses_scaled_workload_and_verification_records_sc
 
 
 @dataclass(frozen=True, slots=True)
-class SeededTenant:
-    tenant_id: str
-    agent_id: uuid.UUID
-    model_id: uuid.UUID
-    credential_id: uuid.UUID
-    entry_id: uuid.UUID
-    user_ids: tuple[uuid.UUID, ...]
-    tokens: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class CapacityHarness:
     """真实容量栈 + 本轮种子（入口必须在 Gateway 快照首次刷新前就位）。"""
 
@@ -251,144 +223,21 @@ def capacity_harness(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Capac
         profile=load_profile(PROFILE_PATH),
         datastore=datastore,
     )
-    seeded = _seed_console(datastore.database_url, stack.tenant_id)
+    seeded = seed_console(
+        datastore.database_url, stack.tenant_id, users=SEEDED_USERS, probe_key=PROBE_KEY,
+        max_inflight=32, prefix="capacity", name="Capacity Load",
+        entry_name="Capacity Webchat Entry", bot_prefix="capacity-webchat",
+        runtime_config={"max_model_retries": 1},
+    )
     prepare_model_control(stack.tenant_id, redis_url=datastore.redis_url)
     stack.start()
-    _bind_probe_credential(datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1")
     try:
+        bind_probe_credential(
+            datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1"
+        )
         yield CapacityHarness(stack=stack, seeded=seeded)
     finally:
         stack.teardown()
-
-
-def _seed_console(database_url: str, tenant_id: str) -> SeededTenant:
-    """真实 PG 种子：模型/凭据/Agent/网页入口 + 每个虚拟用户一份用户/授权/Token。
-
-    负载形状是「N 个不同用户各一个活跃 Run」：同用户并发多 Run 会撞每用户受理上限
-    （`capacity.max_open_runs_per_user` 默认 2），那测的是配置边界而不是用户容量。
-    """
-    tokens = tuple(generate_chat_token() for _ in range(SEEDED_USERS))
-    ids: dict[str, Any] = {}
-
-    async def seed() -> None:
-        engine = create_async_engine(database_url)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with factory() as session:
-                model = ModelDefinition(
-                    tenant_id=tenant_id,
-                    key=f"capacity-model-{uuid.uuid4().hex[:8]}",
-                    name="Capacity Load Model",
-                    model_id="gpt-4o-mini",
-                    provider_key="openai",
-                    params_json={"temperature": 0.0, "max_tokens": 128},
-                )
-                session.add(model)
-                await session.flush()
-                credential = ModelCredential(
-                    tenant_id=tenant_id,
-                    key=f"capacity-cred-{uuid.uuid4().hex[:8]}",
-                    provider_key="openai",
-                    # 占位地址：栈起来后由 `_bind_probe_credential` 回填真实探针地址。
-                    base_url="http://127.0.0.1:1/v1",
-                    api_key=PROBE_KEY,
-                    api_key_digest=hashlib.sha256(PROBE_KEY.encode()).hexdigest(),
-                    max_inflight=32,
-                )
-                session.add(credential)
-                await session.flush()
-                session.add(
-                    ModelDeployment(
-                        tenant_id=tenant_id,
-                        key=f"capacity-member-{uuid.uuid4().hex[:8]}",
-                        model_id=model.id,
-                        credential_id=credential.id,
-                        weight=1,
-                    )
-                )
-                agent = AgentDefinition(
-                    tenant_id=tenant_id,
-                    key=f"capacity-agent-{uuid.uuid4().hex[:8]}",
-                    name="Capacity Load Agent",
-                    instructions="You are a capacity load agent.",
-                    model_id=model.id,
-                    runtime_config={"max_model_retries": 1},
-                )
-                session.add(agent)
-                await session.flush()
-                entry = BotAccount(
-                    tenant_id=tenant_id,
-                    channel="WEBCHAT",
-                    name="Capacity Webchat Entry",
-                    bot_id=f"capacity-webchat-{uuid.uuid4().hex[:8]}",
-                    agent_id=agent.id,
-                    enabled=True,
-                    config_json={},
-                )
-                session.add(entry)
-                await session.flush()
-                user_ids: list[uuid.UUID] = []
-                for index, token in enumerate(tokens):
-                    user = PlatformUser(
-                        tenant_id=tenant_id,
-                        user_code=f"capacity-user-{index}-{uuid.uuid4().hex[:8]}",
-                        display_name=f"Capacity Load User {index}",
-                    )
-                    session.add(user)
-                    await session.flush()
-                    session.add(
-                        AgentAccessGrant(user_id=user.id, agent_id=agent.id, granted_by=user.id)
-                    )
-                    session.add(
-                        ChatAccessToken(
-                            tenant_id=tenant_id,
-                            platform_user_id=user.id,
-                            token_hash=hash_chat_token(token),
-                            revision=1,
-                            issued_at=datetime.now(UTC),
-                            expires_at=datetime.now(UTC) + timedelta(days=30),
-                        )
-                    )
-                    user_ids.append(user.id)
-                await session.commit()
-                ids.update(
-                    agent_id=agent.id,
-                    model_id=model.id,
-                    credential_id=credential.id,
-                    entry_id=entry.id,
-                    user_ids=tuple(user_ids),
-                )
-        finally:
-            await engine.dispose()
-
-    run_async(seed)
-    return SeededTenant(
-        tenant_id=tenant_id,
-        agent_id=ids["agent_id"],
-        model_id=ids["model_id"],
-        credential_id=ids["credential_id"],
-        entry_id=ids["entry_id"],
-        user_ids=ids["user_ids"],
-        tokens=tokens,
-    )
-
-
-def _bind_probe_credential(database_url: str, credential_id: uuid.UUID, probe_url: str) -> None:
-    """把凭据连接地址回填为**本栈真实模型探针**（真实 HTTP 服务，不是替身）。"""
-
-    async def bind() -> None:
-        engine = create_async_engine(database_url)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with factory() as session:
-                credential = await session.get(ModelCredential, credential_id)
-                assert credential is not None, "凭据行必须已存在"
-                credential.base_url = probe_url
-                await session.commit()
-        finally:
-            await engine.dispose()
-
-    run_async(bind)
 
 
 @pytest.fixture(scope="module")
@@ -404,22 +253,9 @@ def seeded_tenant(capacity_harness: CapacityHarness) -> SeededTenant:
 @pytest.fixture(scope="module")
 def chat_sessions(capacity_harness: CapacityHarness) -> tuple[ChatCredential, ...]:
     """真实 Token 交换（经入口代理 → Console API-04）：每用户一份 CHAT Cookie 与上下文身份。"""
-    stack, seeded = capacity_harness.stack, capacity_harness.seeded
-    credentials: list[ChatCredential] = []
-    with httpx.Client(base_url=stack.proxy.url, timeout=15.0, trust_env=False) as client:
-        for index, token in enumerate(seeded.tokens):
-            response = client.post("/api/v1/webchat/auth/exchange", json={"token": token})
-            assert response.status_code == 200, f"第 {index} 份 Token 交换失败：{response.text}"
-            data = response.json()["data"]
-            assert data["user_id"] == str(seeded.user_ids[index]), "交换必须导出来源 Token 的用户"
-            assert data["auth_context_id"] == data["session_id"], "上下文身份就是 CHAT 会话身份"
-            cookie = response.cookies.get("muad_chat_session")
-            assert cookie, "交换必须写独立 CHAT Cookie（原文只在 HttpOnly Cookie 里）"
-            credentials.append(
-                ChatCredential(cookie=cookie, context=data["session_id"], user_id=data["user_id"])
-            )
+    credentials = exchange_sessions(capacity_harness.stack.proxy.url, capacity_harness.seeded)
     assert len(credentials) == SEEDED_USERS
-    return tuple(credentials)
+    return credentials
 
 
 @pytest.fixture(scope="module")
@@ -429,15 +265,7 @@ def load_run(
     """真实负载一次：受限规模 VERIFICATION（同一 report 供多条断言复用）。"""
     stack, seeded = capacity_harness.stack, capacity_harness.seeded
     probe = stack.model_probe
-    with httpx.Client(timeout=10.0, trust_env=False) as client:
-        injected = client.post(
-            f"{probe.url}/__probe__/behavior",
-            json={
-                "api_key": None,
-                "behavior": {"latency_ms": PROBE_LATENCY_MS, "deltas": ["容量", "驱动"]},
-            },
-        )
-        assert injected.status_code == 200, injected.text
+    set_probe_behavior(probe.url, {"latency_ms": PROBE_LATENCY_MS, "deltas": ["容量", "驱动"]})
 
     driver = LoadDriver(
         target=LoadTarget(

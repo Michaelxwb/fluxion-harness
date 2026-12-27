@@ -34,18 +34,14 @@ API-10 授权下载）、真实 typed DTO（`modules/webchat/types.ts`）、真�
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import SRC, bundle, run_harness, toolchain_problem
+
 API_DIR = SRC / "api"
 MODULE = SRC / "modules/webchat"
 HOOK_TS = MODULE / "hooks/useNotifications.ts"
@@ -57,9 +53,6 @@ TYPES_TS = MODULE / "types.ts"
 CLIENT_TS = API_DIR / "client.ts"
 AUTH_SCOPE_TS = API_DIR / "authScope.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TENANT_A = "1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a"
 USER_A = "1b1b1b1b-1b1b-4b1b-8b1b-1b1b1b1b1b1b"
@@ -1072,14 +1065,6 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _fill(source: str, values: dict[str, str]) -> str:
     for placeholder, value in values.items():
         source = source.replace(placeholder, value)
@@ -1107,32 +1092,10 @@ IDS = {
 }
 
 
-def _bundle(tmp_path: Path, entry: Path, outfile: str, *, aliases: tuple[str, ...] = ()) -> Path:
-    """真实 esbuild 打包（node_modules 软链进 tmp，保证真实依赖解析）。"""
-    node_modules = tmp_path / "node_modules"
-    if not node_modules.exists():
-        node_modules.symlink_to(FRONTEND / "node_modules", target_is_directory=True)
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    command.extend(aliases)
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-    return tmp_path / outfile
-
-
 @pytest.fixture(scope="module")
 def activity_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实通知控制器 + 真实 service/传输/配置/认证状态机，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("activity-logic")
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -1151,7 +1114,7 @@ def activity_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    _bundle(
+    bundle(
         tmp_path,
         entry,
         "activity.mjs",
@@ -1161,14 +1124,7 @@ def activity_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
     )
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS, IDS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 # --------------------------------------------------------------------------- 轮询与可见性

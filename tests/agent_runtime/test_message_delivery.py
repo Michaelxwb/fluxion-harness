@@ -55,7 +55,6 @@ from muad_agent_runtime.application.message_delivery_pump import (
     MessageSendOutcome,
 )
 from muad_agent_runtime.application.message_delivery_wake import message_delivery_wake_hub
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -76,10 +75,11 @@ from muad_contracts import (
     DeliveryRouteInput,
     RunStatus,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_message_delivery import run_terminal_key, run_waiting_delivery_key
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -419,7 +419,7 @@ async def test_enqueue_is_idempotent_for_the_same_message_and_target(
         )
 
     async with delivery_runtime.begin() as session:
-        with _capture_sql(runtime_db.get_engine()) as sql:
+        with capture_sql(runtime_db.get_engine()) as sql:
             first = await enqueue(session, "正文")
         assert len(sql) == 1 and "INSERT INTO runtime.message_delivery" in sql[0]
         assert first.created and first.status == MESSAGE_PENDING and not wake.is_set()
@@ -430,7 +430,7 @@ async def test_enqueue_is_idempotent_for_the_same_message_and_target(
         await session.execute(
             sa.update(MessageDelivery).where(MessageDelivery.id == first.id).values(status=MESSAGE_DELIVERED)
         )
-        with _capture_sql(runtime_db.get_engine()) as sql:
+        with capture_sql(runtime_db.get_engine()) as sql:
             second = await enqueue(session, "正文")
         assert len(sql) == 2 and "FROM runtime.message_delivery" in sql[1]
         assert second.id == first.id and not second.created and second.status == MESSAGE_DELIVERED
@@ -927,7 +927,7 @@ async def test_terminal_push_reads_only_latest_visible_attachments_in_one_statem
                 payload_json={"text": "其他正文", "attachments": [{}, item]},
             ))
         await session.flush()
-        with _capture_sql(runtime_db.get_engine()) as sql:
+        with capture_sql(runtime_db.get_engine()) as sql:
             await write_run_notification(
                 session, run=seed.run, kind=KIND_RUN_COMPLETED,
                 delivery_key=run_terminal_key(seed.run.id), event_id=seed.terminal_event_id,
@@ -985,7 +985,7 @@ async def test_run_waiting_push_is_human_question_with_stable_key(
 ) -> None:
     seed = await _seed_run(delivery_runtime, tenant, attachments=(_attachment(),))
     async with delivery_runtime() as session, session.begin():
-        with _capture_sql(runtime_db.get_engine()) as sql:
+        with capture_sql(runtime_db.get_engine()) as sql:
             await write_run_notification(
                 session,
                 run=seed.run,

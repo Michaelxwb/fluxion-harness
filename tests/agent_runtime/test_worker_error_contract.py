@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from muad_agent_core.tools import AgentDisposition, ToolExecutionPipeline, ToolRegistry
-from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
 from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
 from muad_agent_runtime.application.worker_errors import WorkerResponseError
@@ -28,6 +27,7 @@ from muad_contracts import (
     ScheduleDraftRequest,
     SkillExecutionMode,
 )
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_skill_sdk.skill_package import SkillPackage
 
 pytestmark = pytest.mark.unit

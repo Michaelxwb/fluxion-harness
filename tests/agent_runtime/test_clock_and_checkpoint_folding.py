@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
@@ -23,27 +22,28 @@ from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 
 from tests.async_tool_continuations import operation, receipt, running_source
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
 
-@contextmanager
-def _capture_sql(engine: sa.ext.asyncio.AsyncEngine):
-    statements: list[str] = []
-
-    def before_execute(connection, cursor, statement, parameters, execution_context, executemany):
-        statements.append(statement)
-
-    sa.event.listen(engine.sync_engine, "before_cursor_execute", before_execute)
-    try:
-        yield statements
-    finally:
-        sa.event.remove(engine.sync_engine, "before_cursor_execute", before_execute)
+async def test_sql_capture_filters_and_detaches_on_failure(
+    async_tool_database: sa.ext.asyncio.AsyncEngine,
+) -> None:
+    probe = sa.select(sa.literal(1).label("capture_probe"))
+    async with async_tool_database.connect() as connection:
+        with pytest.raises(RuntimeError, match="capture failed"):
+            with capture_sql(async_tool_database, "capture_probe") as captured:
+                await connection.execute(sa.select(sa.literal(2)))
+                await connection.execute(probe)
+                raise RuntimeError("capture failed")
+        await connection.execute(probe)
+    assert len(captured) == 1
 
 
 async def test_renew_execution_is_single_pg_clock_update_returning(async_tool_database) -> None:
     factory, _context, _skill, run, identity = await running_source(async_tool_database)
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         assert await renew_execution(factory, identity, lease_sec=60) is True
     assert len(statements) == 1
     sql = statements[0]
@@ -58,24 +58,7 @@ async def test_renew_execution_is_single_pg_clock_update_returning(async_tool_da
         assert row.lease_until > row.start_time
 
 
-async def test_checkpoint_folds_max_event_seq_into_insert_and_update(async_tool_database) -> None:
-    factory, _context, _skill, run, identity = await running_source(async_tool_database)
-    async with factory() as session, session.begin():
-        for seq in (1, 2):
-            session.add(
-                CanonicalEvent(
-                    tenant_id=run.tenant_id,
-                    conversation_id=run.conversation_id,
-                    run_id=run.id,
-                    seq=seq,
-                    event_type="USER_MESSAGE",
-                    payload_json={"seq": seq},
-                )
-            )
-    with _capture_sql(async_tool_database) as statements:
-        await checkpoint_execution(
-            factory, identity, RunnerCheckpoint(turns=1, consumed_event_seq=2)
-        )
+def _assert_checkpoint_insert(statements: list[str]) -> None:
     writes = [sql for sql in statements if "run_continuation" in sql.lower()]
     assert any(
         sql.lstrip().upper().startswith("INSERT INTO RUNTIME.RUN_CONTINUATION")
@@ -86,6 +69,31 @@ async def test_checkpoint_folds_max_event_seq_into_insert_and_update(async_tool_
     assert not any(
         sql.lstrip().upper().startswith("SELECT MAX(") for sql in statements
     ), "max(seq) must be folded into the INSERT, not a separate SELECT"
+
+
+async def test_checkpoint_folds_max_event_seq_into_insert_and_update(async_tool_database) -> None:
+    factory, _context, _skill, run, identity = await running_source(async_tool_database)
+
+    async def append_events(*sequences: int) -> None:
+        async with factory() as session, session.begin():
+            for seq in sequences:
+                session.add(
+                    CanonicalEvent(
+                        tenant_id=run.tenant_id,
+                        conversation_id=run.conversation_id,
+                        run_id=run.id,
+                        seq=seq,
+                        event_type="USER_MESSAGE",
+                        payload_json={"seq": seq},
+                    )
+                )
+
+    await append_events(1, 2)
+    with capture_sql(async_tool_database) as statements:
+        await checkpoint_execution(
+            factory, identity, RunnerCheckpoint(turns=1, consumed_event_seq=2)
+        )
+    _assert_checkpoint_insert(statements)
     async with factory() as session:
         saved = await session.scalar(
             sa.select(RunContinuation).where(RunContinuation.run_id == run.id)
@@ -93,18 +101,8 @@ async def test_checkpoint_folds_max_event_seq_into_insert_and_update(async_tool_
         assert saved is not None
         assert saved.context_upto_seq == 2 and saved.turns == 1
 
-    async with factory() as session, session.begin():
-        session.add(
-            CanonicalEvent(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                seq=3,
-                event_type="USER_MESSAGE",
-                payload_json={"seq": 3},
-            )
-        )
-    with _capture_sql(async_tool_database) as statements:
+    await append_events(3)
+    with capture_sql(async_tool_database) as statements:
         await checkpoint_execution(
             factory, identity, RunnerCheckpoint(turns=2, consumed_event_seq=2)
         )
@@ -147,7 +145,7 @@ async def test_checkpoint_reads_only_current_round_answers_in_one_query(
 
     async with factory.begin() as session:
         session.add(answer(7))
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         await checkpoint_execution(factory, identity, progress)
     reads = [sql for sql in statements if "runtime.canonical_event" in sql
              and sql.lstrip().upper().startswith(("SELECT", "WITH"))]
@@ -157,7 +155,7 @@ async def test_checkpoint_reads_only_current_round_answers_in_one_query(
 async def test_wait_and_resume_allocate_one_range_and_write_checkpoint_once(async_tool_database) -> None:
     factory, context, skill, run, identity = await running_source(async_tool_database)
     op = await operation(factory, context, skill)
-    with _capture_sql(async_tool_database) as waiting:
+    with capture_sql(async_tool_database) as waiting:
         await try_wait(factory, identity, RunnerCheckpoint(turns=1), assistant_text="working")
     assert sum(sql.startswith("INSERT INTO runtime.run_continuation") for sql in waiting) == 1
     assert not any(sql.startswith("UPDATE runtime.run_continuation") for sql in waiting)
@@ -169,7 +167,7 @@ async def test_wait_and_resume_allocate_one_range_and_write_checkpoint_once(asyn
         ))
         assert saved.context_upto_seq == wait_seq
     await receipt(factory, run, op, {"ready": True})
-    with _capture_sql(async_tool_database) as resumed:
+    with capture_sql(async_tool_database) as resumed:
         assert await claim_continuation(factory, instance_id="next", lease_sec=30)
     for statements in (waiting, resumed):
         assert sum(sql.startswith("UPDATE runtime.conversation SET last_seq") for sql in statements) == 1
@@ -179,7 +177,7 @@ async def test_empty_inbox_checks_execution_in_one_statement(async_tool_database
     from muad_agent_runtime.application.async_tools.materialization import materialize_results
 
     factory, _, _, _, identity = await running_source(async_tool_database)
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         assert await materialize_results(factory, identity) == ()
     assert len(statements) == 1
     assert "policy_json" not in statements[0]
@@ -190,7 +188,7 @@ async def test_empty_inbox_checks_execution_in_one_statement(async_tool_database
 async def test_empty_drain_fences_execution_and_checks_cursor_in_one_statement(async_tool_database) -> None:
     factory, _, _, run, identity = await running_source(async_tool_database)
     port = DurableRuntimeEventPort(factory, identity)
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         assert await port.drain_ready(0, 1) == ExecutionEventBatch((), 0)
     assert len(statements) == 1
     assert "policy_json" not in statements[0]
@@ -212,7 +210,7 @@ async def test_empty_drain_fences_execution_and_checks_cursor_in_one_statement(a
     last = await port.drain_ready(first.cursor, 1)
     assert last.cursor == 3 and not last.has_more
     assert "TOOL_SUBMISSION_FAILED" in last.messages[0].content
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         assert await port.drain_ready(last.cursor, 1) == ExecutionEventBatch((), 3)
     assert len(statements) == 1
 
@@ -221,17 +219,17 @@ async def test_drain_reads_after_publish_and_preserves_full_batch_hint(async_too
     factory, context, skill, run, identity = await running_source(async_tool_database)
     port = DurableRuntimeEventPort(factory, identity)
     op = await operation(factory, context, skill)
-    with _capture_sql(async_tool_database) as before:
+    with capture_sql(async_tool_database) as before:
         assert await port.drain_ready(0, 1) == ExecutionEventBatch((), 0)
     assert len(before) == 1
     request = await receipt(factory, run, op, {"result": "ready"})
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         batch = await port.drain_ready(0, 1)
     assert batch.has_more and len(batch.messages) == 1
     assert "BACKGROUND_RESULT" in batch.messages[0].content
     assert str(request.event_id) in batch.messages[0].content
     assert sum("tool_result_inbox" in sql and "statement_timestamp()" in sql for sql in statements) == 1
-    with _capture_sql(async_tool_database) as published:
+    with capture_sql(async_tool_database) as published:
         assert await port.drain_ready(0, 1) == replace(batch, has_more=False)
     assert len(published) == 2
     assert await port.drain_ready(batch.cursor, 1) == ExecutionEventBatch((), batch.cursor)
@@ -261,7 +259,7 @@ async def test_approved_dispatch_inherits_only_live_prior_writes(async_tool_data
             ])
     for epoch in (1, 2):
         run.execution_epoch = epoch
-        with _capture_sql(async_tool_database) as statements:
+        with capture_sql(async_tool_database) as statements:
             checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
         state = FailureState.from_payload(checkpoint.failure_state)
         assert state.unknown_write_targets == ({"prior"} if epoch == 1 else {"prior", "current"})
@@ -338,7 +336,7 @@ async def test_only_clean_first_execution_proves_prior_dispatches(async_tool_dat
     token = bind_execution_lifecycle(ExecutionLifecycle())
     try:
         run.execution_epoch = 1
-        with _capture_sql(async_tool_database) as queries:
+        with capture_sql(async_tool_database) as queries:
             await execution_checkpoint(factory, run, policy_json={})
         assert len(queries) == 1
         assert VERIFIED_WRITES not in _terminal_status(RunStatus.CANCELLED)
@@ -384,7 +382,7 @@ async def test_verified_prefix_does_not_hide_later_writes_or_cross_tenants(async
             terminal_result_json={"status": "COMPLETED", VERIFIED_WRITES: True},
         ))
     run.id, run.execution_epoch = uuid4(), 1
-    with _capture_sql(async_tool_database) as queries:
+    with capture_sql(async_tool_database) as queries:
         await execution_checkpoint(factory, run, policy_json={})
     assert len(queries) == 1
     async with factory.begin() as session:
@@ -394,7 +392,7 @@ async def test_verified_prefix_does_not_hide_later_writes_or_cross_tenants(async
             status="CLOSED", actor_user_id=run.user_id, idempotency_key=uuid4().hex,
             request_fingerprint=uuid4().hex, terminal_result_json={VERIFIED_WRITES: True},
         ))
-    with _capture_sql(async_tool_database) as queries:
+    with capture_sql(async_tool_database) as queries:
         checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
     assert len(queries) == 2
     assert FailureState.from_payload(checkpoint.failure_state).unknown_write_targets == {"later"}

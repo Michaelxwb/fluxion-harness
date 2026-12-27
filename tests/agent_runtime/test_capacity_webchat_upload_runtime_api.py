@@ -29,9 +29,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -42,26 +44,49 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_agent_runtime.api.deps import get_platform_settings_client
-from muad_agent_runtime.application.attachments.inbound import commit_inbound_attachments
+from muad_agent_runtime.application.async_tools.continuation_service import (
+    claim_continuation,
+    continuation_candidates,
+)
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.channel_retention import cleanup_staging_uploads
-from muad_agent_runtime.application.channel_uploads import register_staged_upload, upload_limits_from_settings
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+from muad_agent_runtime.application.channel_uploads import (
+    register_staged_upload,
+    run_artifact_storage_key,
+    upload_limits_from_settings,
+)
+from muad_agent_runtime.application.continuation_execution import continuation_executor
+from muad_agent_runtime.application.executor import ExecutorRequest, RunExecutor
 from muad_agent_runtime.application.run_service import RunService
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.application.run_submission import RunSubmissionService
+from muad_agent_runtime.infrastructure.db import get_engine, get_session, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
     ChannelUpload,
     Conversation,
+    RunAdmissionCounter,
     RunInterrupt,
     RunRecord,
+    RunSubmission,
 )
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_artifact_store.webchat_staging import UploadPublication
 from muad_common import SharedSettings
-from muad_contracts.webchat import WebchatUpload
+from muad_contracts import AttachmentRef, RunRequest
+from muad_contracts.platform_settings import PlatformSettingsSnapshot, WebchatSettings
+from muad_contracts.webchat import (
+    ADMISSION_EXECUTION_STATUS_HEADER,
+    ADMISSION_RESUMED_HEADER,
+    ADMISSION_RUN_ID_HEADER,
+    ADMISSION_RUN_STATUS_HEADER,
+    WebchatUpload,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_runtime.conftest import CLEANUP_ORDER, TenantContext, parse_sse
+from agent_runtime.conftest import CLEANUP_ORDER, FakeExecutor, FakeResolveClient, TenantContext, parse_sse
 
 pytestmark = pytest.mark.integration
 
@@ -799,14 +824,14 @@ async def test_b258_expired_registration_blocks_new_admission_only(
 
 
 async def _seed_expired_card(
-    client: AsyncClient, tenant: TenantContext, entry: uuid.UUID,
+    client: AsyncClient, tenant: TenantContext, entry: uuid.UUID, *, uploads: Sequence[uuid.UUID] = (),
 ) -> tuple[uuid.UUID, uuid.UUID]:
     conversation_id = await _seed_conversation(tenant, entry_id=entry)
 
     first = await _submit_run(
         client,
         tenant,
-        _run_payload(tenant, conversation_id=conversation_id, entry_id=entry),
+        _run_payload(tenant, conversation_id=conversation_id, entry_id=entry, upload_ids=uploads),
     )
     assert first.status_code == 200, first.text
     run_id = uuid.UUID(parse_sse(first.text)[0]["run_id"])
@@ -933,26 +958,326 @@ async def test_cancelled_resume_can_retry_same_staged_upload(
     assert uuid.UUID(parse_sse(resumed.text)[0]["run_id"]) == run_id
 
 
-async def test_cancellation_during_commit_preserves_committed_uploads() -> None:
-    committing = asyncio.Event()
-    finish = asyncio.Event()
 
-    async def commit() -> None:
-        committing.set()
-        await finish.wait()
+@dataclass(frozen=True)
+class _Admission:
+    tenant: TenantContext
+    entry: uuid.UUID
+    conversation: uuid.UUID
+    previous: uuid.UUID | None
+    uploads: tuple[uuid.UUID, ...]
+    root: Path
+    request: RunRequest
 
-    session = AsyncMock()
-    session.commit.side_effect = commit
-    uncommitted_files = ["attachment"]
-    operation = asyncio.create_task(commit_inbound_attachments(session, uncommitted_files))
-    await committing.wait()
-    operation.cancel()
-    finish.set()
+    def paths(self) -> list[Path]:
+        return sorted(p for p in (self.root / "runs").rglob("*") if p.is_file())
 
-    with pytest.raises(asyncio.CancelledError):
-        await operation
-    assert uncommitted_files == []
-    session.commit.assert_awaited_once()
+
+async def _case(
+    client: AsyncClient, tenant: TenantContext, root: Path, *, resume: bool,
+) -> _Admission:
+    _install_settings(upload_staging_ttl_sec=600)
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    if resume:
+        old = await _register(client, tenant, root, entry_id=entry)
+        conversation, previous = await _seed_expired_card(client, tenant, entry, uploads=[old])
+    else:
+        conversation = await _seed_conversation(tenant, entry_id=entry)
+        previous = None
+    uploads = (
+        await _register(client, tenant, root, entry_id=entry),
+        await _register(client, tenant, root, entry_id=entry),
+    )
+    request = RunRequest.model_validate(
+        _run_payload(tenant, conversation_id=conversation, entry_id=entry, upload_ids=uploads)
+    )
+    return _Admission(tenant, entry, conversation, previous, uploads, root, request)
+
+
+def _intercept_commit(
+    patch: pytest.MonkeyPatch, operation: Callable[[AsyncSession], Awaitable[None]],
+) -> None:
+    """只替换受理会话的提交时点。独立核实、恢复、重放仍用原连接池和真实事务。"""
+    from muad_agent_runtime.main import app
+
+    async def request_session() -> AsyncIterator[AsyncSession]:
+        async with get_session_factory()() as session:
+            async def commit() -> None:
+                await operation(session)
+
+            patch.setattr(session, "commit", commit)
+            yield session
+
+    patch.setitem(app.dependency_overrides, get_session, request_session)
+
+
+class _Credentials:
+    async def resolve_credentials(
+        self, *, tenant_id: str, payload: dict[str, object], trace_id: str = "",
+    ) -> dict[str, object]:
+        return {"model": {"api_key": uuid.uuid4().hex}, "mcp_servers": []}
+
+
+async def _recover_created(
+    case: _Admission, run_id: uuid.UUID, fake_resolve: FakeResolveClient, supervisor: ExecutionSupervisor,
+) -> None:
+    """使用生产候选查询、领取、冻结输入恢复和结算。模型边界仅记录实际输入。"""
+    captured: list[ExecutorRequest] = []
+
+    async def capture(request: ExecutorRequest) -> RunExecutor:
+        captured.append(request)
+        return FakeExecutor(request)
+
+    factory = get_session_factory()
+    execute = continuation_executor(
+        fake_resolve, _Credentials(), _UploadSettings(), supervisor, capture, instance_id="recovery",
+    )
+    async with factory() as session:
+        candidates = await continuation_candidates(session, frozenset(), run_id=run_id)
+    assert [item.id for item in candidates] == [run_id]
+    claimed = await claim_continuation(factory, instance_id="recovery", lease_sec=30, run_id=run_id)
+    assert claimed is not None
+    async with asyncio.timeout(20):
+        await execute(claimed)
+    assert await claim_continuation(factory, instance_id="peer", lease_sec=30, run_id=run_id) is None
+    assert [item.input_message_id for item in captured] == [case.request.message.id]
+    rows = await _artifact_rows(case.tenant.tenant_id)
+    assert len(rows) == len(case.uploads) + int(case.previous is not None)
+    for row in rows:
+        assert row.run_id == run_id and (case.root / row.storage_key).read_bytes() == DOC_BYTES
+        is_current = row.metadata_json["upload_id"] in {str(uid) for uid in case.uploads}
+        assert (str(row.id) in str(captured[0].input_content)) == is_current
+
+
+async def _admission_counter(tenant: TenantContext) -> tuple[int, int]:
+    async with get_session_factory()() as session:
+        row = (await session.scalars(sa.select(RunAdmissionCounter).where(
+            RunAdmissionCounter.tenant_id == tenant.tenant_id,
+            RunAdmissionCounter.scope_type == "USER",
+            RunAdmissionCounter.scope_key == str(tenant.platform_user_id),
+        ))).one()
+        return row.open_run_count, row.revision
+
+
+async def _assert_replayed_once(
+    client: AsyncClient, case: _Admission, run_id: uuid.UUID, headers: dict[str, str],
+) -> None:
+    before = await _admission_counter(case.tenant)
+    assert before[0] == 0
+    async with asyncio.timeout(10):
+        replay = await client.post(RUNS_PATH, headers=headers, json=case.request.model_dump(mode="json"))
+    assert await _admission_counter(case.tenant) == before
+    assert replay.status_code == 200, replay.text
+    events = parse_sse(replay.text)
+    assert events[0]["data"]["resumed"] == (case.previous is not None)
+    assert uuid.UUID(events[0]["run_id"]) == run_id
+    assert events[-1]["type"] == "run.completed"
+    async with get_session_factory()() as session:
+        runs = list(await session.scalars(sa.select(RunRecord).where(
+            RunRecord.tenant_id == case.tenant.tenant_id,
+        )))
+        assert len(runs) == 1 and runs[0].execution_epoch == 1 + int(case.previous is not None)
+        assert runs[0].status == "COMPLETED"
+        submission = (await session.scalars(sa.select(RunSubmission).where(
+            RunSubmission.tenant_id == case.tenant.tenant_id,
+            RunSubmission.idempotency_key == headers.get("Idempotency-Key", case.request.message.id),
+        ))).one()
+        assert submission.status == "CLOSED"
+        first = (await session.scalars(sa.select(CanonicalEvent).where(
+            CanonicalEvent.submission_id == submission.id, CanonicalEvent.event_type == "USER_MESSAGE",
+        ))).one()
+        assert first.seq == submission.first_seq and first.seq < events[0]["seq"]
+        assert first.payload_json["message_id"] == case.request.message.id
+        assert len(first.payload_json["attachments"]) == 2
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_lost_ack_verifies_only_this_batch_and_recovers_without_resubmit(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    fake_resolve: FakeResolveClient, execution_supervisor_boundary: ExecutionSupervisor,
+    monkeypatch: pytest.MonkeyPatch, resume: bool,
+) -> None:
+    case = await _case(client, upload_tenant, isolated_artifact_root, resume=resume)
+    headers = _headers(upload_tenant)
+    if resume:
+        headers["Idempotency-Key"] = uuid.uuid4().hex
+    checks: list[str] = []
+
+    async def lose_ack(session: AsyncSession) -> None:
+        await AsyncSession.commit(session)
+        session.expire_all()
+        sa.event.listen(get_engine().sync_engine, "before_cursor_execute", trace)
+        raise ConnectionError("lost approval")
+
+    def trace(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        checks.append(sql)
+
+    wake = AsyncMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(RunService, "_wake_tail", wake)
+        _intercept_commit(patch, lose_ack)
+        try:
+            response = await client.post(
+                RUNS_PATH, headers={**headers, "Prefer": "return=minimal"},
+                json=case.request.model_dump(mode="json"),
+            )
+        finally:
+            if sa.event.contains(get_engine().sync_engine, "before_cursor_execute", trace):
+                sa.event.remove(get_engine().sync_engine, "before_cursor_execute", trace)
+    assert response.status_code == 202, response.text
+    assert response.headers[ADMISSION_RESUMED_HEADER] == str(int(resume))
+    assert response.headers[ADMISSION_RUN_STATUS_HEADER] == "CREATED"
+    assert json.loads(response.headers[ADMISSION_EXECUTION_STATUS_HEADER])["stage"] == "WAITING_RUNTIME"
+    run_id = uuid.UUID(response.headers[ADMISSION_RUN_ID_HEADER])
+    assert not resume or run_id == case.previous
+    wake.assert_awaited_once_with(upload_tenant.tenant_id, case.conversation, state_change=True)
+    assert sum("runtime.run_submission" in sql for sql in checks) == 1
+    assert sum("runtime.artifact" in sql for sql in checks) == 1
+    assert len(case.paths()) == len(case.uploads) + int(resume)
+    await _recover_created(case, run_id, fake_resolve, execution_supervisor_boundary)
+    await _assert_replayed_once(client, case, run_id, headers)
+
+
+@pytest.mark.parametrize("damage", ["none", "missing", "key", "owner", "seq", "fingerprint", "lookup"])
+async def test_unknown_commit_keeps_files_and_cannot_become_a_terminal_rejection(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, damage: str,
+) -> None:
+    case = await _case(client, upload_tenant, isolated_artifact_root, resume=True)
+    previous_files = case.paths()
+
+    async def lose_ack(session: AsyncSession) -> None:
+        if damage == "none":
+            raise ConnectionError("private-details")
+        await AsyncSession.commit(session)
+        async with get_session_factory().begin() as tx:
+            await _corrupt_evidence(tx, case, damage)
+        if damage == "lookup":
+            monkeypatch.setattr(RunSubmissionService, "find_replay_in", unavailable)
+        raise ConnectionError("private-details")
+
+    async def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise OSError("private-details")
+
+    _intercept_commit(monkeypatch, lose_ack)
+    response = await client.post(RUNS_PATH, headers={**_headers(upload_tenant), "Prefer": "return=minimal"},
+                                 json=case.request.model_dump(mode="json"))
+    assert response.status_code == 500 and response.json()["code"] == "COMMON_INTERNAL_ERROR"
+    assert len(case.paths()) == len(previous_files) + 2
+    assert all(path.read_bytes() == DOC_BYTES for path in case.paths())
+    assert "inbound_commit_unverified" in caplog.text
+    assert "private-details" not in caplog.text
+    async with get_session_factory()() as session:
+        statuses = list(await session.scalars(sa.select(RunSubmission.status).where(
+            RunSubmission.tenant_id == upload_tenant.tenant_id,
+            RunSubmission.idempotency_key == case.request.message.id,
+        )))
+    assert statuses == ([] if damage == "none" else ["OPEN"])
+
+
+async def _corrupt_evidence(tx: AsyncSession, case: _Admission, damage: str) -> None:
+    if damage in {"key", "missing"}:
+        row = (await tx.scalars(sa.select(Artifact).where(
+            Artifact.tenant_id == case.tenant.tenant_id,
+            Artifact.storage_key.endswith(f"/attachments/{case.uploads[-1]}"),
+        ))).one()
+        if damage == "missing":
+            row.is_deleted = True
+        else:
+            row.storage_key = "wrong-key"
+    elif damage in {"owner", "seq", "fingerprint"}:
+        submission = (await tx.scalars(sa.select(RunSubmission).where(
+            RunSubmission.tenant_id == case.tenant.tenant_id,
+            RunSubmission.idempotency_key == case.request.message.id,
+        ))).one()
+        if damage == "owner":
+            submission.actor_user_id = uuid.uuid4()
+        elif damage == "seq":
+            submission.first_seq = 1
+        else:
+            submission.request_fingerprint = uuid.uuid4().hex
+
+
+@pytest.mark.parametrize("point", ["link", "flush", "event"])
+async def test_rollback_disposes_only_new_links(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    point: str,
+) -> None:
+    case = await _case(client, upload_tenant, isolated_artifact_root, resume=True)
+    assert case.previous is not None
+    direct = case.root / "direct"
+    direct.write_bytes(DOC_BYTES)
+    case.request.message.attachments.append(AttachmentRef(
+        storage_key="direct", kind="DOCUMENT", size=len(DOC_BYTES), checksum=DOC_CHECKSUM,
+        media_type="application/pdf", source_channel="WEBCHAT",
+    ))
+    if point == "link":
+        target = case.root / run_artifact_storage_key(run_id=case.previous, upload_id=case.uploads[-1])
+        target.write_bytes(b"occupied")
+    expected = {path: path.read_bytes() for path in case.paths()}
+    observed: list[int] = []
+
+    def fail(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        if point == "link":
+            return
+        kind = "artifact" if point == "flush" else "canonical_event"
+        needle = f"INSERT INTO runtime.{kind} "
+        if needle in sql and len(case.paths()) > len(expected):
+            observed.append(len(case.paths()))
+            raise AppError(ErrorCode.COMMON_CONFLICT)
+
+    engine = get_engine().sync_engine
+    sa.event.listen(engine, "after_cursor_execute", fail)
+    try:
+        result = await _submit_run(client, upload_tenant, case.request.model_dump(mode="json"))
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", fail)
+    assert result.status_code == 409 and result.json()["code"] == "COMMON_CONFLICT"
+    assert observed == {"link": [], "flush": [2], "event": [3]}[point]
+    assert {path: path.read_bytes() for path in case.paths()} == expected
+    assert direct.read_bytes() == DOC_BYTES
+    for uid in case.uploads:
+        assert (case.root / (await _upload_row(uid)).storage_key).read_bytes() == DOC_BYTES
+    assert len(await _artifact_rows(upload_tenant.tenant_id)) == 1
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_repeated_cancellation_waits_for_one_commit_and_keeps_receipt(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    fake_resolve: FakeResolveClient, execution_supervisor_boundary: ExecutionSupervisor,
+    monkeypatch: pytest.MonkeyPatch, lost: bool,
+) -> None:
+    case = await _case(client, upload_tenant, isolated_artifact_root, resume=False)
+    entered, release = asyncio.Event(), asyncio.Event()
+    commits: list[asyncio.Task[object] | None] = []
+    async with get_session_factory()() as session:
+        async def wait_commit() -> None:
+            commits.append(asyncio.current_task())
+            entered.set()
+            await release.wait()
+            await AsyncSession.commit(session)
+            if lost:
+                raise ConnectionError("acknowledgement lost")
+
+        monkeypatch.setattr(session, "commit", wait_commit)
+        service = RunService(
+            session, fake_resolve, "cancel", _UploadSettings(),
+            supervisor=execution_supervisor_boundary, artifact_root=str(case.root),
+        )
+        operation = asyncio.create_task(service.start(case.request, upload_tenant.tenant_id))
+        async with asyncio.timeout(10):
+            await entered.wait()
+            for reason in ("first", "second", "third"):
+                operation.cancel(reason)
+                await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError, match="first"):
+                await operation
+    assert len(commits) == 1 and commits[0] is not None and not commits[0].cancelled()
+    assert len(case.paths()) == 2
+    rows = await _artifact_rows(upload_tenant.tenant_id)
+    assert len(rows) == 2 and rows[0].run_id is not None
+    await _recover_created(case, rows[0].run_id, fake_resolve, execution_supervisor_boundary)
 
 
 def _pending_publication(
@@ -1014,7 +1339,7 @@ async def test_uncommitted_registration_is_skipped_and_reconciled_after_commit(
         row = await register_staged_upload(
             writer, tenant_id=tenant.tenant_id, user_id=tenant.platform_user_id, entry_id=entry,
             storage_key=key, kind="DOCUMENT", media_type="application/pdf", checksum=DOC_CHECKSUM,
-            filename="sample.pdf", size=len(DOC_BYTES), limits=upload_limits_from_settings(None),
+            filename="sample.pdf", size=len(DOC_BYTES), limits=upload_limits_from_settings(WebchatSettings()),
         )
         await asyncio.wait_for(_sweep_uploads(root, tenant.tenant_id), timeout=2)
         assert marker.samefile(root / key)
@@ -1096,3 +1421,63 @@ async def test_ambiguous_or_replaced_files_survive_even_expiry(
     assert marker.exists() and target.exists()
     assert not (await _upload_row(upload_id)).is_deleted
     assert "staged_upload_pending" in caplog.text
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_success_never_runs_commit_verification(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    resume: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = await _case(client, upload_tenant, isolated_artifact_root, resume=resume)
+    after: list[str] = []
+    commit_task: asyncio.Task[object] | None = None
+
+    def trace(_conn: object, _cursor: object, sql: str, *_args: object) -> None:
+        if asyncio.current_task() is commit_task:
+            after.append(sql)
+
+    engine = get_engine().sync_engine
+
+    async def commit(session: AsyncSession) -> None:
+        nonlocal commit_task
+        commit_task = asyncio.current_task()
+        await AsyncSession.commit(session)
+        sa.event.listen(engine, "before_cursor_execute", trace)
+
+    _intercept_commit(monkeypatch, commit)
+    try:
+        response = await client.post(
+            RUNS_PATH, headers={**_headers(upload_tenant), "Prefer": "return=minimal"},
+            json=case.request.model_dump(mode="json"),
+        )
+    finally:
+        if sa.event.contains(engine, "before_cursor_execute", trace):
+            sa.event.remove(engine, "before_cursor_execute", trace)
+    assert response.status_code == 202
+    assert commit_task is not None and after == []
+    async with asyncio.timeout(15):
+        response = await _submit_run(client, upload_tenant, case.request.model_dump(mode="json"))
+    assert response.status_code == 200 and parse_sse(response.text)[-1]["type"] == "run.completed"
+
+
+async def test_memory_clarification_replies_only_to_the_current_submission(
+    client: AsyncClient, upload_tenant: TenantContext,
+) -> None:
+    tenant = upload_tenant
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    conversation, run_id = await _seed_expired_card(client, tenant, entry)
+    async with get_session_factory().begin() as session:
+        await session.execute(sa.update(RunInterrupt).where(RunInterrupt.run_id == run_id).values(
+            interrupt_type="MEMORY_CONFIRMATION", expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            proposal_json={},
+        ))
+    payload = _run_payload(tenant, conversation_id=conversation, entry_id=entry, text="请再说一次")
+    async with asyncio.timeout(10):
+        result = await _submit_run(client, tenant, payload)
+    assert result.status_code == 200, result.text
+    assert result.headers[ADMISSION_RESUMED_HEADER] == "1"
+    assert result.headers[ADMISSION_RUN_STATUS_HEADER] == "WAITING_INPUT"
+    assert [event["type"] for event in parse_sse(result.text)] == ["run.created", "message.completed"]
+    async with get_session_factory()() as session:
+        row = await session.get(RunRecord, run_id)
+        assert row is not None and row.status == "WAITING_INPUT" and row.execution_epoch == 1

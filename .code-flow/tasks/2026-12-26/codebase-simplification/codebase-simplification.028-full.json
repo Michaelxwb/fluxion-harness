@@ -1,0 +1,91 @@
+{
+  "navigation": {
+    "calls": {
+      "back": 1,
+      "group": 1,
+      "denied": 1,
+      "switch": 1
+    },
+    "saved": [
+      [
+        "weekly.md",
+        "1"
+      ],
+      [
+        "weekly.md",
+        "2"
+      ],
+      [
+        "weekly.md",
+        "3"
+      ],
+      [
+        "weekly.md",
+        "4"
+      ]
+    ],
+    "revoked": [
+      "1",
+      "2",
+      "3",
+      "4"
+    ],
+    "bytes": [
+      "old",
+      "old",
+      "old",
+      "old"
+    ]
+  },
+  "workspace": [
+    [
+      "schedules",
+      "badges"
+    ],
+    [
+      "schedules",
+      "badges"
+    ],
+    [
+      "schedules",
+      "badges"
+    ],
+    [
+      "tasks"
+    ],
+    [
+      "tasks"
+    ],
+    [
+      "tasks"
+    ],
+    [
+      "schedules",
+      "badges"
+    ],
+    [],
+    [
+      "schedules",
+      "badges"
+    ],
+    []
+  ],
+  "executionDenied": {
+    "FORBIDDEN": [
+      0,
+      "FORBIDDEN"
+    ],
+    "COMMON_NOT_FOUND": [
+      0,
+      "COMMON_NOT_FOUND"
+    ],
+    "OFFLINE": [
+      0,
+      "OFFLINE"
+    ]
+  },
+  "base": "f8906070f87ae2ac94729b9ceb46a55c68473cb9",
+  "node": "v24.17.0",
+  "page": "5d608787d29f6aa2",
+  "driver": "9ea429c6baf9ea6e"
+}

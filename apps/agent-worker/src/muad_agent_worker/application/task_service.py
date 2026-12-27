@@ -23,7 +23,13 @@ from muad_contracts import (
     TriggerType,
     web_surface_channels_from_settings,
 )
-from muad_contracts.platform_settings import PlatformSettings, TaskSettings, validate_task_execution_timeout
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettings,
+    PlatformSettingsClient,
+    TaskSettings,
+    validate_task_execution_timeout,
+)
 from muad_contracts.snapshot import freeze_task_execution_timeout, snapshot_hash, task_execution_timeout
 from muad_message_delivery import execution_final_key
 from pydantic import JsonValue
@@ -37,7 +43,6 @@ from ..delivery.records import DeliveryKind, DeliveryState
 from ..infrastructure.models.task import TaskDelivery, TaskEvent, TaskExecution
 from .delivery_routes import upsert_delivery_route
 from .platform_settings import resolve_platform_settings
-from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .runtime_operations import prepare_submission
 from .task_events import EntityType, TaskEventType, append_event
 from .terminal_tasks import TerminalChange, lock_task_tree, write_terminal

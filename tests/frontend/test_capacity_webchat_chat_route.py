@@ -32,16 +32,19 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    SRC,
+    build_esm,
+    bundle_with_semi_stub,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/webchat"
 CHAT_PAGE_TSX = MODULE / "ChatPage.tsx"
 AUTH_STATE_TS = MODULE / "authenticationState.ts"
@@ -54,9 +57,6 @@ APP_TSX = SRC / "App.tsx"
 MENU_TS = SRC / "config/menu.ts"
 APP_LAYOUT_TSX = SRC / "layout/AppLayout.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TOKEN_A = "muad-ut-canary-277-a-7c1f9b30d5e2"
 TENANT_ID = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
@@ -951,18 +951,30 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
+def _chat_page_script() -> str:
+    harness = HARNESS_JS
+    for placeholder, value in (
+        ("__TOKEN_A__", TOKEN_A),
+        ("__TENANT_ID__", TENANT_ID),
+        ("__USER_A__", USER_A),
+        ("__CONTEXT_A__", CONTEXT_A),
+        ("__SESSION_A__", SESSION_A),
+        ("__AGENT_A__", AGENT_A),
+        ("__AGENT_B__", AGENT_B),
+        ("__ENTRY_A__", ENTRY_A),
+        ("__ENTRY_B__", ENTRY_B),
+        ("__ENTRY_UNKNOWN__", ENTRY_UNKNOWN),
+        ("__CONVERSATION_A__", CONVERSATION_A),
+        ("__CONVERSATION_B__", CONVERSATION_B),
+        ("__CONVERSATION_MISSING__", CONVERSATION_MISSING),
+    ):
+        harness = harness.replace(placeholder, value)
+    return harness
 
 
 def _run_chat_page_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包页面编排模块（含认证状态机/配置消费/模块 service）并执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "react-router-stub.mjs").write_text(REACT_ROUTER_STUB, encoding="utf-8")
@@ -981,48 +993,15 @@ def _run_chat_page_harness(tmp_path: Path) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    harness = HARNESS_JS
-    for placeholder, value in (
-        ("__TOKEN_A__", TOKEN_A),
-        ("__TENANT_ID__", TENANT_ID),
-        ("__USER_A__", USER_A),
-        ("__CONTEXT_A__", CONTEXT_A),
-        ("__SESSION_A__", SESSION_A),
-        ("__AGENT_A__", AGENT_A),
-        ("__AGENT_B__", AGENT_B),
-        ("__ENTRY_A__", ENTRY_A),
-        ("__ENTRY_B__", ENTRY_B),
-        ("__ENTRY_UNKNOWN__", ENTRY_UNKNOWN),
-        ("__CONVERSATION_A__", CONVERSATION_A),
-        ("__CONVERSATION_B__", CONVERSATION_B),
-        ("__CONVERSATION_MISSING__", CONVERSATION_MISSING),
-    ):
-        harness = harness.replace(placeholder, value)
-    (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
+    (tmp_path / "harness.mjs").write_text(_chat_page_script(), encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'chat-page.mjs'}",
-            f"--alias:react-router-dom={tmp_path / 'react-router-stub.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
+    bundle_with_semi_stub(
+        tmp_path,
+        "chat-page.mjs",
+        aliases=(f"--alias:react-router-dom={tmp_path / 'react-router-stub.mjs'}",),
     )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -1092,35 +1071,27 @@ def test_b277_chat_route_is_registered_lazily_outside_the_console_shell() -> Non
 
 def test_b277_app_bundle_keeps_the_chat_page_in_a_lazy_chunk(tmp_path: Path) -> None:
     """真实 esbuild 分包：ChatPage 只出现在动态导入的 chunk 里，不在入口 chunk。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     outdir = tmp_path / "app-build"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(APP_TSX),
-            "--bundle",
-            "--format=esm",
-            "--splitting",
-            f"--outdir={outdir}",
-            "--entry-names=app",
-            "--chunk-names=chunk-[hash]",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-router-dom",
-            "--external:react-i18next",
-            "--external:i18next",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-icons",
-            "--external:echarts",
-            "--external:echarts-for-react",
-            "--external:axios",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        APP_TSX,
+        "--splitting",
+        f"--outdir={outdir}",
+        "--entry-names=app",
+        "--chunk-names=chunk-[hash]",
+        "--external:react",
+        "--external:react-dom",
+        "--external:react-router-dom",
+        "--external:react-i18next",
+        "--external:i18next",
+        "--external:@douyinfe/semi-ui",
+        "--external:@douyinfe/semi-icons",
+        "--external:echarts",
+        "--external:echarts-for-react",
+        "--external:axios",
+        failure="App.tsx 分包失败",
     )
-    assert completed.returncode == 0, f"App.tsx 分包失败：{completed.stderr}"
 
     entry = outdir / "app.js"
     assert entry.exists(), "入口 chunk 必须存在"
@@ -1142,36 +1113,7 @@ def test_b277_app_bundle_keeps_the_chat_page_in_a_lazy_chunk(tmp_path: Path) -> 
     )
 
 
-def test_b277_chat_page_module_compiles_and_keeps_the_chat_auth_scope(tmp_path: Path) -> None:
-    """`ChatPage.tsx` 真实 TS 编译产物 + 源码契约：只消费模块接缝，不绕 authScope/管理守卫。"""
-    problem = _toolchain_problem()
-    if problem is not None:
-        pytest.skip(problem)
-    outfile = tmp_path / "chat-page.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(CHAT_PAGE_TSX),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-router-dom",
-            "--external:react-i18next",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"ChatPage.tsx 编译失败：{completed.stderr}"
-    artifact = outfile.read_text(encoding="utf-8")
-    for marker in ("ChatPage", "chat-page", "parseChatRoute", "createChatPageBootstrap"):
-        assert marker in artifact, f"编译产物必须包含页面编排符号：{marker}"
-    for canary in CANARIES:
-        assert canary not in artifact, "编译产物不得携带任何测试凭据"
-
+def _assert_chat_page_auth_scope() -> None:
     source = _read(CHAT_PAGE_TSX)
     compact = _compact(source)
 
@@ -1217,6 +1159,31 @@ def test_b277_chat_page_module_compiles_and_keeps_the_chat_auth_scope(tmp_path: 
     assert not NUMERIC_FALLBACK.search(stripped), "页面不得用数值兜底"
     for literal in DISTINCTIVE_DEFAULTS:
         assert literal not in stripped, f"页面不得复制 schema 默认值：{literal}"
+
+
+def test_b277_chat_page_module_compiles_and_keeps_the_chat_auth_scope(tmp_path: Path) -> None:
+    """`ChatPage.tsx` 真实 TS 编译产物 + 源码契约：只消费模块接缝，不绕 authScope/管理守卫。"""
+    if (problem := toolchain_problem()) is not None:
+        pytest.skip(problem)
+    outfile = tmp_path / "chat-page.mjs"
+    build_esm(
+        CHAT_PAGE_TSX,
+        f"--outfile={outfile}",
+        "--external:react",
+        "--external:react-dom",
+        "--external:react-router-dom",
+        "--external:react-i18next",
+        "--external:@douyinfe/semi-ui",
+        "--external:@douyinfe/semi-icons",
+        failure="ChatPage.tsx 编译失败",
+    )
+    artifact = outfile.read_text(encoding="utf-8")
+    for marker in ("ChatPage", "chat-page", "parseChatRoute", "createChatPageBootstrap"):
+        assert marker in artifact, f"编译产物必须包含页面编排符号：{marker}"
+    for canary in CANARIES:
+        assert canary not in artifact, "编译产物不得携带任何测试凭据"
+
+    _assert_chat_page_auth_scope()
 
 
 def test_b277_url_parsing_and_entry_resolution_are_deterministic(

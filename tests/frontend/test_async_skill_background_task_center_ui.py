@@ -21,16 +21,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE, SRC, bundle, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 TASK_CENTER = MODULE / "task-center"
 STATE_TS = TASK_CENTER / "backgroundState.ts"
@@ -45,9 +42,6 @@ CLIENT_TS = SRC / "api/client.ts"
 AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 DATETIME_TSX = SRC / "components/common/DateTimeText.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TASK_A = "11111111-1111-4111-8111-111111111111"
 TASK_B = "22222222-2222-4222-8222-222222222222"
@@ -70,32 +64,6 @@ LONG_ERROR = (
     "retry_after: 30s"
 )
 CHILD_ERROR = "HTTP 401 Unauthorized: access token expired for /api/v1/reconcile; " + "x" * 240
-
-
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
-def _bundle(tmp_path: Path, entry: Path, outfile: str, with_stub: bool) -> None:
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    if with_stub:
-        command.append(f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}")
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-
 
 SEMI_STUB = """export const Button = () => null;
 export const Banner = () => null;
@@ -286,13 +254,15 @@ api.defaults.adapter = (config) => {
 const requestsTo = (fragment) => http.requests.filter((request) => request.url.includes(fragment));
 const client = createTaskCenterClient();
 const observations = {};
+const newDetail = (onExecutionChange = () => {}) =>
+  createBackgroundTaskDetailController({port: client, onExecutionChange});
 
 // 1) 构造与静置：不发请求，也没有任何后台轮询。
 {
   http.handler = () => fail(500, 'UNROUTED');
   http.requests = [];
   const list = createBackgroundTaskListController({ port: client });
-  const detail = createBackgroundTaskDetailController({ port: client });
+  const detail = newDetail();
   await settle(60);
   observations.construct = { requests: http.requests.length, listPhase: list.snapshot().phase };
   list.dispose();
@@ -400,7 +370,7 @@ const observations = {};
 {
   http.requests = [];
   http.handler = () => ok(detailOf());
-  const detail = createBackgroundTaskDetailController({ port: client });
+  const detail = newDetail();
   await detail.open(TASK_A);
   const opened = detail.snapshot();
   observations.detailOpen = {
@@ -430,7 +400,7 @@ const observations = {};
     }
     return ok(detailOf());
   };
-  const detail = createBackgroundTaskDetailController({ port: client });
+  const detail = newDetail();
   await detail.open(TASK_A);
   await detail.loadChildrenPage(2);
   observations.childPage = {
@@ -448,7 +418,7 @@ const observations = {};
     calls += 1;
     return calls === 1 ? ok(detailOf()) : fail(500, 'COMMON_INTERNAL_ERROR');
   };
-  const detail = createBackgroundTaskDetailController({ port: client });
+  const detail = newDetail();
   await detail.open(TASK_A);
   await detail.loadChildrenPage(2);
   observations.childFailure = { state: detail.snapshot() };
@@ -463,7 +433,7 @@ const observations = {};
     if (config.url.includes(TASK_LATE)) return late.promise;
     return ok(detailOf({ execution_id: TASK_B, skill_name: 'B-DETAIL' }));
   };
-  const detail = createBackgroundTaskDetailController({ port: client });
+  const detail = newDetail();
   const openingA = detail.open(TASK_LATE);
   await detail.open(TASK_B);
   resolveWith(late, detailOf({ execution_id: TASK_LATE, skill_name: 'A-LATE' }));
@@ -481,10 +451,11 @@ const observations = {};
 {
   http.requests = [];
   http.handler = () => ok(detailOf());
-  const detail = createBackgroundTaskDetailController({ port: client });
+  let resets = 0;
+  const detail = newDetail(() => { resets++; });
   await detail.open(TASK_A);
   await detail.refresh();
-  observations.refreshDetail = { params: http.requests.map((request) => request.params) };
+  observations.refreshDetail = { resets, params: http.requests.map((request) => request.params) };
   detail.dispose();
 }
 
@@ -495,7 +466,7 @@ const observations = {};
     config.url.includes(TASK_CHILD)
       ? ok(detailOf({ execution_id: TASK_CHILD, parent_id: TASK_A, item_key: 'customer-c' }))
       : ok(detailOf());
-  const detail = createBackgroundTaskDetailController({ port: client });
+  const detail = newDetail();
   await detail.open(TASK_A);
   await detail.selectChild(TASK_CHILD);
   const selected = detail.snapshot();
@@ -516,6 +487,55 @@ const observations = {};
     requestCount: http.requests.length
   };
   detail.dispose();
+}
+
+// 刷新父任务时离开、取消选中或换页，旧刷新不能续读原子任务。
+observations.children = {};
+observations.downloadResets = {};
+observations.childReloadErrors = {};
+for (const action of [
+  'switch', 'clear', 'page', 'hide', 'dispose', 'identity', 'denied', 'child', 'childDenied', 'childOffline'
+]) {
+  const late = deferred();
+  const calls = [];
+  let hold = false;
+  let resets = 0;
+  const detail = createBackgroundTaskDetailController({ onExecutionChange() { resets++; }, port: {
+    async getExecution(id, q = {}) {
+      calls.push(id);
+      if (hold) {
+        hold = false;
+        await late.promise;
+        if (action === 'denied' || action === 'childDenied') return fail(403, 'FORBIDDEN');
+        if (action === 'childOffline') return fail(500, 'OFFLINE');
+      }
+      const children = q.children_page === 2 ? childrenOf([child({ task_id: TASK_B })], { page: 2 })
+                                            : childrenOf([child()]);
+      return detailOf({ execution_id: id, children });
+    }
+  }});
+  await detail.open(TASK_A);
+  await detail.selectChild(TASK_CHILD);
+  hold = true;
+  const stale = action.startsWith('child') ? detail.retryChild() : detail.refresh();
+  if (action === 'switch' || action === 'child') await detail.open(TASK_B);
+  if (action === 'clear') detail.clearChild();
+  if (action === 'page') await detail.loadChildrenPage(2);
+  if (action === 'hide') detail.invalidate();
+  if (action === 'dispose') detail.dispose();
+  if (action === 'identity') setChatContextId(null);
+  const start = calls.length;
+  late.resolve();
+  await stale;
+  const s = detail.snapshot();
+  observations.downloadResets[action] = resets;
+  if (action.startsWith('child')) observations.childReloadErrors[action] = s.childErrorCode;
+  observations.children[action] = [
+    calls.length - start, s.detail?.execution_id, s.detail?.children.page,
+    s.childDetail?.execution_id, s.errorCode
+  ];
+  detail.dispose();
+  setChatContextId('88888888-8888-4888-8888-888888888888');
 }
 
 // 14) 路由解析：后台深链与定时任务路径优先级。
@@ -1108,6 +1128,9 @@ SCENARIOS = (
     {"id": "list-empty-zh", "locale": "zh-CN", "state": {"items": []}},
     {"id": "list-single-page-zh", "locale": "zh-CN",
      "state": {"items": [LIST_ITEMS[0]], "page": 1, "pageSize": 20, "total": 1}},
+    {"id": "list-loading", "locale": "zh-CN", "state": {"items": [], "phase": "LOADING"}},
+    {"id": "list-refresh-en", "locale": "en-US",
+     "state": {"items": [LIST_ITEMS[0]], "phase": "READY", "errorCode": "NETWORK_ERROR"}},
     {"id": "list-error-zh", "locale": "zh-CN",
      "state": {"items": [], "phase": "ERROR", "errorCode": "NETWORK_ERROR"}},
     {"id": "list-notfound-zh", "locale": "zh-CN",
@@ -1155,11 +1178,9 @@ def _fill(source: str) -> str:
 
 @pytest.fixture(scope="module")
 def background_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("background-task-logic")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
     entry = tmp_path / "logic.entry.ts"
     entry.write_text(
@@ -1173,7 +1194,7 @@ def background_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]
         ),
         encoding="utf-8",
     )
-    _bundle(tmp_path, entry, "logic.mjs", with_stub=True)
+    bundle(tmp_path, entry, "logic.mjs", aliases=(f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",))
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS), encoding="utf-8")
     completed = subprocess.run(
         [str(NODE), str(tmp_path / "harness.mjs")],
@@ -1188,11 +1209,9 @@ def background_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]
 
 @pytest.fixture(scope="module")
 def background_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("background-task-render")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     entry = tmp_path / "render.entry.tsx"
     entry.write_text(
         _fill(
@@ -1204,19 +1223,12 @@ def background_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
         ),
         encoding="utf-8",
     )
-    _bundle(tmp_path, entry, "render.mjs", with_stub=False)
+    bundle(tmp_path, entry, "render.mjs")
     (tmp_path / "scenarios.json").write_text(
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
     (tmp_path / "harness.mjs").write_text(RENDER_HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def _tag(markup: str, testid: str) -> str:
@@ -1342,11 +1354,38 @@ def test_switching_task_drops_the_old_target(background_logic: dict[str, Any]) -
 
 
 def test_refresh_reloads_the_open_detail(background_logic: dict[str, Any]) -> None:
+    assert background_logic["refreshDetail"]["resets"] == 0
     params = background_logic["refreshDetail"]["params"]
     assert params == [
         {"children_page": 1},
         {"children_page": 1, "children_page_size": 5},
     ], "刷新沿用当前子任务页与 page_size"
+
+
+def test_older_parent_refresh_cannot_restore_a_child(
+    background_logic: dict[str, dict[str, list[object]]],
+) -> None:
+    cases = background_logic["children"]
+    assert all(row[0] == 0 for row in cases.values())
+    assert cases["switch"] == cases["child"] == [0, TASK_B, 1, None, None]
+    assert cases["page"] == [0, TASK_A, 2, None, None]
+    assert cases["clear"] == [0, TASK_A, 1, None, None]
+    assert cases["hide"] == cases["dispose"] == [0, None, None, None, None]
+    assert cases["denied"] == [0, None, None, None, "FORBIDDEN"]
+    assert cases["childDenied"] == cases["childOffline"] == [0, TASK_A, 1, None, None]
+
+
+def test_downloads_reset_once_for_each_background_execution_change(
+    background_logic: dict[str, object],
+) -> None:
+    assert background_logic["childReloadErrors"] == {
+        "child": None, "childDenied": "FORBIDDEN", "childOffline": "OFFLINE",
+    }
+    # 每轮先选中一次子项。身份变化由下载控制器和页面销毁处理，旧父请求不会再次发布。
+    assert background_logic["downloadResets"] == {
+        "switch": 2, "clear": 2, "page": 2, "hide": 2, "dispose": 2, "identity": 1, "denied": 2, "child": 2,
+        "childDenied": 2, "childOffline": 1,
+    }
 
 
 def test_route_parsing_is_deterministic(background_logic: dict[str, Any]) -> None:
@@ -1396,6 +1435,11 @@ def test_list_states_are_real(background_render: dict[str, Any]) -> None:
     assert "在对话里让我后台执行 Skill 后" in markup["list-empty-zh"]
     assert 'data-testid="chat-background-error"' in markup["list-error-zh"]
     assert 'data-testid="chat-background-retry"' in markup["list-error-zh"]
+    assert 'data-testid="chat-task-center-loading"' in markup["list-loading"]
+    for case in ("list-loading", "list-error-zh", "list-notfound-zh", "list-refresh-en"):
+        assert 'data-testid="chat-background-empty"' not in markup[case]
+    assert 'data-testid="chat-background-task-row"' in markup["list-refresh-en"]
+    assert "Retry" in markup["list-refresh-en"] and "NETWORK_ERROR" in markup["list-refresh-en"]
     assert "（NETWORK_ERROR）" in markup["list-error-zh"]
     assert 'data-testid="chat-task-center-not-found"' in markup["list-notfound-zh"]
     assert 'data-testid="chat-background-task-list"' not in markup["list-notfound-zh"]

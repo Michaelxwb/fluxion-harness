@@ -27,7 +27,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -38,9 +37,9 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_settings import PoolExecutionPolicy
 from muad_agent_runtime.application.executor import ExecutionDefaults
 from muad_agent_runtime.application.memory_consolidation import ConsolidationInvoker
@@ -67,6 +66,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from agent_runtime.model_control_support import ready_control
+from tests.agent_runtime.http_server import serve_bound
 
 ENTRY_ID = uuid.uuid4()
 
@@ -209,41 +209,11 @@ def _probe_app(probe: ModelProbe) -> FastAPI:
     return app
 
 
-@asynccontextmanager
-async def _serve(app: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口（真实 socket，非 ASGI 内存传输）。"""
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            await asyncio.sleep(0.01)
-        assert server.started
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=10)
-        listener.close()
-
-
 @pytest.fixture
 async def model_probe() -> AsyncIterator[tuple[ModelProbe, str]]:
     probe = ModelProbe()
-    async with _serve(_probe_app(probe)) as url:
+    async with serve_bound(_probe_app(probe)) as url:
         yield probe, url
-
-
-@pytest.fixture
-async def console_url() -> AsyncIterator[str]:
-    """真实 Console 应用（真实 API-09 路由 + 真实服务身份门控 + 真实 PG）。"""
-    from muad_console_platform.main import app as console_app
-
-    async with _serve(console_app) as url:
-        yield url
 
 
 # --------------------------------------------------------------------------- #
@@ -613,10 +583,10 @@ class _PgSettingsClient:
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
         from dataclasses import asdict
 
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
         from muad_console_platform.application.platform_settings_service import (
             PlatformSettingsService,
         )
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         async with get_session_factory()() as session:
             current = await PlatformSettingsService(session).read_current(tenant_id)
@@ -656,22 +626,11 @@ def _resolved_definition(tenant: BackgroundTenant) -> ResolveDefinitionResponse:
     )
 
 
-@pytest.fixture
-async def supervisor() -> AsyncIterator[Any]:
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-
-    instance = ExecutionSupervisor()
-    try:
-        yield instance
-    finally:
-        await instance.close()
-
-
 async def _start_run(
     tenant: BackgroundTenant,
     *,
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     conversation_id: uuid.UUID | None = None,
     text: str = TURN_ONE_TEXT,
 ) -> uuid.UUID:
@@ -732,7 +691,7 @@ async def test_b226_summary_call_uses_the_shared_pool_with_background_workload(
     background_tenant: BackgroundTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """第二轮触发摘要：摘要调用经资源池（BACKGROUND、冻结引用解析），与主调用合并计量。"""
     probe, _ = model_probe
@@ -775,6 +734,10 @@ async def test_b226_summary_call_uses_the_shared_pool_with_background_workload(
     assert summary_frozen[0]["expected_revision"] == 1
     assert summary_frozen[0]["execution_ref"] == {"type": "RUN", "id": str(second)}
 
+    await _assert_background_usage(tenant, second)
+
+
+async def _assert_background_usage(tenant: BackgroundTenant, second: uuid.UUID) -> None:
     # 真实租约：摘要 = BACKGROUND，主调用 = INTERACTIVE，同一物理 Key 身份
     leases = await _lease_rows(tenant.tenant_id, run_id=second)
     assert sorted(lease["workload"] for lease in leases) == ["BACKGROUND", "INTERACTIVE"]
@@ -822,7 +785,7 @@ async def test_e06_summary_failure_keeps_original_history_and_visible_degradatio
     background_tenant: BackgroundTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """摘要模型 5xx：压缩退化为"不压缩"，原历史照发，warning + metric 可见，无残留 ACTIVE 槽位。"""

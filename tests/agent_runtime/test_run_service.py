@@ -30,7 +30,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale
 from muad_agent_runtime.application.run_deadline import expire_run
 from muad_agent_runtime.application.run_events import EventWriter
@@ -59,6 +58,7 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from sqlalchemy import select
 from sqlalchemy.exc import DisconnectionError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession

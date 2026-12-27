@@ -1,0 +1,18 @@
+{
+  "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+  "node": "v24.17.0",
+  "checks": {
+    "skill": {
+      "original": "passed added checks before refactor",
+      "page_late_success": "controlled mutant caught by stableReads",
+      "search_late_error": "controlled mutant caught by stableReads",
+      "artifact_reuse": "controlled mutant caught by artifactRefresh"
+    },
+    "mcp": {
+      "original": "passed added checks before refactor",
+      "page_late_success": "controlled mutant caught by stableReads",
+      "search_late_error": "controlled mutant caught by stableReads"
+    }
+  },
+  "scope": "ReactDOM and real API interceptors, simulated controls, identity, timers and HTTP adapter"
+}

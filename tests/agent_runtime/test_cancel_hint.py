@@ -2,7 +2,6 @@ import uuid
 
 import pytest
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.cancel_hint import (
     CANCEL_HINT_TTL_SEC,
@@ -14,6 +13,7 @@ from muad_agent_runtime.infrastructure.cancel_hint import (
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
 from muad_contracts import CancelSource
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext

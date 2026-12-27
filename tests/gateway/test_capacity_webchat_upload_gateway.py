@@ -51,6 +51,10 @@ from fakes import StubConsole, enabled_snapshot
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from httpx import ASGITransport, AsyncClient
+from muad_api.platform_settings import (
+    PLATFORM_SETTINGS_PATH,
+    ConsolePlatformSettingsClient,
+)
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import BotSnapshotItem
 from muad_contracts.webchat import WebchatUploadRegistration
@@ -60,10 +64,6 @@ from muad_im_gateway.application import webchat_uploads
 from muad_im_gateway.application.chat_principal import CHAT_SESSION_COOKIE
 from muad_im_gateway.application.console_client import CHAT_PRINCIPAL_PATH, ConsoleClient
 from muad_im_gateway.application.runtime_client import RuntimeClient
-from muad_im_gateway.infrastructure.platform_settings_client import (
-    PLATFORM_SETTINGS_PATH,
-    ConsolePlatformSettingsClient,
-)
 from muad_im_gateway.main import app
 
 from tests.internal_service import TOKEN as INTERNAL_TOKEN
@@ -385,7 +385,7 @@ async def _gateway_client(
     previous: dict[str, Any] = {name: getattr(app.state, name, None) for name in _STATE_NAMES}
     console = ConsoleClient(stub_console.url)
     runtime = RuntimeClient(runtime_probe.url)
-    settings = ConsolePlatformSettingsClient(stub_console.url, service_token=INTERNAL_TOKEN)
+    settings = ConsolePlatformSettingsClient(stub_console.url, caller="gateway", service_token=INTERNAL_TOKEN)
     snapshot = BotSnapshotCache(console, tenant_id=GATEWAY_TENANT)
     app.state.console_client = console
     app.state.runtime_client = runtime

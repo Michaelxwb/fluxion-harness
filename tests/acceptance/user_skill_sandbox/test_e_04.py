@@ -25,7 +25,6 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from muad_agent_runtime.api.deps import get_platform_settings_client, get_resolve_client
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.main import app as runtime_app
 from muad_api import AppError
 from muad_api.security import INTERNAL_SERVICE_HEADER
@@ -40,6 +39,7 @@ from muad_contracts import (
     ResolvedModel,
     RunRequest,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
     ADMISSION_EXECUTION_STATUS_HEADER,

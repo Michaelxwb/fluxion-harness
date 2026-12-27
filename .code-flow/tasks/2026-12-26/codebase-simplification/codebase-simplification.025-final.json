@@ -1,0 +1,56 @@
+{
+  "baseline": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+  "decision": {
+    "hook": "withdrawn",
+    "artifact_reread": "retained",
+    "no_production_diff": true,
+    "reason": "Equal render/commit counts, request traces and expected state transitions. Paired sampler cannot rule out higher MCP cost. Reverted optional code. Repeated A/A on identical production paths.",
+    "limits": "ReactDOM dev harness only. HTTP adapter, identity, presentation leaves and debounce clock are synthetic. Does not establish real browser or production cluster latency, CPU or database costs."
+  },
+  "trial_lines": "025-lines.json",
+  "trial_functions": "025-functions.json",
+  "changes_after_rollback": {
+    "tests/console_skill/test_user_scope_api.py": {
+      "sha256": "0c7ba1722f2ca84c491d2e25796e5c2efbed95ab54021fc4e9ee6648140b6106",
+      "before": 270,
+      "after": 305,
+      "insertions": 35,
+      "deletions": 0,
+      "net_increase": 35
+    },
+    "tests/frontend/test_skill_user_scope_contract.py": {
+      "sha256": "17af10a02db84421460a54be07d42fa03629a716b3a5aa3c982777cd044bc913",
+      "before": 461,
+      "after": 510,
+      "insertions": 51,
+      "deletions": 2,
+      "net_increase": 49
+    }
+  },
+  "traces_verified": {
+    "per_domain_per_variant_in_trial": 144,
+    "per_domain_per_side_in_AA_repeat": 72,
+    "all_equal": true
+  },
+  "harness_sha256": "233090382409a901230fab92f6565fd3e8633b6d348a6ae71402f234d9a46992",
+  "source_files": {
+    "skill-management/SelectedUserTable.tsx": "471b3c3258ac6b0c9195c8cedb425a02b1702a9148a356f3447ce4e474030c67",
+    "mcp-management/SelectedUserTable.tsx": "91969fdcd5edbe195b23c6a0d8573976d9133b6d7211e20d5e09dafe25a36f4d"
+  },
+  "artifacts": {
+    "025-after.json": "154e540b44d8c37b073878d7955038221c168510340d8ca871319546d998a0d2",
+    "025-before.json": "5b9b5780effa04dd084c2649fe00101cfaaa1454b4be0a9ef654a9018a67d4f7",
+    "025-final-functions.json": "d55255d7b185f33380e4480f0f50d85c729d4530415b747e702a626a707f5682",
+    "025-functions.json": "3d8dfc2193947bfe953b174048e2551c840aa30dbb4dea809d80e7f02d4e6e95",
+    "025-lines.json": "e26e13731af4bc7b1d515b0f0d021e18772e33819d901f46df957fc09bc12339",
+    "025-negative.json": "239217d078d8b8a2cfd02b6f11a7b7797ac41a21490e1350a0aa5f73e31e785c",
+    "025-paired.json": "f9d8ec5c09d7bcde28f03daf6b8741e233fd085056cdc87b3ed5865132ff2477",
+    "025-repeat-after.json": "478ca0506569d8307795535e00e63578e998fdbcad7a9d3b45eced12f21bc2ee",
+    "025-repeat-before.json": "1ef3c0dafc1db819622d212d9134be34372002bfcbb3f500b9bd59bd90fdb0fe",
+    "025-repeat-summary.json": "fd759cf10cb9b5600935669cdd41a38b7f6347a25910eb99745344b713ee7f46",
+    "025-rollback-after.json": "ba074853d523597e7dd0daa0e6b1fadadf1c828139e3297142f77ed95c407572",
+    "025-rollback-before.json": "91a788a9e8b904e893e963668cdab2d7ee6dc9538155643a612a7215ab08b1db",
+    "025-rollback-summary.json": "4a543fc9687b177d85ec4593e8224e713840a9b7b7113026e44548a17e5a36a6",
+    "025-summary.json": "f5af5a6215676cd1f15b61b1d6e3930c145bdb8bd4a57ac973c6be7dc370be40"
+  }
+}

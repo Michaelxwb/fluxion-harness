@@ -1,0 +1,52 @@
+[
+  {
+    "src": "C",
+    "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+    "drain": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "readiness": {
+      "members": {
+        "muad-console-platform": 2,
+        "muad-agent-runtime": 8,
+        "muad-agent-worker": 4,
+        "muad-im-gateway": 2
+      },
+      "wait_ms": 96,
+      "via_nginx": [
+        200,
+        200
+      ]
+    },
+    "replays": 0,
+    "extra_calls": 0,
+    "previous": {
+      "rows": 0,
+      "files": []
+    },
+    "saved": {
+      "rows": 2,
+      "files": [
+        "f805585a85a100818bba"
+      ]
+    },
+    "run": "dbf8ad12a01c2904d190",
+    "remaining": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "runs": 3,
+    "calls": 1
+  }
+]

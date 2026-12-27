@@ -1,0 +1,2234 @@
+{
+  "tag": "WS-3",
+  "coverage": "clone_start_through_teardown_start",
+  "statements": [
+    {
+      "fingerprint": "a51db0b4424aa7e5",
+      "tables": [
+        "runtime.tool_result_inbox",
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 7209.0,
+      "blocks": 40839.0,
+      "reads": 0.0,
+      "database_ms": 272.1415,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "74aa1b84c6c7711f",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 885.0,
+      "blocks": 31451.0,
+      "reads": 0.0,
+      "database_ms": 136.199,
+      "wal": 1451331.0
+    },
+    {
+      "fingerprint": "5bba48f0b7c2d5ce",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 864.0,
+      "blocks": 21459.0,
+      "reads": 0.0,
+      "database_ms": 78.9486,
+      "wal": 26802.0
+    },
+    {
+      "fingerprint": "2a5f20e937870b66",
+      "tables": [
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.run_continuation",
+        "runtime.tool_operation",
+        "runtime.tool_result_inbox",
+        "runtime.canonical_event"
+      ],
+      "calls": 7212.0,
+      "blocks": 21120.0,
+      "reads": 0.0,
+      "database_ms": 162.9283,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "737acda70db1d304",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 695.0,
+      "blocks": 14623.0,
+      "reads": 0.0,
+      "database_ms": 40.3971,
+      "wal": 8518.0
+    },
+    {
+      "fingerprint": "0cb28bd93d677ef9",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 448.0,
+      "blocks": 11754.0,
+      "reads": 0.0,
+      "database_ms": 44.3854,
+      "wal": 956215.0
+    },
+    {
+      "fingerprint": "23e79c582660e5dc",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 448.0,
+      "blocks": 10208.0,
+      "reads": 0.0,
+      "database_ms": 41.9609,
+      "wal": 1011858.0
+    },
+    {
+      "fingerprint": "0c333732c1efe65b",
+      "tables": [
+        "task.workspace_lease"
+      ],
+      "calls": 448.0,
+      "blocks": 8343.0,
+      "reads": 0.0,
+      "database_ms": 57.171,
+      "wal": 273742.0
+    },
+    {
+      "fingerprint": "525d90521e4c1a26",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 896.0,
+      "blocks": 7964.0,
+      "reads": 2.0,
+      "database_ms": 54.5618,
+      "wal": 933590.0
+    },
+    {
+      "fingerprint": "5478db49c033eb34",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 448.0,
+      "blocks": 7657.0,
+      "reads": 2.0,
+      "database_ms": 12.5176,
+      "wal": 890066.0
+    },
+    {
+      "fingerprint": "c95f372213e36c02",
+      "tables": [
+        "task.workspace"
+      ],
+      "calls": 448.0,
+      "blocks": 6915.0,
+      "reads": 0.0,
+      "database_ms": 65.153,
+      "wal": 409933.0
+    },
+    {
+      "fingerprint": "a4f76b6b9c7ff5cf",
+      "tables": [
+        "task.workspace_lease"
+      ],
+      "calls": 448.0,
+      "blocks": 5031.0,
+      "reads": 2.0,
+      "database_ms": 19.1657,
+      "wal": 230662.0
+    },
+    {
+      "fingerprint": "a4d31181c6700f4b",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 186.0,
+      "blocks": 4259.0,
+      "reads": 0.0,
+      "database_ms": 19.9279,
+      "wal": 2106.0
+    },
+    {
+      "fingerprint": "0695ec96bbfc7581",
+      "tables": [
+        "task.runtime_result_outbox"
+      ],
+      "calls": 3397.0,
+      "blocks": 3397.0,
+      "reads": 0.0,
+      "database_ms": 40.9053,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "907c726380c25557",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 767.0,
+      "blocks": 2921.0,
+      "reads": 0.0,
+      "database_ms": 18.804,
+      "wal": 157575.0
+    },
+    {
+      "fingerprint": "811183bcc7d187c3",
+      "tables": [
+        "task.workspace"
+      ],
+      "calls": 433.0,
+      "blocks": 2658.0,
+      "reads": 2.0,
+      "database_ms": 2.5896,
+      "wal": 223510.0
+    },
+    {
+      "fingerprint": "81c2e43c42ed37ea",
+      "tables": [
+        "task.workspace"
+      ],
+      "calls": 456.0,
+      "blocks": 2506.0,
+      "reads": 0.0,
+      "database_ms": 22.4446,
+      "wal": 105147.0
+    },
+    {
+      "fingerprint": "f36e91ebc545e852",
+      "tables": [
+        "task.task_execution",
+        "task.task_event",
+        "task.runtime_result_outbox"
+      ],
+      "calls": 689.0,
+      "blocks": 2424.0,
+      "reads": 0.0,
+      "database_ms": 20.097,
+      "wal": 818.0
+    },
+    {
+      "fingerprint": "22d7140831e54696",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 1717.0,
+      "blocks": 2190.0,
+      "reads": 0.0,
+      "database_ms": 92.6544,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8682adcb0ec01cce",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 896.0,
+      "blocks": 2090.0,
+      "reads": 0.0,
+      "database_ms": 15.1169,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "59b596dd1274c95f",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 448.0,
+      "blocks": 1696.0,
+      "reads": 0.0,
+      "database_ms": 7.1779,
+      "wal": 24192.0
+    },
+    {
+      "fingerprint": "da94dd2fa06fb534",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 62.0,
+      "blocks": 1574.0,
+      "reads": 0.0,
+      "database_ms": 7.0181,
+      "wal": 784.0
+    },
+    {
+      "fingerprint": "c7188f75f133724d",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 30.0,
+      "blocks": 1505.0,
+      "reads": 0.0,
+      "database_ms": 3.5495,
+      "wal": 470.0
+    },
+    {
+      "fingerprint": "80d67fabeb6984ba",
+      "tables": [
+        "task.task_execution",
+        "task.task_delivery",
+        "task.runtime_result_outbox",
+        "task.task_event",
+        "task.message_outbox"
+      ],
+      "calls": 28.0,
+      "blocks": 1492.0,
+      "reads": 0.0,
+      "database_ms": 3.4626,
+      "wal": 994.0
+    },
+    {
+      "fingerprint": "a96765912422055a",
+      "tables": [
+        "task.task_delivery",
+        "task.task_execution",
+        "task.task_schedule_revision",
+        "task.delivery_route",
+        "task.runtime_result_outbox",
+        "task.task_human_interaction"
+      ],
+      "calls": 688.0,
+      "blocks": 1484.0,
+      "reads": 0.0,
+      "database_ms": 9.5632,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e8bcb15e6e6c1181",
+      "tables": [
+        "runtime.learning_job"
+      ],
+      "calls": 1452.0,
+      "blocks": 1476.0,
+      "reads": 0.0,
+      "database_ms": 19.626,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b651d7d3bac130d7",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 448.0,
+      "blocks": 1427.0,
+      "reads": 0.0,
+      "database_ms": 24.6473,
+      "wal": 13020.0
+    },
+    {
+      "fingerprint": "e35fe78cd9ef760a",
+      "tables": [
+        "task.task_delivery",
+        "task.task_human_interaction",
+        "task.task_execution",
+        "task.task_schedule_revision"
+      ],
+      "calls": 688.0,
+      "blocks": 1391.0,
+      "reads": 0.0,
+      "database_ms": 9.3917,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "db2c75697837be80",
+      "tables": [
+        "task.workspace"
+      ],
+      "calls": 448.0,
+      "blocks": 1370.0,
+      "reads": 0.0,
+      "database_ms": 5.0464,
+      "wal": 224.0
+    },
+    {
+      "fingerprint": "497bd4cb68468c01",
+      "tables": [
+        "task.workspace_lease",
+        "task.task_execution",
+        "task.workspace"
+      ],
+      "calls": 6.0,
+      "blocks": 1348.0,
+      "reads": 0.0,
+      "database_ms": 3.1522,
+      "wal": 1308.0
+    },
+    {
+      "fingerprint": "5e3db24225e76ae1",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 448.0,
+      "blocks": 1250.0,
+      "reads": 0.0,
+      "database_ms": 5.4189,
+      "wal": 1280.0
+    },
+    {
+      "fingerprint": "559b3f8aca9963fa",
+      "tables": [],
+      "calls": 42.0,
+      "blocks": 1078.0,
+      "reads": 0.0,
+      "database_ms": 2.8151,
+      "wal": 198.0
+    },
+    {
+      "fingerprint": "4b75f04190739681",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 38.0,
+      "blocks": 1070.0,
+      "reads": 0.0,
+      "database_ms": 5.1641,
+      "wal": 562.0
+    },
+    {
+      "fingerprint": "74b4358c78cb7e19",
+      "tables": [
+        "runtime.memory_consolidation_job",
+        "runtime.run_record"
+      ],
+      "calls": 244.0,
+      "blocks": 1000.0,
+      "reads": 0.0,
+      "database_ms": 7.68,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "51950c14d95c0f78",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 353.0,
+      "blocks": 969.0,
+      "reads": 0.0,
+      "database_ms": 4.0846,
+      "wal": 116.0
+    },
+    {
+      "fingerprint": "0f796a0fa3d893b7",
+      "tables": [
+        "runtime.run_interrupt"
+      ],
+      "calls": 883.0,
+      "blocks": 883.0,
+      "reads": 0.0,
+      "database_ms": 9.3049,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1bdae4424e495819",
+      "tables": [
+        "runtime.user_memory"
+      ],
+      "calls": 883.0,
+      "blocks": 883.0,
+      "reads": 0.0,
+      "database_ms": 11.4394,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "eeb4e1a1fb0f2dba",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 29.0,
+      "blocks": 747.0,
+      "reads": 0.0,
+      "database_ms": 1.4355,
+      "wal": 932.0
+    },
+    {
+      "fingerprint": "d851f8f132537d86",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 354.0,
+      "blocks": 708.0,
+      "reads": 0.0,
+      "database_ms": 4.0878,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "da3bec782c8d2fd3",
+      "tables": [
+        "task.task_schedule"
+      ],
+      "calls": 353.0,
+      "blocks": 706.0,
+      "reads": 0.0,
+      "database_ms": 3.4937,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ca5166403f30ed21",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 17.0,
+      "blocks": 450.0,
+      "reads": 0.0,
+      "database_ms": 1.942,
+      "wal": 224.0
+    },
+    {
+      "fingerprint": "7b1c1005114388a0",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 7213.0,
+      "blocks": 425.0,
+      "reads": 0.0,
+      "database_ms": 95.3302,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "fb6baa481b59b40b",
+      "tables": [
+        "task.task_event"
+      ],
+      "calls": 6.0,
+      "blocks": 365.0,
+      "reads": 0.0,
+      "database_ms": 1.3432,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "518dc1c22c8d3661",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 12.0,
+      "blocks": 360.0,
+      "reads": 0.0,
+      "database_ms": 18.0754,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c52ba7872f20e38b",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 22.0,
+      "blocks": 299.0,
+      "reads": 0.0,
+      "database_ms": 1.4216,
+      "wal": 19488.0
+    },
+    {
+      "fingerprint": "c6245e5317a73ead",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 244.0,
+      "blocks": 287.0,
+      "reads": 0.0,
+      "database_ms": 2.3933,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2d6b39899b89b844",
+      "tables": [
+        "control.chat_access_token"
+      ],
+      "calls": 3.0,
+      "blocks": 281.0,
+      "reads": 0.0,
+      "database_ms": 0.7688,
+      "wal": 2439.0
+    },
+    {
+      "fingerprint": "a712b1b5bc35d353",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 11.0,
+      "blocks": 279.0,
+      "reads": 0.0,
+      "database_ms": 1.2343,
+      "wal": 114.0
+    },
+    {
+      "fingerprint": "155af9547644bc4d",
+      "tables": [
+        "control.agent_access_grant"
+      ],
+      "calls": 3.0,
+      "blocks": 249.0,
+      "reads": 0.0,
+      "database_ms": 0.5135,
+      "wal": 1521.0
+    },
+    {
+      "fingerprint": "be3a0c74eab12273",
+      "tables": [
+        "runtime.message_delivery"
+      ],
+      "calls": 244.0,
+      "blocks": 215.0,
+      "reads": 0.0,
+      "database_ms": 0.662,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "74dc1539724266d8",
+      "tables": [
+        "control.chat_session"
+      ],
+      "calls": 2.0,
+      "blocks": 194.0,
+      "reads": 0.0,
+      "database_ms": 0.5575,
+      "wal": 1606.0
+    },
+    {
+      "fingerprint": "60d05fc188ec57a6",
+      "tables": [
+        "control.platform_setting"
+      ],
+      "calls": 79.0,
+      "blocks": 182.0,
+      "reads": 0.0,
+      "database_ms": 2.7808,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e6234d55476ba772",
+      "tables": [
+        "task.message_outbox"
+      ],
+      "calls": 700.0,
+      "blocks": 165.0,
+      "reads": 0.0,
+      "database_ms": 9.2585,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1c862f20c2923c0b",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 10.0,
+      "blocks": 161.0,
+      "reads": 0.0,
+      "database_ms": 0.3191,
+      "wal": 4166.0
+    },
+    {
+      "fingerprint": "9be0e9c6f8cd1490",
+      "tables": [
+        "task.task_execution",
+        "task.task_schedule",
+        "task.task_schedule_revision"
+      ],
+      "calls": 5.0,
+      "blocks": 161.0,
+      "reads": 0.0,
+      "database_ms": 0.639,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6331a7b28abc44ab",
+      "tables": [
+        "control.model_deployment"
+      ],
+      "calls": 1.0,
+      "blocks": 160.0,
+      "reads": 0.0,
+      "database_ms": 0.381,
+      "wal": 1021.0
+    },
+    {
+      "fingerprint": "3ab27f7e66480fbc",
+      "tables": [
+        "control.agent_definition"
+      ],
+      "calls": 1.0,
+      "blocks": 143.0,
+      "reads": 0.0,
+      "database_ms": 0.4088,
+      "wal": 908.0
+    },
+    {
+      "fingerprint": "179e35ca9f69bf8a",
+      "tables": [
+        "control.platform_user"
+      ],
+      "calls": 3.0,
+      "blocks": 135.0,
+      "reads": 0.0,
+      "database_ms": 0.2963,
+      "wal": 1603.0
+    },
+    {
+      "fingerprint": "d551ecdb0e9296aa",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 30.0,
+      "blocks": 107.0,
+      "reads": 0.0,
+      "database_ms": 0.4351,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b5fbe657469935d0",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 2.0,
+      "blocks": 102.0,
+      "reads": 0.0,
+      "database_ms": 0.4195,
+      "wal": 2726.0
+    },
+    {
+      "fingerprint": "d9da28cb299d56e5",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 1.0,
+      "blocks": 102.0,
+      "reads": 0.0,
+      "database_ms": 0.3088,
+      "wal": 1079.0
+    },
+    {
+      "fingerprint": "45d1f4f7ae114e13",
+      "tables": [
+        "control.bot_account"
+      ],
+      "calls": 1.0,
+      "blocks": 93.0,
+      "reads": 0.0,
+      "database_ms": 0.1835,
+      "wal": 779.0
+    },
+    {
+      "fingerprint": "5a4c74d896b7cf8f",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 4.0,
+      "blocks": 85.0,
+      "reads": 0.0,
+      "database_ms": 0.3176,
+      "wal": 2894.0
+    },
+    {
+      "fingerprint": "355bf19f3d8bdf18",
+      "tables": [
+        "control.platform_setting"
+      ],
+      "calls": 1.0,
+      "blocks": 82.0,
+      "reads": 0.0,
+      "database_ms": 0.3206,
+      "wal": 861.0
+    },
+    {
+      "fingerprint": "b2dfb0499607e5d6",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 79.0,
+      "reads": 0.0,
+      "database_ms": 0.2517,
+      "wal": 2902.0
+    },
+    {
+      "fingerprint": "fa7f757a961b9260",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 1.0,
+      "blocks": 78.0,
+      "reads": 0.0,
+      "database_ms": 0.3192,
+      "wal": 822.0
+    },
+    {
+      "fingerprint": "a10f953143f32239",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 6.0,
+      "blocks": 73.0,
+      "reads": 0.0,
+      "database_ms": 0.1638,
+      "wal": 3018.0
+    },
+    {
+      "fingerprint": "0b54e596a2ef21b5",
+      "tables": [
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 7197.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 74.63,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bfc8dc2dcd629ba2",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 30.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 0.3543,
+      "wal": 506.0
+    },
+    {
+      "fingerprint": "ca721421e92ea989",
+      "tables": [
+        "task.workspace",
+        "task.workspace_lease"
+      ],
+      "calls": 8.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 0.2403,
+      "wal": 767.0
+    },
+    {
+      "fingerprint": "a4cdaa8709cb5a73",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.conversation"
+      ],
+      "calls": 10.0,
+      "blocks": 72.0,
+      "reads": 0.0,
+      "database_ms": 0.235,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "84ed813c67d2e321",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 30.0,
+      "blocks": 70.0,
+      "reads": 0.0,
+      "database_ms": 0.2509,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "8a633e8fbbd872f3",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 63.0,
+      "reads": 0.0,
+      "database_ms": 0.1713,
+      "wal": 2482.0
+    },
+    {
+      "fingerprint": "10e0954f57927893",
+      "tables": [
+        "runtime.run_continuation",
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 62.0,
+      "reads": 0.0,
+      "database_ms": 0.2984,
+      "wal": 1780.0
+    },
+    {
+      "fingerprint": "86692877cd2c74dd",
+      "tables": [
+        "task.task_human_interaction"
+      ],
+      "calls": 29.0,
+      "blocks": 61.0,
+      "reads": 0.0,
+      "database_ms": 0.2787,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6f85982f403f886d",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 12.0,
+      "blocks": 61.0,
+      "reads": 0.0,
+      "database_ms": 0.4232,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b8f4ada5299f5924",
+      "tables": [
+        "runtime.artifact",
+        "task.task_execution"
+      ],
+      "calls": 30.0,
+      "blocks": 60.0,
+      "reads": 0.0,
+      "database_ms": 0.134,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a1ab12b49d76d4cc",
+      "tables": [
+        "runtime.channel_upload"
+      ],
+      "calls": 30.0,
+      "blocks": 60.0,
+      "reads": 0.0,
+      "database_ms": 0.1127,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bc4a99c3e2cc36f0",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 58.0,
+      "reads": 0.0,
+      "database_ms": 0.4569,
+      "wal": 4044.0
+    },
+    {
+      "fingerprint": "8e6aee4f939a725a",
+      "tables": [
+        "control.model_definition",
+        "control.model_credential",
+        "control.model_quota_group"
+      ],
+      "calls": 30.0,
+      "blocks": 58.0,
+      "reads": 0.0,
+      "database_ms": 0.6696,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "958f8fd198991277",
+      "tables": [],
+      "calls": 19.0,
+      "blocks": 57.0,
+      "reads": 0.0,
+      "database_ms": 0.1698,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a7f1c2a18979e316",
+      "tables": [
+        "task.schedule_fire",
+        "task.task_execution"
+      ],
+      "calls": 28.0,
+      "blocks": 56.0,
+      "reads": 0.0,
+      "database_ms": 0.1515,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "7c38ffeb2ac5746a",
+      "tables": [
+        "task.task_schedule_draft"
+      ],
+      "calls": 28.0,
+      "blocks": 56.0,
+      "reads": 0.0,
+      "database_ms": 0.1485,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ffbab557110274e0",
+      "tables": [
+        "task.task_schedule_draft"
+      ],
+      "calls": 28.0,
+      "blocks": 56.0,
+      "reads": 0.0,
+      "database_ms": 0.145,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "733890174bf9454d",
+      "tables": [
+        "runtime.tool_control_outbox"
+      ],
+      "calls": 7211.0,
+      "blocks": 51.0,
+      "reads": 0.0,
+      "database_ms": 89.8234,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "c1727d2332c17010",
+      "tables": [
+        "runtime.channel_conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 41.0,
+      "reads": 0.0,
+      "database_ms": 0.2212,
+      "wal": 1304.0
+    },
+    {
+      "fingerprint": "f8b0f95ad8db909e",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2.0,
+      "blocks": 38.0,
+      "reads": 0.0,
+      "database_ms": 0.2066,
+      "wal": 3318.0
+    },
+    {
+      "fingerprint": "5214e2804e286333",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2.0,
+      "blocks": 36.0,
+      "reads": 0.0,
+      "database_ms": 0.0905,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "2c935f753cabfd1c",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 30.0,
+      "blocks": 35.0,
+      "reads": 0.0,
+      "database_ms": 0.344,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2265f01d43888cce",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 30.0,
+      "blocks": 34.0,
+      "reads": 0.0,
+      "database_ms": 0.3677,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1ec65eb26cc7c5ac",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record",
+        "runtime.runtime_snapshot",
+        "runtime.tool_result_inbox"
+      ],
+      "calls": 4.0,
+      "blocks": 34.0,
+      "reads": 0.0,
+      "database_ms": 0.0856,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "302f41b633fb623c",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 2.0,
+      "blocks": 33.0,
+      "reads": 0.0,
+      "database_ms": 0.1041,
+      "wal": 178.0
+    },
+    {
+      "fingerprint": "db688ae13b183d71",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 30.0,
+      "blocks": 32.0,
+      "reads": 0.0,
+      "database_ms": 0.419,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f21a6e4619aaa777",
+      "tables": [
+        "control.model_deployment",
+        "control.model_credential",
+        "control.model_definition"
+      ],
+      "calls": 4.0,
+      "blocks": 30.0,
+      "reads": 0.0,
+      "database_ms": 0.0821,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "23b949172fa655ba",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 30.0,
+      "blocks": 30.0,
+      "reads": 0.0,
+      "database_ms": 0.2293,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e06ff80a5d4faa00",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 30.0,
+      "blocks": 29.0,
+      "reads": 0.0,
+      "database_ms": 0.135,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a779a6b5cb5da6dd",
+      "tables": [
+        "runtime.runtime_snapshot",
+        "runtime.run_record",
+        "runtime.run_continuation",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 30.0,
+      "blocks": 29.0,
+      "reads": 0.0,
+      "database_ms": 0.3512,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "58d87556c93b34a1",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 1.0,
+      "blocks": 29.0,
+      "reads": 0.0,
+      "database_ms": 0.0552,
+      "wal": 54.0
+    },
+    {
+      "fingerprint": "bb49add8c2a88fdd",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_record",
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 30.0,
+      "blocks": 29.0,
+      "reads": 0.0,
+      "database_ms": 0.3936,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "170411860ecf1878",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 27.0,
+      "reads": 0.0,
+      "database_ms": 0.038,
+      "wal": 1170.0
+    },
+    {
+      "fingerprint": "adb3e6adfb946496",
+      "tables": [
+        "runtime.conversation",
+        "runtime.run_record",
+        "control.bot_account"
+      ],
+      "calls": 4.0,
+      "blocks": 24.0,
+      "reads": 0.0,
+      "database_ms": 0.1073,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b936d7b0cd8a5af1",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 1.0,
+      "blocks": 21.0,
+      "reads": 0.0,
+      "database_ms": 0.2624,
+      "wal": 205.0
+    },
+    {
+      "fingerprint": "00d51dd47101b1cc",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 2.0,
+      "blocks": 21.0,
+      "reads": 0.0,
+      "database_ms": 0.1428,
+      "wal": 1234.0
+    },
+    {
+      "fingerprint": "c376f595730872ac",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 20.0,
+      "reads": 0.0,
+      "database_ms": 0.021,
+      "wal": 1170.0
+    },
+    {
+      "fingerprint": "c5e48c0599f2f9b6",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 6.0,
+      "blocks": 20.0,
+      "reads": 0.0,
+      "database_ms": 0.0492,
+      "wal": 324.0
+    },
+    {
+      "fingerprint": "4eb040a59e5c78d3",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 6.0,
+      "blocks": 20.0,
+      "reads": 0.0,
+      "database_ms": 0.0734,
+      "wal": 324.0
+    },
+    {
+      "fingerprint": "7ec3d6c8d42a94be",
+      "tables": [
+        "control.agent_definition",
+        "control.agent_access_grant"
+      ],
+      "calls": 2.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.0255,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "70b4283a010047c7",
+      "tables": [
+        "runtime.model_invocation_audit"
+      ],
+      "calls": 2.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.1684,
+      "wal": 1298.0
+    },
+    {
+      "fingerprint": "ebb17257dd196408",
+      "tables": [
+        "runtime.tool_result_inbox",
+        "runtime.tool_operation",
+        "runtime.canonical_event",
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.0374,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "befe3034f0317e55",
+      "tables": [],
+      "calls": 18.0,
+      "blocks": 18.0,
+      "reads": 0.0,
+      "database_ms": 0.0898,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5aea2fdc0f1ff48b",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 15.0,
+      "blocks": 17.0,
+      "reads": 0.0,
+      "database_ms": 0.6155,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "76478a083af25449",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2.0,
+      "blocks": 17.0,
+      "reads": 0.0,
+      "database_ms": 0.1192,
+      "wal": 1042.0
+    },
+    {
+      "fingerprint": "2d71becd3c16b524",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 2.0,
+      "blocks": 17.0,
+      "reads": 0.0,
+      "database_ms": 0.184,
+      "wal": 1344.0
+    },
+    {
+      "fingerprint": "87c52e2295bc2623",
+      "tables": [
+        "control.skill",
+        "control.agent_skill_binding",
+        "control.skill_artifact",
+        "control.skill_user_grant"
+      ],
+      "calls": 4.0,
+      "blocks": 17.0,
+      "reads": 0.0,
+      "database_ms": 0.0166,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a787b445771c1dbe",
+      "tables": [
+        "runtime.run_record",
+        "runtime.canonical_event",
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.0522,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6625c434f3b7aa3f",
+      "tables": [
+        "runtime.run_admission_policy"
+      ],
+      "calls": 1.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.1042,
+      "wal": 515.0
+    },
+    {
+      "fingerprint": "dbc2ddc7dc530b76",
+      "tables": [
+        "control.agent_access_grant",
+        "control.agent_definition"
+      ],
+      "calls": 4.0,
+      "blocks": 16.0,
+      "reads": 0.0,
+      "database_ms": 0.045,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3a91d27e97e78c34",
+      "tables": [
+        "runtime.run_submission",
+        "runtime.run_record",
+        "runtime.canonical_event",
+        "runtime.run_continuation"
+      ],
+      "calls": 2.0,
+      "blocks": 15.0,
+      "reads": 0.0,
+      "database_ms": 0.043,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bbbd1a27821bfa7a",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 4.0,
+      "blocks": 14.0,
+      "reads": 0.0,
+      "database_ms": 0.0143,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "096acc32223293fe",
+      "tables": [
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 14.0,
+      "reads": 0.0,
+      "database_ms": 0.0845,
+      "wal": 216.0
+    },
+    {
+      "fingerprint": "b13658adc9cd26f8",
+      "tables": [
+        "runtime.channel_notification_feed"
+      ],
+      "calls": 2.0,
+      "blocks": 14.0,
+      "reads": 0.0,
+      "database_ms": 0.1622,
+      "wal": 898.0
+    },
+    {
+      "fingerprint": "5731e95f522d4772",
+      "tables": [
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 14.0,
+      "reads": 0.0,
+      "database_ms": 0.0558,
+      "wal": 216.0
+    },
+    {
+      "fingerprint": "f1ffe5bfc1b5a000",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 4.0,
+      "blocks": 14.0,
+      "reads": 0.0,
+      "database_ms": 0.0627,
+      "wal": 216.0
+    },
+    {
+      "fingerprint": "f102dc771931b6aa",
+      "tables": [
+        "runtime.conversation",
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 13.0,
+      "reads": 0.0,
+      "database_ms": 0.0505,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9decedf21857e88f",
+      "tables": [
+        "control.model_deployment",
+        "control.model_definition",
+        "control.model_credential"
+      ],
+      "calls": 2.0,
+      "blocks": 12.0,
+      "reads": 0.0,
+      "database_ms": 0.0278,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4829aa66a4a74fd9",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 4.0,
+      "blocks": 12.0,
+      "reads": 0.0,
+      "database_ms": 0.0559,
+      "wal": 216.0
+    },
+    {
+      "fingerprint": "515dc73d92a90d9d",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2.0,
+      "blocks": 12.0,
+      "reads": 0.0,
+      "database_ms": 0.0355,
+      "wal": 302.0
+    },
+    {
+      "fingerprint": "9a2f7d8483c59bba",
+      "tables": [
+        "control.chat_session",
+        "control.chat_access_token",
+        "control.platform_user"
+      ],
+      "calls": 2.0,
+      "blocks": 10.0,
+      "reads": 0.0,
+      "database_ms": 0.0167,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bee1bdbb2078aebe",
+      "tables": [
+        "runtime.run_record",
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 10.0,
+      "reads": 0.0,
+      "database_ms": 0.035,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f3be1726704542de",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 2.0,
+      "blocks": 10.0,
+      "reads": 0.0,
+      "database_ms": 0.0148,
+      "wal": 780.0
+    },
+    {
+      "fingerprint": "d6bca3202abe094f",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 10.0,
+      "reads": 0.0,
+      "database_ms": 0.1601,
+      "wal": 1436.0
+    },
+    {
+      "fingerprint": "0c10da2959b70108",
+      "tables": [
+        "control.agent_mcp_binding",
+        "control.mcp_server",
+        "control.mcp_user_grant"
+      ],
+      "calls": 4.0,
+      "blocks": 9.0,
+      "reads": 0.0,
+      "database_ms": 0.014,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "65a1b9aeb6861887",
+      "tables": [
+        "task.task_execution"
+      ],
+      "calls": 1.0,
+      "blocks": 9.0,
+      "reads": 0.0,
+      "database_ms": 0.1213,
+      "wal": 1355.0
+    },
+    {
+      "fingerprint": "c0f521300bf403c2",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 6.0,
+      "blocks": 9.0,
+      "reads": 0.0,
+      "database_ms": 0.0177,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "bbfac18c8fd420c9",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_interrupt"
+      ],
+      "calls": 2.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0124,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5e638d4a0f9d2f83",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0288,
+      "wal": 142.0
+    },
+    {
+      "fingerprint": "0e385fb8ecb1f51d",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 4.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0299,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30b6dee322abcbb0",
+      "tables": [
+        "runtime.memory_scope",
+        "runtime.user_memory",
+        "runtime.learning_family_control"
+      ],
+      "calls": 2.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0155,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "780230ce8af527cf",
+      "tables": [
+        "runtime.canonical_event",
+        "runtime.run_submission"
+      ],
+      "calls": 2.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0269,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5879975a02134275",
+      "tables": [
+        "control.agent_definition"
+      ],
+      "calls": 4.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0616,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0d1a9e14cf84eaeb",
+      "tables": [
+        "runtime.runtime_snapshot",
+        "runtime.run_submission"
+      ],
+      "calls": 2.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.0311,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "f1fa8add093cd372",
+      "tables": [
+        "runtime.conversation",
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 8.0,
+      "reads": 0.0,
+      "database_ms": 0.4636,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3329390a6af71de7",
+      "tables": [
+        "runtime.runtime_snapshot"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0196,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "a3091571558189a1",
+      "tables": [
+        "control.model_definition"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0196,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "e7312461252a6092",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0119,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "7baabe728581f1ea",
+      "tables": [
+        "control.model_deployment"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0118,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "114cc6fe5e4193af",
+      "tables": [
+        "runtime.run_admission_counter"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.006,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "4a29998df96c3a5c",
+      "tables": [],
+      "calls": 6.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.6658,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "72f7058590435de3",
+      "tables": [
+        "control.platform_user"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0441,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "824a149e1b67c7fc",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 1.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0218,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "10cd48ce82bd0e17",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0088,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "b340b247daee6af6",
+      "tables": [
+        "runtime.channel_conversation"
+      ],
+      "calls": 4.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0134,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4691ea51ca7c8b71",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.032,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "84487e9833587b5f",
+      "tables": [
+        "runtime.run_admission_policy"
+      ],
+      "calls": 3.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0139,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "6e9c1b72c9f400ce",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 6.0,
+      "reads": 0.0,
+      "database_ms": 0.0147,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d915613a951ef11a",
+      "tables": [
+        "runtime.run_submission"
+      ],
+      "calls": 6.0,
+      "blocks": 5.0,
+      "reads": 0.0,
+      "database_ms": 0.1015,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "435c09f11bfd8ac4",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 5.0,
+      "reads": 0.0,
+      "database_ms": 0.0111,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "0c3ed8f4bf109546",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 4.0,
+      "blocks": 5.0,
+      "reads": 0.0,
+      "database_ms": 0.0091,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4a73a441db1212e1",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0142,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "285e98aaffc9764e",
+      "tables": [
+        "runtime.memory_scope"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0047,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "4c08dc8c98ecd2e3",
+      "tables": [
+        "runtime.artifact",
+        "runtime.canonical_event",
+        "runtime.message_delivery"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0093,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9616eabde2bd6eee",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0025,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "67d7c1276bb767b1",
+      "tables": [
+        "runtime.run_record"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0091,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "ede9a8cdef7176d4",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "772b3f73d6924c2e",
+      "tables": [
+        "control.model_deployment"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0183,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b446aaaa095dc931",
+      "tables": [
+        "runtime.memory_consolidation_job"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0046,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30281a4861731ef2",
+      "tables": [
+        "control.auth_cache_sync_state"
+      ],
+      "calls": 4.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0157,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2c3bf5627c3c4410",
+      "tables": [
+        "runtime.tool_operation"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0047,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "018ae8908e216d5e",
+      "tables": [
+        "runtime.canonical_event"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0171,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "de720947f8ba4d87",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0051,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "77af20d0a389b96a",
+      "tables": [
+        "control.chat_access_token"
+      ],
+      "calls": 2.0,
+      "blocks": 4.0,
+      "reads": 0.0,
+      "database_ms": 0.0142,
+      "wal": 108.0
+    },
+    {
+      "fingerprint": "743c0a5d710e6597",
+      "tables": [
+        "runtime.channel_notification"
+      ],
+      "calls": 2.0,
+      "blocks": 3.0,
+      "reads": 0.0,
+      "database_ms": 0.0053,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "15fe50229022f0b0",
+      "tables": [
+        "runtime.run_continuation"
+      ],
+      "calls": 2.0,
+      "blocks": 3.0,
+      "reads": 0.0,
+      "database_ms": 0.0058,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1eba7b14a6cc704f",
+      "tables": [
+        "runtime.conversation"
+      ],
+      "calls": 2.0,
+      "blocks": 3.0,
+      "reads": 0.0,
+      "database_ms": 0.0092,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "53c98ea1b293338c",
+      "tables": [
+        "runtime.model_call_evidence"
+      ],
+      "calls": 2.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0518,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "21674a425b00808a",
+      "tables": [
+        "control.model_credential"
+      ],
+      "calls": 1.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0772,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a7dea02a60e06666",
+      "tables": [
+        "control.chat_access_token"
+      ],
+      "calls": 2.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0318,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "917c0b0c65ec8bea",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 2.0,
+      "reads": 0.0,
+      "database_ms": 0.0118,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "2461f8bb8070d8f1",
+      "tables": [],
+      "calls": 6.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0273,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "587fa628a9fe4642",
+      "tables": [],
+      "calls": 84680.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 24.3632,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a83745f24726618a",
+      "tables": [],
+      "calls": 5.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0038,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "1b81b252743860a4",
+      "tables": [],
+      "calls": 19.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0218,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "3ed9aefa91b2a89e",
+      "tables": [
+        "control.project_platform"
+      ],
+      "calls": 448.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 2.7933,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "b373185cedb956f6",
+      "tables": [
+        "task.workspace"
+      ],
+      "calls": 1.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0083,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "04b348e251bb113e",
+      "tables": [],
+      "calls": 1.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0028,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a8402858d4f1e1d2",
+      "tables": [],
+      "calls": 110892.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 45.8159,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "300d0bbf6c73bc1d",
+      "tables": [],
+      "calls": 8401.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 19.2668,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "a3715522786d2f1f",
+      "tables": [],
+      "calls": 448.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 2.4728,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "30d19e439250cc82",
+      "tables": [],
+      "calls": 42.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.1546,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d20b37ae44f2804c",
+      "tables": [],
+      "calls": 34.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.091,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "d8519a6c5af62973",
+      "tables": [],
+      "calls": 2.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0106,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "e4d8093d4e1a8eaa",
+      "tables": [],
+      "calls": 5.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0017,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "317c32d2b9b0746b",
+      "tables": [
+        "control.console_account"
+      ],
+      "calls": 4.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0139,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "79663c1d3b43ceaf",
+      "tables": [],
+      "calls": 26211.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 11.3349,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9063c27da5b46938",
+      "tables": [],
+      "calls": 19.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.094,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "165a22d8eabe300a",
+      "tables": [],
+      "calls": 1249.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 3.311,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "5d746cda8e832b13",
+      "tables": [],
+      "calls": 19.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.0477,
+      "wal": 0.0
+    },
+    {
+      "fingerprint": "9e22e2587dc65093",
+      "tables": [],
+      "calls": 42.0,
+      "blocks": 0.0,
+      "reads": 0.0,
+      "database_ms": 0.3041,
+      "wal": 0.0
+    }
+  ]
+}

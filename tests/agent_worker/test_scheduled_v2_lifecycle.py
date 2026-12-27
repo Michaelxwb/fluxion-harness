@@ -1302,3 +1302,48 @@ async def test_admin_resume_notifies_only_for_a_new_active_schedule(
     finally:
         clear_materials()
     assert notifier.calls == ["schedule"]
+
+
+@pytest.mark.parametrize("missing_target", [True, False])
+async def test_no_remote_cancel_work_does_not_open_another_transaction(
+    tenant: TenantContext, missing_target: bool,
+) -> None:
+    from muad_agent_worker.application.remote_cancellation import dispatch_remote_cancels
+
+    canceller = _RecordingCanceller()
+    item = RemoteCancel(uuid.uuid4(), uuid.uuid4(), "source", OWNER)
+    async with tenant.session_factory() as session:
+        report = await dispatch_remote_cancels(
+            session,
+            tenant_id=tenant.tenant_id,
+            items=() if missing_target else (item,),
+            canceller=canceller if missing_target else None,
+        )
+        assert not session.in_transaction()
+    assert not canceller.calls
+    assert report.confirmed == report.failed == 0
+
+
+@pytest.mark.parametrize("scope", [None, "FUTURE_ONLY", "ALL_ACTIVE"])
+async def test_schedule_action_persists_exact_user_command(
+    client: AsyncClient, tenant: TenantContext, scope: str | None,
+) -> None:
+    from muad_agent_worker.application.submissions import SubmissionEndpoint, submission_fingerprint
+
+    from agent_worker.test_scheduled_v2_confirm import submissions
+
+    seeded = await seed_schedule(tenant)
+    body = {"reason": "cancel", "scope": scope}
+    reply = await action(client, tenant, seeded.schedule_id, "cancel", body=body, key="cancel-one")
+    assert reply.status_code == 200
+    [record] = await submissions(tenant)
+    assert record.request_fingerprint == submission_fingerprint(
+        endpoint=SubmissionEndpoint.SCHEDULE_ACTIONS,
+        tenant_id=tenant.tenant_id,
+        actor_user_id=OWNER,
+        target_id=seeded.schedule_id,
+        action={"action": "cancel", "reason": "cancel", "scope": scope or "FUTURE_ONLY"},
+    )
+    changed = {**body, "reason": "changed"}
+    conflict = await action(client, tenant, seeded.schedule_id, "cancel", body=changed, key="cancel-one")
+    assert conflict.status_code == 409 and conflict.json()["code"] == "IDEMPOTENCY_MISMATCH"

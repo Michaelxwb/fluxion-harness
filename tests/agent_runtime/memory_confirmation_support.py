@@ -2,14 +2,17 @@
 
 import asyncio
 import socket
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
+from typing import Literal
 from uuid import uuid4
 
 import sqlalchemy as sa
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from muad_agent_runtime.application.async_tools.continuation_service import ExecutionIdentity
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission
@@ -110,35 +113,31 @@ async def state(factory, run):
 
 
 @asynccontextmanager
-async def model_endpoint(tool_calls, *, on_request=None, fail_first=False):
-    app, requests = FastAPI(), []
+async def model_endpoint(
+    tool_calls: Sequence[Mapping[str, object]], *,
+    on_request: Callable[[int], Awaitable[None]] | None = None,
+    first_error: Literal[429, 503] | None = None,
+) -> AsyncIterator[tuple[str, list[dict[str, object]]]]:
+    app = FastAPI()
+    requests: list[dict[str, object]] = []
 
-    @app.post("/v1/chat/completions")
-    async def completion(request: Request):
+    @app.post("/v1/chat/completions", response_model=None)
+    async def completion(request: Request) -> dict[str, object] | JSONResponse:
         requests.append(await request.json())
         if on_request is not None:
             await on_request(len(requests))
-        if fail_first and len(requests) == 1:
-            from fastapi.responses import JSONResponse
-
-            return JSONResponse({"error": {"message": "retry probe"}}, status_code=503)
-        # 第一轮只在**真有工具调用**时报 tool_calls；没有调用时它就是最终回答——
-        # `finish_reason=tool_calls` + 空数组 + 空正文不是合法响应，也会把"空回答"
-        # 混进夹具（现在空回答会补答一次并可能失败）。
+        if first_error is not None and len(requests) == 1:
+            return JSONResponse({"error": {"message": "retry probe"}}, status_code=first_error)
+        # 首轮无工具时必须有正文，否则会触发空回答补答。
         if len(requests) == 1 and tool_calls:
             finish_reason, content, calls = "tool_calls", "", list(tool_calls)
         elif len(requests) > 1:
             finish_reason, content, calls = "stop", "should not be called", []
         else:
             finish_reason, content, calls = "stop", "ok", []
+        message = {"role": "assistant", "content": content, "tool_calls": calls}
         return {
-            "choices": [
-                {
-                    "index": 0,
-                    "finish_reason": finish_reason,
-                    "message": {"role": "assistant", "content": content, "tool_calls": calls},
-                }
-            ],
+            "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
             "usage": {"prompt_tokens": 3, "completion_tokens": 2},
         }
 

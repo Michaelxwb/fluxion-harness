@@ -18,7 +18,6 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_agent_worker.application.human_interactions import HumanAnswerTarget, HumanInteractionService
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.schedule_read import HistoryWindow, ScheduleReadService
 from muad_agent_worker.application.schedule_retention import (
     RetentionCursor,
@@ -38,6 +37,7 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskScheduleRevision,
 )
 from muad_agent_worker.main import app
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import internal_service_headers

@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import fetch_events, fetch_task, persist_task
+from tests.sql_capture import capture_sql
 
 QUEUE = "QUEUE"
 ALLOW_PARALLEL = "ALLOW_PARALLEL"
@@ -603,10 +604,9 @@ async def test_claim_rechecks_deadline_after_execution_lock(tenant: TenantContex
 async def test_empty_claim_and_queue_depth_take_one_statement_each(tenant: TenantContext) -> None:
     from muad_agent_worker.infrastructure.db import get_engine
 
-    from agent_worker.test_task_heartbeat_folding import _capture_sql
 
     claimer = TaskClaimer(tenant.session_factory, tenant.settings)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         assert await claimer.claim_one("worker") is None
         assert await claimer.sample_queue_depth() == 0
     assert len(statements) == 2
@@ -618,7 +618,6 @@ async def test_idle_claim_waits_for_earliest_valid_queue_time_in_one_statement(
 ) -> None:
     from muad_agent_worker.infrastructure.db import get_engine
 
-    from agent_worker.test_task_heartbeat_folding import _capture_sql
 
     now = datetime.now(UTC)
     early = now + timedelta(seconds=1)
@@ -629,7 +628,7 @@ async def test_idle_claim_waits_for_earliest_valid_queue_time_in_one_statement(
     ready = await persist_task(tenant, not_before=due)
     await persist_task(tenant, not_before=now + timedelta(minutes=2))
     claimer = TaskClaimer(tenant.session_factory, SharedSettings(worker_poll_interval_sec=5))
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         assert await claimer.claim_one("worker", now=now) is None
     assert len(statements) == 1
     assert 1 < claimer.idle_delay() <= 3

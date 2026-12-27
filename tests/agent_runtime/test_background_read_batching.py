@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import httpx
 import pytest
-import sqlalchemy as sa
 from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
 from muad_agent_runtime.application.message_delivery_pump import (
     DeliveryPumpPolicy,
@@ -16,21 +14,9 @@ from muad_agent_runtime.application.message_delivery_pump import (
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests.sql_capture import capture_sql
+
 pytestmark = pytest.mark.integration
-
-
-@contextmanager
-def _capture_sql(engine):
-    statements: list[str] = []
-
-    def before_execute(connection, cursor, statement, parameters, execution_context, executemany):
-        statements.append(statement)
-
-    sa.event.listen(engine.sync_engine, "before_cursor_execute", before_execute)
-    try:
-        yield statements
-    finally:
-        sa.event.remove(engine.sync_engine, "before_cursor_execute", before_execute)
 
 
 def _policy() -> DeliveryPumpPolicy:
@@ -49,7 +35,7 @@ def _policy() -> DeliveryPumpPolicy:
 async def test_message_delivery_pump_folds_clock_into_sql(async_tool_database) -> None:
     factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
     pump = MessageDeliveryPump(lambda: factory, None, None, _policy())  # type: ignore[arg-type]
-    with _capture_sql(async_tool_database) as statements:
+    with capture_sql(async_tool_database) as statements:
         assert await pump.claim_due(limit=1) == []
     assert statements, "claim_due must execute SQL"
     assert not any(
@@ -66,7 +52,7 @@ async def test_control_dispatcher_uses_pg_clock_and_does_not_rescan_empty_cursor
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500)))
     dispatcher = ControlDispatcher(factory, client, "http://worker.invalid")
     try:
-        with _capture_sql(async_tool_database) as statements:
+        with capture_sql(async_tool_database) as statements:
             assert await dispatcher.run_once() == 0
         assert statements
         assert not any(
@@ -96,7 +82,7 @@ async def test_control_dispatcher_claim_sql_uses_pg_clock_not_wall_time(async_to
     client = httpx.AsyncClient()
     dispatcher = ControlDispatcher(factory, client, "http://worker.invalid")
     try:
-        with _capture_sql(async_tool_database) as statements:
+        with capture_sql(async_tool_database) as statements:
             assert await dispatcher.claim() == []
         select_sql = next(sql for sql in statements if "tool_control_outbox" in sql.lower())
         assert "statement_timestamp()" in select_sql.lower()

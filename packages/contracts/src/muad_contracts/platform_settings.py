@@ -18,7 +18,7 @@ import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from typing import Any
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES
@@ -46,6 +46,39 @@ class PlatformSettingsError(ValueError):
     显式抛出而不是静默回落到默认值：设置文档是运维输入，悄悄用默认值会让"改错了键名/改出了
     非法组合"完全无从发现（fail-closed）。
     """
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformSettingsSnapshot:
+    """一次读取的修订与原始文档。完整文档按调用方的业务边界解析。"""
+
+    revision: int
+    settings: Mapping[str, object] = field(default_factory=dict)
+
+    @classmethod
+    def from_fields(cls, *, revision: object, settings: object) -> PlatformSettingsSnapshot:
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            raise PlatformSettingsError("invalid settings revision")
+        if not isinstance(settings, dict):
+            raise PlatformSettingsError("invalid settings document")
+        return cls(revision=revision, settings=settings)
+
+
+class PlatformSettingsClient(Protocol):
+    """在业务操作边界读取一次设置，失败向调用方报告。"""
+
+    async def fetch_snapshot(
+        self, *, tenant_id: str, trace_id: str = ""
+    ) -> PlatformSettingsSnapshot: ...
+
+
+class NullPlatformSettingsClient:
+    """仅供明确无设置源的调用方使用。真实读取失败时不得切换到空对象。"""
+
+    async def fetch_snapshot(
+        self, *, tenant_id: str, trace_id: str = ""
+    ) -> PlatformSettingsSnapshot:
+        return PlatformSettingsSnapshot(revision=0)
 
 
 class CompactionConfigError(PlatformSettingsError):
@@ -933,8 +966,11 @@ __all__ = [
     "ModelPoolSettings",
     "MemoryPolicySettings",
     "MEMORY_SETTING_BOUNDS",
+    "NullPlatformSettingsClient",
     "PlatformSettings",
+    "PlatformSettingsClient",
     "PlatformSettingsError",
+    "PlatformSettingsSnapshot",
     "ScheduleSettings",
     "SummarySettings",
     "TaskSettings",

@@ -125,7 +125,7 @@ class SettingsClient:
         self.calls = 0
 
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
-        from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         self.calls += 1
         return PlatformSettingsSnapshot(revision=1, settings=self.settings)

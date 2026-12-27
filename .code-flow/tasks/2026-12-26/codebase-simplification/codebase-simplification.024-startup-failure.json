@@ -1,0 +1,41 @@
+[
+  {
+    "domain": "webchat",
+    "injected": 29,
+    "runner_exit": 1,
+    "diagnostic": true,
+    "first_terminated": true,
+    "first_port_closed": true,
+    "commands": [
+      "start",
+      "stop"
+    ],
+    "owner_only": true
+  },
+  {
+    "domain": "run-observability",
+    "injected": 29,
+    "runner_exit": 1,
+    "diagnostic": true,
+    "first_terminated": true,
+    "first_port_closed": true,
+    "commands": [
+      "start",
+      "stop"
+    ],
+    "owner_only": true
+  },
+  {
+    "domain": "task-schedule",
+    "injected": 29,
+    "runner_exit": 1,
+    "diagnostic": true,
+    "first_terminated": true,
+    "first_port_closed": true,
+    "commands": [
+      "start",
+      "stop"
+    ],
+    "owner_only": true
+  }
+]

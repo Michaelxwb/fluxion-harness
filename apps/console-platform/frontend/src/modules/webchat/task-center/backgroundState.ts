@@ -11,15 +11,14 @@
  * 子任务翻页复用执行详情路由，只带 `children_page`，本模块不另建 children 请求。
  */
 
+import { CHAT_AUTH_SCOPE, chatContextForScope } from '../../../api/authScope';
 import { taskCenterErrorCode } from '../services/taskCenterApi';
 import type {
   ExecutionDetail,
   TaskCenterClient,
-  TaskCenterTaskItem,
-  TaskCenterTaskPage,
-  WebchatPageQuery
+  TaskCenterTaskItem
 } from '../types';
-import { TASK_CENTER_PAGE_SIZE, type AsyncPhase } from './taskCenterState';
+import { listFailure, pageQuery, taskAccessDenied, TASK_CENTER_PAGE_SIZE, type AsyncPhase } from './taskCenterState';
 
 export interface BackgroundTaskFilters {
   agentId: string | null;
@@ -59,6 +58,7 @@ export interface BackgroundTaskListController {
   setFilter(patch: Partial<BackgroundTaskFilters>): Promise<void>;
   setPage(page: number): Promise<void>;
   setPageSize(pageSize: number): Promise<void>;
+  invalidate(): void;
   dispose(): void;
 }
 
@@ -71,6 +71,7 @@ export interface BackgroundTaskDetailController {
   selectChild(childId: string): Promise<void>;
   clearChild(): void;
   retryChild(): Promise<void>;
+  invalidate(): void;
   dispose(): void;
 }
 
@@ -94,18 +95,17 @@ export function emptyBackgroundTaskDetailState(): BackgroundTaskDetailState {
     errorCode: null,
     childrenPhase: 'IDLE',
     childrenErrorCode: null,
-    selectedChildId: null,
-    childPhase: 'IDLE',
-    childDetail: null,
-    childErrorCode: null
+    ...emptyChild()
   };
 }
 
-/** 分页参数只发送调用方已知的值：首屏不发 `page_size`（服务端默认是权威）。 */
-function pageQuery(page: number, pageSize: number): WebchatPageQuery {
-  const query: WebchatPageQuery = { page };
-  if (pageSize > 0) query.page_size = pageSize;
-  return query;
+function emptyChild() {
+  return {
+    selectedChildId: null,
+    childPhase: 'IDLE' as const,
+    childDetail: null,
+    childErrorCode: null
+  };
 }
 
 interface ListRuntime {
@@ -115,46 +115,41 @@ interface ListRuntime {
   listeners: Set<(state: BackgroundTaskListState) => void>;
 }
 
-function publishList(runtime: ListRuntime): void {
-  const snapshot = runtime.state;
-  for (const listener of [...runtime.listeners]) listener(snapshot);
-}
-
 function setListState(runtime: ListRuntime, patch: Partial<BackgroundTaskListState>): void {
-  runtime.state = { ...runtime.state, ...patch };
-  publishList(runtime);
+  const state = { ...runtime.state, ...patch };
+  runtime.state = state;
+  for (const listener of [...runtime.listeners]) listener(state);
 }
 
-function applyTaskPage(runtime: ListRuntime, page: TaskCenterTaskPage): void {
-  setListState(runtime, {
-    phase: 'READY',
-    items: page.items,
-    page: page.page,
-    pageSize: page.page_size,
-    total: page.total,
-    errorCode: null
-  });
-}
+type ListTarget = Pick<BackgroundTaskListState, 'filters' | 'page' | 'pageSize'>;
 
-async function requestList(runtime: ListRuntime): Promise<void> {
+async function requestList(runtime: ListRuntime, target?: Partial<ListTarget>): Promise<void> {
+  const { state } = runtime;
+  const { filters = state.filters, pageSize = state.pageSize } = target ?? {};
+  const reset = filters.agentId !== state.filters.agentId || pageSize !== state.pageSize;
+  const page = reset ? 1 : target?.page ?? state.page;
+  const same = !reset && page === state.page;
+  if (target && same && state.phase === 'READY' && state.errorCode === null) return;
+
   const epoch = ++runtime.epoch;
-  const { filters, page, pageSize } = runtime.state;
+  const identity = chatContextForScope(CHAT_AUTH_SCOPE);
+  const current = () => runtime.epoch === epoch && identity === chatContextForScope(CHAT_AUTH_SCOPE);
+  const keep = same && state.items.length > 0;
   setListState(runtime, {
-    phase: runtime.state.items.length > 0 ? 'READY' : 'LOADING'
+    filters, page, pageSize, phase: keep ? 'READY' : 'LOADING', errorCode: null,
+    ...(same ? {} : { items: [], total: 0 })
   });
   try {
     const result = await runtime.port.listTasks({
       ...(filters.agentId === null ? {} : { agent_id: filters.agentId }),
       ...pageQuery(page, pageSize)
     });
-    if (runtime.epoch !== epoch) return;
-    applyTaskPage(runtime, result);
-  } catch (error) {
-    if (runtime.epoch !== epoch) return;
-    setListState(runtime, {
-      phase: runtime.state.items.length > 0 ? 'READY' : 'ERROR',
-      errorCode: taskCenterErrorCode(error)
+    if (current()) setListState(runtime, {
+      phase: 'READY', items: result.items, page: result.page, pageSize: result.page_size,
+      total: result.total, errorCode: null
     });
+  } catch (error) {
+    if (current()) setListState(runtime, listFailure(error, keep));
   }
 }
 
@@ -171,43 +166,26 @@ export function createBackgroundTaskListController(deps: {
     snapshot: () => runtime.state,
     subscribe(listener) {
       runtime.listeners.add(listener);
-      return () => {
-        runtime.listeners.delete(listener);
-      };
+      return () => runtime.listeners.delete(listener);
     },
     load: () => requestList(runtime),
     refresh: () => requestList(runtime),
-    async setFilter(patch) {
-      runtime.state = {
-        ...runtime.state,
-        filters: { ...runtime.state.filters, ...patch },
-        page: 1
-      };
-      publishList(runtime);
-      await requestList(runtime);
-    },
-    async setPage(page) {
-      const target = Math.max(1, Math.trunc(page));
-      if (target === runtime.state.page && runtime.state.phase === 'READY') return;
-      runtime.state = { ...runtime.state, page: target };
-      publishList(runtime);
-      await requestList(runtime);
-    },
-    async setPageSize(pageSize) {
-      const target = Math.max(1, Math.trunc(pageSize));
-      if (target === runtime.state.pageSize && runtime.state.phase === 'READY') return;
-      runtime.state = { ...runtime.state, pageSize: target, page: 1 };
-      publishList(runtime);
-      await requestList(runtime);
+    setFilter: (patch) => requestList(runtime, { filters: { ...runtime.state.filters, ...patch } }),
+    setPage: (page) => requestList(runtime, { page: Math.max(1, Math.trunc(page)) }),
+    setPageSize: (pageSize) => requestList(runtime, { pageSize: Math.max(1, Math.trunc(pageSize)) }),
+    invalidate() {
+      runtime.epoch++;
     },
     dispose() {
-      runtime.epoch += 1;
+      runtime.epoch++;
       runtime.listeners.clear();
     }
   };
 }
 
 interface DetailRuntime {
+  onExecutionChange(): void;
+  identity: string | null;
   port: BackgroundTaskDetailPort;
   state: BackgroundTaskDetailState;
   detailEpoch: number;
@@ -216,17 +194,18 @@ interface DetailRuntime {
   listeners: Set<(state: BackgroundTaskDetailState) => void>;
 }
 
-function publishDetail(runtime: DetailRuntime): void {
-  const snapshot = runtime.state;
-  for (const listener of [...runtime.listeners]) listener(snapshot);
-}
-
 function setDetailState(
   runtime: DetailRuntime,
   patch: Partial<BackgroundTaskDetailState>
 ): void {
-  runtime.state = { ...runtime.state, ...patch };
-  publishDetail(runtime);
+  const previous = runtime.state;
+  const state = { ...previous, ...patch };
+  if ((previous.detail && previous.detail.execution_id !== state.detail?.execution_id) ||
+      previous.selectedChildId !== state.selectedChildId) {
+    runtime.onExecutionChange();
+  }
+  runtime.state = state;
+  for (const listener of [...runtime.listeners]) listener(state);
 }
 
 function childPageQuery(
@@ -239,61 +218,82 @@ function childPageQuery(
     : { children_page: page };
 }
 
+function resetDetail(runtime: DetailRuntime, patch: Partial<BackgroundTaskDetailState> = {}): void {
+  runtime.detailEpoch++;
+  runtime.childrenEpoch++;
+  runtime.childEpoch++;
+  setDetailState(runtime, { ...emptyBackgroundTaskDetailState(), ...patch });
+}
+
+function applyDetail(runtime: DetailRuntime, detail: ExecutionDetail): void {
+  const selected = runtime.state.selectedChildId;
+  const keep = !selected || detail.children.items.some((item) => item.task_id === selected);
+  if (!keep) runtime.childEpoch++;
+  setDetailState(runtime, {
+    phase: 'READY',
+    detail,
+    childrenPhase: 'READY',
+    childrenErrorCode: null,
+    ...(keep ? {} : emptyChild())
+  });
+}
+
 async function requestDetail(runtime: DetailRuntime, childrenPage: number): Promise<void> {
-  const taskId = runtime.state.taskId;
+  const { taskId, selectedChildId, detail } = runtime.state;
   if (taskId === null) return;
   const epoch = ++runtime.detailEpoch;
+  const children = ++runtime.childrenEpoch;
+  const selection = runtime.childEpoch;
+  const current = () => runtime.detailEpoch === epoch && runtime.childrenEpoch === children &&
+    runtime.identity === chatContextForScope(CHAT_AUTH_SCOPE);
   setDetailState(runtime, {
-    phase: runtime.state.detail === null ? 'LOADING' : 'READY',
-    errorCode: null
+    phase: detail ? 'READY' : 'LOADING',
+    errorCode: null,
+    childrenPhase: detail ? 'READY' : 'IDLE'
   });
   try {
-    const detail = await runtime.port.getExecution(
-      taskId,
-      childPageQuery(runtime, childrenPage)
-    );
-    if (runtime.detailEpoch !== epoch) return;
-    setDetailState(runtime, {
-      phase: 'READY',
-      detail,
-      errorCode: null,
-      childrenPhase: 'READY',
-      childrenErrorCode: null
-    });
+    const result = await runtime.port.getExecution(taskId, childPageQuery(runtime, childrenPage));
+    if (!current()) return;
+    applyDetail(runtime, result);
   } catch (error) {
-    if (runtime.detailEpoch !== epoch) return;
-    setDetailState(runtime, {
-      phase: runtime.state.detail === null ? 'ERROR' : 'READY',
-      errorCode: taskCenterErrorCode(error)
-    });
+    if (!current()) return;
+    const errorCode = taskCenterErrorCode(error);
+    if (taskAccessDenied(error, errorCode)) {
+      resetDetail(runtime, { taskId, phase: 'ERROR', errorCode });
+      return;
+    }
+    setDetailState(runtime, { phase: detail ? 'READY' : 'ERROR', errorCode });
+  }
+  if (selectedChildId && current() && runtime.childEpoch === selection) {
+    await requestChildExecution(runtime, selectedChildId);
   }
 }
 
 async function requestChildrenPage(runtime: DetailRuntime, page: number): Promise<void> {
-  const taskId = runtime.state.taskId;
-  if (taskId === null || runtime.state.detail === null) return;
+  const { taskId, detail } = runtime.state;
+  if (taskId === null || detail === null) return;
   const epoch = ++runtime.childrenEpoch;
-  const query = childPageQuery(runtime, page);
+  const current = () => runtime.childrenEpoch === epoch &&
+    runtime.identity === chatContextForScope(CHAT_AUTH_SCOPE);
   setDetailState(runtime, { childrenPhase: 'LOADING', childrenErrorCode: null });
   try {
-    const detail = await runtime.port.getExecution(taskId, query);
-    if (runtime.childrenEpoch !== epoch) return;
-    setDetailState(runtime, {
-      detail,
-      childrenPhase: 'READY',
-      childrenErrorCode: null
-    });
+    const result = await runtime.port.getExecution(taskId, childPageQuery(runtime, page));
+    if (current()) applyDetail(runtime, result);
   } catch (error) {
-    if (runtime.childrenEpoch !== epoch) return;
-    setDetailState(runtime, {
-      childrenPhase: 'ERROR',
-      childrenErrorCode: taskCenterErrorCode(error)
-    });
+    if (!current()) return;
+    const errorCode = taskCenterErrorCode(error);
+    if (taskAccessDenied(error, errorCode)) {
+      resetDetail(runtime, { taskId, phase: 'ERROR', errorCode });
+      return;
+    }
+    setDetailState(runtime, { childrenPhase: 'ERROR', childrenErrorCode: errorCode });
   }
 }
 
 async function requestChildExecution(runtime: DetailRuntime, childId: string): Promise<void> {
   const epoch = ++runtime.childEpoch;
+  const current = () => runtime.childEpoch === epoch &&
+    runtime.identity === chatContextForScope(CHAT_AUTH_SCOPE);
   setDetailState(runtime, {
     selectedChildId: childId,
     childPhase: 'LOADING',
@@ -302,100 +302,64 @@ async function requestChildExecution(runtime: DetailRuntime, childId: string): P
   });
   try {
     const detail = await runtime.port.getExecution(childId);
-    if (runtime.childEpoch !== epoch) return;
+    if (!current()) return;
     setDetailState(runtime, {
       childPhase: 'READY',
       childDetail: detail,
       childErrorCode: null
     });
   } catch (error) {
-    if (runtime.childEpoch !== epoch) return;
-    setDetailState(runtime, {
-      childPhase: 'ERROR',
-      childErrorCode: taskCenterErrorCode(error)
-    });
+    if (!current()) return;
+    const childErrorCode = taskCenterErrorCode(error);
+    if (taskAccessDenied(error, childErrorCode)) runtime.onExecutionChange();
+    setDetailState(runtime, { childPhase: 'ERROR', childErrorCode });
   }
 }
 
-function clearChildExecution(runtime: DetailRuntime): void {
-  runtime.childEpoch += 1;
-  setDetailState(runtime, {
-    selectedChildId: null,
-    childPhase: 'IDLE',
-    childDetail: null,
-    childErrorCode: null
-  });
-}
-
-export function createBackgroundTaskDetailController(deps: {
-  port: BackgroundTaskDetailPort;
-}): BackgroundTaskDetailController {
+export function createBackgroundTaskDetailController(
+  deps: Pick<DetailRuntime, 'port' | 'onExecutionChange'>
+): BackgroundTaskDetailController {
   const runtime: DetailRuntime = {
-    port: deps.port,
+    ...deps,
+    identity: chatContextForScope(CHAT_AUTH_SCOPE),
     state: emptyBackgroundTaskDetailState(),
     detailEpoch: 0,
     childrenEpoch: 0,
     childEpoch: 0,
     listeners: new Set()
   };
+  const invalidate = () => resetDetail(runtime);
   return {
     snapshot: () => runtime.state,
     subscribe(listener) {
       runtime.listeners.add(listener);
-      return () => {
-        runtime.listeners.delete(listener);
-      };
+      return () => runtime.listeners.delete(listener);
     },
     async open(taskId) {
       const id = taskId.trim();
-      if (id === '') return;
-      const sameTask = runtime.state.taskId === id;
-      if (sameTask && runtime.state.detail !== null) return;
-      if (!sameTask) {
-        runtime.detailEpoch += 1;
-        runtime.childrenEpoch += 1;
-        runtime.childEpoch += 1;
-        runtime.state = { ...emptyBackgroundTaskDetailState(), taskId: id };
-        publishDetail(runtime);
-      }
+      if (!id || (runtime.state.taskId === id && runtime.state.detail)) return;
+      if (runtime.state.taskId !== id) resetDetail(runtime, { taskId: id });
       await requestDetail(runtime, 1);
     },
-    async refresh() {
-      if (runtime.state.taskId === null) return;
-      const page = runtime.state.detail?.children.page ?? 1;
-      const selectedChildId = runtime.state.selectedChildId;
-      await requestDetail(runtime, page);
-      if (selectedChildId !== null) await requestChildExecution(runtime, selectedChildId);
-    },
-    async loadChildrenPage(page) {
-      await requestChildrenPage(runtime, Math.max(1, Math.trunc(page)));
-      const selected = runtime.state.selectedChildId;
-      if (
-        selected !== null &&
-        runtime.state.detail !== null &&
-        !runtime.state.detail.children.items.some((item) => item.task_id === selected)
-      ) {
-        clearChildExecution(runtime);
-      }
-    },
+    refresh: () => requestDetail(runtime, runtime.state.detail?.children.page ?? 1),
+    loadChildrenPage: (page) => requestChildrenPage(runtime, Math.max(1, Math.trunc(page))),
     async selectChild(childId) {
       const id = childId.trim();
-      if (id === '') return;
-      if (id === runtime.state.selectedChildId && runtime.state.childDetail !== null) return;
+      if (!id || (runtime.state.selectedChildId === id && runtime.state.childDetail)) return;
       await requestChildExecution(runtime, id);
     },
     clearChild() {
-      clearChildExecution(runtime);
+      runtime.childEpoch++;
+      setDetailState(runtime, emptyChild());
     },
     async retryChild() {
       const childId = runtime.state.selectedChildId;
       if (childId !== null) await requestChildExecution(runtime, childId);
     },
+    invalidate,
     dispose() {
-      runtime.detailEpoch += 1;
-      runtime.childrenEpoch += 1;
-      runtime.childEpoch += 1;
       runtime.listeners.clear();
+      invalidate();
     }
   };
 }

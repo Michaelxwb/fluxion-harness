@@ -19,7 +19,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.main import app
 from muad_api import AppError
@@ -34,13 +33,15 @@ from muad_contracts import (
     ResolveModelRequest,
     ResolveModelResponse,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import text
 
-SCHEMA = "runtime"
-from tests.async_tool_datastores import async_tool_database, async_tool_datastore  # noqa: F401, E402
-from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN  # noqa: E402
-from tests.internal_service import internal_service_token  # noqa: F401, E402  (fixture 注册)
+from tests.agent_runtime.http_server import serve_bound
+from tests.async_tool_datastores import async_tool_database, async_tool_datastore  # noqa: F401
+from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN
+from tests.internal_service import internal_service_token  # noqa: F401  (fixture 注册)
 
+SCHEMA = "runtime"
 RUNTIME_TABLES = ("conversation", "run_record", "runtime_snapshot", "canonical_event", "run_interrupt")
 #: 清理顺序：通知行先于 feed 与 run_record/conversation（同 Owner 物理 FK）；终端 Run 会留通知行。
 CLEANUP_ORDER = (
@@ -224,6 +225,25 @@ async def fake_executor_factory(request: ExecutorRequest) -> RunExecutor:
 @pytest.fixture
 def executor_factory() -> ExecutorFactory:
     return fake_executor_factory
+
+
+@pytest.fixture
+async def console_url() -> AsyncIterator[str]:
+    """Real Console API, service gate and isolated database, one listener per test."""
+    from muad_console_platform.main import app as console_app
+
+    async with serve_bound(console_app) as url:
+        yield url
+
+
+@pytest.fixture
+async def supervisor() -> AsyncIterator[ExecutionSupervisor]:
+    """Direct RunService probes own a supervisor distinct from the app instance."""
+    instance = ExecutionSupervisor()
+    try:
+        yield instance
+    finally:
+        await instance.close()
 
 
 @pytest.fixture(autouse=True)

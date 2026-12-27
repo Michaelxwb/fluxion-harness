@@ -69,7 +69,7 @@ from .reply_store import ReplyStore
 
 logger = get_logger(__name__)
 
-#: 命令不参与批次聚合；与 Gateway 的命令前缀保持一致。前缀不完整时退化为普通文本，不影响业务。
+#: 这些前缀单独成批。Gateway 仍把 /confirm 和带参数的 /new 作为普通文本处理。
 COMMAND_PREFIXES = ("/bind", "/new", "/stop", "/skills", "/memory", "/confirm")
 
 

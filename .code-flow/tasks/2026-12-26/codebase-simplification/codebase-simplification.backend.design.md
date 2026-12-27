@@ -6,9 +6,9 @@
 
 ## 1. 文档控制
 
-MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
+MOD-SIMPLIFY-01 · v0.4 · 2026-12-27 · C 版复核
 
-依据 [PRD v0.2](codebase-simplification.prd.md)。本文负责计量、跨包契约、后端和服务夹具。[前端设计](codebase-simplification.frontend.design.md)负责 Console、WebChat 和浏览器配置。[人工场景](codebase-simplification.scenarios.md)由相应业务维护者执行。各服务维护者核签调用和数据归属，测试维护者核签前后对照，需求负责人复核收益和保留项。
+依据 [PRD v0.3](codebase-simplification.prd.md)。本文负责计量、跨包契约、后端和服务夹具。[前端设计](codebase-simplification.frontend.design.md)负责 Console、WebChat 和浏览器配置。[人工场景](codebase-simplification.scenarios.md)由相应业务维护者执行。各服务维护者核签调用和数据归属，测试维护者核签前后对照，需求负责人复核收益和保留项。
 
 ## 2. 需求分析
 
@@ -18,9 +18,9 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 
 ### 2.2 收益边界
 
-2026-12-26 18:24 上海审计样本含 `03454706` 和当时工作区，2,750 个文件。生产 268,167 行、测试及验收 450,292 行、其余 47,308 行，共 765,767 行。达到 50% 需要净减 382,884 行。即使去掉生产代码中 28 组重复函数体的全部额外副本，直接覆盖也只有 318 行，约为全仓的 0.04%。这里还没扣公共实现、导入和测试成本。
+以 Agent Loop Performance 完整候选 C 的业务代码和最新测试为起点。冻结时工作区基于 `c51b7bd40b79`，含未提交改动。第一需求已独立提交至 `b69a5b2a5b89`，与冻结清单中的代码逐文件一致，见[提交核对](codebase-simplification.C-revision.json)。复核 2,765 个文件，共 779,282 行，其中生产 270,156 行、测试及验收 461,357 行、其余 47,769 行。50% 挑战目标需要可归属净减 389,641 行。按原口径实测 26 组相同函数体、67 个定义，额外跨度合计 307 行。
 
-复核同一提交下的工作区时，文件数相同，生产 268,261 行、测试 450,688 行、其余 47,308 行，共 766,257 行，较审计增加 490 行。28 组、71 个定义和 318 行额外跨度未变。两次快照都只作审计证据，实施前按 §3.7 固定差异与工具版本，重新计算分母。
+以[第一阶段报告](../agent-loop-performance/agent-loop-performance.comparison.md)中的 C 为独立复测起点。先校验在测业务树，再从干净种子重新采集 C，完成后用 D 与 C 双向对照。旧报告只用于发现问题，禁止把 A、B2 至 C 的收益计入本需求。 自动验收和真实硬件、人工渠道结论分列。
 
 | 已做的局部试验 | 观测结果 | 不能推断的部分 |
 |---|---|---|
@@ -47,14 +47,14 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 
 同一规则只有一个所有者。服务独有逻辑就地复用，跨服务纯规则放已有领域包。锁、授权、错误渲染、业务投影与资源回收留在原应用。实施依次为基线冻结、独立修复、共享基础规则、降 IO、指标与客户端、测试基础设施、界面及事务局部复用、清理和整版复验。每批独立验证和回退。
 
-不做产品下线、库表迁移、统一宿主、全局缓存、重写 Agent 循环或修改平台设置默认值。仅将 M08、F05 合并受理校验、F07、F10、F12 及前端已列缺陷纳入独立修复。日历、标题、监控归类与新增跨服务执行代次协议另案处理。新发现的非等价行为先隔离和记录，禁止借抽取隐式改动。
+不做产品下线、库表迁移、统一宿主、全局缓存、重写 Agent 循环或修改平台设置默认值。仅将 M08、F05 合并受理校验、F07、F10、F11 草稿锁内复核、F12、F13 名单的用户租户复核及前端已列缺陷纳入独立修复。日历、标题、监控归类与新增跨服务执行代次协议另案处理。新发现的非等价行为先隔离和记录，禁止借抽取隐式改动。
 
 ### 2.5 验收条件
 
 1. 对每个候选先冻结旧行为和测试，补反例，在同一基线上只应用本批差异。对齐成功、拒绝、异常、取消、未知、部分完成与重入。校验至少包含一次能让错误实现失败的反例。
 2. 一个规则只有一份可达实现。迁完调用、测试、导出、安装依赖再删旧定义，同一变更交付。禁止兼容转发、双写、宽松类型、吞异常、未参数化 SQL、硬编码凭据和紧密循环内的网络调用。新增或重构函数单一职责且不超过 50 行。纯拆行没有收益。
 3. 按 §3.7 逐项验收 NFR-07、NFR-08。Worker 带配额工作区端到端主路径必须降低单位成功 PG 逻辑块，其他受影响路径不升，吞吐、成功率与关键延迟无回退。全期可归属净减必须为正，50% 单独报告。P1 需要额外证明复用收益，任何一项证据不足均不得以减行数抵消。
-4. 人工对照引用 S-01、S-05、S-06、E-03、E-04、B-01、B-04。机器才能可靠测量的时钟、锁、请求头、崩溃窗口和计数见 §3.7。前端交互见配套设计。
+4. 人工对照引用 S-01、S-05、S-06、E-03、E-04、B-01、B-04、B-05。机器才能可靠测量的时钟、锁、请求头、崩溃窗口和计数见 §3.7。前端交互见配套设计。
 
 #### 验证环境
 
@@ -83,26 +83,26 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 | F07 | Runtime、Worker `infrastructure/workspace_store.py`，Core `sandbox/workspace.py` | P0，先防迟到写入与误释放，再去掉 Worker 的重复读取。G06、G09、G11～G17 共用 T6，保留两个存储 |
 | F08 | `tests/agent_runtime` 的 `_serve`、`tests/gateway/fakes.py`、四域 schema 比对 | P0，真实监听和领域预期保留，T4 |
 | F09 | Runtime `run_service.py`、`context_settings.py`、`channel_uploads.py`、`channel_conversations.py` | P1，同次受理同修订多次解析可共享已校验值，保留分组错误和重取，T7 |
-| F10 | Runtime `resolve_message_uploads` → `load_owned_upload` → `commit_inbound_attachments` | P0，先验证提交未知不误删，再测集合读取与首错、清理竞争。新建、续跑均走 T7 |
-| F11 | Worker `scheduler/fire.py` 的 `write_fire` | P1，预检与准入两条路径复查租约，不能丢失反转分支，T8 |
+| F10 | Runtime `resolve_message_uploads` → `commit_inbound_attachments`（C 逐件调用 `load_owned_upload`） | P0，先验证提交未知不误删，再测有序读取与首错、清理竞争。新建、续跑均走 T7 |
+| F11 | Worker `schedule_confirm.py` 的草稿行锁和 `scheduler/fire.py` 的 `write_fire` | P0，修复已加载实例掩盖并发确认、拒绝或易主。P1，预检与准入两条路径复查租约，不能丢失反转分支，T8 |
 | F12 | Console `infrastructure/repositories/execution_export_repository.py` | P0，先修复来源事件静默截断，再对照空集合读取。保留根与子查询差异，不扩展格式，T9 |
-| F13 | Skill 与 MCP 的 `SelectedUserTable.tsx` | P0，修复管理权限和写入反馈。P1，仅共享等价交互，见前端设计 V3 |
+| F13 | Skill 与 MCP 的 `SelectedUserTable.tsx` | P0，修复管理权限、写入反馈和服务端用户租户校验。P1，仅共享等价交互，见前端设计 V3 |
 | F14 | WebChat `backgroundState.ts`、`taskCenterState.ts`、`TaskArtifactList.tsx` | P0，修复错页和重试。P1，复用分页计算与下载呈现，见前端设计 V4 |
-| F15 | Gateway `application/inbound.py` 的 `_dispatch` → `_resolve` | P1，保持绑定分支和 G27 差异，核对入站到回执，T10 |
-| F16 | G01、G02、G05，另有 Agent Core `agent/recovery.py` 与 `agent/termination.py` | P0 实施三组。另核 `registration_failures` 过滤、Runtime `memory_context.py` 与 `memory_tools.py` 的记录投影、Worker `agentic_skills.py` 与 `service.py` 的平台摘要。字段、限长或恢复含义有差异即保留，T1 |
-| F17 | Worker `api/schedules.py`、`schedule_read.py`、`agentic/run.py`、`delivery/service.py`，Connector 企微适配器，Runtime 执行器与模型控制存储 | 八个仅找到定义的候选逐一反查，见 T11 |
+| F15 | Gateway `application/inbound.py` 的 `_dispatch` → `_dispatch_sender` | P1，保持绑定分支和 G27 差异，核对入站到回执，T10 |
+| F16 | G01、G02、G05，另有 Agent Core `agent/recovery.py` 与 `agent/termination.py` | 三组以外，在 termination 共用注册失败、引用和所需件数解析，供恢复与检查点按原语义取用。Runtime 两处复用 `MemoryCandidateRow.as_record`，Worker 两处复用 `worker/executor.py` 的 `platform_summary`。工具诊断另有限长和脱敏，Core 摘要对空值和映射的处理不同，分别保留，T1 |
+| F17 | Worker `api/schedules.py`、`schedule_read.py`、`agentic/run.py`、`delivery/service.py`，Connector 企微适配器，Runtime 执行器与模型控制存储 | 原八项中四项已由第一需求移除，仅回归现有入口。剩余四项核查实际引用与部署，见 T11 |
 | F18 | `pages/PlaceholderPage.tsx` 与样式契约 | 先迁等价断言再判定可删性，见前端设计 V5 |
 | F19 | `tests/agent_core/test_skill_package.py` 与 `tests/sdk/test_skill_package.py` | 只合并输入、预期和类身份均相同的解析用例，T4 |
 
 #### 28 组函数体复核
 
-审计按生产 Python 函数去掉开头文档字符串后的语法树分组，函数体跨度至少 4 行、序列化语法树至少 200 字符，且跨至少两个 `apps/<服务>` 或 `packages/<包>` 目录。按路径前两段判定归属，同服务多文件不单独成组。71 个定义，额外 43 份。该方法忽略签名和作用域。实施时还须核默认参数、闭包、装饰器、全局枚举、调用层、异常、读写及清理。反向从同一协议、表、指标、字段和端点补查不同写法，如整数参数与种子拆分。
+审计按生产 Python 函数去掉开头文档字符串后的语法树分组，函数体跨度至少 4 行、序列化语法树至少 200 字符，且跨至少两个 `apps/<服务>` 或 `packages/<包>` 目录。按路径前两段判定归属，同服务多文件不单独成组。基线清单实测 67 个定义，额外 41 份。以下 G01～G28 保留原审计编号，导出的组按文件顺序重新编号，可用路径与限定名对应。G19 与 G27 仍要核对语义，均已不属于同形组。该方法忽略签名和作用域。实施时还须核默认参数、闭包、装饰器、全局枚举、调用层、异常、读写及清理。反向从同一协议、表、指标、字段和端点补查不同写法，如整数参数与种子拆分。
 
 | 组 | 函数与调用侧 | 去向或保留理由 | 验证 |
 |---|---|---|---|
 | G01 | `preview_head_tail` · Runtime 附件、Worker agentic 产物 | 共享 `agent-core/tools/result_budget.py`，脱敏预览另行维护 | T1 |
 | G02 | `_float_param`、`_int_param` · Runtime `executor.py`、Worker `agentic/run.py` | 两函数放到 Core 现有 `model/provider.py` 的请求参数边界。主请求的 temperature、max_tokens 和 Worker 摘要 max_tokens 同迁，`ModelBudget` 仍只管预算 | T1 |
-| G03 | `resolve_definition` · Runtime `executor.py`、Worker `agentic/tools.py` | 两处闭包均把 `ToolRegistry.get` 的 `ToolNotFoundError` 映射为空。向审核策略直接传注册表的可选查找方法，按原名查已有映射。严格 get、供应商名称映射与审核决策不变 | T1 |
+| G03 | `resolve_definition` · Runtime `executor.py`、Worker `agentic/tools.py` | 两处原闭包均把 `ToolRegistry.get` 的 `ToolNotFoundError` 映射为空。现直接向审核策略传 `ToolRegistry.find`，按原名查已有映射。严格 get、供应商名称映射与审核决策不变 | T1 |
 | G04 | `aclose` · RunService、Worker 服务 | 各自取消和等待本实例后台任务，保留 | T6 |
 | G05 | `_failed_platform_keys` · Runtime `skill_tools.py`、Worker `agentic/workspace.py` | 共享 `platform-sdk/skill_access.py`，提示及处置仍归宿主 | T1 |
 | G06 | Runtime `skill_tools._release_execution_workspace`、Worker `executor._finish_workspace` | 保留各自入口，另查 `agentic_skills._release`。正常和异常释放均带原持有凭据，告警不覆盖主结果 | T6 |
@@ -117,17 +117,45 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 | G15 | `finish_lease` | 用量和释放同事务，分别保护同执行续租及不同执行的扫描乱序 | T6 |
 | G16 | `release` | 只释放仍属于本次获取的租约，迟到或重复释放不得改新行 | T6 |
 | G17 | `record_usage` | 收口到带本次凭据的结算，移除无持权校验的写入旁路。清理仍归 Worker | T6 |
-| G18 | `_bound_suffix` · 两端 `metrics.py` | 与固定边界一起预计算不可变后缀，放入 `api-kit/metrics.py` | T2 |
-| G19 | `record_latency` | 与 G18 一次迁移，指标目录和标签留在服务 | T2 |
+| G18 | `_bound_suffix` · api-kit 和 Worker | 沿用 api-kit 现有边界，在该包预计算后缀并复用 `record_duration` | T2 |
+| G19 | `record_latency` · Runtime、Worker | 两端校验已不同。沿用 Runtime 对负值和非有限值的拒计及诊断，Worker 保留原转换和下限处理。计数和分桶共用 | T2 |
 | G20 | `get_session` · Worker、Console | 保留服务自己的引擎、会话工厂和事件循环 | T6 |
 | G21 | `dispose_engine` | 由创建方关闭和清缓存，保留 | T6 |
 | G22 | `__init__` · Worker、Gateway 设置客户端 | 与 G10 同迁，显式调用身份，区分借入池和自建池 | T3 |
 | G23 | `__init__` · 任务容量、Gateway Worker 客户端及产物解析器 | 端点、超时、协议各异，保留独立实现 | T3 |
 | G24 | `_error_code` 等 · Console 五处及 SDK egress | 仅共享已解码载荷的顶层提取，保留 SDK 解码异常 | T3 |
 | G25 | `_drain` · Connector probe 与 Gateway 三个渠道 | 保留协议所需空异步迭代器，复用无可见收益 | T10 |
-| G26 | `_text` · Connector 出站、Gateway 入站、im-core | 候选迁入 `im-core`，None 映射空串、bytes 按 UTF-8 严格解码、其他值转字符串。核对异常及 Gateway 独立安装 | T10 |
+| G26 | `_text` · Connector 出站、Gateway 入站、im-core | 由 `im-core` 的 `streams.stream_text` 统一解码，None 映射空串、bytes 按 UTF-8 严格解码、其他值转字符串。核对异常及 Gateway 独立安装 | T10 |
 | G27 | `_is_command` · Connector 与 Gateway | 保留不同命令集合和调度含义，见 B-01 | T10 |
-| G28 | `fixed` · Gateway 进度与 API 固定文案 | 只评估已加载模板查找与格式化，语言、缓存、缺项失败和进度模板各自保留 | T10 |
+| G28 | `fixed` · Gateway 进度与 API 固定文案 | 由 api-kit 的 `FixedActivityMessages` 统一已加载模板查找与格式化，语言、缓存、缺项失败和进度模板各自保留 | T10 |
+
+**C 版核对**
+
+[跨需求路径核对](codebase-simplification.C-overlap.csv)将第一需求提交实际改动且仍在 C 计量范围的文件，与精简任务声明的路径取交集。复核时命中 200 个文件，其中生产 51、测试 147、其余 2。包含测试通配范围。用于检查遗漏，实际修改与净减按最终逐文件差异计算。
+
+[实际交集与初查对照](codebase-simplification.CD-overlap.csv)以第一需求的独立提交与本期 D 逐文件相交。双方实际都改了 118 个文件，其中 106 个在初查清单内，另有 8 个生产文件和 4 个测试文件随实施补入。初查的另 94 个文件未在本期改动。下表单列补入部分，原清单保留当时口径。
+
+| 本期 TASK | 清单外的实际交集 | 本次变更与复核 |
+|---|---|---|
+| 010、011 | Worker 的 result_repair、agentic/model | 修复流程改从 Core 引用同一预览函数，模型工厂显式规定调用参数。保留回传与准入 |
+| 019 | Gateway metrics、容量驱动 worker_load | 设置拉取指标的名字从 api-kit 引用。负载驱动用共用 GET 客户端，保留 Worker 调用身份 |
+| 031 | Worker 的 api/tasks、schedule_confirm、schedule_lifecycle | 复用命令预检和同键核实，确认时持锁刷新草稿状态，恢复仍须复查版本与准入 |
+| 032 | test_connector_primitives、test_redis_degradation、test_inbound_publisher | 拆分回执与失败断言，新增严格解码用例。保留未知结果不重发、断连与重试验证 |
+| 033、034 | Core 的 agent/failure、Runtime 的 execution_checkpoint | 复用失败证据、注册失败及产物引用解析。保留恢复时的重放校验与执行权检查 |
+
+| 上一需求 TASK | C 版已具备的行为 | 本需求 TASK 与改动边界 |
+|---|---|---|
+| 001–005、030、048 | 区分监控库、业务窗、实际到达与排空 | 001、002、036 复用采集，重新冻结 C。增补真实工作区全链路、连接到期和外部协议对照 |
+| 006–010、019–029 | 工具身份、整组提交、回执核实、取消及恢复 | 006、010–012、033、034 收敛预览、模型参数、失败识别及查找。外置失败整轮内联，保留执行权与重放校验 |
+| 011–018、028 | 领取与停机、回传、跳过已锁计划、锁后授租 | 003、013 保护工作区租约后减少重读。031 单独验证 Fire 的锁后复查，不合并两类持有权 |
+| 026、038 | 受理写入上限、上传登记前确认落盘 | 004、014 保护新建及续跑的提交未知，再批量核属。007、019、030 核同一次受理的设置修订和调用身份 |
+| 031–037、039、045–047 | 有序交付、未知结果、可见后标读、分池预算、渠道生命周期 | 007、018–020、032、036 保持现有绑定、游标和投递键，分开验证控制池和外部 BFF。见 B-05 |
+| 040–044 | 任务中心可信分页、徽标、产物版本、会话选择与历史权限 | 009、027、028 只处理错页、重试及下载反馈。保留首次加载请求数与核属边界，见 V4、B-02 |
+
+- T3、T10 使用 [BFF 指南](../../../../docs/operations/bff-agent-integration.md)核对两个构建。公开 handler、路由、断言、业务码、消息幂等与水位保持不变。已授权入口列表可早于快照就绪，测试等会话列表实际可读。普通文本增量与独立完成消息单独验证。
+- 控制池与服务端同时到期的本机 TCP 实验出现读取失败。T3 在现有内部控制连接预算处提前回收，先复测短间隔、边界与超期，保留配额、代理、读超时、错误映射和单次业务提交。模型、MCP 与外部出站维持各自契约。跟踪实际连接数，新增连接成本纳入全链路。
+- T8 围绕现有 Fire 预检及锁后重查、有效租约和唤醒执行。复核每日配额聚合在冷热统计、同用户或不同用户时的扫描成本，禁止用锁外结果替代受理裁决。
+- 每批核对本批改动及 C 版触及的超长函数，按所有者拆分，保留锁范围、日志、指标、取消及清理。测试中也按职责组织公共前置和断言。
 
 ### 3.2 方案选型
 
@@ -183,13 +211,13 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 
 新建与 `_persist_human_resume` 都会在提交异常时清理 `staged_written`。当前提交成功但确认丢失时清单仍在，第二次取消还可能中断对提交的等待。沿用 `run_service.py` 和 `attachments/inbound.py`，按以下时序划分唯一清理责任。
 
-1. **查重与读取。** 沿用受理键（未显式指定时为消息 ID）、原端点、指纹和现有加锁点。新建由现有查重及唯一约束裁决，续跑保留 `lock_identity` 后复查。受理入口已命中重放或无暂存件时不查上传，续跑锁内才发现胜者则停止发布。保留空消息、重复、数量门禁的先后，在原核属点取一次 PG 时间，按租户、未软删和 ID 集合参数化批读。按请求原序查映射，逐件判缺失、用户及入口、过期。不能将用户或入口下推成过滤条件，指纹排序不改变发布顺序。
+1. **查重与读取。** 沿用受理键（未显式指定时为消息 ID）、原端点、指纹和现有加锁点。新建由现有查重及唯一约束裁决，续跑保留 `lock_identity` 后复查。受理入口已命中重放或无暂存件时不查上传，续跑锁内才发现胜者则停止发布。保留空消息、重复、数量门禁的先后，在原核属点传入有序 ID 数组及主体参数。递归查询以首行的 PG 语句时间为共同检查时刻，每步只按租户、未软删和指定 ID 读取一件。前一件的用户、入口、有效期全部通过才查下一件。违规件本身必须留在结果中，应用按原序先判越权再判过期，结果变短且此前均合法才报缺失。指纹排序不改变发布顺序。
 2. **提交前。** `os.link` 成功立即登记本批键，逐件 flush。批内失败由发布函数删除本批新链，批成功后外层只接管本次暂存发布所得的 `PersistedAttachment`。直投引用、历史件、冲突目标和暂存源均不在可删集合。提交前明确失败按原事务回滚，唯一键落败查原胜者，禁止删除胜者文件。
 3. **发起提交。** 无暂存发布物沿用原提交。有发布物时先复制本次提交身份、主体、Run、会话、首序号和本批产物 ID 与存储键，再将清理责任一次性交给受保护的提交任务。外层即使多次取消也只 shield 同一任务直至结束，取回结果后传播原取消，不能并发复用或提前关闭该 session。正常提交沿用原唤醒和执行入口，零新增查询。
 4. **确认丢失。** 仅在提交异常且去向不明时，结束原会话的失败事务，用新短会话按 `RunSubmissionService.find_replay_in` 核租户、端点、键、指纹，再核提交 ID、主体、Run、会话与首序号。沿用 `attachments/commit_verification.py` 的独立核实方式，不能直接以仅查 ID 的 `absent` 证明回滚。一次集合查询核对本批全部 ID 与键、归属、非删除及 `task_id IS NULL`。同一 Run 的历史附件不能代替本批。空查、部分命中、身份冲突、核实失败都不能证明回滚。保留文件并脱敏告警，沿用非终局的 `COMMON_INTERNAL_ERROR`，禁止误记为持久拒绝、补发或重启执行。仅有明确未提交证据时才清本批。
 5. **核实已提交。** 用新会话中核实的值构造原回执，保留 `resumed`、执行状态、`first_seq` 和提交后的唤醒。普通事件从原起点跟随，澄清回复只读本次 `_submission_events` 且保持等待。不能无条件用固定 `resumed=False` 的 `_replay_start`。不重启已受理执行，尚未启动的 CREATED 交现有恢复流程。T7 验证丢确认后无人重试也能推进，原键重放不重复消息、计数或启动。
 
-**清理竞争**　分别注入 `channel_retention.cleanup_staging_uploads` 与 `channel_uploads.cleanup_expired_staging`。软删先可见为 `COMMON_NOT_FOUND`，读后核验源已失为 `UPLOAD_EXPIRED`，校验不符或目标冲突为 `COMMON_CONFLICT`，校验后硬链接其他 I/O 故障为 `COMMON_INTERNAL_ERROR`。混合越权、过期、缺失时对照原首错和引用，保留活跃引用与宽限保护。批读单独测，暂不合并取时和逐项 flush。
+**清理竞争**　分别注入 `channel_retention.cleanup_staging_uploads` 与 `channel_uploads.cleanup_expired_staging`。软删先可见为 `COMMON_NOT_FOUND`，读后核验源已失为 `UPLOAD_EXPIRED`，校验不符或目标冲突为 `COMMON_CONFLICT`，校验后硬链接其他 I/O 故障为 `COMMON_INTERNAL_ERROR`。混合越权、过期、缺失时对照原首错和引用，保留活跃引用与宽限保护。对照直接集合、先取首件、按序停止和独立取时后，选择由同一语句传递检查时刻。20 件首项缺失时，直接集合读取访问 59 块，按序停止与 C 均为 2 块。逐件 flush 仍单独执行。
 
 **F12 导出完整性和空查询**
 
@@ -203,11 +231,12 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 
 | 入口 | 可复用的最小部分 | 跨等待或跨事务必须证实的事实 |
 |---|---|---|
-| F06 | 同一 Console 仓储内复用 `SkillImportIdempotency` 存取。显式传当前 session、tenant、endpoint、key 和既有指纹，仓储不提交 | 保持原锁键派生与 `pg_advisory_xact_lock`，锁后过滤软删，部分唯一索引兜底。业务写、回执、审计同事务。凭据和配额回执只存 ID，重放回读当前资源，核对后续修改与软删。禁止承诺还原第一次的资源快照。各端点投影独立 |
+| F06 | 同一 Console 仓储的 `ModelCreateReceipt` 持有当前租户、端点、键和既有指纹。加锁查重、写 ID 时传入调用方的同一 session，仓储不提交 | 保持原锁键派生与 `pg_advisory_xact_lock`，锁后过滤软删，部分唯一索引兜底。业务写、回执、审计同事务。凭据和配额回执只存 ID，重放回读当前资源，核对后续修改与软删。禁止承诺还原第一次的资源快照。各端点投影独立 |
 | F09 | 同一次受理、同一修订复用 `parse_platform_settings` 完整结果，分别生成执行默认、学习、语言和上传投影 | 修订倒退退出事务重取，恢复使用冻结值。`ExecutionDefaults.learning` 缺完整字段，不能反向组装 `frozen_learning_payload`。核对非默认学习开关、检索数、字段全集、错误优先级与快照哈希。仅计 CPU 收益 |
-| F11 | `write_fire` 只合并两个确需权威查询分支中的 `_authoritative_skip` 与租约判断 | 锁外预检后锁内核版本、下次时间、token、数据库时钟及取消。预拒后转允许仍返回 `PRECHECK_RACED_ALLOW` 并按原条件认领。无 FIRE 或准入失败保留锁后取时。保持 operation → Schedule → Fire → 任务树 → 事件和发件锁序、唯一触发及同事务进度 |
-| F13 | Skill `list_with_users` 与 MCP `list_grants` 各自按名单 DTO 选取用户字段，已有权限和租户边界不变 | 对照全部用户、只读、末页、宽元数据和写后刷新。禁止隐式补查。确认授权变更不影响产物页时才省去无关刷新，核对下游逻辑块与请求数，见 V3 |
-| F15 | 无载荷和回复设置在前，`/bind` 单独处理。之后只抽 `_resolve` 和共用判定 | Connector 先按 route 登记和物化媒体，Gateway 确认授权后业务侧才可取件。未绑定或撤权没有新 Run 和业务引用，验证暂存清理与拒绝回执。保留单条回复会话、上下文复原、占位和解析失败重试，互斥分支不计请求节省 |
+| F11 | 确认预检后，`_locked_draft` 在原行锁查询上用 `populate_existing` 覆盖会话缓存中的旧草稿 | 按数据库中的归属、状态、有效期重新判断。同键沿原回执重放，不同键并发仅一个可新建计划、版本和回执并触发一次唤醒。已拒绝返回 409，易主返回 404。回执写入失败须整笔回滚 |
+| F11 | 保留 `write_fire` 两条权威查询原分支。九组对照中合并判定未减少 SQL，函数仍超长。Worker 共用命令预检和动作指纹，远端取消无端口或无目标时省去回执取时 | 锁外预检后锁内核版本、下次时间、token、数据库时钟及取消。预拒后转允许仍返回 `PRECHECK_RACED_ALLOW` 并按原条件认领。无 FIRE 或准入失败保留锁后取时。保持 operation → Schedule → Fire → 任务树 → 事件和发件锁序、唯一触发及同事务进度 |
+| F13 | Skill `list_with_users` 与 MCP `list_grants` 先修复本租户授权关联到其他租户用户时可读取其信息的问题。授权与用户都按受信租户、软删条件过滤，行与总数同条件，分页前过滤。再对照名单 DTO 选取字段 | 隔离库构造错配和软删关系，对照全部用户、只读、末页、宽元数据和写后刷新。修复不改历史数据、单关系写入或资源页按授权记录计数的含义。禁止隐式补查。确认授权变更不影响产物页时才省去无关刷新，核对下游逻辑块与请求数，见 V3 |
+| F15 | 无载荷和回复设置在前，`/bind` 单独处理。之后由 `_dispatch_sender` 解析身份并分派新会话、停止、技能和普通消息。停止命令核实时失权仍回执，普通消息仅保留占位 | Connector 先按 route 登记和物化媒体，Gateway 确认授权后业务侧才可取件。未绑定或撤权没有新 Run 和业务引用，验证暂存清理与拒绝回执。保留单条回复会话、上下文复原、占位和解析失败重试，互斥分支不计请求节省 |
 
 ### 3.5 数据设计
 
@@ -222,14 +251,14 @@ MOD-SIMPLIFY-01 · v0.3 · 2026-12-26 · 待复核
 | `preview_head_tail(text, *, head_bytes, tail_bytes) -> str` | UTF-8 字节切片，恰好容纳则原文返回，零尾长为空。省略量按实际解码保留的两段重新编码后扣减 | 负长度抛原 ValueError。固定换行和省略标记，保留重叠、中文、表情边界。`outcome.bounded_preview` 的脱敏规则不进入此函数 |
 | `float_param`、`int_param` | 读取 `Mapping[str, object]` 的指定键。前者接受整数或浮点转浮点，后者仅收整数 | 两者拒绝布尔、缺键与数值字符串，返回 `None`，不做额外取整、钳制或默认值替换 |
 | `failed_platform_keys(report) -> tuple[str, ...]` | 输入为可空的 `Mapping[str, object]`。`PlatformSessionReport.payload` 的 platforms 列表中，仅对映射项且 `available is False` 取非空字符串 key，首次出现顺序去重 | 空或坏结构沿用空结果或跳过该项。零、缺失与未知不得当作明确失败。保留分平台声明范围、错误分类及脱敏 |
-| `record_latency(name, seconds, labels)` | 模块初始化时按固定边界预计算不可变 `(上界, 指标后缀)` 序列，沿用 `inc_counter`。秒数转浮点并按原逻辑截到非负。所有上界大于等于样本的桶各增一次，再加总和与次数 | 保留微秒、毫秒、秒后缀与标签副本。服务注册、零流量目录、每进程 Registry 不变。测试独立写出预期桶名，禁止通过调用被测函数计算全部期望 |
+| `record_duration(name, value, labels)` | 复用已有累计桶、总和与次数。仅预计算固定边界的不可变后缀，沿用 inc_counter | 负值、非有限值及标签分别按宿主既有规则处理，微秒、毫秒、秒命名及零样本渲染逐项核验 |
 | `split_cluster_seeds(raw) -> list[str]` | 可空字符串按逗号切分、逐项去空白、滤空、保序，暂不去重 | `parse_cluster_seeds(url, seeds)` 继续负责地址校验、主节点优先和去重。不动单机与集群连接模式 |
 
 **调用点与测试迁移**
 
 - G01 直接导入 `tools/result_budget.py`。Runtime 的 `attachments/tool_results.py`、`executor.py`、`skill_tools.py`、`async_tools/local_skill_wait.py`，Worker 的 `agentic/artifacts.py` 与 `worker/service.py` 一起替换。移除旧定义与转出，预览测试从公共包导入，宿主测试对照实时、恢复、内联和外置消息。
-- G18、G19 的服务内调用和外部消费处直接导入共享指标函数。Worker 观测测试用固定预期校验后缀（如 `500us`、`1ms`、`1s`）及独立桶清单。Runtime 的 `db_timing`、`main` 在实际使用处注入计量失败，确认不阻塞业务。保留各自注册表的零样本与多进程合并验证。
-- Redis 共用拆分覆盖五个服务的 `main.py`（Runtime 三处）、Runtime `notification_publisher.py`、`event_tail_hub.py`、`model_capacity_service.py`，Console `api/deps.py`、`model_control_drain_reader.py` 和平台 SDK 的 `configured_egress.py`、`skill_access.py`。两端模型控制缓存键仍用原始 seeds 文本，创建客户端时才切分。同步调整 Console 的连接夹具，保留独立样例。渠道清单、路由字段不参与替换。
+- G18、G19 只删除 Worker 中与 api-kit 相同的计数副本。两端各自验证时长，独立固定桶清单。保留 Runtime 的 db_timing 和 main 注入异常测试、独立注册表、零样本与多进程聚合。
+- Redis 共用拆分覆盖五个服务的 `main.py`（Runtime 三处）、Runtime `notification_publisher.py`、`event_tail_hub.py`、`model_capacity_service.py`，Console `api/deps.py`、`model_control_drain_reader.py` 和平台 SDK 的 `configured_egress.py`、`skill_access.py`。两端模型控制缓存键仍用原始 seeds 文本和当前事件循环，创建客户端时才切分。单机限流池归创建它的 Redis 客户端管理，退出时回收当前循环自建的连接，借入连接和会话恢复原有归属。装配失败按逆序回收，见[连接对照](codebase-simplification.017-redis.json)。同步调整 Console 的连接夹具，保留独立样例。渠道清单、路由字段不参与替换。
 
 **G01 与 M08 的职责分离**　两端预览在含中文、表情、空串与负预算的 1,620 组离线输入中，结果和异常一致，可以直接共用。Worker `TaskArtifactRoundWriter` 逐项外置，模拟三件中第一件成功、第二件失败时发出两次请求，整轮回退内联，出现一次告警，未见失败指标增量，模拟上游错误值进入日志。该探针不能证明真实远端是否残留文件。
 
@@ -240,7 +269,9 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 #### 设置客户端与响应
 
 1. 三份 `application/ports.py` 的读侧 `PlatformSettingsSnapshot` 统一到 `muad_contracts.platform_settings`，保留冻结、slots、独立空映射默认值和 `revision`。`PlatformSettingsClient.fetch_snapshot(*, tenant_id, trace_id="")` 保持异步。三份 `NullPlatformSettingsClient` 随读取协议统一，限现有显式无设置源的场合，返回修订 0 和空文档，禁止 HTTP 失败时切换到空对象。
-2. `muad_api` 中一份 `ConsolePlatformSettingsClient` 要求显式传 `caller`。Runtime `main.py` 和 `api/deps.py` 用 `runtime`，Worker、Gateway、Connector 各自 `main.py` 分别用 `worker`、`gateway`、`connector`。Connector `main.py` 与 `platform_settings.py` 删除从 Gateway 借入的客户端和协议。Worker `scheduler/service.py` 从同一客户端模块取设置超时，保持控制池读取超时、设置超时与写锁余量的原关系。同步迁移路径常量、直接构造、类型、夹具、模拟替换目标和包导出。当前测试中有 8 个文件共 31 处直接构造，另查协议消费者、空对象及快照构造。用独立字面样本核请求路径与响应，避免旧新共用错误常量。
+2. `muad_api` 中一份 `ConsolePlatformSettingsClient` 要求显式传 `caller`。Runtime `main.py` 和 `api/deps.py` 用 `runtime`，Worker、Gateway、Connector 各自 `main.py` 分别用 `worker`、`gateway`、`connector`。Connector `main.py` 与 `platform_settings.py` 删除从 Gateway 借入的客户端和协议。Worker `scheduler/service.py` 从同一客户端模块取设置超时，保持控制池读取超时、设置超时与写锁余量的原关系。同步迁移路径常量、直接构造、类型、夹具、模拟替换目标和包导出。TASK-019 实施前复扫测试与负载驱动，共 9 个文件 33 处直接构造，另有 1 个探针子类。计入 TASK-007 的 Runtime 反例和 Worker 负载驱动，同步核对本地导入、协议消费者、空对象及快照构造。用独立字面样本核请求路径与响应，避免旧新共用错误常量。
+
+   [地址边界](codebase-simplification.019-boundary.json)中，非法端口和控制字符在 Runtime 自建池的构造阶段即报错，其他身份和借入池在发起请求时报错。保留该差异，防止缓存无效客户端。独立安装时补上 Runtime 的上传解析、Gateway 的 IM Core 和 Console 的外部断言直接依赖。见[调用清单](codebase-simplification.019-map.json)、[隔离安装](codebase-simplification.019-install.json)与[启停记录](codebase-simplification.019-lifecycle.json)。
 3. 以原 `base_url.rstrip("/")` 和固定路径构成绝对 URL，GET `/internal/v1/platform-settings`。始终传 `X-Tenant-Id`、`X-Caller-Service`，有值才传 `X-Internal-Service`、`X-Trace-Id`。请求头按次构造。借入客户端沿用超时、传输和关闭责任。自建池使用原超时与 transport，由创建方关闭。Runtime 还设置了池的 base_url，对照带路径前缀、尾斜线和无 base_url 的共享池，不能只测根路径。
 4. 独立 GET 的 HTTPError 转原内部错误并保留异常链。状态至少 400 时走内层优先策略。其他状态仍按 `data.settings`、`data.revision` 校验，拒绝缺项、数组、布尔修订和浮点修订。GET 每次失败由调用侧计一次，成功不记失败。完整设置解析、Connector 每租户缓存和过期失败使用上次值或默认值并告警、Gateway 语言兜底、Worker 投递预算留在各自调用侧。
 5. **观测差异已有证据。** Console `api/internal_platform_settings.py` 的 `CALLERS` 仅列 runtime、worker、gateway。Connector 发 `connector`，服务端 `_caller` 当前归到 `runtime`，客户端失败仍标 `connector`。Connector `metrics.py` 的预注册目录也未列此项。分别保存无流量、成功、认证拒绝、服务端异常、网络失败时两侧的实际样本。需要纠正归类时单独交付。
@@ -260,7 +291,8 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 - Runtime `test_capacity_webchat_*` 的 `_serve` 分两组复用。admission 的 create、policy、release 均先取空闲端口，再由 uvicorn 监听并按单调期限等就绪。reply_generations、provider_pool、background_pool 则传入已监听的 socket，按原次数等就绪并关闭该 socket。两组均保持 `lifespan="off"`、真实 HTTP、各自超时和诊断，分别用同域异步上下文管理器收尾。启动失败、用例抛错及等待退出超时均核无残留。租户造数、设置脚本和引擎重置仍归原夹具。
 - Gateway 的 bind_command、commands_integration、message_routing_integration 共享 `console_server` 夹具，继续逐例创建 `fakes.ConsoleProcess`，使用各自临时目录，在 finally 停止。`test_stop_integration.py` 有独立环境处理，`StubConsole` 属于另一种监听和处理器，保留差异。
 - Runtime、Worker、Console channel 与 platform 的四份 schema parity 用例中，`_column_diffs`、`_primary_key_diffs`、`_foreign_key_diffs` 分别有相同语法树。只共享这三项纯比较，保持差异顺序和完整诊断。反射、表集合、索引、默认值和额外的同 schema 外键断言各归原域。分别注入缺列、可空性、主键顺序及外键目标差异，原用例和新用例必须同时报出对应差异。
-- SkillPackage 七对候选逐对核对 fixture、异常、资源集合、调用契约与导出身份。SDK 持有公共解析断言，Agent Core 保留 `test_agent_core_reexports_skill_sdk_names`、独有集成和未覆盖用例。不同部署常量、租户、角色、状态的测试全部保留。
+- 容量报告与负载驱动的真实 PG 种子、Token 交换由 `tests/capacity/webchat_seed.py` 统一。各场景仍独立指定凭据并发额度、记忆策略、入口、虚拟用户规模和探针行为。一个事务建种子，入口快照加载前提交，实际 HTTP 回填探针，交换后核用户与会话。复用原验收模块的凭据回填和行为设定，回填失败也要拆栈。纯逻辑报告输入与真实证据分开构造。[改前与改后核对](codebase-simplification.036-fixtures.json)。
+- SkillPackage 原设计列出七对，按最新代码逐项核对 fixture、异常、资源集合、调用契约与导出身份后，实际等价八对，覆盖九项输入。另有三对近似用例保留，见[节点映射](codebase-simplification.022-mapping.json)。SDK 持有公共解析断言，Agent Core 保留 `test_agent_core_reexports_skill_sdk_names`、独有集成和未覆盖用例。不同部署常量、租户、角色、状态的测试全部保留。
 
 ### 3.7 质量实现方案
 
@@ -284,7 +316,7 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 | M12 结算用量及释放 | 扫描时可能已续租、过期、另有执行完成或清理 | 核对租约代次与工作区变化，冲突不提交旧用量。记录拒绝原因和最终值 | 只释放仍持有的租约。扫描或释放失败不覆盖主结果，过期不再阻止工作区 TTL 清理 | T6 |
 | M13 校验并发布暂存附件 | 前一份可能已发布，后续项过期或发布失败 | 按输入顺序返回首错，已受理重放走原提交身份 | 明确未发起提交或已回滚才清理本次发布物，保留仍有效的暂存源和已提交文件 | T7 |
 | M14 提交 Run、快照、消息与事件 | 提交可与断连、重复取消或回执丢失交错 | 仅异常用独立会话核对提交和本批产物。原键重放核序号、引用、内容与执行次数 | 已提交或未知均保留文件，未知告警且不重做。确认回滚才清本次发布物，取消仍传播 | T7、S-01 |
-| M15 认领计划并锁后复核 | 旧令牌、取消、撤权、版本漂移或预检反转 | 由当前有效持有者按数据库时间重判，保留原因 | 丢失执行权停止写，认领和释放沿用原条件 | T8 |
+| M15 确认草稿、认领计划并锁后复核 | 预检期间已确认、拒绝或易主，旧令牌、取消、撤权、版本漂移或预检反转 | 锁内刷新草稿。由当前有效持有者按数据库时间重判，保留原因 | 不重复建计划或唤醒。丢失执行权停止写，认领和释放沿用原条件 | T8、S-06 |
 | M16 写 Fire、Execution、事件和进度 | 可能提交中断或相同触发竞争 | 先查唯一触发和当前进度，核失败分支无错误执行 | 原子提交或全部回滚，提交后提示丢失由持久状态恢复 | T8、S-06 |
 | M17 读取并裁剪导出 | 可选段失败、计数未知或来源事件越界 | 父段读取失败不得短路为空。只读可重试，重试为新快照，保留不完整标记与遗漏下界 | 退出只读事务，释放读资源，同份最终报告产生各输出 | T9 |
 | M18 Connector 聚合与发布 | 授权前可能已物化部分媒体、下载失败或租约移交 | 同 route 核批次、租约和成员去重，保留失败证据 | 失败整批不执行，原持有者失效，按原归属释放临时资源 | T10、S-05、B-01 |
@@ -303,13 +335,13 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 | T2 | `tests/agent_worker/test_scheduled_v2_observability_metrics.py tests/agent_runtime/test_runtime_metrics.py tests/agent_runtime/test_runtime_capacity_metrics.py tests/agent_runtime/test_runtime_diagnostics.py tests/common/test_redis_client.py tests/architecture/test_redis_client_construction.py` | 每个桶的前、等、后和超界，独立比对累计桶名、标签和多进程渲染，复测单位 CPU。空白、重复、坏地址及主节点顺序，验证模型控制客户端缓存命中及关闭责任 |
 | T3 | `tests/agent_runtime/test_platform_settings_source.py tests/agent_runtime/test_console_client.py tests/platform_sdk/test_skill_bridge.py tests/console_tasks/test_worker_client.py tests/gateway/test_runtime_client.py tests/agent_worker/test_task_defaults_from_settings.py tests/gateway/test_progress_settings.py tests/im_connector/test_platform_settings_client.py tests/console_internal/test_platform_settings_internal.py` | 四身份 × 两种池，加封套冲突、无 token、取消、超时、缓存、错误计数和真实 HTTP。补合并 POST 单请求、非法修订和设置、Gateway 流式及 Console 各顶层策略。另补 SDK egress 直接边界用例，覆盖 503 坏 JSON，不能只依赖 Skill 桥接测试。E-04 |
 | T4 | `tests/agent_runtime/test_capacity_webchat_admission_create.py tests/agent_runtime/test_capacity_webchat_admission_policy.py tests/agent_runtime/test_capacity_webchat_admission_release.py tests/agent_runtime/test_capacity_webchat_reply_generations.py tests/agent_runtime/test_capacity_webchat_provider_pool.py tests/agent_runtime/test_capacity_webchat_background_pool.py tests/gateway/test_bind_command.py tests/gateway/test_commands_integration.py tests/gateway/test_message_routing_integration.py tests/gateway/test_capacity_webchat_upload_gateway.py tests/agent_runtime/test_runtime_schema_parity.py tests/agent_worker/test_task_schema_parity.py tests/console_channel/test_channel_schema_parity.py tests/console_platform/test_schema_parity.py tests/agent_core/test_skill_package.py tests/sdk/test_skill_package.py` | 扩至所有迁移夹具的消费文件，核对逐例映射、错误诊断及异常清理 |
-| T5 | `tests/console_platform/test_capacity_webchat_credential_service.py tests/console_platform/test_capacity_webchat_quota_groups.py tests/console_auth/test_rbac.py` | 并发同键、冲突、资源修改和软删后重放、跨端点、租户和回滚。另补默认租户无账号而其他租户有账号 |
+| T5 | `tests/console_platform/test_capacity_webchat_credential_api.py tests/console_platform/test_capacity_webchat_credential_service.py tests/console_platform/test_capacity_webchat_quota_groups.py tests/console_auth/test_rbac.py` | 并发同键、冲突、资源修改和软删后重放、跨端点、租户和回滚。另补默认租户无账号而其他租户有账号 |
 | T6 | `tests/agent_runtime/test_workspace_lifecycle_transactions.py tests/agent_runtime/test_workspace_maintenance.py tests/agent_runtime/test_workspace_shell_tool.py tests/agent_runtime/test_draft_shell_occupancy.py tests/agent_core/test_shared_workspace_data.py tests/agent_worker/test_worker_maintenance.py tests/agent_worker/test_task_executor.py tests/agent_worker/test_worker_lifecycle.py tests/acceptance/user_skill_sandbox/test_workspace_store.py tests/acceptance/user_skill_sandbox/test_e_06.py tests/acceptance/user_skill_sandbox/test_workspace_cleanup.py tests/acceptance/user_skill_sandbox/test_workspace_cleanup_dialogue.py` | 分别实例化两端真实存储，同一 PG 矩阵。配额正常、豁免、拒绝回滚，锁等待超过租期、同 ID 续租、旧持有者迟到释放、双执行逆序结算、用量未变、取消、撤权和清理竞争。同步迁移 workspace_probe 和同域假存储，核最终行、文件、SQL 和 IO |
 | T7 | `tests/agent_runtime/test_run_idempotency.py tests/agent_runtime/test_capacity_webchat_upload_staging.py tests/agent_runtime/test_capacity_webchat_upload_runtime_api.py tests/agent_runtime/test_execution_defaults_settings.py tests/agent_runtime/test_inbound_attachments.py tests/agent_runtime/test_capacity_webchat_retention.py` | 版本重取、空值、混合错误排序、首件及末件失败、读后清理、重复取消、提交成功后丢确认、核实失败、不同提交共用 Run、澄清与同键重放。新建和续跑均断言引用可读、消息不重复、快照完整。S-01 |
 | T8 | `tests/agent_worker/test_scheduled_v2_fire.py tests/agent_worker/test_schedule_lease_fencing.py tests/agent_worker/test_scheduler_misfire.py tests/agent_worker/test_scheduled_v2_drafts.py tests/agent_worker/test_scheduled_v2_confirm.py` | 预检不执行、确认时重检、双调度者、旧令牌、预检反转、夏令时、准入失败、提交回滚和唯一触发。S-06 |
 | T9 | `tests/console_platform/test_execution_export_repository.py tests/console_platform/test_execution_export_render.py tests/console_platform/test_execution_export_api.py` | 有无来源 Run、恰好达限、多一项、来源与主线同时截断、计数失败、跨租户、空子项和空操作、父段失败。断言所有格式和头部一致，实测保存点与 SQL |
 | T10 | `tests/im_connector/test_runtime_inbound.py tests/gateway/test_inbound.py tests/gateway/test_scheduled_v2_wecom_flow.py tests/im_connector/test_delivery_replay.py tests/agent_worker/test_scheduled_v2_delivery.py tests/agent_runtime/test_message_delivery_recovery.py` | 两端命令表、重入、物化后撤权、零业务引用和暂存回收、聚合失败、部分发送、未知及迟到确认。S-05、E-03、E-04、B-01、B-04 |
-| T11 | `tests/architecture/test_import_direction.py tests/architecture/test_im_gateway_boundaries.py tests/architecture/test_channel_neutrality.py` | 配合各候选原业务测试、逐服务安装、导入、启动、停止和反向回退 |
+| T11 | `tests/architecture/test_import_direction.py tests/architecture/test_im_gateway_boundaries.py tests/architecture/test_channel_neutrality.py` | 配合各候选原业务测试、逐服务安装、导入、启动、停止和反向回退。SQL 监听复用 `tests/sql_capture.py` 的 `capture_sql`，在异常时同样卸载，条数与片段仍由各用例核对 |
 
 #### 数据库 IO 与性能验收（NFR-07、NFR-08）
 
@@ -318,14 +350,14 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 | 对照与主张 | 必测输入 | 验收依据 |
 |---|---|---|
 | T6 Worker 带配额的工作区执行，指定降 IO 主路径 | 固定同一 Skill 和工作量，按已入队的唯一 Task 从领取到终态及收尾对账。主样本使用已有工作区、正常配额和固定目录规模。首次创建、存储接口的配额豁免、用量变化和多执行竞争单独对照 | `worker/assembly.py` 在生产装配配额策略。普通获取目标共 3 条 SQL，豁免共 2 条，详见下文。包含所有工作区锁、维护、审计、事件与下游成本后，正常带配额主路径的单位成功 PG 逻辑块必须可重复下降。其他组不得回退 |
-| T7 Runtime 新建、恢复 | 无附件、单件、多件、配置上限、首件与末件失败，清理竞争单列 | 入口无件仍 0 次校验读取。成功 N 件的校验由取时加逐件读 `1 + N` 目标降至 2 条。另计 flush、文件访问与持锁时间，首项失败也测访问块。完整设置解析次数单列 |
-| T9 Console 导出，V3 授权 | 空与非空子项、无操作、大量事件、宽用户字段、授权后刷新 | 空集合各可省一次查询和对应保存点。核对行数、读取字节、执行计划及最终成品。前端少发请求、窄投影均需复核服务端成本 |
+| T7 Runtime 新建、恢复 | 无附件、单件、多件、配置上限、首件与末件失败，清理竞争单列 | 入口无件仍 0 次校验读取。成功 N 件的核属从 `1 + N` 条缩为 1 条，保留独立取时与批读分开的两条语句对照。另计 flush、文件访问与持锁时间，首项失败也测访问块。完整设置解析次数单列 |
+| T9 Console 导出，V3 授权 | 空与非空子项、无操作、大量事件、宽用户字段、授权后刷新 | 空集合各可省一次查询和对应保存点。核对行数、读取字节、执行计划及最终成品。先单列错配用户隔离前后成本。再用隔离版对照字段裁减。前端少发请求和后端减少投影分别计量 |
 | T1～T3、T5、T8、T10、V4 受影响路径 | 预览大小与条目数、四身份读取与合并受理、幂等重放、触发、入站、交付、翻页与下载 | 预览按输入字节线性，平台识别按条目线性，指标按桶数线性。纯函数不产生 IO，合并受理不追加请求。分别测正常、拒绝、取消、断连和部分成功 |
 | T4、T11、V1、V2、V5 测试与清理 | 工具可用或缺失、打包失败、实际收集、各部署入口、回退 | 核对覆盖、跳过、耗时和残留。只影响测试的批次验证无新增业务 IO，不能用测试提速抵减业务回退 |
 
 **T6 固定负载与计量窗**
 
-1. 用 `tests/agent_worker/test_task_executor.py` 中的 `policy_check` 回显 Skill 及冻结材料作样本。一次打包并冻结相同字节与校验值，输入固定为 `{"customers":["A"]}`。沿用 `tests/agent_worker/helpers.py` 的 `persist_task` 的数据结构，显式覆盖每次随机生成的用户、Agent 和 Skill，固定租户内的归属与工作区分布。每条输入分别构建冻结的工作区身份并使用匹配的快照哈希，避免复用测试默认哈希或嵌套可变对象。各 Task 使用独立执行 ID 与幂等键，按同一清单重建两套数据。
+1. 用 `tests/agent_worker/test_task_executor.py` 中的 `policy_check` 回显 Skill 及冻结材料作样本。一次打包并冻结相同字节与校验值，输入固定为 `{"customers":["A"]}`。沿用 `tests/agent_worker/helpers.py` 的 `persist_task` 的数据结构，显式覆盖每次随机生成的用户、Agent 和 Skill，每轮使用独立的隔离租户，前后租户一一映射。固定用户、Agent、Skill、执行清单和目录分布，按本轮租户重算存储键与快照哈希。每条输入分别构建冻结的工作区身份并使用匹配的快照哈希，避免复用测试默认哈希或嵌套可变对象。各 Task 使用独立执行 ID 与幂等键，按同一清单重建两套数据。
 2. 窗外预建工作区、目录和用量，逐 Pod 预热实际缓存。主样本每个并发执行分配已有独立目录，固定文件数、字节和用户总量，使用正常配额且不越界。共享目录冲突、首次创建、用量变化与拒绝另开窗口。四个真实 Worker 副本走 `build_workspace_store`、领取、子进程、结算与终态，不能直接调用测试里的裸执行器或内存存储。现有 long-io-skill 混合负载含同步 Skill，不能代替该路径。
 3. 窗前完成入队并统一安排 `not_before`，按冻结的到达序列放行。吞吐从首批可领至最后一项业务收尾或统一截止，保留未领、积压和超时。入队准备、对账、监控探测与统计刷新不计业务墙钟。前后分别核工作区租约与用量，窗外按租户、Task 核 `COMPLETED`、结果回显、领取与唯一终态事件、执行权释放和应有的回传。单次子进程成功、单条任务行或多次尝试均不能多算成功。截止未收尾的成本单列追踪，不能从全链路中剔除。
 4. 复用 `test_workspace_lifecycle_transactions.py` 的 SQL 捕获方法，先逐句对照获取。以下仅统计事务内业务语句，提交与回滚另计。按现存调用及 flush 推算，Worker 带配额 7 → 3 条，豁免 5 → 2 条。Runtime 已有带配额 5 条、无配额 4 条的基线断言，目标分别为 3 条和 2 条。两端均为工作区和租约各一条 UPSERT，正常配额再加用户聚合。保留精确条数验证，把对旧 `FOR UPDATE` 字样的依赖改为双会话验证实际阻塞、锁后授租和失败回滚。结算无竞争时复用原读取加行锁，变化才多一次用量写入。分别测加锁、RETURNING、冲突重扫与 WAL 成本。语句预算只用于定位，若新增守卫抵消节省，保留安全要求重新优化，本轮降 IO 未过。
@@ -346,7 +378,7 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 - 固定实施前 commit、已暂存和未暂存差异、未跟踪文件内容摘要及工具版本。`git ls-files -co --exclude-standard -z` 去重，仅保留存在的文件。按 UTF-8-sig 解码后用 `splitlines()` 数含空行、注释的物理行。扩展名为 `.py .ts .tsx .js .cjs .css .html .sh .sql .tpl`，另含 `Makefile` 和文件名以 `Dockerfile` 开头的文件。先分 `tests/`、`e2e/` 和路径含 `/tests/` 的测试，再分 `apps/`、`packages/` 下含 `/src/` 的生产，其余单列。文档正文、锁文件及 JSON、YAML、TOML 均在口径外。
 - 同一基线复制两份，只给候选应用本批差异。逐类列基线、候选、新增、删除、物理净减、剔除理由、可计净减、净减率、距目标差值。物理净减 = 基线 − 候选。剔除纯格式压缩、删注释、移往未统计文件等虚减，新增导入、共享实现、测试一并扣除。全期以同一基线重放本需求全部差异复算，禁止加总百分比或重叠函数跨度。目标差值 = max(0, 向上取整的基线一半 − 可计净减)。并行 AgentLoop 改动单独归属，无法分离则暂停该项核算。
 - 每批记录输入与版本、调用边界、测试映射、旧新输出、数据库和事件差异、测量数据、回退复验与未解风险。只对生成 ID 和时间作有依据的一一映射，保留顺序、相对时差、租户边界、错误码、次数和校验值。使用无敏感内容的样本及脱敏记录。
-- F17 逐个反查 `_fire_payload`、`page_fires`、`_visible_ids`、`_completed_content`、`_route_input`、`_degrade_to_fetch_link`、`_tool_error_code`、`list_settled_tombstones`。覆盖导入、重导出、路由注册、反射、配置、部署、脚本、夹具及仓外调用证明。保留 `page_schedules`、`fire_history`、`_degrade_to_fetch_link_to_target`、`list_due_tombstones` 的真实调用和测试。未能排除仓外调用则保留原项，不记收益。
+- F17 按[两次提交的定义核对](codebase-simplification.C-F17.json)分组。第一需求已移除 `_fire_payload`、`page_fires`、`_visible_ids`、`_completed_content`，不重复删除或计收益。仅反查 `_route_input`、`_degrade_to_fetch_link`、`_tool_error_code`、`list_settled_tombstones`。覆盖导入、重导出、路由注册、反射、配置、部署、脚本、夹具及仓外调用证明。保留 `page_schedules`、`fire_history`、`_degrade_to_fetch_link_to_target`、`list_due_tombstones` 的真实调用和测试。未能排除仓外调用则保留原项，不记收益。
 
 ## 4. 部署与运维
 
@@ -373,7 +405,7 @@ N/A。没有格式变更或回填。出现需要补写数据才能回滚的候�
 
 ### 5.1 依赖
 
-应用与包维护者共同核对包依赖和调用方。测试维护者负责同源数据和真实环境。并行 AgentLoop 性能改动涉及同一执行器、设置和 IM 入口，每批实施前重新定位当前定义，已被其他需求消除的重复标为已覆盖。
+应用与包维护者核对包依赖、全部调用方及删除证据。第一阶段已交付会话核属、历史与产物授权、领取与按数据库时钟授租、分项投递、工具与指标等功能。本轮保留真实来源、锁后权威检查及过期拒绝，核算仅从 C 开始。
 
 ### 5.2 评审优先质疑的三项假设
 

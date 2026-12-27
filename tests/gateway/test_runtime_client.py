@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from uuid import uuid4
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 from fakes import admission_headers
 from muad_api import AppError
 from muad_contracts import CancelSource, ChannelContext, MessageInput, RunRequest
+from muad_im_gateway.application.envelope import decode_error_payload
 from muad_im_gateway.application.runtime_client import AdmissionUnknown, RuntimeClient
 
 from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN
@@ -414,3 +416,17 @@ async def test_pool_timeout_is_charged_to_stream_once_per_attempt(monkeypatch: p
         await client.aclose()
     waits = [x for x in parse_metrics(metrics.render_metrics()) if x.name == "gateway_http_pool_wait_total"]
     assert [(x.labels, x.value) for x in waits] == [({"pool": "stream"}, 4)]
+
+
+async def test_stream_error_decodes_only_after_read_and_propagates_disconnect(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def chunks(disconnect: bool) -> AsyncIterator[bytes]:
+        yield b"opaque-body-marker"
+        if disconnect:
+            raise httpx.ReadError("disconnected")
+
+    assert await decode_error_payload(httpx.Response(503, content=chunks(False))) is None
+    with pytest.raises(httpx.ReadError):
+        await decode_error_payload(httpx.Response(503, content=chunks(True)))
+    assert "opaque-body-marker" not in caplog.text

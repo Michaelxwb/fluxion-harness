@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 import pytest
 from muad_common import SharedSettings
-from muad_contracts import AttachmentRef, DeliveryMessage, DeliveryRouteInput
+from muad_contracts import AttachmentRef, DeliveryMessage, DeliveryPart, DeliveryRouteInput
 from muad_contracts.im import (
     DeliveryCommand,
     DeliveryKind,
@@ -974,12 +974,11 @@ async def test_same_delivery_key_fans_out_to_each_target(redis: Redis) -> None:
     assert channel.actives == ["first", "second"], "同一目标的重放不得再次发送"
 
     for target_key in ("WECOM:first", "WECOM:second"):
-        assert (
-            await replies.delivery_receipt(
-                tenant_id=TENANT, delivery_key=key, target_key=target_key
-            )
-            is not None
-        ), f"{target_key} 必须有独立回执"
+        receipt = await replies.delivery_receipt(
+            tenant_id=TENANT, delivery_key=key, target_key=target_key
+        )
+        assert receipt is not None, f"{target_key} 必须有独立回执"
+        assert receipt["status"] == "DELIVERED"
 
 
 async def test_outbound_runner_consumes_command_and_writes_result(redis: Redis) -> None:
@@ -1170,38 +1169,44 @@ async def test_outbound_runner_retries_until_bot_connection_is_ready(redis: Redi
         await manager.release(lease)
 
 
-async def test_outbound_runner_ready_bot_is_not_starved_by_backoff_bot(redis: Redis) -> None:
-    """一个 bot 退避重试时，排在前面的它不得阻断同批其他已就绪 bot 的命令。"""
-    backoff_bot = "a-backoff-bot"
-    ready_bot = "z-ready-bot"
-    manager = RedisLeaseManager(redis, owner_id="owner-two-bots", ttl_sec=10.0)
+BACKOFF_BOT = "a-backoff-bot"
+READY_BOT = "z-ready-bot"
+
+
+async def _two_bot_runner(
+    redis: Redis, owner: str, *, batch: int
+) -> tuple[RedisLeaseManager, list[BotLease], RecordingChannel, OutboundRunner]:
+    manager = RedisLeaseManager(redis, owner_id=owner, ttl_sec=10.0)
     await redis.delete(outbound_dead_stream_key())
-    for bot_id in (backoff_bot, ready_bot):
+    bots = (BACKOFF_BOT, READY_BOT)
+    for bot_id in bots:
         await redis.delete(
             lease_key(TENANT, bot_id), lease_epoch_key(TENANT, bot_id),
             outbound_stream_key_for(TENANT, bot_id), outbound_cursor_key(TENANT, bot_id),
         )
-    leases = [await manager.acquire(TENANT, bot_id) for bot_id in (backoff_bot, ready_bot)]
-    assert all(lease is not None for lease in leases)
-
-    class ReadyOnly(RecordingChannel):
-        def has_bot(self, bot_id: str) -> bool:
-            return bot_id == ready_bot
-
-    channel = ReadyOnly(bot=ready_bot, ready=True)
+    leases = []
+    for bot_id in bots:
+        lease = await manager.acquire(TENANT, bot_id)
+        assert lease is not None
+        leases.append(lease)
+    channel = RecordingChannel(bot=READY_BOT)
+    assert channel.has_bot(READY_BOT) and not channel.has_bot(BACKOFF_BOT)
     executor = CommandExecutor(
-        adapter=channel,
-        leases=manager,
-        replies=ReplyStore(redis),
-        owner_id=manager.owner_id,
+        adapter=channel, leases=manager, replies=ReplyStore(redis), owner_id=manager.owner_id
     )
     runner = OutboundRunner(
-        redis, executor=executor, leases=manager, batch=8, max_age_sec=600
+        redis, executor=executor, leases=manager, batch=batch, max_age_sec=600
     )
-    runner.set_bots(((TENANT, backoff_bot), (TENANT, ready_bot)))
-    blocked = _command(DeliveryKind.TEXT, bot_id=backoff_bot, text="blocked")
-    ready = _command(DeliveryKind.TEXT, bot_id=ready_bot, text="ready")
-    for bot_id, command in ((backoff_bot, blocked), (ready_bot, ready)):
+    runner.set_bots(tuple((TENANT, bot_id) for bot_id in bots))
+    return manager, leases, channel, runner
+
+
+async def test_outbound_runner_ready_bot_is_not_starved_by_backoff_bot(redis: Redis) -> None:
+    """一个 bot 退避重试时，排在前面的它不得阻断同批其他已就绪 bot 的命令。"""
+    manager, leases, channel, runner = await _two_bot_runner(redis, "owner-two-bots", batch=8)
+    blocked = _command(DeliveryKind.TEXT, bot_id=BACKOFF_BOT, text="blocked")
+    ready = _command(DeliveryKind.TEXT, bot_id=READY_BOT, text="ready")
+    for bot_id, command in ((BACKOFF_BOT, blocked), (READY_BOT, ready)):
         await redis.xadd(
             outbound_stream_key_for(TENANT, bot_id),
             {"event": command.model_dump_json()},
@@ -1218,59 +1223,35 @@ async def test_outbound_runner_ready_bot_is_not_starved_by_backoff_bot(redis: Re
         assert json.loads(await redis.get(result_key))["status"] == "DELIVERED"
         assert channel.actives == ["ready"]
         assert not await redis.exists(command_result_key(blocked.command_id))
-        assert not await redis.exists(outbound_cursor_key(TENANT, backoff_bot))
+        assert not await redis.exists(outbound_cursor_key(TENANT, BACKOFF_BOT))
         assert await redis.xlen(outbound_dead_stream_key()) == 0
     finally:
         runner.stop()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         for lease in leases:
-            if lease is not None:
-                await manager.release(lease)
+            await manager.release(lease)
 
 
 async def test_outbound_runner_backoff_bot_does_not_throttle_ready_bot_throughput(
     redis: Redis,
 ) -> None:
     """健康 bot 有积压时不能被另一个长期退避 bot 的全局 1s sleep 拖慢。"""
-    backoff_bot = "a-backoff-bot"
-    ready_bot = "z-ready-bot"
-    manager = RedisLeaseManager(redis, owner_id="owner-throughput", ttl_sec=10.0)
-    await redis.delete(outbound_dead_stream_key())
-    for bot_id in (backoff_bot, ready_bot):
-        await redis.delete(
-            lease_key(TENANT, bot_id), lease_epoch_key(TENANT, bot_id),
-            outbound_stream_key_for(TENANT, bot_id), outbound_cursor_key(TENANT, bot_id),
-        )
-    leases = [await manager.acquire(TENANT, bot_id) for bot_id in (backoff_bot, ready_bot)]
-    assert all(lease is not None for lease in leases)
-
-    class ReadyOnly(RecordingChannel):
-        def has_bot(self, bot_id: str) -> bool:
-            return bot_id == ready_bot
-
-    channel = ReadyOnly(bot=ready_bot, ready=True)
-    executor = CommandExecutor(
-        adapter=channel, leases=manager, replies=ReplyStore(redis), owner_id=manager.owner_id
-    )
-    runner = OutboundRunner(
-        redis, executor=executor, leases=manager, batch=1, max_age_sec=600
-    )
-    runner.set_bots(((TENANT, backoff_bot), (TENANT, ready_bot)))
-    blocked = _command(DeliveryKind.TEXT, bot_id=backoff_bot, text="blocked")
+    manager, leases, channel, runner = await _two_bot_runner(redis, "owner-throughput", batch=1)
+    blocked = _command(DeliveryKind.TEXT, bot_id=BACKOFF_BOT, text="blocked")
     await redis.xadd(
-        outbound_stream_key_for(TENANT, backoff_bot),
+        outbound_stream_key_for(TENANT, BACKOFF_BOT),
         {"event": blocked.model_dump_json()},
         maxlen=1000,
         approximate=True,
     )
     ready_commands = [
-        _command(DeliveryKind.TEXT, bot_id=ready_bot, text=f"ready-{index}")
+        _command(DeliveryKind.TEXT, bot_id=READY_BOT, text=f"ready-{index}")
         for index in range(5)
     ]
     for command in ready_commands:
         await redis.xadd(
-            outbound_stream_key_for(TENANT, ready_bot),
+            outbound_stream_key_for(TENANT, READY_BOT),
             {"event": command.model_dump_json()},
             maxlen=1000,
             approximate=True,
@@ -1294,8 +1275,7 @@ async def test_outbound_runner_backoff_bot_does_not_throttle_ready_bot_throughpu
         await asyncio.gather(task, return_exceptions=True)
         runner.stop()
         for lease in leases:
-            if lease is not None:
-                await manager.release(lease)
+            await manager.release(lease)
 
 
 def _artifact_ref(name: str) -> AttachmentRef:
@@ -1310,34 +1290,35 @@ def _artifact_ref(name: str) -> AttachmentRef:
     )
 
 
+class _RejectSecondAttachment(RecordingChannel):
+    async def deliver_artifact_with_target(
+        self,
+        route: DeliveryRouteInput,
+        artifact: AttachmentRef,
+        *,
+        tenant_id: str,
+        run_id: str | None,
+        reply_ref: str | None,
+        file_only: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[str, str | None]:
+        result = await super().deliver_artifact_with_target(
+            route,
+            artifact,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            reply_ref=reply_ref,
+            file_only=file_only,
+            before_send=before_send,
+        )
+        if len(self.artifacts or ()) == 2:
+            raise SendRejected("40008")
+        return result
+
+
 async def test_partial_failed_receipt_replays_parts_and_blocks_resend(redis: Redis) -> None:
     manager, lease = await _lease(redis, ttl=10.0)
     replies = ReplyStore(redis)
-
-    class _RejectSecondAttachment(RecordingChannel):
-        async def deliver_artifact_with_target(
-            self,
-            route: DeliveryRouteInput,
-            artifact: AttachmentRef,
-            *,
-            tenant_id: str,
-            run_id: str | None,
-            reply_ref: str | None,
-            file_only: bool = False,
-            before_send: Callable[[], Awaitable[None]] | None = None,
-        ) -> tuple[str, str | None]:
-            result = await super().deliver_artifact_with_target(
-                route,
-                artifact,
-                tenant_id=tenant_id,
-                run_id=run_id,
-                reply_ref=reply_ref,
-                file_only=file_only,
-                before_send=before_send,
-            )
-            if len(self.artifacts or ()) == 2:
-                raise SendRejected("40008")
-            return result
 
     channel = _RejectSecondAttachment()
     executor = CommandExecutor(
@@ -1787,27 +1768,9 @@ async def test_runner_cancel_during_attachment_keeps_receipt_and_blocks_resend(
         await manager.release(lease)
 
 
-async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
-    redis: Redis,
-) -> None:
-    from muad_contracts import DeliveryPart
-
-    manager, lease = await _lease(redis, ttl=10.0)
-    replies = ReplyStore(redis)
-    channel = RecordingChannel()
-    executor = CommandExecutor(
-        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
-    )
-    runner = OutboundRunner(
-        redis,
-        executor=executor,
-        leases=manager,
-        batch=8,
-        max_age_sec=600,
-    )
-    runner.set_bots(((TENANT, BOT),))
-    key = f"execution:{uuid.uuid4()}:final"
-    target = "WECOM:stale-epoch"
+async def _seed_failed_receipt(
+    replies: ReplyStore, lease: BotLease, key: str, target: str
+) -> DeliveryCommand:
     attachments = (_artifact_ref("stale-x.pdf"), _artifact_ref("stale-y.pdf"))
     old = _command(
         DeliveryKind.TEXT,
@@ -1845,6 +1808,37 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
         ),
         dispatched=True,
     )
+    return old
+
+
+async def _assert_failed_result(redis: Redis, command: DeliveryCommand) -> None:
+    result_key = command_result_key(command.command_id)
+    async with asyncio.timeout(5):
+        while not await redis.exists(result_key):
+            await asyncio.sleep(0.05)
+    assert json.loads(await redis.get(result_key))["status"] == "FAILED"
+
+
+async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
+    redis: Redis,
+) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    runner = OutboundRunner(
+        redis,
+        executor=executor,
+        leases=manager,
+        batch=8,
+        max_age_sec=600,
+    )
+    runner.set_bots(((TENANT, BOT),))
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:stale-epoch"
+    old = await _seed_failed_receipt(replies, lease, key, target)
     stale = old.model_copy(update={"command_id": uuid.uuid4(), "delivery_epoch": 3})
     stream_key = outbound_stream_key_for(TENANT, BOT)
     await redis.delete(stream_key, outbound_cursor_key(TENANT, BOT), outbound_dead_stream_key())
@@ -1853,10 +1847,7 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
     )
     task = asyncio.create_task(runner.run_forever())
     try:
-        async with asyncio.timeout(5):
-            while not await redis.exists(command_result_key(old.command_id)):
-                await asyncio.sleep(0.05)
-        assert json.loads(await redis.get(command_result_key(old.command_id)))["status"] == "FAILED"
+        await _assert_failed_result(redis, old)
         receipt = await replies.delivery_receipt(
             tenant_id=TENANT, delivery_key=key, target_key=target
         )
@@ -1865,10 +1856,7 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
         await redis.xadd(
             stream_key, {"event": stale.model_dump_json()}, maxlen=1000, approximate=True
         )
-        async with asyncio.timeout(5):
-            while not await redis.exists(command_result_key(stale.command_id)):
-                await asyncio.sleep(0.05)
-        assert json.loads(await redis.get(command_result_key(stale.command_id)))["status"] == "FAILED"
+        await _assert_failed_result(redis, stale)
         assert channel.artifacts == []
     finally:
         runner.stop()

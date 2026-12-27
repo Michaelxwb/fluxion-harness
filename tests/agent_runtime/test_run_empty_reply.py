@@ -15,7 +15,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorEvent,
     ExecutorRequest,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import DeltaWindow
 from muad_agent_runtime.application.run_submission import (
     ENDPOINT_CREATE_RUN,
@@ -25,6 +24,7 @@ from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Run
 from muad_agent_tools.runtime.tasks import CONFIRM_SCHEDULE_DRAFT_TOOL
 from muad_api.activity_messages import activity_messages
 from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy import select
 
 from tests.async_tool_continuations import running_source

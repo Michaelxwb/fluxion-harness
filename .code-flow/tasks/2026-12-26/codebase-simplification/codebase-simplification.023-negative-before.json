@@ -1,0 +1,186 @@
+{
+  "missing_by_module": {
+    "test_async_skill_background_task_center_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_activity_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_browser_sse_parser.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_chat_auth_state.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_chat_route.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_chat_transport.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_client_config_state.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_composer_uploads.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_conversation_state.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_credential_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_deployment_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_frontend_wiring.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_history_sidebar.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_message_history_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_model_admin_wiring.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_quota_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_reply_stream_state.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_run_actions_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_settings_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_stop_command.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci",
+      "缺少 node"
+    ],
+    "test_capacity_webchat_thinking_indicator.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci",
+      "缺少 node"
+    ],
+    "test_capacity_webchat_token_access_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_user_token_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_webchat_layout.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_capacity_webchat_webchat_services.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_common_tips_contract.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_model_create_wizard.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_model_test_result_modal.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_scheduled_v2_console_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_scheduled_v2_history_artifacts_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_scheduled_v2_task_center_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_scheduled_v2_webchat_client.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_scheduled_v2_workspace.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_skill_management_ui.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_task_status_icons.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ],
+    "test_webchat_completed_message.py": [
+      "缺少 absent-esbuild；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例",
+      "node 不在 PATH（本用例需要真实执行前端编译产物）"
+    ]
+  },
+  "esbuild_normal": {
+    "raised": "Skipped",
+    "has_marker": true
+  },
+  "node_normal": {
+    "raised": "Skipped",
+    "has_marker": true
+  },
+  "esbuild_short": {
+    "raised": "Skipped",
+    "has_marker": true
+  },
+  "node_short": {
+    "raised": "Skipped",
+    "has_marker": true
+  },
+  "node_exit": {
+    "raised": "AssertionError",
+    "has_marker": true
+  },
+  "invalid_json": {
+    "raised": "JSONDecodeError",
+    "has_marker": false
+  },
+  "node_assertion": {
+    "raised": "AssertionError",
+    "has_marker": true
+  },
+  "bundle_failure": {
+    "raised": "AssertionError",
+    "has_marker": true
+  },
+  "compile_failure": {
+    "raised": "AssertionError",
+    "has_marker": true
+  },
+  "link_reused": true,
+  "cleanup_target_survived": true
+}

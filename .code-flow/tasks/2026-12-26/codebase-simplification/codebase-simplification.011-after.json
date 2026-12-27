@@ -1,0 +1,1328 @@
+{
+  "phase": "after",
+  "base": "31792f3901d1d7c0a07a78a1f647ce713c522145",
+  "samples": {
+    "zero": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "157c0a3377bed968fe096363b7677b293ecc7081b8b14bf4797f452b63bc49b7",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "690f5bee6f4252a9dcc89d9f160ec4734124fd3235a4d84d0046f90f96f95bf0",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "0d9865a29e9689c95c6bdbade543d226ce65b94609adf08b2448a8256f6f4187",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "ddea96687a3e78088969fac061f2c0c5326ee5faf68aa24952bd10d3b531c477",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "0d9865a29e9689c95c6bdbade543d226ce65b94609adf08b2448a8256f6f4187",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "ddea96687a3e78088969fac061f2c0c5326ee5faf68aa24952bd10d3b531c477",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "157c0a3377bed968fe096363b7677b293ecc7081b8b14bf4797f452b63bc49b7",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "690f5bee6f4252a9dcc89d9f160ec4734124fd3235a4d84d0046f90f96f95bf0",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 22735917,
+            "cpu_ns": 11959000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "negative": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "3b61a595c2a935b44a61e1d81cf922434a984d12760d1e09769e5fb441b4c477",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "89bc8c94c81aa111de1dbbd183c16afb8770456e771319aa77b785342c74470f",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "f8d51124accbb1850086db826f9d63c408407a34f3ef3b27f31ddccdd2c5a996",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2b6ee6d73d653823125b7f03d6b3aaf4376220903acda73071059d6c8309ca7",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "f8d51124accbb1850086db826f9d63c408407a34f3ef3b27f31ddccdd2c5a996",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2b6ee6d73d653823125b7f03d6b3aaf4376220903acda73071059d6c8309ca7",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "3b61a595c2a935b44a61e1d81cf922434a984d12760d1e09769e5fb441b4c477",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "89bc8c94c81aa111de1dbbd183c16afb8770456e771319aa77b785342c74470f",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 11687417,
+            "cpu_ns": 5332000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "positive": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "f8a4171255e8badeae82fca670dfa955101fd75c22e8ee6a2b795e0eead3a538",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "d14d13ccc610e83683372152cc2583fca6885e3b5ec29b0561c3fa32133bba74",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": 17
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "5b18dbecf698833e8240490be4e0a3ee1c19503782f80084a4a4d4554fa07c27",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2c08cfc244eb380f51a7fc241573a8a3b420be3a8268346cb34fdaa1ca84a20",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "5b18dbecf698833e8240490be4e0a3ee1c19503782f80084a4a4d4554fa07c27",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2c08cfc244eb380f51a7fc241573a8a3b420be3a8268346cb34fdaa1ca84a20",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "f8a4171255e8badeae82fca670dfa955101fd75c22e8ee6a2b795e0eead3a538",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "d14d13ccc610e83683372152cc2583fca6885e3b5ec29b0561c3fa32133bba74",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 12774834,
+            "cpu_ns": 4873000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "float": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "27a4ec12967043f4fc6a5418f0a677be5bac3da77f461a3e12b6fc4e41e46a87",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "4c5249fa62148bc65fa40b54816fc7f3e56266b426ac889faf5ed042df959948",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "27a4ec12967043f4fc6a5418f0a677be5bac3da77f461a3e12b6fc4e41e46a87",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "4c5249fa62148bc65fa40b54816fc7f3e56266b426ac889faf5ed042df959948",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 12629791,
+            "cpu_ns": 4414000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "bool": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 14589584,
+            "cpu_ns": 5078000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "numeric_text": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "9171e33495f8a30d69d64d30dde07ee7e0e3408f466f5ba68b0246026e7c692b",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "06e1f525ef7834322656096b746fd8f1be49e02686b1e86cd33f0b08b0f85671",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "9171e33495f8a30d69d64d30dde07ee7e0e3408f466f5ba68b0246026e7c692b",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "06e1f525ef7834322656096b746fd8f1be49e02686b1e86cd33f0b08b0f85671",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 14144458,
+            "cpu_ns": 6666000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "nested": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "47d4c097f2a42bfef4911c8526be3f02beee641ee513b25ed4e25e85d88817c1",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "4fcc1d36ee934dea2092bc2e84a9b5cbacdab19fdc5bfb44087bc7c34be5896d",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "47d4c097f2a42bfef4911c8526be3f02beee641ee513b25ed4e25e85d88817c1",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "4fcc1d36ee934dea2092bc2e84a9b5cbacdab19fdc5bfb44087bc7c34be5896d",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 14275250,
+            "cpu_ns": 6352000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "null": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "ecba62de40dd35c7933e662c33b4aeae9de5c73eaa2b971205a6cf2b06494fe2",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "791f5a33b03654fcc4388413ec24d9e3deb0a64537027d79930715e388e04d6b",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "ecba62de40dd35c7933e662c33b4aeae9de5c73eaa2b971205a6cf2b06494fe2",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "791f5a33b03654fcc4388413ec24d9e3deb0a64537027d79930715e388e04d6b",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 16530167,
+            "cpu_ns": 8036000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "missing": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 14558083,
+            "cpu_ns": 6573000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "temp_only": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "f8ee41a7bd6892acaceb6314915b3dac4b5ba94fe3c0ff66fa46f2b23658d803",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "f8ee41a7bd6892acaceb6314915b3dac4b5ba94fe3c0ff66fa46f2b23658d803",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": null
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "f8ee41a7bd6892acaceb6314915b3dac4b5ba94fe3c0ff66fa46f2b23658d803",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "f8ee41a7bd6892acaceb6314915b3dac4b5ba94fe3c0ff66fa46f2b23658d803",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 18258542,
+            "cpu_ns": 10126000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "tokens_only": {
+      "runtime": {
+        "requests": 1,
+        "payloads": [
+          {
+            "params_sha256": "5b18dbecf698833e8240490be4e0a3ee1c19503782f80084a4a4d4554fa07c27",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2c08cfc244eb380f51a7fc241573a8a3b420be3a8268346cb34fdaa1ca84a20",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "events": [
+          "model.started",
+          "message.delta",
+          "message.delta",
+          "model.completed",
+          "runner.outcome"
+        ],
+        "pooled_budget": 17
+      },
+      "summary": {
+        "requests": 1,
+        "artifacts": 1,
+        "payloads": [
+          {
+            "params_sha256": "5b18dbecf698833e8240490be4e0a3ee1c19503782f80084a4a4d4554fa07c27",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2c08cfc244eb380f51a7fc241573a8a3b420be3a8268346cb34fdaa1ca84a20",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "b39d4fffe617d542fc249c67612235ccfd6a7044acfcbd238188b22190c57dcb",
+        "covered": 3
+      },
+      "rejected": {
+        "requests": 1,
+        "artifacts": 0,
+        "payloads": [
+          {
+            "params_sha256": "5b18dbecf698833e8240490be4e0a3ee1c19503782f80084a4a4d4554fa07c27",
+            "messages": 2,
+            "tools": 0
+          },
+          {
+            "params_sha256": "a2c08cfc244eb380f51a7fc241573a8a3b420be3a8268346cb34fdaa1ca84a20",
+            "messages": 2,
+            "tools": 0
+          }
+        ],
+        "history_sha256": "a618dbb4d6c5264603c5e9d82c6114301a9405342b8a23076c69d3732330d725",
+        "covered": 0
+      },
+      "worker": {
+        "attempts": [
+          {
+            "mode": "normal",
+            "status": "COMPLETED",
+            "sql": {
+              "SELECT": 6,
+              "rollback": 2,
+              "INSERT": 4,
+              "commit": 2
+            },
+            "requests": [
+              [
+                {
+                  "params_sha256": "5b18dbecf698833e8240490be4e0a3ee1c19503782f80084a4a4d4554fa07c27",
+                  "messages": 3,
+                  "tools": 7
+                },
+                {
+                  "params_sha256": "a2c08cfc244eb380f51a7fc241573a8a3b420be3a8268346cb34fdaa1ca84a20",
+                  "messages": 3,
+                  "tools": 7
+                }
+              ]
+            ],
+            "events": [
+              "MODEL_CALL",
+              "MODEL_CALL",
+              "ASSISTANT_TURN"
+            ],
+            "wall_ns": 13622458,
+            "cpu_ns": 6492000
+          }
+        ],
+        "reserves": 1,
+        "resolutions": 2,
+        "submitted": 0,
+        "settlements": [
+          "SUCCEEDED"
+        ]
+      }
+    },
+    "cancel": {
+      "attempts": [
+        {
+          "mode": "cancel",
+          "status": "CANCELLED",
+          "sql": {
+            "SELECT": 2,
+            "rollback": 2
+          },
+          "requests": [],
+          "events": [],
+          "wall_ns": 4148917,
+          "cpu_ns": 2320000
+        }
+      ],
+      "reserves": 0,
+      "resolutions": 1,
+      "submitted": 0,
+      "settlements": []
+    },
+    "budget": {
+      "attempts": [
+        {
+          "mode": "budget",
+          "status": "TASK_BUDGET_EXCEEDED",
+          "sql": {
+            "SELECT": 6,
+            "rollback": 2,
+            "INSERT": 2,
+            "commit": 2
+          },
+          "requests": [
+            [
+              {
+                "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+                "messages": 3,
+                "tools": 7
+              },
+              {
+                "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+                "messages": 3,
+                "tools": 7
+              }
+            ]
+          ],
+          "events": [
+            "MODEL_CALL",
+            "MODEL_CALL"
+          ],
+          "wall_ns": 12003375,
+          "cpu_ns": 5667000
+        }
+      ],
+      "reserves": 1,
+      "resolutions": 2,
+      "submitted": 0,
+      "settlements": [
+        "SUCCEEDED"
+      ]
+    },
+    "resume": {
+      "attempts": [
+        {
+          "mode": "suspend",
+          "status": "WAITING",
+          "sql": {
+            "SELECT": 8,
+            "rollback": 2,
+            "INSERT": 6,
+            "commit": 4
+          },
+          "requests": [
+            [
+              {
+                "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+                "messages": 3,
+                "tools": 7
+              },
+              {
+                "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+                "messages": 3,
+                "tools": 7
+              }
+            ]
+          ],
+          "events": [
+            "MODEL_CALL",
+            "MODEL_CALL",
+            "ASSISTANT_TURN",
+            "TOOL_CALL",
+            "TOOL_CALL"
+          ],
+          "wall_ns": 24468083,
+          "cpu_ns": 11174000
+        },
+        {
+          "mode": "resume",
+          "status": "COMPLETED",
+          "sql": {
+            "SELECT": 6,
+            "rollback": 2,
+            "INSERT": 4,
+            "commit": 2
+          },
+          "requests": [
+            [
+              {
+                "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+                "messages": 5,
+                "tools": 7
+              },
+              {
+                "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+                "messages": 5,
+                "tools": 7
+              }
+            ]
+          ],
+          "events": [
+            "MODEL_CALL",
+            "MODEL_CALL",
+            "ASSISTANT_TURN",
+            "TOOL_CALL",
+            "TOOL_CALL",
+            "MODEL_CALL",
+            "MODEL_CALL",
+            "ASSISTANT_TURN"
+          ],
+          "wall_ns": 17309875,
+          "cpu_ns": 7513000
+        }
+      ],
+      "reserves": 2,
+      "resolutions": 4,
+      "submitted": 1,
+      "settlements": [
+        "SUCCEEDED",
+        "SUCCEEDED"
+      ]
+    },
+    "unknown": {
+      "attempts": [
+        {
+          "mode": "unknown",
+          "status": "COMPLETED",
+          "sql": {
+            "SELECT": 10,
+            "rollback": 2,
+            "INSERT": 9,
+            "commit": 4
+          },
+          "requests": [
+            [
+              {
+                "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+                "messages": 3,
+                "tools": 7
+              },
+              {
+                "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+                "messages": 3,
+                "tools": 7
+              }
+            ],
+            [
+              {
+                "params_sha256": "2b1eb4c959d0e9e4560e61749a775392f9cabc03d28f2ed082b8d42682335eed",
+                "messages": 5,
+                "tools": 7
+              },
+              {
+                "params_sha256": "ce43f9f1fb58ee8c470fb082be2b1ce40ddbc9c35cf5bc28c700b108fd05fd90",
+                "messages": 5,
+                "tools": 7
+              }
+            ]
+          ],
+          "events": [
+            "MODEL_CALL",
+            "MODEL_CALL",
+            "ASSISTANT_TURN",
+            "TOOL_CALL",
+            "MODEL_CALL",
+            "MODEL_CALL",
+            "ASSISTANT_TURN"
+          ],
+          "wall_ns": 24067333,
+          "cpu_ns": 11383000
+        }
+      ],
+      "reserves": 2,
+      "resolutions": 2,
+      "submitted": 0,
+      "settlements": [
+        "SUCCEEDED",
+        "SUCCEEDED"
+      ]
+    }
+  },
+  "scope": "Isolated migrated PG, worker executor only excluding fixture setup and assertions. Scripted credentials, model, operation and capacity clients. Real request serialization, no external HTTP. Runtime executor and summary compactor in-process. Timing is diagnostic only.",
+  "mismatches": []
+}

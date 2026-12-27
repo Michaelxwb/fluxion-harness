@@ -25,6 +25,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
+from muad_api.platform_settings import PLATFORM_SETTINGS_TIMEOUT_SEC
 from muad_common import SharedSettings
 from muad_common.leader_election import LeaderElector
 from muad_contracts import (
@@ -34,14 +35,17 @@ from muad_contracts import (
     SkipReason,
     TerminalStatus,
 )
-from muad_contracts.platform_settings import PlatformSettings
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettings,
+    PlatformSettingsClient,
+)
 from muad_logging import get_logger
 from sqlalchemy import DateTime, Select, and_, false, func, literal, or_, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.batch_fanin import settle_child
 from ..application.platform_settings import resolve_platform_settings
-from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
 from ..application.schedule_admission import (
     ADMISSION_REVISION_COLUMNS,
     AdmissionOutcome,
@@ -65,7 +69,6 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
-from ..infrastructure.platform_settings_client import PLATFORM_SETTINGS_TIMEOUT_SEC
 from ..infrastructure.wakeup_hint import (
     NullWakeupListener,
     Wakeup,
@@ -920,7 +923,9 @@ class SchedulerLoop:
         entry = prepared.plan.fire_entry
         deadline = None
         admission = None
-        if entry is not None:
+        if entry is None:
+            precheck_skip = None
+        else:
             deadline = moment + timedelta(hours=prepared.settings.task.default_deadline_hours)
             error = delivery_error_for_revision(
                 prepared.revision, delivery_channel=prepared.delivery_channel,
@@ -928,9 +933,7 @@ class SchedulerLoop:
             )
             if error is not None:
                 admission, precheck_skip = AdmissionOutcome(error=error), None
-        else:
-            precheck_skip = None
-        # A precheck can be overturned only once, after the authoritative transaction took the lease.
+        # A precheck may be overturned only once, after the authoritative transaction took the lease.
         while True:
             if deadline is not None and entry is not None and admission is None and precheck_skip is None:
                 admission = await self._admit(
@@ -955,10 +958,7 @@ class SchedulerLoop:
             self._record_admission(outcome, admission, precheck_skip, started)
         if outcome.result in (WRITE_FIRE_SUPERSEDED, WRITE_FIRE_LEASE_LOST):
             return None
-        if prepared.plan.entries:
-            latest = max(item.scheduled_at for item in prepared.plan.entries)
-            record_gauge(SCHEDULE_DUE_LAG_SECONDS_METRIC, max(0.0, (moment - latest).total_seconds()))
-        self._record(outcome)
+        self._record(outcome, prepared.plan, moment)
         return outcome
 
     @staticmethod
@@ -1025,7 +1025,10 @@ class SchedulerLoop:
         return True
 
     @staticmethod
-    def _record(outcome: FireOutcome) -> None:
+    def _record(outcome: FireOutcome, plan: OccurrencePlan, moment: datetime) -> None:
+        if plan.entries:
+            latest = max(item.scheduled_at for item in plan.entries)
+            record_gauge(SCHEDULE_DUE_LAG_SECONDS_METRIC, max(0.0, (moment - latest).total_seconds()))
         for written in outcome.fires:
             record_outcome(SCHEDULED_FIRE_METRIC, str(written.status))
             if written.status is FireStatus.SKIPPED and written.skip_reason is SkipReason.MISFIRE:

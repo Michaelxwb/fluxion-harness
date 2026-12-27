@@ -46,6 +46,7 @@ from muad_contracts.im import (
     outbound_dead_stream_key,
     outbound_stream_key_for,
 )
+from muad_im_core.streams import stream_text
 from muad_im_gateway.channels.base import ArtifactDeliveryError, ChannelBotNotFound
 from muad_logging import get_logger
 from muad_message_delivery import (
@@ -2196,7 +2197,7 @@ class OutboundRunner:
             stored = await self._redis.get(outbound_cursor_key(tenant, bot))
             if self._bots is not snapshot:
                 return
-            loaded[key] = _text(stored) or "0-0"
+            loaded[key] = stream_text(stored) or "0-0"
         if self._bots is not snapshot:
             return
         self._cursors.update(loaded)
@@ -2206,7 +2207,7 @@ class OutboundRunner:
     ) -> None:
         """处理一批消息；某 bot 需重试时只停止该 bot 的 Stream 并记录其独立退避时间。"""
         for stream_key, entries in response:
-            key = stream_bots.get(_text(stream_key))
+            key = stream_bots.get(stream_text(stream_key))
             if key is None:
                 continue
             for entry_id, fields in entries:
@@ -2215,7 +2216,7 @@ class OutboundRunner:
                 try:
                     context = _ExecutionContext()
                     outcome = await self._handle_entry(
-                        key, _text(entry_id), _fields(fields), context
+                        key, stream_text(entry_id), _fields(fields), context
                     )
                     if outcome == "retry":
                         if key in self._bot_set:
@@ -2224,7 +2225,7 @@ class OutboundRunner:
                             )
                         break
                     advanced = await self._advance(
-                        key, _text(entry_id), expected_epoch=context.lease_epoch
+                        key, stream_text(entry_id), expected_epoch=context.lease_epoch
                     )
                     if not advanced:
                         break
@@ -2494,7 +2495,7 @@ class OutboundRunner:
         if raw is None:
             return
         try:
-            payload = json.loads(_text(raw))
+            payload = json.loads(stream_text(raw))
         except ValueError:
             logger.warning(
                 "connector_outbound_result_corrupt command_id=%s", command.command_id
@@ -2567,7 +2568,7 @@ class OutboundRunner:
             return True
         stored = await self._redis.get(cursor_key)
         if stored is not None:
-            self._cursors[key] = _text(stored)
+            self._cursors[key] = stream_text(stored)
         return False
 
     async def _sleep(self, seconds: float) -> None:
@@ -2656,15 +2657,7 @@ def _evidence_part(
 def _fields(raw: Any) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
-    return {_text(key): _text(value) for key, value in raw.items()}
-
-
-def _text(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    return str(value)
+    return {stream_text(key): stream_text(value) for key, value in raw.items()}
 
 
 __all__ = [

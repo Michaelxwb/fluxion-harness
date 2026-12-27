@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -41,9 +40,8 @@ from muad_contracts.platform_settings import (
     parse_platform_settings,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import ESBUILD, FRONTEND, NODE, SRC, toolchain_problem
+
 MODULE = SRC / "modules/settings"
 LOCALES = SRC / "locales"
 TYPES_TS = MODULE / "types.ts"
@@ -55,8 +53,6 @@ PAGE_TSX = MODULE / "pages/SettingsPage.tsx"
 HOOK_TS = MODULE / "hooks/usePlatformSettings.ts"
 CLIENT_TS = SRC / "api/client.ts"
 
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 #: B-289 的新增分组（字段元信息与生效说明只对这些分组下发 effect_key）。
 NEW_GROUPS = ("capacity", "model_pool", "webchat")
@@ -371,14 +367,6 @@ def _real_error_paths() -> dict[str, str]:
     return paths
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _bundle(tmp_path: Path, entry_source: str, name: str, *, semi_stub: bool) -> Path:
     """真实 esbuild 打包（node_modules 软链进 tmp，保证真实依赖解析）。"""
     node_modules = tmp_path / "node_modules"
@@ -416,8 +404,7 @@ def _run_node(tmp_path: Path, script: str) -> dict[str, Any]:
 @pytest.fixture(scope="module")
 def settings_ui(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实 service + typed DTO + 共享传输 + 纯逻辑，经 esbuild 编译产物由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("settings-ui-logic")
     (tmp_path / "api01.json").write_text(
@@ -463,8 +450,7 @@ def settings_render(
     tmp_path_factory: pytest.TempPathFactory, settings_ui: dict[str, Any]
 ) -> dict[str, Any]:
     """真实组件（真实 Semi + 真实 i18n 资源）静态渲染成真实编译产物（无 DOM 交互）。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("settings-ui-render")
     groups = {group["key"]: group for group in settings_ui["snapshot"]["groups"]}

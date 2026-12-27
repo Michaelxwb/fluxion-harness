@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import sqlalchemy as sa
 from muad_agent_core.memory.rank import ExperienceRecord, record_tokens
+from muad_agent_core.memory.selection import MemoryRecord
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.memory import (
@@ -16,6 +17,9 @@ from muad_contracts.memory import (
     MEMORY_MAX_RECORDS,
     ExperienceCandidate,
     MemoryAuthor,
+    MemoryCardinality,
+    MemoryPriority,
+    ScopeState,
     memory_content_bytes,
 )
 from pydantic import JsonValue
@@ -85,6 +89,26 @@ class MemoryCandidateRow:
     expires_at: datetime | None
     last_confirmed_at: datetime | None
     updated_at: datetime
+
+    def as_record(self) -> MemoryRecord:
+        return MemoryRecord(
+            memory_key=self.memory_key,
+            memory_kind=self.memory_kind,
+            predicate=self.predicate,
+            scope_state=ScopeState(self.scope_state),
+            scope=self.scope,
+            content=cast(dict[str, object], self.content),
+            title=self.title,
+            summary=self.summary,
+            tags=self.tags,
+            cardinality=MemoryCardinality(self.cardinality),
+            priority=MemoryPriority(self.priority),
+            author=self.author,
+            version=self.version,
+            updated_at=self.updated_at,
+            expires_at=self.expires_at,
+            enabled=self.enabled,
+        )
 
 
 @dataclass(frozen=True, slots=True)

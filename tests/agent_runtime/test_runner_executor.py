@@ -33,7 +33,6 @@ from muad_agent_runtime.application.executor import (
     RunExecutor,
     resolve_model_api_key,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord
 from muad_agent_runtime.main import app
@@ -41,9 +40,11 @@ from muad_agent_tools.runtime.questions import ask_user_definition
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel, ResolvedSkill
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_platform_sdk import SecretValue
 
 from agent_runtime.conftest import FakeExecutor, FakeResolveClient, TenantContext, parse_sse
+from tests.kernel_adapter_contract import MODEL_PARAM_CASES, assert_model_params
 
 #: 稳定入口身份：同一测试的多条消息必须落在同一条会话上（入口是会话作用域的一部分）。
 ENTRY_ID = uuid.uuid4()
@@ -230,11 +231,13 @@ async def _wait_for_question(
             pytest.fail("the first submission did not reach the question")
 
 
+@pytest.mark.parametrize(("params", "temperature", "limit"), MODEL_PARAM_CASES)
 async def test_answering_three_uses_original_default_after_console_change(
     client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
+    params: dict[str, object], temperature: float | None, limit: int | None,
 ) -> None:
     from muad_agent_runtime.api.deps import get_platform_settings_client
-    from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
     class Settings:
         locale = "en-US"
@@ -243,6 +246,9 @@ async def test_answering_three_uses_original_default_after_console_change(
             return PlatformSettingsSnapshot(revision=1, settings={"locale": {"default_locale": self.locale}})
 
     settings = Settings()
+    model = fake_resolve.response.model
+    model.params.clear()
+    model.params.update(params)
     provider = _QuestionProvider(content="Building MSSP first.")
     factory = _question_factory(provider)
     app.dependency_overrides[get_platform_settings_client] = lambda: settings
@@ -252,6 +258,7 @@ async def test_answering_three_uses_original_default_after_console_change(
     payload["message"]["text"] = "请用中文回答。"
     run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, settings)
     settings.locale = "zh-CN"
+    model.params.update(temperature=0.8, max_tokens=45)
     payload["message"].update(id=f"msg-{uuid.uuid4()}", text="3")
     response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
     assert response.status_code == 200
@@ -259,6 +266,8 @@ async def test_answering_three_uses_original_default_after_console_change(
     assert events[0]["run_id"] == str(run_id)
     assert [e["data"]["reply_locale"] for e in events if e["type"] == "run.reply_locale"] == ["en-US"]
     first, second = provider.requests
+    for request in (first, second):
+        assert_model_params(request, params, temperature, limit)
     assert "Use Chinese (zh-CN)" in str(first.messages[0].content)
     assert "Use English (en-US)" in str(second.messages[0].content)
     selection = 'selected=3: "Build MSSP first, keep MSSW as a placeholder"'
@@ -290,7 +299,7 @@ async def test_async_skill_after_user_answer(
     from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
     from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
     from muad_agent_runtime.application.executor import build_registry
-    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+    from muad_contracts.platform_settings import NullPlatformSettingsClient
 
     from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
     from agent_runtime.test_execution_defaults_settings import _cache

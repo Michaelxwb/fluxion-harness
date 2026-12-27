@@ -16,11 +16,8 @@ from typing import Any
 import pytest
 from httpx import AsyncClient  # noqa: F401  (保持与同目录用例一致的测试依赖面)
 from muad_agent_core.model import ModelMessage, ModelRole, ModelToolCall
-from muad_agent_core.tools.result_budget import derive_tool_result_budget
-from muad_agent_runtime.application.attachments.tool_results import (
-    ArtifactResultWriter,
-    preview_head_tail,
-)
+from muad_agent_core.tools.result_budget import derive_tool_result_budget, preview_head_tail
+from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
 from muad_agent_runtime.application.attachments.transcripts import (
     TRANSCRIPT_ARTIFACT_TYPE,
     TranscriptWriter,
@@ -88,6 +85,7 @@ async def test_e02_round_persist_keeps_head_and_tail_preview(
     assert row.preview_text.startswith("头"), "头部预览必须在"
     assert row.preview_text.rstrip().endswith("尾"), "尾部预览必须在（只留头部会让模型看不到结尾）"
     assert "已省略" in row.preview_text
+    assert row.preview_text == reference["preview"]
     assert reference["storage_key"].startswith(f"tools/{tenant.tenant_id}/")
     on_disk = (tmp_path / "artifacts" / reference["storage_key"]).read_bytes()
     assert on_disk.decode("utf-8") == body, "落盘的是原文，不是预览"
@@ -172,16 +170,13 @@ def test_rule06_preview_helper_is_shared_by_both_writers() -> None:
     """两个写入方共用同一套预览口径（避免只改一处导致行为分叉）。"""
     text = "a" * 5000
     preview = preview_head_tail(text, head_bytes=10, tail_bytes=10)
-    assert preview.startswith("a" * 10)
-    assert preview.rstrip().endswith("a" * 10)
-    assert "已省略" in preview
+    assert preview == "a" * 10 + "\n…（中间 4980 字节已省略）…\n" + "a" * 10
 
 
 @pytest.mark.parametrize("head,tail", [(0, 0), (1, 0), (0, 1)])
 def test_rule06_preview_bounds_are_honoured(head: int, tail: int) -> None:
     preview = preview_head_tail("中" * 100, head_bytes=head, tail_bytes=tail)
-    assert "已省略" in preview
-    assert "�" not in preview
+    assert preview == "\n…（中间 300 字节已省略）…\n"
 
 
 class _AckLostTranscriptSession:

@@ -31,7 +31,6 @@ from muad_agent_runtime.application.event_tail_hub import (
     TailBatch,
     _Channel,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.public_events import project_public_fact
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale, read_reply_locale
 from muad_agent_runtime.application.run_events import EventAppend, EventWriter
@@ -47,37 +46,13 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
-from sqlalchemy import event
-from sqlalchemy.engine import Connection, ExecutionContext
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
-
-
-def _capture_sql(fragment: str) -> tuple[list[str], Callable[[], None]]:
-    hits: list[str] = []
-    bind = runtime_db.get_engine().sync_engine
-
-    def listener(
-        conn: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        del conn, cursor, parameters, context, executemany
-        if fragment in statement:
-            hits.append(statement)
-
-    event.listen(bind, "before_cursor_execute", listener)
-
-    def stop() -> None:
-        event.remove(bind, "before_cursor_execute", listener)
-
-    return hits, stop
 
 
 async def _seed_run(
@@ -203,13 +178,10 @@ async def test_run_terminal_refresh_is_one_batched_query_for_all_watched_runs(
             ) == 3,
             what="three tail subscribers registered",
         )
-        hits, stop = _capture_sql("FROM runtime.run_record")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as hits:
             before = hub.stats().run_state_queries
             await hub.refresh_run_states()
             after = hub.stats().run_state_queries
-        finally:
-            stop()
         assert after - before == 1, "one tenant batch refresh regardless of subscriber count"
         assert len(hits) == 1, f"three watched runs must batch into one query: {hits}"
         assert hub.cached_run_status(tenant.tenant_id, first) == "RUNNING"
@@ -219,8 +191,7 @@ async def test_run_terminal_refresh_is_one_batched_query_for_all_watched_runs(
         # 空闲非终态：RunService._tail_stop 只读共享缓存，零 DB 查询。
         service, session = _service(hub)
         try:
-            idle_hits, idle_stop = _capture_sql("FROM runtime.run_record")
-            try:
+            with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as idle_hits:
                 for run_id in (first, second, third):
                     stop_result = await service._tail_stop(
                         0,
@@ -228,8 +199,6 @@ async def test_run_terminal_refresh_is_one_batched_query_for_all_watched_runs(
                         tenant.tenant_id,
                     )
                     assert stop_result.stop is False
-            finally:
-                idle_stop()
             assert idle_hits == [], "idle active runs must not query PG per subscriber"
         finally:
             await session.close()
@@ -257,18 +226,17 @@ async def test_tail_watermark_accounts_for_rows_ahead_of_counter(
             for seq in (1, 3, 5, 7)
         ])
     hub = EventTailHub(fallback_poll_sec=30, page_size=page_size)
-    reads, stop = _capture_sql("FROM runtime.canonical_event")
     try:
-        async with asyncio.timeout(5), aclosing(hub.tail(
-            tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=after,
-        )) as tail:
-            first = await anext(tail)
-            assert [row.seq for row in first.rows] == expected
-            assert first.through_seq == 5
-            assert first.caught_up is (page_size > 2)
-            assert len(reads) == 1
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.canonical_event") as reads:
+            async with asyncio.timeout(5), aclosing(hub.tail(
+                tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=after,
+            )) as tail:
+                first = await anext(tail)
+                assert [row.seq for row in first.rows] == expected
+                assert first.through_seq == 5
+                assert first.caught_up is (page_size > 2)
+                assert len(reads) == 1
     finally:
-        stop()
         await hub.aclose()
 
 
@@ -280,24 +248,23 @@ async def test_new_tail_shares_one_page_from_earliest_concurrent_cursor(tenant: 
             for i in range(42)
         ])
     hub = EventTailHub(fallback_poll_sec=30, page_size=2, window_rows=2)
-    reads, stop = _capture_sql("FROM runtime.canonical_event")
     try:
-        async with (
-            asyncio.timeout(5),
-            aclosing(hub.tail(
-                tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=42,
-            )) as current,
-            aclosing(hub.tail(
-                tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=40,
-            )) as behind,
-        ):
-            latest, earlier = await asyncio.gather(anext(current), anext(behind))
-            assert latest.caught_up and not latest.rows
-            assert earlier.caught_up and [row.seq for row in earlier.rows] == [41, 42]
-            assert latest.through_seq == earlier.through_seq == 42
-            assert len(reads) == 1 and hub.stats().lagged_rebuilds == 0
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.canonical_event") as reads:
+            async with (
+                asyncio.timeout(5),
+                aclosing(hub.tail(
+                    tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=42,
+                )) as current,
+                aclosing(hub.tail(
+                    tenant_id=tenant.tenant_id, conversation_id=conversation_id, after_seq=40,
+                )) as behind,
+            ):
+                latest, earlier = await asyncio.gather(anext(current), anext(behind))
+                assert latest.caught_up and not latest.rows
+                assert earlier.caught_up and [row.seq for row in earlier.rows] == [41, 42]
+                assert latest.through_seq == earlier.through_seq == 42
+                assert len(reads) == 1 and hub.stats().lagged_rebuilds == 0
     finally:
-        stop()
         await hub.aclose()
 
 
@@ -316,12 +283,9 @@ async def test_poll_shares_one_snapshot_and_skips_nonterminal_wakes(tenant: Tena
         aclosing(hub.tail(tenant_id=tid, conversation_id=other_cid, run_id=other_rid)) as second,
     ):
         await asyncio.gather(anext(first), anext(second))
-        hits, stop = _capture_sql("SELECT")
-        try:
+        with capture_sql(runtime_db.get_engine(), "SELECT") as hits:
             await hub._poll_channels()
             await hub.refresh_run_states(force=False, tenant_id=tid, run_id=rid)
-        finally:
-            stop()
         assert len(hits) == 1 and "runtime.conversation" in hits[0] and "runtime.run_record" in hits[0]
         assert hub.stats().fallback_polls == hub.stats().run_state_queries == 1
         assert hub.cached_run_status(tid, rid) == hub.cached_run_status(tid, other_rid) == "RUNNING"
@@ -360,11 +324,8 @@ async def test_poll_wakes_on_first_terminal_and_missing_per_tenant(tenant: Tenan
             aclosing(hub.tail(tenant_id=foreign, conversation_id=other_cid, run_id=rid)) as other,
         ):
             await asyncio.gather(anext(local), anext(other))
-            hits, stop = _capture_sql("SELECT")
-            try:
+            with capture_sql(runtime_db.get_engine(), "SELECT") as hits:
                 await hub._poll_channels()
-            finally:
-                stop()
             assert len(hits) == 2
             assert hub.cached_run_status(tid, rid) == "CANCELLED"
             assert hub.cached_run_status(foreign, rid) == MISSING_RUN_STATUS
@@ -388,11 +349,8 @@ async def test_poll_conversation_only_recovers_lost_hint_without_querying_runs(t
         await anext(stream)
         async with get_session_factory().begin() as session:
             await _append_message(session, tid, cid, rid)
-        hits, stop = _capture_sql("SELECT")
-        try:
+        with capture_sql(runtime_db.get_engine(), "SELECT") as hits:
             await hub._poll_channels()
-        finally:
-            stop()
         assert len(hits) == 1 and "runtime.run_record" not in hits[0]
         assert hub.stats().run_state_queries == 0 and hub.stats().wakeups == 1
         assert [row.seq for row in (await anext(stream)).rows] == [1]
@@ -561,13 +519,10 @@ async def test_empty_subscriptions_issue_zero_queries(tenant: TenantContext) -> 
     try:
         await _wait_until(lambda: hub.stats().active_channels == 0, what="all subscribers gone")
         before = hub.stats().run_state_queries
-        hits, stop = _capture_sql("FROM runtime.run_record")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as hits:
             await hub.refresh_run_states()
             await hub._poll_channels()
             assert await hub.refresh_run_states() is None
-        finally:
-            stop()
         assert hits == [], "no subscribers means zero Run state queries"
         assert hub.stats().run_state_queries == before
     finally:
@@ -591,11 +546,8 @@ async def test_cancel_probe_batches_active_runs_into_one_query(tenant: TenantCon
     run_service_module._CANCEL_COORDINATOR = None
     coordinator = run_service_module.cancel_probe_coordinator()
     try:
-        hits, stop = _capture_sql("FROM runtime.run_record")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as hits:
             verdicts = await asyncio.gather(*(coordinator.check(identity) for identity in identities))
-        finally:
-            stop()
         assert verdicts == [False, False, False]
         assert len(hits) == 1, f"three active probes must share one batch query: {hits}"
 
@@ -608,15 +560,12 @@ async def test_cancel_probe_batches_active_runs_into_one_query(tenant: TenantCon
             await session.commit()
         wrong_owner = ExecutionIdentity(tenant.tenant_id, seeds[2], "stale-owner", 2)
         missing = ExecutionIdentity(tenant.tenant_id, uuid.uuid4(), "owner-batch", 1)
-        hits, stop = _capture_sql("FROM runtime.run_record")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as hits:
             verdicts = await asyncio.gather(
                 *(coordinator.check(identity) for identity in identities),
                 coordinator.check(wrong_owner),
                 coordinator.check(missing),
             )
-        finally:
-            stop()
         assert verdicts == [False, True, False, True, True]
         assert len(hits) == 1, f"mixed probes must still share one batch query: {hits}"
     finally:
@@ -639,22 +588,21 @@ async def test_cold_run_state_cache_100_subscribers_share_one_query(
             what="100 tail subscribers registered",
         )
         service, session = _service(hub)
-        hits, stop = _capture_sql("FROM runtime.run_record")
         try:
-            before = hub.stats().run_state_queries
-            results = await asyncio.gather(
-                *(
-                    service._tail_stop(
-                        0,
-                        run_id,
-                        tenant.tenant_id,
+            with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as hits:
+                before = hub.stats().run_state_queries
+                results = await asyncio.gather(
+                    *(
+                        service._tail_stop(
+                            0,
+                            run_id,
+                            tenant.tenant_id,
+                        )
+                        for _ in range(100)
                     )
-                    for _ in range(100)
                 )
-            )
-            after = hub.stats().run_state_queries
+                after = hub.stats().run_state_queries
         finally:
-            stop()
             await session.close()
         assert all(item.stop is False for item in results)
         assert after - before == 1, "cold cache must issue one batch query for 100 subscribers"
@@ -680,13 +628,10 @@ async def test_cold_run_state_cache_multiple_runs_batch_once(tenant: TenantConte
             ) == 3,
             what="three tail subscribers registered",
         )
-        hits, stop = _capture_sql("FROM runtime.run_record")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.run_record") as hits:
             before = hub.stats().run_state_queries
             await asyncio.gather(*(hub.refresh_run_states(force=False) for _ in range(10)))
             after = hub.stats().run_state_queries
-        finally:
-            stop()
         assert after - before == 1
         assert len(hits) == 1
         for _, run_id in seeds:
@@ -857,20 +802,14 @@ async def test_concurrent_reply_locale_is_decided_once(locale_source: tuple[RunR
         async with get_session_factory().begin() as session:
             return await freeze_reply_locale(session, run, submission_id, candidate)
 
-    writes, stop = _capture_sql("INSERT INTO runtime.canonical_event")
-    try:
+    with capture_sql(runtime_db.get_engine(), "INSERT INTO runtime.canonical_event") as writes:
         first, second = await asyncio.gather(decide("en-US"), decide("zh-CN"))
         assert first == second and first in ("en-US", "zh-CN")
         assert await decide("zh-CN" if first == "en-US" else "en-US") == first
-    finally:
-        stop()
     assert len(writes) == 1
-    reads, stop = _capture_sql("FROM runtime.canonical_event")
-    try:
+    with capture_sql(runtime_db.get_engine(), "FROM runtime.canonical_event") as reads:
         async with get_session_factory()() as session:
             assert await read_reply_locale(session, run, submission_id) == first
-    finally:
-        stop()
     assert len(reads) == 1
 
 
@@ -971,8 +910,7 @@ async def test_committed_local_deltas_reuse_window_and_match_replay(
         aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as second,
     ):
         await asyncio.gather(anext(first), anext(second))
-        hits, stop = _capture_sql("FROM runtime.canonical_event")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.canonical_event") as hits:
             delivered = []
             for text in ("首\x00段", "后续"):
                 payload = {"delta": text, "reply_generation": 1}
@@ -983,8 +921,6 @@ async def test_committed_local_deltas_reuse_window_and_match_replay(
                 delivered.extend(batch.rows)
             assert list((await anext(second)).rows) == delivered
             assert not hits, "已提交的连续本地增量不应再次查询事件表"
-        finally:
-            stop()
         async with aclosing(EventTailHub()) as remote, aclosing(
             remote.tail(tenant_id=tid, conversation_id=cid)
         ) as replay:
@@ -1182,8 +1118,7 @@ async def test_one_missing_row_keeps_scope_bounds_and_page_cost_constant(
     hub = EventTailHub(fallback_poll_sec=30)
     service, session = _service(hub)
     async with asyncio.timeout(5), aclosing(hub), aclosing(session):
-        hits, stop = _capture_sql("SELECT")
-        try:
+        with capture_sql(runtime_db.get_engine(), "SELECT") as hits:
             start = await service.tail_run_events(rid, tenant.tenant_id, after_seq=size - 1)
             assert start.conversation_id == cid
             assert len(hits) == 1 and "run_record" in hits[0] and "payload_json" not in hits[0]
@@ -1192,8 +1127,6 @@ async def test_one_missing_row_keeps_scope_bounds_and_page_cost_constant(
                 assert len(hits) == 2 and "payload_json" in hits[1]
                 assert hub.stats().pages_read == 1
             assert hub.stats().active_channels == 0
-        finally:
-            stop()
 
 
 async def test_distant_cursors_do_not_block_or_skip_history(tenant: TenantContext) -> None:
@@ -1206,8 +1139,7 @@ async def test_distant_cursors_do_not_block_or_skip_history(tenant: TenantContex
             aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as low,
             aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=9_999)) as high,
         ):
-            reads, stop = _capture_sql("FROM runtime.canonical_event")
-            try:
+            with capture_sql(runtime_db.get_engine(), "FROM runtime.canonical_event") as reads:
                 if order == "together":
                     left, right = await asyncio.gather(anext(low), anext(high))
                 elif order == "low_first":
@@ -1216,8 +1148,6 @@ async def test_distant_cursors_do_not_block_or_skip_history(tenant: TenantContex
                 else:
                     right, left = await anext(high), await anext(low)
                 assert len(reads) == (1 if order == "together" else 2)
-            finally:
-                stop()
             assert [row.seq for row in right.rows] == [10_000] and right.caught_up
             assert hub.stats().pages_read == 2
             seen = [row.seq for row in left.rows]
@@ -1305,8 +1235,7 @@ async def test_two_empty_ranges_in_one_snapshot_do_not_requery_on_open(tenant: T
         aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as low,
         aclosing(hub.tail(tenant_id=tid, conversation_id=cid, after_seq=6)) as high,
     ):
-        hits, stop = _capture_sql("FROM runtime.canonical_event")
-        try:
+        with capture_sql(runtime_db.get_engine(), "FROM runtime.canonical_event") as hits:
             initial = await asyncio.gather(anext(low), anext(high))
             assert initial == [TailBatch((), 8, False)] * 2
             assert len(hits) == 1
@@ -1314,5 +1243,3 @@ async def test_two_empty_ranges_in_one_snapshot_do_not_requery_on_open(tenant: T
             assert await asyncio.gather(anext(low), anext(high)) == initial
             assert len(hits) == 3
             assert sorted(s.cursor for s in hub._channels[tid, cid].subscribers) == [0, 6]
-        finally:
-            stop()

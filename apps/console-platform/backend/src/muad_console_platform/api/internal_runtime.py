@@ -5,6 +5,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from muad_api import ApiResponse, inc_counter, ok
 from muad_api.context import current_locale
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 from muad_contracts import (
     AdmissionMaterialsRequest,
     ResolveCredentialsRequest,
@@ -27,7 +28,6 @@ from ..application.runtime_credentials import (
 )
 from ..infrastructure.db import get_session
 from ..metrics import (
-    PLATFORM_SETTINGS_FETCH_METRIC,
     RESOLVE_DEFINITION_METRIC,
     count_outcome,
 )

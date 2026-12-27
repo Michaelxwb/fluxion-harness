@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 from muad_contracts import ResolvedAgent, ResolvedMcpServer, ResolvedModel, ResolvedSkill
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,7 +25,7 @@ from .async_tools.supervisor import ExecutionSupervisor
 from .attachments.inbound import PersistedAttachment, attachments_from_payload
 from .context_settings import PoolExecutionPolicy, compaction_settings_of, pool_execution_policy_of
 from .executor import ExecutorEvent, ExecutorFactory
-from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
+from .ports import CredentialsClient, ResolveClient
 from .run_service import (
     RunService,
     _parallel_reads,

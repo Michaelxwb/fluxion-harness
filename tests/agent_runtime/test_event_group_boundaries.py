@@ -33,7 +33,7 @@ from muad_agent_runtime.application.executor import (
     _FlushableEventPort,
     _QueuedGroup,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient, ResolveClient
+from muad_agent_runtime.application.ports import ResolveClient
 from muad_agent_runtime.application.run_events import DeltaWindow
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.application.run_submission import RunSubmissionService, submission_fingerprint
@@ -47,9 +47,12 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 from muad_api import AppError, metrics
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus, ToolCompletedEvent
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy import event, text
-from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 INSTANCE = "event-group-boundary"
@@ -138,46 +141,21 @@ async def _last_seq(conversation_id: uuid.UUID) -> int:
     return int(value or 0)
 
 
-def _count_sql(fragment: str) -> tuple[list[int], Callable[[], None]]:
-    hits = [0]
-    engine = runtime_db.get_engine().sync_engine
-
-    def listener(
-        conn: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        del conn, cursor, parameters, context, executemany
-        if fragment in statement:
-            hits[0] += 1
-
-    event.listen(engine, "before_cursor_execute", listener)
-
-    def stop() -> None:
-        event.remove(engine, "before_cursor_execute", listener)
-
-    return hits, stop
-
-
 async def test_submit_group_commits_contiguous_seqs_with_one_last_seq_update() -> None:
     seed = await _seed_run()
     batcher = EventBatcher(get_session_factory, max_batch=8, flush_interval_sec=5.0)
-    updates, stop = _count_sql("UPDATE runtime.conversation SET")
     try:
-        entries = (
-            _entry(seed, "RUN_CREATED", {"n": 0}),
-            _entry(seed, "ASSISTANT_TURN", {"n": 1}),
-            _entry(seed, "TOOL_CALL", {"n": 2}),
-        )
-        seqs = await batcher.submit_group(entries)
+        with capture_sql(runtime_db.get_engine(), "UPDATE runtime.conversation SET") as updates:
+            entries = (
+                _entry(seed, "RUN_CREATED", {"n": 0}),
+                _entry(seed, "ASSISTANT_TURN", {"n": 1}),
+                _entry(seed, "TOOL_CALL", {"n": 2}),
+            )
+            seqs = await batcher.submit_group(entries)
     finally:
-        stop()
         await batcher.aclose()
     assert seqs == (1, 2, 3)
-    assert updates[0] == 1
+    assert len(updates) == 1
     assert await _last_seq(seed.conversation_id) == 3
     rows = await _rows(seed)
     assert [(row.seq, row.event_type) for row in rows] == [
@@ -260,16 +238,13 @@ async def test_ready_concurrent_groups_merge_while_serial_groups_do_not_wait() -
         elapsed = time.monotonic() - started
         assert single == (1,)
         assert elapsed < 1.0, "低并发单组不应等待 batch 窗口"
-        updates, stop = _count_sql("UPDATE runtime.conversation SET")
-        try:
+        with capture_sql(runtime_db.get_engine(), "UPDATE runtime.conversation SET") as updates:
             results = await asyncio.gather(
                 batcher.submit_group((_entry(first, "MERGE_A"),)),
                 batcher.submit_group((_entry(second, "MERGE_B"),)),
             )
-        finally:
-            stop()
         assert results == [(2,), (1,)]
-        assert updates[0] == 1, "跨 Run 已就绪并发组应合并为一次 last_seq UPDATE"
+        assert len(updates) == 1, "跨 Run 已就绪并发组应合并为一次 last_seq UPDATE"
     finally:
         await batcher.aclose()
 
@@ -405,6 +380,17 @@ def batch_phases(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return phases
 
 
+@dataclass
+class _CommitSource:
+    form: str
+
+    async def run(self) -> AsyncIterator[ExecutorEvent]:
+        group = None if self.form == "single" else "g"
+        yield ExecutorEvent("model.started", {}, group_id=group, group_last=self.form == "group")
+        if self.form == "partial":
+            yield ExecutorEvent("message.delta", {"delta": "x"})
+
+
 @pytest.mark.parametrize("form", ["single", "group", "partial"])
 async def test_stalled_commit_failure_is_persist_time_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, fake_resolve: ResolveClient,
@@ -413,13 +399,6 @@ async def test_stalled_commit_failure_is_persist_time_and_rolls_back(
     seed = await _seed_run()
     submission_id = await _record_submission(seed)
     blocked_for = 0.0
-
-    class Source:
-        async def run(self) -> AsyncIterator[ExecutorEvent]:
-            group = None if form == "single" else "g"
-            yield ExecutorEvent("model.started", {}, group_id=group, group_last=form == "group")
-            if form == "partial":
-                yield ExecutorEvent("message.delta", {"delta": "x"})
 
     class StalledSession(AsyncSession):
         async def commit(self) -> None:
@@ -441,11 +420,11 @@ async def test_stalled_commit_failure_is_persist_time_and_rolls_back(
             before = time.perf_counter()
             if form == "partial":
                 with pytest.raises(AppError) as invalid:
-                    await service._consume_executor(seed.run, submission_id, Source())
+                    await service._consume_executor(seed.run, submission_id, _CommitSource(form))
                 assert invalid.value.code == ErrorCode.RUN_EVENT_PERSISTENCE_FAILED
             else:
                 with pytest.raises(TimeoutError, match="commit timed out"):
-                    await service._consume_executor(seed.run, submission_id, Source())
+                    await service._consume_executor(seed.run, submission_id, _CommitSource(form))
             elapsed = time.perf_counter() - before
         finally:
             await close_event_batcher()
@@ -601,12 +580,10 @@ def _boundary_runner(
     return AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline())
 
 
-def _executor(
-    runner: AgentRunner, drain: Callable[[Sequence[ExecutorEvent]], Awaitable[None]] | None = None,
-) -> AgentRunnerExecutor:
-    request = ExecutorRequest(
+def _executor_request(key: str) -> ExecutorRequest:
+    return ExecutorRequest(
         agent=ResolvedAgent(
-            id=uuid.uuid4(), key="event-group", revision=1, instructions="", runtime_config={}
+            id=uuid.uuid4(), key=key, revision=1, instructions="", runtime_config={}
         ),
         model=ResolvedModel(
             id=uuid.uuid4(),
@@ -619,6 +596,12 @@ def _executor(
         input_text="go",
         is_cancel_requested=_not_cancelled,
     )
+
+
+def _executor(
+    runner: AgentRunner, drain: Callable[[Sequence[ExecutorEvent]], Awaitable[None]] | None = None,
+) -> AgentRunnerExecutor:
+    request = _executor_request("event-group")
     return AgentRunnerExecutor(runner=runner, request=request, persist_drained_events=drain)
 
 
@@ -684,29 +667,14 @@ async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> 
     assert int(operations or 0) == 0, "同步工具不得新增 ToolOperation"
 
 
-async def test_delta_is_committed_immediately_without_event_group_delay() -> None:
-    seed = await _seed_run()
-    batcher = EventBatcher(get_session_factory, max_batch=8)
+def _start_emitter(
+    seed: RunSeed, batcher: EventBatcher, key: str
+) -> tuple[_ExecutorEventEmitter, asyncio.Task[None]]:
     queue: asyncio.Queue[_QueuedGroup | None] = asyncio.Queue()
-    request = ExecutorRequest(
-        agent=ResolvedAgent(
-            id=uuid.uuid4(), key="delta", revision=1, instructions="", runtime_config={}
-        ),
-        model=ResolvedModel(
-            id=uuid.uuid4(),
-            model_id="test",
-            revision=1,
-            protocol="OPENAI",
-            base_url="http://localhost",
-            params={},
-        ),
-        input_text="go",
-        is_cancel_requested=_not_cancelled,
-    )
     emitter = _ExecutorEventEmitter(
         queue=queue,
         window=DeltaWindow(flush_interval_sec=5.0, flush_bytes=65536, flush_first=True),
-        request=request,
+        request=_executor_request(key),
         model_trace=None,
     )
 
@@ -717,7 +685,13 @@ async def test_delta_is_committed_immediately_without_event_group_delay() -> Non
             await batcher.submit_group(tuple(_entry(seed, e.type, e.data) for e in item.events))
             item.committed.set_result(None)
 
-    consumer = asyncio.create_task(consume())
+    return emitter, asyncio.create_task(consume())
+
+
+async def test_delta_is_committed_immediately_without_event_group_delay() -> None:
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    emitter, consumer = _start_emitter(seed, batcher, "delta")
     try:
         await asyncio.wait_for(emitter.on_model_started(ModelAttempt()), timeout=2.0)
         await asyncio.wait_for(emitter.on_delta("hello"), timeout=2.0)
@@ -734,37 +708,7 @@ async def test_delta_is_committed_immediately_without_event_group_delay() -> Non
 async def test_checkpoint_port_flushes_buffered_group_before_checkpoint() -> None:
     seed = await _seed_run()
     batcher = EventBatcher(get_session_factory, max_batch=8)
-    queue: asyncio.Queue[_QueuedGroup | None] = asyncio.Queue()
-    request = ExecutorRequest(
-        agent=ResolvedAgent(
-            id=uuid.uuid4(), key="checkpoint", revision=1, instructions="", runtime_config={}
-        ),
-        model=ResolvedModel(
-            id=uuid.uuid4(),
-            model_id="test",
-            revision=1,
-            protocol="OPENAI",
-            base_url="http://localhost",
-            params={},
-        ),
-        input_text="go",
-        is_cancel_requested=_not_cancelled,
-    )
-    emitter = _ExecutorEventEmitter(
-        queue=queue,
-        window=DeltaWindow(flush_interval_sec=5.0, flush_bytes=65536, flush_first=True),
-        request=request,
-        model_trace=None,
-    )
-
-    async def consume() -> None:
-        while True:
-            item = await queue.get()
-            assert item is not None
-            await batcher.submit_group(tuple(_entry(seed, e.type, e.data) for e in item.events))
-            item.committed.set_result(None)
-
-    consumer = asyncio.create_task(consume())
+    emitter, consumer = _start_emitter(seed, batcher, "checkpoint")
     seen_before_checkpoint: list[str] = []
 
     class _InnerPort:

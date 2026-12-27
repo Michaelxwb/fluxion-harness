@@ -14,7 +14,7 @@ from typing import Any, cast
 from uuid import UUID
 
 import sqlalchemy as sa
-from muad_contracts.platform_settings import LearningSettings, parse_platform_settings
+from muad_contracts.platform_settings import LearningSettings, PlatformSettingsClient, parse_platform_settings
 from muad_logging import get_logger
 
 from ..infrastructure.db import SessionFactory
@@ -25,7 +25,6 @@ from .golden_set import GoldenSetExtractor
 from .leader_election import LeaderElector, leader_lease
 from .learning_activation import LearningActivation
 from .learning_replay import PASSED, LearningReplay, ReplayLimits
-from .ports import PlatformSettingsClient
 
 logger = get_logger(__name__)
 

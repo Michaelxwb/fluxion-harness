@@ -15,14 +15,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
+from tests.frontend.toolchain import FRONTEND, NODE, build_esm, toolchain_problem
+
 MODULE = FRONTEND / "src/modules/task-schedule"
 CATALOG = MODULE / "scheduleCatalog.ts"
 SCHEDULE_PAGE = MODULE / "SchedulePage.tsx"
@@ -34,9 +33,6 @@ SCHEDULE_SERVICE = MODULE / "services/schedules.ts"
 TASK_PAGE = MODULE / "TaskPage.tsx"
 TASK_DETAIL = MODULE / "TaskBasicDetails.tsx"
 ACTIONS_HOOK = MODULE / "useScheduleActions.ts"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CSV_TIME = "2026-11-16 09:00:00+08:00"
 OLD_TIME = "2026-11-15 09:00:00+08:00"
@@ -132,29 +128,14 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", stripped)
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _compile_catalog(outdir: Path) -> tuple[Path, Path]:
     bundle = outdir / "catalog.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(CATALOG),
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            f"--outfile={bundle}",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        CATALOG,
+        "--platform=node",
+        f"--outfile={bundle}",
+        failure=f"编译失败 {CATALOG.name}",
     )
-    assert completed.returncode == 0, f"编译失败 {CATALOG.name}：{completed.stderr}"
     driver = outdir / "driver.mjs"
     driver.write_text(
         DRIVER.replace("__CSV__", CSV_TIME).replace("__OLD__", OLD_TIME).replace("__DST__", DST_TIME),
@@ -165,8 +146,7 @@ def _compile_catalog(outdir: Path) -> tuple[Path, Path]:
 
 @pytest.fixture(scope="module")
 def catalog_facts(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     outdir = tmp_path_factory.mktemp("schedv2-console-ui")
     _compile_catalog(outdir)

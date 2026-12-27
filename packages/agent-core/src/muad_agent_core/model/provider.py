@@ -10,6 +10,17 @@ from ..tools.registry import ToolDefinition
 from .attempts import ModelAttempt
 
 DeltaCallback = Callable[[str], Awaitable[None]]
+_NUMBERS = (int, float)
+
+
+def float_param(params: Mapping[str, object], key: str) -> float | None:
+    value = params.get(key)
+    return float(value) if isinstance(value, _NUMBERS) and not isinstance(value, bool) else None
+
+
+def int_param(params: Mapping[str, object], key: str) -> int | None:
+    value = params.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class ModelRole(StrEnum):

@@ -12,6 +12,7 @@ from muad_common.redis_client import (
     create_redis_client,
     parse_cluster_seeds,
     parse_seed,
+    split_cluster_seeds,
     verify_redis_topology,
 )
 from redis.asyncio import Redis
@@ -75,6 +76,16 @@ def test_invalid_seed_rejected(seed: str) -> None:
 
 def test_ipv6_seed_accepted() -> None:
     assert parse_seed("[::1]:6391") == ("::1", 6391)
+
+
+def test_split_keeps_addresses_order_and_duplicates_before_validation() -> None:
+    for text in (None, "", " , ,\t, "):
+        assert split_cluster_seeds(text) == []
+    addresses = split_cluster_seeds(" [::1]:6391 , host:7000,, host:7000 , bad ")
+    assert addresses == ["[::1]:6391", "host:7000", "host:7000", "bad"]
+    with pytest.raises(RedisConfigError):
+        parse_cluster_seeds("redis://host:7000", addresses)
+    assert parse_cluster_seeds("redis://host:7000", addresses[:-1]) == [("host", 7000), ("::1", 6391)]
 
 
 def test_seeds_merge_and_dedupe_primary_first() -> None:

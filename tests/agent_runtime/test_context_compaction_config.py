@@ -176,3 +176,11 @@ def test_e04_frozen_compaction_is_strict_and_has_no_old_keys() -> None:
     settings = compaction_settings_of({"compaction": DEFAULT_COMPACTION})
     assert settings.history_budget_tokens == 16384
     assert settings.tool_result == default_compaction_settings().tool_result
+
+
+def test_compaction_group_rejects_non_mapping_at_consumption() -> None:
+    from muad_agent_runtime.application.context_settings import resolve_compaction_settings
+    from muad_contracts.platform_settings import CompactionConfigError
+
+    with pytest.raises(CompactionConfigError):
+        resolve_compaction_settings({}, platform_overrides=[])

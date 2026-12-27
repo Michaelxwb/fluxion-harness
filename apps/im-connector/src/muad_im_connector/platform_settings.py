@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from muad_api import AppError
 from muad_contracts.platform_settings import (
     PlatformSettings,
+    PlatformSettingsClient,
     PlatformSettingsError,
     default_platform_settings,
     parse_platform_settings,
 )
-from muad_im_gateway.application.ports import PlatformSettingsClient
 from muad_logging import get_logger
 
 logger = get_logger(__name__)

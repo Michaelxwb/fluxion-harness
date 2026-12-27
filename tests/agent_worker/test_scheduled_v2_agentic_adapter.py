@@ -39,7 +39,6 @@ from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecutio
 from muad_agent_worker.application.agentic.suspension import ASYNC_SUBMITTED_PROMPT
 from muad_agent_worker.application.agentic.tools import build_registry
 from muad_agent_worker.application.execution_lease import ExecutionIdentity
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.console_credentials import (
     ResolvedCredentials,
     ResolvedModelCredential,
@@ -85,16 +84,20 @@ from muad_contracts import (
     TaskToolOperationView,
     TerminalStatus,
     build_schedule_snapshot,
+    schedule_snapshot_bytes,
     schedule_snapshot_hash,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import select
 
 from agent_worker.conftest import TenantContext
 from tests.kernel_adapter_contract import (
     CONTRACT_CASES,
+    MODEL_PARAM_CASES,
     Observation,
     RoundPlan,
     ScriptedModelProvider,
+    assert_model_params,
     text_reply,
     tool_call_reply,
 )
@@ -561,6 +564,7 @@ class WorkerAdapterHarness:
         self._tenant = tenant
         self._artifact_resolver = artifact_resolver or StubResolver()
         self._memory_language = memory_language
+        self.model_params: dict[str, object] | None = None
         self._capacity = RecordingCapacity()
         self._credentials = RecordingCredentials()
         self._operations = RecordingOperations()
@@ -650,13 +654,13 @@ class WorkerAdapterHarness:
 
     async def run(self, plan: RoundPlan) -> Observation:
         self._factory.script = list(plan.script)
-        self._task = await insert_task(
-            self._tenant,
-            agentic_snapshot(
-                max_tool_calls=plan.max_tool_calls or 4,
-                memory_language=self._memory_language,
-            ),
+        snapshot = agentic_snapshot(
+            max_tool_calls=plan.max_tool_calls or 4, memory_language=self._memory_language,
         )
+        if self.model_params is not None:
+            snapshot["model"]["model_json"]["params"] = dict(self.model_params)
+            snapshot["snapshot_bytes"] = schedule_snapshot_bytes(snapshot)
+        self._task = await insert_task(self._tenant, snapshot)
         if plan.cancel:
             await self._set_cancel(self._task.id)
         return await self._execute(self._task)
@@ -997,6 +1001,21 @@ async def test_model_call_uses_frozen_pool_credentials_and_capacity(
     assert [settlement.outcome for settlement in worker_adapter.capacity.settlements] == ["SUCCEEDED"]
 
 
+@pytest.mark.parametrize(("params", "temperature", "limit"), MODEL_PARAM_CASES)
+async def test_resume_uses_frozen_parameters_without_extra_reservations(
+    worker_adapter: WorkerAdapterHarness,
+    params: dict[str, object], temperature: float | None, limit: int | None,
+) -> None:
+    worker_adapter.model_params = params
+    observation = await worker_adapter.resume()
+    assert observation.status is AgentRunStatus.COMPLETED and not observation.executed
+    provider = worker_adapter._factory.provider
+    assert provider is not None
+    request, = provider.requests
+    assert_model_params(request, params, temperature, limit)
+    assert len(worker_adapter.capacity.reserves) == len(worker_adapter.capacity.settlements) == 2
+
+
 async def test_frozen_memory_is_injected_and_never_written(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
@@ -1183,6 +1202,7 @@ async def test_cancel_before_the_first_turn_stops_the_execution(
     )
     assert observation.cancelled is True
     assert observation.model_calls == 0
+    assert not worker_adapter.capacity.reserves
     assert observation.checkpoints == []
 
 

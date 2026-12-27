@@ -1,0 +1,394 @@
+{
+  "task": "TASK-035",
+  "builds": [
+    {
+      "name": "before",
+      "head": "6c0f725ba6885673919130819a3324885752f13c",
+      "node": "v24.17.0",
+      "typescript": "Version 5.9.3",
+      "i18n": "i18n keys OK: 2559",
+      "files": 64,
+      "bytes": 4878209,
+      "occurrences": {
+        "page.placeholder": 2,
+        "page.planned": 2,
+        "page.plannedHint": 2,
+        "PlaceholderPage": 0
+      },
+      "manifest_sha256": "6002778b522b00f9d5e93eb0372643b007787cc4b7bdd5f668ac1d7cdbe941cd"
+    },
+    {
+      "name": "after",
+      "head": "6c0f725ba6885673919130819a3324885752f13c",
+      "node": "v24.17.0",
+      "typescript": "Version 5.9.3",
+      "i18n": "i18n keys OK: 2556",
+      "files": 64,
+      "bytes": 4877860,
+      "occurrences": {
+        "page.placeholder": 0,
+        "page.planned": 0,
+        "page.plannedHint": 0,
+        "PlaceholderPage": 0
+      },
+      "manifest_sha256": "67ffb8d17c5ef92a55dd4dc4943876e3882787dd7633189b725168194b5816bf"
+    },
+    {
+      "name": "rollback",
+      "head": "6c0f725ba6885673919130819a3324885752f13c",
+      "node": "v24.17.0",
+      "typescript": "Version 5.9.3",
+      "i18n": "i18n keys OK: 2559",
+      "files": 64,
+      "bytes": 4878209,
+      "occurrences": {
+        "page.placeholder": 2,
+        "page.planned": 2,
+        "page.plannedHint": 2,
+        "PlaceholderPage": 0
+      },
+      "manifest_sha256": "6002778b522b00f9d5e93eb0372643b007787cc4b7bdd5f668ac1d7cdbe941cd"
+    },
+    {
+      "name": "reapplied",
+      "head": "6c0f725ba6885673919130819a3324885752f13c",
+      "node": "v24.17.0",
+      "typescript": "Version 5.9.3",
+      "i18n": "i18n keys OK: 2556",
+      "files": 64,
+      "bytes": 4877860,
+      "occurrences": {
+        "page.placeholder": 0,
+        "page.planned": 0,
+        "page.plannedHint": 0,
+        "PlaceholderPage": 0
+      },
+      "manifest_sha256": "67ffb8d17c5ef92a55dd4dc4943876e3882787dd7633189b725168194b5816bf"
+    }
+  ],
+  "difference": {
+    "compared": 64,
+    "unchanged_names_and_bytes": 11,
+    "renamed_assets": 52,
+    "removed": {
+      "page.placeholder": 2,
+      "page.planned": 2,
+      "page.plannedHint": 2
+    },
+    "delta_bytes": -349,
+    "rollback_and_reapply_identical": true,
+    "lazy_routes": 14,
+    "all_equal_except_referenced_asset_hashes_and_6_definitions": true
+  },
+  "source_references": [
+    {
+      "source_files": 261,
+      "literal_lazy_modules": [
+        "./modules/webchat/ChatPage",
+        "./modules/learning/LearningPage",
+        "./modules/overview-dashboard/pages/OverviewPage",
+        "./modules/egress-management/EgressManagementPage",
+        "./modules/agent-management/AgentPage",
+        "./modules/skill-management/SkillPage",
+        "./modules/mcp-management/McpPage",
+        "./modules/model-management/ModelPage",
+        "./modules/user-identity/UserPage",
+        "./modules/project-platform/PlatformPage",
+        "./modules/task-schedule/TaskPage",
+        "./modules/task-schedule/SchedulePage",
+        "./modules/audit-observability/pages/AuditPage",
+        "./modules/settings/pages/SettingsPage"
+      ],
+      "nonliteral_imports": 0,
+      "glob_or_require": 0,
+      "placeholder_page_identifier": 1,
+      "keys": [
+        "page.planned",
+        "page.placeholder",
+        "page.plannedHint"
+      ]
+    },
+    {
+      "source_files": 260,
+      "literal_lazy_modules": [
+        "./modules/webchat/ChatPage",
+        "./modules/learning/LearningPage",
+        "./modules/overview-dashboard/pages/OverviewPage",
+        "./modules/egress-management/EgressManagementPage",
+        "./modules/agent-management/AgentPage",
+        "./modules/skill-management/SkillPage",
+        "./modules/mcp-management/McpPage",
+        "./modules/model-management/ModelPage",
+        "./modules/user-identity/UserPage",
+        "./modules/project-platform/PlatformPage",
+        "./modules/task-schedule/TaskPage",
+        "./modules/task-schedule/SchedulePage",
+        "./modules/audit-observability/pages/AuditPage",
+        "./modules/settings/pages/SettingsPage"
+      ],
+      "nonliteral_imports": 0,
+      "glob_or_require": 0,
+      "placeholder_page_identifier": 0,
+      "keys": []
+    }
+  ],
+  "shell_assertions": [
+    {
+      "name": "before",
+      "style_cases_true_means_accepted": {
+        "pages/PlaceholderPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": true,
+          "onlyImportSection": true
+        },
+        "modules/agent-management/AgentPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": true,
+          "onlyImportSection": true
+        },
+        "modules/user-identity/UserPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": true,
+          "onlyImportSection": true
+        }
+      },
+      "theme_css_missing": {
+        "--semi-color-primary:": false,
+        "--app-radius:": false,
+        "body[theme-mode='dark']": false
+      },
+      "theme_default_missing": {
+        "theme-mode=\"dark\"": false
+      },
+      "branding_missing": {
+        "Fluxion Console": false
+      },
+      "inventory": {
+        "test_ui_style_contract.py": {
+          "functions": 5,
+          "names_and_decorators": "7affa56485a339c58651591dc58504e33ac2d9ce0834b01aa12bcefa19d85658"
+        },
+        "test_audit_page_contract.py": {
+          "functions": 13,
+          "names_and_decorators": "8584e8f25949d60e13ee976218cdb185220a6b41538d2d9e096ff1c5f98df6ed"
+        },
+        "test_capacity_webchat_chat_route.py": {
+          "functions": 15,
+          "names_and_decorators": "ef69852e251cfaa5613b5ec9c71d34c816bd1b8c9c86c14532d65be08fc526f8"
+        },
+        "test_skill_management_ui.py": {
+          "functions": 20,
+          "names_and_decorators": "8441ed234a75f36b13812028688f43eb7eff1ebc9b9f5f0f55c7fa09f82d9226"
+        }
+      }
+    },
+    {
+      "name": "migrated",
+      "style_cases_true_means_accepted": {
+        "modules/skill-management/SkillPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": false,
+          "onlyImportSection": false
+        },
+        "modules/agent-management/AgentPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": false,
+          "onlyImportSection": false
+        },
+        "modules/user-identity/UserPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": false,
+          "onlyImportSection": false
+        }
+      },
+      "theme_css_missing": {
+        "--semi-color-primary:": false,
+        "--app-radius:": false,
+        "body[theme-mode='dark']": false
+      },
+      "theme_default_missing": {
+        "theme-mode=\"dark\"": false
+      },
+      "branding_missing": {
+        "Fluxion Console": false
+      },
+      "inventory": {
+        "test_ui_style_contract.py": {
+          "functions": 5,
+          "names_and_decorators": "7affa56485a339c58651591dc58504e33ac2d9ce0834b01aa12bcefa19d85658"
+        },
+        "test_audit_page_contract.py": {
+          "functions": 13,
+          "names_and_decorators": "8584e8f25949d60e13ee976218cdb185220a6b41538d2d9e096ff1c5f98df6ed"
+        },
+        "test_capacity_webchat_chat_route.py": {
+          "functions": 15,
+          "names_and_decorators": "ef69852e251cfaa5613b5ec9c71d34c816bd1b8c9c86c14532d65be08fc526f8"
+        },
+        "test_skill_management_ui.py": {
+          "functions": 20,
+          "names_and_decorators": "8441ed234a75f36b13812028688f43eb7eff1ebc9b9f5f0f55c7fa09f82d9226"
+        }
+      }
+    },
+    {
+      "name": "after",
+      "style_cases_true_means_accepted": {
+        "modules/skill-management/SkillPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": false,
+          "onlyImportSection": false
+        },
+        "modules/agent-management/AgentPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": false,
+          "onlyImportSection": false
+        },
+        "modules/user-identity/UserPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": false,
+          "onlyImportSection": false
+        }
+      },
+      "theme_css_missing": {
+        "--semi-color-primary:": false,
+        "--app-radius:": false,
+        "body[theme-mode='dark']": false
+      },
+      "theme_default_missing": {
+        "theme-mode=\"dark\"": false
+      },
+      "branding_missing": {
+        "Fluxion Console": false
+      },
+      "inventory": {
+        "test_ui_style_contract.py": {
+          "functions": 5,
+          "names_and_decorators": "7affa56485a339c58651591dc58504e33ac2d9ce0834b01aa12bcefa19d85658"
+        },
+        "test_audit_page_contract.py": {
+          "functions": 13,
+          "names_and_decorators": "8584e8f25949d60e13ee976218cdb185220a6b41538d2d9e096ff1c5f98df6ed"
+        },
+        "test_capacity_webchat_chat_route.py": {
+          "functions": 15,
+          "names_and_decorators": "ef69852e251cfaa5613b5ec9c71d34c816bd1b8c9c86c14532d65be08fc526f8"
+        },
+        "test_skill_management_ui.py": {
+          "functions": 20,
+          "names_and_decorators": "8441ed234a75f36b13812028688f43eb7eff1ebc9b9f5f0f55c7fa09f82d9226"
+        }
+      }
+    },
+    {
+      "name": "rollback",
+      "style_cases_true_means_accepted": {
+        "pages/PlaceholderPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": true,
+          "onlyImportSection": true
+        },
+        "modules/agent-management/AgentPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": true,
+          "onlyImportSection": true
+        },
+        "modules/user-identity/UserPage.tsx": {
+          "unchanged": true,
+          "removeHeader": false,
+          "removeSection": false,
+          "banPageCard": false,
+          "onlyImportHeader": true,
+          "onlyImportSection": true
+        }
+      },
+      "theme_css_missing": {
+        "--semi-color-primary:": false,
+        "--app-radius:": false,
+        "body[theme-mode='dark']": false
+      },
+      "theme_default_missing": {
+        "theme-mode=\"dark\"": false
+      },
+      "branding_missing": {
+        "Fluxion Console": false
+      },
+      "inventory": {
+        "test_ui_style_contract.py": {
+          "functions": 5,
+          "names_and_decorators": "7affa56485a339c58651591dc58504e33ac2d9ce0834b01aa12bcefa19d85658"
+        },
+        "test_audit_page_contract.py": {
+          "functions": 13,
+          "names_and_decorators": "8584e8f25949d60e13ee976218cdb185220a6b41538d2d9e096ff1c5f98df6ed"
+        },
+        "test_capacity_webchat_chat_route.py": {
+          "functions": 15,
+          "names_and_decorators": "ef69852e251cfaa5613b5ec9c71d34c816bd1b8c9c86c14532d65be08fc526f8"
+        },
+        "test_skill_management_ui.py": {
+          "functions": 20,
+          "names_and_decorators": "8441ed234a75f36b13812028688f43eb7eff1ebc9b9f5f0f55c7fa09f82d9226"
+        }
+      }
+    }
+  ],
+  "private_app": true,
+  "npm_package_entry_or_exports": false,
+  "publication_scope": [
+    "apps/console-platform/Dockerfile",
+    "build/docker-build/Dockerfile.console-platform",
+    "apps/console-platform/backend/src/muad_console_platform/spa.py"
+  ],
+  "physical_delta": {
+    "production": -21,
+    "tests": 1,
+    "excluded_locale_json": -6
+  },
+  "database_paths_changed": false,
+  "finish": {
+    "collected": 73,
+    "executed": 73,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "limits": [
+    "no independent browser acceptance",
+    "no task-specific database load test",
+    "private unpublished copies outside repository cannot be inventoried"
+  ]
+}

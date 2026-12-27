@@ -7,12 +7,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall, ToolRegistry
 from muad_agent_runtime.application.attachments.reference import attachment_ref
 from muad_agent_runtime.application.attachments.tools import AttachmentToolSet
 from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
 from muad_agent_tools.runtime.attachments import DELIVER_ARTIFACT_TOOL, LIST_ATTACHMENTS_TOOL
 from muad_agent_tools.shared.attachments import (
@@ -108,15 +110,20 @@ def _tool_set(
     *,
     user_id: uuid.UUID | None = None,
     agent_id: uuid.UUID | None = None,
+    route: DeliveryRouteInput | None = None,
+    client: GatewayDeliveryClient | None = None,
 ) -> AttachmentToolSet:
     return AttachmentToolSet(
         session_factory=get_session_factory,
-        artifact_root=root,
+        artifact_root=str(root),
         tenant_id=tenant.tenant_id,
         run_id=uuid.uuid4(),
         conversation_id=uuid.uuid4(),
         user_id=user_id or tenant.platform_user_id,
         agent_id=agent_id or tenant.agent_id,
+        has_delivery_route=route is not None,
+        delivery_route=route,
+        delivery_client=client,
     )
 
 
@@ -197,28 +204,9 @@ async def test_task_scope_includes_direct_child_outputs(
     assert "report-华东.csv" in listed
 
 
-class _DeliveryClient:
-    def __init__(self) -> None:
-        self.requests: list[Any] = []
-
-    async def deliver(self, request: Any, *, trace_id: str = "") -> DeliveryResponse:
-        self.requests.append(request)
-        return DeliveryResponse(
-            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED"
-        )
-
-
-async def test_task_output_already_delivered_is_not_sent_again(
-    tenant: TenantContext, artifact_root: Path
+async def _seed_delivered_output(
+    tenant: TenantContext, execution_id: uuid.UUID, artifact_id: uuid.UUID, route: DeliveryRouteInput
 ) -> None:
-    """任务投递链已交付的产物，模型再调 deliver_artifact 时默认不重复发送。"""
-    execution_id = await _seed_execution(tenant)
-    artifact_id = await _seed_task_artifact(
-        tenant, artifact_root, execution_id, filename="report-华东.csv"
-    )
-    route = DeliveryRouteInput(
-        channel="WECOM", bot_id="bot-1", external_user_id="ext-1"
-    )
     async with get_session_factory()() as session:
         artifact = await session.get(Artifact, artifact_id)
         assert artifact is not None
@@ -244,33 +232,43 @@ async def test_task_output_already_delivered_is_not_sent_again(
         )
         await session.commit()
 
-    client = _DeliveryClient()
-    tool_set = AttachmentToolSet(
-        session_factory=get_session_factory,
-        artifact_root=artifact_root,
-        tenant_id=tenant.tenant_id,
-        run_id=uuid.uuid4(),
-        conversation_id=uuid.uuid4(),
-        user_id=tenant.platform_user_id,
-        agent_id=tenant.agent_id,
-        has_delivery_route=True,
-        delivery_route=route,
-        delivery_client=client,
-    )
 
-    result = await _call(
-        tool_set, DELIVER_ARTIFACT_TOOL, {"artifact_id": str(artifact_id)}
+async def test_task_output_already_delivered_is_not_sent_again(
+    tenant: TenantContext, artifact_root: Path
+) -> None:
+    """任务投递链已交付的产物，模型再调 deliver_artifact 时默认不重复发送。"""
+    execution_id = await _seed_execution(tenant)
+    artifact_id = await _seed_task_artifact(
+        tenant, artifact_root, execution_id, filename="report-华东.csv"
     )
-
-    assert "未重复发送" in result
-    assert client.requests == []
-
-    await _call(
-        tool_set,
-        DELIVER_ARTIFACT_TOOL,
-        {"artifact_id": str(artifact_id), "force": True},
+    route = DeliveryRouteInput(
+        channel="WECOM", bot_id="bot-1", external_user_id="ext-1"
     )
-    assert len(client.requests) == 1
+    await _seed_delivered_output(tenant, execution_id, artifact_id, route)
+    requests: list[httpx.Request] = []
+
+    def deliver(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        data = DeliveryResponse(accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED")
+        return httpx.Response(200, json={"code": "0", "data": data.model_dump(mode="json")})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(deliver)) as transport:
+        client = GatewayDeliveryClient("http://gateway.test", client=transport)
+        tool_set = _tool_set(tenant, artifact_root, route=route, client=client)
+
+        result = await _call(
+            tool_set, DELIVER_ARTIFACT_TOOL, {"artifact_id": str(artifact_id)}
+        )
+
+        assert "未重复发送" in result
+        assert requests == []
+
+        await _call(
+            tool_set,
+            DELIVER_ARTIFACT_TOOL,
+            {"artifact_id": str(artifact_id), "force": True},
+        )
+    assert len(requests) == 1
 
 
 async def test_task_scope_requires_a_valid_task_id(

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import uuid
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -18,7 +16,6 @@ from muad_agent_runtime.application.channel_notifications import (
 from muad_agent_runtime.application.context_builder import SkillRecovery
 from muad_agent_runtime.application.executor import ExecutionDefaults, ExecutorRunContext
 from muad_agent_runtime.application.memory_job_enqueue import enqueue_completed
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService, build_snapshot
 from muad_agent_runtime.application.run_submission import RunSubmissionService
@@ -37,40 +34,18 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunSubmission,
 )
 from muad_contracts import RunStatus
-from muad_contracts.platform_settings import MemoryPolicySettings
+from muad_contracts.platform_settings import MemoryPolicySettings, NullPlatformSettingsClient
 from muad_message_delivery import run_terminal_key
 from sqlalchemy import event, select, text
-from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 ENTRY_ID = uuid.uuid4()
 INSTANCE = "instance-a"
-
-
-@contextlib.contextmanager
-def _capture_sql() -> Iterator[list[str]]:
-    statements: list[str] = []
-    engine = runtime_db.get_engine().sync_engine
-
-    def listener(
-        conn: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        del conn, cursor, parameters, context, executemany
-        statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", listener)
-    try:
-        yield statements
-    finally:
-        event.remove(engine, "before_cursor_execute", listener)
 
 
 @dataclass(frozen=True)
@@ -244,7 +219,7 @@ async def test_finalize_run_merges_lock_admission_notification_sql(
         run = await session.get(RunRecord, seed.run_id)
         assert run is not None
         service = _service(session, fake_resolve)
-        with _capture_sql() as statements:
+        with capture_sql(runtime_db.get_engine()) as statements:
             first = await service._finalize_run(
                 run,
                 seed.submission_id,
@@ -260,7 +235,7 @@ async def test_finalize_run_merges_lock_admission_notification_sql(
         run = await session.get(RunRecord, seed.run_id)
         assert run is not None
         service = _service(session, fake_resolve)
-        with _capture_sql() as replay_sql:
+        with capture_sql(runtime_db.get_engine()) as replay_sql:
             replay = await service._finalize_run(
                 run,
                 seed.submission_id,
@@ -331,7 +306,7 @@ async def test_already_published_answer_finishes_without_duplicating_the_message
         await session.commit()
         run = await session.get(RunRecord, seed.run_id)
         assert run is not None
-        with _capture_sql() as statements:
+        with capture_sql(runtime_db.get_engine()) as statements:
             done = await _service(session, fake_resolve)._finalize_run(
                 run, seed.submission_id, None, agent_key="agent"
             )
@@ -406,9 +381,25 @@ async def test_finalize_run_cancelled_path_keeps_events_and_release_consistent(
     assert await _counter(tenant.tenant_id) == 1
 
 
-async def test_run_output_attachments_uses_single_query(
-    tenant: TenantContext,
-) -> None:
+def _output(
+    run: RunRecord, name: str, size: int, digest: str, logical: uuid.UUID, *, version: int
+) -> Artifact:
+    return Artifact(
+        tenant_id=run.tenant_id,
+        run_id=run.id,
+        conversation_id=run.conversation_id,
+        artifact_type="OUTPUT",
+        logical_file_id=logical,
+        version=version,
+        storage_key=f"runs/{name}.txt",
+        media_type="text/plain",
+        size=size,
+        checksum="sha256:" + digest * 64,
+        metadata_json={},
+    )
+
+
+async def _seed_output_versions(tenant: TenantContext) -> tuple[uuid.UUID, Artifact]:
     now = datetime.now(UTC)
     factory = get_session_factory()
     async with factory() as session, session.begin():
@@ -433,87 +424,51 @@ async def test_run_output_attachments_uses_single_query(
         )
         session.add(run)
         await session.flush()
-        logical = uuid.uuid4()
-        old = Artifact(
-            tenant_id=tenant.tenant_id,
-            run_id=run.id,
-            conversation_id=conversation.id,
-            artifact_type="OUTPUT",
-            logical_file_id=logical,
-            version=1,
-            storage_key="runs/old.txt",
-            media_type="text/plain",
-            size=1,
-            checksum="sha256:" + "a" * 64,
-            metadata_json={},
+        return run.id, await _write_output_versions(session, run)
+
+
+async def _write_output_versions(session: AsyncSession, run: RunRecord) -> Artifact:
+    logical = uuid.uuid4()
+    old = _output(run, "old", 1, "a", logical, version=1)
+    new = _output(run, "new", 2, "b", logical, version=2)
+    new.metadata_json = {"kind": "DOCUMENT", "filename": "new.txt"}
+    explicit = _output(run, "explicit", 3, "c", uuid.uuid4(), version=1)
+    session.add_all([old, new, explicit])
+    await session.flush()
+    await EventWriter(session).append(
+        tenant_id=run.tenant_id,
+        conversation_id=run.conversation_id,
+        run_id=run.id,
+        event_type="ARTIFACT_CREATED",
+        payload={"artifact_id": str(explicit.id)},
+        artifact_id=explicit.id,
+    )
+    unknown = _output(run, "unknown", 4, "d", uuid.uuid4(), version=1)
+    session.add(unknown)
+    await session.flush()
+    session.add(
+        MessageDelivery(
+            tenant_id=run.tenant_id,
+            owner_type="RUN",
+            owner_id=run.id,
+            message_key=f"run:{run.id}:artifact:{unknown.id}",
+            kind="ARTIFACT",
+            target_key="WECOM:test",
+            payload_json={"attachments": [{"artifact_id": str(unknown.id)}]},
+            status="UNKNOWN",
+            attempt_count=1,
         )
-        new = Artifact(
-            tenant_id=tenant.tenant_id,
-            run_id=run.id,
-            conversation_id=conversation.id,
-            artifact_type="OUTPUT",
-            logical_file_id=logical,
-            version=2,
-            storage_key="runs/new.txt",
-            media_type="text/plain",
-            size=2,
-            checksum="sha256:" + "b" * 64,
-            metadata_json={"kind": "DOCUMENT", "filename": "new.txt"},
-        )
-        explicit = Artifact(
-            tenant_id=tenant.tenant_id,
-            run_id=run.id,
-            conversation_id=conversation.id,
-            artifact_type="OUTPUT",
-            logical_file_id=uuid.uuid4(),
-            version=1,
-            storage_key="runs/explicit.txt",
-            media_type="text/plain",
-            size=3,
-            checksum="sha256:" + "c" * 64,
-            metadata_json={},
-        )
-        session.add_all([old, new, explicit])
-        await session.flush()
-        await EventWriter(session).append(
-            tenant_id=tenant.tenant_id,
-            conversation_id=conversation.id,
-            run_id=run.id,
-            event_type="ARTIFACT_CREATED",
-            payload={"artifact_id": str(explicit.id)},
-            artifact_id=explicit.id,
-        )
-        unknown = Artifact(
-            tenant_id=tenant.tenant_id,
-            run_id=run.id,
-            conversation_id=conversation.id,
-            artifact_type="OUTPUT",
-            logical_file_id=uuid.uuid4(),
-            version=1,
-            storage_key="runs/unknown.txt",
-            media_type="text/plain",
-            size=4,
-            checksum="sha256:" + "d" * 64,
-            metadata_json={},
-        )
-        session.add(unknown)
-        await session.flush()
-        session.add(
-            MessageDelivery(
-                tenant_id=tenant.tenant_id,
-                owner_type="RUN",
-                owner_id=run.id,
-                message_key=f"run:{run.id}:artifact:{unknown.id}",
-                kind="ARTIFACT",
-                target_key="WECOM:test",
-                payload_json={"attachments": [{"artifact_id": str(unknown.id)}]},
-                status="UNKNOWN",
-                attempt_count=1,
-            )
-        )
-        run_id = run.id
+    )
+    return new
+
+
+async def test_run_output_attachments_uses_single_query(
+    tenant: TenantContext,
+) -> None:
+    run_id, new = await _seed_output_versions(tenant)
+    factory = get_session_factory()
     async with factory() as session:
-        with _capture_sql() as statements:
+        with capture_sql(runtime_db.get_engine()) as statements:
             attachments = await RunService._run_output_attachments(
                 object.__new__(RunService),
                 session,
@@ -536,7 +491,7 @@ async def test_notification_feed_uses_upsert_without_for_update_and_replay_keeps
     key = run_terminal_key(seed.run_id)
     async with factory() as session:
         run = await session.get(RunRecord, seed.run_id)
-        with _capture_sql() as statements:
+        with capture_sql(runtime_db.get_engine()) as statements:
             first = await write_run_notification(
                 session, run=run, kind=KIND_RUN_COMPLETED, delivery_key=key
             )
@@ -549,7 +504,7 @@ async def test_notification_feed_uses_upsert_without_for_update_and_replay_keeps
 
     async with factory() as session:
         run = await session.get(RunRecord, seed.run_id)
-        with _capture_sql() as replay_statements:
+        with capture_sql(runtime_db.get_engine()) as replay_statements:
             replay = await write_run_notification(
                 session, run=run, kind=KIND_RUN_COMPLETED, delivery_key=key
             )
@@ -572,64 +527,71 @@ async def test_notification_feed_uses_upsert_without_for_update_and_replay_keeps
         assert int(count or 0) == 1
 
 
+async def _seed_consolidation_scope(
+    session: AsyncSession, tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> tuple[uuid.UUID, uuid.UUID]:
+    conversation = Conversation(
+        tenant_id=tenant.tenant_id,
+        user_id=tenant.platform_user_id,
+        agent_id=tenant.agent_id,
+        status="ACTIVE",
+        last_seq=1,
+    )
+    session.add(conversation)
+    await session.flush()
+    snapshot = build_snapshot(
+        tenant_id=tenant.tenant_id,
+        resolved=fake_resolve.response,
+        execution=ExecutionDefaults(
+            memory_policy=MemoryPolicySettings(consolidation_enabled=True)
+        ),
+    )
+    session.add(snapshot)
+    await session.flush()
+    session.add(
+        MemoryScope(
+            tenant_id=tenant.tenant_id,
+            user_id=tenant.platform_user_id,
+            revision=7,
+        )
+    )
+    session.add(
+        CanonicalEvent(
+            tenant_id=tenant.tenant_id,
+            conversation_id=conversation.id,
+            run_id=None,
+            seq=1,
+            event_type="USER_MESSAGE",
+            payload_json={"text": "remember this"},
+        )
+    )
+    return conversation.id, snapshot.id
+
+
 async def test_enqueue_completed_merges_count_scope_resume_and_reads_needed_columns(
     tenant: TenantContext, fake_resolve: FakeResolveClient
 ) -> None:
     now = datetime.now(UTC)
     factory = get_session_factory()
     async with factory() as session, session.begin():
-        conversation = Conversation(
-            tenant_id=tenant.tenant_id,
-            user_id=tenant.platform_user_id,
-            agent_id=tenant.agent_id,
-            status="ACTIVE",
-            last_seq=1,
-        )
-        session.add(conversation)
-        await session.flush()
-        snapshot = build_snapshot(
-            tenant_id=tenant.tenant_id,
-            resolved=fake_resolve.response,
-            execution=ExecutionDefaults(
-                memory_policy=MemoryPolicySettings(consolidation_enabled=True)
-            ),
-        )
-        session.add(snapshot)
-        await session.flush()
-        session.add(
-            MemoryScope(
-                tenant_id=tenant.tenant_id,
-                user_id=tenant.platform_user_id,
-                revision=7,
-            )
-        )
-        session.add(
-            CanonicalEvent(
-                tenant_id=tenant.tenant_id,
-                conversation_id=conversation.id,
-                run_id=None,
-                seq=1,
-                event_type="USER_MESSAGE",
-                payload_json={"text": "remember this"},
-            )
-        )
+        conversation_id, snapshot_id = await _seed_consolidation_scope(session, tenant, fake_resolve)
         run = RunRecord(
             tenant_id=tenant.tenant_id,
-            conversation_id=conversation.id,
+            conversation_id=conversation_id,
             user_id=tenant.platform_user_id,
             agent_id=tenant.agent_id,
             status=RunStatus.COMPLETED,
             input_text="done",
             trace_id=uuid.uuid4().hex,
             start_time=now,
-            snapshot_id=snapshot.id,
+            snapshot_id=snapshot_id,
         )
         session.add(run)
         await session.flush()
         run_id = run.id
 
     async with factory() as session:
-        with _capture_sql() as statements:
+        with capture_sql(runtime_db.get_engine()) as statements:
             async with session.begin():
                 run = await session.get(RunRecord, run_id)
                 added = await enqueue_completed(session, run, through_seq=1)

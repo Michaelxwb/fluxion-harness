@@ -131,6 +131,34 @@ class TaskExecutionError(Exception):
         self.diagnostic = dict(diagnostic) if diagnostic else None
 
 
+def platform_summary(report: dict[str, object]) -> str:
+    platforms = report.get("platforms")
+    parts: list[str] = []
+    for item in platforms if isinstance(platforms, list) else []:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "")
+        available = item.get("available")
+        if available is True:
+            parts.append(f"{key}=ok")
+            continue
+        if available is False:
+            error = item.get("error")
+            err = error if isinstance(error, dict) else {}
+            detail = err.get("detail")
+            det = detail if isinstance(detail, dict) else {}
+            status = det.get("http_status")
+            message = det.get("message")
+            suffix = f"(http={status})" if status is not None else ""
+            if isinstance(message, str) and message:
+                suffix += f" {message[:80]}"
+            parts.append(f"{key}={err.get('code') or 'ERROR'}{suffix}")
+            continue
+        reason = item.get("reason")
+        parts.append(f"{key}=not_checked" + (f"({reason})" if reason else ""))
+    return ("platform_sessions: " + "; ".join(parts))[:300]
+
+
 def task_env(task: TaskExecution) -> dict[str, str]:
     """Skill 据此做副作用幂等（`idempotency_key` 在 reclaim/重试间恒定）与外部轮询续接。
 
@@ -597,7 +625,7 @@ class SkillTaskExecutor:
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning(
                 "skill_workspace_release_failed execution_id=%s error=%s",
-                lease.execution_id,
+                lease.record.execution_id,
                 type(exc).__name__,
             )
 

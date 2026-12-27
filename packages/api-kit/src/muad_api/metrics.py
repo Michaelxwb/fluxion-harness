@@ -275,6 +275,7 @@ LATENCY_BUCKETS_SECONDS: Final = (
     30.0,
 )
 
+
 def _bound_suffix(bound: float) -> str:
     """桶上界 → 指标名后缀（只能含字母数字下划线：`500us`/`50ms`/`1s`）。"""
     if bound < 1.0:
@@ -283,11 +284,14 @@ def _bound_suffix(bound: float) -> str:
     return f"{bound:g}s"
 
 
+_DURATION_BUCKETS: Final = tuple((bound, _bound_suffix(bound)) for bound in LATENCY_BUCKETS_SECONDS)
+
+
 def record_duration(name: str, value: float, labels: Labels | None = None) -> None:
     """记录调用方已校验的秒数，以累计桶、总秒数和总次数导出。"""
     base = dict(labels or {})
-    for bound in LATENCY_BUCKETS_SECONDS:
+    for bound, suffix in _DURATION_BUCKETS:
         if value <= bound:
-            inc_counter(f"{name}_le_{_bound_suffix(bound)}", 1, base)
+            inc_counter(f"{name}_le_{suffix}", 1, base)
     inc_counter(f"{name}_sum", value, base)
     inc_counter(f"{name}_count", 1, base)

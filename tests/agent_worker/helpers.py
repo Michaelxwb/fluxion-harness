@@ -11,7 +11,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.task_events import EntityType
 from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution, TaskSchedule
@@ -33,7 +32,7 @@ from muad_contracts import (
     TaskStatus,
     TaskType,
 )
-from muad_contracts.platform_settings import default_platform_settings
+from muad_contracts.platform_settings import PlatformSettingsSnapshot, default_platform_settings
 from muad_contracts.snapshot import snapshot_hash
 from sqlalchemy import event, func, select
 

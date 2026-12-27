@@ -1,0 +1,39 @@
+{
+  "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+  "input": "019-direct-1 through 019-direct-8",
+  "scope": "Paired resampling of 8 complete warm runs with replacement. 2000 draws, Python Random seed 19. Recompute pooled nearest rank quantiles, total count over wall time and CPU per request. Differences in percent (new / old - 1) * 100. Small sample, exploratory intervals only, not a noninferiority test. No SQL in this experiment.",
+  "observed_delta_pct": {
+    "req_s": 0.311,
+    "cpu_us": -0.4214,
+    "p50_us": -1.2498,
+    "p95_us": -0.4141,
+    "p99_us": 0.5493
+  },
+  "bootstrap_percentile_delta_pct": {
+    "req_s": {
+      "2.5": -0.4723,
+      "50": 0.2938,
+      "97.5": 1.2094
+    },
+    "cpu_us": {
+      "2.5": -1.396,
+      "50": -0.4117,
+      "97.5": 0.4162
+    },
+    "p50_us": {
+      "2.5": -1.5532,
+      "50": -1.2488,
+      "97.5": -1.0441
+    },
+    "p95_us": {
+      "2.5": -2.3791,
+      "50": -0.458,
+      "97.5": 1.7462
+    },
+    "p99_us": {
+      "2.5": -6.0902,
+      "50": 0.7476,
+      "97.5": 6.2948
+    }
+  }
+}

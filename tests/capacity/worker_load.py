@@ -12,9 +12,9 @@ from datetime import datetime, timedelta
 import httpx
 from muad_agent_worker.application.schedule_admission import RevisionDelivery
 from muad_agent_worker.infrastructure.models.task import TaskExecution, TaskSchedule, TaskScheduleRevision
-from muad_agent_worker.infrastructure.platform_settings_client import ConsolePlatformSettingsClient
 from muad_agent_worker.scheduler.client import ConsoleResolveClient
 from muad_agent_worker.scheduler.service import DueSchedule, SchedulerLoop
+from muad_api.platform_settings import ConsolePlatformSettingsClient
 from muad_common import SharedSettings
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker, create_async_engine
@@ -123,7 +123,7 @@ class WorkerLoad:
             loop = SchedulerLoop(
                 sessions, ConsoleResolveClient(self.console_url, client, service_token=self.token),
                 settings=settings, settings_client=ConsolePlatformSettingsClient(
-                    self.console_url, service_token=self.token, client=client,
+                    self.console_url, caller="worker", service_token=self.token, client=client,
                 ),
             )
             prepared, failed, invalid = await loop._prepare_batch(items, now, {}, set())

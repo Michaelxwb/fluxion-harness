@@ -1,0 +1,350 @@
+[
+  {
+    "src": "C",
+    "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+    "drain": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "readiness": {
+      "members": {
+        "muad-console-platform": 2,
+        "muad-agent-runtime": 8,
+        "muad-agent-worker": 4,
+        "muad-im-gateway": 2
+      },
+      "wait_ms": 94,
+      "console_checks": [
+        {
+          "ms": 928,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "200"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        },
+        {
+          "ms": 3892,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "200"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        }
+      ],
+      "via_nginx": [
+        200,
+        200
+      ]
+    },
+    "replays": 0,
+    "extra_calls": 0,
+    "previous": {
+      "rows": 0,
+      "files": []
+    },
+    "saved": {
+      "rows": 2,
+      "files": [
+        "f805585a85a100818bba"
+      ]
+    },
+    "run": "55141febe370d6790a9a",
+    "remaining": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "runs": 3,
+    "calls": 1
+  },
+  {
+    "src": "D",
+    "image": "sha256:a369bcdbd14bd5a98a952d063fc69000d8dbc69a103757f6284dd2ad46449098",
+    "drain": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "readiness": {
+      "members": {
+        "muad-console-platform": 2,
+        "muad-agent-runtime": 8,
+        "muad-agent-worker": 4,
+        "muad-im-gateway": 2
+      },
+      "wait_ms": 2293,
+      "console_checks": [
+        {
+          "ms": 3972,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "URLError",
+              "200",
+              "URLError",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "000",
+              "000"
+            ],
+            "muad-im-gateway": [
+              "URLError",
+              "URLError"
+            ]
+          }
+        },
+        {
+          "ms": 6912,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "200"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        },
+        {
+          "ms": 9871,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "200"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        }
+      ],
+      "via_nginx": [
+        200,
+        200
+      ]
+    },
+    "replays": 1,
+    "extra_calls": 0,
+    "previous": {
+      "rows": 2,
+      "files": [
+        "f805585a85a100818bba"
+      ]
+    },
+    "saved": {
+      "rows": 4,
+      "files": [
+        "f805585a85a100818bba",
+        "aae58681bb08cf7e998d"
+      ]
+    },
+    "run": "ab79f7ac347a4a998413",
+    "remaining": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "runs": 4,
+    "calls": 1
+  },
+  {
+    "src": "C",
+    "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+    "drain": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "readiness": {
+      "members": {
+        "muad-console-platform": 2,
+        "muad-agent-runtime": 8,
+        "muad-agent-worker": 4,
+        "muad-im-gateway": 2
+      },
+      "wait_ms": 2312,
+      "console_checks": [
+        {
+          "ms": 3931,
+          "probes": {
+            "muad-agent-runtime": [
+              "URLError",
+              "200",
+              "200",
+              "URLError",
+              "200",
+              "URLError",
+              "URLError",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "000"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        },
+        {
+          "ms": 6899,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "200"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        },
+        {
+          "ms": 9876,
+          "probes": {
+            "muad-agent-runtime": [
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200",
+              "200"
+            ],
+            "muad-nginx": [
+              "200",
+              "200"
+            ],
+            "muad-im-gateway": [
+              "200",
+              "200"
+            ]
+          }
+        }
+      ],
+      "via_nginx": [
+        200,
+        200
+      ]
+    },
+    "replays": 2,
+    "extra_calls": 0,
+    "previous": {
+      "rows": 4,
+      "files": [
+        "f805585a85a100818bba",
+        "aae58681bb08cf7e998d"
+      ]
+    },
+    "saved": {
+      "rows": 6,
+      "files": [
+        "f805585a85a100818bba",
+        "aae58681bb08cf7e998d",
+        "834e5661b9d4c37d86ab"
+      ]
+    },
+    "run": "86d565b563dbe8c189b9",
+    "remaining": {
+      "runtime.run_record": 0,
+      "task.task_execution": 0,
+      "task.task_delivery": 0,
+      "task.message_outbox": 0,
+      "workspace": 0,
+      "ready": 0,
+      "runs": 0
+    },
+    "runs": 5,
+    "calls": 1
+  }
+]

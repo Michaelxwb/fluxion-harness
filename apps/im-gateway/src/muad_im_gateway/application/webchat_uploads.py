@@ -41,6 +41,7 @@ from muad_artifact_store.immutable import STREAM_CHUNK_BYTES
 from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX, UploadPublication
 from muad_contracts import ALLOWED_ATTACHMENT_MEDIA_TYPES
 from muad_contracts.channel import AttachmentKind
+from muad_contracts.platform_settings import PlatformSettingsClient, PlatformSettingsSnapshot
 from muad_contracts.webchat import WebchatUpload, WebchatUploadRegistration
 from muad_logging import get_logger
 from pydantic import ValidationError
@@ -48,7 +49,6 @@ from pydantic import ValidationError
 from .chat_principal import ChatIdentity
 from .inbound_attachments import kind_for
 from .platform_settings import resolve_platform_settings
-from .ports import PlatformSettingsClient, PlatformSettingsSnapshot
 from .webchat_core import WEBCHAT_CHANNEL, ChatSurface
 from .webchat_service import WebchatEntrySource, resolve_authorized_entry
 

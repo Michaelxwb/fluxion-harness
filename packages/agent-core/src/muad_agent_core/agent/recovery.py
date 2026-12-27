@@ -25,7 +25,12 @@ from .failure import (
     record_unverified_write,
     update_failure_state,
 )
-from .termination import FailureState
+from .termination import (
+    FailureState,
+    artifact_refs_from_payload,
+    registration_failures_from_payload,
+    required_artifact_count,
+)
 
 NOT_EXECUTED_CODE = "TOOL_NOT_EXECUTED"
 OUTCOME_UNKNOWN_CODE = "OUTCOME_UNKNOWN"
@@ -541,15 +546,19 @@ def _progress_fact(value: object) -> tuple[str, int, int, int, str] | None:
     return None
 
 
+def _text_field(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
     outcome = payload.get("outcome")
     outcome_map = outcome if isinstance(outcome, Mapping) else {}
     phase = payload.get("handler_entered")
-    attempt = payload.get("attempt")
-    content = payload.get("content")
-    if not isinstance(content, str):
-        legacy = payload.get("result")
-        content = legacy if isinstance(legacy, str) else ""
+    content = _text_field(payload.get("content"))
+    if content is None:
+        content = _text_field(payload.get("result")) or ""
+    owner = _text_field(outcome_map.get("action_owner"))
+    known = outcome_map.get("hint_known")
     return CompletedFact(
         call_id=call_id,
         tool_name=str(payload.get("tool_name") or ""),
@@ -557,16 +566,8 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
         content=content,
         business_status=str(outcome_map.get("business_status") or "NOT_APPLICABLE"),
         failure_layer=str(outcome_map.get("failure_layer") or "NONE"),
-        error_code=(
-            outcome_map.get("error_code")
-            if isinstance(outcome_map.get("error_code"), str)
-            else None
-        ),
-        error_message=(
-            str(outcome_map["error_message"])
-            if isinstance(outcome_map.get("error_message"), str)
-            else ""
-        ),
+        error_code=_text_field(outcome_map.get("error_code")),
+        error_message=str(_text_field(outcome_map.get("error_message")) or ""),
         retryable=outcome_map.get("retryable") is True,
         exit_code=outcome_map.get("exit_code") if type(outcome_map.get("exit_code")) is int else None,
         review_progress=_progress_fact(outcome_map.get("review_progress")),
@@ -577,38 +578,16 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
         sent=outcome_map.get("sent") is True,
         outcome_known=outcome_map.get("outcome_known") is not False,
         handler_entered=phase if isinstance(phase, bool) else None,
-        attempt=attempt if isinstance(attempt, str) else None,
-        read_scope=payload["read_scope"] if isinstance(payload.get("read_scope"), str) else None,
-        source_tool_call_id=(
-            source
-            if isinstance(source := outcome_map.get("source_tool_call_id"), str)
-            else ""
-        ),
-        action_owner=(
-            owner
-            if isinstance(owner := outcome_map.get("action_owner"), str)
-            and owner in {"USER", "ADMIN", "NONE"}
-            else None
-        ),
-        hint_known=(
-            outcome_map["hint_known"]
-            if isinstance(outcome_map.get("hint_known"), bool)
-            else None
-        ),
-        artifact_refs=_artifact_refs(outcome_map.get("artifact_refs")),
-        required_count=(
-            outcome_map["required_count"]
-            if isinstance(outcome_map.get("required_count"), int)
-            and not isinstance(outcome_map.get("required_count"), bool)
-            and outcome_map["required_count"] >= 0
-            else 0
-        ),
+        attempt=_text_field(payload.get("attempt")),
+        read_scope=_text_field(payload.get("read_scope")),
+        source_tool_call_id=_text_field(outcome_map.get("source_tool_call_id")) or "",
+        action_owner=owner if owner in {"USER", "ADMIN", "NONE"} else None,
+        hint_known=known if isinstance(known, bool) else None,
+        artifact_refs=artifact_refs_from_payload(outcome_map.get("artifact_refs")),
+        required_count=required_artifact_count(outcome_map.get("required_count")),
         all_required_registered=outcome_map.get("all_required_registered") is True,
-        registration_failures=_registration_failures(
-            outcome_map.get("registration_failures")
-        ),
+        registration_failures=registration_failures_from_payload(outcome_map.get("registration_failures")),
         delivery_fact=DeliveryFact.from_payload(outcome_map.get("delivery_fact")),
-
         artifacts=tuple(
             item for item in payload.get("artifacts") or () if isinstance(item, Mapping)
         ),
@@ -616,29 +595,6 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
             item for item in payload.get("follow_ups") or () if isinstance(item, Mapping)
         ),
     )
-
-
-def _artifact_refs(raw: object) -> tuple[FailureArtifactRef, ...]:
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    refs = [FailureArtifactRef.from_payload(entry) for entry in raw]
-    return tuple(ref for ref in refs if ref is not None)
-
-
-def _registration_failures(raw: object) -> tuple[dict[str, str], ...]:
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    failures: list[dict[str, str]] = []
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        relative_path = entry.get("relative_path")
-        error_code = entry.get("error_code")
-        if isinstance(relative_path, str) and isinstance(error_code, str):
-            failures.append(
-                {"relative_path": relative_path[:512], "error_code": error_code[:128]}
-            )
-    return tuple(failures)
 
 
 def _operation_ready(operation: OperationFact) -> bool:

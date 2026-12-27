@@ -16,13 +16,26 @@ import hashlib
 import io
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
+from muad_agent_core.agent import AgentRunner, AgentRunRequest, AgentRunStatus, RunnerCancelled
+from muad_agent_core.model import ModelRole, ModelToolCall
+from muad_agent_core.tools import (
+    ArtifactRef,
+    ToolCall,
+    ToolCompleted,
+    ToolDefinition,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+)
+from muad_agent_core.tools.result_budget import ToolResultBudget
 from muad_agent_runtime.api.deps import get_artifact_store
 from muad_agent_runtime.application.attachments.task_artifacts import (
     _commit_task_artifact,
@@ -36,14 +49,22 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
 )
 from muad_agent_runtime.main import app
-from muad_api import AppError
+from muad_agent_worker.application.agentic.artifacts import TaskArtifactRoundWriter
+from muad_agent_worker.infrastructure.task_artifact_client import TaskArtifactClient
+from muad_api import AppError, metrics
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_common import SharedSettings
-from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
+from muad_contracts import (
+    TaskArtifactWriteRequest,
+    TaskArtifactWriteResponse,
+    TaskWorkspaceArtifactWriteRequest,
+)
 from sqlalchemy.exc import OperationalError
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
+from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -221,15 +242,126 @@ async def test_write_registers_task_owned_version_without_run(
     assert (artifact_root / row.storage_key).read_bytes() == b"hello task"
 
 
-async def test_workspace_metadata_registration_reads_shared_output(
-    task_tenant: TenantContext,
-    artifact_root: Path,
-    client: AsyncClient,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+_ROUND_BODIES = {"one": "private-body-甲", "two": "private-body-乙", "three": "private-body-丙"}
+
+
+async def _exercise_round(writer: TaskArtifactRoundWriter, fault: str) -> None:
+    calls = [ModelToolCall(key, "echo") for key in _ROUND_BODIES]
+    provider = ScriptedModelProvider([tool_call_reply(*calls), text_reply("done")])
+    registry = ToolRegistry()
+    completed: list[ToolCompleted] = []
+
+    async def echo(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        existing = ArtifactRef(f"old-{call.call_id}", "text/plain")
+        return ToolResult(_ROUND_BODIES[call.call_id], artifacts=(existing,))
+
+    async def record(event: ToolCompleted) -> None:
+        completed.append(event)
+
+    registry.register(ToolDefinition("echo", "echo", {"type": "object"}, ToolEffect.READ, echo))
+    runner = AgentRunner(provider=provider, registry=registry, tool_round_results=writer)
+    request = AgentRunRequest(model_id="m", instructions="i")
+    if fault in {"cancel", "lease"}:
+        error = asyncio.CancelledError if fault == "cancel" else RunnerCancelled
+        with pytest.raises(error, match="cancel round"):
+            await runner.run(request, on_tool_completed=record)
+        assert completed == [] and provider.call_count == 1
+        return
+    result = await runner.run(request, on_tool_completed=record)
+    assert result.status is AgentRunStatus.COMPLETED and result.final_text == "done"
+    tools = [m for m in provider.requests[-1].messages if m.role is ModelRole.TOOL]
+    if fault == "ok":
+        assert [e.tool_call_id for e in completed] == list(_ROUND_BODIES)
+        for event, message in zip(completed, tools, strict=True):
+            original, external = event.artifacts
+            assert original.artifact_id == f"old-{event.tool_call_id}"
+            assert event.content == message.content
+            assert json.loads(event.content)["artifact"]["artifact_id"] == external.artifact_id
+        return
+    assert [(m.tool_call_id, m.content) for m in tools] == list(_ROUND_BODIES.items())
+    assert [
+        (e.tool_call_id, e.status, e.content, [a.artifact_id for a in e.artifacts]) for e in completed
+    ] == [(key, "OK", body, [f"old-{key}"]) for key, body in _ROUND_BODIES.items()]
+
+
+async def _check_round_files(
+    tenant_id: str, execution: uuid.UUID, root: Path, receipts: list[TaskArtifactWriteResponse]
 ) -> None:
-    """Worker 只传元数据；Runtime 从共享 workspace 根读取并发布到产物根。"""
-    execution_id = await _seed_execution(task_tenant)
+    rows = {row.id: row for row in await _rows(tenant_id)}
+    assert len(rows) == len(receipts) == len(_files(root))
+    for receipt, text in zip(receipts, _ROUND_BODIES.values(), strict=False):
+        row = rows[receipt.artifact_id]
+        assert (row.tenant_id, row.task_id, row.run_id) == (tenant_id, execution, None)
+        assert row.artifact_type == "TOOL_RESULT"
+        assert str(row.version) == receipt.version == "1"
+        assert row.checksum == receipt.checksum == _checksum(text.encode())
+        assert row.storage_key == f"tasks/{tenant_id}/{execution}/{row.id}/v{row.version}"
+        assert (root / row.storage_key).read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("fault", ["ok", "reject", "lost", "late", "cancel", "lease"])
+async def test_worker_round_preserves_remote_evidence_and_stops_on_failure(
+    task_tenant: TenantContext, artifact_root: Path, client: AsyncClient, fault: str,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, execution = task_tenant.tenant_id, await _seed_execution(task_tenant)
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    requests: list[httpx.Request] = []
+    receipts: list[TaskArtifactWriteResponse] = []
+
+    async def deliver(request: httpx.Request) -> Response:
+        response = await client.post(request.url.path, headers=request.headers, content=request.content)
+        receipts.append(TaskArtifactWriteResponse.model_validate(_data(response)))
+        return Response(response.status_code, content=response.content)
+
+    async def intercept(request: httpx.Request) -> Response:
+        requests.append(request)
+        if len(requests) == 1 or fault == "ok":
+            return await deliver(request)
+        if fault == "reject":
+            return Response(503, json={"code": "untrusted-marker"})
+        if fault == "cancel":
+            raise asyncio.CancelledError("cancel round")
+        if fault == "lease":
+            raise RunnerCancelled("cancel round")
+        if fault == "lost":
+            await deliver(request)
+        raise httpx.ReadTimeout("untrusted-marker")
+
+    async with AsyncClient(transport=httpx.MockTransport(intercept)) as transport:
+        writer = TaskArtifactRoundWriter(
+            TaskArtifactClient("http://runtime", transport), ToolResultBudget(1, 1, 1, 1),
+            tenant_id=tenant_id, execution_id=execution,
+        )
+        await _exercise_round(writer, fault)
+    attempts = 3 if fault == "ok" else 2
+    assert [(r.method, r.url.path) for r in requests] == [("POST", "/internal/artifacts")] * attempts
+    assert len(receipts) == {"ok": 3, "lost": 2}.get(fault, 1)
+    await _check_round_files(tenant_id, execution, artifact_root, receipts)
+    if fault == "late":
+        await deliver(requests[1])  # 客户端已回退，才将暂存的第二个请求交给 Runtime。
+        assert len(receipts) == 2
+        await _check_round_files(tenant_id, execution, artifact_root, receipts)
+    _check_round_observations(caplog, failed=fault in {"reject", "lost", "late"})
+
+
+def _check_round_observations(caplog: pytest.LogCaptureFixture, *, failed: bool) -> None:
+    warnings = [r for r in caplog.records if r.message == "tool_round_results_failed"]
+    assert len(warnings) == int(failed)
+    for warning in warnings:
+        assert warning.results == 3 and warning.error_type == "ROUND_WRITE_FAILED"
+        assert warning.exc_info is None
+    rendered = metrics.render_metrics()
+    samples = [line for line in rendered.splitlines() if line.startswith("context_compaction_total")]
+    expected = 'context_compaction_total{layer="tool_results",status="FAILED"} 1'
+    assert samples == ([expected] if failed else [])
+    observations = repr([vars(r) for r in caplog.records]) + rendered
+    assert "untrusted-marker" not in observations and "private-body" not in observations
+
+
+def _workspace_output(
+    tmp_path: Path, task_tenant: TenantContext, execution_id: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> tuple[bytes, TaskWorkspaceArtifactWriteRequest]:
     workspace_root = tmp_path / "workspaces"
     output = (
         workspace_root
@@ -259,7 +391,19 @@ async def test_workspace_metadata_registration_reads_shared_output(
         attempt=0,
         lease_epoch=0,
     )
+    return content, body
 
+
+async def test_workspace_metadata_registration_reads_shared_output(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker 只传元数据；Runtime 从共享 workspace 根读取并发布到产物根。"""
+    execution_id = await _seed_execution(task_tenant)
+    content, body = _workspace_output(tmp_path, task_tenant, execution_id, monkeypatch)
     from muad_agent_runtime.application.attachments import task_artifacts
 
     metric_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -269,10 +413,9 @@ async def test_workspace_metadata_registration_reads_shared_output(
         metric_calls.append((args, kwargs))
         original(*args, **kwargs)
 
-    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
     monkeypatch.setattr(task_artifacts, "record_output_registration", spy)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         response = await client.post(
             "/internal/artifacts/workspace",
             json=body.model_dump(mode="json"),

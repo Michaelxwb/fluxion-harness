@@ -1,0 +1,198 @@
+{
+ "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+ "method": "SharedSettings accepts string, client construction and first GET, mock transport. Port and control cases are invalid authority and control character",
+ "data": {
+  "runtime/borrowed/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "runtime/borrowed/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "runtime/borrowed/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/borrowed/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/borrowed/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/borrowed/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/owned/port": {
+   "old": "construct/InvalidURL",
+   "new": "construct/InvalidURL"
+  },
+  "runtime/owned/control": {
+   "old": "construct/InvalidURL",
+   "new": "construct/InvalidURL"
+  },
+  "runtime/owned/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/owned/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/owned/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "runtime/owned/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/borrowed/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "worker/borrowed/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "worker/borrowed/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/borrowed/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/borrowed/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/borrowed/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/owned/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "worker/owned/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "worker/owned/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/owned/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/owned/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "worker/owned/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/borrowed/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "gateway/borrowed/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "gateway/borrowed/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/borrowed/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/borrowed/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/borrowed/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/owned/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "gateway/owned/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "gateway/owned/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/owned/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/owned/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "gateway/owned/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/borrowed/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "connector/borrowed/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "connector/borrowed/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/borrowed/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/borrowed/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/borrowed/unicode": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/owned/port": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "connector/owned/control": {
+   "old": "read/InvalidURL",
+   "new": "read/InvalidURL"
+  },
+  "connector/owned/http": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/owned/https_subdir": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/owned/ipv6": {
+   "old": "success",
+   "new": "success"
+  },
+  "connector/owned/unicode": {
+   "old": "success",
+   "new": "success"
+  }
+ }
+}

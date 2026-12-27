@@ -19,6 +19,7 @@ from muad_contracts import TaskToolOperationCancelRequest, TaskToolOperationOwne
 from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..infrastructure.db_clock import database_now
 from .schedule_lifecycle import RemoteCancel
 from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 
@@ -95,7 +96,6 @@ async def dispatch_remote_cancels(
     tenant_id: str,
     items: tuple[RemoteCancel, ...],
     canceller: ToolOperationCanceller | None,
-    now: datetime,
 ) -> RemoteCancelReport:
     """提交后执行远端取消并写结果证据；本函数自己提交证据事务。
 
@@ -103,6 +103,7 @@ async def dispatch_remote_cancels(
     """
     if not items or canceller is None:
         return RemoteCancelReport()
+    now = await database_now(session)
     confirmed = failed = 0
     for item in items:
         try:

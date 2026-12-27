@@ -18,25 +18,26 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    PANEL_EXTERNALS,
+    SRC,
+    bundle_with_semi_stub,
+    compile_tsx,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/model-management"
 SERVICE_TS = MODULE / "services/modelDeployments.ts"
 PANEL_TSX = MODULE / "ModelDeploymentPanel.tsx"
 SHEET_TSX = MODULE / "ModelDetailSideSheet.tsx"
 CLIENT_TS = SRC / "api/client.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CANARY = "sk-canary-287"
 MODEL_ID = "33333333-3333-4333-8333-333333333333"
@@ -324,18 +325,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包真实 service（含共享传输）并驱动真实 axios 拦截器。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -347,28 +339,9 @@ def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
     )
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'deployments.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "deployments.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -590,29 +563,11 @@ def test_detail_sheet_mounts_member_tab_with_budget_facts() -> None:
 
 def test_member_panel_compiles_to_real_typescript_artifacts(tmp_path: Path) -> None:
     """TypeScript 编译产物：真实 TSX（面板 + 详情）经 esbuild 编译成 ESM。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     for name, source in (("panel", PANEL_TSX), ("sheet", SHEET_TSX)):
         outfile = tmp_path / f"{name}.mjs"
-        completed = subprocess.run(
-            [
-                str(ESBUILD),
-                str(source),
-                "--bundle",
-                "--format=esm",
-                "--loader:.tsx=tsx",
-                f"--outfile={outfile}",
-                "--external:react",
-                "--external:react-i18next",
-                "--external:@douyinfe/semi-ui",
-                "--external:@douyinfe/semi-icons",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        assert completed.returncode == 0, f"{name} 编译失败：{completed.stderr}"
-        artifact = outfile.read_text(encoding="utf-8")
+        artifact = compile_tsx(source, outfile, externals=PANEL_EXTERNALS, failure=f"{name} 编译失败")
         assert CANARY not in artifact
     assert "model-member-panel" in (tmp_path / "panel.mjs").read_text(encoding="utf-8"), (
         "编译产物必须包含面板本身（不是空转）"

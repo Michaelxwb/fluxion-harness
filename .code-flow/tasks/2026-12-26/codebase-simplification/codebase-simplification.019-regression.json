@@ -1,0 +1,182 @@
+{
+ "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+ "method": "code-flow task finish TASK-019, sequential, isolated DB, required pytest with skips forbidden, capacity_load omitted. Each run uses the same declarations. Previous failures retained, not pooled.",
+ "files": 82,
+ "declarations": 4,
+ "trials": [
+  {
+   "ok": false,
+   "exercises": [
+    {
+     "id": "simplify-019",
+     "exit": 0,
+     "counts": {
+      "collected": 302,
+      "executed": 302,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 71.71
+    },
+    {
+     "id": "simplify-019-msswweb",
+     "exit": 0,
+     "counts": {
+      "collected": 43,
+      "executed": 43,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 19.49
+    },
+    {
+     "id": "simplify-019-runtime",
+     "exit": 2,
+     "counts": {
+      "collected": 692,
+      "executed": 692,
+      "failed": 3,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 325.66
+    },
+    {
+     "id": "simplify-019-services",
+     "exit": null,
+     "counts": null,
+     "warnings": 0,
+     "pytest_seconds": null
+    }
+   ],
+   "failed_cases": [
+    "tests/agent_runtime/test_finalize_failed_append_many.py::test_finalize_run_retries_transient_error_once",
+    "tests/agent_runtime/test_finalize_failed_append_many.py::test_finalize_run_replays_after_commit_response_lost",
+    "tests/agent_runtime/test_read_path_query_rewrites.py::test_get_run_and_checkpoint_project_narrow_columns"
+   ]
+  },
+  {
+   "ok": false,
+   "exercises": [
+    {
+     "id": "simplify-019",
+     "exit": 0,
+     "counts": {
+      "collected": 302,
+      "executed": 302,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 70.12
+    },
+    {
+     "id": "simplify-019-msswweb",
+     "exit": 0,
+     "counts": {
+      "collected": 43,
+      "executed": 43,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 21.02
+    },
+    {
+     "id": "simplify-019-runtime",
+     "exit": 0,
+     "counts": {
+      "collected": 692,
+      "executed": 692,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 318.66
+    },
+    {
+     "id": "simplify-019-services",
+     "exit": 2,
+     "counts": {
+      "collected": 379,
+      "executed": 379,
+      "failed": 1,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 4,
+     "pytest_seconds": 141.23
+    }
+   ],
+   "failed_cases": [
+    "tests/console_internal/test_admission_materials_api.py::test_materials_resolve_model_and_credential_once"
+   ]
+  },
+  {
+   "ok": true,
+   "exercises": [
+    {
+     "id": "simplify-019",
+     "exit": 0,
+     "counts": {
+      "collected": 302,
+      "executed": 302,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 74.03
+    },
+    {
+     "id": "simplify-019-msswweb",
+     "exit": 0,
+     "counts": {
+      "collected": 43,
+      "executed": 43,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 20.95
+    },
+    {
+     "id": "simplify-019-runtime",
+     "exit": 0,
+     "counts": {
+      "collected": 692,
+      "executed": 692,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 317.77
+    },
+    {
+     "id": "simplify-019-services",
+     "exit": 0,
+     "counts": {
+      "collected": 380,
+      "executed": 380,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 4,
+     "pytest_seconds": 136.6
+    }
+   ],
+   "failed_cases": []
+  }
+ ]
+}

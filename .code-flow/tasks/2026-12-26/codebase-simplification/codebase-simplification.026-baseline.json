@@ -1,0 +1,1718 @@
+{
+  "revision": "baseline",
+  "head": "31792f3901d1d7c0a07a78a1f647ce713c522145",
+  "python": "3.12.13",
+  "sqlalchemy": "2.0.52",
+  "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+  "mode": "isolated real PG database, separate monitor, unique Redis test DB, authenticated Uvicorn HTTP loopback, lifespan off",
+  "wire_method": "PostgreSQL binary DataRow bytes from prepared statement attribute types, field lengths and per-row framing. Excludes row descriptions, command messages and TCP/TLS headers. EXPLAIN executes reads, but excludes costs of sending toasted values. Compare stats windows separately.",
+  "profiles": {
+    "baseline": {
+      "skill": {
+        "normal": {
+          "status": 200,
+          "total": 21,
+          "rows": 20,
+          "payload_digest": "af2c2b65418f166e66a48dc960f40041d36e2ad57c4629b12bcfa3e95510de6e",
+          "response_bytes": 4081,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.03
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 20,
+            "data_row_bytes": 4711,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.048
+          }
+        },
+        "wide": {
+          "status": 200,
+          "total": 21,
+          "rows": 20,
+          "payload_digest": "ac45e78f5e9290a2e7cdb2925007dc97b4aaad6c3942bced4ac14cfe7f495a1f",
+          "response_bytes": 4101,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.037
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 20,
+            "data_row_bytes": 332631,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.058
+          }
+        },
+        "last": {
+          "status": 200,
+          "total": 21,
+          "rows": 1,
+          "payload_digest": "c0b5443666bd4fa4ec7493ce1d41deda88443e300d3b6b02d6f6bc0b32fa8b35",
+          "response_bytes": 423,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.037
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 16631,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.051
+          }
+        },
+        "empty": {
+          "status": 200,
+          "total": 0,
+          "rows": 0,
+          "payload_digest": "0fc0955ffdd80f7e88dad09bcdc9dad0ca9f9254d09a8f5dc31f4bddc6746662",
+          "response_bytes": 230,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.021
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 0,
+            "data_row_bytes": 0,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.027
+          }
+        },
+        "beyond": {
+          "status": 200,
+          "total": 21,
+          "rows": 0,
+          "payload_digest": "4d59f7d1936ba93bf163535c953c5bc46b32e7fb18a371b9076308d06569636c",
+          "response_bytes": 231,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.038
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 0,
+            "data_row_bytes": 0,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.044
+          }
+        },
+        "all": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "4e6df61c19019c69752fc5074b68c500893a4772a1d1576173634924030803d5",
+          "response_bytes": 421,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.024
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.031
+          }
+        },
+        "single": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "4e6df61c19019c69752fc5074b68c500893a4772a1d1576173634924030803d5",
+          "response_bytes": 421,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.032
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.039
+          }
+        },
+        "foreign": {
+          "status": 404,
+          "code": "COMMON_NOT_FOUND",
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10"
+          ]
+        },
+        "deleted": {
+          "status": 404,
+          "code": "COMMON_NOT_FOUND",
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10"
+          ]
+        },
+        "soft": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "9e5ab9843bf421ced49545c81e9c42337887317111d514d258454c472d839ec4",
+          "response_bytes": 421,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.03
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.042
+          }
+        },
+        "bad": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "33e77fb81c0f09ddf9b474484ed562c935c40578858ca3c73e9afdbf481cecc2",
+          "response_bytes": 420,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.029
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.048
+          }
+        },
+        "tie": {
+          "status": 200,
+          "total": 27,
+          "rows": 20,
+          "payload_digest": "b615e4f9a2b70ac1090dc7965b7b4c56b0dd351ac0e601b86893a1fd9247954e",
+          "response_bytes": 4080,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "473b98c3406d7d10",
+            "46bafb03a1b28854",
+            "a832085e2632ea51"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.03
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 20,
+            "data_row_bytes": 4710,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.053
+          }
+        }
+      },
+      "mcp": {
+        "normal": {
+          "status": 200,
+          "total": 21,
+          "rows": 20,
+          "payload_digest": "af2c2b65418f166e66a48dc960f40041d36e2ad57c4629b12bcfa3e95510de6e",
+          "response_bytes": 4081,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.039
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 20,
+            "data_row_bytes": 4711,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.071
+          }
+        },
+        "wide": {
+          "status": 200,
+          "total": 21,
+          "rows": 20,
+          "payload_digest": "ac45e78f5e9290a2e7cdb2925007dc97b4aaad6c3942bced4ac14cfe7f495a1f",
+          "response_bytes": 4101,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.031
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 20,
+            "data_row_bytes": 332631,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.038
+          }
+        },
+        "last": {
+          "status": 200,
+          "total": 21,
+          "rows": 1,
+          "payload_digest": "c0b5443666bd4fa4ec7493ce1d41deda88443e300d3b6b02d6f6bc0b32fa8b35",
+          "response_bytes": 423,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.017
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 16631,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.022
+          }
+        },
+        "empty": {
+          "status": 200,
+          "total": 0,
+          "rows": 0,
+          "payload_digest": "0fc0955ffdd80f7e88dad09bcdc9dad0ca9f9254d09a8f5dc31f4bddc6746662",
+          "response_bytes": 230,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.022
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 0,
+            "data_row_bytes": 0,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.034
+          }
+        },
+        "beyond": {
+          "status": 200,
+          "total": 21,
+          "rows": 0,
+          "payload_digest": "4d59f7d1936ba93bf163535c953c5bc46b32e7fb18a371b9076308d06569636c",
+          "response_bytes": 231,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.018
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 0,
+            "data_row_bytes": 0,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.026
+          }
+        },
+        "all": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "4e6df61c19019c69752fc5074b68c500893a4772a1d1576173634924030803d5",
+          "response_bytes": 421,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.014
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.018
+          }
+        },
+        "single": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "4e6df61c19019c69752fc5074b68c500893a4772a1d1576173634924030803d5",
+          "response_bytes": 421,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.021
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.038
+          }
+        },
+        "foreign": {
+          "status": 404,
+          "code": "COMMON_NOT_FOUND",
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947"
+          ]
+        },
+        "deleted": {
+          "status": 404,
+          "code": "COMMON_NOT_FOUND",
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947"
+          ]
+        },
+        "soft": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "9e5ab9843bf421ced49545c81e9c42337887317111d514d258454c472d839ec4",
+          "response_bytes": 421,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.031
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.032
+          }
+        },
+        "bad": {
+          "status": 200,
+          "total": 1,
+          "rows": 1,
+          "payload_digest": "33e77fb81c0f09ddf9b474484ed562c935c40578858ca3c73e9afdbf481cecc2",
+          "response_bytes": 420,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.031
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 1,
+            "data_row_bytes": 235,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.032
+          }
+        },
+        "tie": {
+          "status": 200,
+          "total": 27,
+          "rows": 20,
+          "payload_digest": "b615e4f9a2b70ac1090dc7965b7b4c56b0dd351ac0e601b86893a1fd9247954e",
+          "response_bytes": 4080,
+          "queries": [
+            "account",
+            "account",
+            "account",
+            "resource",
+            "grant_count",
+            "grant_rows"
+          ],
+          "fingerprints": [
+            "a2f92eca314c78b1",
+            "4fcd908b1971ab89",
+            "a7d4c6a389143181",
+            "f69728ffee2bb947",
+            "24f2685205bcd30e",
+            "7303b1ac6876f6fa"
+          ],
+          "grant_count": {
+            "columns": 1,
+            "metadata": false,
+            "rows": 1,
+            "data_row_bytes": 19,
+            "shape": [
+              "Aggregate",
+              [
+                "Hash Join",
+                [
+                  "Seq Scan"
+                ],
+                [
+                  "Hash",
+                  [
+                    "Seq Scan"
+                  ]
+                ]
+              ]
+            ],
+            "width": 8,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.022
+          },
+          "grant_rows": {
+            "columns": 17,
+            "metadata": true,
+            "rows": 20,
+            "data_row_bytes": 4710,
+            "shape": [
+              "Limit",
+              [
+                "Sort",
+                [
+                  "Hash Join",
+                  [
+                    "Seq Scan"
+                  ],
+                  [
+                    "Hash",
+                    [
+                      "Seq Scan"
+                    ]
+                  ]
+                ]
+              ]
+            ],
+            "width": 171,
+            "hit": 3,
+            "read": 0,
+            "wal": 0,
+            "temp": 0,
+            "exec_ms": 0.034
+          }
+        }
+      }
+    }
+  },
+  "writes": {
+    "baseline": {
+      "skill": {
+        "cross_tenant_post": 404,
+        "forbidden_foreign_post": 403,
+        "denied_remove": 403,
+        "concurrent_posts": [
+          200,
+          200
+        ],
+        "reread_totals": [
+          0,
+          2,
+          1,
+          0
+        ],
+        "all_5_fields_match": true
+      },
+      "mcp": {
+        "cross_tenant_post": 404,
+        "forbidden_foreign_post": 403,
+        "denied_remove": 403,
+        "concurrent_posts": [
+          200,
+          200
+        ],
+        "reread_totals": [
+          0,
+          2,
+          1,
+          0
+        ],
+        "all_5_fields_match": true
+      }
+    }
+  },
+  "cleanup": "isolated datastore released"
+}

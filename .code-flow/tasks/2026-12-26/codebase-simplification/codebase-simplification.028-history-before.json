@@ -1,0 +1,26 @@
+[
+  {
+    "requests": 3,
+    "unchanged": false,
+    "oldUrls": 2,
+    "phase": "SAVED",
+    "clicks": 1,
+    "revoked": 1
+  },
+  {
+    "requests": 3,
+    "unchanged": false,
+    "oldUrls": 2,
+    "phase": "SAVED",
+    "clicks": 1,
+    "revoked": 1
+  },
+  {
+    "requests": 3,
+    "unchanged": false,
+    "oldUrls": 1,
+    "phase": "SAVED",
+    "clicks": 1,
+    "revoked": 1
+  }
+]

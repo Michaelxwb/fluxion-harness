@@ -1,0 +1,1301 @@
+{
+  "revision": "final-fire",
+  "head": "9acbd4bc96d57273eef968b0c412cd7a6fa69508",
+  "python": "3.12.13",
+  "sqlalchemy": "2.0.52",
+  "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+  "mode": "Local real PG Worker SchedulerLoop, controlled Console protocol, wake recorder, branch-equivalence only",
+  "variant": {
+    "before": 362,
+    "after": 340,
+    "sha256": "208020c335e9f4d00424010d7dca3f78855713cf52b8deb298eb71f0fb9eeb58"
+  },
+  "waves": {
+    "fixed": {
+      "admitted": {
+        "elapsed_ms": 26.94,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": true,
+          "fire": [
+            [
+              "EXECUTION_CREATED",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [
+            "QUEUED"
+          ],
+          "fire_events": [
+            "EXECUTION_CREATED"
+          ],
+          "wake": [
+            "CLAIM"
+          ],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "1586c0968b2a405d",
+            "55083ea473566c49",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "with",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "denied": {
+        "elapsed_ms": 7.96,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "QUOTA"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 0,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "ee3dbae10ad28731",
+            "26e797e65e9e96df",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "late_denial": {
+        "elapsed_ms": 12.5,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "QUOTA"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e6fb95205a4ececa",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "ee3dbae10ad28731",
+            "6d40d7b68a1eafce",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "insert",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "reversed": {
+        "elapsed_ms": 11.72,
+        "fact": {
+          "results": [
+            [
+              "PRECHECK_RACED_ALLOW",
+              true
+            ],
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": true,
+          "fire": [
+            [
+              "EXECUTION_CREATED",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [
+            "QUEUED"
+          ],
+          "fire_events": [
+            "EXECUTION_CREATED"
+          ],
+          "wake": [
+            "CLAIM"
+          ],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "39941a04225f903b",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "1586c0968b2a405d",
+            "55083ea473566c49",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "clock",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "with",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "expired": {
+        "elapsed_ms": 10.15,
+        "fact": {
+          "results": [
+            [
+              "LEASE_LOST",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "44d874257c101a25",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock",
+            "quota_guard",
+            "quota"
+          ]
+        }
+      },
+      "stale": {
+        "elapsed_ms": 9.96,
+        "fact": {
+          "results": [
+            [
+              "LEASE_LOST",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "dbc6ba11e8767ffc",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock",
+            "quota_guard",
+            "quota"
+          ]
+        }
+      },
+      "cancelled": {
+        "elapsed_ms": 9.57,
+        "fact": {
+          "results": [
+            [
+              "SUPERSEDED",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "CANCELLED",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "02bb592c2fc59ce8",
+            "982e494fa7eb0271"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock"
+          ]
+        }
+      },
+      "failed": {
+        "elapsed_ms": 10.37,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "FAILED_ADMISSION",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "NEEDS_ATTENTION",
+          "calls": 1,
+          "schedule_events": [
+            "NEEDS_ATTENTION"
+          ],
+          "execution_events": [],
+          "fire_events": [
+            "FAILED_ADMISSION"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "982e494fa7eb0271",
+            "300d0bbf6c73bc1d",
+            "ee3dbae10ad28731",
+            "23351cb647cdaec5",
+            "f2fe73d802d17b4e",
+            "52cfadfbe5ee1733",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "schedule_lock",
+            "clock",
+            "insert",
+            "update",
+            "select",
+            "clock",
+            "insert"
+          ]
+        }
+      },
+      "no_fire": {
+        "elapsed_ms": 5.04,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "MISFIRE"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 0,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "982e494fa7eb0271",
+            "300d0bbf6c73bc1d",
+            "ee3dbae10ad28731",
+            "26e797e65e9e96df",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "schedule_lock",
+            "clock",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      }
+    },
+    "shared": {
+      "admitted": {
+        "elapsed_ms": 12.13,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": true,
+          "fire": [
+            [
+              "EXECUTION_CREATED",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [
+            "QUEUED"
+          ],
+          "fire_events": [
+            "EXECUTION_CREATED"
+          ],
+          "wake": [
+            "CLAIM"
+          ],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "1586c0968b2a405d",
+            "55083ea473566c49",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "with",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "denied": {
+        "elapsed_ms": 6.48,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "QUOTA"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 0,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "ee3dbae10ad28731",
+            "26e797e65e9e96df",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "late_denial": {
+        "elapsed_ms": 10.87,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "QUOTA"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e6fb95205a4ececa",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "ee3dbae10ad28731",
+            "6d40d7b68a1eafce",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "insert",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "reversed": {
+        "elapsed_ms": 10.59,
+        "fact": {
+          "results": [
+            [
+              "PRECHECK_RACED_ALLOW",
+              true
+            ],
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": true,
+          "fire": [
+            [
+              "EXECUTION_CREATED",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [
+            "QUEUED"
+          ],
+          "fire_events": [
+            "EXECUTION_CREATED"
+          ],
+          "wake": [
+            "CLAIM"
+          ],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "39941a04225f903b",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "1586c0968b2a405d",
+            "55083ea473566c49",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "clock",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "with",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "expired": {
+        "elapsed_ms": 9.02,
+        "fact": {
+          "results": [
+            [
+              "LEASE_LOST",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "44d874257c101a25",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock",
+            "quota_guard",
+            "quota"
+          ]
+        }
+      },
+      "stale": {
+        "elapsed_ms": 8.93,
+        "fact": {
+          "results": [
+            [
+              "LEASE_LOST",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "dbc6ba11e8767ffc",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock",
+            "quota_guard",
+            "quota"
+          ]
+        }
+      },
+      "cancelled": {
+        "elapsed_ms": 8.52,
+        "fact": {
+          "results": [
+            [
+              "SUPERSEDED",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "CANCELLED",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "02bb592c2fc59ce8",
+            "982e494fa7eb0271"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock"
+          ]
+        }
+      },
+      "failed": {
+        "elapsed_ms": 7.56,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "FAILED_ADMISSION",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "NEEDS_ATTENTION",
+          "calls": 1,
+          "schedule_events": [
+            "NEEDS_ATTENTION"
+          ],
+          "execution_events": [],
+          "fire_events": [
+            "FAILED_ADMISSION"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "982e494fa7eb0271",
+            "300d0bbf6c73bc1d",
+            "ee3dbae10ad28731",
+            "23351cb647cdaec5",
+            "f2fe73d802d17b4e",
+            "52cfadfbe5ee1733",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "schedule_lock",
+            "clock",
+            "insert",
+            "update",
+            "select",
+            "clock",
+            "insert"
+          ]
+        }
+      },
+      "no_fire": {
+        "elapsed_ms": 4.7,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "MISFIRE"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 0,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "982e494fa7eb0271",
+            "300d0bbf6c73bc1d",
+            "ee3dbae10ad28731",
+            "26e797e65e9e96df",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "schedule_lock",
+            "clock",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      }
+    },
+    "rollback": {
+      "admitted": {
+        "elapsed_ms": 9.4,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": true,
+          "fire": [
+            [
+              "EXECUTION_CREATED",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [
+            "QUEUED"
+          ],
+          "fire_events": [
+            "EXECUTION_CREATED"
+          ],
+          "wake": [
+            "CLAIM"
+          ],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "1586c0968b2a405d",
+            "55083ea473566c49",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "with",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "denied": {
+        "elapsed_ms": 5.68,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "QUOTA"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 0,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "ee3dbae10ad28731",
+            "26e797e65e9e96df",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "late_denial": {
+        "elapsed_ms": 9.56,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "QUOTA"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e6fb95205a4ececa",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "ee3dbae10ad28731",
+            "6d40d7b68a1eafce",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "insert",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "reversed": {
+        "elapsed_ms": 10.52,
+        "fact": {
+          "results": [
+            [
+              "PRECHECK_RACED_ALLOW",
+              true
+            ],
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": true,
+          "fire": [
+            [
+              "EXECUTION_CREATED",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [
+            "QUEUED"
+          ],
+          "fire_events": [
+            "EXECUTION_CREATED"
+          ],
+          "wake": [
+            "CLAIM"
+          ],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "39941a04225f903b",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71",
+            "1586c0968b2a405d",
+            "55083ea473566c49",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "clock",
+            "schedule_lock",
+            "quota_guard",
+            "quota",
+            "with",
+            "update",
+            "insert"
+          ]
+        }
+      },
+      "expired": {
+        "elapsed_ms": 11.56,
+        "fact": {
+          "results": [
+            [
+              "LEASE_LOST",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "44d874257c101a25",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock",
+            "quota_guard",
+            "quota"
+          ]
+        }
+      },
+      "stale": {
+        "elapsed_ms": 9.48,
+        "fact": {
+          "results": [
+            [
+              "LEASE_LOST",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "ACTIVE",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "dbc6ba11e8767ffc",
+            "982e494fa7eb0271",
+            "751f836dc8f78c33",
+            "6a5bfa03541f9a71"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock",
+            "quota_guard",
+            "quota"
+          ]
+        }
+      },
+      "cancelled": {
+        "elapsed_ms": 8.56,
+        "fact": {
+          "results": [
+            [
+              "SUPERSEDED",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [],
+          "progress": 0,
+          "status": "CANCELLED",
+          "calls": 1,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "e2d4e6fe12afd2b7",
+            "02bb592c2fc59ce8",
+            "982e494fa7eb0271"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "select",
+            "update",
+            "schedule_lock"
+          ]
+        }
+      },
+      "failed": {
+        "elapsed_ms": 7.58,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "FAILED_ADMISSION",
+              null
+            ]
+          ],
+          "progress": 1,
+          "status": "NEEDS_ATTENTION",
+          "calls": 1,
+          "schedule_events": [
+            "NEEDS_ATTENTION"
+          ],
+          "execution_events": [],
+          "fire_events": [
+            "FAILED_ADMISSION"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "6a5bfa03541f9a71",
+            "3cc06f23633987aa",
+            "982e494fa7eb0271",
+            "300d0bbf6c73bc1d",
+            "ee3dbae10ad28731",
+            "23351cb647cdaec5",
+            "f2fe73d802d17b4e",
+            "52cfadfbe5ee1733",
+            "2b1f088ff98dc37d"
+          ],
+          "roles": [
+            "clock",
+            "quota",
+            "claim",
+            "schedule_lock",
+            "clock",
+            "insert",
+            "update",
+            "select",
+            "clock",
+            "insert"
+          ]
+        }
+      },
+      "no_fire": {
+        "elapsed_ms": 5.0,
+        "fact": {
+          "results": [
+            [
+              "WRITTEN",
+              false
+            ]
+          ],
+          "execution": false,
+          "fire": [
+            [
+              "SKIPPED",
+              "MISFIRE"
+            ]
+          ],
+          "progress": 1,
+          "status": "ACTIVE",
+          "calls": 0,
+          "schedule_events": [],
+          "execution_events": [],
+          "fire_events": [
+            "SKIPPED"
+          ],
+          "wake": [],
+          "fingerprints": [
+            "080760aa84d0aff7",
+            "982e494fa7eb0271",
+            "300d0bbf6c73bc1d",
+            "ee3dbae10ad28731",
+            "26e797e65e9e96df",
+            "525d90521e4c1a26"
+          ],
+          "roles": [
+            "clock",
+            "schedule_lock",
+            "clock",
+            "insert",
+            "update",
+            "insert"
+          ]
+        }
+      }
+    }
+  },
+  "equal": true,
+  "cleanup": "isolated datastore released"
+}

@@ -1,0 +1,2750 @@
+{
+ "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+ "method": "changed Python only, physical lines, top-level test function names checked as a subset and assertion counts compared per module, constructor imports and callers, Null aliases in scripts handled by single direct import",
+ "counts": {
+  "production_old": 31612,
+  "production_new": 31385,
+  "production_original_direct": 5,
+  "production_original_subclass": 0,
+  "original_tests": 573,
+  "added_tests": 5,
+  "assertions_old": 3179,
+  "assertions_new": 3214,
+  "script_old": 1350,
+  "script_new": 1345,
+  "script_original_direct": 0,
+  "script_original_subclass": 0,
+  "test_old": 34716,
+  "test_new": 34693,
+  "test_original_direct": 33,
+  "test_original_subclass": 1
+ },
+ "files": {
+  "apps/agent-runtime/src/muad_agent_runtime/api/deps.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ],
+     [
+      "infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/api/webchat_history.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/continuation_execution.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/executor.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 2,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 2,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/learning_admin_service.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/learning_scheduler.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 1,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 1,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/ports.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/run_admission.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/run_service.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 4,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 4,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/task_tools.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 3,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 3,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/infrastructure/platform_settings_client.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/main.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/metrics.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/api/deps.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/api/schedules.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 1,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 1,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/application/agentic/run.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 1,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 1,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/application/batch_fanout.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/application/ports.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/application/task_service.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/delivery/message_outbox.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/delivery/service.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 2,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 2,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/infrastructure/platform_settings_client.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/main.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ],
+     [
+      "infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/metrics.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/scheduler/service.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ],
+     [
+      "infrastructure.platform_settings_client",
+      "PLATFORM_SETTINGS_TIMEOUT_SEC"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "PLATFORM_SETTINGS_TIMEOUT_SEC"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/worker/assembly.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/agent-worker/src/muad_agent_worker/worker/service.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/console-platform/backend/src/muad_console_platform/api/internal_platform_settings.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/console-platform/backend/src/muad_console_platform/api/internal_runtime.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/console-platform/backend/src/muad_console_platform/metrics.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-connector/src/muad_im_connector/main.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_im_gateway.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "apps/im-connector/src/muad_im_connector/platform_settings.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_im_gateway.application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/api/delivery.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/application/inbound.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 3,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 3,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/application/ports.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/application/reply_locale.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/application/webchat_config.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/application/webchat_uploads.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/infrastructure/platform_settings_client.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/main.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "apps/im-gateway/src/muad_im_gateway/metrics.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "packages/api-kit/src/muad_api/platform_settings.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "packages/contracts/src/muad_contracts/platform_settings.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "scripts/benchmark_delivery.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_agent_worker.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 3,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/memory_confirmation_resume_support.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 4,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 4,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/memory_resume_support.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/settings_source.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "PLATFORM_SETTINGS_TIMEOUT_SEC"
+     ],
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_cancel_hint.py": {
+   "old": {
+    "tests": 11,
+    "assertions": 23,
+    "direct": 0,
+    "subclass": 0,
+    "null": 5,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 11,
+    "assertions": 23,
+    "direct": 0,
+    "subclass": 0,
+    "null": 5,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_activity_write.py": {
+   "old": {
+    "tests": 11,
+    "assertions": 82,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 11,
+    "assertions": 82,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_admission_create.py": {
+   "old": {
+    "tests": 15,
+    "assertions": 89,
+    "direct": 12,
+    "subclass": 1,
+    "null": 2,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_agent_runtime.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 15,
+    "assertions": 89,
+    "direct": 0,
+    "subclass": 1,
+    "null": 2,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_admission_policy.py": {
+   "old": {
+    "tests": 7,
+    "assertions": 32,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_agent_runtime.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 7,
+    "assertions": 32,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_admission_release.py": {
+   "old": {
+    "tests": 13,
+    "assertions": 79,
+    "direct": 11,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_agent_runtime.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 13,
+    "assertions": 79,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_clock_lease.py": {
+   "old": {
+    "tests": 14,
+    "assertions": 92,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 14,
+    "assertions": 92,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_durable_deltas.py": {
+   "old": {
+    "tests": 16,
+    "assertions": 84,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 16,
+    "assertions": 84,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_queue_projection.py": {
+   "old": {
+    "tests": 6,
+    "assertions": 103,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 6,
+    "assertions": 103,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_run_controls.py": {
+   "old": {
+    "tests": 6,
+    "assertions": 40,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 6,
+    "assertions": 40,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_runtime_slots.py": {
+   "old": {
+    "tests": 30,
+    "assertions": 191,
+    "direct": 0,
+    "subclass": 0,
+    "null": 8,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 30,
+    "assertions": 191,
+    "direct": 0,
+    "subclass": 0,
+    "null": 8,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_capacity_webchat_shared_tail.py": {
+   "old": {
+    "tests": 29,
+    "assertions": 155,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 29,
+    "assertions": 155,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_context_protection.py": {
+   "old": {
+    "tests": 10,
+    "assertions": 51,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 10,
+    "assertions": 51,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_continuation_loading.py": {
+   "old": {
+    "tests": 10,
+    "assertions": 62,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 10,
+    "assertions": 62,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_event_group_boundaries.py": {
+   "old": {
+    "tests": 17,
+    "assertions": 95,
+    "direct": 0,
+    "subclass": 0,
+    "null": 4,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 17,
+    "assertions": 95,
+    "direct": 0,
+    "subclass": 0,
+    "null": 4,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_event_tail_batching.py": {
+   "old": {
+    "tests": 33,
+    "assertions": 157,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 33,
+    "assertions": 157,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_finalization_funnel.py": {
+   "old": {
+    "tests": 8,
+    "assertions": 70,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 8,
+    "assertions": 70,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_finalize_failed_append_many.py": {
+   "old": {
+    "tests": 8,
+    "assertions": 59,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 8,
+    "assertions": 62,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_finalize_run_sql.py": {
+   "old": {
+    "tests": 8,
+    "assertions": 66,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 8,
+    "assertions": 66,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_local_skill_wait.py": {
+   "old": {
+    "tests": 42,
+    "assertions": 255,
+    "direct": 0,
+    "subclass": 0,
+    "null": 3,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 42,
+    "assertions": 255,
+    "direct": 0,
+    "subclass": 0,
+    "null": 3,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_memory_injection_attribution.py": {
+   "old": {
+    "tests": 3,
+    "assertions": 27,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 3,
+    "assertions": 27,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_platform_settings_source.py": {
+   "old": {
+    "tests": 7,
+    "assertions": 29,
+    "direct": 3,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_agent_runtime.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 10,
+    "assertions": 44,
+    "direct": 7,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 7
+   },
+   "extra": [
+    "test_invalid_base_is_rejected_before_io_at_the_original_boundary",
+    "test_settings_cancel_propagates_without_failure_or_retry",
+    "test_settings_http_scope_and_ownership"
+   ]
+  },
+  "tests/agent_runtime/test_read_path_query_rewrites.py": {
+   "old": {
+    "tests": 6,
+    "assertions": 24,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 6,
+    "assertions": 28,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_run_empty_reply.py": {
+   "old": {
+    "tests": 6,
+    "assertions": 21,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 6,
+    "assertions": 21,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_run_leases.py": {
+   "old": {
+    "tests": 3,
+    "assertions": 8,
+    "direct": 0,
+    "subclass": 0,
+    "null": 2,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 3,
+    "assertions": 8,
+    "direct": 0,
+    "subclass": 0,
+    "null": 2,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_run_service.py": {
+   "old": {
+    "tests": 41,
+    "assertions": 167,
+    "direct": 0,
+    "subclass": 0,
+    "null": 21,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 41,
+    "assertions": 167,
+    "direct": 0,
+    "subclass": 0,
+    "null": 21,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_runner_executor.py": {
+   "old": {
+    "tests": 25,
+    "assertions": 128,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "PlatformSettingsClient"
+     ],
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 25,
+    "assertions": 128,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_tool_result_materialization.py": {
+   "old": {
+    "tests": 7,
+    "assertions": 50,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 7,
+    "assertions": 50,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_tool_wait_state_machine.py": {
+   "old": {
+    "tests": 32,
+    "assertions": 163,
+    "direct": 0,
+    "subclass": 0,
+    "null": 2,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 32,
+    "assertions": 166,
+    "direct": 0,
+    "subclass": 0,
+    "null": 2,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_runtime/test_worker_error_contract.py": {
+   "old": {
+    "tests": 14,
+    "assertions": 85,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 14,
+    "assertions": 85,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_worker/test_capacity_webchat_worker_wiring.py": {
+   "old": {
+    "tests": 5,
+    "assertions": 52,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 5,
+    "assertions": 53,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/agent_worker/test_schedule_lease_fencing.py": {
+   "old": {
+    "tests": 9,
+    "assertions": 55,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 10,
+    "assertions": 58,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "PLATFORM_SETTINGS_TIMEOUT_SEC"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": [
+    "test_lease_covers_control_read_settings_request_and_write_lock"
+   ]
+  },
+  "tests/agent_worker/test_task_defaults_from_settings.py": {
+   "old": {
+    "tests": 9,
+    "assertions": 48,
+    "direct": 2,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_agent_worker.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 9,
+    "assertions": 48,
+    "direct": 2,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 2
+   },
+   "extra": []
+  },
+  "tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py": {
+   "old": {
+    "tests": 18,
+    "assertions": 136,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 18,
+    "assertions": 136,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/capacity/worker_load.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_agent_worker.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 0,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "tests/console_internal/test_admission_materials_api.py": {
+   "old": {
+    "tests": 4,
+    "assertions": 18,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 4,
+    "assertions": 22,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/console_platform/conftest.py": {
+   "old": {
+    "tests": 0,
+    "assertions": 2,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_agent_runtime.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 0,
+    "assertions": 2,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/contracts/test_platform_settings.py": {
+   "old": {
+    "tests": 2,
+    "assertions": 4,
+    "direct": 0,
+    "subclass": 0,
+    "null": 0,
+    "imports": [],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 3,
+    "assertions": 6,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ],
+     [
+      "muad_contracts.platform_settings",
+      "PlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": [
+    "test_null_reader_returns_independent_empty_documents"
+   ]
+  },
+  "tests/gateway/test_capacity_webchat_client_config_api.py": {
+   "old": {
+    "tests": 7,
+    "assertions": 54,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_im_gateway.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 7,
+    "assertions": 54,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "tests/gateway/test_capacity_webchat_upload_gateway.py": {
+   "old": {
+    "tests": 13,
+    "assertions": 107,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_im_gateway.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 13,
+    "assertions": 107,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  },
+  "tests/gateway/test_inbound.py": {
+   "old": {
+    "tests": 50,
+    "assertions": 122,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_im_gateway.application.ports",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 50,
+    "assertions": 122,
+    "direct": 0,
+    "subclass": 0,
+    "null": 1,
+    "imports": [
+     [
+      "muad_contracts.platform_settings",
+      "NullPlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "extra": []
+  },
+  "tests/gateway/test_progress_settings.py": {
+   "old": {
+    "tests": 18,
+    "assertions": 73,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_im_gateway.infrastructure.platform_settings_client",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 0
+   },
+   "new": {
+    "tests": 18,
+    "assertions": 73,
+    "direct": 1,
+    "subclass": 0,
+    "null": 0,
+    "imports": [
+     [
+      "muad_api.platform_settings",
+      "ConsolePlatformSettingsClient"
+     ]
+    ],
+    "explicit": 1
+   },
+   "extra": []
+  }
+ }
+}

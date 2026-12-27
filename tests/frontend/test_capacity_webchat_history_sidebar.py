@@ -32,16 +32,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE, SRC, bundle, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 SIDEBAR_TSX = MODULE / "components/ConversationSidebar.tsx"
 SHELL_TSX = MODULE / "components/WebchatShell.tsx"
@@ -54,8 +52,6 @@ AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 LOCALES = SRC / "locales"
 DATETIME_TSX = SRC / "components/common/DateTimeText.tsx"
 
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 #: 分组按**页面时区**的自然日：node 侧固定时区，证明日界不是 UTC 日界。
 TZ = "Asia/Shanghai"
@@ -1007,39 +1003,10 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _node_env() -> dict[str, str]:
     env = dict(os.environ)
     env["TZ"] = TZ
     return env
-
-
-def _bundle(tmp_path: Path, entry: Path, outfile: str, *, aliases: tuple[str, ...] = ()) -> Path:
-    """真实 esbuild 打包（node_modules 软链进 tmp，保证真实依赖解析）。"""
-    node_modules = tmp_path / "node_modules"
-    if not node_modules.exists():
-        node_modules.symlink_to(FRONTEND / "node_modules", target_is_directory=True)
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    command.extend(aliases)
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-    return tmp_path / outfile
 
 
 def _fill(source: str, values: dict[str, str]) -> str:
@@ -1051,8 +1018,7 @@ def _fill(source: str, values: dict[str, str]) -> str:
 @pytest.fixture(scope="module")
 def sidebar_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实组件模块 + 真实会话状态/控制器 + 真实 service/传输，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("sidebar-logic")
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -1071,7 +1037,7 @@ def sidebar_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    _bundle(
+    bundle(
         tmp_path,
         entry,
         "sidebar.mjs",
@@ -1095,8 +1061,7 @@ def sidebar_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 @pytest.fixture(scope="module")
 def sidebar_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实组件（真实 Semi + 真实 i18n 资源 + 真实控制器快照）静态渲染成真实编译产物。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("sidebar-render")
     entry = tmp_path / "render.entry.tsx"
@@ -1115,7 +1080,7 @@ def sidebar_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    artifact = _bundle(tmp_path, entry, "render.mjs")
+    artifact = bundle(tmp_path, entry, "render.mjs")
     (tmp_path / "scenarios.json").write_text(
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )

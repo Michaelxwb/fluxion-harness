@@ -12,7 +12,7 @@ from muad_api import AppError
 from muad_api.audit import write_config_audit
 from muad_api.error_codes import ErrorCode
 from muad_contracts.memory import ExperienceCandidate, FactContent, MemoryCategory
-from muad_contracts.platform_settings import LearningSettings, parse_platform_settings
+from muad_contracts.platform_settings import LearningSettings, PlatformSettingsClient, parse_platform_settings
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import (
@@ -31,7 +31,6 @@ from .learning_activation import (
 )
 from .memory_commands import MemoryCommand, MemoryMutation, MemoryWriteContext
 from .memory_service import MemoryService
-from .ports import PlatformSettingsClient
 
 
 def _required_category(row: UserMemory) -> str:

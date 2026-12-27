@@ -1,0 +1,2676 @@
+{
+  "revision": "quota",
+  "head": "9acbd4bc96d57273eef968b0c412cd7a6fa69508",
+  "python": "3.12.13",
+  "sqlalchemy": "2.0.52",
+  "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+  "mode": "Real Worker quota paths, PG, prepared statement replay outside application transaction. Fresh tables, manual stats refresh, warm repeated plans. No buffer cache resets.",
+  "seed": {
+    "schedules": 136,
+    "revisions": 136,
+    "fires": 6528,
+    "tenants": 2,
+    "same_uuid_in_both": true
+  },
+  "quota": {
+    "fresh-same_owner": {
+      "statements": 1,
+      "fingerprints": [
+        "1553df80a4cca94b"
+      ],
+      "n": 8,
+      "total_blocks": 223,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 8,
+        "removed": 0,
+        "hit": 223,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Subquery Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 223,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 2,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Index Scan",
+                    "relation": "task_execution",
+                    "index": "ix_task_execution_actor_user_create_time",
+                    "loops": 1,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 2,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 221,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 221,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 96,
+                        "removed": 0,
+                        "hit": 29,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Index Scan",
+                            "relation": "task_schedule",
+                            "index": "ix_task_schedule_owner",
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 0,
+                            "hit": 2,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 8,
+                            "rows": 12,
+                            "removed": 2,
+                            "hit": 27,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 96,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 192,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "Values Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 223,
+            "read": 0,
+            "children": [
+              {
+                "kind": "CTE Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 223,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Index Scan",
+            "relation": "task_execution",
+            "index": "ix_task_execution_schedule_create_time",
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 112,
+      "fire_loops": 8,
+      "plan_ms": 0.251,
+      "execution_ms": 0.088,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "fresh-different_owners": {
+      "statements": 1,
+      "fingerprints": [
+        "fc4e78162ce7d1c0"
+      ],
+      "n": 8,
+      "total_blocks": 1794,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 8,
+        "removed": 0,
+        "hit": 1794,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Nested Loop",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 1794,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 8,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 8,
+                "rows": 1,
+                "removed": 0,
+                "hit": 1778,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 8,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 1778,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 8,
+                        "rows": 96,
+                        "removed": 0,
+                        "hit": 242,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Index Scan",
+                            "relation": "task_schedule",
+                            "index": "ix_task_schedule_owner",
+                            "loops": 8,
+                            "rows": 8,
+                            "removed": 0,
+                            "hit": 17,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 64,
+                            "rows": 12,
+                            "removed": 2,
+                            "hit": 225,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 768,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 1536,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 8,
+                "rows": 1,
+                "removed": 0,
+                "hit": 16,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Index Scan",
+                    "relation": "task_execution",
+                    "index": "ix_task_execution_actor_user_create_time",
+                    "loops": 8,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 16,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "CTE Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 1794,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 8,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Index Scan",
+            "relation": "task_execution",
+            "index": "ix_task_execution_root_parent_status",
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 896,
+      "fire_loops": 64,
+      "plan_ms": 0.206,
+      "execution_ms": 0.435,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "fresh-separate_tenants": {
+      "statements": 1,
+      "fingerprints": [
+        "f23b3d3f74af5e9e"
+      ],
+      "n": 2,
+      "total_blocks": 301,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 2,
+        "removed": 0,
+        "hit": 301,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Nested Loop",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 301,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 2,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 2,
+                "rows": 1,
+                "removed": 0,
+                "hit": 297,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 2,
+                    "rows": 60,
+                    "removed": 0,
+                    "hit": 297,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 2,
+                        "rows": 60,
+                        "removed": 0,
+                        "hit": 57,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Index Scan",
+                            "relation": "task_schedule",
+                            "index": "ix_task_schedule_owner",
+                            "loops": 2,
+                            "rows": 8,
+                            "removed": 0,
+                            "hit": 5,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 16,
+                            "rows": 8,
+                            "removed": 2,
+                            "hit": 52,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 120,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 240,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 2,
+                "rows": 1,
+                "removed": 0,
+                "hit": 4,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Index Scan",
+                    "relation": "task_execution",
+                    "index": "ix_task_execution_actor_user_create_time",
+                    "loops": 2,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 4,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "CTE Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 301,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 2,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Index Scan",
+            "relation": "task_execution",
+            "index": "ix_task_execution_root_parent_status",
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 160,
+      "fire_loops": 16,
+      "plan_ms": 0.186,
+      "execution_ms": 0.095,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "fresh-single": {
+      "statements": 1,
+      "fingerprints": [
+        "2b599508276bd7ec"
+      ],
+      "n": 1,
+      "total_blocks": 221,
+      "plan": {
+        "kind": "Subquery Scan",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 1,
+        "removed": 0,
+        "hit": 221,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Index Scan",
+                "relation": "task_execution",
+                "index": "ix_task_execution_actor_user_create_time",
+                "loops": 0,
+                "rows": 0,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 221,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Nested Loop",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 96,
+                "removed": 0,
+                "hit": 221,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 29,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule",
+                        "index": "ix_task_schedule_owner",
+                        "loops": 1,
+                        "rows": 8,
+                        "removed": 0,
+                        "hit": 2,
+                        "read": 0,
+                        "children": []
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "schedule_fire",
+                        "index": "ix_schedule_fire_schedule_scheduled",
+                        "loops": 8,
+                        "rows": 12,
+                        "removed": 2,
+                        "hit": 27,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "Index Scan",
+                    "relation": "task_schedule_revision",
+                    "index": "task_schedule_revision_pkey",
+                    "loops": 96,
+                    "rows": 1,
+                    "removed": 0,
+                    "hit": 192,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 112,
+      "fire_loops": 8,
+      "plan_ms": 0.099,
+      "execution_ms": 0.059,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "fresh-locked": {
+      "statements": 2,
+      "fingerprints": [
+        "751f836dc8f78c33",
+        "2b599508276bd7ec"
+      ],
+      "n": 1,
+      "total_blocks": 221,
+      "plan": {
+        "kind": "Subquery Scan",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 1,
+        "removed": 0,
+        "hit": 221,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Index Scan",
+                "relation": "task_execution",
+                "index": "ix_task_execution_actor_user_create_time",
+                "loops": 0,
+                "rows": 0,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 221,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Nested Loop",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 96,
+                "removed": 0,
+                "hit": 221,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 29,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule",
+                        "index": "ix_task_schedule_owner",
+                        "loops": 1,
+                        "rows": 8,
+                        "removed": 0,
+                        "hit": 2,
+                        "read": 0,
+                        "children": []
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "schedule_fire",
+                        "index": "ix_schedule_fire_schedule_scheduled",
+                        "loops": 8,
+                        "rows": 12,
+                        "removed": 2,
+                        "hit": 27,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "Index Scan",
+                    "relation": "task_schedule_revision",
+                    "index": "task_schedule_revision_pkey",
+                    "loops": 96,
+                    "rows": 1,
+                    "removed": 0,
+                    "hit": 192,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 112,
+      "fire_loops": 8,
+      "plan_ms": 0.094,
+      "execution_ms": 0.057,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "analyzed-same_owner": {
+      "statements": 1,
+      "fingerprints": [
+        "1553df80a4cca94b"
+      ],
+      "n": 8,
+      "total_blocks": 133,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 8,
+        "removed": 0,
+        "hit": 133,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Subquery Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Seq Scan",
+                    "relation": "task_execution",
+                    "index": null,
+                    "loops": 1,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 0,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Hash Join",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 133,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Hash Join",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 96,
+                        "removed": 0,
+                        "hit": 129,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Bitmap Heap Scan",
+                            "relation": "schedule_fire",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 1536,
+                            "removed": 160,
+                            "hit": 125,
+                            "read": 0,
+                            "children": [
+                              {
+                                "kind": "Bitmap Index Scan",
+                                "relation": null,
+                                "index": "ix_schedule_fire_status_scheduled",
+                                "loops": 1,
+                                "rows": 1696,
+                                "removed": 0,
+                                "hit": 7,
+                                "read": 0,
+                                "children": []
+                              }
+                            ]
+                          },
+                          {
+                            "kind": "Hash",
+                            "relation": null,
+                            "index": null,
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 0,
+                            "hit": 4,
+                            "read": 0,
+                            "children": [
+                              {
+                                "kind": "Seq Scan",
+                                "relation": "task_schedule",
+                                "index": null,
+                                "loops": 1,
+                                "rows": 8,
+                                "removed": 128,
+                                "hit": 4,
+                                "read": 0,
+                                "children": []
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Hash",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 128,
+                        "removed": 0,
+                        "hit": 4,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule_revision",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 128,
+                            "removed": 8,
+                            "hit": 4,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "Values Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "CTE Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Seq Scan",
+            "relation": "task_execution",
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 1696,
+      "fire_loops": 1,
+      "plan_ms": 0.187,
+      "execution_ms": 0.203,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "analyzed-different_owners": {
+      "statements": 1,
+      "fingerprints": [
+        "fc4e78162ce7d1c0"
+      ],
+      "n": 8,
+      "total_blocks": 1793,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 8,
+        "removed": 0,
+        "hit": 1793,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Nested Loop",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 1793,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 8,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 8,
+                "rows": 1,
+                "removed": 0,
+                "hit": 1793,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 8,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 1793,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 8,
+                        "rows": 96,
+                        "removed": 0,
+                        "hit": 257,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 8,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 32,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 64,
+                            "rows": 12,
+                            "removed": 2,
+                            "hit": 225,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 768,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 1536,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 8,
+                "rows": 1,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Seq Scan",
+                    "relation": "task_execution",
+                    "index": null,
+                    "loops": 8,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 0,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "CTE Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 1793,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 8,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Seq Scan",
+            "relation": "task_execution",
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 896,
+      "fire_loops": 64,
+      "plan_ms": 0.186,
+      "execution_ms": 0.476,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "analyzed-separate_tenants": {
+      "statements": 1,
+      "fingerprints": [
+        "f23b3d3f74af5e9e"
+      ],
+      "n": 2,
+      "total_blocks": 300,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 2,
+        "removed": 0,
+        "hit": 300,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Nested Loop",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 300,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 2,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 2,
+                "rows": 1,
+                "removed": 0,
+                "hit": 300,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 2,
+                    "rows": 60,
+                    "removed": 0,
+                    "hit": 300,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 2,
+                        "rows": 60,
+                        "removed": 0,
+                        "hit": 60,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 2,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 8,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 16,
+                            "rows": 8,
+                            "removed": 2,
+                            "hit": 52,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 120,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 240,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 2,
+                "rows": 1,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Seq Scan",
+                    "relation": "task_execution",
+                    "index": null,
+                    "loops": 2,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 0,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "CTE Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 300,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 2,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Seq Scan",
+            "relation": "task_execution",
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 160,
+      "fire_loops": 16,
+      "plan_ms": 0.178,
+      "execution_ms": 0.102,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "analyzed-single": {
+      "statements": 1,
+      "fingerprints": [
+        "2b599508276bd7ec"
+      ],
+      "n": 1,
+      "total_blocks": 133,
+      "plan": {
+        "kind": "Subquery Scan",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 1,
+        "removed": 0,
+        "hit": 133,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Seq Scan",
+                "relation": "task_execution",
+                "index": null,
+                "loops": 0,
+                "rows": 0,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Hash Join",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 96,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Hash Join",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 129,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Bitmap Heap Scan",
+                        "relation": "schedule_fire",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 1536,
+                        "removed": 160,
+                        "hit": 125,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Bitmap Index Scan",
+                            "relation": null,
+                            "index": "ix_schedule_fire_status_scheduled",
+                            "loops": 1,
+                            "rows": 1696,
+                            "removed": 0,
+                            "hit": 7,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Hash",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 8,
+                        "removed": 0,
+                        "hit": 4,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 4,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "Hash",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 128,
+                    "removed": 0,
+                    "hit": 4,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Seq Scan",
+                        "relation": "task_schedule_revision",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 128,
+                        "removed": 8,
+                        "hit": 4,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 1696,
+      "fire_loops": 1,
+      "plan_ms": 0.112,
+      "execution_ms": 0.201,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "analyzed-locked": {
+      "statements": 2,
+      "fingerprints": [
+        "751f836dc8f78c33",
+        "2b599508276bd7ec"
+      ],
+      "n": 1,
+      "total_blocks": 133,
+      "plan": {
+        "kind": "Subquery Scan",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 1,
+        "removed": 0,
+        "hit": 133,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Seq Scan",
+                "relation": "task_execution",
+                "index": null,
+                "loops": 0,
+                "rows": 0,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Hash Join",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 96,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Hash Join",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 129,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Bitmap Heap Scan",
+                        "relation": "schedule_fire",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 1536,
+                        "removed": 160,
+                        "hit": 125,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Bitmap Index Scan",
+                            "relation": null,
+                            "index": "ix_schedule_fire_status_scheduled",
+                            "loops": 1,
+                            "rows": 1696,
+                            "removed": 0,
+                            "hit": 7,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Hash",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 8,
+                        "removed": 0,
+                        "hit": 4,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 4,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "Hash",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 128,
+                    "removed": 0,
+                    "hit": 4,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Seq Scan",
+                        "relation": "task_schedule_revision",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 128,
+                        "removed": 8,
+                        "hit": 4,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 1696,
+      "fire_loops": 1,
+      "plan_ms": 0.101,
+      "execution_ms": 0.178,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "warm-same_owner": {
+      "statements": 1,
+      "fingerprints": [
+        "1553df80a4cca94b"
+      ],
+      "n": 8,
+      "total_blocks": 133,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 8,
+        "removed": 0,
+        "hit": 133,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Subquery Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Seq Scan",
+                    "relation": "task_execution",
+                    "index": null,
+                    "loops": 1,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 0,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Hash Join",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 133,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Hash Join",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 96,
+                        "removed": 0,
+                        "hit": 129,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Bitmap Heap Scan",
+                            "relation": "schedule_fire",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 1536,
+                            "removed": 160,
+                            "hit": 125,
+                            "read": 0,
+                            "children": [
+                              {
+                                "kind": "Bitmap Index Scan",
+                                "relation": null,
+                                "index": "ix_schedule_fire_status_scheduled",
+                                "loops": 1,
+                                "rows": 1696,
+                                "removed": 0,
+                                "hit": 7,
+                                "read": 0,
+                                "children": []
+                              }
+                            ]
+                          },
+                          {
+                            "kind": "Hash",
+                            "relation": null,
+                            "index": null,
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 0,
+                            "hit": 4,
+                            "read": 0,
+                            "children": [
+                              {
+                                "kind": "Seq Scan",
+                                "relation": "task_schedule",
+                                "index": null,
+                                "loops": 1,
+                                "rows": 8,
+                                "removed": 128,
+                                "hit": 4,
+                                "read": 0,
+                                "children": []
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Hash",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 128,
+                        "removed": 0,
+                        "hit": 4,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule_revision",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 128,
+                            "removed": 8,
+                            "hit": 4,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "Values Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "CTE Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 1,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Seq Scan",
+            "relation": "task_execution",
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 1696,
+      "fire_loops": 1,
+      "plan_ms": 0.196,
+      "execution_ms": 0.199,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "warm-different_owners": {
+      "statements": 1,
+      "fingerprints": [
+        "fc4e78162ce7d1c0"
+      ],
+      "n": 8,
+      "total_blocks": 1793,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 8,
+        "removed": 0,
+        "hit": 1793,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Nested Loop",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 1793,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 8,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 8,
+                "rows": 1,
+                "removed": 0,
+                "hit": 1793,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 8,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 1793,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 8,
+                        "rows": 96,
+                        "removed": 0,
+                        "hit": 257,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 8,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 32,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 64,
+                            "rows": 12,
+                            "removed": 2,
+                            "hit": 225,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 768,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 1536,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 8,
+                "rows": 1,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Seq Scan",
+                    "relation": "task_execution",
+                    "index": null,
+                    "loops": 8,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 0,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "CTE Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 1793,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 8,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 8,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Seq Scan",
+            "relation": "task_execution",
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 896,
+      "fire_loops": 64,
+      "plan_ms": 0.179,
+      "execution_ms": 0.451,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "warm-separate_tenants": {
+      "statements": 1,
+      "fingerprints": [
+        "f23b3d3f74af5e9e"
+      ],
+      "n": 2,
+      "total_blocks": 300,
+      "plan": {
+        "kind": "Hash Join",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 2,
+        "removed": 0,
+        "hit": 300,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Nested Loop",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 300,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 2,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 2,
+                "rows": 1,
+                "removed": 0,
+                "hit": 300,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Nested Loop",
+                    "relation": null,
+                    "index": null,
+                    "loops": 2,
+                    "rows": 60,
+                    "removed": 0,
+                    "hit": 300,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Nested Loop",
+                        "relation": null,
+                        "index": null,
+                        "loops": 2,
+                        "rows": 60,
+                        "removed": 0,
+                        "hit": 60,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 2,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 8,
+                            "read": 0,
+                            "children": []
+                          },
+                          {
+                            "kind": "Index Scan",
+                            "relation": "schedule_fire",
+                            "index": "ix_schedule_fire_schedule_scheduled",
+                            "loops": 16,
+                            "rows": 8,
+                            "removed": 2,
+                            "hit": 52,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Index Scan",
+                        "relation": "task_schedule_revision",
+                        "index": "task_schedule_revision_pkey",
+                        "loops": 120,
+                        "rows": 1,
+                        "removed": 0,
+                        "hit": 240,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "kind": "Aggregate",
+                "relation": null,
+                "index": null,
+                "loops": 2,
+                "rows": 1,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Seq Scan",
+                    "relation": "task_execution",
+                    "index": null,
+                    "loops": 2,
+                    "rows": 0,
+                    "removed": 0,
+                    "hit": 0,
+                    "read": 0,
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "CTE Scan",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 300,
+            "read": 0,
+            "children": []
+          },
+          {
+            "kind": "Hash",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 2,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Values Scan",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 2,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Seq Scan",
+            "relation": "task_execution",
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": []
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 160,
+      "fire_loops": 16,
+      "plan_ms": 0.172,
+      "execution_ms": 0.099,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "warm-single": {
+      "statements": 1,
+      "fingerprints": [
+        "2b599508276bd7ec"
+      ],
+      "n": 1,
+      "total_blocks": 133,
+      "plan": {
+        "kind": "Subquery Scan",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 1,
+        "removed": 0,
+        "hit": 133,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Seq Scan",
+                "relation": "task_execution",
+                "index": null,
+                "loops": 0,
+                "rows": 0,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Hash Join",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 96,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Hash Join",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 129,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Bitmap Heap Scan",
+                        "relation": "schedule_fire",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 1536,
+                        "removed": 160,
+                        "hit": 125,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Bitmap Index Scan",
+                            "relation": null,
+                            "index": "ix_schedule_fire_status_scheduled",
+                            "loops": 1,
+                            "rows": 1696,
+                            "removed": 0,
+                            "hit": 7,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Hash",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 8,
+                        "removed": 0,
+                        "hit": 4,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 4,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "Hash",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 128,
+                    "removed": 0,
+                    "hit": 4,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Seq Scan",
+                        "relation": "task_schedule_revision",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 128,
+                        "removed": 8,
+                        "hit": 4,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 1696,
+      "fire_loops": 1,
+      "plan_ms": 0.148,
+      "execution_ms": 0.199,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    },
+    "warm-locked": {
+      "statements": 2,
+      "fingerprints": [
+        "751f836dc8f78c33",
+        "2b599508276bd7ec"
+      ],
+      "n": 1,
+      "total_blocks": 133,
+      "plan": {
+        "kind": "Subquery Scan",
+        "relation": null,
+        "index": null,
+        "loops": 1,
+        "rows": 1,
+        "removed": 0,
+        "hit": 133,
+        "read": 0,
+        "children": [
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 0,
+            "rows": 0,
+            "removed": 0,
+            "hit": 0,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Seq Scan",
+                "relation": "task_execution",
+                "index": null,
+                "loops": 0,
+                "rows": 0,
+                "removed": 0,
+                "hit": 0,
+                "read": 0,
+                "children": []
+              }
+            ]
+          },
+          {
+            "kind": "Aggregate",
+            "relation": null,
+            "index": null,
+            "loops": 1,
+            "rows": 1,
+            "removed": 0,
+            "hit": 133,
+            "read": 0,
+            "children": [
+              {
+                "kind": "Hash Join",
+                "relation": null,
+                "index": null,
+                "loops": 1,
+                "rows": 96,
+                "removed": 0,
+                "hit": 133,
+                "read": 0,
+                "children": [
+                  {
+                    "kind": "Hash Join",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 96,
+                    "removed": 0,
+                    "hit": 129,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Bitmap Heap Scan",
+                        "relation": "schedule_fire",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 1536,
+                        "removed": 160,
+                        "hit": 125,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Bitmap Index Scan",
+                            "relation": null,
+                            "index": "ix_schedule_fire_status_scheduled",
+                            "loops": 1,
+                            "rows": 1696,
+                            "removed": 0,
+                            "hit": 7,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "kind": "Hash",
+                        "relation": null,
+                        "index": null,
+                        "loops": 1,
+                        "rows": 8,
+                        "removed": 0,
+                        "hit": 4,
+                        "read": 0,
+                        "children": [
+                          {
+                            "kind": "Seq Scan",
+                            "relation": "task_schedule",
+                            "index": null,
+                            "loops": 1,
+                            "rows": 8,
+                            "removed": 128,
+                            "hit": 4,
+                            "read": 0,
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "kind": "Hash",
+                    "relation": null,
+                    "index": null,
+                    "loops": 1,
+                    "rows": 128,
+                    "removed": 0,
+                    "hit": 4,
+                    "read": 0,
+                    "children": [
+                      {
+                        "kind": "Seq Scan",
+                        "relation": "task_schedule_revision",
+                        "index": null,
+                        "loops": 1,
+                        "rows": 128,
+                        "removed": 8,
+                        "hit": 4,
+                        "read": 0,
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "fire_rows_including_filter_rounded": 1696,
+      "fire_loops": 1,
+      "plan_ms": 0.105,
+      "execution_ms": 0.187,
+      "local_tenant_daily": [
+        96,
+        48
+      ],
+      "other_tenant_daily": [
+        24,
+        12
+      ]
+    }
+  },
+  "cleanup": "isolated datastore released"
+}

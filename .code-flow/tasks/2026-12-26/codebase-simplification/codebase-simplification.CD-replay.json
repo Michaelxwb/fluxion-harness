@@ -1,0 +1,56 @@
+{
+  "fixed_inputs": {
+    "bench.py": "2c1949914235ce274c4b3e18bc1138f1856896a6e1167138dec33a8f6f972d6c",
+    "entry.py": "87bbe8a37f2bae20628141c0892b1c4a0670cd716fda81df0a954fafd862549a",
+    "extra.py": "01618cb3a6c9366ae4182355b26bd7aaf1787d4c760b2e4e404f62088480a141",
+    "extrareport.py": "35706a21edaf568e16dd18a55130886cecb2847d509065c2724473fdacdc41bd",
+    "links.py": "27af92e66a484f3cff82184853a718db4b53a4c951fafc85274cae1d39e433c0",
+    "observe.py": "6d5b8138c510817777346d2f4950f4f0e8d6a1910815bc931d511683b2f7feb1",
+    "pair.py": "4008e130f1d8259c258423d94f6c2282861f853624b33a81b3c705a791dea369",
+    "plan.json": "83e613203ed6e451913c3824b931055c7cf03ac0a94403732926fd7dc3935dab",
+    "planlow.json": "397af5a3f0970242f699e2009115af48b663fae93ea8946b3abb1966ecc9ef82",
+    "sitebench.py": "ea38bba647dfe9a10042e165456d3410c5ddf353cff5e7f7e7ef40a39a1578ca",
+    "summarize.py": "626aa78e313200965de00ef6a6b553f474e819789c2a0e0bc0a60eabf584c304"
+  },
+  "reports": [
+    {
+      "pair": "CD",
+      "manifest": "a73d17979efab27ed7a30580edd53eaf7cf651b4e52f837943e83aa1d54fce43",
+      "added_commands": {},
+      "proof": [
+        {
+          "tag": "CD-1",
+          "source": "C",
+          "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+          "source_sha256": "64c163b235ac4d9d54c84eb193e2ec407d8168ddf6863b297d224c95de81d8a7",
+          "nginx_sha256": "672607769f0aa3ae0ee6a19c1ad9d26aee7c96fea4cb7b562554edff0b36b5f7",
+          "ingress_recorded": true
+        },
+        {
+          "tag": "CD-2",
+          "source": "D",
+          "image": "sha256:a369bcdbd14bd5a98a952d063fc69000d8dbc69a103757f6284dd2ad46449098",
+          "source_sha256": "732dfe81ea63a07ec0ae45f337ac95e9744cf0297f41cb2c1145802c30cf23df",
+          "nginx_sha256": "672607769f0aa3ae0ee6a19c1ad9d26aee7c96fea4cb7b562554edff0b36b5f7",
+          "ingress_recorded": true
+        },
+        {
+          "tag": "CD-3",
+          "source": "D",
+          "image": "sha256:a369bcdbd14bd5a98a952d063fc69000d8dbc69a103757f6284dd2ad46449098",
+          "source_sha256": "732dfe81ea63a07ec0ae45f337ac95e9744cf0297f41cb2c1145802c30cf23df",
+          "nginx_sha256": "672607769f0aa3ae0ee6a19c1ad9d26aee7c96fea4cb7b562554edff0b36b5f7",
+          "ingress_recorded": true
+        },
+        {
+          "tag": "CD-4",
+          "source": "C",
+          "image": "sha256:c176de86a7c55a2dfa69ccc146e18625286a9a9fba1ad1834552bf564e41fd84",
+          "source_sha256": "64c163b235ac4d9d54c84eb193e2ec407d8168ddf6863b297d224c95de81d8a7",
+          "nginx_sha256": "672607769f0aa3ae0ee6a19c1ad9d26aee7c96fea4cb7b562554edff0b36b5f7",
+          "ingress_recorded": true
+        }
+      ]
+    }
+  ]
+}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from muad_agent_core.memory.selection import (
@@ -26,11 +26,8 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.memory import (
     ForgetMemoryInput,
-    MemoryCardinality,
-    MemoryPriority,
     RecallMemoryInput,
     RememberMemoryInput,
-    ScopeState,
 )
 from muad_contracts.memory_taxonomy import CORE_PREDICATES
 from muad_contracts.tasks import ContractModel
@@ -92,27 +89,6 @@ def _input[Input: ContractModel](
         if not field and ("predicate" in messages or "taxonomy" in messages):
             raise AppError(ErrorCode.MEMORY_TAXONOMY_INVALID) from None
         raise AppError(codes.get(str(field), default)) from None
-
-
-def _record(row: MemoryCandidateRow) -> MemoryRecord:
-    return MemoryRecord(
-        memory_key=row.memory_key,
-        memory_kind=row.memory_kind,
-        predicate=row.predicate,
-        scope_state=ScopeState(row.scope_state),
-        scope=row.scope,
-        content=cast(dict[str, object], row.content),
-        title=row.title,
-        summary=row.summary,
-        tags=row.tags,
-        cardinality=MemoryCardinality(row.cardinality),
-        priority=MemoryPriority(row.priority),
-        author=row.author,
-        version=row.version,
-        updated_at=row.updated_at,
-        expires_at=row.expires_at,
-        enabled=row.enabled,
-    )
 
 
 def _recall_selection(
@@ -247,7 +223,7 @@ class MemoryToolSet:
                 snapshot = await self._queries.read_snapshot(self._loader.cache.scope)
                 rows = {row.memory_key: row for row in snapshot.rows}
                 records = [
-                    _record(row)
+                    row.as_record()
                     for row in snapshot.rows
                     if (request.memory_kind is None or row.memory_kind == request.memory_kind)
                     and (request.predicate is None or row.predicate == request.predicate)
@@ -272,8 +248,12 @@ class MemoryToolSet:
                 ErrorCode.MEMORY_READ_FAILED.value,
                 retryable=True,
             ) from None
-        if mode == "SEARCH" and limit and has_candidates:
-            record_counter(MEMORY_RECALL_HIT_METRIC, labels={"hit": str(bool(selected)).lower()})
+        self._record_recall(mode, text, len(selected), has_candidates)
+        return ToolResult(text)
+
+    def _record_recall(self, mode: str, text: str, count: int, has_candidates: bool) -> None:
+        if mode == "SEARCH" and has_candidates:
+            record_counter(MEMORY_RECALL_HIT_METRIC, labels={"hit": str(bool(count)).lower()})
         record_counter(MEMORY_RECALL_METRIC, labels={"mode": mode, "outcome": "OK"})
         result_bytes = len(text.encode("utf-8"))
         record_counter(MEMORY_RECALL_BYTES_METRIC, result_bytes)
@@ -281,12 +261,11 @@ class MemoryToolSet:
             "memory_recall_ok",
             extra={
                 "mode": mode,
-                "result_count": len(selected),
+                "result_count": count,
                 "result_bytes": result_bytes,
                 "run_id": str(self._loader.cache.run_id),
             },
         )
-        return ToolResult(text)
 
     def _recall_failed(self, mode: str, reason: str) -> None:
         record_counter(MEMORY_RECALL_METRIC, labels={"mode": mode, "outcome": "ERROR"})

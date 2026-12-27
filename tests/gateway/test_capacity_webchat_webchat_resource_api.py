@@ -45,7 +45,7 @@ from uuid import UUID
 import pytest
 import uvicorn
 from fakes import StubConsole, enabled_snapshot
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 from httpx import Response as HttpResponse
@@ -280,11 +280,16 @@ class _RuntimeProbe:
             ADMISSION_EXECUTION_STATUS_HEADER: json.dumps(EXECUTION_STATUS, ensure_ascii=True),
         }
 
-    def _build_app(self) -> Any:
-        from fastapi import FastAPI
-
+    def _build_app(self) -> FastAPI:
         runtime_app = FastAPI()
+        self._register_runs(runtime_app)
+        self._register_scope(runtime_app)
+        self._register_conversation_list(runtime_app)
+        self._register_detail(runtime_app)
+        self._register_messages(runtime_app)
+        return runtime_app
 
+    def _register_runs(self, runtime_app: FastAPI) -> None:
         @runtime_app.post("/v1/runs")
         async def _create_run(request: Request) -> Response:
             body = json.loads(await request.body() or b"{}")
@@ -320,6 +325,7 @@ class _RuntimeProbe:
             self._record(f"/v1/runs/{run_id}/cancel", request)
             return _json({"run_id": run_id, "status": "CANCELLING", "cancel_requested": True})
 
+    def _register_scope(self, runtime_app: FastAPI) -> None:
         @runtime_app.post("/v1/conversations")
         async def _conversation(request: Request) -> Response:
             body = json.loads(await request.body() or b"{}")
@@ -348,6 +354,7 @@ class _RuntimeProbe:
                 }
             )
 
+    def _register_conversation_list(self, runtime_app: FastAPI) -> None:
         @runtime_app.get("/internal/webchat/entries/{entry_id}/conversations")
         async def _conversations(entry_id: str, request: Request) -> Response:
             self._record(f"/internal/webchat/entries/{entry_id}/conversations", request)
@@ -387,6 +394,7 @@ class _RuntimeProbe:
                 }
             )
 
+    def _register_detail(self, runtime_app: FastAPI) -> None:
         @runtime_app.get("/internal/webchat/conversations/{conversation_id}")
         async def _detail(conversation_id: str, request: Request) -> Response:
             self._record(f"/internal/webchat/conversations/{conversation_id}", request)
@@ -420,6 +428,7 @@ class _RuntimeProbe:
             self._record(f"/internal/webchat/conversations/{conversation_id}", request)
             return _json({"conversation_id": conversation_id, "deleted": True})
 
+    def _register_messages(self, runtime_app: FastAPI) -> None:
         @runtime_app.get("/internal/webchat/conversations/{conversation_id}/messages")
         async def _messages(conversation_id: str, request: Request) -> Response:
             self._record(f"/internal/webchat/conversations/{conversation_id}/messages", request)
@@ -444,8 +453,6 @@ class _RuntimeProbe:
                     "through_seq": 7,
                 }
             )
-
-        return runtime_app
 
     async def _run_stream(self, run_id: UUID) -> AsyncIterator[str]:
         """受理帧后保持打开：网关必须在受理后立即返回，不能持流等待终态。"""
@@ -534,7 +541,7 @@ async def _gateway_client(
     app.state.console_client = console
     app.state.runtime_client = runtime
     app.state.bot_snapshot = snapshot
-    from muad_im_gateway.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
     class EnglishSettings:
         async def fetch_snapshot(self, *, tenant_id: str) -> PlatformSettingsSnapshot:

@@ -9,10 +9,8 @@
 from __future__ import annotations
 
 import json
-import uuid
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +19,6 @@ from muad_agent_core.sandbox import (
     SandboxPolicy,
     SandboxResult,
     WorkspaceLayout,
-    WorkspaceLeaseRecord,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
@@ -38,6 +35,7 @@ from tests.acceptance.user_skill_sandbox.session_support import (
     open_session_chain,
     write_skill_package,
 )
+from tests.workspace_metadata import MemoryWorkspaceMetadata
 
 pytestmark = pytest.mark.integration
 SKILL_NAME = "mssp-session-probe"
@@ -132,18 +130,6 @@ async def test_workspace_shell_never_receives_session_manager(tmp_path: Path) ->
     """workspace_shell 的 spec 不带 socket/session PATH（与 E-05 的真实 bwrap 断言一致）。"""
     recorded: list[Any] = []
 
-    class _Metadata:
-        async def acquire(self, **kwargs: Any) -> WorkspaceLeaseRecord:
-            return WorkspaceLeaseRecord(
-                id=uuid.uuid4(),
-                workspace_id=uuid.uuid4(),
-                execution_id=kwargs["execution_id"],
-                lease_until=datetime.now(UTC) + timedelta(minutes=5),
-            )
-
-        async def release(self, lease_id: uuid.UUID) -> None:
-            return None
-
     class _Runner:
         name = "recording"
 
@@ -159,7 +145,7 @@ async def test_workspace_shell_never_receives_session_manager(tmp_path: Path) ->
             file_limit=100,
             data_ttl_seconds=86400,
         ),
-        metadata=_Metadata(),
+        metadata=MemoryWorkspaceMetadata(),
     )
     runner = WorkspaceShellRunner(
         store=store,

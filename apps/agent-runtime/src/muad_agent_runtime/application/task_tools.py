@@ -54,13 +54,17 @@ from muad_contracts import (
     delivery_target_key,
 )
 from muad_contracts.enums import ScheduleStatus
-from muad_contracts.platform_settings import PlatformSettingsError, parse_platform_settings
+from muad_contracts.platform_settings import (
+    PlatformSettingsClient,
+    PlatformSettingsError,
+    parse_platform_settings,
+)
 from muad_contracts.scheduling import ScheduleDestination
 from muad_logging import get_logger
 from pydantic import ValidationError
 
 from ..infrastructure.db import SessionFactoryProvider
-from .ports import PlatformSettingsClient, ResolveClient
+from .ports import ResolveClient
 from .schedule_authoring import (
     DeliveryTargetOption,
     ScheduleAuthoringContext,

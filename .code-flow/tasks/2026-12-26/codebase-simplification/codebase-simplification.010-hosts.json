@@ -1,0 +1,78 @@
+{
+  "commit": "0134eb3a897a2eb98ea8e940093e6a721776ddfa",
+  "unchanged_existing_functions_after_import_normalization": [
+    "apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py",
+    "apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py",
+    "apps/agent-runtime/src/muad_agent_runtime/application/executor.py",
+    "apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py",
+    "apps/agent-worker/src/muad_agent_worker/application/agentic/artifacts.py",
+    "apps/agent-worker/src/muad_agent_worker/application/result_repair.py",
+    "apps/agent-worker/src/muad_agent_worker/worker/service.py",
+    "packages/agent-core/src/muad_agent_core/tools/result_budget.py"
+  ],
+  "method": "Runtime temporary filesystem and in-memory model projections. Worker write receipt stub. No DB or production service.",
+  "rounds": [
+    {
+      "size": 11,
+      "status": "OK",
+      "head": 5,
+      "tail": 5,
+      "preview": "🙂\n…（中间 3 字节已省略）…\n🙂",
+      "runtime_file_verified": true,
+      "worker_writes": 1,
+      "inline_unchanged": true,
+      "reference_rebuilt_exact": true
+    },
+    {
+      "size": 25,
+      "status": "OK",
+      "head": 4,
+      "tail": 0,
+      "preview": "{\"er\n…（中间 21 字节已省略）…\n",
+      "runtime_file_verified": true,
+      "worker_writes": 1,
+      "inline_unchanged": true,
+      "reference_rebuilt_exact": true
+    },
+    {
+      "size": 58,
+      "status": "ERROR",
+      "head": 5,
+      "tail": 4,
+      "preview": "{\"err\n…（中间 50 字节已省略）…\n\"}}",
+      "runtime_file_verified": true,
+      "worker_writes": 1,
+      "inline_unchanged": true,
+      "reference_rebuilt_exact": true
+    },
+    {
+      "size": 8192,
+      "status": "OK",
+      "head": 2048,
+      "tail": 2048,
+      "preview": "头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z\n…（中间 4096 字节已省略）…\n头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z头🙂Z",
+      "runtime_file_verified": true,
+      "worker_writes": 1,
+      "inline_unchanged": true,
+      "reference_rebuilt_exact": true
+    }
+  ],
+  "repair": [
+    {
+      "has_artifact": false,
+      "same_projection": true,
+      "writes": 0
+    },
+    {
+      "has_artifact": true,
+      "same_projection": true,
+      "writes": 1
+    },
+    {
+      "refused": "result reference does not match the terminal result"
+    },
+    {
+      "refused": "artifact checksum does not match the terminal result"
+    }
+  ]
+}

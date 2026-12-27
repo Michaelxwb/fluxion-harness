@@ -27,16 +27,16 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from muad_agent_runtime.application.attachments.publication import (
     publish_artifact_to_conversation,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, Conversation, RunRecord
 from muad_common import SharedSettings
 from muad_contracts.enums import RunStatus
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_contracts.webchat import (
     WebchatConversationDetail,
     WebchatConversationPage,
@@ -418,7 +418,7 @@ def _run_scope_path(run_id: uuid.UUID) -> str:
     return f"/v1/runs/{run_id}/scope"
 
 
-async def _get(client: AsyncClient, path: str, tenant: TenantContext, **params: Any) -> Any:
+async def _get(client: AsyncClient, path: str, tenant: TenantContext, **params: Any) -> Response:
     return await client.get(path, headers=_headers(tenant), params=params)
 
 
@@ -495,33 +495,27 @@ async def test_web_surface_channel_filter_excludes_wecom(
     tenant = history_tenant
     entries = await _seed_control_entries(tenant, ("WEBCHAT", "MSSWWEB", "WECOM"))
     try:
-        web = await _seed_conversation(
-            tenant, entry_id=entries["WEBCHAT"], title="网页会话", last_message_at=BASE_TIME
-        )
-        mssw = await _seed_conversation(
-            tenant,
-            entry_id=entries["MSSWWEB"],
-            title="MSSW 会话",
-            last_message_at=BASE_TIME - timedelta(minutes=1),
-        )
-        wecom = await _seed_conversation(
-            tenant,
-            entry_id=entries["WECOM"],
-            title="企微会话",
-            last_message_at=BASE_TIME - timedelta(minutes=2),
-        )
+        web, mssw, wecom = [
+            await _seed_conversation(
+                tenant, entry_id=entries[channel], title=title,
+                last_message_at=BASE_TIME - timedelta(minutes=offset),
+            )
+            for offset, (channel, title) in enumerate(
+                (("WEBCHAT", "网页会话"), ("MSSWWEB", "MSSW 会话"), ("WECOM", "企微会话"))
+            )
+        ]
 
-        page = _page_data(
-            await _get(
+        async def list_channels(channels: str) -> Response:
+            return await _get(
                 client,
                 _list_path(entries["WEBCHAT"]),
                 tenant,
                 **_list_scope(tenant),
                 entry_agnostic="true",
-                channel_types="WEBCHAT,MSSWWEB",
-            ),
-            WebchatConversationPage,
-        )
+                channel_types=channels,
+            )
+
+        page = _page_data(await list_channels("WEBCHAT,MSSWWEB"), WebchatConversationPage)
         assert [item.conversation_id for item in page.items] == [web, mssw]
         assert page.total == 2, "企微来源不得进入 Web 会话列表或总数"
 
@@ -538,14 +532,7 @@ async def test_web_surface_channel_filter_excludes_wecom(
                 )
                 assert denied.status_code == 404, "不得用查询参数绕过真实渠道判定"
 
-        invalid = await _get(
-            client,
-            _list_path(entries["WEBCHAT"]),
-            tenant,
-            **_list_scope(tenant),
-            entry_agnostic="true",
-            channel_types="WEBCHAT,BOGUS",
-        )
+        invalid = await list_channels("WEBCHAT,BOGUS")
         assert invalid.status_code == 422, "未知来源通道必须显式拒绝"
     finally:
         await _purge_control_entries(tenant.tenant_id)
@@ -1020,6 +1007,20 @@ async def test_confirmation_visibility_stays_frozen_across_terminal_pagination(
 # --------------------------------------------------------------------------------------
 
 
+DETAIL_FIELDS = {
+    "conversation_id",
+    "entry_id",
+    "agent_id",
+    "title",
+    "status",
+    "last_seq",
+    "last_run_id",
+    "active_run",
+    "has_unread",
+    "notification_through_seq",
+}
+
+
 async def test_b250_detail_is_attributed_and_exposes_no_internal_snapshot(
     client: AsyncClient, history_tenant: TenantContext
 ) -> None:
@@ -1038,18 +1039,7 @@ async def test_b250_detail_is_attributed_and_exposes_no_internal_snapshot(
     assert detail.entry_id == ENTRY and detail.agent_id == tenant.agent_id
     assert detail.title == "详情会话" and detail.status == "ACTIVE"
     assert detail.last_seq == 2 and detail.active_run is None
-    assert set(json.loads(response.text)["data"]) == {
-        "conversation_id",
-        "entry_id",
-        "agent_id",
-        "title",
-        "status",
-        "last_seq",
-        "last_run_id",
-        "active_run",
-        "has_unread",
-        "notification_through_seq",
-    }
+    assert set(json.loads(response.text)["data"]) == DETAIL_FIELDS
 
     base = _read_scope(tenant)
     denied = await _get(client, _detail_path(conversation_id), tenant,

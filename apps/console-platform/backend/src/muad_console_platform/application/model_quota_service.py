@@ -1,7 +1,7 @@
 """共享账号额度组服务（设计 §3.3、§3.4 API-02）。
 
 - `rpm`/`tpm` 为 `None` 表示该维度不设应用内限流（不是零额度）；限流值按真实供方额度填写；
-- 创建支持 `Idempotency-Key`（RULE-api-002）：同键同指纹重放首次结果、异指纹
+- 创建支持 `Idempotency-Key`（RULE-api-002）：同键同指纹按原回执读取当前资源、异指纹
   `IDEMPOTENCY_MISMATCH`；指纹为**规范化 JSON**（`sort_keys` + 紧凑分隔符）的 SHA256，
   判别键含 `endpoint`/`tenant_id`/`actor`；并发由 `(tenant_id, key, endpoint)` 事务
   advisory 锁串行（`control.skill_import_idempotency` 兜底）；
@@ -21,7 +21,6 @@ from typing import Any
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.model_pool import ModelQuotaGroupInput, ModelQuotaGroupUpdate
-from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,7 +29,8 @@ from ..infrastructure.model_control_drain_reader import (
     ModelControlDrainUnavailable,
     get_default_drain_reader,
 )
-from ..infrastructure.models.control import ModelQuotaGroup, SkillImportIdempotency
+from ..infrastructure.models.control import ModelQuotaGroup
+from ..infrastructure.repositories.model_idempotency_repository import ModelCreateReceipt
 from ..infrastructure.repositories.model_quota_group_repository import ModelQuotaGroupRepository
 from .audit_service import AuditActor, AuditService
 
@@ -121,13 +121,14 @@ class ModelQuotaGroupService:
         actor: AuditActor,
         idempotency_key: str | None = None,
     ) -> ModelQuotaGroup:
-        """登记共享账号额度组；带 `Idempotency-Key` 时同键同指纹重放首次结果。"""
+        """登记共享账号额度组；带 `Idempotency-Key` 时同键同指纹按原回执读取当前资源。"""
         fingerprint = create_fingerprint(tenant_id, actor, payload)
+        receipt = None
         if idempotency_key:
-            await self._lock_idempotency(tenant_id, idempotency_key)
-            replayed = await self._replay_create(tenant_id, idempotency_key, fingerprint)
+            receipt = ModelCreateReceipt(tenant_id, CREATE_ENDPOINT, idempotency_key, fingerprint)
+            replayed = await receipt.lock_and_read(self._session)
             if replayed is not None:
-                return await self.get_group(tenant_id, uuid.UUID(str(replayed["id"])))
+                return await self.get_group(tenant_id, replayed)
         existing = await self._groups.find_by_key(tenant_id, payload.key)
         if existing is not None:
             raise AppError(ErrorCode.MODEL_QUOTA_GROUP_EXISTS)
@@ -145,8 +146,8 @@ class ModelQuotaGroupService:
                 raise
             raise AppError(ErrorCode.MODEL_QUOTA_GROUP_EXISTS) from exc
         await self._record_audit(tenant_id, actor, "CREATE", created, None, created)
-        if idempotency_key:
-            await self._record_create_receipt(tenant_id, idempotency_key, fingerprint, created)
+        if receipt is not None:
+            await receipt.record(self._session, created.id)
         return created
 
     async def update_group(
@@ -200,48 +201,6 @@ class ModelQuotaGroupService:
             return await reader.has_live_for_group(tenant_id, group_id)
         except ModelControlDrainUnavailable as exc:
             raise AppError(ErrorCode.MODEL_CAPACITY_DRAIN_REQUIRED) from exc
-
-    async def _lock_idempotency(self, tenant_id: str, idempotency_key: str) -> None:
-        """同一 (tenant, key, endpoint) 事务内串行：后到者等首个写者提交后再判定重放。"""
-        digest = hashlib.sha256(f"{tenant_id}|{idempotency_key}|{CREATE_ENDPOINT}".encode()).digest()
-        lock_key = int.from_bytes(digest[:8], "big", signed=True)
-        await self._session.execute(select(func.pg_advisory_xact_lock(lock_key)))
-
-    async def _replay_create(
-        self, tenant_id: str, idempotency_key: str, fingerprint: str
-    ) -> dict[str, Any] | None:
-        record = await self._session.scalar(
-            select(SkillImportIdempotency).where(
-                SkillImportIdempotency.tenant_id == tenant_id,
-                SkillImportIdempotency.idempotency_key == idempotency_key,
-                SkillImportIdempotency.endpoint == CREATE_ENDPOINT,
-                SkillImportIdempotency.is_deleted.is_(False),
-            )
-        )
-        if record is None:
-            return None
-        if record.request_fingerprint != fingerprint:
-            raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-        return dict(record.response_json)
-
-    async def _record_create_receipt(
-        self,
-        tenant_id: str,
-        idempotency_key: str,
-        fingerprint: str,
-        group: ModelQuotaGroup,
-    ) -> None:
-        """回执只存行 ID，重放按 ID 回读当时行。"""
-        self._session.add(
-            SkillImportIdempotency(
-                tenant_id=tenant_id,
-                idempotency_key=idempotency_key,
-                endpoint=CREATE_ENDPOINT,
-                request_fingerprint=fingerprint,
-                response_json={"id": str(group.id)},
-            )
-        )
-        await self._session.flush()
 
     async def _record_audit(
         self,

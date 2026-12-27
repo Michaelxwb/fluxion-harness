@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 from muad_common import SharedSettings
-from muad_common.redis_client import create_redis_client
+from muad_common.redis_client import create_redis_client, split_cluster_seeds
 from muad_console_platform.application.platform_adapter_service import build_default_registry
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.control import PlatformUser
@@ -62,11 +62,7 @@ def alt_adapter_registered() -> AsyncIterator[None]:
 async def redis_client() -> AsyncIterator[Any]:
     # 与生产同构：集群模式下裸 `Redis.from_url` 的多 key DEL 会被 MOVED 打回。
     settings = SharedSettings()
-    seeds = [
-        item.strip()
-        for item in (settings.redis_cluster_seeds or "").split(",")
-        if item.strip()
-    ]
+    seeds = split_cluster_seeds(settings.redis_cluster_seeds)
     client = create_redis_client(
         settings.require_redis_url(),
         mode=settings.redis_mode,

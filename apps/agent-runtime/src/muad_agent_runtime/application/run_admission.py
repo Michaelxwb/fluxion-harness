@@ -26,7 +26,9 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.platform_settings import (
     CapacitySettings,
+    PlatformSettingsClient,
     PlatformSettingsError,
+    PlatformSettingsSnapshot,
     parse_platform_settings,
 )
 from muad_logging import get_logger
@@ -41,7 +43,6 @@ from ..metrics import (
     record_counter,
     record_outcome,
 )
-from .ports import PlatformSettingsClient, PlatformSettingsSnapshot
 
 CAPACITY_SECTION = "capacity"
 #: 新 Run 的初始排队态：受理后等 Runtime 执行槽（`runtime.run_record.queue_stage` 表级 CHECK 同源）。

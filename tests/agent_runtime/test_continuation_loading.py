@@ -28,7 +28,6 @@ from muad_agent_runtime.application.executor import (
     _context_compactor,
     _summary_provider_for,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import (
     RunService,
     _parallel_reads,
@@ -50,7 +49,7 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolveDefinitionResponse
 from muad_contracts.model_control import cap_key_resource_key
-from muad_contracts.platform_settings import CompactionSettings, SummarySettings
+from muad_contracts.platform_settings import CompactionSettings, NullPlatformSettingsClient, SummarySettings
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient

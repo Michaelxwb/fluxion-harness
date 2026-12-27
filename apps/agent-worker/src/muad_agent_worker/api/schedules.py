@@ -25,16 +25,15 @@ from muad_contracts import (
     ScheduleStatus,
     delivery_target_key,
 )
+from muad_contracts.platform_settings import PlatformSettingsClient
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.platform_settings import resolve_platform_settings
-from ..application.ports import PlatformSettingsClient
 from ..application.remote_cancellation import ToolOperationCanceller, dispatch_remote_cancels
 from ..application.schedule_admission import ScheduleAdmissionService
 from ..application.schedule_lifecycle import (
-    AdmissionPort,
     LifecycleOutcome,
     ScheduleService,
 )
@@ -44,7 +43,6 @@ from ..application.submissions import (
     SubmissionEndpoint,
     TaskSubmissionService,
     resolve_idempotency_key,
-    submission_fingerprint,
 )
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
@@ -210,17 +208,34 @@ def parse_action(body: dict[str, Any], action: str) -> ScheduleActionRequest:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
 
 
-async def _admission(
+async def _apply_action(
     session: AsyncSession,
+    schedule_id: uuid.UUID,
+    parsed: ScheduleActionRequest,
     *,
     tenant_id: str,
+    actor_user_id: uuid.UUID,
     materials: ScheduleMaterialsProtocol | None,
     settings_client: PlatformSettingsClient,
-) -> AdmissionPort | None:
-    if materials is None:
-        return None
-    snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
-    return ScheduleAdmissionService(materials, settings=resolve_platform_settings(snapshot))
+) -> LifecycleOutcome:
+    service = ScheduleService(session, now=await database_now(session))
+    if parsed.action == "pause":
+        return await service.pause(
+            schedule_id, tenant_id=tenant_id, actor_user_id=actor_user_id, reason=parsed.reason,
+        )
+    if parsed.action == "resume":
+        admission = None
+        if materials is not None:
+            snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
+            admission = ScheduleAdmissionService(materials, settings=resolve_platform_settings(snapshot))
+        return await service.resume(
+            schedule_id, tenant_id=tenant_id, actor_user_id=actor_user_id,
+            admission=admission, reason=parsed.reason,
+        )
+    return await service.cancel(
+        schedule_id, tenant_id=tenant_id, actor_user_id=actor_user_id,
+        scope=parsed.scope or CancelScope.FUTURE_ONLY, reason=parsed.reason,
+    )
 
 
 async def run_action(
@@ -239,56 +254,21 @@ async def run_action(
     """三个动作共用的幂等/事务/远端取消编排（API-04/05/06）。"""
     parsed = parse_action(body, action)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), None)
-    fingerprint = submission_fingerprint(
+    submissions = TaskSubmissionService(session)
+    fingerprint, first = await submissions.admit_action(
+        idempotency_key=idempotency_key,
         endpoint=SubmissionEndpoint.SCHEDULE_ACTIONS,
         tenant_id=tenant_id,
         actor_user_id=actor_user_id,
         target_id=schedule_id,
-        action={
-            "action": action,
-            "scope": str(parsed.scope) if parsed.scope is not None else None,
-            "reason": parsed.reason,
-        },
-    )
-    submissions = TaskSubmissionService(session)
-    first = await submissions.admit(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.SCHEDULE_ACTIONS,
-        fingerprint=fingerprint,
+        action=parsed,
     )
     if first is not None:
         return ok(request.app.state.message_catalog, first.response_json)
-    service = ScheduleService(session, now=await database_now(session))
-    if action == "pause":
-        outcome = await service.pause(
-            schedule_id,
-            tenant_id=tenant_id,
-            actor_user_id=actor_user_id,
-            reason=parsed.reason,
-        )
-    elif action == "resume":
-        outcome = await service.resume(
-            schedule_id,
-            tenant_id=tenant_id,
-            actor_user_id=actor_user_id,
-            admission=await _admission(
-                session,
-                tenant_id=tenant_id,
-                materials=materials,
-                settings_client=settings_client,
-            ),
-            reason=parsed.reason,
-        )
-    else:
-        outcome = await service.cancel(
-            schedule_id,
-            tenant_id=tenant_id,
-            actor_user_id=actor_user_id,
-            # cancel 的 scope 有默认值（FUTURE_ONLY），显式兜底让类型也成立。
-            scope=parsed.scope or CancelScope.FUTURE_ONLY,
-            reason=parsed.reason,
-        )
+    outcome = await _apply_action(
+        session, schedule_id, parsed, tenant_id=tenant_id, actor_user_id=actor_user_id,
+        materials=materials, settings_client=settings_client,
+    )
     schedule = outcome.schedule
     assert schedule is not None
     payload = _payload(schedule)
@@ -304,11 +284,7 @@ async def run_action(
     )
     await commit_and_wake(session, request, Wakeup.SCHEDULE if outcome.resumed else None)
     await dispatch_remote_cancels(
-        session,
-        tenant_id=tenant_id,
-        items=outcome.remote_cancels,
-        canceller=canceller,
-        now=await database_now(session),
+        session, tenant_id=tenant_id, items=outcome.remote_cancels, canceller=canceller,
     )
     return ok(request.app.state.message_catalog, payload)
 

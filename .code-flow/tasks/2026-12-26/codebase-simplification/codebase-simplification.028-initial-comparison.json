@@ -1,0 +1,1018 @@
+{
+  "before": {
+    "stay": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 7,
+      "wall_ms": {
+        "median": 1.3105,
+        "p95": 1.829
+      },
+      "react_ms": {
+        "median": 0.922,
+        "p95": 1.179
+      }
+    },
+    "back": {
+      "calls": 4,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.2975,
+        "p95": 1.654
+      },
+      "react_ms": {
+        "median": 0.807,
+        "p95": 0.962
+      }
+    },
+    "url": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.724,
+        "p95": 1.968
+      },
+      "react_ms": {
+        "median": 1.2585,
+        "p95": 1.394
+      }
+    },
+    "group": {
+      "calls": 4,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.187,
+        "p95": 1.541
+      },
+      "react_ms": {
+        "median": 0.658,
+        "p95": 0.839
+      }
+    },
+    "explicit": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.21,
+        "p95": 1.601
+      },
+      "react_ms": {
+        "median": 0.7465,
+        "p95": 0.958
+      }
+    },
+    "unmount": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 6,
+      "wall_ms": {
+        "median": 1.0485,
+        "p95": 1.416
+      },
+      "react_ms": {
+        "median": 0.645,
+        "p95": 0.81
+      }
+    },
+    "switchIdentity": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.376,
+        "p95": 1.608
+      },
+      "react_ms": {
+        "median": 0.9555,
+        "p95": 1.079
+      }
+    },
+    "contextOnly": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 7,
+      "wall_ms": {
+        "median": 1.286,
+        "p95": 1.6
+      },
+      "react_ms": {
+        "median": 0.899,
+        "p95": 1.002
+      }
+    },
+    "logout": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 7,
+      "wall_ms": {
+        "median": 1.2805,
+        "p95": 1.699
+      },
+      "react_ms": {
+        "median": 0.9115,
+        "p95": 1.048
+      }
+    },
+    "denied": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.433,
+        "p95": 1.649
+      },
+      "react_ms": {
+        "median": 0.9635,
+        "p95": 1.076
+      }
+    },
+    "transient": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.9115,
+        "p95": 2.323
+      },
+      "react_ms": {
+        "median": 1.4615,
+        "p95": 1.652
+      }
+    },
+    "saveThrow": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 7,
+      "wall_ms": {
+        "median": 1.2375,
+        "p95": 1.611
+      },
+      "react_ms": {
+        "median": 0.887,
+        "p95": 1.046
+      }
+    },
+    "staleFailure": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.7055,
+        "p95": 2.17
+      },
+      "react_ms": {
+        "median": 1.249,
+        "p95": 1.56
+      }
+    },
+    "scheduleBack": {
+      "calls": 6,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 2.904,
+        "p95": 3.557
+      },
+      "react_ms": {
+        "median": 2.098,
+        "p95": 2.339
+      }
+    },
+    "scheduleDenied": {
+      "calls": 7,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 15,
+      "wall_ms": {
+        "median": 4.9055,
+        "p95": 5.62
+      },
+      "react_ms": {
+        "median": 4.0335,
+        "p95": 4.445
+      }
+    },
+    "scheduleTransient": {
+      "calls": 7,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 15,
+      "wall_ms": {
+        "median": 4.8215,
+        "p95": 6.131
+      },
+      "react_ms": {
+        "median": 4.0,
+        "p95": 4.672
+      }
+    },
+    "partial": {
+      "calls": 4,
+      "artifacts": [
+        "v4",
+        "v3",
+        "v4"
+      ],
+      "saved": [
+        "file-v3",
+        "file-v4"
+      ],
+      "created": 2,
+      "revoked": 2,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "phases": [
+        "SAVED",
+        "FAILED"
+      ],
+      "feedback": [
+        {
+          "alert": 1,
+          "delivery": 2
+        },
+        {
+          "alert": 3,
+          "delivery": 2
+        }
+      ],
+      "final": [
+        "SAVED",
+        "SAVED"
+      ],
+      "wall_ms": {
+        "median": 2.504,
+        "p95": 2.849
+      },
+      "react_ms": {
+        "median": 1.942,
+        "p95": 2.138
+      }
+    },
+    "child-drop": {
+      "calls": 4,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [
+        "file-v4"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 12,
+      "wall_ms": {
+        "median": 3.469,
+        "p95": 3.934
+      },
+      "react_ms": {
+        "median": 2.748,
+        "p95": 3.01
+      }
+    },
+    "child-clear": {
+      "calls": 3,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 2.74,
+        "p95": 3.365
+      },
+      "react_ms": {
+        "median": 2.14,
+        "p95": 2.453
+      }
+    },
+    "child-same": {
+      "calls": 5,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [
+        "file-v4"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 4.103,
+        "p95": 5.584
+      },
+      "react_ms": {
+        "median": 3.3765,
+        "p95": 4.032
+      }
+    },
+    "child-denied": {
+      "calls": 5,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [
+        "file-v4"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 4.0995,
+        "p95": 4.86
+      },
+      "react_ms": {
+        "median": 3.316,
+        "p95": 3.594
+      }
+    },
+    "child-transient": {
+      "calls": 5,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [
+        "file-v4"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 4.0295,
+        "p95": 4.955
+      },
+      "react_ms": {
+        "median": 3.292,
+        "p95": 3.624
+      }
+    }
+  },
+  "after": {
+    "stay": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 7,
+      "wall_ms": {
+        "median": 1.2445,
+        "p95": 1.439
+      },
+      "react_ms": {
+        "median": 0.8845,
+        "p95": 0.997
+      }
+    },
+    "back": {
+      "calls": 4,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.2695,
+        "p95": 1.486
+      },
+      "react_ms": {
+        "median": 0.786,
+        "p95": 0.889
+      }
+    },
+    "url": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.381,
+        "p95": 1.657
+      },
+      "react_ms": {
+        "median": 0.9425,
+        "p95": 1.042
+      }
+    },
+    "group": {
+      "calls": 4,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.1,
+        "p95": 1.254
+      },
+      "react_ms": {
+        "median": 0.643,
+        "p95": 0.755
+      }
+    },
+    "explicit": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 1.19,
+        "p95": 1.311
+      },
+      "react_ms": {
+        "median": 0.7345,
+        "p95": 0.792
+      }
+    },
+    "unmount": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 6,
+      "wall_ms": {
+        "median": 1.01,
+        "p95": 1.175
+      },
+      "react_ms": {
+        "median": 0.62,
+        "p95": 0.672
+      }
+    },
+    "switchIdentity": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.3815,
+        "p95": 1.534
+      },
+      "react_ms": {
+        "median": 0.9405,
+        "p95": 1.053
+      }
+    },
+    "contextOnly": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 6,
+      "wall_ms": {
+        "median": 0.9455,
+        "p95": 1.246
+      },
+      "react_ms": {
+        "median": 0.613,
+        "p95": 0.679
+      }
+    },
+    "logout": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 6,
+      "wall_ms": {
+        "median": 0.9555,
+        "p95": 1.183
+      },
+      "react_ms": {
+        "median": 0.6145,
+        "p95": 0.69
+      }
+    },
+    "denied": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 8,
+      "wall_ms": {
+        "median": 1.367,
+        "p95": 1.489
+      },
+      "react_ms": {
+        "median": 0.915,
+        "p95": 0.974
+      }
+    },
+    "transient": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.894,
+        "p95": 2.248
+      },
+      "react_ms": {
+        "median": 1.438,
+        "p95": 1.558
+      }
+    },
+    "saveThrow": {
+      "calls": 2,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 7,
+      "wall_ms": {
+        "median": 1.251,
+        "p95": 1.436
+      },
+      "react_ms": {
+        "median": 0.88,
+        "p95": 0.986
+      }
+    },
+    "staleFailure": {
+      "calls": 3,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 9,
+      "wall_ms": {
+        "median": 1.3835,
+        "p95": 1.661
+      },
+      "react_ms": {
+        "median": 0.941,
+        "p95": 1.013
+      }
+    },
+    "scheduleBack": {
+      "calls": 6,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 2.785,
+        "p95": 3.103
+      },
+      "react_ms": {
+        "median": 2.062,
+        "p95": 2.197
+      }
+    },
+    "scheduleDenied": {
+      "calls": 7,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 14,
+      "wall_ms": {
+        "median": 4.519,
+        "p95": 5.195
+      },
+      "react_ms": {
+        "median": 3.6735,
+        "p95": 4.053
+      }
+    },
+    "scheduleTransient": {
+      "calls": 7,
+      "artifacts": [
+        "v3"
+      ],
+      "saved": [
+        "file-v3"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 15,
+      "wall_ms": {
+        "median": 4.692,
+        "p95": 5.169
+      },
+      "react_ms": {
+        "median": 3.9235,
+        "p95": 4.164
+      }
+    },
+    "partial": {
+      "calls": 4,
+      "artifacts": [
+        "v4",
+        "v3",
+        "v4"
+      ],
+      "saved": [
+        "file-v3",
+        "file-v4"
+      ],
+      "created": 2,
+      "revoked": 2,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "phases": [
+        "SAVED",
+        "FAILED"
+      ],
+      "feedback": [
+        {
+          "alert": 1,
+          "delivery": 2
+        },
+        {
+          "alert": 2,
+          "delivery": 2
+        }
+      ],
+      "final": [
+        "SAVED",
+        "SAVED"
+      ],
+      "wall_ms": {
+        "median": 2.485,
+        "p95": 2.893
+      },
+      "react_ms": {
+        "median": 1.911,
+        "p95": 2.073
+      }
+    },
+    "child-drop": {
+      "calls": 4,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 11,
+      "wall_ms": {
+        "median": 3.0955,
+        "p95": 3.641
+      },
+      "react_ms": {
+        "median": 2.433,
+        "p95": 2.656
+      }
+    },
+    "child-clear": {
+      "calls": 3,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 10,
+      "wall_ms": {
+        "median": 2.678,
+        "p95": 2.906
+      },
+      "react_ms": {
+        "median": 2.098,
+        "p95": 2.239
+      }
+    },
+    "child-same": {
+      "calls": 5,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [
+        "file-v4"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 4.0375,
+        "p95": 4.39
+      },
+      "react_ms": {
+        "median": 3.322,
+        "p95": 3.5
+      }
+    },
+    "child-denied": {
+      "calls": 5,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [],
+      "created": 0,
+      "revoked": 0,
+      "illegal": 0,
+      "live": 0,
+      "commits": 12,
+      "wall_ms": {
+        "median": 3.571,
+        "p95": 3.911
+      },
+      "react_ms": {
+        "median": 2.854,
+        "p95": 3.067
+      }
+    },
+    "child-transient": {
+      "calls": 5,
+      "artifacts": [
+        "v4"
+      ],
+      "saved": [
+        "file-v4"
+      ],
+      "created": 1,
+      "revoked": 1,
+      "illegal": 0,
+      "live": 0,
+      "commits": 13,
+      "wall_ms": {
+        "median": 4.0065,
+        "p95": 4.867
+      },
+      "react_ms": {
+        "median": 3.226,
+        "p95": 3.353
+      }
+    }
+  },
+  "samples_per_phase": 48,
+  "scope": "No real browser, tenant switch or SQL measurement. Byte markers are generated in the driver.",
+  "synthetic": {
+    "before": {
+      "calls": 1,
+      "phases": [
+        "DOWNLOADING",
+        "DOWNLOADING"
+      ],
+      "after": [
+        "SAVED",
+        "SAVED"
+      ],
+      "afterResetSaved": [
+        "file-v3",
+        "file-v4"
+      ],
+      "versions": [
+        "v3",
+        "v3",
+        "v4"
+      ],
+      "created": 2,
+      "revoked": 2
+    },
+    "after": {
+      "calls": 1,
+      "phases": [
+        "DOWNLOADING",
+        "DOWNLOADING"
+      ],
+      "after": [
+        "SAVED",
+        "SAVED"
+      ],
+      "afterResetSaved": [
+        "file-v3",
+        "file-v4"
+      ],
+      "versions": [
+        "v3",
+        "v3",
+        "v4"
+      ],
+      "created": 2,
+      "revoked": 2
+    }
+  }
+}

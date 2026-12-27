@@ -35,6 +35,7 @@ from muad_agent_core.tools import (
     tool_exception_outcome,
 )
 from muad_agent_core.tools.pipeline import compute_args_hash
+from muad_agent_worker.application.agentic import snapshot
 from muad_agent_worker.application.agentic.async_results import (
     advance_watermarks,
     all_settled,
@@ -433,6 +434,19 @@ async def execution_events(tenant: TenantContext, task_id: uuid.UUID) -> list[Ta
         )
 
 
+def _event_sink(tenant: TenantContext, task: TaskExecution) -> TaskEventSink:
+    return TaskEventSink(
+        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
+        model=_event_model(), deadline_at=datetime.now(UTC),
+    )
+
+
+async def _assistant_call(sink: TaskEventSink, call: ToolCall) -> None:
+    model_call = ModelToolCall(call.call_id, call.model_name, dict(call.arguments))
+    message = ModelMessage(role=ModelRole.ASSISTANT, content="", tool_calls=(model_call,))
+    await sink.on_assistant_turn(AssistantTurn(message, (call,)))
+
+
 async def seed_turn_boundary(
     tenant: TenantContext,
     task: TaskExecution,
@@ -442,44 +456,14 @@ async def seed_turn_boundary(
     receipt: str | None = None,
 ) -> TaskExecution:
     """造一个真实的"回合边界崩溃现场"：assistant 事件 + 可选 tool 结果事件 + checkpoint。"""
-    sink = TaskEventSink(
-        tenant.session_factory,
-        identity=ExecutionIdentity.from_task(task),
-        model=_event_model(), deadline_at=datetime.now(UTC),
-    )
-    message = ModelMessage(
-        role=ModelRole.ASSISTANT,
-        content="",
-        tool_calls=(
-            ModelToolCall(
-                call_id,
-                STAGING_TOOL,
-                dict(arguments or {"input": {"q": "本周"}, "argv": []}),
-            ),
-        ),
-    )
-    await sink.on_assistant_turn(
-        AssistantTurn(
-            message,
-            (
-                ToolCall(
-                    call_id,
-                    STAGING_TOOL,
-                    STAGING_TOOL,
-                    dict(arguments or {"input": {"q": "本周"}, "argv": []}),
-                ),
-            ),
-        )
-    )
+    sink = _event_sink(tenant, task)
+    args = dict(arguments or {"input": {"q": "本周"}, "argv": []})
+    call = ToolCall(call_id, STAGING_TOOL, STAGING_TOOL, args)
+    await _assistant_call(sink, call)
     if receipt is not None:
         await sink.on_tool_prepared(
             PreparedCall(
-                call=ToolCall(
-                    call_id,
-                    STAGING_TOOL,
-                    STAGING_TOOL,
-                    dict(arguments or {"input": {"q": "本周"}, "argv": []}),
-                ),
+                call=call,
                 args_hash="sha256:test",
                 args_preview={},
                 source="SKILL",
@@ -511,46 +495,8 @@ async def test_no_checkpoint_recovery_rebuilds_counters_and_failure_state(
     """没有 checkpoint 也要从事件恢复轮次、工具计数与不可重试失败。"""
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
-    sink = TaskEventSink(
-        tenant.session_factory,
-        identity=ExecutionIdentity.from_task(task),
-        model=_event_model(), deadline_at=datetime.now(UTC),
-    )
-    call = ToolCall("call-1", "write_tool", "write_tool", {"value": 1})
-    await sink.on_assistant_turn(
-        AssistantTurn(
-            ModelMessage(
-                role=ModelRole.ASSISTANT,
-                content="",
-                tool_calls=(ModelToolCall("call-1", "write_tool", {"value": 1}),),
-            ),
-            (call,),
-        )
-    )
-    await sink.on_tool_prepared(
-        PreparedCall(
-            call=call,
-            args_hash=compute_args_hash(call.arguments),
-            args_preview={},
-            source="PLATFORM",
-            tool_name="write_tool",
-            retry_safety=ToolRetrySafety.NON_RETRYABLE,
-        )
-    )
-    await sink.on_tool_completed(
-        ToolCompleted(
-            tool_call_id="call-1",
-            tool_name="write_tool",
-            status="ERROR",
-            outcome=tool_exception_outcome(
-                code="PLATFORM_AUTH_REJECTED",
-                message="rejected",
-                retryable=False,
-            ),
-            content="rejected",
-        )
-    )
-    await sink.flush()
+    sink = _event_sink(tenant, task)
+    await _append_tool_result(sink, "call-1", value=1, code="PLATFORM_AUTH_REJECTED")
 
     resume = await load_resume_state(tenant.session_factory, load_frozen_execution(task), operations=None)
 
@@ -561,7 +507,7 @@ async def test_no_checkpoint_recovery_rebuilds_counters_and_failure_state(
     assert resume.checkpoint.failure_state["no_progress"] is False
     assert resume.checkpoint.failure_state["unknown_write_targets"] == []
     assert resume.checkpoint.failure_state["blocked_attempts"] == [
-        f"write_tool:{compute_args_hash(call.arguments)}"
+        f"write_tool:{compute_args_hash({'value': 1})}"
     ]
     assert resume.checkpoint.failure_state["last_failure"]["code"] == "PLATFORM_AUTH_REJECTED"
 
@@ -628,8 +574,6 @@ def test_watermarks_are_per_call_and_never_regress() -> None:
 async def test_two_operations_keep_independent_watermarks_and_resume_only_when_all_settle(
     harness: AsyncHarness, monkeypatch: pytest.MonkeyPatch, notifier: RecordingNotifier,
 ) -> None:
-    from muad_agent_worker.application.agentic import snapshot
-
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.QUEUED, attempt=0)
     parse = Mock(wraps=snapshot.load_schedule_snapshot)
@@ -875,18 +819,10 @@ async def _append_tool_result(
     code: str | None = None,
     retryable: bool = False,
     outcome: ExecutionOutcome | None = None,
+    value: int | None = None,
 ) -> None:
-    call = ToolCall(call_id, "write_tool", "write_tool", {"value": call_id})
-    await sink.on_assistant_turn(
-        AssistantTurn(
-            ModelMessage(
-                role=ModelRole.ASSISTANT,
-                content="",
-                tool_calls=(ModelToolCall(call_id, "write_tool", {"value": call_id}),),
-            ),
-            (call,),
-        )
-    )
+    call = ToolCall(call_id, "write_tool", "write_tool", {"value": call_id if value is None else value})
+    await _assistant_call(sink, call)
     await sink.on_tool_prepared(
         PreparedCall(
             call=call,
@@ -929,11 +865,7 @@ async def test_recovery_clears_failure_counter_after_a_normal_tool_result(harnes
     """已知正常的非业务结果打断同一工具的失败序列。"""
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
-    sink = TaskEventSink(
-        tenant.session_factory,
-        identity=ExecutionIdentity.from_task(task),
-        model=_event_model(), deadline_at=datetime.now(UTC),
-    )
+    sink = _event_sink(tenant, task)
     await _append_tool_result(sink, "call-1", code="PLATFORM_TIMEOUT", retryable=True)
     await _append_tool_result(sink, "call-2")
     await _append_tool_result(sink, "call-3", code="PLATFORM_TIMEOUT", retryable=True)
@@ -949,17 +881,11 @@ async def test_recovery_clears_failure_counter_after_a_normal_tool_result(harnes
 async def test_unexecuted_results_preserve_the_original_failure(harness: AsyncHarness, code: str) -> None:
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
-    sink = TaskEventSink(
-        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
-            model=_event_model(), deadline_at=datetime.now(UTC),
-    )
+    sink = _event_sink(tenant, task)
     await _append_tool_result(sink, "failed", code="PLATFORM_AUTH_REJECTED")
     before = await _failure_state_from_events(harness, task)
     call = ToolCall("skipped", "write_tool", "write_tool", {})
-    await sink.on_assistant_turn(AssistantTurn(
-        ModelMessage(ModelRole.ASSISTANT, "", tool_calls=(ModelToolCall(call.call_id, call.name, {}),)),
-        (call,),
-    ))
+    await _assistant_call(sink, call)
     await sink.on_tool_completed(ToolCompleted(
         tool_call_id=call.call_id, tool_name=call.name, status="ERROR", content="not executed",
         outcome=tool_exception_outcome(code=code, message="not executed", retryable=False),
@@ -972,11 +898,7 @@ async def test_recovery_restores_the_identical_failure_threshold(harness: AsyncH
     """恢复后按已记录的工具失败收尾。"""
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
-    sink = TaskEventSink(
-        tenant.session_factory,
-        identity=ExecutionIdentity.from_task(task),
-        model=_event_model(), deadline_at=datetime.now(UTC),
-    )
+    sink = _event_sink(tenant, task)
     await _append_tool_result(sink, "call-1", code="PLATFORM_TIMEOUT", retryable=True)
     await _append_tool_result(sink, "call-2", code="PLATFORM_TIMEOUT", retryable=True)
 
@@ -995,10 +917,7 @@ async def test_recovery_restores_the_identical_failure_threshold(harness: AsyncH
 async def test_recovery_preserves_host_owned_tool_failure(harness: AsyncHarness) -> None:
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
-    sink = TaskEventSink(
-        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
-            model=_event_model(), deadline_at=datetime.now(UTC),
-    )
+    sink = _event_sink(tenant, task)
     await _append_tool_result(sink, "source", code="PLATFORM_AUTH_REJECTED")
     gate = tool_exception_outcome(code="TOOL_RETRY_UNSAFE", message="Retry blocked", retryable=False)
     gate = replace(gate, evidence=replace(gate.evidence, diagnostic={
@@ -1042,21 +961,8 @@ async def test_recovery_compares_the_prepared_hash_not_the_assistant_arguments(
     )
     harness.operations.submits.clear()
 
-    sink = TaskEventSink(
-        tenant.session_factory,
-        identity=ExecutionIdentity.from_task(task),
-        model=_event_model(), deadline_at=datetime.now(UTC),
-    )
-    await sink.on_assistant_turn(
-        AssistantTurn(
-            ModelMessage(
-                role=ModelRole.ASSISTANT,
-                content="",
-                tool_calls=(ModelToolCall("call-1", STAGING_TOOL, assistant_arguments),),
-            ),
-            (ToolCall("call-1", STAGING_TOOL, STAGING_TOOL, assistant_arguments),),
-        )
-    )
+    sink = _event_sink(tenant, task)
+    await _assistant_call(sink, ToolCall("call-1", STAGING_TOOL, STAGING_TOOL, assistant_arguments))
     await sink.on_tool_prepared(
         PreparedCall(
             call=ToolCall("call-1", STAGING_TOOL, STAGING_TOOL, prepared_arguments),
@@ -1106,46 +1012,8 @@ async def test_checkpoint_failure_state_does_not_mask_newer_events(harness: Asyn
         )
     )
 
-    sink = TaskEventSink(
-        tenant.session_factory,
-        identity=ExecutionIdentity.from_task(task),
-        model=_event_model(), deadline_at=datetime.now(UTC),
-    )
-    call = ToolCall("call-1", "write_tool", "write_tool", {"value": 1})
-    await sink.on_assistant_turn(
-        AssistantTurn(
-            ModelMessage(
-                role=ModelRole.ASSISTANT,
-                content="",
-                tool_calls=(ModelToolCall("call-1", "write_tool", {"value": 1}),),
-            ),
-            (call,),
-        )
-    )
-    await sink.on_tool_prepared(
-        PreparedCall(
-            call=call,
-            args_hash=compute_args_hash(call.arguments),
-            args_preview={},
-            source="PLATFORM",
-            tool_name="write_tool",
-            retry_safety=ToolRetrySafety.NON_RETRYABLE,
-        )
-    )
-    await sink.on_tool_completed(
-        ToolCompleted(
-            tool_call_id="call-1",
-            tool_name="write_tool",
-            status="ERROR",
-            outcome=tool_exception_outcome(
-                code="PLATFORM_AUTH_REJECTED",
-                message="rejected",
-                retryable=False,
-            ),
-            content="rejected",
-        )
-    )
-    await sink.flush()
+    sink = _event_sink(tenant, task)
+    await _append_tool_result(sink, "call-1", value=1, code="PLATFORM_AUTH_REJECTED")
 
     resume = await load_resume_state(
         tenant.session_factory, load_frozen_execution(await fetch(tenant, task.id)), operations=None
@@ -1156,7 +1024,7 @@ async def test_checkpoint_failure_state_does_not_mask_newer_events(harness: Asyn
     assert resume.checkpoint.failure_state["no_progress"] is False
     assert resume.checkpoint.failure_state["unknown_write_targets"] == []
     assert resume.checkpoint.failure_state["blocked_attempts"] == [
-        f"write_tool:{compute_args_hash(call.arguments)}"
+        f"write_tool:{compute_args_hash({'value': 1})}"
     ]
     assert resume.checkpoint.failure_state["last_failure"]["code"] == "PLATFORM_AUTH_REJECTED"
 
@@ -1508,10 +1376,7 @@ async def test_consumed_first_page_never_reenters_pending_on_recovery(harness: A
     tenant, ops = harness.tenant, harness.operations
     task = await insert_task(tenant, agentic_snapshot())
     await _history(ops, task)
-    sink = TaskEventSink(
-        tenant.session_factory, identity=ExecutionIdentity.from_task(task),
-            model=_event_model(), deadline_at=datetime.now(UTC),
-    )
+    sink = _event_sink(tenant, task)
     args = {"input": {}, "argv": []}
     calls = tuple(ToolCall(key, STAGING_TOOL, STAGING_TOOL, args) for key in ops.operations)
     message = ModelMessage(

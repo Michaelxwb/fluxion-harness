@@ -15,14 +15,18 @@ from muad_agent_core.agent.recovery import (
     SYNTHETIC_OR_NOT_EXECUTED_CODES,
     replay_failure_state,
 )
-from muad_agent_core.agent.termination import FailureState
+from muad_agent_core.agent.termination import (
+    FailureState,
+    artifact_refs_from_payload,
+    registration_failures_from_payload,
+    required_artifact_count,
+)
 from muad_agent_core.model.attempt_recovery import recover_attempts
 from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_core.tools.outcome import (
     FAILURE_STATUSES,
     BusinessStatus,
     DeliveryFact,
-    FailureArtifactRef,
 )
 from muad_contracts import AsyncToolPolicy, ModelAttemptFact, ModelAttemptRef
 from muad_contracts.model_pool import RunCallOwner
@@ -149,6 +153,24 @@ def checkpoint_of(row: RunContinuation | None) -> RunnerCheckpoint:
     return _with_review_state(checkpoint, row.runner_state_json)
 
 
+def _window_failure(item: Mapping[str, object], outcome: Mapping[str, Any]) -> FailureSignal:
+    return FailureSignal(
+        tool=str(item["tool_name"]),
+        tool_call_id=str(item["tool_call_id"]),
+        business_status=str(outcome["business_status"]),
+        failure_layer=str(outcome.get("failure_layer", "NONE")),
+        error_code=outcome.get("error_code"),
+        message=str(outcome.get("error_message") or "")[:1024],
+        exit_code=outcome.get("exit_code"),
+        evidence_preview=str(outcome.get("evidence_preview") or ""),
+        artifact_refs=artifact_refs_from_payload(outcome.get("artifact_refs")),
+        required_count=required_artifact_count(outcome.get("required_count")),
+        all_required_registered=outcome.get("all_required_registered") is True,
+        registration_failures=registration_failures_from_payload(outcome.get("registration_failures")),
+        delivery_fact=DeliveryFact.from_payload(outcome.get("delivery_fact")),
+    )
+
+
 def _recover_window_limit(
     checkpoint: RunnerCheckpoint, completed: Sequence[Mapping[str, Any]], *, text: str,
 ) -> RunnerCheckpoint:
@@ -173,31 +195,7 @@ def _recover_window_limit(
         ):
             failure = update_failure_state(
                 failure,
-                FailureSignal(
-                    tool=str(item["tool_name"]),
-                    tool_call_id=str(item["tool_call_id"]),
-                    business_status=str(outcome["business_status"]),
-                    failure_layer=str(outcome.get("failure_layer", "NONE")),
-                    error_code=outcome.get("error_code"),
-                    message=str(outcome.get("error_message") or "")[:1024],
-                    exit_code=outcome.get("exit_code"),
-                    evidence_preview=str(outcome.get("evidence_preview") or ""),
-                    artifact_refs=_artifact_refs(outcome.get("artifact_refs")),
-                    required_count=(
-                        outcome["required_count"]
-                        if isinstance(outcome.get("required_count"), int)
-                        and not isinstance(outcome.get("required_count"), bool)
-                        and outcome["required_count"] >= 0
-                        else 0
-                    ),
-                    all_required_registered=(
-                        outcome.get("all_required_registered") is True
-                    ),
-                    registration_failures=_registration_failures(
-                        outcome.get("registration_failures")
-                    ),
-                    delivery_fact=DeliveryFact.from_payload(outcome.get("delivery_fact")),
-                ),
+                _window_failure(item, outcome),
                 max_identical_failures=1,
             )
             continue
@@ -219,29 +217,6 @@ def _recover_window_limit(
         checkpoint, recovered_window_limit=True, recovered_window_text=text,
         failure_state=failure.as_payload(),
     )
-
-
-def _artifact_refs(raw: object) -> tuple[FailureArtifactRef, ...]:
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    return tuple(
-        ref for entry in raw if (ref := FailureArtifactRef.from_payload(entry)) is not None
-    )
-
-
-def _registration_failures(raw: object) -> tuple[dict[str, str], ...]:
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    failures: list[dict[str, str]] = []
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        relative_path, error_code = entry.get("relative_path"), entry.get("error_code")
-        if isinstance(relative_path, str) and isinstance(error_code, str):
-            failures.append(
-                {"relative_path": relative_path[:512], "error_code": error_code[:128]}
-            )
-    return tuple(failures)
 
 
 type _ReplayRow = tuple[str, dict[str, JsonValue], UUID, int, UUID | None]

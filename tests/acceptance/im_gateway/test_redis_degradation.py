@@ -144,15 +144,7 @@ def _delivery_body(stack: GatewayStack, key: str) -> dict[str, object]:
     }
 
 
-async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable(
-    gateway_stack: GatewayStack, degraded_gateway: ServiceProcess
-) -> None:
-    """Redis 不可用：就绪 503、投递明确 NOT_SENT；入站事实留在 Stream 里等恢复。"""
-    assert (await _status_of(degraded_gateway.url)) == 503, (
-        "Redis 不可用时 /readyz 必须显式 503（im.inbound/im.outbound 都在 Redis 之后）"
-    )
-    assert (await _http_ready(degraded_gateway.url)), "存活探针不因依赖故障重启 Pod"
-
+async def _assert_not_sent(gateway_stack: GatewayStack, degraded_gateway: ServiceProcess) -> None:
     delivered_before = len(_sent_texts(gateway_stack))
     key = f"execution:{uuid.uuid4()}:final"
     async with httpx.AsyncClient(
@@ -169,6 +161,18 @@ async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable
     assert envelope["data"]["error_code"] == "DELIVERY_DEDUPE_UNAVAILABLE"
     await asyncio.sleep(1.0)
     assert len(_sent_texts(gateway_stack)) == delivered_before, "Redis 不可用时不得真实发出任何消息"
+
+
+async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable(
+    gateway_stack: GatewayStack, degraded_gateway: ServiceProcess
+) -> None:
+    """Redis 不可用：就绪 503、投递明确 NOT_SENT；入站事实留在 Stream 里等恢复。"""
+    assert (await _status_of(degraded_gateway.url)) == 503, (
+        "Redis 不可用时 /readyz 必须显式 503（im.inbound/im.outbound 都在 Redis 之后）"
+    )
+    assert (await _http_ready(degraded_gateway.url)), "存活探针不因依赖故障重启 Pod"
+
+    await _assert_not_sent(gateway_stack, degraded_gateway)
 
     # 入站事实由 Connector 持久化在 im.inbound：停机窗口内推的消息不丢。
     probe = gateway_stack.ws_probe

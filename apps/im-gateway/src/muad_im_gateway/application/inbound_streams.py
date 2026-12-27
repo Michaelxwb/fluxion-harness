@@ -26,6 +26,7 @@ import redis.asyncio
 from muad_api import metrics
 from muad_contracts import ChannelEnvelope, UnsupportedMedia
 from muad_contracts.im import INBOUND_GROUP, InboundEvent
+from muad_im_core.streams import stream_text
 from muad_logging import get_logger
 from pydantic import ValidationError
 from redis.asyncio import Redis
@@ -243,7 +244,7 @@ class InboundStreamConsumer:
         try:
             done, _ = await asyncio.wait((changed, read), return_when=asyncio.FIRST_COMPLETED)
             if read in done:
-                self._signalled.update(_text(k) for k, _ in read.result() or ())
+                self._signalled.update(stream_text(k) for k, _ in read.result() or ())
                 self._readable.update(
                     self._leases.owned[k].stop for k in self._signalled if k in self._leases.owned
                 )
@@ -310,7 +311,7 @@ class InboundStreamConsumer:
         # Only callers already waiting share the same MGET. Never cache a lease across I/O.
         keys, self._checks, self._check = list(self._checks), {}, None
         values = await self._redis.mget(keys)
-        return dict(zip(keys, map(_text, values), strict=True))
+        return dict(zip(keys, map(stream_text, values), strict=True))
 
     async def _process(self, item: _Delivery) -> bool:
         entry, event = item.entry, item.event
@@ -438,8 +439,8 @@ class InboundStreamConsumer:
         groups = await self._redis.xinfo_groups(key)
         last_delivered = "0-0"
         for group in groups or ():
-            if _text(group.get("name")) == INBOUND_GROUP:
-                last_delivered = _text(group.get("last-delivered-id")) or "0-0"
+            if stream_text(group.get("name")) == INBOUND_GROUP:
+                last_delivered = stream_text(group.get("last-delivered-id")) or "0-0"
                 break
         else:
             return
@@ -448,7 +449,7 @@ class InboundStreamConsumer:
         pending = await self._redis.xpending(key, INBOUND_GROUP)
         pending_min = ""
         if isinstance(pending, Mapping) and pending.get("min"):
-            pending_min = _text(pending.get("min"))
+            pending_min = stream_text(pending.get("min"))
         # 上限：有 pending 时停在 pending 之前；否则可以裁到 last-delivered 的后继。
         limit = pending_min or _stream_id_next(last_delivered)
         time_cutoff = f"{int(time.time() * 1000) - self._retention_ms}-0"
@@ -514,14 +515,6 @@ def _stream_id_next(value: str) -> str:
     if parsed is None:
         return value
     return f"{parsed[0]}-{parsed[1] + 1}"
-
-
-def _text(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    return str(value)
 
 
 def _count(reason: str) -> None:

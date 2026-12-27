@@ -7,7 +7,7 @@
 档位收敛（TASK-007）：传入 `settings` 时按任务域档位决定是否预扫——
 全局 OFF / 任务域 OFF 放行；OBSERVE 创建期不拦（运行期只记录）；
 ENFORCE 下 high/normal 都跑共享 heuristics 下限；HIGH_RISK_ONLY 仅 high 风险跑。
-`skill_risk` 由调用方从冻结快照读取（AGENTIC 建单 skill 未定按 normal）。
+`skill_risk` 由受理检查从冻结快照读取（AGENTIC 建单 skill 未定按 normal）。
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ from muad_agent_core.adjudication.skill_command import (
     looks_like_command as _looks_like_command,  # noqa: F401  (re-export)
 )
 from muad_agent_core.adjudication.skill_command import skill_command_text
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
+from muad_contracts import ScheduleDraftRequest
 
 
 def scan_task_command(
@@ -157,3 +160,16 @@ def scan_task_payload(
             if decision is not None:
                 return decision
     return None
+
+
+def check_task_commands(payload: Mapping[str, object] | ScheduleDraftRequest) -> None:
+    """受理前用同一份冻结内容判定风险、审核设置和显式命令。"""
+    data = payload.model_dump(mode="python") if isinstance(payload, ScheduleDraftRequest) else payload
+    decision = scan_task_payload(
+        data, settings=payload_adjudication_settings(data), skill_risk=payload_skill_risk(data)
+    )
+    if decision is not None:
+        raise AppError(
+            ErrorCode.COMMON_VALIDATION_ERROR,
+            data={"reason": "TASK_COMMAND_BLOCKED", "decision": decision},
+        )

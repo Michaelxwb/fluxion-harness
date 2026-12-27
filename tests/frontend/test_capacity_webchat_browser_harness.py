@@ -44,11 +44,15 @@ E2E = ROOT / "e2e"
 CONFIG = E2E / "playwright.webchat.config.ts"
 FIXTURES = E2E / "support" / "webchat-fixtures.ts"
 CONFIG_NAME = CONFIG.name
+DOMAINS = ("webchat", "run-observability", "task-schedule")
+SUITES = ("", "-e2e", "-regression")
+STARTUPS = tuple(E2E / "support" / f"{domain}-config.ts" for domain in DOMAINS)
+COMMON_CONFIG = E2E / "support" / "browser-config.ts"
 OTHER_CONFIGS = tuple(
     sorted(
         path
-        for path in E2E.glob("playwright.*.config.ts")
-        if not path.name.startswith("playwright.webchat")
+        for path in (*E2E.glob("playwright.*.config.ts"), *STARTUPS, COMMON_CONFIG)
+        if not path.name.startswith(("playwright.webchat", "webchat-"))
     )
 )
 FRONTEND = ROOT / "apps" / "console-platform" / "frontend"
@@ -134,21 +138,33 @@ export const request = {
 };
 """
 
-CHILD_PROCESS_STUB = """export function execFileSync(command, args = []) {
+CHILD_PROCESS_STUB = """import { appendFileSync } from 'node:fs';
+
+export function execFileSync(command, args = [], options = {}) {
   const calls = (globalThis.__webchatDatastoreCalls ??= []);
   calls.push({ command, args: [...args] });
   const info = {
-    database_url: 'postgresql+asyncpg://muad:muad@127.0.0.1:5432/muad_acc_webchat_harness',
+    database_url: 'postgresql+asyncpg://127.0.0.1:5432/muad_acc_webchat_harness',
     redis_url: 'redis://127.0.0.1:6379/10',
     name: 'muad_acc_webchat_harness',
-    admin_database_url: 'postgresql+asyncpg://muad:muad@127.0.0.1:5432/postgres'
+    admin_database_url: 'postgresql+asyncpg://127.0.0.1:5432/postgres'
   };
+  if (process.env.DATASTORE_LOG) {
+    const [role, domain] = process.argv.slice(2);
+    info.name += '_' + process.pid;
+    const start = args[4] === 'start';
+    const owns = args[5] === info.name && args[6] === '--admin-url' && args[7] === info.admin_database_url;
+    const storeFirst = !Object.keys(process.env).some(key => /^E2E_(WEBCHAT|RUN_OBS)_/.test(key));
+    const valid = command === 'uv' && args[3] === 'tests.acceptance.datastores' &&
+      options.cwd === process.cwd() + '/' && (start ? storeFirst : owns);
+    appendFileSync(process.env.DATASTORE_LOG, [role, domain, args[4], valid].join(' ') + '\\n');
+  }
   globalThis.__webchatDatastoreInfo = info;
   return Buffer.from(JSON.stringify(info));
 }
 """
 
-DRIVER_JS = """import { createRequire } from 'node:module';
+BUNDLE_JS = """import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -166,12 +182,15 @@ const stubPlugin = {
 };
 
 async function bundle(entry, outfile) {
-  await esbuild.build({
+  const result = await esbuild.build({
     entryPoints: [entry], outfile, bundle: true, format: 'esm', platform: 'node',
-    target: 'node20', logLevel: 'silent', plugins: [stubPlugin]
+    target: 'node20', logLevel: 'silent', plugins: [stubPlugin], metafile: true
   });
+  return Object.keys(result.metafile.inputs).map(input => path.resolve(input));
 }
+"""
 
+DRIVER_JS = BUNDLE_JS + """
 const outDir = process.env.WEBCHAT_OUT_DIR;
 const configOut = path.join(outDir, 'webchat-config.mjs');
 const fixturesOut = path.join(outDir, 'webchat-fixtures.mjs');
@@ -288,7 +307,8 @@ def _run_driver(root: Path, offset: str) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env = {
-        **os.environ,
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_dir),
         "TMPDIR": str(tmp_dir),
         "E2E_WEBCHAT_OFFSET": offset,
         "WEBCHAT_ESBUILD_PKG": str(ESBUILD_PKG),
@@ -355,15 +375,15 @@ def _stack_ports(run: dict[str, Any]) -> dict[str, int]:
 
 
 def test_harness_sources_exist() -> None:
-    """harness 两个文件真实存在且非空（RED 期首失败点）。"""
-    for path in (CONFIG, FIXTURES):
+    """配置入口、启动模块与夹具均须存在且非空。"""
+    for path in (CONFIG, FIXTURES, COMMON_CONFIG, *STARTUPS):
         assert path.exists(), f"缺少 harness 文件：{path}"
         assert path.read_text(encoding="utf-8").strip(), f"{path} 为空"
 
 
 def test_harness_never_fakes_success_responses() -> None:
     """harness 自身不提供伪造成功的通道：成功路径禁止 route.fulfill 造结果。"""
-    for path in (CONFIG, FIXTURES):
+    for path in (CONFIG, FIXTURES, COMMON_CONFIG, *STARTUPS):
         text = _source(path)
         for banned in ("page.route(", "route.fulfill(", "route.continue(", "msw", "nock"):
             assert banned not in text, f"{path.name} 出现伪造响应的通道：{banned}"
@@ -670,10 +690,7 @@ def test_config_keeps_repo_conventions(harness: dict[str, Any]) -> None:
     for entry in _web_servers(config):
         assert entry["reuseExistingServer"] is False, "验收栈不得复用已有服务"
         assert entry["timeout"] >= 60_000
-    text = _source(CONFIG)
-    assert "./support/webchat-fixtures" in text, "域配置必须复用固定夹具模块"
-    assert "os.tmpdir()" in text, "工作根须钉在系统临时目录，不污染仓库 .data"
-    assert "WEBCHAT_ENV." in text, "域配置必须经夹具的 env 名冻结栈地址"
+    # 所有入口的编译依赖和实际缓存路径另由 test_browser_entry_contract 检查。
 
 
 # --------------------------------------------------------------------------- 夹具
@@ -799,3 +816,219 @@ def test_testdir_covers_dependent_task_spec_files(harness: dict[str, Any]) -> No
     assert parents == {"e2e/tests/webchat"}, f"spec 文件目录不唯一：{parents}"
     assert config["testDir"] == "./tests/webchat", "testDir 必须覆盖依赖任务声明的 spec 目录"
     assert CONFIG_NAME in body, f"依赖任务的命令必须引用 {CONFIG_NAME}"
+
+
+# 配置求值单独进程运行。只有 Playwright 装配和存储 CLI 用替身，配置、夹具及收尾模块都取仓库源码。
+CONFIG_PROBE_JS = BUNDLE_JS + r"""
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import os from 'node:os';
+
+const [role, domain, suite] = process.argv.slice(2);
+const source = process.env.DOMAIN_SOURCE;
+const dir = path.resolve('e2e/support');
+const entry = path.join(dir, 'config.mjs');
+const teardown = path.join(dir, 'teardown.mjs');
+const isChat = domain === 'webchat';
+const isRun = domain === 'run-observability';
+const addr = port => 'http://127.0.0.1:' + port;
+const host = ' --host 127.0.0.1 --port ';
+const worker = 'uv run uvicorn muad_agent_worker.main:app --app-dir apps/agent-worker/src';
+const consoleApp = 'uv run uvicorn muad_console_platform.main:app --app-dir apps/console-platform/backend/src';
+
+async function prepare() {
+  mkdirSync(dir, { recursive: true });
+  const inputs = await bundle(path.join(source, `playwright.${domain}${suite}.config.ts`), entry);
+  const support = path.join(source, 'support');
+  assert.equal(inputs.includes(path.join(support, 'webchat-fixtures.ts')), isChat);
+  await bundle(path.join(support, 'isolated-datastores-teardown.ts'), teardown);
+  const helpers = inputs.filter(input => input.startsWith(support) && input.endsWith('-config.ts'));
+  assert.deepEqual(helpers.map(file => path.basename(file)).sort(),
+    ['browser-config.ts', domain + '-config.ts'].sort());
+  for (const file of helpers) {
+    const target = path.join(dir, path.basename(file) + '.mjs');
+    await bundle(file, target);
+    const before = { ...process.env };
+    const files = readdirSync(os.tmpdir());
+    await import(pathToFileURL(target));
+    assert.ok(JSON.stringify(before) === JSON.stringify(process.env));
+    assert.deepEqual(readdirSync(os.tmpdir()), files);
+    assert.equal(globalThis.__webchatDatastoreCalls?.length ?? 0, 0);
+  }
+}
+
+function expectedServers() {
+  const backend = (command, port) => [command + host + port, addr(port) + '/healthz', 120000];
+  const preview = (api, port) => [
+    `MUAD_API_TARGET=${addr(api)} npm --prefix apps/console-platform/frontend run preview --` +
+      host + port + ' --strictPort', addr(port), 180000
+  ];
+  if (isRun) return [backend(worker, 9218), backend(consoleApp, 9018), preview(9018, 9118)];
+  if (!isChat) return [backend(worker, 8123), backend('uv run uvicorn tests.e2e.app:app', 8124)];
+  return [
+    backend(consoleApp, 10017), backend('uv run uvicorn muad_agent_runtime.main:app', 10117),
+    backend(worker, 10217), backend('uv run uvicorn muad_im_gateway.main:app --app-dir apps/im-gateway/src', 10317),
+    ['uv run python -m tests.acceptance.capacity.probes' + host + 10417, addr(10417) + '/healthz', 60000],
+    ['uv run python -m tests.acceptance.capacity.stack proxy' + host + 10517 +
+      ` --backend console-platform=${addr(10617)} --backend im-gateway=${addr(10317)}`,
+      addr(10517) + '/__proxy__/state', 60000],
+    preview(10017, 10617)
+  ];
+}
+
+function verifyEntry(config) {
+  assert.equal(config.globalTeardown, path.join(dir, 'isolated-datastores-teardown.ts'));
+  assert.equal(config.testDir, isRun ? './tests' : './tests/' + domain);
+  assert.deepEqual(config.testMatch, isRun ? ['run-observability.spec.ts'] : undefined);
+  assert.deepEqual([config.workers, config.retries, config.timeout, config.reporter],
+    [1, 0, isChat ? 210000 : 120000, [['list']]]);
+  assert.deepEqual(config.use, {
+    baseURL: addr(isRun ? 9118 : isChat ? 10517 : 8124),
+    channel: 'chrome', locale: 'zh-CN', timezoneId: 'Asia/Shanghai', trace: 'retain-on-failure'
+  });
+  const patterns = {
+    'webchat': /S-101|S-102|S-103|S-108|S-109|S-112|S-114|E-20|E-101|E-110|S-115|S-116|S-117/,
+    'run-observability': /S-21|S-25|S-26/,
+    'task-schedule': /S-FE-02 确认前不发请求|S-FE-07|S-FE-08|S-FE-01|B-138 暂停\/恢复\/删除/
+  };
+  assert.deepEqual(config.grep, suite === '-e2e' ? patterns[domain] : undefined);
+  assert.deepEqual(config.grepInvert, suite === '-regression' ? patterns[domain] : undefined);
+  assert.deepEqual(config.expect, isChat && suite === '-e2e' ? {timeout: 12500} : undefined);
+  const recovery = /capacity-recovery\.spec\.ts/;
+  const projects = {
+    '': [{name: 'chromium', metadata: {capabilities: ['browser']}}],
+    '-regression': [
+      {name: 'webchat-regression', testIgnore: recovery},
+      {name: 'webchat-regression-destructive', testMatch: recovery, dependencies: ['webchat-regression']}
+    ]
+  };
+  assert.deepEqual(config.projects, isChat ? projects[suite] : undefined);
+  assert.deepEqual(config.webServer.map(s => [s.command, s.url, s.timeout]), expectedServers());
+  for (const server of config.webServer) {
+    assert.equal(server.cwd, '..');
+    assert.equal(server.reuseExistingServer, false);
+  }
+}
+
+function verifyEnv(servers) {
+  const env = process.env;
+  const info = globalThis.__webchatDatastoreInfo;
+  assert.ok(env.DATABASE_URL === info.database_url && env.REDIS_URL === info.redis_url);
+  assert.equal(env.ARTIFACT_ROOT, path.join(os.tmpdir(), 'muad-e2e-' + info.name, 'artifacts'));
+  assert.ok(statSync(env.ARTIFACT_ROOT).isDirectory());
+  const services = servers.slice(0, isChat ? 4 : 2).map(server => server.env);
+  const tenant = isChat ? 'default' : isRun ? 'run-obs-browser-17' : 'e2e-browser';
+  const token = services[0].INTERNAL_SERVICE_TOKEN;
+  assert.ok(token && services.every(s => s.INTERNAL_SERVICE_TOKEN === token));
+  assert.ok(services.every(s => s.DEFAULT_TENANT_ID === tenant));
+  for (const server of servers) {
+    if (isRun && server === servers.at(-1)) { assert.equal(server.env, undefined); continue; }
+    const root = isRun && server === servers[1] ? env.E2E_RUN_OBS_ARTIFACT_ROOT : env.ARTIFACT_ROOT;
+    assert.equal(server.env.ARTIFACT_ROOT, root);
+    for (const key of Object.keys(env).filter(k => /^(E2E_|DATABASE_URL|REDIS_URL)/.test(k))) {
+      assert.ok(server.env[key] === env[key], 'missing or changed environment key: ' + key);
+    }
+  }
+  if (!isChat) {
+    assert.equal(services[1].AGENT_WORKER_URL, addr(isRun ? 9218 : 8123));
+    if (!isRun) return;
+    const base = path.join(os.tmpdir(), 'muad-run-obs-e2e-17');
+    assert.equal(env.E2E_RUN_OBS_TENANT, tenant);
+    assert.equal(env.E2E_RUN_OBS_OTHER_TENANT, 'run-obs-other-17');
+    assert.equal(env.E2E_RUN_OBS_USERNAME, 'run-obs-admin-17');
+    assert.equal(env.E2E_RUN_OBS_VIEWER_USERNAME, 'run-obs-viewer-17');
+    assert.ok(env.E2E_RUN_OBS_PASSWORD && env.E2E_RUN_OBS_VIEWER_PASSWORD &&
+      env.E2E_RUN_OBS_PASSWORD !== env.E2E_RUN_OBS_VIEWER_PASSWORD);
+    assert.equal(env.E2E_RUN_OBS_STATE_FILE, path.join(base, 'seed.json'));
+    assert.equal(env.E2E_RUN_OBS_ARTIFACT_ROOT, path.join(base, 'artifacts'));
+    assert.ok(statSync(env.E2E_RUN_OBS_ARTIFACT_ROOT).isDirectory());
+    return;
+  }
+  assert.ok(token === env.E2E_WEBCHAT_INTERNAL_TOKEN);
+  assert.ok(servers.every(s => ['no_proxy','NO_PROXY'].every(k => s.env[k] === '127.0.0.1,localhost')));
+  for (const [index, name] of [[1, 'agent-runtime'], [2, 'agent-worker']]) {
+    const dir = path.join(os.tmpdir(), 'muad-webchat-e2e-17', 'skill-cache', name);
+    assert.equal(services[index].SKILL_CACHE_ROOT, dir);
+    assert.ok(statSync(dir).isDirectory());
+  }
+}
+
+function verifyCounterexamples(config) {
+  const faults = [
+    c => { c.use.timezoneId = 'UTC'; },
+    c => { c.webServer[0].reuseExistingServer = true; }
+  ];
+  if (isChat || isRun) {
+    faults.push(
+      c => { c.webServer.at(-1).command = c.webServer.at(-1).command.replace('--strictPort', ''); },
+      c => { c.webServer.at(-1).command = c.webServer.at(-1).command.replace('run preview', 'run dev'); },
+      c => { c.webServer.at(-1).command = c.webServer.at(-1).command.replace(/:\d+ /, ':8000 '); }
+    );
+  }
+  for (const inject of faults) {
+    const copy = structuredClone(config);
+    inject(copy);
+    assert.throws(() => verifyEntry(copy), assert.AssertionError);
+  }
+}
+
+if (role === 'owner') await prepare();
+const {default: config} = await import(pathToFileURL(entry));
+const signature = createHash('sha256').update(JSON.stringify(config,
+  (_, value) => value instanceof RegExp ? String(value) : value)).digest('hex');
+if (role === 'worker') process.stdout.write(signature);
+if (role === 'interrupted') process.exitCode = 23;
+if (role === 'owner') {
+  verifyEntry(config);
+  verifyEnv(config.webServer);
+  verifyCounterexamples(config);
+  const child = execFileSync(process.execPath, [process.argv[1], 'worker', domain, suite, '--grep', 'B-39']);
+  assert.ok(child.toString() === signature, 'worker config changed after inheriting the parent environment');
+  const { default: cleanup } = await import(pathToFileURL(teardown));
+  await cleanup();
+}
+"""
+
+
+@pytest.mark.parametrize("domain", DOMAINS)
+@pytest.mark.parametrize("suite", SUITES)
+def test_browser_entry_contract(domain: str, suite: str, tmp_path: Path) -> None:
+    """独立 Node 进程求值入口、继承环境、仅收集、启动中断。每轮只允许创建者回收本轮库。"""
+    if problem := _toolchain_problem():
+        pytest.skip(problem)
+    _write_stubs(tmp_path)
+    probe = tmp_path / "entry.mjs"
+    probe.write_text(CONFIG_PROBE_JS, encoding="utf-8")
+    ledger = tmp_path / "calls"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "DOMAIN_SOURCE": str(E2E),
+        "E2E_WAIT_SCALE": "2.5",
+        "DATASTORE_LOG": str(ledger),
+        "WEBCHAT_ESBUILD_PKG": str(ESBUILD_PKG),
+        "WEBCHAT_STUB_PW": str(tmp_path / "stubs" / "playwright-test.mjs"),
+        "WEBCHAT_STUB_CHILD_PROCESS": str(tmp_path / "stubs" / "child-process.mjs"),
+    }
+    for role in ("owner", "list", "interrupted"):
+        args = ["--list"] if role == "list" else ["--grep", "S-17"]
+        proc = subprocess.run(
+            [str(NODE), str(probe), role, domain, suite, *args],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == (23 if role == "interrupted" else 0), proc.stderr
+    # 正常退出时全局 teardown 和进程退出兜底各跑一次同名幂等 stop。提前退出只跑兜底。
+    events = ledger.read_text(encoding="utf-8").splitlines()
+    _check_datastore_lifecycle(domain, events)
+    with pytest.raises(AssertionError):
+        _check_datastore_lifecycle(domain, [events[0], f"worker {domain} start true", *events[1:]])
+
+
+def _check_datastore_lifecycle(domain: str, events: list[str]) -> None:
+    assert events == [
+        f"owner {domain} start true", f"owner {domain} stop true", f"owner {domain} stop true",
+        f"interrupted {domain} start true", f"interrupted {domain} stop true",
+    ]

@@ -1882,14 +1882,8 @@ class AgentRunner:
         state["pending_reviews"].extend(
             outcome.review for _, _, _, outcome in executed if outcome.review is not None
         )
-        results = [item[3].result for item in executed]
-        if results and self._round_results is not None:
-            replaced = await self._round_results_or_inline(tuple(results))
-            if replaced is not None:
-                results = list(replaced)
-        for (index, call_id, name, outcome), result in zip(
-            executed, results, strict=True
-        ):
+        results = await self._round_results_or_inline(tuple(item[3].result for item in executed))
+        for (index, call_id, name, outcome), result in zip(executed, results, strict=True):
             if outcome.status == "PENDING_REVIEW":
                 # 待人工确认不报 tool.completed（未完成）；canonical 行仍以受控正文闭合，
                 # 保证「声明 + 结果」完整单元与历史重建不出现孤儿声明（design §3.2.4）。
@@ -1937,23 +1931,25 @@ class AgentRunner:
             ),
         )
 
-    async def _round_results_or_inline(
-        self, results: Sequence[ToolResult]
-    ) -> Sequence[ToolResult] | None:
-        """整轮外置失败 ⇒ 返回 `None`，调用方**保留内联结果**（整轮回滚，不得让 Run 失败）。
-
-        Kernel 是这条保证的唯一落点：换第二个适配器时不必各自记得吞异常。降级必须可见
-        （warning），不能变成"悄悄不外置"。
-        """
-        assert self._round_results is not None
+    async def _round_results_or_inline(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
+        """完成事件发出前核对整轮调用身份。任一件失败就保留原正文、顺序和引用。"""
+        if not results or self._round_results is None:
+            return results
         try:
-            return await self._round_results.finish_round(results)
-        except Exception as exc:  # noqa: BLE001 —— 外置是优化，失败不得改变主执行结果
-            logger.warning(
-                "tool_round_results_failed",
-                extra={"results": len(results), "error_type": type(exc).__name__, "error": str(exc)},
-            )
-            return None
+            replaced = tuple(await self._round_results.finish_round(results))
+            if len(replaced) == len(results) and all(
+                old.call_id == new.call_id for old, new in zip(results, replaced, strict=True)
+            ):
+                return replaced
+            error_type = "INVALID_ROUND_RESULTS"
+        except RunnerCancelled:
+            raise
+        except Exception:  # noqa: BLE001 —— 外置失败不得影响主执行，异常文本可能含上游响应。
+            error_type = "ROUND_WRITE_FAILED"
+        logger.warning(
+            "tool_round_results_failed", extra={"results": len(results), "error_type": error_type}
+        )
+        return results
 
     async def _emit_post_model(self, state: AgentRunState) -> None:
         """设计 S-05 顺序：post_model 在 post_tool_use 之后、每次模型响应触发一次。"""

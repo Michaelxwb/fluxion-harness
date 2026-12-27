@@ -36,16 +36,14 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import ESBUILD, FRONTEND, SRC, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 COMPONENTS = MODULE / "components"
 HOOKS = MODULE / "hooks"
@@ -80,9 +78,6 @@ MODEL_DEPLOYMENT_PANEL_TSX = SRC / "modules/model-management/ModelDeploymentPane
 SETTINGS_PAGE_TSX = SRC / "modules/settings/pages/SettingsPage.tsx"
 SETTINGS_GROUP_PANEL_TSX = SRC / "modules/settings/components/SettingsGroupPanel.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CONTEXT_A = "2c2c2c2c-2c2c-4c2c-8c2c-2c2c2c2c2c2c"
 TENANT_A = "1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a"
@@ -1322,14 +1317,6 @@ def _fill(source: str, values: dict[str, str]) -> str:
     return source
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _bundle(
     tmp_path: Path,
     entry: Path,
@@ -1365,8 +1352,7 @@ def _bundle(
 @pytest.fixture(scope="module")
 def wiring_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实页面编排模块 + 真实认证状态机 + 真实 service/传输，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("webchat-wiring-logic")
     (tmp_path / "react-router-stub.mjs").write_text(REACT_ROUTER_STUB, encoding="utf-8")
@@ -1397,21 +1383,13 @@ def wiring_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
     )
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS, IDS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
 def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实 `ChatWorkspace` 装配（真实控制器 + 真实 Semi + 真实词条）静态渲染成真实编译产物。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("webchat-wiring-render")
     entry = tmp_path / "render.entry.tsx"
@@ -1439,14 +1417,7 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
     (tmp_path / "harness.mjs").write_text(_fill(RENDER_HARNESS, IDS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 # --------------------------------------------------------------------------- B-293 编译产物
@@ -1454,8 +1425,7 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 def test_b293_chat_page_compiles_and_reaches_every_surface(tmp_path: Path) -> None:
     """真实 TS 编译产物：页面模块图里可达全部模块组件与控制器（不是只有文件存在）。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     artifact = _bundle(
         tmp_path,
@@ -1607,6 +1577,32 @@ def test_b102_empty_lists_and_empty_children_render_explicit_states(
 # --------------------------------------------------------------------------- B-102 请求序号/中止
 
 
+class _IdentityBoundary(TypedDict):
+    afterBoundary: dict[str, str | None]
+    inFlightSettled: dict[str, str | None]
+    settled: dict[str, str | None]
+    requests: list[dict[str, str | bool]]
+
+
+def _assert_identity_boundary(boundary: _IdentityBoundary) -> None:
+    assert boundary["afterBoundary"]["entryPhase"] == "idle", "身份边界必须立即清空解析状态"
+    assert boundary["afterBoundary"]["entryId"] is None
+    assert boundary["inFlightSettled"]["entryId"] == ENTRY_B, (
+        "被中止请求的结果不得复活旧主体的选择"
+    )
+    assert boundary["inFlightSettled"]["entryErrorCode"] is None, (
+        "被中止请求的失败不得写回新主体的错误面"
+    )
+    assert boundary["settled"] == boundary["inFlightSettled"], "迟到结果不得再改动任何状态"
+    boundary_entries = [
+        entry for entry in boundary["requests"] if entry["url"] == "/webchat/entries"
+    ]
+    assert [entry["method"] for entry in boundary_entries] == ["GET", "GET"]
+    assert all(entry["hasSignal"] for entry in boundary_entries), "解析请求必须挂在身份信号上"
+    assert boundary_entries[0]["aborted"] is True, "身份边界必须中止在飞解析请求"
+    assert boundary_entries[1]["aborted"] is False, "新主体的解析请求不得被旧边界中止"
+
+
 def test_b102_request_sequence_and_abort_signal_fence_late_responses(
     wiring_logic: dict[str, Any],
 ) -> None:
@@ -1630,23 +1626,7 @@ def test_b102_request_sequence_and_abort_signal_fence_late_responses(
         {"request": "GET /webchat/entries", "hasSignal": True, "aborted": False}
     ] * 2, "入口控制器只解析路由，详情归会话控制器"
 
-    boundary = wiring_logic["identityBoundary"]
-    assert boundary["afterBoundary"]["entryPhase"] == "idle", "身份边界必须立即清空解析状态"
-    assert boundary["afterBoundary"]["entryId"] is None
-    assert boundary["inFlightSettled"]["entryId"] == ENTRY_B, (
-        "被中止请求的结果不得复活旧主体的选择"
-    )
-    assert boundary["inFlightSettled"]["entryErrorCode"] is None, (
-        "被中止请求的失败不得写回新主体的错误面"
-    )
-    assert boundary["settled"] == boundary["inFlightSettled"], "迟到结果不得再改动任何状态"
-    boundary_entries = [
-        entry for entry in boundary["requests"] if entry["url"] == "/webchat/entries"
-    ]
-    assert [entry["method"] for entry in boundary_entries] == ["GET", "GET"]
-    assert all(entry["hasSignal"] for entry in boundary_entries), "解析请求必须挂在身份信号上"
-    assert boundary_entries[0]["aborted"] is True, "身份边界必须中止在飞解析请求"
-    assert boundary_entries[1]["aborted"] is False, "新主体的解析请求不得被旧边界中止"
+    _assert_identity_boundary(wiring_logic["identityBoundary"])
 
     single = wiring_logic["singleFlight"]
     assert single["samePromise"] is True, "同一选择在飞必须合并为一次请求"
@@ -1718,8 +1698,7 @@ def test_b102_empty_lists_and_field_boundaries_are_deterministic(
 # --------------------------------------------------------------------------- B-293 管理模块接线
 
 
-def test_b293_management_cards_are_reachable_from_the_real_routes(tmp_path: Path) -> None:
-    """管理卡片由原详情页进入：真实路由 → 页面 → 卡片引用链 + 真实编译产物可达。"""
+def _assert_management_card_routes() -> None:
     app = _read(APP_TSX)
     assert re.search(r'path="chat/:entryId\?"', app), "CHAT 独立路由必须仍在"
     for route, page in (("models", "ModelPage"), ("users", "UserPage"), ("settings", "SettingsPage")):
@@ -1750,8 +1729,11 @@ def test_b293_management_cards_are_reachable_from_the_real_routes(tmp_path: Path
         "设置页不得内联分组键（分组只来自 API-01 元信息）"
     )
 
-    problem = _toolchain_problem()
-    if problem is not None:
+
+def test_b293_management_cards_are_reachable_from_the_real_routes(tmp_path: Path) -> None:
+    """管理卡片由原详情页进入：真实路由 → 页面 → 卡片引用链 + 真实编译产物可达。"""
+    _assert_management_card_routes()
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     externals = (
         "react",

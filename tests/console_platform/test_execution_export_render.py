@@ -333,3 +333,27 @@ def test_only_system_report_policy_is_restored_after_masking() -> None:
     assert b"SECRET_CANARY" not in rendered
     assert json.loads(rendered)["data_policy"]["credentials"] == "masked"
     assert "SECRET_CANARY" not in str(mask_credentials(report))
+
+
+@pytest.mark.parametrize("format_name", ["json", "zip"])
+def test_task_byte_trim_keeps_source_gap_separate(format_name: str) -> None:
+    report = {
+        "execution": {"kind": "TASK", "status": "COMPLETED"},
+        "timeline": [
+            {"seq": 1, "event_type": "QUEUED"},
+            {"seq": 2, "text": " ".join(map(str, range(10_000)))},
+        ],
+        "truncation": {"truncated": True, "max_events": 2, "omitted_events_lower_bound": 1},
+    }
+    rendered = render_report(report, format_name, max_bytes=8_000, max_events=2)
+    if format_name == "zip":
+        with zipfile.ZipFile(io.BytesIO(rendered.content)) as archive:
+            report_json = archive.read("report.json")
+    else:
+        report_json = rendered.content
+    final = json.loads(report_json)
+    assert rendered.truncated and not rendered.complete
+    assert rendered.event_count == final["summary"]["event_count"] == len(final["timeline"]) == 1
+    assert rendered.total_events == final["truncation"]["total_task_events"] == 2
+    assert rendered.omitted_events == final["truncation"]["omitted_task_events"] == 1
+    assert final["truncation"]["omitted_events_lower_bound"] == 1

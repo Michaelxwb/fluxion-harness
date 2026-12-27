@@ -516,15 +516,7 @@ class ScheduleService:
         expected_revision_id = baseline.current_revision_id
         if expected_status == ACTIVE:
             return LifecycleOutcome(schedule=baseline)
-        if expected_status not in RESUMABLE_SCHEDULE_STATUSES:
-            raise _state_invalid(expected_status)
-        scope = await self._current_revision(baseline)
-        if scope is None:
-            raise _state_invalid(expected_status)
-        revision = scope.revision
-        advance = self._resume_advance(baseline, revision)
-        scheduled_at = advance.next_fire_at if isinstance(advance, Advance) else None
-        outcome = await self._admit(baseline, scope, admission, scheduled_at)
+        revision, advance, outcome = await self._resume_admission(baseline, admission)
 
         schedule = await _lock_schedule(
             self._session,
@@ -547,6 +539,20 @@ class ScheduleService:
         await self._activate(schedule, advance, reason)
         await self._session.flush()
         return LifecycleOutcome(schedule=schedule, resumed=schedule.status == ACTIVE)
+
+    async def _resume_admission(
+        self, baseline: TaskSchedule, admission: AdmissionPort | None,
+    ) -> tuple[TaskScheduleRevision, Advance | ScheduleEndReason, AdmissionOutcome]:
+        if baseline.status not in RESUMABLE_SCHEDULE_STATUSES:
+            raise _state_invalid(baseline.status)
+        scope = await self._current_revision(baseline)
+        if scope is None:
+            raise _state_invalid(baseline.status)
+        revision = scope.revision
+        advance = self._resume_advance(baseline, revision)
+        scheduled_at = advance.next_fire_at if isinstance(advance, Advance) else None
+        outcome = await self._admit(baseline, scope, admission, scheduled_at)
+        return revision, advance, outcome
 
     async def cancel(
         self,

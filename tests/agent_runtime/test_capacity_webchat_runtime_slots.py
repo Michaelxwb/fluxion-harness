@@ -75,10 +75,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import (
-    NullPlatformSettingsClient,
-    PlatformSettingsSnapshot,
-)
 from muad_agent_runtime.application.run_resume import transition_human_resume
 from muad_agent_runtime.application.run_service import (
     RunService,
@@ -113,12 +109,13 @@ from muad_contracts import (
     RunStatus,
     SkillExecutionMode,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_runtime.conftest import FakeResolveClient
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 from tests.async_tool_slots import occupy_slot
 from tests.async_tool_submissions import EMPTY_STDIN_CONTRACT
+from tests.sql_capture import capture_sql
 
 ENTRY_ID = uuid.uuid4()
 
@@ -1819,11 +1816,11 @@ async def test_supervision_uses_one_query_and_fences_same_owner_new_epoch(
     supervisor = ExecutionSupervisor(max_concurrency=1)
     pump = ContinuationPump(factory, supervisor, _BlockedSegments(), instance_id=INSTANCE, lease_sec=60)
     try:
-        with _capture_sql(runtime_db.get_engine()) as idle:
+        with capture_sql(runtime_db.get_engine()) as idle:
             assert await reclaim_stale_executions(factory, supervisor, instance_id=INSTANCE) == 0
         assert not idle
         assert await pump.run_once() == 1
-        with _capture_sql(runtime_db.get_engine()) as checks:
+        with capture_sql(runtime_db.get_engine()) as checks:
             assert await reclaim_stale_executions(factory, supervisor, instance_id=INSTANCE) == 0
         assert len(checks) == 1
         assert all(key in checks[0] for key in (
@@ -1896,7 +1893,7 @@ async def test_single_slot_gives_backlog_first_claim_under_direct_load(
                 session, FakeResolveClient(_resolve_response(oldest.agent_id)), INSTANCE,
                 NullPlatformSettingsClient(), supervisor=supervisor,
             )
-            with _capture_sql(runtime_db.get_engine()) as direct:
+            with capture_sql(runtime_db.get_engine()) as direct:
                 for run, candidate in arrivals[:2]:
                     await service._launch_execution(run, _unexpected_stream(), candidate)
                 await asyncio.wait_for(hint.notified.wait(), timeout=3)

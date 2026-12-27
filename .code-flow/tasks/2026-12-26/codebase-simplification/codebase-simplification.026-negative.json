@@ -1,0 +1,20 @@
+{
+  "skill": {
+    "expected": 2,
+    "injected_errors": {
+      "one extra lookup": 3,
+      "one per row": 22
+    },
+    "non_owner_denial": 404,
+    "damaged_relationship_return_count": 1
+  },
+  "mcp": {
+    "expected": 2,
+    "injected_errors": {
+      "one extra lookup": 3,
+      "one per row": 22
+    },
+    "non_owner_denial": 404,
+    "damaged_relationship_return_count": 1
+  }
+}

@@ -59,6 +59,8 @@ from muad_agent_tools.shared.attachments import (
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import DeliveryPart, DeliveryResponse, DeliveryRouteInput, ToolRetrySafety
 
+from tests.sql_capture import capture_sql
+
 from .conftest import TenantContext
 
 
@@ -1918,7 +1920,6 @@ async def test_original_receipt_fences_force_and_exports(tenant, artifact_root, 
 async def test_cross_run_unconfirmed_delivery_cannot_be_resent_or_redirected(tenant, artifact_root) -> None:
     from muad_agent_runtime.infrastructure.db import get_engine
 
-    from .test_clock_and_checkpoint_folding import _capture_sql
 
     original = _FakeDeliveryClient(error=DeliveryUnavailableError("ReadTimeout"))
     first, artifact_id = await _deliverable(tenant, artifact_root, client=original)
@@ -1942,7 +1943,7 @@ async def test_cross_run_unconfirmed_delivery_cannot_be_resent_or_redirected(ten
     ))
     assert duplicate != artifact_id
     for wanted in (artifact_id, duplicate):
-        with _capture_sql(get_engine()) as statements:
+        with capture_sql(get_engine()) as statements:
             result = await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": wanted, "force": True})
         assert "暂时未知" in result
         assert len(statements) == 1 and "message_delivery" in statements[0]

@@ -5,7 +5,7 @@
 - 计量身份 `key_resource_id` 由 tenant/provider/Key 指纹派生（ADR-08）：删除重录复用同一
   身份（窗口不重置），轮换出新 Key 值即换新身份（旧在飞/UNKNOWN 留在旧身份，不迁移）；
 - 明文只落 Owner 表：审计快照按 MCP 先例剔除密钥与指纹，不进入读取投影/日志；
-- 创建支持 `Idempotency-Key`（RULE-api-002）：同键同指纹重放首次结果、异指纹
+- 创建支持 `Idempotency-Key`（RULE-api-002）：同键同指纹按原回执读取当前资源、异指纹
   `IDEMPOTENCY_MISMATCH`；指纹为**规范化 JSON**（`sort_keys` + 紧凑分隔符）的 SHA256，
   判别键含 `endpoint`/`tenant_id`/`actor`，密钥只以摘要入指纹。并发由
   `(tenant_id, key, endpoint)` 事务 advisory 锁串行（`control.skill_import_idempotency` 兜底）；
@@ -29,7 +29,6 @@ from muad_contracts.model_pool import (
     ModelCredentialUpdate,
     derive_model_key_resource_id,
 )
-from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,8 +37,9 @@ from ..infrastructure.model_control_drain_reader import (
     ModelControlDrainUnavailable,
     get_default_drain_reader,
 )
-from ..infrastructure.models.control import ModelCredential, SkillImportIdempotency
+from ..infrastructure.models.control import ModelCredential
 from ..infrastructure.repositories.model_credential_repository import ModelCredentialRepository
+from ..infrastructure.repositories.model_idempotency_repository import ModelCreateReceipt
 from .audit_service import AuditActor, AuditService
 
 AUDIT_RESOURCE_TYPE = "MODEL_CREDENTIAL"
@@ -155,15 +155,16 @@ class ModelCredentialService:
         actor: AuditActor,
         idempotency_key: str | None = None,
     ) -> ModelCredential:
-        """登记物理 Key；带 `Idempotency-Key` 时同键同指纹重放首次结果（RULE-api-002）。"""
+        """登记物理 Key；带 `Idempotency-Key` 时同键同指纹按原回执读取当前资源（RULE-api-002）。"""
         secret = payload.api_key.get_secret_value()
         digest = compute_api_key_digest(secret)
         fingerprint = create_fingerprint(tenant_id, actor, payload, digest)
+        receipt = None
         if idempotency_key:
-            await self._lock_idempotency(tenant_id, idempotency_key)
-            replayed = await self._replay_create(tenant_id, idempotency_key, fingerprint)
+            receipt = ModelCreateReceipt(tenant_id, CREATE_ENDPOINT, idempotency_key, fingerprint)
+            replayed = await receipt.lock_and_read(self._session)
             if replayed is not None:
-                return await self.get_credential(tenant_id, uuid.UUID(str(replayed["id"])))
+                return await self.get_credential(tenant_id, replayed)
         await self._assert_identity_free(tenant_id, payload.key, payload.provider_key, digest)
         await self._assert_quota_group(tenant_id, payload.quota_group_id)
         credential = ModelCredential(
@@ -184,8 +185,8 @@ class ModelCredentialService:
                 raise
             raise AppError(ErrorCode.MODEL_CREDENTIAL_EXISTS) from exc
         await self._record_audit(tenant_id, actor, "CREATE", created, None, created)
-        if idempotency_key:
-            await self._record_create_receipt(tenant_id, idempotency_key, fingerprint, created)
+        if receipt is not None:
+            await receipt.record(self._session, created.id)
         return created
 
     async def update_credential(
@@ -285,48 +286,6 @@ class ModelCredentialService:
             return
         if await self._credentials.find_quota_group(tenant_id, quota_group_id) is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-
-    async def _lock_idempotency(self, tenant_id: str, idempotency_key: str) -> None:
-        """同一 (tenant, key, endpoint) 事务内串行：后到者等首个写者提交后再判定重放。"""
-        digest = hashlib.sha256(f"{tenant_id}|{idempotency_key}|{CREATE_ENDPOINT}".encode()).digest()
-        lock_key = int.from_bytes(digest[:8], "big", signed=True)
-        await self._session.execute(select(func.pg_advisory_xact_lock(lock_key)))
-
-    async def _replay_create(
-        self, tenant_id: str, idempotency_key: str, fingerprint: str
-    ) -> dict[str, Any] | None:
-        record = await self._session.scalar(
-            select(SkillImportIdempotency).where(
-                SkillImportIdempotency.tenant_id == tenant_id,
-                SkillImportIdempotency.idempotency_key == idempotency_key,
-                SkillImportIdempotency.endpoint == CREATE_ENDPOINT,
-                SkillImportIdempotency.is_deleted.is_(False),
-            )
-        )
-        if record is None:
-            return None
-        if record.request_fingerprint != fingerprint:
-            raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-        return dict(record.response_json)
-
-    async def _record_create_receipt(
-        self,
-        tenant_id: str,
-        idempotency_key: str,
-        fingerprint: str,
-        credential: ModelCredential,
-    ) -> None:
-        """回执只存行 ID：不存密钥明文/指纹，重放按 ID 回读当时行。"""
-        self._session.add(
-            SkillImportIdempotency(
-                tenant_id=tenant_id,
-                idempotency_key=idempotency_key,
-                endpoint=CREATE_ENDPOINT,
-                request_fingerprint=fingerprint,
-                response_json={"id": str(credential.id)},
-            )
-        )
-        await self._session.flush()
 
     async def _record_audit(
         self,

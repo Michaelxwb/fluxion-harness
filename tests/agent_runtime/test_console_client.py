@@ -1,15 +1,19 @@
+import asyncio
 import json
 import uuid
 
 import httpx
 import pytest
+from muad_agent_runtime.application.ports import AdmissionMaterials
 from muad_agent_runtime.infrastructure.console_client import (
     RESOLVE_DEFINITION_PATH,
     ConsoleResolveClient,
-    error_code_from_payload,
 )
-from muad_api import AppError
+from muad_api import AppError, metrics
+from muad_api.response import nested_or_top_error_code, top_level_error_code
 from muad_contracts import ResolveDefinitionRequest, ResolveDefinitionResponse
+from muad_contracts.platform_settings import PlatformSettingsError
+from pydantic import ValidationError
 
 
 def http_transport_factory(handler):
@@ -46,15 +50,21 @@ def _response_payload() -> dict[str, object]:
     return {"code": "0", "msg": "成功", "data": _resolve_data()}
 
 
-def test_error_code_from_nested_envelope() -> None:
-    payload = {"error": {"code": "AGENT_ACCESS_DENIED", "message": "denied"}}
-    assert error_code_from_payload(payload) == "AGENT_ACCESS_DENIED"
-
-
-def test_error_code_from_flat_envelope_and_fallback() -> None:
-    assert error_code_from_payload({"code": "AGENT_NOT_FOUND"}) == "AGENT_NOT_FOUND"
-    assert error_code_from_payload("not-json") == "COMMON_INTERNAL_ERROR"
-    assert error_code_from_payload({"error": {"message": "no code"}}) == "COMMON_INTERNAL_ERROR"
+@pytest.mark.parametrize(
+    ("payload", "nested", "top"),
+    [
+        ({"error": {"code": "AGENT_ACCESS_DENIED"}}, "AGENT_ACCESS_DENIED", "COMMON_INTERNAL_ERROR"),
+        ({"code": "AGENT_NOT_FOUND"}, "AGENT_NOT_FOUND", "AGENT_NOT_FOUND"),
+        ({"error": {"code": "INNER"}, "code": "OUTER"}, "INNER", "OUTER"),
+        ({"error": {"code": ""}, "code": "OUTER"}, "OUTER", "OUTER"),
+        ({"error": {"code": True}, "code": "OUTER"}, "OUTER", "OUTER"),
+        ({"error": {"message": "missing"}, "code": 7}, "COMMON_INTERNAL_ERROR", "COMMON_INTERNAL_ERROR"),
+        ("not-json", "COMMON_INTERNAL_ERROR", "COMMON_INTERNAL_ERROR"),
+    ],
+)
+def test_error_code_precedence(payload: object, nested: str, top: str) -> None:
+    assert nested_or_top_error_code(payload) == nested
+    assert top_level_error_code(payload) == top
 
 
 async def test_resolve_posts_request_and_parses_response() -> None:
@@ -290,12 +300,7 @@ async def test_fetch_admission_materials_requires_api_key() -> None:
 
     client = ConsoleResolveClient("http://console", transport=httpx.MockTransport(handler))
     with pytest.raises(AppError) as raised:
-        await client.fetch_admission_materials(
-            tenant_id="t",
-            agent_id=uuid.uuid4(),
-            actor_user_id=uuid.uuid4(),
-            execution_id=uuid.uuid4(),
-        )
+        await _admission(client)
     await client.aclose()
     assert raised.value.code == "CREDENTIAL_MISSING"
 
@@ -308,11 +313,65 @@ async def test_fetch_admission_materials_maps_error_envelope() -> None:
 
     client = ConsoleResolveClient("http://console", transport=httpx.MockTransport(handler))
     with pytest.raises(AppError) as raised:
-        await client.fetch_admission_materials(
-            tenant_id="t",
-            agent_id=uuid.uuid4(),
-            actor_user_id=uuid.uuid4(),
-            execution_id=uuid.uuid4(),
-        )
+        await _admission(client)
     await client.aclose()
     assert raised.value.code == "FORBIDDEN"
+
+
+async def _admission(client: ConsoleResolveClient) -> AdmissionMaterials:
+    return await client.fetch_admission_materials(
+        tenant_id="t", agent_id=uuid.uuid4(), actor_user_id=uuid.uuid4(), execution_id=uuid.uuid4()
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {}, {"revision": 0, "settings": {}}, {"settings_revision": 0},
+        *({"settings_revision": v, "settings": {}} for v in (False, True, 1.5, "1", None)),
+        *({"settings_revision": 0, "settings": v} for v in (None, [], ["marker"], False, "")),
+    ],
+)
+async def test_admission_rejects_invalid_snapshot_before_credentials(
+    fields: dict[str, object], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = metrics.MetricsRegistry()
+    monkeypatch.setattr(metrics, "REGISTRY", registry)
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        data = {"definition": _resolve_data(), **fields, "credentials": {"marker": "marker"}}
+        return httpx.Response(200, json={"data": data})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(AppError) as raised:
+            await _admission(ConsoleResolveClient("http://console", client=http))
+    assert raised.value.code == "COMMON_INTERNAL_ERROR"
+    assert isinstance(raised.value.__cause__, PlatformSettingsError)
+    assert "marker" not in caplog.text + str(raised.value.__cause__)
+    assert calls == ["POST"]
+    assert "platform_settings_fetch_total" not in registry.render()
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError, asyncio.CancelledError])
+async def test_admission_does_not_repost(error: type[BaseException]) -> None:
+    methods: list[str] = []
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        raise error('interrupted')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as http:
+        with pytest.raises(error):
+            await _admission(ConsoleResolveClient("http://console", client=http))
+    assert methods == ["POST"]
+
+
+async def test_admission_validates_definition_before_snapshot() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"definition": {}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(ValidationError):
+            await _admission(ConsoleResolveClient("http://console", client=http))

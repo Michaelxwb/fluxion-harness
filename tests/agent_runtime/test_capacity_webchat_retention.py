@@ -11,8 +11,7 @@
   `ArtifactCleanupService` 都是被测对象本体；后者用真实 `task.task_execution` 行表达"仍在跑的 job"。
 - **真实 API 边界**：保留边界经真实 Runtime 路由（`GET /v1/runs/{id}/events`）与真实
   `EventTailHub.check_cursor` 观测；"已清理字节的读取一律 404" 经真实内部产物解析路由（HTTP）。
-- **真实投递协议**：通知的 `DELIVERED`/`UNKNOWN` 由真实 `ChannelDeliveryService` 的 reserve/ack
-  产生（不是手写状态字段）。
+- 通知经真实入箱流程创建，再单独写入 `DELIVERED`/`UNKNOWN`，验证存量回执的清理行为。
 
 关键断言（契约逐项）：
 
@@ -107,6 +106,7 @@ from muad_console_platform.application.artifact_cleanup_service import (
 from muad_console_platform.infrastructure.db import get_session_factory as console_session_factory
 from muad_contracts.enums import RunStatus
 from muad_contracts.platform_settings import PlatformSettingsError, ScheduleSettings
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
 
@@ -904,125 +904,80 @@ async def test_b269_expired_cursor_is_explicit_and_the_boundary_is_observable(
         await hub.aclose()
 
 
+async def _seed_receipts(tenant: TenantContext) -> dict[str, ChannelNotification]:
+    rows: dict[str, ChannelNotification] = {}
+    async with get_session_factory().begin() as session:
+        conversation = await _seed_conversation(session, tenant)
+        run = await _seed_run(session, tenant, conversation)
+        for name in ("delivered", "inbox", "pending", "unknown", "recent"):
+            rows[name] = await _seed_notification(
+                session, tenant, conversation, run, delivery_key=f"run:{uuid.uuid4()}:terminal",
+                delivery_state=DELIVERY_NOT_REQUIRED if name == "inbox" else DELIVERY_PENDING,
+                age=timedelta(hours=1) if name == "recent" else OLD_DAYS,
+            )
+    await _mark_delivered(tenant.tenant_id, rows["delivered"].delivery_key, outcome="DELIVERED")
+    await _mark_delivered(tenant.tenant_id, rows["unknown"].delivery_key, outcome="UNKNOWN")
+    await _mark_delivered(tenant.tenant_id, rows["recent"].delivery_key, outcome="DELIVERED")
+    return rows
+
+
+async def _feed_watermark(session: AsyncSession, scope: NotificationScope) -> int:
+    last_seq = await session.scalar(sa.select(ChannelNotificationFeed.last_seq).where(
+        ChannelNotificationFeed.tenant_id == scope.tenant_id,
+        ChannelNotificationFeed.user_id == scope.user_id,
+    ))
+    assert last_seq is not None
+    return last_seq
+
+
 async def test_b269_notification_retention_keeps_pending_receipts_and_feed_watermark(
     retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """通知保留：只隐藏终态回执且超期的行；待投递/待核实/重放期内的回执与 feed 水位不动。
-
-    真实证据：`DELIVERED`/`UNKNOWN` 由真实 reserve/ack 产生；隐藏行仍保唯一回执（同键 reserve
-    命中回执而不是新投递）；真实收件箱读取只少掉被隐藏的行；feed `last_seq` 不回退。
-    """
-    tenant = retention_ctx.tenant
-    scope = NotificationScope(tenant_id=tenant.tenant_id, user_id=tenant.platform_user_id)
-    keys = {
-        name: f"run:{uuid.uuid4()}:terminal"
-        for name in ("delivered", "inbox", "pending", "unknown", "recent")
-    }
-    async with get_session_factory()() as session:
-        conversation = await _seed_conversation(session, tenant)
-        run = await _seed_run(session, tenant, conversation)
-        delivered = await _seed_notification(
-            session,
-            tenant,
-            conversation,
-            run,
-            delivery_key=keys["delivered"],
-            delivery_state=DELIVERY_PENDING,
-        )
-        inbox = await _seed_notification(
-            session,
-            tenant,
-            conversation,
-            run,
-            delivery_key=keys["inbox"],
-            delivery_state=DELIVERY_NOT_REQUIRED,
-        )
-        pending = await _seed_notification(
-            session, tenant, conversation, run, delivery_key=keys["pending"], delivery_state=DELIVERY_PENDING
-        )
-        unknown = await _seed_notification(
-            session, tenant, conversation, run, delivery_key=keys["unknown"], delivery_state=DELIVERY_PENDING
-        )
-        recent = await _seed_notification(
-            session, tenant, conversation, run, delivery_key=keys["recent"], delivery_state=DELIVERY_PENDING,
-            age=timedelta(hours=1),
-        )
-        await session.commit()
-    await _mark_delivered(tenant.tenant_id, keys["delivered"], outcome="DELIVERED")
-    await _mark_delivered(tenant.tenant_id, keys["unknown"], outcome="UNKNOWN")
-    await _mark_delivered(tenant.tenant_id, keys["recent"], outcome="DELIVERED")
-
+    """只隐藏超期的终态通知，保留回执和 feed 水位，提交后只发一次失效通知。"""
     from muad_agent_runtime.application import channel_notifications
 
+    tenant = retention_ctx.tenant
+    scope = NotificationScope(tenant_id=tenant.tenant_id, user_id=tenant.platform_user_id)
+    rows = await _seed_receipts(tenant)
     notices: list[tuple[str, uuid.UUID]] = []
     monkeypatch.setattr(channel_notifications, "invalidate_notifications",
                         lambda tenant_id, user_id: notices.append((tenant_id, user_id)))
-    async with get_session_factory()() as session:
-        feed_before = await session.scalar(
-            sa.select(ChannelNotificationFeed.last_seq).where(
-                ChannelNotificationFeed.tenant_id == tenant.tenant_id,
-                ChannelNotificationFeed.user_id == tenant.platform_user_id,
-            )
-        )
-        removed = await cleanup_notifications(
-            session, policy=_policy(), tenant_id=tenant.tenant_id
-        )
+    async with get_session_factory().begin() as session:
+        feed_before = await _feed_watermark(session, scope)
+        removed = await cleanup_notifications(session, policy=_policy(), tenant_id=scope.tenant_id)
         assert notices == []
-        await session.commit()
-    assert notices == [(tenant.tenant_id, tenant.platform_user_id)]
+    assert notices == [(scope.tenant_id, scope.user_id)]
     assert feed_before == 5
-
     assert removed == 2, "只有「超期 + 终态回执」的两行可隐藏"
-    async with get_session_factory()() as session:
-        states = {
-            row.id: bool(row.is_deleted)
-            for row in (
-                await session.scalars(
-                    sa.select(ChannelNotification).where(
-                        ChannelNotification.tenant_id == tenant.tenant_id
-                    )
-                )
-            ).all()
-        }
-        assert states[delivered.id] is True
-        assert states[inbox.id] is True
-        assert states[pending.id] is False, "仍待投递（PENDING）的通知不得被隐藏"
-        assert states[unknown.id] is False, "仍待核实（UNKNOWN）的回执不得被隐藏"
-        assert states[recent.id] is False, "重放保留期内的回执不得被隐藏"
-        feed_after = await session.scalar(
-            sa.select(ChannelNotificationFeed.last_seq).where(
-                ChannelNotificationFeed.tenant_id == tenant.tenant_id,
-                ChannelNotificationFeed.user_id == tenant.platform_user_id,
-            )
-        )
-        assert feed_after == feed_before, "feed 水位不因清理重置"
 
-        page = await ChannelNotificationQueryService(session).list_notifications(
-            scope, after_seq=0, page=1, page_size=10
-        )
+    async with get_session_factory()() as session:
+        facts = await session.scalars(sa.select(ChannelNotification).where(
+            ChannelNotification.tenant_id == scope.tenant_id, ChannelNotification.user_id == scope.user_id,
+        ))
+        states = {row.id: row.is_deleted for row in facts}
+        assert states[rows["delivered"].id] is True
+        assert states[rows["inbox"].id] is True
+        assert states[rows["pending"].id] is False, "仍待投递（PENDING）的通知不得被隐藏"
+        assert states[rows["unknown"].id] is False, "仍待核实（UNKNOWN）的回执不得被隐藏"
+        assert states[rows["recent"].id] is False, "重放保留期内的回执不得被隐藏"
+        assert await _feed_watermark(session, scope) == feed_before, "feed 水位不因清理重置"
+        inbox = ChannelNotificationQueryService(session)
+        page = await inbox.list_notifications(scope, after_seq=0, page=1, page_size=10)
         assert page.through_seq == feed_before, "feed 水位仍是权威提交序号"
-        assert {item.id for item in page.items} == {pending.id, unknown.id, recent.id}
+        visible = {rows[name].id for name in ("pending", "unknown", "recent")}
+        assert {item.id for item in page.items} == visible
         with pytest.raises(AppError) as ahead:
-            await ChannelNotificationQueryService(session).list_notifications(
-                scope, after_seq=feed_before + 1, page=1, page_size=10
-            )
+            await inbox.list_notifications(scope, after_seq=feed_before + 1, page=1, page_size=10)
         assert ahead.value.code == ErrorCode.CURSOR_AHEAD
 
-    # 隐藏行仍保留唯一投递事实：直接读存量，不重新发送。
     async with get_session_factory()() as session:
-        replay_rows = {
-            row.delivery_key: row
-            for row in await session.scalars(
-                sa.select(ChannelNotification).where(
-                    ChannelNotification.tenant_id == tenant.tenant_id,
-                    ChannelNotification.delivery_key.in_(
-                        [keys["delivered"], keys["unknown"]]
-                    ),
-                )
-            )
-        }
-    assert replay_rows[keys["delivered"]].delivery_state == "DELIVERED"
-    assert replay_rows[keys["unknown"]].delivery_state == "UNKNOWN"
+        delivered, unknown = rows["delivered"].delivery_key, rows["unknown"].delivery_key
+        replay = await session.scalars(sa.select(ChannelNotification).where(
+            ChannelNotification.tenant_id == scope.tenant_id,
+            ChannelNotification.delivery_key.in_([delivered, unknown]),
+        ))
+        outcomes = {row.delivery_key: row.delivery_state for row in replay}
+        assert outcomes == {delivered: "DELIVERED", unknown: "UNKNOWN"}
 
 
 # --------------------------------------------------------------------------------------

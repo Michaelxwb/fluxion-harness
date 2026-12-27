@@ -97,16 +97,6 @@ class RuntimeReceiver:
 
 
 @pytest.fixture()
-async def console_server(tmp_path: Path) -> AsyncIterator[ConsoleProcess]:
-    server = ConsoleProcess()
-    server.start(tmp_path)
-    try:
-        yield server
-    finally:
-        server.stop()
-
-
-@pytest.fixture()
 async def runtime_receiver() -> AsyncIterator[RuntimeReceiver]:
     receiver = RuntimeReceiver()
     receiver.start()

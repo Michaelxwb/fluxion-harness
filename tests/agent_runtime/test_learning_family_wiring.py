@@ -25,7 +25,7 @@ from muad_agent_runtime.application.task_family import derive_task_family
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import MemoryScope, UserMemory
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
-from muad_contracts.platform_settings import MemoryPolicySettings
+from muad_contracts.platform_settings import MemoryPolicySettings, parse_platform_settings
 
 AGENT_ID = uuid.uuid4()
 
@@ -155,7 +155,8 @@ def _definition() -> ResolveDefinitionResponse:
 
 
 def test_s02_freezes_learning_settings_into_snapshot() -> None:
-    payload = frozen_learning_payload({"learning": {"learning_enabled": True, "retrieval_min_score": 0.7}})
+    settings = parse_platform_settings({"learning": {"learning_enabled": True, "retrieval_min_score": 0.7}})
+    payload = frozen_learning_payload(settings.learning)
     assert payload["learning_enabled"] is True
     assert payload["retrieval_min_score"] == 0.7
     assert payload["retrieval_preference_items"] == 3

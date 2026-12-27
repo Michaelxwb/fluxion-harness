@@ -1,10 +1,10 @@
 """提交幂等台账：一条命令一个 `(tenant_id, idempotency_key, endpoint)` 记录（设计 §3.5.1）。
 
-同一逻辑命令的所有入口共用本模块：`tasks` / `schedule-drafts` / `schedule-confirm` /
-`schedule-actions` / `execution-cancel` / `human-respond`。协议固定为
+计划与执行动作使用 `admit_action()` 生成指纹，人工交互自行建指纹。任务创建单独在保存点内
+写任务及回执，并发冲突后查首次结果。各入口都在同一事务中记录响应。
 
-1. `admit()`：先取 `pg_advisory_xact_lock((tenant_id, idempotency_key, endpoint))` 串行化同键，
-   再查首次提交——同指纹返回重放记录，异指纹抛 `IDEMPOTENCY_MISMATCH`；
+1. `admit()` 先取同租户、同端点、同幂等键的事务锁，再查首次提交。
+   同指纹返回重放记录，异指纹抛 `IDEMPOTENCY_MISMATCH`。
 2. 调用方在**同一事务**里写业务行；
 3. `record_in()`：写首次响应快照；partial unique 是并发插入的兜底。
 """
@@ -40,12 +40,6 @@ class SubmissionEndpoint(StrEnum):
     SCHEDULE_ACTIONS = "schedule-actions"
     EXECUTION_CANCEL = "execution-cancel"
     HUMAN_RESPOND = "human-respond"
-
-
-#: `api/tasks.py` 与 `api/schedules.py` 仍按旧名导入；两处调用点由各自的
-#: API TASK 重写，值已经是 v2 的 endpoint 短标识。
-ENDPOINT_CREATE_TASK = SubmissionEndpoint.TASKS
-ENDPOINT_CREATE_SCHEDULE = SubmissionEndpoint.SCHEDULE_DRAFTS
 
 
 def resolve_idempotency_key(header_key: str | None, body_key: str | None) -> str:
@@ -105,6 +99,25 @@ class TaskSubmissionService:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def admit_action(
+        self,
+        *,
+        endpoint: SubmissionEndpoint,
+        tenant_id: str,
+        idempotency_key: str,
+        actor_user_id: uuid.UUID,
+        target_id: uuid.UUID | None,
+        action: BaseModel | dict[str, object],
+    ) -> tuple[str, TaskSubmission | None]:
+        fingerprint = submission_fingerprint(
+            endpoint=endpoint, tenant_id=tenant_id, actor_user_id=actor_user_id,
+            target_id=target_id, action=action,
+        )
+        first = await self.admit(
+            tenant_id=tenant_id, idempotency_key=idempotency_key, endpoint=endpoint, fingerprint=fingerprint,
+        )
+        return fingerprint, first
 
     async def admit(
         self,

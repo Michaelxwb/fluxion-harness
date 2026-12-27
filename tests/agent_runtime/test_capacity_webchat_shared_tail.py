@@ -73,7 +73,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.public_events import project_public_stream_event
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService, RunStart
@@ -93,6 +92,7 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.pool import QueuePool

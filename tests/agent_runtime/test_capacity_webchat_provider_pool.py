@@ -24,18 +24,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunResult
@@ -47,6 +44,7 @@ from muad_agent_core.model import (
     ModelUnavailableError,
 )
 from muad_agent_core.tools import ToolRegistry
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import (
     POOL_RESELECTION_LIMIT,
     PoolCallScope,
@@ -67,6 +65,7 @@ from muad_contracts.platform_settings import CapacitySettings, ModelPoolSettings
 from redis.asyncio import Redis
 
 from agent_runtime.model_control_support import ready_control
+from tests.agent_runtime.http_server import serve_bound
 
 ENTRY_ID = uuid.uuid4()
 
@@ -179,41 +178,11 @@ def _probe_app(probe: ModelProbe) -> FastAPI:
     return app
 
 
-@asynccontextmanager
-async def _serve(app: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口（真实 socket，非 ASGI 内存传输）。"""
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            await asyncio.sleep(0.01)
-        assert server.started
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=10)
-        listener.close()
-
-
 @pytest.fixture
 async def model_probe() -> AsyncIterator[tuple[ModelProbe, str]]:
     probe = ModelProbe()
-    async with _serve(_probe_app(probe)) as url:
+    async with serve_bound(_probe_app(probe)) as url:
         yield probe, url
-
-
-@pytest.fixture
-async def console_url() -> AsyncIterator[str]:
-    """真实 Console 应用（真实 API-09 路由 + 真实服务身份门控 + 真实 PG）。"""
-    from muad_console_platform.main import app as console_app
-
-    async with _serve(console_app) as url:
-        yield url
 
 
 # --------------------------------------------------------------------------- #
@@ -619,10 +588,10 @@ class _PgSettingsClient:
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
         from dataclasses import asdict
 
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
         from muad_console_platform.application.platform_settings_service import (
             PlatformSettingsService,
         )
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         async with get_session_factory()() as session:
             current = await PlatformSettingsService(session).read_current(tenant_id)
@@ -674,7 +643,7 @@ async def _start_run(
     tenant: PoolTenant,
     *,
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     conversation_id: uuid.UUID | None = None,
     text: str = "pool chain",
     model_pool: ModelPoolSettings | None = None,
@@ -713,17 +682,6 @@ async def _start_run(
             async for _ in started.events:
                 pass
         return started.run_id
-
-
-@pytest.fixture
-async def supervisor() -> AsyncIterator[Any]:
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-
-    instance = ExecutionSupervisor()
-    try:
-        yield instance
-    finally:
-        await instance.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -875,7 +833,7 @@ async def test_b225_reserves_before_key_resolution_then_settles_by_usage(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """预占提交后才解析所选 Key；成功后按**实际 usage** 结算，容量归零。"""
     probe, _ = model_probe
@@ -932,7 +890,7 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     console_url: str,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """预占提交后凭据被轮换：解析返回 409 → 释放该预占（不消费新 Key 的槽位）→ 重选。"""
     probe, _ = model_probe
@@ -954,6 +912,10 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     finally:
         await credentials.aclose()
 
+    await _assert_rotated_reservations(pool_tenant, probe, run_id)
+
+
+async def _assert_rotated_reservations(pool_tenant: PoolTenant, probe: ModelProbe, run_id: uuid.UUID) -> None:
     leases = await _lease_rows(pool_tenant.tenant_id, run_id)
     assert len(leases) == 2, "轮换竞争必须按未发送释放并重新选择"
     first, second = leases
@@ -983,6 +945,12 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     )
     assert new_capacity["inflight"] == 0
 
+    await _assert_rotation_audits(pool_tenant, run_id, [row["call_attempt_id"] for row in leases])
+
+
+async def _assert_rotation_audits(
+    pool_tenant: PoolTenant, run_id: uuid.UUID, attempts: list[uuid.UUID],
+) -> None:
     # 逐 attempt 审计可追溯：轮换释放与上游发送各有审计行、各有尝试序号
     audits = await _audit_rows(pool_tenant.tenant_id, run_id)
     assert [(audit["status"], audit["retry_reason"]) for audit in audits] == [
@@ -991,7 +959,7 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     ]
     assert [audit["attempt"] for audit in audits] == [0, 1]
     assert len({str(audit["id"]) for audit in audits}) == 2
-    assert [audit["id"] for audit in audits] == [lease["call_attempt_id"] for lease in leases]
+    assert [audit["id"] for audit in audits] == attempts
     async with get_session_factory()() as session:
         starts = (await session.execute(sa.text(
             "SELECT payload_json FROM runtime.canonical_event WHERE tenant_id=:tenant AND run_id=:run "
@@ -1053,7 +1021,7 @@ async def test_b225_same_conversation_switches_key_but_keeps_model_and_context(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """同一会话两轮：第二轮换到另一名成员（另一把 Key），型号与上下文保持冻结语义。"""
     probe, _ = model_probe

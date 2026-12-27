@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import pytest
 from muad_agent_core.sandbox import WorkspaceShellRequest
+from muad_agent_core.tools import ToolCall, ToolDefinition, ToolError
+from muad_agent_tools.shared.execute import execute_definition
+from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
+from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.worker.assembly import build_workspace_shell_runner, build_workspace_store
 from muad_common import SharedSettings
 
 from agent_worker.conftest import TenantContext
+from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
 
 
 def test_worker_workspace_store_uses_host_paths_in_dev_unsafe(tmp_path: Path) -> None:
@@ -51,38 +59,37 @@ async def test_workspace_outputs_survive_resume_but_are_isolated_on_retry(
     assert Path(retried.output_dir).name == "attempt-2"
 
 
+def _session_tool(
+    settings: SharedSettings, tenant: TenantContext, actor: UUID,
+) -> tuple[WorkspaceShellTool, ToolDefinition]:
+    store = build_workspace_store(settings, tenant.session_factory)
+    task = TaskExecution(
+        tenant_id=tenant.tenant_id,
+        id=uuid4(),
+        agent_id=uuid4(),
+        attempt=1,
+        actor_user_id=actor,
+        deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    workspace = WorkspaceShellTool(
+        task=task, artifacts=None, runner=build_workspace_shell_runner(settings, store),
+        access=WorkspaceAccess(settings, tenant.session_factory, None),
+    )
+    return workspace, execute_definition(
+        workspace=workspace.execute, skill=None, platforms=workspace.supports_platforms,
+        multi_tool=True, manifests={}, workspace_target="workspace",
+    )
+
+
 async def test_worker_authorized_platform_and_denial(tmp_path: Path, tenant: TenantContext) -> None:
-    from datetime import UTC, datetime, timedelta
-    from uuid import UUID
-
-    import pytest
-    from muad_agent_core.tools import ToolCall, ToolError
-    from muad_agent_tools.shared.execute import execute_definition
-    from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
-    from muad_agent_worker.infrastructure.models.task import TaskExecution
-
-    from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
-
-    async with open_session_chain() as chain:
-        chain.console.tenant_id = tenant.tenant_id
+    async with open_session_chain(tenant_id=tenant.tenant_id) as chain:
+        assert chain.manager.tenant_id == chain.context.tenant_id == tenant.tenant_id
         settings = SharedSettings(
             env="dev", sandbox_mode="dev-unsafe", workspace_root=str(tmp_path),
             console_platform_url=chain.console_url, internal_service_token=chain.service_token,
         )
-        store = build_workspace_store(settings, tenant.session_factory)
-        task = TaskExecution(
-            tenant_id=tenant.tenant_id, id=uuid4(), agent_id=uuid4(), attempt=1,
-            actor_user_id=UUID(chain.context.actor_user_id),
-            deadline_at=datetime.now(UTC) + timedelta(minutes=1),
-        )
-        workspace = WorkspaceShellTool(
-            task=task, artifacts=None, runner=build_workspace_shell_runner(settings, store),
-            access=WorkspaceAccess(settings, tenant.session_factory, None),
-        )
-        definition = execute_definition(
-            workspace=workspace.execute, skill=None, platforms=workspace.supports_platforms,
-            multi_tool=True, manifests={}, workspace_target="workspace",
-        )
+        workspace, definition = _session_tool(settings, tenant, UUID(chain.context.actor_user_id))
+        assert workspace.supports_platforms is True
         assert definition.input_schema["properties"]["target"]["enum"] == ["workspace"]
         handler = definition.handler
         assert handler is not None
@@ -98,13 +105,9 @@ async def test_worker_authorized_platform_and_denial(tmp_path: Path, tenant: Ten
 
 
 async def test_shell_failure_preserves_exit_without_treating_it_as_business_failure() -> None:
-    from datetime import UTC, datetime, timedelta
     from unittest.mock import AsyncMock
 
     from muad_agent_core.sandbox import WorkspaceShellResult
-    from muad_agent_core.tools import ToolCall
-    from muad_agent_worker.application.agentic.workspace import WorkspaceShellTool
-    from muad_agent_worker.infrastructure.models.task import TaskExecution
 
     task = TaskExecution(
         id=uuid4(), actor_user_id=uuid4(), agent_id=uuid4(), tenant_id="test", attempt=1,
@@ -126,45 +129,14 @@ async def test_shell_failure_preserves_exit_without_treating_it_as_business_fail
 async def test_worker_workspace_without_service_token_does_not_expose_platforms(
     tmp_path: Path, tenant: TenantContext
 ) -> None:
-    from datetime import UTC, datetime, timedelta
-    from uuid import uuid4
-
-    import pytest
-    from muad_agent_core.tools import ToolCall, ToolError
-    from muad_agent_tools.shared.execute import execute_definition
-    from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
-    from muad_agent_worker.infrastructure.models.task import TaskExecution
-
     settings = SharedSettings(
         env="dev",
         sandbox_mode="dev-unsafe",
         workspace_root=str(tmp_path),
         internal_service_token=None,
     )
-    task = TaskExecution(
-        tenant_id=tenant.tenant_id,
-        id=uuid4(),
-        agent_id=uuid4(),
-        attempt=1,
-        actor_user_id=uuid4(),
-        deadline_at=datetime.now(UTC) + timedelta(minutes=1),
-    )
-    workspace = WorkspaceShellTool(
-        task=task,
-        artifacts=None,
-        runner=build_workspace_shell_runner(
-            settings, build_workspace_store(settings, tenant.session_factory)
-        ),
-        access=WorkspaceAccess(settings, tenant.session_factory, None),
-    )
+    workspace, definition = _session_tool(settings, tenant, uuid4())
     assert workspace.supports_platforms is False
-    definition = execute_definition(
-        workspace=workspace.execute,
-        skill=None,
-        platforms=workspace.supports_platforms,
-        multi_tool=True,
-        manifests={}, workspace_target="workspace",
-    )
     assert "platforms" not in definition.input_schema["properties"]
     with pytest.raises(ToolError) as excinfo:
         await workspace.execute(
@@ -177,19 +149,8 @@ async def test_worker_workspace_without_service_token_does_not_expose_platforms(
 async def test_worker_workspace_omitted_platforms_lists_sessions_and_denies_state(
     tmp_path: Path, tenant: TenantContext
 ) -> None:
-    import json
-    from datetime import UTC, datetime, timedelta
-    from uuid import UUID, uuid4
-
-    from muad_agent_core.tools import ToolCall
-    from muad_agent_tools.shared.execute import execute_definition
-    from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
-    from muad_agent_worker.infrastructure.models.task import TaskExecution
-
-    from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
-
-    async with open_session_chain() as chain:
-        chain.console.tenant_id = tenant.tenant_id
+    async with open_session_chain(tenant_id=tenant.tenant_id) as chain:
+        assert chain.manager.tenant_id == chain.context.tenant_id == tenant.tenant_id
         settings = SharedSettings(
             env="dev",
             sandbox_mode="dev-unsafe",
@@ -198,29 +159,8 @@ async def test_worker_workspace_omitted_platforms_lists_sessions_and_denies_stat
             internal_service_token=chain.service_token,
             redis_url=chain.context.redis_url,
         )
-        store = build_workspace_store(settings, tenant.session_factory)
-        task = TaskExecution(
-            tenant_id=tenant.tenant_id,
-            id=uuid4(),
-            agent_id=uuid4(),
-            attempt=1,
-            actor_user_id=UUID(chain.context.actor_user_id),
-            deadline_at=datetime.now(UTC) + timedelta(minutes=1),
-        )
-        workspace = WorkspaceShellTool(
-            task=task,
-            artifacts=None,
-            runner=build_workspace_shell_runner(settings, store),
-            access=WorkspaceAccess(settings, tenant.session_factory, None),
-        )
+        workspace, definition = _session_tool(settings, tenant, UUID(chain.context.actor_user_id))
         assert workspace.supports_platforms is True
-        definition = execute_definition(
-            workspace=workspace.execute,
-            skill=None,
-            platforms=workspace.supports_platforms,
-            multi_tool=True,
-            manifests={}, workspace_target="workspace",
-        )
         assert "platforms" in definition.input_schema["properties"]
         handler = definition.handler
         assert handler is not None

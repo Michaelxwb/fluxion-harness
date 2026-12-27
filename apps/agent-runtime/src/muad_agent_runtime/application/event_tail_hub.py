@@ -40,7 +40,7 @@ import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common.db_counters import db_stage, db_stage_scope
-from muad_common.redis_client import create_pubsub_client_sync
+from muad_common.redis_client import create_pubsub_client_sync, split_cluster_seeds
 from muad_contracts.enums import RunStatus
 from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
@@ -233,10 +233,6 @@ class RedisWakeupHint:
 async def _close_quietly(client: RedisHintClient) -> None:
     with suppress(Exception):
         await client.aclose()
-
-
-def _cluster_seeds(raw: str | None) -> list[str]:
-    return [item.strip() for item in (raw or "").split(",") if item.strip()]
 
 
 def build_wakeup_hint(
@@ -1243,7 +1239,7 @@ def build_event_tail_hub(
             settings.redis_url,
             max_connections=int(settings.redis_max_connections),
             mode=getattr(settings, "redis_mode", "standalone"),
-            seeds=_cluster_seeds(getattr(settings, "redis_cluster_seeds", "")),
+            seeds=split_cluster_seeds(getattr(settings, "redis_cluster_seeds", "")),
         ),
     )
 

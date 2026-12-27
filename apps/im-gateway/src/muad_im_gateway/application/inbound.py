@@ -24,7 +24,6 @@ from muad_contracts import (
     ChannelContext,
     ChannelEnvelope,
     ChannelResolveRequest,
-    ChannelResolveResponse,
     ChannelSkillItem,
     DeliveryMessage,
     DeliveryRouteInput,
@@ -35,6 +34,7 @@ from muad_contracts import (
     RunStatus,
 )
 from muad_contracts.im import InboundEvent, StopCommand, is_stop_command
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from muad_logging import get_logger
 
 from ..channels.base import (
@@ -74,7 +74,6 @@ from .attachment_gate import (
 from .console_client import ConsoleClientPort
 from .inbound_attachments import AttachmentConflictError, InboundAttachmentStore
 from .platform_settings import ReplySettings, resolve_reply_settings
-from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .progress import (
     ActivityMessages,
     ExecutionProgress,
@@ -209,9 +208,14 @@ def route_from_envelope(envelope: ChannelEnvelope) -> DeliveryRouteInput:
     )
 
 
-def channel_context_of(
-    envelope: ChannelEnvelope, resolved: ChannelResolveResponse
-) -> ChannelContext:
+@dataclass(frozen=True, slots=True)
+class _AuthorizedSender:
+    entry_id: UUID
+    agent_id: UUID
+    platform_user_id: UUID
+
+
+def channel_context_of(envelope: ChannelEnvelope, resolved: _AuthorizedSender) -> ChannelContext:
     """入站渠道身份：入口 UUID 来自解析结论，`bot_id` 保留平台原值（只做路由）。"""
     return ChannelContext(
         type=envelope.channel,
@@ -802,15 +806,7 @@ class InboundPipeline:
         try:
             if text == BIND_COMMAND or text.startswith(f"{BIND_COMMAND} "):
                 return await self._handle_bind(adapter, route, envelope, text, seen)
-            if text == NEW_COMMAND:
-                return await self._handle_new(adapter, route, envelope, seen)
-            if seen.command is not None:
-                return await self._handle_stop(adapter, route, envelope, seen)
-            if text == SKILLS_COMMAND:
-                return await self._handle_skills(adapter, route, envelope)
-            return await self._handle_message(
-                adapter, route, envelope, slot, seen, on_admitted=on_admitted
-            )
+            return await self._dispatch_sender(adapter, route, envelope, text, slot, seen, on_admitted)
         finally:
             _REPLY_SETTINGS.reset(token)
 
@@ -1002,14 +998,16 @@ class InboundPipeline:
         except DedupeStoreError as exc:
             logger.warning("dedupe_release_failed message_id=%s error=%s", envelope.message_id, exc)
 
-    async def _resolve(
+    async def _dispatch_sender(
         self,
         adapter: ChannelAdapter,
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
-        *,
-        report_failure: bool = True,
-    ) -> ChannelResolveResponse | None:
+        text: str,
+        slot: _AdmissionSlot,
+        seen: _SeenReservation,
+        on_admitted: Callable[[], Awaitable[None]] | None,
+    ) -> bool | None:
         request = ChannelResolveRequest(
             channel=envelope.channel,
             bot_id=envelope.bot_id,
@@ -1017,13 +1015,32 @@ class InboundPipeline:
             external_conversation_id=envelope.external_conversation_id,
         )
         try:
-            return await self._console.resolve(request, self._tenant_id)
+            resolved = await self._console.resolve(request, self._tenant_id)
         except AppError as exc:
-            if report_failure:
-                await self._reply_error(adapter, route, exc)
-            else:
+            if seen.replay_only or (seen.command is not None and seen.command.verify_only):
                 logger.warning("admission_verification_resolve_failed code=%s", exc.code)
-            return None
+                return None
+            await self._reply_error(adapter, route, exc)
+            return False
+
+        user_id, agent_id = resolved.platform_user_id, resolved.agent_id
+        if user_id is None or agent_id is None or not resolved.authorized:
+            # 普通消息核实失败时保留占位。停止命令仍需向原会话回执。
+            if seen.replay_only and seen.command is None:
+                logger.warning("admission_verification_owner_unavailable")
+                return None
+            key = "unbound" if user_id is None or agent_id is None else "no_permission"
+            await self._send_text(adapter, route, self._fixed(key))
+            return True
+
+        sender = _AuthorizedSender(resolved.entry_id, agent_id, user_id)
+        if text == NEW_COMMAND:
+            return await self._handle_new(adapter, route, envelope, seen, sender)
+        if seen.command is not None:
+            return await self._handle_stop(adapter, route, envelope, seen, sender)
+        if text == SKILLS_COMMAND:
+            return await self._handle_skills(adapter, route, sender)
+        return await self._handle_message(adapter, route, envelope, slot, seen, sender, on_admitted)
 
     async def _handle_bind(
         self,
@@ -1082,16 +1099,8 @@ class InboundPipeline:
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
         seen: _SeenReservation,
+        resolved: _AuthorizedSender,
     ) -> bool:
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
-            return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
         if not await seen.authorized_reader():
             return False
         try:
@@ -1115,16 +1124,10 @@ class InboundPipeline:
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
         seen: _SeenReservation,
+        resolved: _AuthorizedSender,
     ) -> bool | None:
         command = seen.command
         assert command is not None
-        resolved = await self._resolve(adapter, route, envelope, report_failure=not command.verify_only)
-        if resolved is None:
-            return None if command.verify_only else False
-        if resolved.platform_user_id is None or resolved.agent_id is None or not resolved.authorized:
-            bound = resolved.platform_user_id is not None and resolved.agent_id is not None
-            await self._send_text(adapter, route, self._fixed("no_permission" if bound else "unbound"))
-            return True
         channel = channel_context_of(envelope, resolved)
         if not await seen.authorized_reader():
             return False
@@ -1156,17 +1159,8 @@ class InboundPipeline:
         self,
         adapter: ChannelAdapter,
         route: DeliveryRouteInput,
-        envelope: ChannelEnvelope,
+        resolved: _AuthorizedSender,
     ) -> bool:
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
-            return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
         try:
             catalog = await fetch_skill_catalog(
                 self._console,
@@ -1192,21 +1186,9 @@ class InboundPipeline:
         envelope: ChannelEnvelope,
         slot: _AdmissionSlot,
         seen: _SeenReservation,
-        *,
-        on_admitted: Callable[[], Awaitable[None]] | None = None,
+        resolved: _AuthorizedSender,
+        on_admitted: Callable[[], Awaitable[None]] | None,
     ) -> bool | None:
-        resolved = await self._resolve(adapter, route, envelope, report_failure=not seen.replay_only)
-        if resolved is None:
-            return None if seen.replay_only else False
-        if seen.replay_only and not (resolved.platform_user_id and resolved.agent_id and resolved.authorized):
-            logger.warning("admission_verification_owner_unavailable")
-            return None
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
         collected = await self._collect_attachments(adapter, route, envelope)
         if (envelope.require_complete_attachments and collected.audit_outcome == "FAILED") or (
             not collected.refs and not envelope.text.strip()

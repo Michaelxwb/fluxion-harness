@@ -1,0 +1,184 @@
+{
+ "base": "9acbd4bc96d57273eef968b0c412cd7a6fa69508",
+ "method": "code-flow task finish TASK-030, sequential. Cloned PostgreSQL, required pytest with skips forbidden, capacity_load omitted. Trial 1 used 21 files and the 503 retry expectation. Trial 2 retains those tests, adds a separate real 503 no-retry case, changes the memory-refresh retry case to 429 and expands affected endpoint and transport tests. Previous failure retained separately.",
+ "files": 33,
+ "declarations": 2,
+ "trials": [
+  {
+   "ok": false,
+   "elapsed_ms": 169311.513458,
+   "exercises": [
+    {
+     "id": "simplify-030",
+     "exit": 2,
+     "counts": {
+      "collected": 422,
+      "executed": 422,
+      "failed": 1,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 165.17
+    }
+   ],
+   "failed_cases": [
+    "tests/agent_runtime/test_memory_redesign_context.py::test_b08_memory_redesign_http_retry_refreshes_facts_again_before_resending"
+   ]
+  },
+  {
+   "ok": true,
+   "elapsed_ms": 249635.83091699998,
+   "exercises": [
+    {
+     "id": "simplify-030",
+     "exit": 0,
+     "counts": {
+      "collected": 423,
+      "executed": 423,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 161.4
+    },
+    {
+     "id": "simplify-030-model",
+     "exit": 0,
+     "counts": {
+      "collected": 310,
+      "executed": 310,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+     },
+     "warnings": 0,
+     "pytest_seconds": 80.46
+    }
+   ],
+   "failed_cases": []
+  }
+ ],
+ "net_physical_lines": {
+  "apps": -17,
+  "tests": 23
+ },
+ "changed_python_files": {
+  "apps/agent-runtime/src/muad_agent_runtime/api/webchat_history.py": {
+   "net_physical_lines": 0,
+   "modified_max_function_lines": 33,
+   "split_functions": [],
+   "candidate_file_sha256": "78055e217c38baff8c95f1b2417f29b5e0a1a9d0a6ecb0ac2c6a23cea71515e3"
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/channel_conversations.py": {
+   "net_physical_lines": -6,
+   "modified_max_function_lines": 0,
+   "split_functions": [],
+   "candidate_file_sha256": "d56a7549e614d242c26396d98b4cf5435f103671d9e52b3c7bc7752264537fbd"
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/channel_uploads.py": {
+   "net_physical_lines": -3,
+   "modified_max_function_lines": 7,
+   "split_functions": [],
+   "candidate_file_sha256": "5f534ed1350b73fb58477152645ce9acb34d2552e6a0c5ae7c27f4cca19961d8"
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/context_settings.py": {
+   "net_physical_lines": -10,
+   "modified_max_function_lines": 23,
+   "split_functions": [],
+   "candidate_file_sha256": "b06aaf175bcc00870ed6eaabcf7dcac4ed70e5ec08f83509bf325d006174ad7c"
+  },
+  "apps/agent-runtime/src/muad_agent_runtime/application/run_service.py": {
+   "net_physical_lines": 2,
+   "modified_max_function_lines": 43,
+   "split_functions": [],
+   "candidate_file_sha256": "9b5fe38609d4580a8d73a57d1fd183593566e727a2a4b235c8d88088e7896778"
+  },
+  "tests/agent_runtime/memory_confirmation_support.py": {
+   "net_physical_lines": -1,
+   "modified_max_function_lines": 45,
+   "split_functions": [],
+   "candidate_file_sha256": "564e441d9cde2fb6d408c7a686ccb369886f5ebacf426683d9be303991c26d05"
+  },
+  "tests/agent_runtime/test_capacity_webchat_retention.py": {
+   "net_physical_lines": -45,
+   "modified_max_function_lines": 48,
+   "split_functions": [
+    {
+     "name": "test_b269_notification_retention_keeps_pending_receipts_and_feed_watermark",
+     "before": 119,
+     "after": 48
+    }
+   ],
+   "candidate_file_sha256": "ccce9cf345f77986064ae928a22ce9f60c9ad106ba1757aab28546c250989aa5"
+  },
+  "tests/agent_runtime/test_capacity_webchat_upload_runtime_api.py": {
+   "net_physical_lines": 0,
+   "modified_max_function_lines": 18,
+   "split_functions": [],
+   "candidate_file_sha256": "b373c2e7426ae7e5bfe89cdc9e83df98ec123c4fc528c4cae21474f0a41acaab"
+  },
+  "tests/agent_runtime/test_capacity_webchat_upload_staging.py": {
+   "net_physical_lines": -48,
+   "modified_max_function_lines": 43,
+   "split_functions": [
+    {
+     "name": "test_registration_rejects_unsafe_keys_bad_checksum_and_oversize",
+     "before": 61,
+     "after": 33
+    }
+   ],
+   "candidate_file_sha256": "ea75e239ed4a76fbb79a15ff143a5fe1fc548de004845f704e3879b7a72ee0a0"
+  },
+  "tests/agent_runtime/test_execution_defaults_settings.py": {
+   "net_physical_lines": 94,
+   "modified_max_function_lines": 50,
+   "split_functions": [],
+   "candidate_file_sha256": "a0e5cba5a926b6544904e9704a49a497df342d3b7cb501ddf8bca89531367f26"
+  },
+  "tests/agent_runtime/test_learning_family_wiring.py": {
+   "net_physical_lines": 1,
+   "modified_max_function_lines": 14,
+   "split_functions": [],
+   "candidate_file_sha256": "1e0e8c4d860d90272ebb81e947e73367e53d13d46c1afadeb7c42a2c3360b170"
+  },
+  "tests/agent_runtime/test_memory_redesign_context.py": {
+   "net_physical_lines": 20,
+   "modified_max_function_lines": 31,
+   "split_functions": [],
+   "candidate_file_sha256": "7278001db7318828fc4c3277355db117aa4b04dba92aca2dc1032453191257cb"
+  },
+  "tests/agent_runtime/test_memory_redesign_snapshot.py": {
+   "net_physical_lines": -7,
+   "modified_max_function_lines": 47,
+   "split_functions": [
+    {
+     "name": "test_b12_only_history_budget_leaf_changes_new_run_while_continuation_keeps_frozen_policy",
+     "before": 60,
+     "after": 47
+    }
+   ],
+   "candidate_file_sha256": "32b12deb1c8229b1d017a9161da82c86e5e798bf56ab57c1fb090a66e8d828b0"
+  },
+  "tests/agent_runtime/test_runs_api.py": {
+   "net_physical_lines": 9,
+   "modified_max_function_lines": 49,
+   "split_functions": [
+    {
+     "name": "test_create_run_streams_events_and_persists_records",
+     "before": 90,
+     "after": 49
+    }
+   ],
+   "candidate_file_sha256": "570e55a4d1f63f5518a0e909391f3f010918e4b981e5af3028586d8114029e55"
+  }
+ },
+ "preserved_top_level_test_functions": 119,
+ "new_top_level_tests": [
+  "test_invalid_admission_settings_preserve_error_priority",
+  "test_stale_settings_refetch_reprojects_once_per_revision",
+  "test_b08_http_503_does_not_replay_an_unknown_model_call"
+ ],
+ "candidate": "e8d3cd43fb7321a54bb69a763930b9d8d878b7f7"
+}

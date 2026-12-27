@@ -325,9 +325,7 @@ def update_failure_state(
             fallback_target=f"tool:{signal.tool}",
             source_call_id=signal.tool_call_id, retry_safety=signal.retry_safety,
         )
-    evidence = (
-        _evidence(signal) if signal.business_status in FAILURE_STATUSES else None
-    )
+    evidence = _evidence(signal) if signal.business_status in FAILURE_STATUSES else None
     if evidence is not None and is_hard_tool_failure(evidence):
         ordinary, outputs, confirmed = _failure_obligations(state, evidence)
         return replace(
@@ -338,21 +336,19 @@ def update_failure_state(
         )
     if signal.review_progress is not None:
         return _review_progress(state, signal, max_identical_failures=max_identical_failures)
-    status = signal.business_status
-    if status not in FAILURE_STATUSES or signal.failure_layer == FailureLayer.NONE:
+    if evidence is None or signal.failure_layer == FailureLayer.NONE:
         if (
-            status in {BusinessStatus.SUCCEEDED, BusinessStatus.NOT_APPLICABLE}
+            signal.business_status in {BusinessStatus.SUCCEEDED, BusinessStatus.NOT_APPLICABLE}
             and signal.failure_layer == FailureLayer.NONE and signal.outcome_known
         ):
             return _resolve_success(state, signal)
         return state
 
     blocked, attempt_sources = _blocked_attempts(state, signal)
-    key = _failure_key(state, signal)
     return _count_failure(
         state,
-        evidence if evidence is not None else _evidence(signal),
-        key=key,
+        evidence,
+        key=_failure_key(state, signal),
         max_identical_failures=max_identical_failures,
         source_call_id=signal.source_call_id,
         blocked_attempts=blocked,

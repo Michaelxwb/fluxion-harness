@@ -48,7 +48,6 @@ def _store(
         layout=resolved,
         metadata=metadata,
         quota=WorkspaceQuotaPolicy.from_layout(resolved),
-        usage=metadata,
         on_quota_rejected=record_workspace_quota_rejected,
     )
     return store, metadata
@@ -89,8 +88,7 @@ async def test_e06_workspace_size_quota_rejects_without_truncating(
         )
         huge = seed.data_dir / "huge.bin"
         write_sparse(huge, 501 * MIB)
-        await store.refresh_usage(seed)
-        await store.release(seed)
+        await store.finish(seed)
 
         before = metric_value(WORKSPACE_QUOTA_REJECTED_METRIC)
         with caplog.at_level(logging.WARNING, logger="muad_agent_core.sandbox.workspace"):
@@ -135,8 +133,7 @@ async def test_e06_file_count_quota_rejects(
         )
         for index in range(5001):
             (seed.data_dir / f"file-{index}.txt").touch()
-        await store.refresh_usage(seed)
-        await store.release(seed)
+        await store.finish(seed)
 
         before = metric_value(WORKSPACE_QUOTA_REJECTED_METRIC)
         with pytest.raises(WorkspaceQuotaExceeded) as raised:
@@ -172,8 +169,7 @@ async def test_e06_user_aggregate_quota_rejects_new_agent_workspace(
                 execution_id="seed",
             )
             write_sparse(lease.data_dir / "archive.bin", 300 * MIB)
-            await store.refresh_usage(lease)
-            await store.release(lease)
+            await store.finish(lease)
 
         with pytest.raises(WorkspaceQuotaExceeded) as raised:
             await store.acquire(

@@ -8,7 +8,6 @@ from typing import Any
 
 import sqlalchemy as sa
 from muad_agent_runtime.application.learning_scheduler import LearningSupervisor
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -21,6 +20,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     UserMemoryHistory,
 )
 from muad_contracts import RunStatus
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 
 class _Settings:

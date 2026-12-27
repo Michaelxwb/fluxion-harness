@@ -742,7 +742,7 @@ def test_mcp_adjudication_missing_adjudicator_warns(
     )
     with caplog.at_level(logging.WARNING):
         result = executor_module._adjudication_policy(
-            _mcp_request(enabled=True), registry=None, mcp_adapter=None  # type: ignore[arg-type]
+            _mcp_request(enabled=True), registry=ToolRegistry(), mcp_adapter=None
         )
     assert callable(result)
     assert "adjudication is inactive" in caplog.text
@@ -760,7 +760,7 @@ def test_mcp_adjudication_disabled_does_not_warn(
     )
     with caplog.at_level(logging.WARNING):
         executor_module._adjudication_policy(
-            _mcp_request(enabled=False), registry=None, mcp_adapter=None  # type: ignore[arg-type]
+            _mcp_request(enabled=False), registry=ToolRegistry(), mcp_adapter=None
         )
     assert "adjudication is inactive" not in caplog.text
 

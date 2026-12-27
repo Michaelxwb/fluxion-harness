@@ -1,0 +1,76 @@
+{
+  "production": {
+    "before": 9811,
+    "after": 9796,
+    "added": 24,
+    "removed": 39,
+    "net_reduction": 15
+  },
+  "test": {
+    "before": 944,
+    "after": 948,
+    "added": 31,
+    "removed": 27,
+    "net_reduction": -4
+  },
+  "verification": {
+    "files": {
+      "apps/agent-runtime/src/muad_agent_runtime/application/async_tools/local_skill_wait.py": {
+        "baseline": "744e92d4715e05c122b3cef6f8445d91758e9ec865a1812a048388d2382bccca",
+        "candidate": "421d3a0015dab9003403dc8f7ea2d2ecb37e1686d02b7a91c8fd79f38ee2a75a"
+      },
+      "apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py": {
+        "baseline": "4529f236b93f3cde3b24caed067b42d9cafb78de3d5505271869a6883146f043",
+        "candidate": "aa55f9780a9a517365f15a1b55f6036450794b680e7f66fd4e911cea81423088"
+      },
+      "apps/agent-runtime/src/muad_agent_runtime/application/executor.py": {
+        "baseline": "38af1e5a2cfab8e8c01c287836cf008e4a02aab8b8fbc0d13e7cf5c2263ce0cf",
+        "candidate": "ee76608086cf7ce4b6943f572209e6ed03ed804b424da0b26321a7b563337dad"
+      },
+      "apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py": {
+        "baseline": "35fccf52393d5002c24061f0aa1cc0f3238480a24fb9c791ea60fe1001ba6e6e",
+        "candidate": "f790933527cac2df4133f8dd2f27779d29cd1008fb7d6f0a4857a7fe6a6194bf"
+      },
+      "apps/agent-worker/src/muad_agent_worker/application/agentic/artifacts.py": {
+        "baseline": "82bb2eac815a33300786a35a0cb207bdaa9171f35b0605ffed258f992520cc95",
+        "candidate": "2ff6e8b810fc299da2e71c7935642da135f908f5060e7ce83d51deba2f3f7432"
+      },
+      "apps/agent-worker/src/muad_agent_worker/application/result_repair.py": {
+        "baseline": "fac49a239aa7ed2ac0ea848e858bff4c06fcd861c6df3fa3c4a705517b078101",
+        "candidate": "097f3550ef23757fb2bb2ad44c74d8a6968145054da666c52f8d496bc656b49a"
+      },
+      "apps/agent-worker/src/muad_agent_worker/worker/service.py": {
+        "baseline": "4ae5af1e3fe9e96e325c58d6b461e5030ad19fa694fd29b47feafe95b2ad47ee",
+        "candidate": "633c4b79d58a6ed13223b6c7e9bd37883f02288d527fc8e46a5f06df1dd470da"
+      },
+      "packages/agent-core/src/muad_agent_core/tools/result_budget.py": {
+        "baseline": "7134e16e91e336dc000f0f828b95d247d8237f7531ec33545fc53487aa0cae20",
+        "candidate": "f151731b009be888d76d99658eb4adef3472b6372c494c987459fc05c0d420fd"
+      },
+      "tests/agent_core/test_tool_result_budget.py": {
+        "baseline": "b70f7a0a87665ffff2e25ecd8facb389d8f2012b96d9acd9a684ae39d1e10f83",
+        "candidate": "eed0b43057cf9495a52b44fa9d44eca44d5dcf805b26ee1d078f43813af3697e"
+      },
+      "tests/agent_runtime/test_artifact_round_budget.py": {
+        "baseline": "ad7e8196f479b184c7857dccb0acbcdbc3f6744afeaa813d91f68b32b6ebb185",
+        "candidate": "96c6e30df324a288c8abe6dcbbaf5baf8a29522d0c694b7881010c0d7c3fab15"
+      },
+      "tests/agent_runtime/test_context_compaction_artifacts.py": {
+        "baseline": "0a723984e937f701bcdad7c2e86f367d5779aba1c7bf890cd69f43848777905f",
+        "candidate": "97f18d91f6588a03a916229c112308c3bf8e6da7103daec1f1c660dea0759eed"
+      },
+      "tests/agent_worker/test_async_background_outbox.py": {
+        "baseline": "b92448dcf8c26cbfb5c0e32ef982fd93240d66aa1e1df249b45971e4e79ac5ae",
+        "candidate": "a1ef9872c58b4df2728882078f7c781c58336c30bea25ff321afeb513cb1ef7e"
+      }
+    },
+    "method": "Apply candidate patch in reverse then forward to an isolated source-only copy. Compare file bytes to HEAD and candidate and parse both sets."
+  },
+  "excluded_collapsed_import_wrapping": {
+    "apps/agent-runtime/src/muad_agent_runtime/application/executor.py": 3,
+    "tests/agent_runtime/test_artifact_round_budget.py": 2,
+    "tests/agent_runtime/test_context_compaction_artifacts.py": 2
+  },
+  "physical_net_reduction": 11,
+  "net_after_exclusions": 4
+}

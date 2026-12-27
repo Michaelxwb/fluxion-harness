@@ -75,6 +75,26 @@ def _shell_payload() -> str:
     return json.dumps({"stdout": "", "stderr": "grep: no match", "exit_code": 1})
 
 
+def test_failure_evidence_keeps_valid_registration_entries_in_order() -> None:
+    artifact = {"artifact_id": "a", "version": "v", "checksum": "s", "tool_call_id": "t"}
+    failures = (
+        None, {"relative_path": 1, "error_code": "wrong"},
+        {"relative_path": "文" * 513, "error_code": "e" * 129},
+        {"relative_path": "b", "error_code": "retry"},
+    )
+    evidence = FailureEvidence.from_payload({
+        "tool": "execute", "required_count": True,
+        "registration_failures": failures, "artifact_refs": [{}, artifact],
+    })
+    assert evidence is not None and evidence.required_count == 0
+    assert [ref.as_payload() for ref in evidence.artifact_refs] == [artifact]
+    assert evidence.registration_failures == (
+        {"relative_path": "文" * 512, "error_code": "e" * 128},
+        failures[-1],
+    )
+    assert FailureEvidence.from_payload(evidence.as_payload()) == evidence
+
+
 def test_reason_for_error_code_maps_existing_codes() -> None:
     assert reason_for_error_code("RUN_NO_PROGRESS") is TerminationReason.NO_PROGRESS
     assert reason_for_error_code("RUN_DEADLINE_EXCEEDED") is TerminationReason.DEADLINE

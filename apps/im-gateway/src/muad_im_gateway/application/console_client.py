@@ -7,6 +7,7 @@ import httpx
 from muad_api import AppError
 from muad_api.context import current_request_id, current_trace_id
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none, nested_or_top_error_code
 from muad_common import SharedSettings
 from muad_contracts import (
     DEFAULT_PAGE_SIZE,
@@ -27,7 +28,7 @@ from muad_contracts.webchat import (
 from muad_logging import get_logger
 from pydantic import BaseModel, SecretStr
 
-from .envelope import decode_json, error_code_from_payload, require_data_model
+from .envelope import require_data_model
 from .runtime_client import CALLER_SERVICE
 
 logger = get_logger(__name__)
@@ -321,7 +322,7 @@ class ConsoleClient:
         except httpx.HTTPError as exc:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(decode_json(response)))
+            raise AppError(nested_or_top_error_code(decode_json_or_none(response)))
 
     async def delivery_audit(self, request: ArtifactDeliveryAuditRequest, tenant_id: str) -> None:
         """写一条**交付**审计（设计 API-03）。
@@ -340,7 +341,7 @@ class ConsoleClient:
         except httpx.HTTPError as exc:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(decode_json(response)))
+            raise AppError(nested_or_top_error_code(decode_json_or_none(response)))
 
     async def issue_fetch_link(self, artifact_id: UUID, *, tenant_id: str) -> str | None:
         """签发取件直链（设计 API-05 的签发面）。
@@ -361,7 +362,7 @@ class ConsoleClient:
         if response.status_code >= 400:
             logger.warning("fetch_link_rejected artifact_id=%s status=%s", artifact_id, response.status_code)
             return None
-        data = decode_json(response)
+        data = decode_json_or_none(response)
         payload = data.get("data") if isinstance(data, dict) else None
         url = payload.get("url") if isinstance(payload, dict) else None
         if not isinstance(url, str) or not url:
@@ -405,7 +406,7 @@ class ConsoleClient:
             )
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
         if response.status_code >= 400:
-            code = error_code_from_payload(decode_json(response))
+            code = nested_or_top_error_code(decode_json_or_none(response))
             logger.warning(
                 "gateway_console_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},

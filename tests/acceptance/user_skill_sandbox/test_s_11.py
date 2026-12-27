@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import pytest
 from muad_agent_core.sandbox import (
@@ -17,7 +16,6 @@ from muad_agent_core.sandbox import (
     SandboxPolicy,
     SandboxProfile,
     WorkspaceLayout,
-    WorkspaceLeaseRecord,
     WorkspaceShellRunner,
     WorkspaceStore,
 )
@@ -30,6 +28,7 @@ from muad_agent_runtime.application.skill_tools import (
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 
 from tests.acceptance.user_skill_sandbox.workspace_shell_support import run_probe
+from tests.workspace_metadata import MemoryWorkspaceMetadata
 
 pytestmark = pytest.mark.integration
 
@@ -77,39 +76,11 @@ def test_s11_timeout_and_output_limits_are_enforced_with_recovery() -> None:
     assert payload["normal"]["stdout"] == "ok-after-limits"
 
 
-class _MemoryMetadata:
-    def __init__(self) -> None:
-        self.records: list[WorkspaceLeaseRecord] = []
-
-    async def acquire(
-        self,
-        *,
-        tenant_id: str,
-        user_id: str,
-        agent_id: str,
-        execution_id: str,
-        run_id: str,
-        task_id: str,
-        lease_sec: float,
-    ) -> WorkspaceLeaseRecord:
-        record = WorkspaceLeaseRecord(
-            id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
-            execution_id=execution_id,
-            lease_until=datetime.now(UTC) + timedelta(seconds=lease_sec),
-        )
-        self.records.append(record)
-        return record
-
-    async def release(self, lease_id: uuid.UUID) -> None:
-        return None
-
-
 async def test_s11_workspace_shell_is_registered_for_every_agent_without_skill_key(
     tmp_path,
 ) -> None:
     """Runtime 工具层：无 Skill 的 Agent 也注册 workspace_shell；schema 无 skill_key。"""
-    metadata = _MemoryMetadata()
+    metadata = MemoryWorkspaceMetadata()
     layout = WorkspaceLayout(
         root=tmp_path / "workspaces",
         quota_bytes=500 * 1024 * 1024,

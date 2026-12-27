@@ -8,13 +8,12 @@ from muad_api.error_codes import ErrorCode
 from muad_api.security import parse_agent_scope
 from muad_common import SharedSettings
 from muad_contracts import ConfirmationSurface, ConfirmScope
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.ports import (
     ChannelTargetsClient,
     NullChannelTargetsClient,
-    NullPlatformSettingsClient,
-    PlatformSettingsClient,
 )
 from ..application.remote_cancellation import RuntimeToolOperationCanceller, ToolOperationCanceller
 from ..infrastructure.wakeup_hint import Wakeup, publish_wakeup

@@ -12,16 +12,14 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend/src"
-MODULE = FRONTEND / "modules/skill-management"
-LOCALES = FRONTEND / "locales"
+from tests.frontend.toolchain import SRC, bundle_with_semi_stub, run_harness, toolchain_problem
+
+MODULE = SRC / "modules/skill-management"
+LOCALES = SRC / "locales"
 
 
 def _source(name: str) -> str:
@@ -426,8 +424,6 @@ def test_i18n_all_static_module_keys_exist_in_both_locales() -> None:
 # service 层真实执行：真实 `services/skills.ts` + 共享 axios 实例 + mocked adapter
 # ---------------------------------------------------------------------------
 
-ESBUILD = FRONTEND.parent / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 SEMI_STUB = """export const Toast = {
   success: () => {},
@@ -609,45 +605,17 @@ console.log(JSON.stringify({
 """
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_service_harness(tmp_path: Path) -> dict[str, object]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
     (tmp_path / "entry.ts").write_text(
-        ENTRY.format(service=MODULE / "services/skills.ts", client=FRONTEND / "api/client.ts"),
+        ENTRY.format(service=MODULE / "services/skills.ts", client=SRC / "api/client.ts"),
         encoding="utf-8",
     )
     (tmp_path / "harness.mjs").write_text(HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'skills.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    bundle_with_semi_stub(tmp_path, "skills.mjs")
+    return run_harness(tmp_path)
 
 
 def test_service_routes_are_exercised_against_mocked_console_api(tmp_path: Path) -> None:

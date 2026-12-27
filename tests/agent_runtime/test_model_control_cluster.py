@@ -15,6 +15,7 @@ from muad_agent_runtime.infrastructure.model_control_store import (
     ModelControlRejected,
     ReserveSpec,
 )
+from muad_common.redis_client import split_cluster_seeds
 from muad_contracts.model_control import (
     active_expiry_key,
     lease_key,
@@ -32,10 +33,7 @@ pytestmark = pytest.mark.integration
 def _cluster_nodes() -> list[ClusterNode]:
     raw = os.environ.get("MUAD_CLUSTER_SEEDS", "127.0.0.1:6391,127.0.0.1:6392,127.0.0.1:6393")
     nodes = []
-    for item in raw.split(","):
-        item = item.strip()
-        if not item:
-            continue
+    for item in split_cluster_seeds(raw):
         host, _, port = item.rpartition(":")
         nodes.append(ClusterNode(host or "127.0.0.1", int(port)))
     return nodes
@@ -92,9 +90,7 @@ def _spec(attempt: uuid.UUID) -> ReserveSpec:
     )
 
 
-async def test_cluster_reserve_renew_settle_uses_same_slot_explicit_keys(cluster_client) -> None:
-    tenant = f"mcc-{uuid.uuid4().hex}"
-    store = ModelControlRedisStore(cluster_client)
+async def _initialize_cluster(store: ModelControlRedisStore, tenant: str) -> None:
     shas = await store.preload_scripts()
     assert set(shas) == set(SCRIPTS)
     owner = "cluster-init-leader"
@@ -113,6 +109,14 @@ async def test_cluster_reserve_renew_settle_uses_same_slot_explicit_keys(cluster
         tenant, gen=state.gen, recovery_id="cluster-init", owner=owner
     )
     assert await store.control_needs_recovery(tenant) is False
+
+
+async def test_cluster_reserve_renew_settle_uses_same_slot_explicit_keys(
+    cluster_client: RedisCluster,
+) -> None:
+    tenant = f"mcc-{uuid.uuid4().hex}"
+    store = ModelControlRedisStore(cluster_client)
+    await _initialize_cluster(store, tenant)
     attempt = uuid.uuid4()
     spec = _spec(attempt)
     grant = await store.reserve(tenant, spec)
@@ -149,9 +153,5 @@ async def test_cluster_reserve_renew_settle_uses_same_slot_explicit_keys(cluster
         reservation_id=grant.routing.reservation_id,
     )
     assert settled.released is True
-    # cleanup keys all share the tenant slot
-    for key in keys:
-        try:
-            await cluster_client.delete(key)
-        except (RedisError, RedisClusterException):
-            pass
+    # All keys share one tenant slot.
+    await cluster_client.delete(*keys)

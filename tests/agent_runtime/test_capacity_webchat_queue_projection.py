@@ -63,10 +63,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import (
-    NullPlatformSettingsClient,
-    PlatformSettingsSnapshot,
-)
 from muad_agent_runtime.application.run_service import (
     RunService,
     RunStart,
@@ -97,6 +93,7 @@ from muad_contracts import (
     SkillExecutionMode,
 )
 from muad_contracts.model_pool import derive_model_key_resource_id
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_contracts.webchat import WebchatActiveRun, WebchatExecutionStatus
 from muad_contracts.webchat_events import WebchatStageEvent, parse_public_event
 from redis.asyncio import Redis

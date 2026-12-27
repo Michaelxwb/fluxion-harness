@@ -326,7 +326,7 @@ async def test_snapshot_is_stored_verbatim(tenant: TenantContext) -> None:
 async def test_runtime_operation_preserves_the_frozen_egress_snapshot(
     tenant: TenantContext, egress_enabled: bool,
 ) -> None:
-    from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
     class SettingsClient:
         async def fetch_snapshot(self, **kwargs):
@@ -394,7 +394,7 @@ async def _task_count(tenant: TenantContext, tenant_id: str) -> int:
 
 
 async def test_task_creation_freezes_egress_activation_from_trusted_settings(tenant: TenantContext):
-    from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
     class SettingsClient:
         calls = 0
         async def fetch_snapshot(self, **kwargs):

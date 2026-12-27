@@ -1,0 +1,391 @@
+{
+  "revision": "old",
+  "head": "9acbd4bc96d57273eef968b0c412cd7a6fa69508",
+  "python": "3.12.13",
+  "sqlalchemy": "2.0.52",
+  "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+  "mode": "isolated real PG database, separate monitor, unique Redis test DB, authenticated Uvicorn HTTP loopback, lifespan off",
+  "boundary": "Uvicorn loopback, real Worker and PG, isolated Redis test DB, controlled Console port and notification recorder",
+  "cases": {
+    "task": {
+      "status": 200,
+      "queries": 13,
+      "order": [
+        "select",
+        "savepoint",
+        "select",
+        "insert",
+        "insert",
+        "row_lock",
+        "clock",
+        "insert",
+        "select",
+        "savepoint",
+        "insert",
+        "release",
+        "release"
+      ],
+      "digests": [
+        "682cc0a97449b2f7",
+        "a83745f24726618a",
+        "a76c597706832869",
+        "61291a5279c1d1f1",
+        "f6eece52458405ee",
+        "c27373de96e8ca62",
+        "52cfadfbe5ee1733",
+        "525d90521e4c1a26",
+        "0ff7c36166ef513f",
+        "efd1d71c653905d4",
+        "104ad04f768f7f2a",
+        "77b17acbc0b785f7",
+        "e4d8093d4e1a8eaa"
+      ],
+      "wall_ms": 57.345
+    },
+    "task_replay": {
+      "status": 200,
+      "queries": 1,
+      "order": [
+        "select"
+      ],
+      "digests": [
+        "682cc0a97449b2f7"
+      ],
+      "wall_ms": 5.87
+    },
+    "tenant_mismatch": {
+      "status": 400,
+      "queries": 0,
+      "order": [],
+      "digests": [],
+      "wall_ms": 1.766
+    },
+    "confirm": {
+      "status": 200,
+      "queries": 22,
+      "order": [
+        "advisory",
+        "select",
+        "clock",
+        "select",
+        "row_lock",
+        "select",
+        "advisory",
+        "select",
+        "update",
+        "savepoint",
+        "update",
+        "release",
+        "insert",
+        "insert",
+        "update",
+        "select",
+        "clock",
+        "insert",
+        "update",
+        "savepoint",
+        "insert",
+        "release"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7",
+        "300d0bbf6c73bc1d",
+        "98a7e30d6ff606d9",
+        "f7f9aaf7aaeb1e6b",
+        "b953620e51cfe6dd",
+        "751f836dc8f78c33",
+        "fc99c0fe557f216e",
+        "269f660a4a362d62",
+        "a83745f24726618a",
+        "1460c8b1e12b1b55",
+        "e4d8093d4e1a8eaa",
+        "eb1f48b4e1e27ab9",
+        "174ea47bc38caf4a",
+        "93f15fadf3a85f79",
+        "f2fe73d802d17b4e",
+        "52cfadfbe5ee1733",
+        "525d90521e4c1a26",
+        "42bf74e6411dabf1",
+        "efd1d71c653905d4",
+        "104ad04f768f7f2a",
+        "77b17acbc0b785f7"
+      ],
+      "wall_ms": 35.543
+    },
+    "same_key": {
+      "status": 200,
+      "queries": 2,
+      "order": [
+        "advisory",
+        "select"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7"
+      ],
+      "wall_ms": 4.128
+    },
+    "different_reference": {
+      "status": 409,
+      "queries": 2,
+      "order": [
+        "advisory",
+        "select"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7"
+      ],
+      "wall_ms": 5.82
+    },
+    "consumed": {
+      "status": 409,
+      "queries": 5,
+      "order": [
+        "advisory",
+        "select",
+        "clock",
+        "select",
+        "row_lock"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7",
+        "300d0bbf6c73bc1d",
+        "98a7e30d6ff606d9",
+        "f7f9aaf7aaeb1e6b"
+      ],
+      "wall_ms": 6.552
+    },
+    "pause": {
+      "status": 200,
+      "queries": 13,
+      "order": [
+        "advisory",
+        "select",
+        "clock",
+        "row_lock",
+        "select",
+        "update",
+        "select",
+        "clock",
+        "insert",
+        "savepoint",
+        "insert",
+        "release",
+        "clock"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7",
+        "300d0bbf6c73bc1d",
+        "caddb5c5147a8889",
+        "bd84dffc456a7d8c",
+        "021c3f3ad19607b1",
+        "f2fe73d802d17b4e",
+        "52cfadfbe5ee1733",
+        "525d90521e4c1a26",
+        "a83745f24726618a",
+        "104ad04f768f7f2a",
+        "e4d8093d4e1a8eaa",
+        "300d0bbf6c73bc1d"
+      ],
+      "wall_ms": 19.792
+    },
+    "pause_replay": {
+      "status": 200,
+      "queries": 2,
+      "order": [
+        "advisory",
+        "select"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7"
+      ],
+      "wall_ms": 8.585
+    },
+    "resume": {
+      "status": 200,
+      "queries": 14,
+      "order": [
+        "advisory",
+        "select",
+        "clock",
+        "select",
+        "select",
+        "row_lock",
+        "update",
+        "select",
+        "clock",
+        "insert",
+        "savepoint",
+        "insert",
+        "release",
+        "clock"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7",
+        "300d0bbf6c73bc1d",
+        "7e2dd5d25b08968a",
+        "2b7dfab41b452c7b",
+        "caddb5c5147a8889",
+        "021c3f3ad19607b1",
+        "f2fe73d802d17b4e",
+        "52cfadfbe5ee1733",
+        "525d90521e4c1a26",
+        "a83745f24726618a",
+        "104ad04f768f7f2a",
+        "e4d8093d4e1a8eaa",
+        "300d0bbf6c73bc1d"
+      ],
+      "wall_ms": 26.008
+    },
+    "resume_replay": {
+      "status": 200,
+      "queries": 2,
+      "order": [
+        "advisory",
+        "select"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7"
+      ],
+      "wall_ms": 10.143
+    },
+    "cancel": {
+      "status": 200,
+      "queries": 13,
+      "order": [
+        "advisory",
+        "select",
+        "clock",
+        "row_lock",
+        "select",
+        "update",
+        "select",
+        "clock",
+        "insert",
+        "savepoint",
+        "insert",
+        "release",
+        "clock"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7",
+        "300d0bbf6c73bc1d",
+        "caddb5c5147a8889",
+        "bd84dffc456a7d8c",
+        "eca4fff4ca4c7195",
+        "f2fe73d802d17b4e",
+        "52cfadfbe5ee1733",
+        "525d90521e4c1a26",
+        "a83745f24726618a",
+        "104ad04f768f7f2a",
+        "e4d8093d4e1a8eaa",
+        "300d0bbf6c73bc1d"
+      ],
+      "wall_ms": 23.318
+    },
+    "cancel_replay": {
+      "status": 200,
+      "queries": 2,
+      "order": [
+        "advisory",
+        "select"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7"
+      ],
+      "wall_ms": 9.356
+    },
+    "commit_aborted": {
+      "status": 422,
+      "queries": 18,
+      "order": [
+        "advisory",
+        "select",
+        "clock",
+        "select",
+        "row_lock",
+        "select",
+        "advisory",
+        "select",
+        "update",
+        "savepoint",
+        "update",
+        "release",
+        "insert",
+        "insert",
+        "update",
+        "select",
+        "clock",
+        "insert"
+      ],
+      "digests": [
+        "f45ba206c80f27c8",
+        "682cc0a97449b2f7",
+        "300d0bbf6c73bc1d",
+        "98a7e30d6ff606d9",
+        "f7f9aaf7aaeb1e6b",
+        "b953620e51cfe6dd",
+        "751f836dc8f78c33",
+        "fc99c0fe557f216e",
+        "269f660a4a362d62",
+        "a83745f24726618a",
+        "1460c8b1e12b1b55",
+        "e4d8093d4e1a8eaa",
+        "eb1f48b4e1e27ab9",
+        "174ea47bc38caf4a",
+        "93f15fadf3a85f79",
+        "f2fe73d802d17b4e",
+        "52cfadfbe5ee1733",
+        "525d90521e4c1a26"
+      ],
+      "wall_ms": 21.577
+    }
+  },
+  "api_wakeups": [
+    "SUBMITTED",
+    "SCHEDULE",
+    "SCHEDULE"
+  ],
+  "rollback": {
+    "new_rows": 0,
+    "new_wakes": 0,
+    "draft": "PENDING"
+  },
+  "race": {
+    "statuses": [
+      200,
+      200
+    ],
+    "rows_schedule_revision_submission": [
+      2,
+      2,
+      2
+    ],
+    "wakeups": 2,
+    "statement_count": 44
+  },
+  "owner": {
+    "status": 200,
+    "code": "0",
+    "state": "CONFIRMED",
+    "wakes": 1,
+    "schedules": 1
+  },
+  "rejection": {
+    "status": 200,
+    "code": "0",
+    "state": "CONFIRMED",
+    "wakes": 1,
+    "schedules": 1
+  },
+  "cleanup": "isolated datastore released"
+}

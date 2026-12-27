@@ -21,6 +21,7 @@ from typing import Any, cast
 
 import sqlalchemy as sa
 from muad_agent_core.adjudication.metrics import install_recorder as _install_adjudication_recorder
+from muad_agent_core.tools.result_budget import preview_head_tail
 from muad_api.context import context_scope
 from muad_common import SharedSettings, TickBatcher, TickEntry
 from muad_common.leader_election import LeaderElector
@@ -34,12 +35,12 @@ from muad_contracts import (
     WaitKind,
     task_retry_safety,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from ..application.agentic.artifacts import preview_head_tail
 from ..application.agentic.async_results import (
     OperationReader,
     advance_watermarks,
@@ -56,7 +57,6 @@ from ..application.agentic.mcp import SnapshotMcpAdjudicatorFactory
 from ..application.batch_fanin import settle_child
 from ..application.batch_fanout import TASK_TYPE_BATCH
 from ..application.execution_lease import AgenticLeaseLost, ExecutionIdentity
-from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
 from ..application.skill_command_adjudication import SkillCommandAdjudicator
 from ..application.task_cancel import cancel_children
 from ..application.task_events import (
@@ -113,7 +113,7 @@ from .execution_outcomes import (
     classify_failure,
     interpret_execution,
 )
-from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol
+from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol, platform_summary
 from .leader_fallback import run_maintenance_loop
 from .reminder import ReminderExecutor
 
@@ -143,39 +143,11 @@ def default_instance_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"
 
 
-def _platform_summary(report: dict[str, object]) -> str:
-    platforms = report.get("platforms")
-    parts: list[str] = []
-    for item in platforms if isinstance(platforms, list) else []:
-        if not isinstance(item, dict):
-            continue
-        key = str(item.get("key") or "")
-        available = item.get("available")
-        if available is True:
-            parts.append(f"{key}=ok")
-            continue
-        if available is False:
-            error = item.get("error")
-            err = error if isinstance(error, dict) else {}
-            detail = err.get("detail")
-            det = detail if isinstance(detail, dict) else {}
-            status = det.get("http_status")
-            message = det.get("message")
-            suffix = f"(http={status})" if status is not None else ""
-            if isinstance(message, str) and message:
-                suffix += f" {message[:80]}"
-            parts.append(f"{key}={err.get('code') or 'ERROR'}{suffix}")
-            continue
-        reason = item.get("reason")
-        parts.append(f"{key}=not_checked" + (f"({reason})" if reason else ""))
-    return ("platform_sessions: " + "; ".join(parts))[:300]
-
-
 def _describe_error(exc: Exception) -> tuple[str, str, bool]:
     if isinstance(exc, TaskExecutionError):
         message = str(exc)
         if exc.platform_sessions:
-            message = f"{message}; {_platform_summary(exc.platform_sessions)}"
+            message = f"{message}; {platform_summary(exc.platform_sessions)}"
         return exc.code, message, exc.retryable
     return type(exc).__name__, str(exc), True
 
@@ -1393,13 +1365,13 @@ class WorkerLoop:
                 checksum="sha256:" + sha256(data).hexdigest(),
                 purpose="TOOL_RESULT",
             )
-        except TaskArtifactError as exc:
+        except TaskArtifactError:
             logger.warning(
                 "task_result_externalization_failed",
                 extra={
                     "task_id": str(task.id),
                     "original_bytes": len(data),
-                    "error_code": exc.code,
+                    "error_code": "TASK_ARTIFACT_UNAVAILABLE",
                 },
             )
             return reference

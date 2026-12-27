@@ -45,7 +45,6 @@ from ..application.submissions import (
     SubmissionEndpoint,
     TaskSubmissionService,
     resolve_idempotency_key,
-    submission_fingerprint,
 )
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
@@ -93,20 +92,15 @@ async def create_schedule_draft(
 ) -> ApiResponse[Any]:
     parsed = parse_draft_request(body)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), None)
-    fingerprint = submission_fingerprint(
+    submissions = TaskSubmissionService(session)
+    fingerprint, first = await submissions.admit_action(
+        idempotency_key=idempotency_key,
         endpoint=SubmissionEndpoint.SCHEDULE_DRAFTS,
         tenant_id=tenant_id,
         actor_user_id=actor_user_id,
         target_id=parsed.base_schedule_id,
         # 入口 surface 决定投递能力，因而是同一逻辑命令的关键参数。
         action={**body, "entry_channel": entry_channel},
-    )
-    submissions = TaskSubmissionService(session)
-    first = await submissions.admit(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.SCHEDULE_DRAFTS,
-        fingerprint=fingerprint,
     )
     if first is not None:
         # 重放优先于任何状态检查：首次 Draft 的响应不因后来取消/过期而改变。
@@ -117,16 +111,10 @@ async def create_schedule_draft(
         settings=await _settings(settings_client, tenant_id),
         now=await database_now(session),
     )
-    response = await service.create(
-        parsed,
-        identity=DraftIdentity(
-            tenant_id=tenant_id,
-            owner_user_id=actor_user_id,
-            agent_id=agent_id,
-            entry_channel=entry_channel,
-        ),
-        idempotency_key=idempotency_key,
+    identity = DraftIdentity(
+        tenant_id, owner_user_id=actor_user_id, agent_id=agent_id, entry_channel=entry_channel,
     )
+    response = await service.create(parsed, identity=identity, idempotency_key=idempotency_key)
     await submissions.record_in(
         tenant_id=tenant_id,
         idempotency_key=idempotency_key,
@@ -169,6 +157,47 @@ def _parse_confirm(body: dict[str, Any]) -> ScheduleDraftConfirmRequest:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
 
 
+async def _confirm_pending(
+    session: Session,
+    draft_id: uuid.UUID,
+    parsed: ScheduleDraftConfirmRequest,
+    identity: ConfirmIdentity,
+    submissions: TaskSubmissionService,
+    *,
+    idempotency_key: str,
+    fingerprint: str,
+    materials_client: ScheduleMaterialsClientDep,
+    settings: PlatformSettings,
+) -> tuple[dict[str, object], bool]:
+    now = await database_now(session)
+    draft = await owned_draft(
+        session, draft_id, tenant_id=identity.tenant_id, owner_user_id=identity.actor_user_id,
+    )
+    quota = ScheduleQuota.from_settings(settings)
+    dispatch_check = None
+    if (
+        identity.surface is not None
+        and identity.ref
+        and draft.draft_hash == parsed.draft_hash
+        and draft.status == DRAFT_STATUS_PENDING
+        and draft.expires_at > now
+    ):
+        preflight = await ScheduleDraftPreflight(
+            materials_client, quota=quota, settings=settings, now=now,
+        ).run(
+            payload_request(draft),
+            identity=DraftIdentity(
+                tenant_id=identity.tenant_id, owner_user_id=identity.actor_user_id, agent_id=draft.agent_id,
+            ),
+        )
+        dispatch_check = preflight.dispatch_check
+    service = ScheduleConfirmService(session, submissions=submissions, now=now, quota=quota)
+    return await service.confirm(
+        draft_id, request=parsed, identity=identity, idempotency_key=idempotency_key,
+        fingerprint=fingerprint, dispatch_check=dispatch_check,
+    )
+
+
 @router.post("/{draft_id}/confirm")
 async def confirm_schedule_draft(
     draft_id: uuid.UUID,
@@ -183,8 +212,14 @@ async def confirm_schedule_draft(
 ) -> ApiResponse[Any]:
     """API-27：用户确认 Draft 并执行（创建/更新）。确认请求本体就是唯一生效入口。"""
     parsed = _parse_confirm(body)
+    identity = ConfirmIdentity(
+        tenant_id=tenant_id, actor_user_id=actor_user_id,
+        surface=scope.surface if scope else None, ref=scope.ref if scope else None,
+    )
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), None)
-    fingerprint = submission_fingerprint(
+    submissions = TaskSubmissionService(session)
+    fingerprint, first = await submissions.admit_action(
+        idempotency_key=idempotency_key,
         endpoint=SubmissionEndpoint.SCHEDULE_CONFIRM,
         tenant_id=tenant_id,
         actor_user_id=actor_user_id,
@@ -192,72 +227,18 @@ async def confirm_schedule_draft(
         # 用户动作来源是同一逻辑命令的关键参数：换一个动作引用就是另一条命令。
         action={
             **body,
-            "confirmation_surface": str(scope.surface) if scope is not None else None,
-            "confirmation_ref": scope.ref if scope is not None else None,
+            "confirmation_surface": str(identity.surface) if identity.surface is not None else None,
+            "confirmation_ref": identity.ref,
         },
-    )
-    submissions = TaskSubmissionService(session)
-    first = await submissions.admit(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.SCHEDULE_CONFIRM,
-        fingerprint=fingerprint,
     )
     if first is not None:
         # 重放优先于过期/状态检查：同键同指纹即使 Draft 已 CONFIRMED 也原样返回首次结果。
         return ok(request.app.state.message_catalog, first.response_json)
     try:
-        settings = await _settings(settings_client, tenant_id)
-        now = await database_now(session)
-        draft = await owned_draft(
-            session,
-            draft_id,
-            tenant_id=tenant_id,
-            owner_user_id=actor_user_id,
-        )
-        surface = scope.surface if scope is not None else None
-        ref = scope.ref if scope is not None else None
-        can_preflight = (
-            surface is not None
-            and bool(ref)
-            and draft.draft_hash == parsed.draft_hash
-            and draft.status == DRAFT_STATUS_PENDING
-            and draft.expires_at > now
-        )
-        dispatch_check = None
-        if can_preflight:
-            preflight = await ScheduleDraftPreflight(
-                materials_client,
-                quota=ScheduleQuota.from_settings(settings),
-                settings=settings,
-                now=now,
-            ).run(
-                payload_request(draft),
-                identity=DraftIdentity(
-                    tenant_id=tenant_id,
-                    owner_user_id=actor_user_id,
-                    agent_id=draft.agent_id,
-                ),
-            )
-            dispatch_check = preflight.dispatch_check
-        service = ScheduleConfirmService(
-            session,
-            submissions=submissions,
-            now=now,
-            quota=ScheduleQuota.from_settings(settings),
-        )
-        response, changed = await service.confirm(
-            draft_id,
-            request=parsed,
-            identity=ConfirmIdentity(
-                tenant_id=tenant_id,
-                actor_user_id=actor_user_id,
-                surface=scope.surface if scope is not None else None,
-                ref=scope.ref if scope is not None else None,
-            ),
-            idempotency_key=idempotency_key,
-            fingerprint=fingerprint,
-            dispatch_check=dispatch_check,
+        response, changed = await _confirm_pending(
+            session, draft_id, parsed, identity, submissions,
+            idempotency_key=idempotency_key, fingerprint=fingerprint,
+            materials_client=materials_client, settings=await _settings(settings_client, tenant_id),
         )
     except AppError as exc:
         record_label(SCHEDULE_CONFIRM_BLOCKED_METRIC, "code", str(exc.code))
@@ -280,7 +261,9 @@ async def reject_schedule_draft(
     idempotency_key = resolve_idempotency_key(
         request.headers.get(IDEMPOTENCY_HEADER), None
     )
-    fingerprint = submission_fingerprint(
+    submissions = TaskSubmissionService(session)
+    fingerprint, first = await submissions.admit_action(
+        idempotency_key=idempotency_key,
         endpoint=SubmissionEndpoint.SCHEDULE_REJECT,
         tenant_id=tenant_id,
         actor_user_id=actor_user_id,
@@ -289,13 +272,6 @@ async def reject_schedule_draft(
             "confirmation_surface": str(scope.surface) if scope is not None else None,
             "confirmation_ref": scope.ref if scope is not None else None,
         },
-    )
-    submissions = TaskSubmissionService(session)
-    first = await submissions.admit(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.SCHEDULE_REJECT,
-        fingerprint=fingerprint,
     )
     if first is not None:
         return ok(request.app.state.message_catalog, first.response_json)

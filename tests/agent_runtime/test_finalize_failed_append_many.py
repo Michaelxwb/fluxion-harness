@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 import uuid
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -19,7 +17,6 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     reset_execution_lifecycle,
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure import db as runtime_db
@@ -33,37 +30,15 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunSubmission,
 )
 from muad_contracts import RunStatus
-from sqlalchemy import event, func, select, text
-from sqlalchemy.engine import Connection, ExecutionContext
+from muad_contracts.platform_settings import NullPlatformSettingsClient
+from sqlalchemy import func, select, text
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 ENTRY_ID = uuid.uuid4()
 INSTANCE = "instance-a"
-
-
-@contextlib.contextmanager
-def _capture_sql() -> Iterator[list[str]]:
-    statements: list[str] = []
-    engine = runtime_db.get_engine().sync_engine
-
-    def listener(
-        conn: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        del conn, cursor, parameters, context, executemany
-        statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", listener)
-    try:
-        yield statements
-    finally:
-        event.remove(engine, "before_cursor_execute", listener)
 
 
 @dataclass(frozen=True)
@@ -152,37 +127,7 @@ async def _counter(tenant_id: str) -> int:
     return int(value or 0)
 
 
-async def test_finalize_failed_writes_one_append_many_and_releases_once(
-    tenant: TenantContext, fake_resolve: FakeResolveClient
-) -> None:
-    seed = await _seed_run(tenant, counter=2)
-    async with get_session_factory()() as session:
-        run = await session.get(RunRecord, seed.run_id)
-        service = _service(session, fake_resolve)
-        with _capture_sql() as statements:
-            event = await service._finalize_failed(
-                run,
-                seed.submission_id,
-                RuntimeError("boom"),
-                agent_key="agent",
-            )
-    assert event.type == "run.failed" and event.seq == 3
-    sequence_updates = [
-        s
-        for s in statements
-        if "UPDATE runtime.conversation SET" in s and "last_seq" in s
-    ]
-    assert len(sequence_updates) == 1, "append_many 只能更新一次 conversation.last_seq"
-    event_inserts = [s for s in statements if "INSERT INTO runtime.canonical_event" in s]
-    assert len(event_inserts) <= 3
-    run_updates = [s for s in statements if "UPDATE runtime.run_record" in s]
-    assert len(run_updates) == 1 and "admission_released_at" in run_updates[0]
-    assert not any(
-        "run_continuation" in s.lower() and "FOR UPDATE" in s.upper()
-        for s in statements
-    ), "终态收尾不写 continuation，不应额外锁 continuation 行"
-    assert len([s for s in statements if "runtime.run_admission_counter" in s]) == 1
-
+async def _assert_failed_state(tenant: TenantContext, seed: SeededRun) -> RunRecord:
     factory = get_session_factory()
     async with factory() as session:
         run = await session.get(RunRecord, seed.run_id)
@@ -218,6 +163,45 @@ async def test_finalize_failed_writes_one_append_many_and_releases_once(
             )
         )
         assert feed is not None and feed.last_seq == 1
+    return run
+
+
+def _assert_failed_writes(statements: list[str]) -> None:
+    sequence_updates = [
+        s
+        for s in statements
+        if "UPDATE runtime.conversation SET" in s and "last_seq" in s
+    ]
+    assert len(sequence_updates) == 1, "append_many 只能更新一次 conversation.last_seq"
+    event_inserts = [s for s in statements if "INSERT INTO runtime.canonical_event" in s]
+    assert len(event_inserts) <= 3
+    run_updates = [s for s in statements if "UPDATE runtime.run_record" in s]
+    assert len(run_updates) == 1 and "admission_released_at" in run_updates[0]
+    assert not any(
+        "run_continuation" in s.lower() and "FOR UPDATE" in s.upper()
+        for s in statements
+    ), "终态收尾不写 continuation，不应额外锁 continuation 行"
+    assert len([s for s in statements if "runtime.run_admission_counter" in s]) == 1
+
+
+async def test_finalize_failed_writes_one_append_many_and_releases_once(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    seed = await _seed_run(tenant, counter=2)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        service = _service(session, fake_resolve)
+        with capture_sql(runtime_db.get_engine()) as statements:
+            event = await service._finalize_failed(
+                run,
+                seed.submission_id,
+                RuntimeError("boom"),
+                agent_key="agent",
+            )
+    assert event.type == "run.failed" and event.seq == 3
+    _assert_failed_writes(statements)
+
+    run = await _assert_failed_state(tenant, seed)
     assert await _counter(tenant.tenant_id) == 1
 
     replay = await service._finalize_failed(
@@ -228,7 +212,7 @@ async def test_finalize_failed_writes_one_append_many_and_releases_once(
     )
     assert replay.seq == event.seq
     assert await _counter(tenant.tenant_id) == 1
-    async with factory() as session:
+    async with get_session_factory()() as session:
         assert await session.scalar(
             select(func.count())
             .select_from(CanonicalEvent)
@@ -358,38 +342,51 @@ async def test_finalize_failed_two_transient_failures_leave_run_to_reaper(
     assert await _counter(tenant.tenant_id) == 2
 
 
+def _disconnect_first_finalize(
+    monkeypatch: pytest.MonkeyPatch, *, after_commit: bool
+) -> list[uuid.UUID | None]:
+    from sqlalchemy.exc import DisconnectionError
+
+    original = RunService._finalize_run_once
+    attempts: list[uuid.UUID | None] = []
+
+    async def finalize(
+        self: RunService,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        final_text: str | None,
+        *,
+        agent_key: str,
+        call_attempt_id: uuid.UUID | None = None,
+    ) -> run_service_module._TerminalCommit:
+        attempts.append(call_attempt_id)
+        if len(attempts) == 1 and not after_commit:
+            raise DisconnectionError("recovery in progress")
+        result = await original(
+            self, run, submission_id, final_text, agent_key=agent_key, call_attempt_id=call_attempt_id
+        )
+        if len(attempts) == 1 and after_commit:
+            raise DisconnectionError("connection lost after commit")
+        return result
+
+    monkeypatch.setattr(RunService, "_finalize_run_once", finalize)
+    return attempts
+
+
 async def test_finalize_run_retries_transient_error_once(
     tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sqlalchemy.exc import DisconnectionError
-
     seed = await _seed_run(tenant, counter=2)
-    original = RunService._finalize_run_once
-    calls = 0
-
-    async def flaky(
-        self: RunService,
-        run: Any,
-        submission_id: Any,
-        final_text: str,
-        *,
-        agent_key: str,
-    ) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise DisconnectionError("recovery in progress")
-        return await original(self, run, submission_id, final_text, agent_key=agent_key)
-
-    monkeypatch.setattr(RunService, "_finalize_run_once", flaky)
+    attempts = _disconnect_first_finalize(monkeypatch, after_commit=False)
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
         service = _service(session, fake_resolve)
         event = await service._finalize_run(
             run, seed.submission_id, "done", agent_key="agent"
         )
 
-    assert calls == 2
+    assert attempts == [None, None]
     assert event.type == "run.completed"
     async with get_session_factory()() as session:
         saved = await session.get(RunRecord, seed.run_id)
@@ -410,7 +407,7 @@ async def test_finalize_run_normal_path_has_no_retry_or_extra_sql(
         run = await session.get(RunRecord, first.run_id)
         service = _service(session, fake_resolve)
         started = time.monotonic()
-        with _capture_sql() as normal_statements:
+        with capture_sql(runtime_db.get_engine()) as normal_statements:
             event = await service._finalize_run(run, first.submission_id, "done", agent_key="agent")
         elapsed = time.monotonic() - started
     assert event.type == "run.completed"
@@ -420,7 +417,7 @@ async def test_finalize_run_normal_path_has_no_retry_or_extra_sql(
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, second.run_id)
         service = _service(session, fake_resolve)
-        with _capture_sql() as once_statements:
+        with capture_sql(runtime_db.get_engine()) as once_statements:
             await service._finalize_run_once(run, second.submission_id, "done", agent_key="agent")
 
     assert len(normal_statements) == len(once_statements)
@@ -430,43 +427,29 @@ async def test_finalize_run_normal_path_has_no_retry_or_extra_sql(
 async def test_finalize_run_replays_after_commit_response_lost(
     tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sqlalchemy.exc import DisconnectionError
-
     seed = await _seed_run(tenant, counter=2)
-    original = RunService._finalize_run_once
-    calls = 0
-
-    async def lost_response(
-        self: RunService,
-        run: Any,
-        submission_id: Any,
-        final_text: str,
-        *,
-        agent_key: str,
-    ) -> Any:
-        nonlocal calls
-        calls += 1
-        event = await original(self, run, submission_id, final_text, agent_key=agent_key)
-        if calls == 1:
-            raise DisconnectionError("connection lost after commit")
-        return event
-
-    monkeypatch.setattr(RunService, "_finalize_run_once", lost_response)
+    attempts = _disconnect_first_finalize(monkeypatch, after_commit=True)
+    attempt = uuid.uuid4()
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, seed.run_id)
+        assert run is not None
         service = _service(session, fake_resolve)
         event = await service._finalize_run(
-            run, seed.submission_id, "done", agent_key="agent"
+            run, seed.submission_id, "done", agent_key="agent", call_attempt_id=attempt
         )
 
-    assert calls == 2
+    assert attempts == [attempt, attempt]
     assert event.type == "run.completed" and event.data["final_text"] == "done"
     async with get_session_factory()() as session:
         saved = await session.get(RunRecord, seed.run_id)
         assert saved is not None and saved.status == "COMPLETED"
-        assert await session.scalar(
-            select(func.count()).select_from(CanonicalEvent).where(CanonicalEvent.run_id == seed.run_id)
-        ) == 2
+        rows = (await session.scalars(
+            select(CanonicalEvent)
+            .where(CanonicalEvent.tenant_id == tenant.tenant_id, CanonicalEvent.run_id == seed.run_id)
+            .order_by(CanonicalEvent.seq)
+        )).all()
+        assert [row.event_type for row in rows] == ["ASSISTANT_MESSAGE", "RUN_COMPLETED"]
+        assert rows[0].payload_json["call_attempt_id"] == str(attempt)
         assert await session.scalar(
             select(func.count())
             .select_from(ChannelNotification)

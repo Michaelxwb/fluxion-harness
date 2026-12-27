@@ -6,11 +6,11 @@ import asyncio
 
 from muad_api import AppError
 from muad_common.redis_client import RedisClient
+from muad_contracts.platform_settings import PlatformSettingsClient, PlatformSettingsSnapshot
 from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
 
 from .platform_settings import resolve_platform_settings
-from .ports import PlatformSettingsClient, PlatformSettingsSnapshot
 
 logger = get_logger(__name__)
 

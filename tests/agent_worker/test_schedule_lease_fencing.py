@@ -390,3 +390,14 @@ async def test_batch_lease_starts_after_a_delayed_statement_can_lock(tenant: Ten
     row = await fetch_schedule(tenant, seeded.schedule_id)
     assert row.fire_lease_until is not None
     assert row.fire_lease_until >= released + timedelta(seconds=tenant.settings.scheduler_fire_lease_sec)
+
+
+def test_lease_covers_control_read_settings_request_and_write_lock() -> None:
+    from muad_agent_worker.scheduler.service import _lease_budget_invalid
+    from muad_api.platform_settings import PLATFORM_SETTINGS_TIMEOUT_SEC
+
+    settings = SharedSettings(_env_file=None, control_http_read_timeout_sec=60, scheduler_fire_lease_sec=80)
+    assert PLATFORM_SETTINGS_TIMEOUT_SEC == 5
+    assert _lease_budget_invalid(settings) is None
+    insufficient = settings.model_copy(update={"scheduler_fire_lease_sec": 79})
+    assert _lease_budget_invalid(insufficient) is not None

@@ -1,0 +1,194 @@
+{
+  "files": [
+    {
+      "path": "tests/agent_runtime/test_capacity_webchat_admission_create.py",
+      "cases": [
+        "test_b230_create_run_commits_run_and_counts_in_one_transaction",
+        "test_b230_single_settings_snapshot_serves_admission_and_freeze",
+        "test_b230_schema_default_limits_apply_without_settings_version",
+        "test_b230_run_and_counts_commit_together_under_counter_lock",
+        "test_b230_capacity_exceeded_rolls_back_without_fake_run",
+        "test_b230_tenant_share_is_shared_across_users",
+        "test_b230_non_terminal_runs_occupy_the_shared_share",
+        "test_b230_idempotent_replay_does_not_double_count",
+        "test_b230_fingerprint_covers_tenant_user_entry_and_conversation",
+        "test_b230_settings_snapshot_is_fetched_outside_the_db_transaction",
+        "test_b230_stale_settings_revision_refetches_and_never_admits_on_old_thresholds",
+        "test_b230_stale_settings_revision_refreshes_and_admits_under_new_thresholds",
+        "test_b230_concurrent_same_key_admits_exactly_one_run",
+        "test_b230_concurrent_distinct_keys_converge_exactly_to_threshold",
+        "test_s13_admission_returns_before_history_loader_finishes"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 88
+    },
+    {
+      "path": "tests/agent_runtime/test_capacity_webchat_admission_release.py",
+      "cases": [
+        "test_b231_terminal_release_commits_in_one_transaction_with_terminal_state",
+        "test_b231_rolled_back_finalize_keeps_run_and_share",
+        "test_b231_cancel_vs_completion_race_releases_exactly_once",
+        "test_b231_queue_deadline_freezes_at_admission",
+        "test_b231_queue_expiry_fails_run_and_releases_once",
+        "test_b05_claim_and_queue_expiry_have_exactly_one_outcome",
+        "test_b05_claimed_run_is_not_killed_by_old_queue_deadline",
+        "test_b05_resumed_run_is_not_governed_by_initial_queue_deadline",
+        "test_b05_queue_expiry_vs_cancel_race_has_one_terminal_outcome",
+        "test_b05_share_is_shared_across_entries_and_released_on_terminal",
+        "test_b05_repeated_terminal_and_takeover_do_not_double_release",
+        "test_b05_already_released_run_never_decrements_again",
+        "test_b05_release_without_counter_row_never_goes_negative"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 78
+    },
+    {
+      "path": "tests/agent_runtime/test_capacity_webchat_admission_policy.py",
+      "cases": [
+        "test_b229_policy_revision_only_increases",
+        "test_b229_concurrent_lower_revision_never_overwrites_the_higher_one",
+        "test_b229_admission_does_not_hold_the_policy_row_lock",
+        "test_b229_old_instance_cannot_over_admit_with_old_thresholds",
+        "test_b229_downgrade_keeps_open_runs_and_blocks_new_admission",
+        "test_b229_stale_refresh_happens_outside_any_transaction",
+        "test_b229_bad_source_never_falls_back_to_defaults"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 31
+    },
+    {
+      "path": "tests/agent_runtime/test_capacity_webchat_background_pool.py",
+      "cases": [
+        "test_b226_summary_call_uses_the_shared_pool_with_background_workload",
+        "test_e06_summary_failure_keeps_original_history_and_visible_degradation",
+        "test_b226_consolidation_call_uses_the_shared_pool_and_merges_metering",
+        "test_b226_background_call_yields_without_reserving_when_interactive_is_active",
+        "test_b226_background_call_proceeds_after_aging_while_interactive_is_active",
+        "test_e06_consolidation_failure_rolls_back_batch_and_keeps_run_completed"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 90
+    },
+    {
+      "path": "tests/agent_runtime/test_capacity_webchat_provider_pool.py",
+      "cases": [
+        "test_b225_reserves_before_key_resolution_then_settles_by_usage",
+        "test_b225_rotation_race_releases_unsent_and_reselects",
+        "test_b225_reselection_is_bounded_and_leaks_no_capacity",
+        "test_b225_same_conversation_switches_key_but_keeps_model_and_context",
+        "test_b225_lease_heartbeat_renews_during_call",
+        "test_b225_lease_loss_stops_the_local_call_and_keeps_unknown_occupancy",
+        "test_e04_429_honors_retry_after_and_settles_each_attempt",
+        "test_e04_retry_after_beyond_deadline_stops_within_budget",
+        "test_e04_5xx_is_not_retry_authorization_and_occupancy_stays_unknown",
+        "test_image_stream_timeout_settles_unknown_with_audit_and_supersedes",
+        "test_e04_stream_break_terminates_without_mixing_another_round",
+        "test_b225_reservation_estimate_scales_with_frozen_multiplier"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 92
+    },
+    {
+      "path": "tests/agent_runtime/test_capacity_webchat_reply_generations.py",
+      "cases": [
+        "test_confirmed_rate_limit_retries_with_distinct_audit_and_same_logical_id",
+        "test_partial_output_does_not_authorize_a_new_generation",
+        "test_b262_ledger_opens_new_generation_only_after_partial_output_failure",
+        "test_b262_late_output_after_round_close_is_fenced",
+        "test_b262_abandoned_attempt_output_is_fenced_without_resend",
+        "test_b262_committed_tool_operation_business_key_survives_model_retry",
+        "test_rejection_after_uncertain_dispatch_keeps_cancel_intent"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 66
+    },
+    {
+      "path": "tests/gateway/test_bind_command.py",
+      "cases": [
+        "test_b110_bind_success_replies_and_persists_identity",
+        "test_b110_replayed_message_does_not_consume_twice",
+        "test_b110_error_branches_use_catalog_texts"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 14
+    },
+    {
+      "path": "tests/gateway/test_commands_integration.py",
+      "cases": [
+        "test_b111_skills_lists_full_catalog_without_leaking_unauthorized",
+        "test_b111_empty_catalog_differs_from_unavailable",
+        "test_b111_new_creates_conversation_with_stable_key_and_keeps_binding"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 22
+    },
+    {
+      "path": "tests/gateway/test_message_routing_integration.py",
+      "cases": [
+        "test_e01_unknown_disabled_and_deleted_bot_return_bot_not_found",
+        "test_b109_unbound_and_unauthorized_are_normal_branches_without_run",
+        "test_b109_authorized_message_creates_run_with_matching_route"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 14
+    },
+    {
+      "path": "tests/gateway/test_stop_integration.py",
+      "cases": [
+        "test_s06_stop_on_waiting_input_cancels_immediately_with_readable_events",
+        "test_b112_stop_on_running_run_is_accepted_not_reported_completed",
+        "test_e05_stop_without_active_run_reports_no_active_task",
+        "test_b112_stop_without_permission_does_not_cancel",
+        "test_reclaimed_stop_after_lost_receipt_only_returns_first_decision"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 20
+    },
+    {
+      "path": "tests/gateway/test_bot_snapshot.py",
+      "cases": [
+        "test_snapshot_starts_empty",
+        "test_refresh_populates_revision_and_items",
+        "test_refresh_failure_keeps_previous_revision",
+        "test_run_forever_polls_until_cancelled",
+        "test_revision_change_invokes_snapshot_callback",
+        "test_failed_refresh_does_not_invoke_snapshot_callback",
+        "test_b105_collects_real_console_snapshot_and_reuses_revision",
+        "test_b105_multi_page_collection_is_bounded_and_consistent",
+        "test_b105_console_failure_keeps_previous_snapshot",
+        "test_failed_publication_is_retried_on_the_next_tick",
+        "test_snapshot_beyond_the_page_cap_is_not_published",
+        "test_snapshot_whose_count_does_not_match_total_is_not_published",
+        "test_wait_first_interval_only_after_published_refresh",
+        "test_incomplete_or_foreign_snapshot_does_not_replace_routing",
+        "test_snapshot_empty_scope_and_same_revision_never_share_credentials",
+        "test_rejects_wrong_page_number_or_duplicate_route_then_retries"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 74
+    },
+    {
+      "path": "tests/gateway/test_capacity_webchat_upload_gateway.py",
+      "cases": [
+        "test_b254_upload_streams_shared_bytes_then_registers_authoritative_metadata",
+        "test_b254_upload_gates_chat_identity_and_entry_authorization_before_any_io",
+        "test_b254_upload_rejects_oversize_mid_stream_and_cleans_partial_bytes",
+        "test_b254_upload_enforces_mime_count_and_soft_hard_limits",
+        "test_b254_upload_rejects_broken_multipart_shapes_before_registering",
+        "test_b254_registration_failure_surfaces_owner_code_and_cleans_staged_bytes",
+        "test_b254_chunk_boundaries_do_not_change_the_stored_bytes",
+        "test_b254_upload_modules_hold_no_database",
+        "test_staging_write_failures_never_register_or_replace",
+        "test_cancel_waits_for_the_only_inflight_block_before_cleanup",
+        "test_inconclusive_receipt_keeps_the_exact_publication_for_runtime",
+        "test_rejection_never_unlinks_a_replaced_publication",
+        "test_multi_block_upload_coalesces_fragments_and_hashes_exact_bytes"
+      ],
+      "fixture_names_and_parametrization_equal": true,
+      "assertions_outside_listener": 107
+    }
+  ],
+  "console_process_exit_and_timeout_reaped": true,
+  "log_closed_and_removed": true,
+  "assertion_normalization": "tenant.tenant_id -> tenant_id in new retry check, listener asserts checked separately"
+}

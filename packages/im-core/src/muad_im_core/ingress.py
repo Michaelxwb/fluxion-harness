@@ -31,6 +31,8 @@ from muad_logging import get_logger
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
+from .streams import stream_text
+
 logger = get_logger(__name__)
 
 STATE_RECEIVED = "RECEIVED"
@@ -154,7 +156,7 @@ class InboundPublisher:
             "event", event.model_dump_json(),
         )
         entry_id = await cast(Awaitable[str | bytes], result)
-        return f"{STATE_PUBLISHED}:{_text(entry_id)}"
+        return f"{STATE_PUBLISHED}:{stream_text(entry_id)}"
 
     async def _mark_published(self, keys: Sequence[str], published: str) -> None:
         if len(keys) == 1:
@@ -168,7 +170,7 @@ class InboundPublisher:
     async def is_published(self, *, tenant_id: str, bot_id: str, message_id: str) -> bool:
         """只读判断某成员是否已经发布；Redis 故障沿用现有失败语义，由调用方降级。"""
         key = inbound_dedupe_key(tenant_id, bot_id, message_id)
-        return _text(await self._redis.get(key)).startswith(f"{STATE_PUBLISHED}:")
+        return stream_text(await self._redis.get(key)).startswith(f"{STATE_PUBLISHED}:")
 
     async def _begin(self, key: str) -> str | None:
         """写/读入口标记；返回是否继续发布。
@@ -182,7 +184,7 @@ class InboundPublisher:
             key, f"{STATE_RECEIVED}:{now}", nx=True, ex=DEDUPE_TTL_SEC
         ):
             return None
-        current = _text(await self._redis.get(key))
+        current = stream_text(await self._redis.get(key))
         if current.startswith(f"{STATE_PUBLISHED}:"):
             return current
         if current.startswith(STATE_RECEIVED) or current.startswith(STATE_LOST):
@@ -202,8 +204,8 @@ class InboundPublisher:
             if scanned > SWEEP_SCAN_LIMIT:
                 logger.warning("connector_inbound_sweep_truncated scanned=%s", scanned)
                 break
-            key = _text(raw_key)
-            value = _text(await self._redis.get(key))
+            key = stream_text(raw_key)
+            value = stream_text(await self._redis.get(key))
             if not value.startswith(f"{STATE_RECEIVED}:"):
                 continue
             try:
@@ -226,11 +228,3 @@ class InboundPublisher:
                 self._lost_after_sec,
             )
         return SweepResult(scanned=scanned, lost=lost)
-
-
-def _text(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    return str(value)

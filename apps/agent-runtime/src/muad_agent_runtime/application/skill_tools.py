@@ -75,6 +75,7 @@ from muad_agent_core.tools.result import (
     completed_event,
     completed_from_result,
 )
+from muad_agent_core.tools.result_budget import preview_head_tail
 from muad_agent_tools.runtime.drafts import draft_definition
 from muad_agent_tools.runtime.skills import search_skill_resource_definition
 from muad_agent_tools.shared.execute import execute_definition, skill_platform_keys, workspace_result
@@ -108,6 +109,7 @@ from muad_platform_sdk.skill_access import (
     PlatformSessionReport,
     SkillPlatformContext,
     collect_workspace_platform_sessions,
+    failed_platform_keys,
 )
 from muad_platform_sdk.workspace_access import workspace_scope
 from muad_skill_sdk.skill_package import (
@@ -154,7 +156,6 @@ from .async_tools.local_skill_wait import (
     persist_local_skill_trust,
 )
 from .attachments.output_service import RegistrationExpired, RegistrationGuard
-from .attachments.tool_results import preview_head_tail
 from .draft_tools import SkillDraftTools
 from .local_skill_supervisor import (
     LocalSkillCompletion,
@@ -611,13 +612,9 @@ class SkillToolSet:
             raise SkillToolError("WORKSPACE_UNAVAILABLE", "workspace shell is not configured")
         try:
             command = _require_string(arguments, "command")
-            cwd = arguments.get("cwd", WORKSPACE_MOUNT)
-            if not isinstance(cwd, str) or not cwd.strip():
-                raise SkillToolError(
-                    ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string"
-                )
+            cwd = _workspace_cwd(arguments)
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
-            platform = self._workspace_session_context()
+            platform = self._platform_context
             result = await runner.run(
                 WorkspaceShellRequest(
                     tenant_id=context.tenant_id,
@@ -625,7 +622,7 @@ class SkillToolSet:
                     agent_id=context.agent_id,
                     execution_id=_workspace_execution_id(context.run_id, call.call_id),
                     command=command,
-                    cwd=cwd.strip(),
+                    cwd=cwd,
                     timeout_sec=timeout_sec,
                     run_id=context.run_id,
                     platform_context=platform,
@@ -647,11 +644,6 @@ class SkillToolSet:
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
         return workspace_result(result, context.locale)
-
-    def _workspace_session_context(self) -> SkillPlatformContext | None:
-        if self._platform_context is None:
-            return None
-        return self._platform_context
 
     async def _list_workspace_sessions(
         self, platform: SkillPlatformContext, call_id: str,
@@ -675,7 +667,7 @@ class SkillToolSet:
         """Run a command in the same workspace with explicitly selected platform sessions."""
         runner = self._workspace_shell
         context = self._workspace_shell_context
-        platform = self._workspace_session_context()
+        platform = self._platform_context
         if runner is None or context is None or platform is None:
             raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
         try:
@@ -683,15 +675,11 @@ class SkillToolSet:
             platform = replace(platform, platform_keys=selected, authorize_selection=True)
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
             platform, broker = await self._workspace_platform_scope(platform, call_id, timeout_sec)
-            cwd = arguments.get("cwd", WORKSPACE_MOUNT)
-            if not isinstance(cwd, str) or not cwd.strip():
-                raise SkillToolError(
-                    ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string"
-                )
+            cwd = _workspace_cwd(arguments)
             result = await runner.run(WorkspaceShellRequest(
                 tenant_id=context.tenant_id, user_id=context.user_id, agent_id=context.agent_id,
                 execution_id=_workspace_execution_id(context.run_id, call_id), run_id=context.run_id,
-                command=_require_string(arguments, "command"), cwd=cwd.strip(),
+                command=_require_string(arguments, "command"), cwd=cwd,
                 timeout_sec=timeout_sec,
                 platform_context=platform, egress_broker=broker,
                 quota_exempt=context.quota_exempt,
@@ -705,17 +693,11 @@ class SkillToolSet:
         except (WorkspaceError, SkillExecutionError) as exc:
             raise ToolError(exc.code, exc.message) from exc
         except PlatformAuthError as exc:
-            failed = _failed_platform_keys(exc.platform_sessions)
+            failed = failed_platform_keys(exc.platform_sessions)
             message = "platform session unavailable"
             if failed:
                 message = f"{message}: {', '.join(failed)}"
-            raise ToolError(
-                exc.code,
-                message,
-                platform_sessions=exc.platform_sessions,
-            ) from exc
-        except SkillToolError:
-            raise
+            raise ToolError(exc.code, message, platform_sessions=exc.platform_sessions) from exc
         except (RedisError, RedisClusterException) as exc:
             raise ToolError(
                 "PLATFORM_SESSION_STORE_UNAVAILABLE", "platform session store unavailable"
@@ -1440,7 +1422,7 @@ class SkillToolSet:
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning(
                 "skill_workspace_release_failed execution_id=%s error=%s",
-                lease.execution_id,
+                lease.record.execution_id,
                 type(exc).__name__,
             )
 
@@ -1636,6 +1618,13 @@ def _draft_shell_request(
         execution_id=_workspace_execution_id(context.run_id, call_id),
         run_id=context.run_id,
     )
+
+
+def _workspace_cwd(arguments: Mapping[str, object]) -> str:
+    cwd = arguments.get("cwd", WORKSPACE_MOUNT)
+    if not isinstance(cwd, str) or not cwd.strip():
+        raise SkillToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string")
+    return cwd.strip()
 
 
 def _require_string(arguments: Mapping[str, Any], key: str) -> str:
@@ -1994,20 +1983,3 @@ def _workspace_quota_error(exc: WorkspaceQuotaExceeded, locale: str) -> ToolErro
         detail=detail,
         diagnostic={"detail": detail},
     )
-
-
-def _failed_platform_keys(report: Mapping[str, object] | None) -> tuple[str, ...]:
-    """Point the model at the platform(s) that actually failed, not the first key."""
-    if not isinstance(report, Mapping):
-        return ()
-    platforms = report.get("platforms")
-    if not isinstance(platforms, list):
-        return ()
-    keys: list[str] = []
-    for item in platforms:
-        if not isinstance(item, Mapping) or item.get("available") is not False:
-            continue
-        key = item.get("key")
-        if isinstance(key, str) and key:
-            keys.append(key)
-    return tuple(dict.fromkeys(keys))

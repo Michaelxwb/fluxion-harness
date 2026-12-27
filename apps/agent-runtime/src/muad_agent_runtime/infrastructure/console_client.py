@@ -7,14 +7,16 @@ import httpx
 from muad_agent_tools.ports import ConsoleExportResult
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none, nested_or_top_error_code
 from muad_contracts import (
     ResolveDefinitionRequest,
     ResolveDefinitionResponse,
     ResolveModelRequest,
     ResolveModelResponse,
 )
+from muad_contracts.platform_settings import PlatformSettingsError, PlatformSettingsSnapshot
 
-from ..application.ports import AdmissionMaterials, PlatformSettingsSnapshot
+from ..application.ports import AdmissionMaterials
 
 RESOLVE_DEFINITION_PATH = "/internal/runtime/resolve-definition"
 ADMISSION_MATERIALS_PATH = "/internal/runtime/admission-materials"
@@ -24,19 +26,6 @@ RUN_EXPORT_PATH = "/internal/runtime/runs/{run_id}/export"
 TASK_EXPORT_PATH = "/internal/runtime/tasks/{task_id}/export"
 RESOLVE_TIMEOUT_SEC = 5.0
 EXPORT_TIMEOUT_SEC = 60.0
-
-
-def error_code_from_payload(payload: Any) -> str:
-    if isinstance(payload, dict):
-        error = payload.get("error")
-        if isinstance(error, dict):
-            code = error.get("code")
-            if isinstance(code, str) and code:
-                return code
-        code = payload.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return str(ErrorCode.COMMON_INTERNAL_ERROR)
 
 
 class ConsoleResolveClient:
@@ -59,6 +48,16 @@ class ConsoleResolveClient:
             base_url=base_url, timeout=timeout_sec, transport=transport
         )
 
+    async def _post(
+        self, path: str, body: dict[str, object], tenant_id: str, trace_id: str
+    ) -> httpx.Response:
+        headers = {"X-Tenant-Id": tenant_id}
+        if self._service_token:
+            headers["X-Internal-Service"] = self._service_token
+        if trace_id:
+            headers["X-Trace-Id"] = trace_id
+        return await self._client.post(f"{self._base_url}{path}", json=body, headers=headers)
+
     async def resolve(
         self,
         request: ResolveDefinitionRequest,
@@ -66,31 +65,16 @@ class ConsoleResolveClient:
         tenant_id: str,
         trace_id: str = "",
     ) -> ResolveDefinitionResponse:
-        headers = {"X-Tenant-Id": tenant_id}
-        # resolve-definition 与 API-08/09 同门控（响应含模型明文 api_key）。
-        if self._service_token:
-            headers["X-Internal-Service"] = self._service_token
-        if trace_id:
-            headers["X-Trace-Id"] = trace_id
-        response = await self._client.post(
-            f"{self._base_url}{RESOLVE_DEFINITION_PATH}",
-            json=request.model_dump(mode="json"),
-            headers=headers,
+        response = await self._post(
+            RESOLVE_DEFINITION_PATH, request.model_dump(mode="json"), tenant_id, trace_id
         )
-        payload = self._decode(response)
+        payload = decode_json_or_none(response)
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(payload))
+            raise AppError(nested_or_top_error_code(payload))
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
         return ResolveDefinitionResponse.model_validate(data)
-
-    @staticmethod
-    def _decode(response: httpx.Response) -> Any:
-        try:
-            return response.json()
-        except ValueError:
-            return None
 
     async def resolve_model(
         self,
@@ -100,19 +84,12 @@ class ConsoleResolveClient:
         trace_id: str = "",
     ) -> ResolveModelResponse:
         """按既有模型定义的主键解析单个模型（摘要模型）；响应含明文 `api_key`，同门控。"""
-        headers = {"X-Tenant-Id": tenant_id}
-        if self._service_token:
-            headers["X-Internal-Service"] = self._service_token
-        if trace_id:
-            headers["X-Trace-Id"] = trace_id
-        response = await self._client.post(
-            f"{self._base_url}{RESOLVE_MODEL_PATH}",
-            json=request.model_dump(mode="json"),
-            headers=headers,
+        response = await self._post(
+            RESOLVE_MODEL_PATH, request.model_dump(mode="json"), tenant_id, trace_id
         )
-        payload = self._decode(response)
+        payload = decode_json_or_none(response)
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(payload))
+            raise AppError(nested_or_top_error_code(payload))
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
@@ -128,36 +105,30 @@ class ConsoleResolveClient:
         channel: str | None = None,
         trace_id: str = "",
     ) -> AdmissionMaterials:
-        """受理边界一次取齐定义、设置快照与当前认证值（API-06/API-09 合并）。
-
-        响应含模型明文 `api_key`，与单点解析端点同门控；凭据只进内存。
-        """
-        headers = {"X-Tenant-Id": tenant_id}
-        if self._service_token:
-            headers["X-Internal-Service"] = self._service_token
-        if trace_id:
-            headers["X-Trace-Id"] = trace_id
-        body: dict[str, Any] = {
+        """受理时一次取齐定义、设置与凭据。凭据仅限内存使用。"""
+        body: dict[str, object] = {
             "agent_id": str(agent_id),
             "actor_user_id": str(actor_user_id),
             "execution_id": str(execution_id),
         }
         if channel is not None:
             body["channel"] = channel
-        response = await self._client.post(
-            f"{self._base_url}{ADMISSION_MATERIALS_PATH}", json=body, headers=headers
+        response = await self._post(
+            ADMISSION_MATERIALS_PATH, body, tenant_id, trace_id
         )
-        payload = self._decode(response)
+        payload = decode_json_or_none(response)
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(payload))
+            raise AppError(nested_or_top_error_code(payload))
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
         definition = ResolveDefinitionResponse.model_validate(data.get("definition") or {})
-        snapshot = PlatformSettingsSnapshot(
-            revision=int(data.get("settings_revision") or 0),
-            settings=data.get("settings") or {},
-        )
+        try:
+            snapshot = PlatformSettingsSnapshot.from_fields(
+                revision=data.get("settings_revision"), settings=data.get("settings")
+            )
+        except PlatformSettingsError as exc:
+            raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR)) from exc
         credentials = data.get("credentials") or {}
         api_key = (credentials.get("model") or {}).get("api_key")
         if not api_key:
@@ -216,9 +187,9 @@ class ConsoleCredentialsClient:
         response = await self._client.post(
             f"{self._base_url}{RESOLVE_CREDENTIALS_PATH}", json=payload, headers=headers
         )
-        payload_body = ConsoleResolveClient._decode(response)
+        payload_body = decode_json_or_none(response)
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(payload_body))
+            raise AppError(nested_or_top_error_code(payload_body))
         data = payload_body.get("data") if isinstance(payload_body, dict) else None
         if not isinstance(data, dict):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
@@ -310,7 +281,11 @@ class ConsoleExecutionExportClient:
             ),
         )
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(ConsoleResolveClient._decode(response)))
+            raise AppError(nested_or_top_error_code(decode_json_or_none(response)))
+        return self._export_result(response)
+
+    @staticmethod
+    def _export_result(response: httpx.Response) -> ConsoleExportResult:
         required = (
             "X-Export-Filename",
             "X-Export-Truncated",

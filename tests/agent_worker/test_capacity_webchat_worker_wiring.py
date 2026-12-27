@@ -478,6 +478,35 @@ def _read_pid(path: Path) -> int | None:
 # --------------------------------------------------------------------------------------
 
 
+def _assert_pool_budgets(pools: WorkerHttpPools, settings: SharedSettings) -> None:
+    # 有效池大小 = 启动设置值（装配根不复制默认值）
+    assert _effective_pool_limits(pools.control) == (6, 3)
+    assert _effective_pool_limits(pools.egress) == (9, 4)
+    assert _effective_pool_limits(pools.control) == _limits_tuple(pool_limits(settings, "control"))
+    assert _effective_pool_limits(pools.egress) == _limits_tuple(pool_limits(settings, "egress"))
+
+    # 期限：连接/池超时全进程统一，读超时按调用类别
+    for client, read in ((pools.control, 7.0), (pools.egress, 11.0)):
+        assert (client.timeout.read, client.timeout.connect, client.timeout.pool) == (read, 4.0, 3.0)
+
+
+def _assert_result_policy(settings: SharedSettings) -> None:
+    from muad_agent_worker import main
+
+    # 期限：结果发件策略取启动设置，且租约必须覆盖单次请求
+    policy = main.app.state.result_dispatcher._policy
+    assert (policy.timeout_sec, policy.lease_sec) == (
+        settings.async_tool_dispatch_timeout_sec,
+        settings.async_tool_dispatch_lease_sec,
+    )
+    assert policy.timeout_sec < policy.lease_sec
+    assert policy.batch_size == min(
+        settings.async_tool_dispatch_batch_size,
+        settings.worker_execution_concurrency,
+        settings.egress_http_max_connections,
+    )
+
+
 async def test_b295_assembly_root_injects_per_pool_budgets_concurrency_and_loops(
     isolated_worker: IsolatedWorker, settings_probe: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -502,15 +531,8 @@ async def test_b295_assembly_root_injects_per_pool_budgets_concurrency_and_loops
         assert isinstance(pools, WorkerHttpPools)
         assert pools.control is not pools.egress, "控制与业务各自建池，不共享连接"
 
-        # 有效池大小 = 启动设置值（装配根不复制默认值）
-        assert _effective_pool_limits(pools.control) == (6, 3)
-        assert _effective_pool_limits(pools.egress) == (9, 4)
-        assert _effective_pool_limits(pools.control) == _limits_tuple(pool_limits(settings, "control"))
-        assert _effective_pool_limits(pools.egress) == _limits_tuple(pool_limits(settings, "egress"))
-
-        # 期限：连接/池超时全进程统一，读超时按调用类别
-        for client, read in ((pools.control, 7.0), (pools.egress, 11.0)):
-            assert (client.timeout.read, client.timeout.connect, client.timeout.pool) == (read, 4.0, 3.0)
+        _assert_pool_budgets(pools, settings)
+        assert main.app.state.platform_settings_client._caller == "worker"
 
         # 调用方消费装配根注入的**同一实例**（不是各自再造一个池）
         assert main.app.state.platform_settings_client._client is pools.control
@@ -522,18 +544,7 @@ async def test_b295_assembly_root_injects_per_pool_budgets_concurrency_and_loops
         # 并发：任务槽上限取 WORKER_EXECUTION_CONCURRENCY
         assert main.app.state.worker_loop.slot_limit == 3
 
-        # 期限：结果发件策略取启动设置，且租约必须覆盖单次请求
-        policy = main.app.state.result_dispatcher._policy
-        assert (policy.timeout_sec, policy.lease_sec) == (
-            settings.async_tool_dispatch_timeout_sec,
-            settings.async_tool_dispatch_lease_sec,
-        )
-        assert policy.timeout_sec < policy.lease_sec
-        assert policy.batch_size == min(
-            settings.async_tool_dispatch_batch_size,
-            settings.worker_execution_concurrency,
-            settings.egress_http_max_connections,
-        )
+        _assert_result_policy(settings)
 
         # 独立循环：领取/维护/调度/投递/结果各自成任务（互不排队尾）
         names = {task.get_name() for task in asyncio.all_tasks() - before}

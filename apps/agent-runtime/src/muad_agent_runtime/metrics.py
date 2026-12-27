@@ -37,6 +37,7 @@ from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
 from muad_agent_core.model.model_images import ModelImageOutcome
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 from muad_api.metrics import record_duration
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 
 AGENT_RUNS_METRIC: Final = "agent_runs_total"
 MODEL_INVOCATIONS_METRIC: Final = "model_invocations_total"
@@ -103,8 +104,6 @@ CONTEXT_SUMMARY_METRIC: Final = "context_summary_total"
 CONTEXT_SUMMARY_TOKENS_METRIC: Final = "context_summary_tokens_total"
 #: 失败文案遇到未登记的码族：通用描述仍会输出，但这条降级必须可见。
 FINALIZATION_FAILURE_HINT_MISSING_METRIC: Final = "finalization_failure_hint_missing_total"
-# 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
-PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
 #: 审核降级可见性指标名由共享包定义（同一份语义供 runtime/worker 使用）。
 
 # --- 模型调用与容量（TASK-022/023；TASK-098 归口） ---------------------------------------

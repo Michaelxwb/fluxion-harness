@@ -1,0 +1,31 @@
+{
+  "downloadResets": {
+    "switch": 2,
+    "clear": 2,
+    "page": 2,
+    "hide": 2,
+    "dispose": 2,
+    "identity": 1,
+    "denied": 2,
+    "child": 2,
+    "childDenied": 2,
+    "childOffline": 1
+  },
+  "refreshDetail": {
+    "resets": 0,
+    "params": [
+      {
+        "children_page": 1
+      },
+      {
+        "children_page": 1,
+        "children_page_size": 5
+      }
+    ]
+  },
+  "childReloadErrors": {
+    "child": null,
+    "childDenied": "FORBIDDEN",
+    "childOffline": "OFFLINE"
+  }
+}

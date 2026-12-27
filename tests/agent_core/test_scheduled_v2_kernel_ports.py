@@ -42,7 +42,14 @@ from muad_agent_core.model import (
     ModelRole,
     ModelToolCall,
 )
-from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolRegistry, ToolResult
+from muad_agent_core.tools import (
+    ToolCall,
+    ToolCompleted,
+    ToolDefinition,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+)
 from muad_agent_core.tools.round_results import ToolResultRoundPort
 from muad_contracts import OperationStatus, OperationWatermark
 
@@ -455,9 +462,16 @@ class _BrokenCompactor(ContextCompactor):
         raise RuntimeError("summary backend down")
 
 
+@dataclass
 class _BrokenRoundResults(ToolResultRoundPort):
+    failure: str
+
     async def finish_round(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
-        raise RuntimeError("artifact store down")
+        if self.failure == "short":
+            return results[:1]
+        if self.failure == "reversed":
+            return results[::-1]
+        raise RuntimeError("untrusted upstream message")
 
 
 async def test_failed_compaction_degrades_to_the_original_history(caplog: pytest.LogCaptureFixture) -> None:
@@ -477,26 +491,34 @@ async def test_failed_compaction_degrades_to_the_original_history(caplog: pytest
     assert any(record.message == "context_compaction_failed" for record in caplog.records)
 
 
-async def test_failed_round_results_keep_inline_results(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("failure", ["exception", "short", "reversed"])
+async def test_failed_round_results_keep_inline_results(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
     executes: list[str] = []
-    provider = ScriptedModelProvider([_tool_call(("call-1", "echo")), _text("done")])
-    completed: list[tuple[str, str | None]] = []
+    provider = ScriptedModelProvider([_tool_call(("a", "echo"), ("b", "echo")), _text("done")])
+    completed: list[tuple[str, str, str]] = []
 
-    async def on_tool_completed(event) -> None:
-        completed.append((event.content, event.status))
+    async def on_tool_completed(event: ToolCompleted) -> None:
+        completed.append((event.tool_call_id, event.content, event.status))
 
     runner = AgentRunner(
         provider=provider,
         registry=_registry(executes),
-        tool_round_results=_BrokenRoundResults(),
+        tool_round_results=_BrokenRoundResults(failure),
     )
     with caplog.at_level(logging.WARNING, logger="muad_agent_core.agent.runner"):
         result = await runner.run(
             AgentRunRequest(model_id="m", instructions="i"), on_tool_completed=on_tool_completed
         )
     assert result.status is AgentRunStatus.COMPLETED
-    assert completed == [('{"echo": "call-1"}', "OK")]
-    assert any(record.message == "tool_round_results_failed" for record in caplog.records)
+    assert executes == ["a", "b"]
+    assert completed == [("a", '{"echo": "a"}', "OK"), ("b", '{"echo": "b"}', "OK")]
+    warning, = [r for r in caplog.records if r.message == "tool_round_results_failed"]
+    assert warning.results == 2
+    assert warning.error_type == ("ROUND_WRITE_FAILED" if failure == "exception" else "INVALID_ROUND_RESULTS")
+    assert "untrusted upstream message" not in repr(vars(warning))
+    assert warning.exc_info is None
 
 
 def test_checkpoint_state_is_json_native_with_pending_operations() -> None:

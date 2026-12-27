@@ -1,0 +1,145 @@
+{
+  "reference": "31792f3901d1d7c0a07a78a1f647ce713c522145",
+  "old_cases_before": {
+    "cases": 464,
+    "outcomes": {
+      "passed": 464
+    },
+    "seconds": {
+      "setup": {
+        "seconds": 39.623695,
+        "median_s": 0.04529252,
+        "max_s": 5.36248496
+      },
+      "call": {
+        "seconds": 1.488753,
+        "median_s": 9.57e-05,
+        "max_s": 0.29242771
+      },
+      "teardown": {
+        "seconds": 21.620091,
+        "median_s": 0.042813,
+        "max_s": 0.79207779
+      }
+    },
+    "subprocess_and_links": {
+      "link": 25,
+      "esbuild": 70,
+      "node": 43
+    }
+  },
+  "old_cases_after": {
+    "cases": 464,
+    "outcomes": {
+      "passed": 464
+    },
+    "seconds": {
+      "setup": {
+        "seconds": 36.357874,
+        "median_s": 0.04452104,
+        "max_s": 3.22315654
+      },
+      "call": {
+        "seconds": 1.294573,
+        "median_s": 8.4e-05,
+        "max_s": 0.29403633
+      },
+      "teardown": {
+        "seconds": 19.885609,
+        "median_s": 0.04156177,
+        "max_s": 0.34231796
+      }
+    },
+    "subprocess_and_links": {
+      "link": 25,
+      "esbuild": 70,
+      "node": 43
+    }
+  },
+  "added_cases": {
+    "cases": 6,
+    "outcomes": {
+      "passed": 6
+    },
+    "seconds": {
+      "setup": {
+        "seconds": 0.133972,
+        "median_s": 0.02212726,
+        "max_s": 0.04508579
+      },
+      "call": {
+        "seconds": 0.003319,
+        "median_s": 0.00051971,
+        "max_s": 0.00108229
+      },
+      "teardown": {
+        "seconds": 0.151816,
+        "median_s": 0.03412495,
+        "max_s": 0.04165867
+      }
+    },
+    "subprocess_and_links": {
+      "link": 1
+    }
+  },
+  "missing": [],
+  "same_prior_order": true,
+  "events_comparison": "SHA256 of argv and cwd, replacing test temp root and checkout root. Count and target checks for dependencies links.",
+  "command_or_link_diff": [],
+  "AST_unchanged": {
+    "tests": true,
+    "assertions": true,
+    "literals": true,
+    "skip_owners": true,
+    "reasons_by_module": true,
+    "negative_exception_types": true
+  },
+  "counts": {
+    "prior_files": 36,
+    "business_assertions_excluding_process_exit_checks": 3797,
+    "long_fixture_literals": 106,
+    "skip_sites": 61,
+    "old_groups": {
+      "normal": 34,
+      "with_stub": 3,
+      "aliases": 7,
+      "tsx": 4,
+      "short": 2
+    },
+    "old_calls": {
+      "normal": 59,
+      "with_stub": 6,
+      "aliases": 13,
+      "tsx": 10,
+      "short": 2
+    }
+  },
+  "changed_functions": {
+    "max_length": 47,
+    "over_limit": []
+  },
+  "manual_and_scope": "S-01 not performed. Default object-output Node harnesses only. Timing is a single sample per leg, not a production performance measurement.",
+  "test_code_lines": {
+    "before": 33754,
+    "same_modules_after": 32417,
+    "toolchain": 114,
+    "additional_tests": 71,
+    "after": 32602,
+    "net_removed": 1152
+  },
+  "gate": {
+    "passed": 470,
+    "skipped": 0,
+    "failed": 0,
+    "errors": 0
+  },
+  "shared_calls": {
+    "original_check_sites": 61,
+    "default_browser_bundles": 16,
+    "default_node_json_objects": 29,
+    "other_node_calls_kept": 14,
+    "node_bundle_calls": 20,
+    "compile_tsx_calls": 15
+  },
+  "worker_commit": "88c566890fd87aa68268bdd00682366716f45079"
+}

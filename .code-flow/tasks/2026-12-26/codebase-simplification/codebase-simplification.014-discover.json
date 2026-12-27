@@ -1,0 +1,871 @@
+{
+  "base": "0134eb3a897a2eb98ea8e940093e6a721776ddfa",
+  "original": "5d53283037c618c6595635f87389726e9c045183b416e404e493e7294e44b1fa",
+  "pg": "15.18 (Debian 15.18-1.pgdg13+1)",
+  "method": [
+    "Local exploratory PG plans only, synthetic single tenant with 20,000 distinct ids, VANALYZE after seed. Bind parameters for every variable. Server execution blocks, no client or planning blocks.",
+    "A original independent statement timestamp and sequential probes until first error. I independent clock + IN set. H clock plus first ordered probe + remaining set if admissible. R uses a recursive index probe until first error.",
+    "Cases in order. Error cases have 20 input ids, fault label is one-based. A rows include clock. H missing first row has no time result. Plans exclude file and admission. No sensitive inputs retained."
+  ],
+  "cases": {
+    "1": {
+      "outcome": "ok",
+      "A": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan"
+        ]
+      },
+      "H": {
+        "statements": 1,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 1,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "2": {
+      "outcome": "ok",
+      "A": {
+        "statements": 3,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "5": {
+      "outcome": "ok",
+      "A": {
+        "statements": 6,
+        "logical_blocks": 15,
+        "reads": 0,
+        "rows": 6,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 15,
+        "reads": 0,
+        "rows": 6,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 15,
+        "reads": 0,
+        "rows": 5,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 15,
+        "reads": 0,
+        "rows": 6,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "20": {
+      "outcome": "ok",
+      "A": {
+        "statements": 21,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "missing_1": {
+      "outcome": "COMMON_NOT_FOUND",
+      "A": {
+        "statements": 2,
+        "logical_blocks": 2,
+        "reads": 0,
+        "rows": 1,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 1,
+        "logical_blocks": 2,
+        "reads": 0,
+        "rows": 0,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 2,
+        "reads": 0,
+        "rows": 1,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "missing_2": {
+      "outcome": "COMMON_NOT_FOUND",
+      "A": {
+        "statements": 3,
+        "logical_blocks": 5,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 19,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 5,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "missing_10": {
+      "outcome": "COMMON_NOT_FOUND",
+      "A": {
+        "statements": 11,
+        "logical_blocks": 29,
+        "reads": 0,
+        "rows": 10,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 19,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 29,
+        "reads": 0,
+        "rows": 10,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "missing_20": {
+      "outcome": "COMMON_NOT_FOUND",
+      "A": {
+        "statements": 21,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 19,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 59,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "forbidden_1": {
+      "outcome": "FORBIDDEN",
+      "A": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 1,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 1,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "forbidden_2": {
+      "outcome": "FORBIDDEN",
+      "A": {
+        "statements": 3,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "forbidden_10": {
+      "outcome": "FORBIDDEN",
+      "A": {
+        "statements": 11,
+        "logical_blocks": 30,
+        "reads": 0,
+        "rows": 11,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 30,
+        "reads": 0,
+        "rows": 11,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "forbidden_20": {
+      "outcome": "FORBIDDEN",
+      "A": {
+        "statements": 21,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "expired_1": {
+      "outcome": "UPLOAD_EXPIRED",
+      "A": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 1,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 1,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 3,
+        "reads": 0,
+        "rows": 2,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "expired_2": {
+      "outcome": "UPLOAD_EXPIRED",
+      "A": {
+        "statements": 3,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 6,
+        "reads": 0,
+        "rows": 3,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "expired_10": {
+      "outcome": "UPLOAD_EXPIRED",
+      "A": {
+        "statements": 11,
+        "logical_blocks": 30,
+        "reads": 0,
+        "rows": 11,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 30,
+        "reads": 0,
+        "rows": 11,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    },
+    "expired_20": {
+      "outcome": "UPLOAD_EXPIRED",
+      "A": {
+        "statements": 21,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan",
+          "Index Scan"
+        ]
+      },
+      "I": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "H": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 20,
+        "wal_bytes": 0,
+        "plan": [
+          "Index Scan",
+          "Bitmap Heap Scan"
+        ]
+      },
+      "R": {
+        "statements": 2,
+        "logical_blocks": 60,
+        "reads": 0,
+        "rows": 21,
+        "wal_bytes": 0,
+        "plan": [
+          "Result",
+          "CTE Scan"
+        ]
+      }
+    }
+  }
+}

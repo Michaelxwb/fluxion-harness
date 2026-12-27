@@ -4,53 +4,20 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
+from tests.frontend.toolchain import FRONTEND, NODE, bundle, toolchain_problem
+
 TIPS_TS = FRONTEND / "src/components/common/Tips.ts"
 APP_CSS = FRONTEND / "src/styles/app.css"
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
-
-
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
-def _bundle(tmp_path: Path, entry: Path, outfile: str, *, aliases: tuple[str, ...] = ()) -> Path:
-    node_modules = tmp_path / "node_modules"
-    if not node_modules.exists():
-        node_modules.symlink_to(FRONTEND / "node_modules", target_is_directory=True)
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    command.extend(aliases)
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-    return tmp_path / outfile
 
 
 @pytest.fixture(scope="module")
 def tips(tmp_path_factory: pytest.TempPathFactory) -> list[dict[str, Any]]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("common-tips")
     (tmp_path / "semi-stub.mjs").write_text(
@@ -68,7 +35,7 @@ export const Toast = {
     )
     entry = tmp_path / "tips.entry.ts"
     entry.write_text(f"export * from '{TIPS_TS}';", encoding="utf-8")
-    _bundle(
+    bundle(
         tmp_path,
         entry,
         "tips.mjs",

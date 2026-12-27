@@ -103,6 +103,7 @@ from .egress_execution import execute_task_skill_with_egress
 from .executor import (
     TaskExecutionError,
     apply_worker_result_contract,
+    platform_summary,
     skill_result_facts,
     task_env,
     task_platform_context,
@@ -185,34 +186,11 @@ class AgenticSkillTools:
         lease: WorkspaceLease | None = None
         try:
             workspace, lease = await self._workspace()
-            ready_dir = await self._ready(skill)
-            request = SkillExecutionRequest(
-                ready_dir=ready_dir,
-                input=dict(input),
-                argv=tuple(argv),
-                timeout_sec=self._timeout(),
-                source=source,
-                workspace_dir=workspace,
-                execution_id=str(self._task.id),
-                task_attempt=self._task.attempt,
-                env=task_env(self._task),
-                risk_level=skill.risk_level,
-                platform_context=self._platform_context(skill),
-            )
-            async with AsyncExitStack() as stack:
-                request = await apply_worker_result_contract(
-                    request, self._task, skill.model_dump(mode="json"), self._settings, stack,
-                    require_pinned=False,
-                )
-                result = await execute_task_skill_with_egress(
-                    self._executor, request, task=self._task, skill_key=self._skill_key(skill),
-                    settings=self._settings, sessions=self._sessions,
-                    operation_key=egress_operation_key("TOOL_CALL", call_id), egress=self._egress,
-                )
+            result = await self._run_skill(skill, input, argv, call_id, source, workspace)
         except SkillExecutionError as exc:
             message = exc.message
             if exc.platform_sessions:
-                message = f"{message}; {_platform_summary(exc.platform_sessions)}"
+                message = f"{message}; {platform_summary(exc.platform_sessions)}"
             raise TaskExecutionError(
                 exc.code if exc.code == "SKILL_RESULT_INVALID" else "SKILL_EXECUTION_FAILED",
                 message,
@@ -242,6 +220,35 @@ class AgenticSkillTools:
             registration_failures=registration_failures,
             call_id=call_id,
         )
+
+    async def _run_skill(
+        self, skill: SnapshotSkill, input: Mapping[str, Any], argv: Sequence[str],
+        call_id: str, source: str, workspace: Path | None,
+    ) -> SkillExecutionResult:
+        ready_dir = await self._ready(skill)
+        request = SkillExecutionRequest(
+            ready_dir=ready_dir,
+            input=dict(input),
+            argv=tuple(argv),
+            timeout_sec=self._timeout(),
+            source=source,
+            workspace_dir=workspace,
+            execution_id=str(self._task.id),
+            task_attempt=self._task.attempt,
+            env=task_env(self._task),
+            risk_level=skill.risk_level,
+            platform_context=self._platform_context(skill),
+        )
+        async with AsyncExitStack() as stack:
+            request = await apply_worker_result_contract(
+                request, self._task, skill.model_dump(mode="json"), self._settings, stack,
+                require_pinned=False,
+            )
+            return await execute_task_skill_with_egress(
+                self._executor, request, task=self._task, skill_key=self._skill_key(skill),
+                settings=self._settings, sessions=self._sessions,
+                operation_key=egress_operation_key("TOOL_CALL", call_id), egress=self._egress,
+            )
 
     async def _submit(
         self, tool_name: str, input: Mapping[str, object], argv: Sequence[str],
@@ -601,34 +608,6 @@ class AgenticSkillTools:
 
     def _platform_context(self, skill: SnapshotSkill) -> SkillPlatformContext:
         return task_platform_context(self._task, skill.frontmatter, settings=self._settings)
-
-
-def _platform_summary(report: dict[str, object]) -> str:
-    platforms = report.get("platforms")
-    parts: list[str] = []
-    for item in platforms if isinstance(platforms, list) else []:
-        if not isinstance(item, dict):
-            continue
-        key = str(item.get("key") or "")
-        available = item.get("available")
-        if available is True:
-            parts.append(f"{key}=ok")
-            continue
-        if available is False:
-            error = item.get("error")
-            err = error if isinstance(error, dict) else {}
-            detail = err.get("detail")
-            det = detail if isinstance(detail, dict) else {}
-            status = det.get("http_status")
-            message = det.get("message")
-            suffix = f"(http={status})" if status is not None else ""
-            if isinstance(message, str) and message:
-                suffix += f" {message[:80]}"
-            parts.append(f"{key}={err.get('code') or 'ERROR'}{suffix}")
-            continue
-        reason = item.get("reason")
-        parts.append(f"{key}=not_checked" + (f"({reason})" if reason else ""))
-    return ("platform_sessions: " + "; ".join(parts))[:300]
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:

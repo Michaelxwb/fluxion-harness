@@ -274,3 +274,26 @@ async def test_update_row_lock_serializes_concurrent_config_changes() -> None:
         assert await second_task == 3
     finally:
         await _cleanup_tenant(tenant)
+
+
+async def test_drain_cache_uses_original_text_and_releases_only_its_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_console_platform.infrastructure import model_control_drain_reader as drain
+
+    first, second = AsyncMock(), AsyncMock()
+    build = Mock(side_effect=[first, second])
+    monkeypatch.setattr(drain, "create_redis_client", build)
+    monkeypatch.setattr(drain, "_DEFAULT_READERS", {})
+    monkeypatch.setenv("REDIS_CLUSTER_SEEDS", " node:1, node:1,")
+    reader = drain.get_default_drain_reader()
+    assert reader is drain.get_default_drain_reader()
+    monkeypatch.setenv("REDIS_CLUSTER_SEEDS", "node:1,node:1")
+    assert reader is not drain.get_default_drain_reader()
+    assert [c.kwargs["seeds"] for c in build.call_args_list] == [["node:1", "node:1"]] * 2
+    await drain.close_drain_readers()
+    assert not drain._DEFAULT_READERS
+    first.aclose.assert_awaited_once_with()
+    second.aclose.assert_awaited_once_with()

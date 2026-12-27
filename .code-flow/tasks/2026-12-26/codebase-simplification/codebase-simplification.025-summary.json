@@ -1,0 +1,1626 @@
+{
+  "scope": "Deterministic synthetic interactions in ReactDOM development mode. Real domain pages, effects, services, shared axios interceptors and Tips. Synthetic control leaves, DOM, account, responses, timers and translation lookup. Durations exclude real debounce wait, network and database. Local diagnostics only.",
+  "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+  "node": "v24.17.0",
+  "react": "18.3.1",
+  "request_shape": [
+    "method",
+    "route_label",
+    "page",
+    "page_size",
+    "synthetic_keyword",
+    "tip_policy"
+  ],
+  "step_shape": [
+    "request_count",
+    "tip_count",
+    "redirect_count",
+    "tab",
+    "page",
+    "page_size",
+    "total",
+    "loading",
+    "row_count",
+    "synthetic_first",
+    "options",
+    "synthetic_selection",
+    "error",
+    "review",
+    "pending_timers"
+  ],
+  "timing_shape": [
+    "wall_us",
+    "process_cpu_us"
+  ],
+  "per_process_warmup": 4,
+  "samples_per_window": 6,
+  "order": "ABBABAABABBABAABABBABAAB",
+  "harness_sha256": "233090382409a901230fab92f6565fd3e8633b6d348a6ae71402f234d9a46992",
+  "source_files": {
+    "A": {
+      "skill-management/SelectedUserTable.tsx": "471b3c3258ac6b0c9195c8cedb425a02b1702a9148a356f3447ce4e474030c67",
+      "mcp-management/SelectedUserTable.tsx": "91969fdcd5edbe195b23c6a0d8573976d9133b6d7211e20d5e09dafe25a36f4d"
+    },
+    "B": {
+      "skill-management/SelectedUserTable.tsx": "fca9fd32c12ef754fb72bb804b11aaae36dc98d0f66ad8d39e6b0a26af5fe94c",
+      "mcp-management/SelectedUserTable.tsx": "812836ca9cedca48367e34c41732feb9c55494b2e7ac9006303114f5d181b79f",
+      "useSelectedUsers.ts": "3bb8b024b60517bfb35d7ce1600c0fa48e8d2fad50134af362dbbfb8f43a9914"
+    }
+  },
+  "comparisons": {
+    "skill": {
+      "exact_request_steps_render_and_commit_counts": true,
+      "stages": 16,
+      "requests": 195,
+      "steps": 203,
+      "A": {
+        "first": {
+          "rounds": 72,
+          "requests": 5,
+          "commits": {
+            "main": 4,
+            "empty": 1,
+            "sheet": 4,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "renders": {
+            "main": 4,
+            "sheet": 4,
+            "empty": 1,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 458.4,
+          "p50_us": 394,
+          "p95_us": 673,
+          "p99_us": 1751
+        },
+        "rerender_twice": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 102.3,
+          "p50_us": 137,
+          "p95_us": 203,
+          "p99_us": 450
+        },
+        "page_2": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "renders": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 57.2,
+          "p50_us": 60,
+          "p95_us": 120,
+          "p99_us": 217
+        },
+        "debounced_search": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "renders": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 115.7,
+          "p50_us": 180,
+          "p95_us": 293,
+          "p99_us": 471
+        },
+        "add": {
+          "rounds": 72,
+          "requests": 5,
+          "commits": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 1
+          },
+          "renders": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 175.4,
+          "p50_us": 178,
+          "p95_us": 306,
+          "p99_us": 498
+        },
+        "remove": {
+          "rounds": 72,
+          "requests": 5,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1,
+            "sheet": 1
+          },
+          "renders": {
+            "sheet": 1,
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 132.0,
+          "p50_us": 131,
+          "p95_us": 223,
+          "p99_us": 327
+        },
+        "close": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 1
+          },
+          "renders": {
+            "main": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 49.4,
+          "p50_us": 49,
+          "p95_us": 84,
+          "p99_us": 130
+        },
+        "permissions": {
+          "rounds": 72,
+          "requests": 22,
+          "commits": {
+            "main": 8,
+            "empty": 8,
+            "sheet": 27,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 27,
+            "empty": 8,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2482.8,
+          "p50_us": 1946,
+          "p95_us": 2999,
+          "p99_us": 5167
+        },
+        "ownership": {
+          "rounds": 72,
+          "requests": 23,
+          "commits": {
+            "main": 8,
+            "empty": 7,
+            "sheet": 18,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 18,
+            "empty": 7,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2146.6,
+          "p50_us": 1986,
+          "p95_us": 3251,
+          "p99_us": 4814
+        },
+        "late_page_and_search": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "main": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 445.7,
+          "p50_us": 539,
+          "p95_us": 996,
+          "p99_us": 1463
+        },
+        "rejection_and_unknown": {
+          "rounds": 72,
+          "requests": 36,
+          "commits": {
+            "main": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11
+          },
+          "tips": 30,
+          "redirects": 4,
+          "cpu_us": 2644.6,
+          "p50_us": 3339,
+          "p95_us": 4797,
+          "p99_us": 7957
+        },
+        "switch_during_write_and_empty_last_page": {
+          "rounds": 72,
+          "requests": 37,
+          "commits": {
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "sheet": 16,
+            "main": 3,
+            "empty": 3
+          },
+          "renders": {
+            "sheet": 16,
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "main": 3,
+            "empty": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2161.5,
+          "p50_us": 2050,
+          "p95_us": 3158,
+          "p99_us": 4675
+        },
+        "interrupted": {
+          "rounds": 72,
+          "requests": 16,
+          "commits": {
+            "main": 6,
+            "empty": 4,
+            "sheet": 15,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "renders": {
+            "main": 6,
+            "sheet": 15,
+            "empty": 4,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "tips": 1,
+          "redirects": 0,
+          "cpu_us": 1677.3,
+          "p50_us": 1264,
+          "p95_us": 1971,
+          "p99_us": 2874
+        },
+        "partial_read_failures": {
+          "rounds": 72,
+          "requests": 20,
+          "commits": {
+            "main": 3,
+            "empty": 1,
+            "sheet": 8,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "renders": {
+            "main": 3,
+            "sheet": 8,
+            "empty": 1,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1115.8,
+          "p50_us": 863,
+          "p95_us": 1526,
+          "p99_us": 2272
+        },
+        "concurrent_review_and_artifact_failure": {
+          "rounds": 72,
+          "requests": 20,
+          "commits": {
+            "main": 2,
+            "empty": 2,
+            "sheet": 10,
+            "review": 1,
+            "select": 12,
+            "add": 12,
+            "grants": 12,
+            "pager": 12,
+            "error": 1
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 10,
+            "empty": 2,
+            "review": 1,
+            "select": 12,
+            "add": 12,
+            "grants": 12,
+            "pager": 12,
+            "error": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1145.2,
+          "p50_us": 1068,
+          "p95_us": 1715,
+          "p99_us": 2308
+        },
+        "unmount": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {},
+          "renders": {},
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 21.4,
+          "p50_us": 42,
+          "p95_us": 57,
+          "p99_us": 71
+        }
+      },
+      "B": {
+        "first": {
+          "rounds": 72,
+          "requests": 5,
+          "commits": {
+            "main": 4,
+            "empty": 1,
+            "sheet": 4,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "renders": {
+            "main": 4,
+            "sheet": 4,
+            "empty": 1,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 450.5,
+          "p50_us": 395,
+          "p95_us": 529,
+          "p99_us": 624
+        },
+        "rerender_twice": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 96.9,
+          "p50_us": 138,
+          "p95_us": 176,
+          "p99_us": 183
+        },
+        "page_2": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "renders": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 48.2,
+          "p50_us": 60,
+          "p95_us": 76,
+          "p99_us": 83
+        },
+        "debounced_search": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "renders": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 113.5,
+          "p50_us": 179,
+          "p95_us": 226,
+          "p99_us": 375
+        },
+        "add": {
+          "rounds": 72,
+          "requests": 5,
+          "commits": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 1
+          },
+          "renders": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 171.0,
+          "p50_us": 177,
+          "p95_us": 275,
+          "p99_us": 354
+        },
+        "remove": {
+          "rounds": 72,
+          "requests": 5,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1,
+            "sheet": 1
+          },
+          "renders": {
+            "sheet": 1,
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 175.5,
+          "p50_us": 131,
+          "p95_us": 176,
+          "p99_us": 195
+        },
+        "close": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 1
+          },
+          "renders": {
+            "main": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 46.5,
+          "p50_us": 48,
+          "p95_us": 77,
+          "p99_us": 176
+        },
+        "permissions": {
+          "rounds": 72,
+          "requests": 22,
+          "commits": {
+            "main": 8,
+            "empty": 8,
+            "sheet": 27,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 27,
+            "empty": 8,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2380.0,
+          "p50_us": 1962,
+          "p95_us": 2451,
+          "p99_us": 3066
+        },
+        "ownership": {
+          "rounds": 72,
+          "requests": 23,
+          "commits": {
+            "main": 8,
+            "empty": 7,
+            "sheet": 18,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 18,
+            "empty": 7,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2103.8,
+          "p50_us": 2035,
+          "p95_us": 2652,
+          "p99_us": 3515
+        },
+        "late_page_and_search": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "main": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 482.8,
+          "p50_us": 545,
+          "p95_us": 786,
+          "p99_us": 1158
+        },
+        "rejection_and_unknown": {
+          "rounds": 72,
+          "requests": 36,
+          "commits": {
+            "main": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11
+          },
+          "tips": 30,
+          "redirects": 4,
+          "cpu_us": 2526.5,
+          "p50_us": 3368,
+          "p95_us": 4336,
+          "p99_us": 5234
+        },
+        "switch_during_write_and_empty_last_page": {
+          "rounds": 72,
+          "requests": 37,
+          "commits": {
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "sheet": 16,
+            "main": 3,
+            "empty": 3
+          },
+          "renders": {
+            "sheet": 16,
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "main": 3,
+            "empty": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2143.5,
+          "p50_us": 2061,
+          "p95_us": 2664,
+          "p99_us": 3500
+        },
+        "interrupted": {
+          "rounds": 72,
+          "requests": 16,
+          "commits": {
+            "main": 6,
+            "empty": 4,
+            "sheet": 15,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "renders": {
+            "main": 6,
+            "sheet": 15,
+            "empty": 4,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "tips": 1,
+          "redirects": 0,
+          "cpu_us": 1666.4,
+          "p50_us": 1300,
+          "p95_us": 1783,
+          "p99_us": 2261
+        },
+        "partial_read_failures": {
+          "rounds": 72,
+          "requests": 20,
+          "commits": {
+            "main": 3,
+            "empty": 1,
+            "sheet": 8,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "renders": {
+            "main": 3,
+            "sheet": 8,
+            "empty": 1,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1131.3,
+          "p50_us": 897,
+          "p95_us": 1200,
+          "p99_us": 1459
+        },
+        "concurrent_review_and_artifact_failure": {
+          "rounds": 72,
+          "requests": 20,
+          "commits": {
+            "main": 2,
+            "empty": 2,
+            "sheet": 10,
+            "review": 1,
+            "select": 12,
+            "add": 12,
+            "grants": 12,
+            "pager": 12,
+            "error": 1
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 10,
+            "empty": 2,
+            "review": 1,
+            "select": 12,
+            "add": 12,
+            "grants": 12,
+            "pager": 12,
+            "error": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1105.2,
+          "p50_us": 1076,
+          "p95_us": 1439,
+          "p99_us": 1582
+        },
+        "unmount": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {},
+          "renders": {},
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 21.8,
+          "p50_us": 42,
+          "p95_us": 58,
+          "p99_us": 76
+        }
+      },
+      "rollback": "reran baseline bundle, trace matched after candidate"
+    },
+    "mcp": {
+      "exact_request_steps_render_and_commit_counts": true,
+      "stages": 15,
+      "requests": 144,
+      "steps": 192,
+      "A": {
+        "first": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "main": 4,
+            "empty": 1,
+            "sheet": 4,
+            "banner": 1,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "renders": {
+            "main": 4,
+            "sheet": 4,
+            "empty": 1,
+            "banner": 1,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 390.1,
+          "p50_us": 362,
+          "p95_us": 469,
+          "p99_us": 549
+        },
+        "rerender_twice": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 94.2,
+          "p50_us": 131,
+          "p95_us": 149,
+          "p99_us": 154
+        },
+        "page_2": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "renders": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 39.3,
+          "p50_us": 58,
+          "p95_us": 87,
+          "p99_us": 92
+        },
+        "debounced_search": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "renders": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 168.6,
+          "p50_us": 175,
+          "p95_us": 188,
+          "p99_us": 211
+        },
+        "add": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "renders": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 211.5,
+          "p50_us": 164,
+          "p95_us": 196,
+          "p99_us": 212
+        },
+        "remove": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "renders": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 187.9,
+          "p50_us": 115,
+          "p95_us": 127,
+          "p99_us": 147
+        },
+        "close": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 1
+          },
+          "renders": {
+            "main": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 91.2,
+          "p50_us": 48,
+          "p95_us": 55,
+          "p99_us": 58
+        },
+        "permissions": {
+          "rounds": 72,
+          "requests": 15,
+          "commits": {
+            "main": 8,
+            "empty": 7,
+            "sheet": 27,
+            "banner": 8,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 27,
+            "empty": 7,
+            "banner": 8,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2268.8,
+          "p50_us": 1662,
+          "p95_us": 1953,
+          "p99_us": 2050
+        },
+        "ownership": {
+          "rounds": 72,
+          "requests": 17,
+          "commits": {
+            "main": 8,
+            "empty": 6,
+            "sheet": 18,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15,
+            "banner": 3
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 18,
+            "empty": 6,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15,
+            "banner": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1802.5,
+          "p50_us": 1738,
+          "p95_us": 1865,
+          "p99_us": 1999
+        },
+        "late_page_and_search": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "main": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 482.5,
+          "p50_us": 538,
+          "p95_us": 576,
+          "p99_us": 625
+        },
+        "rejection_and_unknown": {
+          "rounds": 72,
+          "requests": 36,
+          "commits": {
+            "main": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11
+          },
+          "tips": 30,
+          "redirects": 4,
+          "cpu_us": 1995.2,
+          "p50_us": 3312,
+          "p95_us": 3475,
+          "p99_us": 3493
+        },
+        "switch_during_write_and_empty_last_page": {
+          "rounds": 72,
+          "requests": 30,
+          "commits": {
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "main": 3,
+            "empty": 3,
+            "sheet": 12,
+            "banner": 3
+          },
+          "renders": {
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "main": 3,
+            "sheet": 12,
+            "empty": 3,
+            "banner": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1946.0,
+          "p50_us": 1813,
+          "p95_us": 2010,
+          "p99_us": 2053
+        },
+        "interrupted": {
+          "rounds": 72,
+          "requests": 12,
+          "commits": {
+            "main": 6,
+            "empty": 4,
+            "sheet": 15,
+            "banner": 4,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "renders": {
+            "main": 6,
+            "sheet": 15,
+            "empty": 4,
+            "banner": 4,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "tips": 1,
+          "redirects": 0,
+          "cpu_us": 1212.3,
+          "p50_us": 1100,
+          "p95_us": 1268,
+          "p99_us": 1325
+        },
+        "partial_read_failures": {
+          "rounds": 72,
+          "requests": 16,
+          "commits": {
+            "main": 3,
+            "empty": 1,
+            "sheet": 7,
+            "banner": 1,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "renders": {
+            "main": 3,
+            "sheet": 7,
+            "empty": 1,
+            "banner": 1,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1056.4,
+          "p50_us": 755,
+          "p95_us": 863,
+          "p99_us": 911
+        },
+        "unmount": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {},
+          "renders": {},
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 24.4,
+          "p50_us": 40,
+          "p95_us": 45,
+          "p99_us": 48
+        }
+      },
+      "B": {
+        "first": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "main": 4,
+            "empty": 1,
+            "sheet": 4,
+            "banner": 1,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "renders": {
+            "main": 4,
+            "sheet": 4,
+            "empty": 1,
+            "banner": 1,
+            "select": 3,
+            "add": 3,
+            "grants": 3,
+            "pager": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 375.3,
+          "p50_us": 360,
+          "p95_us": 486,
+          "p99_us": 509
+        },
+        "rerender_twice": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 100.4,
+          "p50_us": 128,
+          "p95_us": 149,
+          "p99_us": 241
+        },
+        "page_2": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "renders": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 51.0,
+          "p50_us": 58,
+          "p95_us": 85,
+          "p99_us": 147
+        },
+        "debounced_search": {
+          "rounds": 72,
+          "requests": 1,
+          "commits": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "renders": {
+            "select": 4,
+            "add": 4,
+            "grants": 4,
+            "pager": 4
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 145.0,
+          "p50_us": 174,
+          "p95_us": 193,
+          "p99_us": 218
+        },
+        "add": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "renders": {
+            "select": 2,
+            "add": 2,
+            "grants": 2,
+            "pager": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 226.3,
+          "p50_us": 163,
+          "p95_us": 184,
+          "p99_us": 197
+        },
+        "remove": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "renders": {
+            "select": 1,
+            "add": 1,
+            "grants": 1,
+            "pager": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 174.5,
+          "p50_us": 112,
+          "p95_us": 128,
+          "p99_us": 200
+        },
+        "close": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {
+            "main": 1
+          },
+          "renders": {
+            "main": 1
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 92.8,
+          "p50_us": 47,
+          "p95_us": 57,
+          "p99_us": 86
+        },
+        "permissions": {
+          "rounds": 72,
+          "requests": 15,
+          "commits": {
+            "main": 8,
+            "empty": 7,
+            "sheet": 27,
+            "banner": 8,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 27,
+            "empty": 7,
+            "banner": 8,
+            "grants": 18,
+            "pager": 18,
+            "select": 12,
+            "add": 12
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 2333.8,
+          "p50_us": 1646,
+          "p95_us": 2001,
+          "p99_us": 2192
+        },
+        "ownership": {
+          "rounds": 72,
+          "requests": 17,
+          "commits": {
+            "main": 8,
+            "empty": 6,
+            "sheet": 18,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15,
+            "banner": 3
+          },
+          "renders": {
+            "main": 8,
+            "sheet": 18,
+            "empty": 6,
+            "select": 15,
+            "add": 15,
+            "grants": 15,
+            "pager": 15,
+            "banner": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1793.9,
+          "p50_us": 1733,
+          "p95_us": 1921,
+          "p99_us": 1960
+        },
+        "late_page_and_search": {
+          "rounds": 72,
+          "requests": 4,
+          "commits": {
+            "main": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 8,
+            "add": 8,
+            "grants": 8,
+            "pager": 8
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 492.5,
+          "p50_us": 545,
+          "p95_us": 610,
+          "p99_us": 651
+        },
+        "rejection_and_unknown": {
+          "rounds": 72,
+          "requests": 36,
+          "commits": {
+            "main": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11,
+            "sheet": 2
+          },
+          "renders": {
+            "main": 2,
+            "sheet": 2,
+            "select": 11,
+            "add": 11,
+            "grants": 11,
+            "pager": 11
+          },
+          "tips": 30,
+          "redirects": 4,
+          "cpu_us": 2012.4,
+          "p50_us": 3309,
+          "p95_us": 3489,
+          "p99_us": 3559
+        },
+        "switch_during_write_and_empty_last_page": {
+          "rounds": 72,
+          "requests": 30,
+          "commits": {
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "main": 3,
+            "empty": 3,
+            "sheet": 12,
+            "banner": 3
+          },
+          "renders": {
+            "select": 22,
+            "add": 22,
+            "grants": 22,
+            "pager": 22,
+            "main": 3,
+            "sheet": 12,
+            "empty": 3,
+            "banner": 3
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1920.3,
+          "p50_us": 1820,
+          "p95_us": 2014,
+          "p99_us": 2036
+        },
+        "interrupted": {
+          "rounds": 72,
+          "requests": 12,
+          "commits": {
+            "main": 6,
+            "empty": 4,
+            "sheet": 15,
+            "banner": 4,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "renders": {
+            "main": 6,
+            "sheet": 15,
+            "empty": 4,
+            "banner": 4,
+            "select": 9,
+            "add": 9,
+            "grants": 9,
+            "pager": 9
+          },
+          "tips": 1,
+          "redirects": 0,
+          "cpu_us": 1273.5,
+          "p50_us": 1123,
+          "p95_us": 1286,
+          "p99_us": 1368
+        },
+        "partial_read_failures": {
+          "rounds": 72,
+          "requests": 16,
+          "commits": {
+            "main": 3,
+            "empty": 1,
+            "sheet": 7,
+            "banner": 1,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "renders": {
+            "main": 3,
+            "sheet": 7,
+            "empty": 1,
+            "banner": 1,
+            "select": 9,
+            "add": 9,
+            "grants": 8,
+            "pager": 8,
+            "error": 2
+          },
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 1048.5,
+          "p50_us": 765,
+          "p95_us": 886,
+          "p99_us": 920
+        },
+        "unmount": {
+          "rounds": 72,
+          "requests": 0,
+          "commits": {},
+          "renders": {},
+          "tips": 0,
+          "redirects": 0,
+          "cpu_us": 25.0,
+          "p50_us": 41,
+          "p95_us": 45,
+          "p99_us": 49
+        }
+      },
+      "rollback": "reran baseline bundle, trace matched after candidate"
+    }
+  }
+}

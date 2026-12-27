@@ -1,0 +1,88 @@
+{
+  "source": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+  "counts": {
+    "production": {
+      "before": 412,
+      "after": 328,
+      "insertions": 106,
+      "deletions": 190,
+      "removed_net": 84
+    },
+    "tests": {
+      "before": 868,
+      "after": 948,
+      "insertions": 104,
+      "deletions": 24,
+      "removed_net": -80
+    }
+  },
+  "paths": {
+    "production": {
+      "apps/console-platform/frontend/src/modules/skill-management/SelectedUserTable.tsx": {
+        "before": 206,
+        "after": 118,
+        "insertions": 7,
+        "deletions": 95,
+        "removed_net": 88,
+        "previous_sha256": "471b3c3258ac6b0c9195c8cedb425a02b1702a9148a356f3447ce4e474030c67",
+        "sha256": "fca9fd32c12ef754fb72bb804b11aaae36dc98d0f66ad8d39e6b0a26af5fe94c"
+      },
+      "apps/console-platform/frontend/src/modules/mcp-management/SelectedUserTable.tsx": {
+        "before": 206,
+        "after": 118,
+        "insertions": 7,
+        "deletions": 95,
+        "removed_net": 88,
+        "previous_sha256": "91969fdcd5edbe195b23c6a0d8573976d9133b6d7211e20d5e09dafe25a36f4d",
+        "sha256": "812836ca9cedca48367e34c41732feb9c55494b2e7ac9006303114f5d181b79f"
+      },
+      "apps/console-platform/frontend/src/modules/useSelectedUsers.ts": {
+        "before": 0,
+        "after": 92,
+        "insertions": 92,
+        "deletions": 0,
+        "removed_net": -92,
+        "previous_sha256": null,
+        "sha256": "3bb8b024b60517bfb35d7ce1600c0fa48e8d2fad50134af362dbbfb8f43a9914"
+      }
+    },
+    "tests": {
+      "tests/frontend/test_skill_user_scope_contract.py": {
+        "before": 461,
+        "after": 508,
+        "insertions": 56,
+        "deletions": 9,
+        "removed_net": -47,
+        "previous_sha256": "617b2be6acd6c9071934a52f8783c1054664ed6071d57a57f6f30c0aa62dda19",
+        "sha256": "edf66bcd4bf5212f77373b9f7deba4ace5b8f60286339877d0deb3df9c63371b"
+      },
+      "tests/frontend/test_mcp_user_scope_contract.py": {
+        "before": 43,
+        "after": 40,
+        "insertions": 9,
+        "deletions": 12,
+        "removed_net": 3,
+        "previous_sha256": "8ccfe2ce03c2c616970898a96e39e45930c0dc04f9a9866845c676260ca398fd",
+        "sha256": "4f9429da537b0bf716cbae92c62611531b4c10cb8036f77144e677cbf505096e"
+      },
+      "tests/frontend/test_list_object_actions_contract.py": {
+        "before": 94,
+        "after": 95,
+        "insertions": 4,
+        "deletions": 3,
+        "removed_net": -1,
+        "previous_sha256": "1c1f2bfc1125d2746d28d6c5ffc80ef000dd1125d4dee8416cf5af992bda4b35",
+        "sha256": "ba7cded10ca6c95337e04c70ffc842ddb2a6c50311c5aea1e7f435df9f87e1a8"
+      },
+      "tests/console_skill/test_user_scope_api.py": {
+        "before": 270,
+        "after": 305,
+        "insertions": 35,
+        "deletions": 0,
+        "removed_net": -35,
+        "previous_sha256": "5a9275c39686960e74cf4a3fcfeb92567ff69f6eeb024ff9ba09f7942a3d589a",
+        "sha256": "0c7ba1722f2ca84c491d2e25796e5c2efbed95ab54021fc4e9ee6648140b6106"
+      }
+    }
+  }
+}

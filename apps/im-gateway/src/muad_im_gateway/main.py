@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 
 import redis.asyncio
@@ -13,6 +13,7 @@ from muad_api import (
     validate_startup,
 )
 from muad_api.catalog import MessageCatalog
+from muad_api.platform_settings import ConsolePlatformSettingsClient
 from muad_artifact_store import NfsArtifactStore
 from muad_common import SharedSettings
 from muad_common.auth_cache import AuthCacheStore
@@ -22,6 +23,7 @@ from muad_common.redis_client import (
     create_pubsub_client,
     create_pubsub_client_sync,
     create_redis_client,
+    split_cluster_seeds,
     verify_redis_topology,
 )
 from muad_common.session_store import RedisSessionStore
@@ -58,7 +60,6 @@ from .channels.webhook import parse_webhook_channels
 from .infrastructure.artifact_resolver import HttpArtifactResolver
 from .infrastructure.dedupe import DedupeStore, build_dedupe_store
 from .infrastructure.http_clients import GatewayHttpPools, build_gateway_http_pools
-from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
 from .infrastructure.streams import DeliveryStreams
 from .metrics import install_gateway_metrics
 
@@ -169,15 +170,18 @@ class _GatewayResources:
         await self.pubsub_redis.aclose()
 
 
-def _build_outbound_clients(
-    settings: SharedSettings, pools: GatewayHttpPools
-) -> tuple[
+type _OutboundClients = tuple[
     ConsoleClient,
     RuntimeClient,
     ConsolePlatformSettingsClient,
     HttpArtifactResolver,
     WorkerClient,
-]:
+]
+
+
+def _build_outbound_clients(
+    settings: SharedSettings, pools: GatewayHttpPools
+) -> _OutboundClients:
     """出站客户端：全部消费装配根注入的分池（控制/stream/上传/业务各自独立预算）。"""
     console = ConsoleClient(
         settings.console_platform_url,
@@ -193,7 +197,7 @@ def _build_outbound_clients(
     )
     # 平台设置快照的唯一读取缝：每条入站消息的回复生命周期开始时取一次（ADR-04）。
     settings_client = ConsolePlatformSettingsClient(
-        settings.console_platform_url,
+        settings.console_platform_url, caller="gateway",
         service_token=settings.internal_service_token,
         client=pools.control,
     )
@@ -213,11 +217,6 @@ def _build_outbound_clients(
     return console, runtime, settings_client, artifacts, worker
 
 
-def _cluster_seeds(settings: SharedSettings) -> list[str]:
-    raw = (settings.redis_cluster_seeds or "").strip()
-    return [item.strip() for item in raw.split(",") if item.strip()]
-
-
 def _build_redis(settings: SharedSettings) -> RedisClient:
     """Gateway 的 keyed 客户端：入站/出站 Stream、session、去重等有 key 的命令。"""
     if not settings.redis_url:
@@ -225,7 +224,7 @@ def _build_redis(settings: SharedSettings) -> RedisClient:
     return create_redis_client(
         settings.redis_url,
         mode=settings.redis_mode,
-        seeds=_cluster_seeds(settings),
+        seeds=split_cluster_seeds(settings.redis_cluster_seeds),
         decode_responses=True,
         max_connections=settings.redis_max_connections,
     )
@@ -239,7 +238,7 @@ async def _build_pubsub_redis(settings: SharedSettings) -> redis.asyncio.Redis:
         return await create_pubsub_client(
             settings.redis_url,
             mode=settings.redis_mode,
-            seeds=_cluster_seeds(settings),
+            seeds=split_cluster_seeds(settings.redis_cluster_seeds),
             decode_responses=True,
             max_connections=settings.redis_max_connections,
         )
@@ -249,7 +248,7 @@ async def _build_pubsub_redis(settings: SharedSettings) -> redis.asyncio.Redis:
         return create_pubsub_client_sync(
             settings.redis_url,
             mode=settings.redis_mode,
-            seeds=_cluster_seeds(settings),
+            seeds=split_cluster_seeds(settings.redis_cluster_seeds),
             decode_responses=True,
             max_connections=settings.redis_max_connections,
         )
@@ -309,126 +308,84 @@ def _build_snapshot(
 async def _build_resources(
     settings: SharedSettings, catalog: MessageCatalog, pools: GatewayHttpPools
 ) -> _GatewayResources:
-    """按启动设置组装运行时资源；中途失败时回收已创建的部分（分池由调用方收尾）。"""
-    console, runtime, settings_client, artifacts, worker = _build_outbound_clients(settings, pools)
-    redis = _build_redis(settings)
-    try:
-        pubsub_redis = await _build_pubsub_redis(settings)
-    except BaseException:
-        await redis.aclose()
-        raise
-    streams = DeliveryStreams(redis, retention_sec=settings.outbound_stream_retention_sec)
-    try:
-        await verify_redis_topology(redis, mode=settings.redis_mode)
-    except RedisTopologyMismatch:
-        await pubsub_redis.aclose()
-        await redis.aclose()
-        raise
-    except (RedisErrorType, OSError) as exc:
-        # 模式不匹配必须失败关闭；单纯不可达属于可用性问题，交给降级路径。
-        logger.warning(
-            "redis_topology_unverified mode=%s error=%s",
-            settings.redis_mode,
-            type(exc).__name__,
+    """中途失败时只关闭自建连接。HTTP 池由生命周期管理。"""
+    clients = _build_outbound_clients(settings, pools)
+    async with AsyncExitStack() as stack:
+        client = _build_redis(settings)
+        stack.push_async_callback(client.aclose)
+        pubsub = await _build_pubsub_redis(settings)
+        stack.push_async_callback(pubsub.aclose)
+        streams = DeliveryStreams(client, retention_sec=settings.outbound_stream_retention_sec)
+        try:
+            await verify_redis_topology(client, mode=settings.redis_mode)
+        except RedisTopologyMismatch:
+            raise
+        except (RedisErrorType, OSError) as exc:
+            logger.warning(
+                "redis_topology_unverified mode=%s error=%s",
+                settings.redis_mode, type(exc).__name__,
+            )
+        logger.info(
+            "redis_client_configured mode=%s inbound_slot=%s",
+            settings.redis_mode, key_slot(b"muad:im.inbound:{inbound}:0"),
         )
-    logger.info(
-        "redis_client_configured mode=%s inbound_slot=%s",
-        settings.redis_mode,
-        key_slot(b"muad:im.inbound:{inbound}:0"),
-    )
-    # 请求面只装配不含渠道长连接/私钥的适配器（WEBCHAT + 配置驱动的通用 webhook）；
-    # 有状态通道（企微）的适配器活在 Connector。装配根不按通道分支。
-    # `GATEWAY_ROUTED_CHANNELS` 声明的远程通道只拿到命令 sink：入站路由、出站入队。
-    routed_sink = ConnectorOutboundCommands(streams, tenant_id=settings.default_tenant_id)
-    registry = build_channel_registry(settings, routed_sink=routed_sink)
-    try:
+        sink = ConnectorOutboundCommands(streams, tenant_id=settings.default_tenant_id)
+        registry = build_channel_registry(settings, routed_sink=sink)
         dedupe = await build_dedupe_store(
-            settings.redis_url,
-            mode=settings.redis_mode,
-            seeds=_cluster_seeds(settings),
+            settings.redis_url, mode=settings.redis_mode,
+            seeds=split_cluster_seeds(settings.redis_cluster_seeds),
         )
-    except BaseException:
-        await pubsub_redis.aclose()
-        await redis.aclose()
-        raise
-    try:
-        snapshot = _build_snapshot(settings, console, registry)
-        # 附件字节落共享 artifact store（RWX PVC，Runtime 同挂）：部署侧必须挂载 `artifact_root`，
-        # 只注入环境变量而不挂卷会让网关写进容器临时盘并"成功"，Runtime 却什么都读不到。
-        artifact_store = NfsArtifactStore(settings.artifact_root)
-        reply_locale_settings = ReplyLocaleSettings(settings_client, redis)
-        inbound = _build_inbound(
-            settings,
-            catalog,
-            dedupe=dedupe,
-            console=console,
-            runtime=runtime,
-            worker=worker,
-            settings_client=reply_locale_settings,
-            artifact_store=artifact_store,
+        stack.push_async_callback(dedupe.aclose)
+        resources = _bind_channels(
+            settings, catalog, pools, clients, client, pubsub, streams, registry, dedupe,
         )
-        # 公开 SSE 的进程级账本：单订阅、进程总缓冲与订阅者数量上限共用同一本账（TASK-061/096）。
-        ledger = SseBufferLedger(
+        stack.pop_all()
+        return resources
+
+
+def _bind_channels(
+    settings: SharedSettings, catalog: MessageCatalog, pools: GatewayHttpPools,
+    clients: _OutboundClients, client: RedisClient, pubsub: redis.asyncio.Redis,
+    streams: DeliveryStreams, registry: ChannelRegistry, dedupe: DedupeStore,
+) -> _GatewayResources:
+    console, runtime, settings_client, artifacts, worker = clients
+    snapshot = _build_snapshot(settings, console, registry)
+    artifact_store = NfsArtifactStore(settings.artifact_root)
+    reply_locale = ReplyLocaleSettings(settings_client, client)
+    inbound = _build_inbound(
+        settings, catalog, dedupe=dedupe, console=console, runtime=runtime, worker=worker,
+        settings_client=reply_locale, artifact_store=artifact_store,
+    )
+    publisher = InboundPublisher(
+        client, shards=settings.inbound_stream_shards,
+        stream_maxlen=settings.inbound_stream_maxlen,
+        lost_after_sec=settings.inbound_stream_lost_after_sec,
+    )
+    consumer = InboundStreamConsumer(
+        client, registry=registry, pipeline=inbound, shards=settings.inbound_stream_shards,
+        max_inflight=settings.gateway_max_pending_handlers,
+        retention_sec=settings.inbound_stream_retention_sec,
+        stream_maxlen=settings.inbound_stream_maxlen,
+    )
+    return _GatewayResources(
+        registry=registry, dedupe=dedupe, console=console, worker=worker,
+        settings_client=settings_client, reply_locale_settings=reply_locale,
+        runtime=runtime, snapshot=snapshot, inbound=inbound, artifacts=artifacts,
+        tenant_id=settings.default_tenant_id, chat_auth_recheck_sec=settings.chat_auth_recheck_sec,
+        pools=pools, artifact_store=artifact_store, settings=settings, streams=streams,
+        sse_ledger=SseBufferLedger(
             total_bytes=settings.sse_total_buffer_bytes,
             max_subscribers=settings.gateway_max_sse_subscribers,
-        )
-        publisher = InboundPublisher(
-            redis,
-            shards=settings.inbound_stream_shards,
-            stream_maxlen=settings.inbound_stream_maxlen,
-            lost_after_sec=settings.inbound_stream_lost_after_sec,
-        )
-        consumer = InboundStreamConsumer(
-            redis,
-            registry=registry,
-            pipeline=inbound,
-            shards=settings.inbound_stream_shards,
-            max_inflight=settings.gateway_max_pending_handlers,
-            retention_sec=settings.inbound_stream_retention_sec,
-            stream_maxlen=settings.inbound_stream_maxlen,
-        )
-        notification_hub = NotificationStreamHub(pubsub_redis, key_client=redis)
-        session_store = RedisSessionStore(redis)
-        # 只读凭证层/权限层：TTL 用与 Console 相同的闲置窗口配置，网关只做读取与续期。
-        auth_cache = AuthCacheStore(
-            redis, ttl_sec=settings.external_assertion_cache_ttl_sec
-        )
-        return _GatewayResources(
-            registry=registry,
-            dedupe=dedupe,
-            console=console,
-            worker=worker,
-            settings_client=settings_client,
-            reply_locale_settings=reply_locale_settings,
-            runtime=runtime,
-            snapshot=snapshot,
-            inbound=inbound,
-            artifacts=artifacts,
-            tenant_id=settings.default_tenant_id,
-            chat_auth_recheck_sec=settings.chat_auth_recheck_sec,
-            pools=pools,
-            artifact_store=artifact_store,
-            sse_ledger=ledger,
-            settings=settings,
-            streams=streams,
-            inbound_publisher=publisher,
-            inbound_consumer=consumer,
-            notification_hub=notification_hub,
-            pubsub_redis=pubsub_redis,
-            session_store=session_store,
-            stream_reliant=bool(
-                parse_routed_channels(settings.gateway_routed_channels)
-                or parse_webhook_channels(settings.gateway_webhook_channels)
-            ),
-            auth_cache=auth_cache,
-        )
-    except BaseException:
-        # 半初始化不发布、也不留资源：自有的 dedupe/streams（Redis 连接）在这里回收；HTTP
-        # 客户端只借用分池（调用方关闭池即收尾），注册表尚未 start（无连接可停）。
-        await dedupe.aclose()
-        await pubsub_redis.aclose()
-        await redis.aclose()
-        raise
+        ),
+        inbound_publisher=publisher, inbound_consumer=consumer,
+        notification_hub=NotificationStreamHub(pubsub, key_client=client),
+        pubsub_redis=pubsub, session_store=RedisSessionStore(client),
+        stream_reliant=bool(
+            parse_routed_channels(settings.gateway_routed_channels)
+            or parse_webhook_channels(settings.gateway_webhook_channels)
+        ),
+        auth_cache=AuthCacheStore(client, ttl_sec=settings.external_assertion_cache_ttl_sec),
+    )
 
 
 def _start_background(resources: _GatewayResources) -> list[asyncio.Task[None]]:
@@ -478,9 +435,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 with suppress(asyncio.CancelledError):
                     await task
         finally:
-            if resources is not None:
-                await resources.aclose()
-            await pools.aclose()
+            try:
+                if resources is not None:
+                    await resources.aclose()
+            finally:
+                await pools.aclose()
 
 
 app = FastAPI(title="MUAD IM Gateway", version="0.1.0", lifespan=lifespan)

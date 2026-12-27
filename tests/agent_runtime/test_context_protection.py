@@ -25,7 +25,6 @@ from muad_agent_runtime.application.context_builder import (
 )
 from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
 from muad_agent_runtime.application.executor import ExecutorRequest
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventAppend, EventWriter
 from muad_agent_runtime.application.run_service import RunService, build_snapshot
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
@@ -39,10 +38,11 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_agent_runtime.infrastructure.runtime_snapshot_store import RuntimeSnapshotStore
 from muad_contracts import ResolveDefinitionResponse
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from pydantic import JsonValue
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+from tests.sql_capture import capture_sql
 
 
 @pytest.mark.integration
@@ -284,7 +284,7 @@ async def test_checkpoint_and_skill_restore_share_one_ordered_read(
     builder = DbBackedContextBuilder(session_factory=get_session_factory)
     skills = SkillRecovery()
     with (
-        _capture_sql(get_engine()) as statements,
+        capture_sql(get_engine()) as statements,
         patch.object(recovery, "fold_events", wraps=recovery.fold_events) as fold,
     ):
         checkpoint, _, _ = await execution_checkpoint(

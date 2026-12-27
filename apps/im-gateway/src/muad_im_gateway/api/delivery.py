@@ -25,6 +25,7 @@ from muad_contracts import (
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_contracts.im import DeliveryCommand
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_logging import get_logger
 from muad_message_delivery import (
     delivery_evidence,
@@ -36,7 +37,6 @@ from muad_message_delivery.receipts import cancelled_attachments, judge_receipt
 
 from ..application.delivery_permission import ConsoleDeliveryPermission
 from ..application.platform_settings import resolve_platform_settings
-from ..application.ports import PlatformSettingsClient
 from ..application.progress import ActivityMessages
 from ..application.reply_locale import ReplyLocaleSettings
 from ..channels.base import (

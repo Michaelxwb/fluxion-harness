@@ -19,11 +19,12 @@ import httpx
 from muad_api import AppError
 from muad_api.context import current_request_id
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none, nested_or_top_error_code
 from muad_api.security import INTERNAL_SERVICE_HEADER, agent_scope_query
 from muad_contracts import ConfirmationSurface, ScheduleMode, ScheduleStatus
 from muad_logging import get_logger
 
-from .envelope import decode_json, error_code_from_payload, require_data_dict
+from .envelope import require_data_dict
 
 logger = get_logger(__name__)
 
@@ -346,9 +347,9 @@ class WorkerClient:
 
     @staticmethod
     def _data(path: str, response: httpx.Response) -> dict[str, Any]:
-        body = decode_json(response)
+        body = decode_json_or_none(response)
         if response.status_code >= 400:
-            code = error_code_from_payload(body)
+            code = nested_or_top_error_code(body)
             logger.warning(
                 "task_center_owner_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},

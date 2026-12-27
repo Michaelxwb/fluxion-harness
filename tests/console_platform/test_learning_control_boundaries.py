@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 from muad_agent_runtime.application.learning_admin_service import LearningAdminService
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -15,6 +14,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     UserMemory,
     UserMemoryHistory,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from tests.agent_runtime.learning_wiring_support import cleanup, seed_runs
 

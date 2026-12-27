@@ -35,13 +35,13 @@ from muad_agent_runtime.application.conversation_policy import (
     assert_conversation_live,
     conversation_policy_from_settings,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
 from muad_contracts import RunStatus
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
 

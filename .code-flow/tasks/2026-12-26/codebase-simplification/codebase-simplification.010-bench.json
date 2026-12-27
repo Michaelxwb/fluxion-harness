@@ -1,0 +1,1181 @@
+{
+  "commit": "0134eb3a897a2eb98ea8e940093e6a721776ddfa",
+  "python": "3.12.13 (main, Jun 23 2026, 15:44:24) [Clang 22.1.3 ]",
+  "clock": "time.process_time_ns",
+  "heap": "tracemalloc peak on a separate invocation per sample",
+  "fixture": "头🙂Z x (input_bytes // 8), 2048+2048 byte budgets",
+  "method": "Same frozen original functions, isolated synthetic inputs. Rotating and reversing order in a single process. All hosts warm. GC disabled during probe.",
+  "limitations": "Single process CPU and Python allocations only. No end-to-end performance or database claims.",
+  "identical_code_constants_names": true,
+  "audited_file_socket_os_events": {
+    "runtime": {},
+    "worker": {},
+    "core": {}
+  },
+  "results": [
+    {
+      "size_bytes": 1024,
+      "repeats": 8192,
+      "samples": [
+        {
+          "runtime": {
+            "elapsed_ns": 2548000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2562000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2442000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 2439000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2423000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2455000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2427000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2418000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2414000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2412000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2416000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2434000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2427000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2465000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2638000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2647000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2626000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2616000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 2589000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2593000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2587000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 2605000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2593000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2600000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2591000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2573000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2429000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2532000,
+            "peak_bytes": 1569
+          },
+          "worker": {
+            "elapsed_ns": 2541000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2552000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2527000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2514000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2540000,
+            "peak_bytes": 1569
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2619000,
+            "peak_bytes": 1569
+          },
+          "runtime": {
+            "elapsed_ns": 2495000,
+            "peak_bytes": 1569
+          },
+          "core": {
+            "elapsed_ns": 2457000,
+            "peak_bytes": 1569
+          }
+        }
+      ],
+      "summary": {
+        "runtime": {
+          "median_cpu_ns": 311.279296875,
+          "median_ns_per_byte": 0.3039836883544922,
+          "peak_allocated_bytes": 1569,
+          "min_peak_allocated_bytes": 1569
+        },
+        "worker": {
+          "median_cpu_ns": 309.326171875,
+          "median_ns_per_byte": 0.3020763397216797,
+          "peak_allocated_bytes": 1569,
+          "min_peak_allocated_bytes": 1569
+        },
+        "core": {
+          "median_cpu_ns": 303.89404296875,
+          "median_ns_per_byte": 0.2967715263366699,
+          "peak_allocated_bytes": 1569,
+          "min_peak_allocated_bytes": 1569
+        }
+      }
+    },
+    {
+      "size_bytes": 4096,
+      "repeats": 2048,
+      "samples": [
+        {
+          "runtime": {
+            "elapsed_ns": 1725000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1720000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1711000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 1695000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1696000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1703000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1705000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1701000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1701000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1705000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1689000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1706000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1676000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1895000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1892000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1920000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1894000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1892000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 1914000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1939000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1929000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 1934000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1932000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1943000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1904000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1900000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1905000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1901000,
+            "peak_bytes": 6177
+          },
+          "worker": {
+            "elapsed_ns": 1909000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1917000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1902000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1901000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1905000,
+            "peak_bytes": 6177
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1918000,
+            "peak_bytes": 6177
+          },
+          "runtime": {
+            "elapsed_ns": 1909000,
+            "peak_bytes": 6177
+          },
+          "core": {
+            "elapsed_ns": 1897000,
+            "peak_bytes": 6177
+          }
+        }
+      ],
+      "summary": {
+        "runtime": {
+          "median_cpu_ns": 926.26953125,
+          "median_ns_per_byte": 0.22614002227783203,
+          "peak_allocated_bytes": 6177,
+          "min_peak_allocated_bytes": 6177
+        },
+        "worker": {
+          "median_cpu_ns": 929.443359375,
+          "median_ns_per_byte": 0.2269148826599121,
+          "peak_allocated_bytes": 6177,
+          "min_peak_allocated_bytes": 6177
+        },
+        "core": {
+          "median_cpu_ns": 925.78125,
+          "median_ns_per_byte": 0.22602081298828125,
+          "peak_allocated_bytes": 6177,
+          "min_peak_allocated_bytes": 6177
+        }
+      }
+    },
+    {
+      "size_bytes": 8192,
+      "repeats": 1024,
+      "samples": [
+        {
+          "runtime": {
+            "elapsed_ns": 4624000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4709000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4768000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 4712000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4542000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4576000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4480000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4472000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4578000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4543000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4674000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4709000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4680000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4652000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4622000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4552000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4588000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4081000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 4072000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4679000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4678000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 4511000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4468000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4496000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4468000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4302000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4044000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4035000,
+            "peak_bytes": 25844
+          },
+          "worker": {
+            "elapsed_ns": 4519000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4375000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4535000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4582000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4474000,
+            "peak_bytes": 25844
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4338000,
+            "peak_bytes": 25844
+          },
+          "runtime": {
+            "elapsed_ns": 4378000,
+            "peak_bytes": 25844
+          },
+          "core": {
+            "elapsed_ns": 4446000,
+            "peak_bytes": 25844
+          }
+        }
+      ],
+      "summary": {
+        "runtime": {
+          "median_cpu_ns": 4387.20703125,
+          "median_ns_per_byte": 0.5355477333068848,
+          "peak_allocated_bytes": 25844,
+          "min_peak_allocated_bytes": 25844
+        },
+        "worker": {
+          "median_cpu_ns": 4457.03125,
+          "median_ns_per_byte": 0.5440711975097656,
+          "peak_allocated_bytes": 25844,
+          "min_peak_allocated_bytes": 25844
+        },
+        "core": {
+          "median_cpu_ns": 4405.2734375,
+          "median_ns_per_byte": 0.5377531051635742,
+          "peak_allocated_bytes": 25844,
+          "min_peak_allocated_bytes": 25844
+        }
+      }
+    },
+    {
+      "size_bytes": 65536,
+      "repeats": 128,
+      "samples": [
+        {
+          "runtime": {
+            "elapsed_ns": 2087000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2079000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2090000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 2075000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2089000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2074000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2087000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2071000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2070000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2079000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2069000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2094000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2097000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2100000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2098000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2098000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2089000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2074000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 2070000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2069000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2067000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 2094000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2096000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2082000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2080000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2090000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2076000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 2081000,
+            "peak_bytes": 98337
+          },
+          "worker": {
+            "elapsed_ns": 2084000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2082000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2097000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2078000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2078000,
+            "peak_bytes": 98337
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 2091000,
+            "peak_bytes": 98337
+          },
+          "runtime": {
+            "elapsed_ns": 2078000,
+            "peak_bytes": 98337
+          },
+          "core": {
+            "elapsed_ns": 2113000,
+            "peak_bytes": 98337
+          }
+        }
+      ],
+      "summary": {
+        "runtime": {
+          "median_cpu_ns": 16285.15625,
+          "median_ns_per_byte": 0.24849176406860352,
+          "peak_allocated_bytes": 98337,
+          "min_peak_allocated_bytes": 98337
+        },
+        "worker": {
+          "median_cpu_ns": 16253.90625,
+          "median_ns_per_byte": 0.2480149269104004,
+          "peak_allocated_bytes": 98337,
+          "min_peak_allocated_bytes": 98337
+        },
+        "core": {
+          "median_cpu_ns": 16281.25,
+          "median_ns_per_byte": 0.24843215942382812,
+          "peak_allocated_bytes": 98337,
+          "min_peak_allocated_bytes": 98337
+        }
+      }
+    },
+    {
+      "size_bytes": 1048576,
+      "repeats": 8,
+      "samples": [
+        {
+          "runtime": {
+            "elapsed_ns": 1725000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1723000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1723000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 1734000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1727000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1723000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1724000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1720000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1736000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1745000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1742000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1745000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1734000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1738000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1730000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1724000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1725000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1723000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 1739000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1734000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1721000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 1721000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1720000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1732000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1734000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1722000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1730000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 1722000,
+            "peak_bytes": 1572897
+          },
+          "worker": {
+            "elapsed_ns": 1735000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1720000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1722000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1721000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1720000,
+            "peak_bytes": 1572897
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 1733000,
+            "peak_bytes": 1572897
+          },
+          "runtime": {
+            "elapsed_ns": 1724000,
+            "peak_bytes": 1572897
+          },
+          "core": {
+            "elapsed_ns": 1721000,
+            "peak_bytes": 1572897
+          }
+        }
+      ],
+      "summary": {
+        "runtime": {
+          "median_cpu_ns": 215562.5,
+          "median_ns_per_byte": 0.20557641983032227,
+          "peak_allocated_bytes": 1572897,
+          "min_peak_allocated_bytes": 1572897
+        },
+        "worker": {
+          "median_cpu_ns": 216562.5,
+          "median_ns_per_byte": 0.20653009414672852,
+          "peak_allocated_bytes": 1572897,
+          "min_peak_allocated_bytes": 1572897
+        },
+        "core": {
+          "median_cpu_ns": 215375.0,
+          "median_ns_per_byte": 0.2053976058959961,
+          "peak_allocated_bytes": 1572897,
+          "min_peak_allocated_bytes": 1572897
+        }
+      }
+    },
+    {
+      "size_bytes": 4194304,
+      "repeats": 4,
+      "samples": [
+        {
+          "runtime": {
+            "elapsed_ns": 4219000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4263000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4246000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 4224000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4232000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4231000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4268000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4214000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4246000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4207000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4302000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4386000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4370000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4426000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4486000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4494000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4311000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4365000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 4348000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4382000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4324000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "runtime": {
+            "elapsed_ns": 4354000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4300000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4328000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4384000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4342000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4503000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "core": {
+            "elapsed_ns": 4469000,
+            "peak_bytes": 6291489
+          },
+          "worker": {
+            "elapsed_ns": 4449000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4329000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4377000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4306000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4383000,
+            "peak_bytes": 6291489
+          }
+        },
+        {
+          "worker": {
+            "elapsed_ns": 4359000,
+            "peak_bytes": 6291489
+          },
+          "runtime": {
+            "elapsed_ns": 4372000,
+            "peak_bytes": 6291489
+          },
+          "core": {
+            "elapsed_ns": 4280000,
+            "peak_bytes": 6291489
+          }
+        }
+      ],
+      "summary": {
+        "runtime": {
+          "median_cpu_ns": 1086250.0,
+          "median_ns_per_byte": 0.25898218154907227,
+          "peak_allocated_bytes": 6291489,
+          "min_peak_allocated_bytes": 6291489
+        },
+        "worker": {
+          "median_cpu_ns": 1091125.0,
+          "median_ns_per_byte": 0.2601444721221924,
+          "peak_allocated_bytes": 6291489,
+          "min_peak_allocated_bytes": 6291489
+        },
+        "core": {
+          "median_cpu_ns": 1075750.0,
+          "median_ns_per_byte": 0.25647878646850586,
+          "peak_allocated_bytes": 6291489,
+          "min_peak_allocated_bytes": 6291489
+        }
+      }
+    }
+  ]
+}

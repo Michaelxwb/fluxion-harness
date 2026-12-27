@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from muad_agent_core.sandbox import WorkspaceQuotaPolicy, WorkspaceStore
 from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.infrastructure.models.workspace import Workspace, WorkspaceLease
 from muad_agent_worker.infrastructure.workspace_store import WorkerWorkspaceMetadataStore
 from muad_agent_worker.metrics import WORKSPACE_CLEANUP_METRIC
@@ -160,12 +161,34 @@ async def test_workspace_maintenance_is_disabled_when_root_is_not_mounted(
     assert loop is not None
 
 
+async def _age_workspace(tenant: TenantContext, task: TaskExecution) -> tuple[uuid.UUID, datetime]:
+    async with tenant.session_factory() as session:
+        workspace = await session.scalar(
+            select(Workspace).where(
+                Workspace.tenant_id == task.tenant_id,
+                Workspace.user_id == task.actor_user_id,
+                Workspace.agent_id == task.agent_id,
+            )
+        )
+        assert workspace is not None
+        assert workspace.last_access_time.tzinfo is not None
+        old = datetime.now(UTC) - timedelta(days=15)
+        await session.execute(
+            update(Workspace)
+            .where(Workspace.id == workspace.id)
+            .values(last_access_time=old)
+        )
+        await session.commit()
+
+    return workspace.id, old
+
+
 @pytest.mark.asyncio
 async def test_skill_executor_acquires_workspace_lease_and_updates_last_access(
     tmp_path: Path,
     tenant: TenantContext,
 ) -> None:
-    """Worker 执行 Skill 前 acquire 租约并 touch last_access，执行后 refresh/release。"""
+    """Worker 执行 Skill 前 acquire 租约并 touch last_access，执行后结算并释放。"""
     layout = make_layout(tmp_path / "workspaces")
     ready = tmp_path / "ready"
     ready.mkdir()
@@ -174,7 +197,6 @@ async def test_skill_executor_acquires_workspace_lease_and_updates_last_access(
         layout=layout,
         metadata=metadata,
         quota=WorkspaceQuotaPolicy.from_layout(layout),
-        usage=metadata,
     )
     skill_executor = _RecordingSkillExecutor()
     artifact_id = uuid.uuid4()
@@ -201,32 +223,14 @@ async def test_skill_executor_acquires_workspace_lease_and_updates_last_access(
     assert (workspace_dir / "data").is_dir()
     assert (workspace_dir / "outputs" / str(task.id)).is_dir()
 
-    async with tenant.session_factory() as session:
-        workspace = await session.scalar(
-            select(Workspace).where(
-                Workspace.tenant_id == task.tenant_id,
-                Workspace.user_id == task.actor_user_id,
-                Workspace.agent_id == task.agent_id,
-            )
-        )
-        assert workspace is not None
-        first_access = workspace.last_access_time
-        old = datetime.now(UTC) - timedelta(days=15)
-        await session.execute(
-            update(Workspace)
-            .where(Workspace.id == workspace.id)
-            .values(last_access_time=old)
-        )
-        await session.commit()
-
+    workspace_id, old = await _age_workspace(tenant, task)
     second = await executor.execute(task)
     assert second["status"] == "SUCCEEDED"
     async with tenant.session_factory() as session:
-        refreshed = await fetch_workspace(session, workspace.id)
+        refreshed = await fetch_workspace(session, workspace_id)
         assert refreshed.last_access_time > old, "执行必须更新 last_access_time"
         lease = await session.scalar(
             select(WorkspaceLease).where(WorkspaceLease.execution_id == str(task.id))
         )
         assert lease is not None
         assert lease.is_deleted is True, "执行结束必须释放租约"
-    assert first_access.tzinfo is not None

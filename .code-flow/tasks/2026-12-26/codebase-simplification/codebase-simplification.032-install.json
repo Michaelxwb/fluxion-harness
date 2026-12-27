@@ -1,0 +1,69 @@
+{
+ "base": "2ae5a56d885ee83074ca67a78c3f31616bd84075",
+ "method": "uv frozen, no dev, non-editable, pip check, python -I, HTTP MockTransport for client cleanup, no lifespan here",
+ "packages": {
+  "muad-contracts": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": false,
+   "http_transport_close": false
+  },
+  "muad-api": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": false,
+   "http_transport_close": true
+  },
+  "muad-agent-runtime": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": true,
+   "http_transport_close": true
+  },
+  "muad-agent-worker": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": true,
+   "http_transport_close": true
+  },
+  "muad-im-gateway": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": true,
+   "http_transport_close": true
+  },
+  "muad-im-connector": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": true,
+   "http_transport_close": true
+  },
+  "muad-console-platform": {
+   "immutable_install": true,
+   "pip_check": true,
+   "isolated_import": true,
+   "without_dev": true,
+   "null_reader": true,
+   "application_import": true,
+   "http_transport_close": true
+  }
+ }
+}

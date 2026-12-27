@@ -41,7 +41,6 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     ToolCallAudit,
 )
 from muad_agent_tools.runtime.tasks import PROMOTE_RUN_TOOL
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.main import app as worker_app
 from muad_contracts import (
@@ -56,6 +55,7 @@ from muad_contracts import (
     ScheduleModelMaterials,
     SkillExecutionMode,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import func, select
 
 from agent_runtime.conftest import TenantContext

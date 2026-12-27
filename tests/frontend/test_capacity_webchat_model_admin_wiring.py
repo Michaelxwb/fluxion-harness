@@ -22,16 +22,19 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    SRC,
+    bundle_with_semi_stub,
+    compile_tsx,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/model-management"
 SERVICE_TS = MODULE / "services/models.ts"
 PAGE_TSX = MODULE / "ModelPage.tsx"
@@ -41,9 +44,6 @@ MODEL_FIELDS_TSX = MODULE / "ModelFields.tsx"
 ICONS_TSX = MODULE / "ModelStatusIcons.tsx"
 CLIENT_TS = SRC / "api/client.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CANARY = "sk-canary-292"
 MODEL_ID = "33333333-3333-4333-8333-333333333333"
@@ -273,18 +273,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包真实 service（含共享传输）并驱动真实 axios 拦截器。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "entry.ts").write_text(
@@ -298,53 +289,9 @@ def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
     harness = HARNESS_JS.replace("__CANARY__", CANARY).replace("__MODEL_ID__", MODEL_ID)
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'models.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "models.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
-
-
-def _compile_tsx(source: Path, outfile: Path) -> str:
-    """真实 TSX → ESM 编译产物（外部化 UI 依赖；模块图内的模块 service 仍被真实打包）。"""
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(source),
-            "--bundle",
-            "--format=esm",
-            "--loader:.tsx=tsx",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-i18next",
-            "--external:react-router-dom",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-ui/lib/es/form",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"编译失败 {source.name}：{completed.stderr}"
-    return outfile.read_text(encoding="utf-8")
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -550,11 +497,10 @@ def test_page_and_form_compile_to_real_typescript_artifacts(tmp_path: Path) -> N
     产物里必须同时出现三个面板与入口 testid —— 挂接是真实模块图里的引用，不是孤立文件；
     并且旧字段与明文密钥都不在产物里。
     """
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
-    page_artifact = _compile_tsx(PAGE_TSX, tmp_path / "page.mjs")
+    page_artifact = compile_tsx(PAGE_TSX, tmp_path / "page.mjs")
     # esbuild 产物把 JSX 属性编译成 `"data-testid": "<值>"` 键值对，断言 testid 值本身
     for testid in (
         "open-model-resources",
@@ -567,13 +513,13 @@ def test_page_and_form_compile_to_real_typescript_artifacts(tmp_path: Path) -> N
     assert "api_key_configured" not in page_artifact, "旧字段必须彻底退出页面模块图"
     assert CANARY not in page_artifact
 
-    form_artifact = _compile_tsx(FORM_TSX, tmp_path / "form.mjs")
-    fields_artifact = _compile_tsx(MODEL_FIELDS_TSX, tmp_path / "model-fields.mjs")
+    form_artifact = compile_tsx(FORM_TSX, tmp_path / "form.mjs")
+    fields_artifact = compile_tsx(MODEL_FIELDS_TSX, tmp_path / "model-fields.mjs")
     assert "max_tokens" in fields_artifact and "provider_key" in fields_artifact
     assert "base_url" not in fields_artifact and "api_key" not in fields_artifact
     assert "ModelFields" in form_artifact
 
-    sheet_artifact = _compile_tsx(SHEET_TSX, tmp_path / "sheet.mjs")
+    sheet_artifact = compile_tsx(SHEET_TSX, tmp_path / "sheet.mjs")
     assert '"model-member-panel"' in sheet_artifact
     assert "readModelProviderKey" in sheet_artifact and "readOutputBudget" in sheet_artifact
 

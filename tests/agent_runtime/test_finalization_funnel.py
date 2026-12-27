@@ -18,7 +18,6 @@ from muad_agent_runtime.application import run_service
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import ExecutorEvent
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale
 from muad_agent_runtime.application.run_submission import (
     ENDPOINT_CREATE_RUN,
@@ -30,6 +29,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     ToolCallAudit,
 )
 from muad_contracts import RunStatus
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from muad_platform_sdk.egress_source_authority import (
     SourceCancellationRequested,
     SourceDeadlineReached,

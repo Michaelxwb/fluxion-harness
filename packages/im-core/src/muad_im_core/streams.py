@@ -21,3 +21,11 @@ def stream_keys(
     if not keys:
         raise ValueError("event or command is required")
     return tuple(keys)
+
+
+def stream_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return str(value)

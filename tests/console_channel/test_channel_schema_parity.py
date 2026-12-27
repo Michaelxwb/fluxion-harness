@@ -6,6 +6,8 @@ from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.channel import BindCode, BotAccount, ChannelIdentity
 from sqlalchemy import inspect
 
+from tests.schema_parity import column_diffs, foreign_key_diffs, primary_key_diffs
+
 SCHEMA = "control"
 
 
@@ -69,46 +71,6 @@ async def _reflect(table_name: str) -> dict[str, Any]:
         return await connection.run_sync(probe)
 
 
-def _column_diffs(orm_table: sa.Table, reflected: dict[str, Any]) -> list[str]:
-    orm_columns = {column.name: column for column in orm_table.columns}
-    db_columns = {str(item["name"]): item for item in reflected["columns"]}
-    diffs: list[str] = []
-    only_orm = sorted(set(orm_columns) - set(db_columns))
-    only_db = sorted(set(db_columns) - set(orm_columns))
-    if only_orm:
-        diffs.append(f"columns only in ORM: {only_orm}")
-    if only_db:
-        diffs.append(f"columns only in database: {only_db}")
-    for name in sorted(set(orm_columns) & set(db_columns)):
-        orm_nullable = bool(orm_columns[name].nullable)
-        db_nullable = bool(db_columns[name]["nullable"])
-        if orm_nullable != db_nullable:
-            diffs.append(f"column {name} nullable differs: orm={orm_nullable} db={db_nullable}")
-    return diffs
-
-
-def _primary_key_diffs(orm_table: sa.Table, reflected: dict[str, Any]) -> list[str]:
-    orm_pk = [column.name for column in orm_table.primary_key.columns]
-    db_pk = [str(column) for column in reflected["primary_key"]["constrained_columns"]]
-    if orm_pk != db_pk:
-        return [f"primary key differs: orm={orm_pk} db={db_pk}"]
-    return []
-
-
-def _foreign_key_diffs(orm_table: sa.Table, reflected: dict[str, Any]) -> list[str]:
-    orm_keys = sorted((fk.parent.name, fk.target_fullname) for fk in orm_table.foreign_keys)
-    db_keys = sorted(
-        (
-            str(item["constrained_columns"][0]),
-            f"{item['referred_schema']}.{item['referred_table']}.{item['referred_columns'][0]}",
-        )
-        for item in reflected["foreign_keys"]
-    )
-    if orm_keys != db_keys:
-        return [f"foreign keys differ: orm={orm_keys} db={db_keys}"]
-    return []
-
-
 def _index_diffs(
     orm_table: sa.Table,
     reflected: dict[str, Any],
@@ -152,10 +114,9 @@ async def _assert_parity(
 ) -> None:
     orm_table = model.__table__
     reflected = await _reflect(orm_table.name)
-    diffs: list[str] = []
-    diffs.extend(_column_diffs(orm_table, reflected))
-    diffs.extend(_primary_key_diffs(orm_table, reflected))
-    diffs.extend(_foreign_key_diffs(orm_table, reflected))
+    diffs = column_diffs(orm_table, reflected["columns"])
+    diffs.extend(primary_key_diffs(orm_table, reflected["primary_key"]))
+    diffs.extend(foreign_key_diffs(orm_table, reflected["foreign_keys"]))
     diffs.extend(_index_diffs(orm_table, reflected, specs))
     assert not diffs, f"{orm_table.name} schema mismatch:\n" + "\n".join(diffs)
 

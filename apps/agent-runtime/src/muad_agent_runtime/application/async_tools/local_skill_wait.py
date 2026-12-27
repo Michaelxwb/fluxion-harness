@@ -22,7 +22,7 @@ from muad_agent_core.sandbox import workspace_layout_from_settings
 from muad_agent_core.tools import ToolError
 from muad_agent_core.tools.outcome import tool_exception_outcome
 from muad_agent_core.tools.result import ToolCompleted, completed_event
-from muad_agent_core.tools.result_budget import derive_tool_result_budget
+from muad_agent_core.tools.result_budget import derive_tool_result_budget, preview_head_tail
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
@@ -49,7 +49,6 @@ from ...infrastructure.models.async_tools import ToolOperation
 from ...infrastructure.models.runtime import CanonicalEvent, RunRecord
 from ...metrics import TOOL_CALLS_METRIC, record_outcome
 from ..attachments.output_service import OutputArtifactWriter, OutputScope, register_verified_skill_outputs
-from ..attachments.tool_results import preview_head_tail
 from ..run_events import EventWriter
 from ..runtime_wakeup import arm_runtime_wakeup_on_commit
 from ..task_family import skill_family

@@ -1,0 +1,26 @@
+{
+  "before": [
+    {
+      "adapter": "SqlWorkspaceMetadataStore",
+      "late_size": 7,
+      "released_new": true
+    },
+    {
+      "adapter": "WorkerWorkspaceMetadataStore",
+      "late_size": 7,
+      "released_new": true
+    }
+  ],
+  "after": [
+    {
+      "adapter": "SqlWorkspaceMetadataStore",
+      "late_size": 0,
+      "released_new": false
+    },
+    {
+      "adapter": "WorkerWorkspaceMetadataStore",
+      "late_size": 0,
+      "released_new": false
+    }
+  ]
+}

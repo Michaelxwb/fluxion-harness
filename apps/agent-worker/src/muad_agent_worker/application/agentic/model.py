@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 import httpx
@@ -172,6 +172,12 @@ class ModelTarget:
             return None
 
 
+class ProviderFactory(Protocol):
+    def __call__(
+        self, *, base_url: str, model: str, api_key: SecretValue, client: httpx.AsyncClient,
+    ) -> ModelProvider: ...
+
+
 class CapacityModelPool:
     """按 Task 身份调用模型的工厂：每次请求一个容量租约。"""
 
@@ -186,7 +192,7 @@ class CapacityModelPool:
         deadline_at: datetime,
         http_client: httpx.AsyncClient,
         renew_interval_sec: float | None = None,
-        provider_factory: Callable[..., OpenAICompatibleProvider] | None = None,
+        provider_factory: ProviderFactory | None = None,
     ) -> None:
         self._capacity = capacity
         self._credentials = credentials
@@ -471,5 +477,6 @@ __all__ = [
     "FrozenMember",
     "ModelPoolError",
     "ModelTarget",
+    "ProviderFactory",
     "reserved_tokens",
 ]

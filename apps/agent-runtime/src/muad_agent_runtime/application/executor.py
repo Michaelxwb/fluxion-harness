@@ -60,6 +60,7 @@ from muad_agent_core.model.model_images import (
     input_tokens_for_reservation,
     prepared_images,
 )
+from muad_agent_core.model.provider import float_param, int_param
 from muad_agent_core.prompt import PromptSkill, prompt_skill
 from muad_agent_core.prompt.builder import SkillCatalog
 from muad_agent_core.prompt.unattended import resolve_zone
@@ -76,7 +77,6 @@ from muad_agent_core.tools import (
     ToolCapability,
     ToolCompleted,
     ToolDefinition,
-    ToolNotFoundError,
     ToolPolicy,
     ToolRegistry,
     ToolResult,
@@ -94,6 +94,7 @@ from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
     derive_tool_result_budget,
+    preview_head_tail,
     select_round_persists,
 )
 from muad_agent_tools.runtime.exports import (
@@ -141,6 +142,7 @@ from muad_contracts.platform_settings import (
     CompactionSettings,
     LocaleSettings,
     MemoryPolicySettings,
+    PlatformSettingsClient,
     TaskSettings,
 )
 from muad_logging import get_logger
@@ -193,11 +195,7 @@ from .attachments.output_service import (
     OutputScope,
     SkillOutputArtifactRegistrar,
 )
-from .attachments.tool_results import (
-    ArtifactResultWriter,
-    preview_head_tail,
-    reference_payload,
-)
+from .attachments.tool_results import ArtifactResultWriter, reference_payload
 from .attachments.tools import AttachmentToolSet
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
@@ -239,7 +237,7 @@ from .model_allocator import (
 from .model_call_trace import ModelCallTrace
 from .model_capacity_service import ModelCapacityService, SuccessReplayPending
 from .model_completion_evidence import AuditCallback
-from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
+from .ports import CredentialsClient, ResolveClient
 from .run_effective_risk import next_effective_risk, raise_effective_risk
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .schedule_draft_events import DraftReply
@@ -1218,6 +1216,7 @@ class AgentRunnerExecutor:
             if message_id
             else None
         )
+        defaults = execution_defaults_for(self._request)
         return AgentRunRequest(
             bound_tool=_bound_draft_tool(self._request.draft_action),
             reply_published=lambda: self._request.draft_reply.published,
@@ -1232,11 +1231,11 @@ class AgentRunnerExecutor:
             earlier_records=self._request.earlier_records,
             active_skills=self._request.active_skills,
             policy=agent_policy_for(self._request),
-            reply_locale=execution_defaults_for(self._request).locale,
+            reply_locale=defaults.locale,
             freeze_reply_locale=self._request.freeze_reply_locale,
-            reply_timezone=execution_defaults_for(self._request).timezone,
-            temperature=_float_param(params, "temperature"),
-            max_tokens=_int_param(params, "max_tokens"),
+            reply_timezone=defaults.timezone,
+            temperature=float_param(params, "temperature"),
+            max_tokens=int_param(params, "max_tokens"),
             params=params,
             deadline_at=self._request.deadline_at,
         )
@@ -3529,91 +3528,62 @@ def _adjudication_policy(
     workspace_sessions: bool = False,
     recorder: ToolCallRecorder | None = None,
 ) -> ToolPolicy:
-    """按配置的后端枚举**单一装配**审核后端（so / builtin / mcp 互斥，只装一种）。
-
-    未携带冻结设置时走 `AdjudicationConfigResolver.resolve()`（解析后即 validate）。选择 so/builtin
-    时不再解析 MCP；缺库/未配置路径由该后端返回 unavailable，交由 `settle(on_unavailable)`
-    收敛——不静默回落其它后端，从而保证"只走一种装配"。
-
-    返回的策略按 Run 作用域逐调用解析域/风险/前向窗口（`RiskDomainResolver`）；MCP 缺审核官
-    时 normal 仍走原策略（未配置=不审），Run/当前 high 改走 `backend=None`（缺省 fail-closed）。
-    """
+    """每次 Run 只装配一种审核后端。冻结设置仍需执行期校验。"""
     base = _frozen_tool_policy(request, workspace_sessions=workspace_sessions)
-    # 走 resolver 而不直接 from_env：resolver 会 validate，非法域档位在运行期也能兜住。
     settings = request.adjudication or AdjudicationConfigResolver.resolve()
-    # 冻结段来自快照（parse 路径）没经 resolver，这里补一次校验，执行期同样不放过非法配置。
     settings.validate()
+    backend = _adjudication_backend(settings, request, mcp_adapter)
+    # 从检查点恢复人工裁决。批准的调用原样重放，拒绝的调用必须拦截。
+    reviews = request.checkpoint.pending_reviews if request.checkpoint else ()
+    policy = AdjudicationPolicy(
+        base_policy=base,
+        backend=backend,
+        adjudicator_ref=backend_adjudicator_ref(backend) if backend is not None else "runtime:unavailable",
+        resolve_definition=registry.find,
+        approved_reviews=approved_call_ids(reviews),
+        rejected_reviews=rejected_call_ids(reviews),
+        settings=settings,
+        unattended=request.unattended,
+    )
+    return _RunScopeAdjudicationPolicy(
+        policy=policy,
+        base=base,
+        skills={skill.key: skill for skill in request.skills},
+        unattended=request.unattended,
+        effective_risk=request.effective_risk,
+        run_id=request.run_context.run_id if request.run_context else None,
+        tenant_id=request.run_context.tenant_id if request.run_context else None,
+        backend_unavailable=backend is None,
+        recorder=recorder,
+    )
 
-    def _make_policy(backend: AdjudicationBackend | None) -> AdjudicationPolicy:
-        def resolve_definition(name: str) -> ToolDefinition | None:
-            try:
-                return registry.get(name)
-            except ToolNotFoundError:
-                return None
 
-        # 断点 C：从（已回填 review_outcome 的）检查点记录推导人工裁决集合——
-        # 批准 → 跳过审核原样重放；拒绝 → 强制拦截（COMMAND_BLOCKED 终态）。
-        review_records = request.checkpoint.pending_reviews if request.checkpoint else ()
-        ref = (
-            backend_adjudicator_ref(backend)
-            if backend is not None
-            else "runtime:unavailable"
-        )
-        return AdjudicationPolicy(
-            base_policy=base,
-            backend=backend,
-            adjudicator_ref=ref,
-            resolve_definition=resolve_definition,
-            approved_reviews=approved_call_ids(review_records),
-            rejected_reviews=rejected_call_ids(review_records),
-            settings=settings,
-            unattended=request.unattended,
-        )
+def _adjudication_backend(
+    settings: AdjudicationSettings,
+    request: ExecutorRequest,
+    mcp_adapter: McpRuntimeAdapter | None,
+) -> AdjudicationBackend | None:
+    if settings.backend is AdjudicationBackendKind.SO:
+        return build_so_backend(settings.so_path, timeout_seconds=settings.so_timeout_seconds)
+    if settings.backend is AdjudicationBackendKind.BUILTIN:
+        return BuiltinVerifyAdjudicationBackend()
 
-    def _wrap(backend: AdjudicationBackend | None, *, backend_unavailable: bool = False) -> ToolPolicy:
-        return _RunScopeAdjudicationPolicy(
-            policy=_make_policy(backend),
-            base=base,
-            skills={skill.key: skill for skill in request.skills},
-            unattended=request.unattended,
-            effective_risk=request.effective_risk,
-            run_id=request.run_context.run_id if request.run_context else None,
-            tenant_id=request.run_context.tenant_id if request.run_context else None,
-            backend_unavailable=backend_unavailable,
-            recorder=recorder,
-        )
-
-    # 单一装配：按 kind 恰好选择一种后端，互斥、不回落。
-    kind = settings.backend
-    if kind is AdjudicationBackendKind.SO:
-        return _wrap(
-            build_so_backend(
-                settings.so_path, timeout_seconds=settings.so_timeout_seconds
-            )
-        )
-    if kind is AdjudicationBackendKind.BUILTIN:
-        return _wrap(BuiltinVerifyAdjudicationBackend())
-
-    # MCP（默认）：无适配器/无 COMMAND_ADJUDICATOR 能力声明 → 未配置审核官。
-    # normal 调用保持「未配置=不审」（仅原策略）；Run/当前 high 由 wrapper 改走 backend=None
-    # 的 policy 按 on_unavailable（缺省 FAIL_CLOSED）处置。激活审核却缺配置时打 WARN。
+    # 仅缺失 MCP 审核官时返回 None。普通调用走基础策略，高风险由 Run 策略按配置处理。
     if mcp_adapter is None or not request.mcp_servers:
-        if _adjudication_active(settings):
-            logger.warning(
-                "command adjudication enabled but no mcp adapter/mcp_servers; "
-                "adjudication is inactive for normal calls (deployment precondition missing)"
-            )
-        return _wrap(None, backend_unavailable=True)
-    servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
-    resolved = find_role(servers, COMMAND_ADJUDICATOR)
-    if resolved is None:
-        if _adjudication_active(settings):
-            logger.warning(
-                "command adjudication enabled but no COMMAND_ADJUDICATOR server declared; "
-                "adjudication is inactive for normal calls (deployment precondition missing)"
-            )
-        return _wrap(None, backend_unavailable=True)
-    return _wrap(McpAdjudicationBackend(resolved, mcp_adapter))
+        reason = "no mcp adapter/mcp_servers"
+    else:
+        servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
+        resolved = find_role(servers, COMMAND_ADJUDICATOR)
+        if resolved is not None:
+            return McpAdjudicationBackend(resolved, mcp_adapter)
+        reason = "no COMMAND_ADJUDICATOR server declared"
+    if _adjudication_active(settings):
+        logger.warning(
+            "command adjudication enabled but %s; "
+            "adjudication is inactive for normal calls (deployment precondition missing)",
+            reason,
+        )
+    return None
 
 
 def _register_tool_suspension(
@@ -3914,10 +3884,8 @@ def _context_compactor(
 
 def _output_budget_of(model: ResolvedModel) -> int | None:
     """冻结模型定义里的显式输出预算（`params.max_tokens`）；缺省/非法返回 None。"""
-    value = model.params.get("max_tokens")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return None
-    return value
+    value = int_param(model.params, "max_tokens")
+    return value if value is not None and value >= 1 else None
 
 
 def _summary_runner(
@@ -4110,15 +4078,3 @@ async def resolve_model_api_key(model: ResolvedModel) -> SecretValue:
     if model.api_key:
         return SecretValue(value=model.api_key, version="db")
     raise AppError(ErrorCode.CREDENTIAL_MISSING)
-
-
-def _float_param(params: Mapping[str, Any], key: str) -> float | None:
-    value = params.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
-
-
-def _int_param(params: Mapping[str, Any], key: str) -> int | None:
-    value = params.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) else None

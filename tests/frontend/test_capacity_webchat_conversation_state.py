@@ -28,18 +28,20 @@ DOM 交互与渲染留真实浏览器 E2E（S-110/S-111/E-106/B-103，TASK-112/1
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    SRC,
+    build_esm,
+    bundle_with_semi_stub,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/webchat"
 CONVERSATION_STATE_TS = MODULE / "conversationState.ts"
 USE_CONVERSATIONS_TS = MODULE / "hooks/useConversations.ts"
@@ -49,9 +51,6 @@ TYPES_TS = MODULE / "types.ts"
 CLIENT_TS = SRC / "api/client.ts"
 AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CONTEXT_A = "2c2c2c2c-2c2c-4c2c-8c2c-2c2c2c2c2c2c"
 ENTRY_A = "4a4a4a4a-4a4a-4a4a-8a4a-4a4a4a4a4a4a"
@@ -1080,18 +1079,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_conversation_state_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包会话状态模块（含真实 service/DTO/传输/配置投影）并执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -1123,28 +1113,9 @@ def _run_conversation_state_harness(tmp_path: Path) -> dict[str, Any]:
         harness = harness.replace(placeholder, value)
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'conversation-state.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "conversation-state.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -1154,8 +1125,7 @@ def conversation_state(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
 
 def test_b278_conversation_state_module_keeps_the_service_and_transport_boundaries() -> None:
     """真实 TS 编译产物 + 源码契约：只消费模块 service/typed DTO/共享传输，不复制默认与词条。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     source = _read(CONVERSATION_STATE_TS)
@@ -1201,24 +1171,16 @@ def test_b278_hook_binds_the_state_to_identity_boundaries_and_the_config_project
     tmp_path: Path,
 ) -> None:
     """`useConversations.ts` 真实编译产物 + 源码契约：只做接线，不复制状态/默认/词条。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     outfile = tmp_path / "use-conversations.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(USE_CONVERSATIONS_TS),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={outfile}",
-            "--external:react",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        USE_CONVERSATIONS_TS,
+        f"--outfile={outfile}",
+        "--external:react",
+        failure="useConversations.ts 编译失败",
     )
-    assert completed.returncode == 0, f"useConversations.ts 编译失败：{completed.stderr}"
     artifact = outfile.read_text(encoding="utf-8")
     for marker in ("useConversations", "createConversationState", "useSyncExternalStore"):
         assert marker in artifact, f"编译产物必须包含真实绑定符号：{marker}"

@@ -138,6 +138,10 @@ class ToolRegistry:
         self._model_name_for[definition.name] = model_name
         self._model_tools = None
 
+    def find(self, name: str) -> ToolDefinition | None:
+        """Look up a registry name without resolving provider aliases."""
+        return self._items.get(name)
+
     def get(self, name: str) -> ToolDefinition:
         try:
             return self._items[name]

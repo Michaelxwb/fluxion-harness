@@ -43,7 +43,6 @@ def build_workspace_store(
         metadata=metadata,
         sandbox_mount=None if dev_unsafe else WORKSPACE_MOUNT,
         quota=WorkspaceQuotaPolicy.from_layout(layout),
-        usage=metadata,
         on_quota_rejected=record_workspace_quota_rejected,
     )
 

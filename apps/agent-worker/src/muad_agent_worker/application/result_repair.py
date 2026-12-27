@@ -8,6 +8,7 @@ from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
+from muad_agent_core.tools.result_budget import preview_head_tail
 from muad_contracts import CompletionMode, TaskStatus, TerminalStatus, WaitKind, canonical_json
 from muad_logging import get_logger
 from pydantic import JsonValue
@@ -18,7 +19,6 @@ from sqlalchemy.orm import aliased, load_only
 from ..infrastructure.models.runtime_operations import RuntimeResultOutbox as Outbox
 from ..infrastructure.models.task import TaskEvent as Event
 from ..infrastructure.models.task import TaskExecution as Task
-from .agentic.artifacts import preview_head_tail
 from .task_events import EntityType, TaskEventType
 from .terminal_tasks import TerminalChange, has_result_owner, lock_task_tree, result_values
 

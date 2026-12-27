@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import pytest
 from muad_agent_core.sandbox import (
     WorkspaceLayout,
-    WorkspaceLeaseRecord,
     WorkspaceQuotaExceeded,
     WorkspaceQuotaPolicy,
     WorkspaceStore,
@@ -16,39 +14,13 @@ from muad_agent_core.sandbox import (
 )
 from muad_agent_runtime.application.executor import is_workspace_cleanup_trigger
 
+from tests.workspace_metadata import MemoryWorkspaceMetadata
+
 pytestmark = pytest.mark.unit
 
 
-class _Metadata:
-    def __init__(self) -> None:
-        self.released: list[uuid.UUID] = []
-
-    async def acquire(self, **kwargs: str) -> WorkspaceLeaseRecord:
-        return WorkspaceLeaseRecord(
-            id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
-            execution_id=str(kwargs["execution_id"]),
-            lease_until=datetime.now(UTC) + timedelta(minutes=5),
-        )
-
-    async def release(self, lease_id: uuid.UUID) -> None:
-        self.released.append(lease_id)
-
-
-class _Usage:
-    def __init__(self, workspace: WorkspaceUsage, user: WorkspaceUsage) -> None:
-        self._workspace = workspace
-        self._user = user
-
-    async def workspace_usage(self, workspace_id: uuid.UUID) -> WorkspaceUsage:
-        return self._workspace
-
-    async def user_usage(self, tenant_id: str, user_id: str) -> WorkspaceUsage:
-        return self._user
-
-
-def _store(tmp_path, usage: WorkspaceUsage) -> tuple[WorkspaceStore, _Metadata]:
-    metadata = _Metadata()
+def _store(tmp_path, usage: WorkspaceUsage) -> tuple[WorkspaceStore, MemoryWorkspaceMetadata]:
+    metadata = MemoryWorkspaceMetadata(usage)
     layout = WorkspaceLayout(
         root=tmp_path / "workspaces",
         quota_bytes=100,
@@ -58,10 +30,9 @@ def _store(tmp_path, usage: WorkspaceUsage) -> tuple[WorkspaceStore, _Metadata]:
     )
     store = WorkspaceStore(
         layout=layout,
-        metadata=metadata,  # type: ignore[arg-type]
+        metadata=metadata,
         sandbox_mount=None,
         quota=WorkspaceQuotaPolicy.from_layout(layout),
-        usage=_Usage(usage, usage),  # type: ignore[arg-type]
     )
     return store, metadata
 
@@ -104,11 +75,12 @@ async def test_over_quota_blocks_normal_but_not_maintenance(tmp_path) -> None:
         await store.acquire(
             tenant_id=tenant, user_id=user, agent_id=agent, execution_id="blocked"
         )
-    assert metadata.released
+    assert not metadata.records and not metadata.released
 
     lease = await store.acquire(
         tenant_id=tenant, user_id=user, agent_id=agent, execution_id="maintenance",
         quota_exempt=True,
     )
     assert lease.quota_warning is None
-    await store.release(lease)
+    assert await store.finish(lease) == WorkspaceUsage(0, 0)
+    assert metadata.released == [lease.record.id]

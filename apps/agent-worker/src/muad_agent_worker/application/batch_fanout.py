@@ -25,6 +25,7 @@ from muad_contracts import (
     TaskType,
     canonical_json,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from sqlalchemy import false, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -33,7 +34,6 @@ from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import TaskExecution
 from .execution_lease import ExecutionIdentity
 from .platform_settings import resolve_platform_settings
-from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .task_service import INITIAL_PRIORITY
 
 BATCH_PLAN_KEY = "batch"

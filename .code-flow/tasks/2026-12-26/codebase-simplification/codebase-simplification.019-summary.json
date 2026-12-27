@@ -1,0 +1,389 @@
+{
+ "base": "ab93d1fba8c5cad040b170b0fe0e31a53716800b",
+ "scope": "Warm standalone GET only. Real localhost TCP with FastAPI in same CPU process. 8 independent process launches, rotating old/new pairs within each, 4 callers and 2 connection ownership modes, 32 requests per window. Explicit NO_PROXY for localhost in probe only. No service or cluster extrapolation. Raw timings 019-direct-1 to 019-direct-8. 019-initial-* are prior diagnostics without URL pre-parsing. initial-cost2 used macOS system proxy (new connection per request); initial-direct-1 and -2 bypassed proxy. Different link modes are not pooled.",
+ "summary": {
+  "old": {
+   "count": 16384,
+   "GET": 16384,
+   "new_connections": 0,
+   "cpu_us": 833.049,
+   "req_s": 1056.038,
+   "p50_us": 903.33,
+   "p95_us": 1096.42,
+   "p99_us": 1389.04
+  },
+  "new": {
+   "count": 16384,
+   "GET": 16384,
+   "new_connections": 0,
+   "cpu_us": 829.539,
+   "req_s": 1059.323,
+   "p50_us": 892.04,
+   "p95_us": 1091.88,
+   "p99_us": 1396.67
+  }
+ },
+ "delta_percent": {
+  "cpu_us": -0.4213,
+  "req_s": 0.3111,
+  "p50_us": -1.2498,
+  "p95_us": -0.4141,
+  "p99_us": 0.5493
+ },
+ "rounds": [
+  {
+   "old": {
+    "wall_us_per_request": 984.427,
+    "cpu_us_per_request": 872.167,
+    "req_s": 1015.819,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 937.17,
+    "p95": 1235.67,
+    "p99": 1550.04
+   },
+   "new": {
+    "wall_us_per_request": 981.894,
+    "cpu_us_per_request": 866.726,
+    "req_s": 1018.44,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 926.54,
+    "p95": 1223.46,
+    "p99": 1566.17
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 924.19,
+    "cpu_us_per_request": 810.097,
+    "req_s": 1082.028,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 895.92,
+    "p95": 1023.92,
+    "p99": 1215.71
+   },
+   "new": {
+    "wall_us_per_request": 913.514,
+    "cpu_us_per_request": 802.485,
+    "req_s": 1094.675,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 879.21,
+    "p95": 1013.79,
+    "p99": 1140.79
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 907.256,
+    "cpu_us_per_request": 796.053,
+    "req_s": 1102.225,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 887.88,
+    "p95": 990.96,
+    "p99": 1060.67
+   },
+   "new": {
+    "wall_us_per_request": 912.132,
+    "cpu_us_per_request": 800.928,
+    "req_s": 1096.332,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 875.38,
+    "p95": 1017.96,
+    "p99": 1213.67
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 911.112,
+    "cpu_us_per_request": 799.217,
+    "req_s": 1097.56,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 889.88,
+    "p95": 982.62,
+    "p99": 1056.92
+   },
+   "new": {
+    "wall_us_per_request": 913.079,
+    "cpu_us_per_request": 801.31,
+    "req_s": 1095.195,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 880.46,
+    "p95": 1002.33,
+    "p99": 1117.42
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 960.648,
+    "cpu_us_per_request": 846.709,
+    "req_s": 1040.964,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 907.54,
+    "p95": 1159.12,
+    "p99": 1448.17
+   },
+   "new": {
+    "wall_us_per_request": 953.546,
+    "cpu_us_per_request": 836.995,
+    "req_s": 1048.718,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 894.38,
+    "p95": 1105.83,
+    "p99": 1428.0
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 986.702,
+    "cpu_us_per_request": 870.779,
+    "req_s": 1013.478,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 941.92,
+    "p95": 1091.33,
+    "p99": 1279.5
+   },
+   "new": {
+    "wall_us_per_request": 959.698,
+    "cpu_us_per_request": 844.266,
+    "req_s": 1041.994,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 924.33,
+    "p95": 1069.12,
+    "p99": 1160.12
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 986.44,
+    "cpu_us_per_request": 865.769,
+    "req_s": 1013.747,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 916.79,
+    "p95": 1254.17,
+    "p99": 1554.88
+   },
+   "new": {
+    "wall_us_per_request": 1000.631,
+    "cpu_us_per_request": 877.812,
+    "req_s": 999.369,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 907.88,
+    "p95": 1286.08,
+    "p99": 1618.54
+   }
+  },
+  {
+   "old": {
+    "wall_us_per_request": 914.711,
+    "cpu_us_per_request": 803.6,
+    "req_s": 1093.242,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 888.96,
+    "p95": 1007.79,
+    "p99": 1107.38
+   },
+   "new": {
+    "wall_us_per_request": 917.503,
+    "cpu_us_per_request": 805.787,
+    "req_s": 1089.915,
+    "connections": 0,
+    "GET": 2048,
+    "p50": 879.54,
+    "p95": 1003.08,
+    "p99": 1202.88
+   }
+  }
+ ],
+ "role_and_pool": {
+  "connector/owned": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 861.276,
+    "req_s": 1026.354,
+    "p50_us": 938.88,
+    "p95_us": 1137.83,
+    "p99_us": 1344.62
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 855.476,
+    "req_s": 1030.848,
+    "p50_us": 933.25,
+    "p95_us": 1130.08,
+    "p99_us": 1334.5
+   }
+  },
+  "connector/shared": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 817.237,
+    "req_s": 1076.448,
+    "p50_us": 893.42,
+    "p95_us": 1046.88,
+    "p99_us": 1183.62
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 800.108,
+    "req_s": 1092.877,
+    "p50_us": 881.42,
+    "p95_us": 1005.33,
+    "p99_us": 1103.75
+   }
+  },
+  "gateway/owned": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 866.331,
+    "req_s": 1018.097,
+    "p50_us": 912.08,
+    "p95_us": 1235.33,
+    "p99_us": 1644.67
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 899.88,
+    "req_s": 985.122,
+    "p50_us": 901.71,
+    "p95_us": 1160.88,
+    "p99_us": 1569.92
+   }
+  },
+  "gateway/shared": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 851.105,
+    "req_s": 1035.18,
+    "p50_us": 910.04,
+    "p95_us": 1205.79,
+    "p99_us": 1441.04
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 850.444,
+    "req_s": 1035.031,
+    "p50_us": 900.33,
+    "p95_us": 1233.12,
+    "p99_us": 1599.38
+   }
+  },
+  "runtime/owned": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 812.918,
+    "req_s": 1078.088,
+    "p50_us": 898.46,
+    "p95_us": 1032.46,
+    "p99_us": 1125.71
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 806.936,
+    "req_s": 1086.946,
+    "p50_us": 887.62,
+    "p95_us": 1044.04,
+    "p99_us": 1217.04
+   }
+  },
+  "runtime/shared": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 827.32,
+    "req_s": 1062.808,
+    "p50_us": 901.17,
+    "p95_us": 1092.29,
+    "p99_us": 1377.88
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 820.316,
+    "req_s": 1070.618,
+    "p50_us": 888.83,
+    "p95_us": 1129.33,
+    "p99_us": 1428.0
+   }
+  },
+  "worker/owned": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 817.8,
+    "req_s": 1072.262,
+    "p50_us": 899.71,
+    "p95_us": 1040.25,
+    "p99_us": 1214.21
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 802.508,
+    "req_s": 1092.044,
+    "p50_us": 887.04,
+    "p95_us": 1021.38,
+    "p99_us": 1166.42
+   }
+  },
+  "worker/shared": {
+   "old": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 810.404,
+    "req_s": 1083.585,
+    "p50_us": 891.71,
+    "p95_us": 1024.75,
+    "p99_us": 1212.75
+   },
+   "new": {
+    "count": 2048,
+    "GET": 2048,
+    "new_connections": 0,
+    "cpu_us": 800.641,
+    "req_s": 1091.841,
+    "p50_us": 883.38,
+    "p95_us": 1019.17,
+    "p99_us": 1143.71
+   }
+  }
+ }
+}

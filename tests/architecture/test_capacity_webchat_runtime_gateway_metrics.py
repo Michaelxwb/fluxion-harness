@@ -439,7 +439,7 @@ def test_b298_gateway_catalog_covers_sse_connections_buffers_pools_and_delivery(
     assert catalog[gateway_metrics.HTTP_POOL_WAIT_METRIC] == ("counter", ("pool",))
     assert catalog[gateway_metrics.CHANNEL_DELIVERY_METRIC] == ("counter", ("status",))
     # 既有目录保持：本任务只补 SSE/池/交付，不重写既有指标名与 label。
-    assert catalog[gateway_metrics.PLATFORM_SETTINGS_FETCH_METRIC] == (
+    assert catalog["platform_settings_fetch_total"] == (
         "counter",
         ("caller", "result"),
     )
@@ -658,12 +658,19 @@ def test_b298_runtime_model_capacity_settlement_and_unknown_are_visible() -> Non
     assert _metric_references(reserve, "MODEL_CAPACITY_METRIC") >= 1
     assert _metric_references(tree, "MODEL_CAPACITY_METRIC") >= 2
     settle = _class_method(tree, "ModelControlService", "_settle_terminal_flow")
-    assert _metric_references(settle, "MODEL_SETTLEMENT_METRIC") >= 1
+    assert len(_calls(settle, "_publish_settlement")) == 1
+    publish = _class_method(tree, "ModelControlService", "_publish_settlement")
+    assert {
+        ast.unparse(call.args[1])
+        for call in _calls(publish, "record_outcome")
+        if _is_metric_name(call.args[0], "MODEL_SETTLEMENT_METRIC")
+    } == {"error.code", "settled.state"}
     unknown_flow = _class_method(tree, "ModelControlService", "_settle_unknown_flow")
     assert any(
         isinstance(item, ast.Constant) and item.value == "UNKNOWN"
         for item in ast.walk(unknown_flow)
     ), "UNKNOWN retention must stay explicit"
+    assert _metric_references(unknown_flow, "MODEL_SETTLEMENT_METRIC") >= 1
     renew = _class_method(tree, "ModelControlService", "renew")
     assert _metric_references(renew, "MODEL_LEASE_LOST_METRIC") >= 1
     sweep_source = (

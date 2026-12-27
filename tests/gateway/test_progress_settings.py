@@ -29,20 +29,20 @@ from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
 from muad_api.metrics import render_metrics
+from muad_api.platform_settings import (
+    PLATFORM_SETTINGS_PATH,
+    ConsolePlatformSettingsClient,
+)
 from muad_contracts import DeliveryRouteInput
 from muad_contracts.im import DeliveryKind
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_im_gateway.application import inbound
 from muad_im_gateway.application.inbound import InboundPipeline
 from muad_im_gateway.application.platform_settings import resolve_reply_settings
-from muad_im_gateway.application.ports import PlatformSettingsSnapshot
 from muad_im_gateway.application.sse import SseEvent
 from muad_im_gateway.channels.fake import FakeChannelAdapter
 from muad_im_gateway.channels.routed import RoutedChannelAdapter
 from muad_im_gateway.infrastructure.dedupe import NullDedupeStore
-from muad_im_gateway.infrastructure.platform_settings_client import (
-    PLATFORM_SETTINGS_PATH,
-    ConsolePlatformSettingsClient,
-)
 
 
 def _snapshot(settings: dict[str, object], *, revision: int = 1) -> PlatformSettingsSnapshot:
@@ -226,7 +226,7 @@ async def test_b03_client_uses_internal_contract_and_records_failed_metric() -> 
 
     before = _gateway_failed_total()
     client = ConsolePlatformSettingsClient(
-        "http://console", service_token="tok", transport=httpx.MockTransport(handler)
+        "http://console", caller="gateway", service_token="tok", transport=httpx.MockTransport(handler)
     )
     try:
         with pytest.raises(AppError):

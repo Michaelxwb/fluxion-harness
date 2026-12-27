@@ -1,0 +1,19 @@
+{
+  "phase": "C to D",
+  "stage": "history before first D send",
+  "replays": 1,
+  "same_run": true,
+  "extra_model_calls": 0,
+  "endpoint": "GET /api/v1/webchat/conversations/{id}",
+  "status": 500,
+  "code": "COMMON_INTERNAL_ERROR",
+  "runtime": [
+    "get_conversation",
+    "_webchat_settings",
+    "fetch_snapshot",
+    "httpx.ConnectTimeout"
+  ],
+  "final_status": "failed",
+  "last_verified": "codebase-simplification.036-rollback-attempt1.json",
+  "finished_rollback": false
+}

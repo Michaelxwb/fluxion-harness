@@ -22,6 +22,7 @@ from muad_contracts import (
     delivery_target_key,
 )
 from muad_contracts.im import DeliveryKind, InboundEvent, message_stream_id
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_im_gateway.application.inbound import (
     DEDUPE_TTL_SEC,
     DELTA_FLUSH_INTERVAL_SEC,
@@ -29,10 +30,6 @@ from muad_im_gateway.application.inbound import (
 )
 from muad_im_gateway.application.inbound_ownership import Entry, Shard
 from muad_im_gateway.application.inbound_streams import MAX_ATTEMPTS, InboundStreamConsumer, _Delivery
-from muad_im_gateway.application.ports import (
-    NullPlatformSettingsClient,
-    PlatformSettingsSnapshot,
-)
 from muad_im_gateway.application.runtime_client import SseEvent
 from muad_im_gateway.channels.base import ChannelAdapterUnavailable, ChannelRegistry
 from muad_im_gateway.channels.fake import FakeChannelAdapter
@@ -152,33 +149,39 @@ def _streamed_chunks(adapter: FakeChannelAdapter) -> list[tuple[str, ...]]:
     return [chunks for _route, chunks in adapter.streamed]
 
 
-async def test_unbound_message_prompts_bind(catalog: MessageCatalog) -> None:
+@pytest.mark.parametrize("text", ["消息", "/new", "/skills", "/stop"])
+@pytest.mark.parametrize("missing", ["platform_user_id", "agent_id"])
+async def test_unbound_message_prompts_bind(catalog: MessageCatalog, text: str, missing: str) -> None:
     console = FakeConsoleClient()
-    console.resolve_response = resolved_response(bound=False)
+    console.resolve_response = resolved_response().model_copy(update={missing: None, "bound": False})
     runtime = FakeRuntimeClient()
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope())
+    assert await pipeline.handle(adapter, make_envelope(text)) is True
+    assert len(console.resolve_calls) == 1
 
     assert _sent_texts(adapter) == ["请先使用 /bind <绑定码> 完成身份绑定"]
-    assert runtime.run_requests == []
+    assert not runtime.run_requests and not runtime.cancel_calls and not runtime.conversations
 
 
-async def test_unauthorized_message_replies_denied(catalog: MessageCatalog) -> None:
+@pytest.mark.parametrize("text", ["消息", "/new", "/skills", "/stop"])
+async def test_unauthorized_message_replies_denied(catalog: MessageCatalog, text: str) -> None:
     console = FakeConsoleClient()
     console.resolve_response = resolved_response(bound=True, authorized=False)
     runtime = FakeRuntimeClient()
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope())
+    assert await pipeline.handle(adapter, make_envelope(text)) is True
+    assert len(console.resolve_calls) == 1
 
     assert _sent_texts(adapter) == ["当前账号未获得该智能体使用权限"]
-    assert runtime.run_requests == []
+    assert not runtime.run_requests and not runtime.cancel_calls and not runtime.conversations
 
 
-async def test_authorized_message_dispatches_run(catalog: MessageCatalog) -> None:
+@pytest.mark.parametrize("text", ["你好", "/new arg", "/confirm"])
+async def test_authorized_message_dispatches_run(catalog: MessageCatalog, text: str) -> None:
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()
     runtime = FakeRuntimeClient(
@@ -192,7 +195,7 @@ async def test_authorized_message_dispatches_run(catalog: MessageCatalog) -> Non
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope(text="你好"))
+    await pipeline.handle(adapter, make_envelope(text=text))
 
     assert len(runtime.run_requests) == 1
     request = runtime.run_requests[0]
@@ -201,7 +204,7 @@ async def test_authorized_message_dispatches_run(catalog: MessageCatalog) -> Non
     assert request.channel.bot_id == "bot-1"
     assert request.channel.external_conversation_id == "conv-1"
     assert request.message.id == "msg-1"
-    assert request.message.text == "你好"
+    assert request.message.text == text
     assert _streamed_chunks(adapter) == [("你好",)]
     assert _sent_texts(adapter) == []
 
@@ -1279,6 +1282,29 @@ async def test_reply_once_cancelled_wait_reuses_delivery_key() -> None:
     await session.reply_once("test")
     assert len(sink.commands) == 2
     assert sink.commands[0]["delivery_key"] == sink.commands[1]["delivery_key"]
+
+
+@pytest.mark.parametrize("text", ["消息", "/stop"])
+async def test_unknown_admission_rechecks_owner_before_reply(catalog: MessageCatalog, text: str) -> None:
+    console, runtime = FakeConsoleClient(), FakeRuntimeClient()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+    adapter, envelope = FakeChannelAdapter(), make_envelope(text)
+    seen = await pipeline._reserve_seen(envelope, False)
+    assert seen is not None
+    await pipeline._defer_admission(seen)
+    console.resolve_error = AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    assert await pipeline.handle(adapter, envelope) is None
+    assert not _sent_texts(adapter)
+    console.resolve_error = None
+    console.resolve_response = resolved_response(authorized=False)
+    result = await pipeline.handle(adapter, envelope)
+    if text == "/stop":
+        assert result is True
+        assert _sent_texts(adapter) == ["当前账号未获得该智能体使用权限"]
+    else:
+        assert result is None and not _sent_texts(adapter)
+    assert len(console.resolve_calls) == 2
+    assert not runtime.run_requests and not runtime.cancel_calls
 
 
 async def test_stop_reclaim_unknown_and_reply_failure_preserve_original_command(

@@ -12,6 +12,7 @@ from typing import Any
 
 from muad_agent_core.tools import reference_payload as _shared_reference_payload
 from muad_agent_core.tools.outcome import visible_nul
+from muad_agent_core.tools.result_budget import preview_head_tail as _preview_head_tail
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,19 +33,6 @@ TOOL_RESULT_ARTIFACT_TYPE = "TOOL_RESULT"
 
 def _storage_key(tenant_id: str, run_id: uuid.UUID, artifact_id: uuid.UUID) -> str:
     return f"tools/{tenant_id}/{run_id}/{artifact_id}/result.bin"
-
-
-def preview_head_tail(text: str, *, head_bytes: int, tail_bytes: int) -> str:
-    """头尾预览：按 **UTF-8 字节**截，截断处不切断多字节字符（用 `errors="ignore"` 丢掉残字节）。"""
-    data = text.encode("utf-8")
-    if head_bytes < 0 or tail_bytes < 0:
-        raise ValueError("preview head/tail bytes must be >= 0")
-    if len(data) <= head_bytes + tail_bytes:
-        return text
-    head = data[:head_bytes].decode("utf-8", errors="ignore")
-    tail = data[len(data) - tail_bytes :].decode("utf-8", errors="ignore") if tail_bytes else ""
-    omitted = len(data) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
-    return f"{head}\n…（中间 {omitted} 字节已省略）…\n{tail}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +136,7 @@ class ArtifactResultWriter:
         data, artifact_id = text.encode("utf-8"), uuid.uuid4()
         key = _storage_key(tenant, run, artifact_id)
         checksum = "sha256:" + hashlib.sha256(data).hexdigest()
-        preview = preview_head_tail(text, head_bytes=head, tail_bytes=tail)
+        preview = _preview_head_tail(text, head_bytes=head, tail_bytes=tail)
         if count := preview.count("\x00"):
             record_counter(NUL_REPLACEMENTS_TOTAL, count, {"layer": "preview"})
             logger.warning(

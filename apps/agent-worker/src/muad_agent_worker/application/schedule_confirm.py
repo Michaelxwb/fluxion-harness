@@ -52,11 +52,7 @@ from .schedule_destination import is_bound
 from .schedule_drafts import draft_what, effective_name, update_diff
 from .schedule_quota import ScheduleQuota, ensure_schedule_capacity
 from .submissions import SubmissionEndpoint, TaskSubmissionService
-from .task_command_preflight import (
-    payload_adjudication_settings,
-    payload_skill_risk,
-    scan_task_payload,
-)
+from .task_command_preflight import check_task_commands
 from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 
 DRAFT_STATUS_PENDING = str(DraftStatus.PENDING)
@@ -260,37 +256,14 @@ class ScheduleConfirmService:
         self._check_hash(draft, request)
         self._check_state(draft)
         await self._check_reference(draft, identity.tenant_id, surface, ref)
-        # Serialize version checks before writing confirmation or route rows.
-        target = None
-        if draft.kind == str(DraftKind.UPDATE):
-            target = await self._locked_schedule(draft)
-            self._check_cas(target, draft)
-        else:
-            if self._quota is None:
-                raise RuntimeError("confirm quota is required for CREATE")
-            await ensure_schedule_capacity(
-                self._session,
-                tenant_id=draft.tenant_id,
-                owner_user_id=draft.owner_user_id,
-                quota=self._quota,
-            )
+        target = await self._confirmation_target(draft)
         if dispatch_check is not None:
             draft.preview_json = {**draft.preview_json, "dispatch_check": dispatch_check}
         body = payload_request(draft)
         if request.name and request.name != effective_name(body):
             raise AppError(ErrorCode.SCHEDULE_DRAFT_INVALID, data={"reason": "REPREVIEW_NAME"})
         ensure_delivery_supported(body)
-        command_decision = scan_task_payload(
-            body,
-            settings=payload_adjudication_settings(body),
-            skill_risk=payload_skill_risk(body),
-        )
-        if command_decision is not None:
-            # RULE-05：显式声明的高风险命令在创建期拒绝，而不是等到执行时才失败。
-            raise AppError(
-                ErrorCode.COMMON_VALIDATION_ERROR,
-                data={"reason": "TASK_COMMAND_BLOCKED", "decision": command_decision},
-            )
+        check_task_commands(body)
         delivery_route_id = await self._delivery_route_id(draft, body)
         await self._mark_confirmed(draft, identity.actor_user_id, surface, ref)
         if target is None:
@@ -309,6 +282,22 @@ class ScheduleConfirmService:
         }
         await self._record(draft, schedule, response, identity, idempotency_key, fingerprint)
         return response, changed
+
+    async def _confirmation_target(self, draft: TaskScheduleDraft) -> TaskSchedule | None:
+        """更新时锁住目标并复核版本，创建时锁定用户配额。"""
+        if draft.kind == str(DraftKind.UPDATE):
+            target = await self._locked_schedule(draft)
+            self._check_cas(target, draft)
+            return target
+        if self._quota is None:
+            raise RuntimeError("confirm quota is required for CREATE")
+        await ensure_schedule_capacity(
+            self._session,
+            tenant_id=draft.tenant_id,
+            owner_user_id=draft.owner_user_id,
+            quota=self._quota,
+        )
+        return None
 
     async def reject(
         self,
@@ -371,6 +360,8 @@ class ScheduleConfirmService:
                 TaskScheduleDraft.is_deleted.is_(False),
             )
             .with_for_update()
+            # 预检持有同一 ORM 实例，锁后必须重新读入所有者和消费状态。
+            .execution_options(populate_existing=True)
         )
         if draft is None or draft.owner_user_id != identity.actor_user_id:
             raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)

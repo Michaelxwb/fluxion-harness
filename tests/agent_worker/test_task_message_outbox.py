@@ -349,7 +349,7 @@ class _FlakySettings:
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
         if self.fail:
             raise RuntimeError("settings unavailable")
-        from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         return PlatformSettingsSnapshot(revision=1, settings={})
 

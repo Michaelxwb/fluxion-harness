@@ -15,6 +15,7 @@
  */
 
 import { CHAT_AUTH_SCOPE, chatContextForScope } from '../../../api/authScope';
+import { apiErrorBody } from '../../../api/client';
 import { taskCenterErrorCode } from '../services/taskCenterApi';
 import { isWebchatAuthError } from '../services/webchatApi';
 import type {
@@ -24,7 +25,6 @@ import type {
   ScheduleDetail,
   ExecutionDetail,
   ScheduleListItem,
-  ScheduleListPage,
   ScheduleMode,
   ScheduleStatus,
   TaskCenterBadges,
@@ -100,11 +100,12 @@ export interface ScheduleListController {
   subscribe(listener: (state: ScheduleListState) => void): () => void;
   /** 当前筛选与页码的显式读取（首屏由 Tab 挂载触发，后续都由用户动作触发）。 */
   load(): Promise<void>;
-  /** 保留当前内容的刷新（失败不清空）。 */
+  /** 同查询刷新只保留仍可见的内容。 */
   refresh(): Promise<void>;
   setFilter(patch: Partial<ScheduleFilters>): Promise<void>;
   setPage(page: number): Promise<void>;
   setPageSize(pageSize: number): Promise<void>;
+  invalidate(): void;
   dispose(): void;
 }
 
@@ -164,8 +165,8 @@ export function emptyScheduleDetailState(): ScheduleDetailState {
   };
 }
 
-/** 分页参数只发送调用方已知的值：运行列表首屏固定 10 条，翻页沿用服务端返回的 page_size。 */
-function pageQuery(page: number, pageSize: number): WebchatPageQuery {
+/** 列表和触发历史各用自己的首屏大小，后续仅传服务端返回的正页大小。 */
+export function pageQuery(page: number, pageSize: number): WebchatPageQuery {
   const query: WebchatPageQuery = { page };
   if (pageSize > 0) query.page_size = pageSize;
   return query;
@@ -193,68 +194,72 @@ interface ListRuntime {
   listeners: Set<(state: ScheduleListState) => void>;
 }
 
-function publishList(runtime: ListRuntime): void {
-  const snapshot = runtime.state;
-  for (const listener of [...runtime.listeners]) listener(snapshot);
-}
-
 function setListState(runtime: ListRuntime, patch: Partial<ScheduleListState>): void {
-  runtime.state = { ...runtime.state, ...patch };
-  publishList(runtime);
+  const state = { ...runtime.state, ...patch };
+  runtime.state = state;
+  for (const listener of [...runtime.listeners]) listener(state);
 }
 
-function applyListPage(runtime: ListRuntime, page: ScheduleListPage): void {
-  setListState(runtime, {
-    phase: 'READY',
-    items: page.items,
-    page: page.page,
-    pageSize: page.page_size,
-    total: page.total,
-    errorCode: null
-  });
+export function taskAccessDenied(error: unknown, code: string): boolean {
+  return isNotFoundCode(code) || code === 'FORBIDDEN' || isWebchatAuthError(error);
 }
 
-async function requestList(runtime: ListRuntime): Promise<void> {
+export function listFailure(error: unknown, hasRows: boolean) {
+  // 共享拦截器也可能直接拒绝业务封套，离线异常的顶层 code 不代表业务拒绝。
+  const body = apiErrorBody(error);
+  const errorCode = typeof body?.msg === 'string' && typeof body.code === 'string' && body.code !== '0'
+    ? body.code : taskCenterErrorCode(error);
+  return hasRows && !taskAccessDenied(error, errorCode)
+    ? { phase: 'READY' as const, errorCode }
+    : { phase: 'ERROR' as const, errorCode, items: [], total: 0 };
+}
+
+type ListTarget = Pick<ScheduleListState, 'filters' | 'page' | 'pageSize'>;
+
+async function requestList(runtime: ListRuntime, target?: Partial<ListTarget>): Promise<void> {
+  const { state, port } = runtime;
+  const { filters = state.filters, pageSize = state.pageSize } = target ?? {};
+  const scopeChanged = filters.agentId !== state.filters.agentId;
+  const reset = scopeChanged || pageSize !== state.pageSize ||
+    filters.status !== state.filters.status || filters.mode !== state.filters.mode;
+  const page = reset ? 1 : target?.page ?? state.page;
+  const same = !reset && page === state.page;
+  if (target && same && state.phase === 'READY' && state.errorCode === null) return;
+
   const epoch = ++runtime.epoch;
-  const { filters, page, pageSize } = runtime.state;
-  // 有旧内容时保持 READY（轻量 loading），首屏才显示骨架。
-  setListState(runtime, { phase: runtime.state.items.length > 0 ? 'READY' : 'LOADING' });
+  const identity = chatContextForScope(CHAT_AUTH_SCOPE);
+  const current = () => runtime.epoch === epoch && identity === chatContextForScope(CHAT_AUTH_SCOPE);
+  const keep = same && state.items.length > 0;
+  setListState(runtime, {
+    filters, page, pageSize, phase: keep ? 'READY' : 'LOADING', errorCode: null,
+    ...(same ? {} : { items: [], total: 0 }),
+    ...(scopeChanged ? { badges: null, badgesErrorCode: null } : {})
+  });
 
-  const listTask = runtime.port
-    .listSchedules({
-      ...agentQuery(filters.agentId),
-      ...(filters.status === null ? {} : { status: filters.status }),
-      ...(filters.mode === null ? {} : { mode: filters.mode }),
-      ...pageQuery(page, pageSize)
-    })
-    .then(
-      (result) => {
-        if (runtime.epoch !== epoch) return;
-        applyListPage(runtime, result);
-      },
-      (error: unknown) => {
-        if (runtime.epoch !== epoch) return;
-        // 刷新失败保留有效旧内容；只有一条都没有时才是错误态。
-        setListState(runtime, {
-          phase: runtime.state.items.length > 0 ? 'READY' : 'ERROR',
-          errorCode: taskCenterErrorCode(error)
-        });
-      }
-    );
-
-  // 徽标与列表同一 Agent 范围；徽标失败不阻塞列表，也不清空旧徽标。
-  const badgeTask = runtime.port.getBadges(agentQuery(filters.agentId)).then(
-    (badges) => {
-      if (runtime.epoch !== epoch) return;
-      setListState(runtime, { badges, badgesErrorCode: null });
+  const agent = agentQuery(filters.agentId);
+  const list = port.listSchedules({
+    ...agent,
+    ...(filters.status === null ? {} : { status: filters.status }),
+    ...(filters.mode === null ? {} : { mode: filters.mode }),
+    ...pageQuery(page, pageSize)
+  }).then(
+    (result) => {
+      if (current()) setListState(runtime, {
+        phase: 'READY', items: result.items, page: result.page, pageSize: result.page_size,
+        total: result.total, errorCode: null
+      });
     },
     (error: unknown) => {
-      if (runtime.epoch !== epoch) return;
-      setListState(runtime, { badgesErrorCode: taskCenterErrorCode(error) });
+      if (current()) setListState(runtime, listFailure(error, keep));
     }
   );
-
-  await Promise.all([listTask, badgeTask]);
+  const badges = port.getBadges(agent).then(
+    (value) => { if (current()) setListState(runtime, { badges: value, badgesErrorCode: null }); },
+    (error: unknown) => {
+      if (current()) setListState(runtime, { badgesErrorCode: taskCenterErrorCode(error) });
+    }
+  );
+  await Promise.all([list, badges]);
 }
 
 /** 列表控制器：单一筛选/分页状态，徽标与列表共享同一 Agent 范围。 */
@@ -269,37 +274,18 @@ export function createScheduleListController(deps: { port: ScheduleListPort }): 
     snapshot: () => runtime.state,
     subscribe(listener) {
       runtime.listeners.add(listener);
-      return () => {
-        runtime.listeners.delete(listener);
-      };
+      return () => runtime.listeners.delete(listener);
     },
     load: () => requestList(runtime),
     refresh: () => requestList(runtime),
-    async setFilter(patch) {
-      runtime.state = {
-        ...runtime.state,
-        filters: { ...runtime.state.filters, ...patch },
-        page: 1
-      };
-      publishList(runtime);
-      await requestList(runtime);
-    },
-    async setPage(page) {
-      const target = Math.max(1, Math.trunc(page));
-      if (target === runtime.state.page && runtime.state.phase === 'READY') return;
-      runtime.state = { ...runtime.state, page: target };
-      publishList(runtime);
-      await requestList(runtime);
-    },
-    async setPageSize(pageSize) {
-      const target = Math.max(1, Math.trunc(pageSize));
-      if (target === runtime.state.pageSize && runtime.state.phase === 'READY') return;
-      runtime.state = { ...runtime.state, pageSize: target, page: 1 };
-      publishList(runtime);
-      await requestList(runtime);
+    setFilter: (patch) => requestList(runtime, { filters: { ...runtime.state.filters, ...patch } }),
+    setPage: (page) => requestList(runtime, { page: Math.max(1, Math.trunc(page)) }),
+    setPageSize: (pageSize) => requestList(runtime, { pageSize: Math.max(1, Math.trunc(pageSize)) }),
+    invalidate() {
+      runtime.epoch++;
     },
     dispose() {
-      runtime.epoch += 1;
+      runtime.epoch++;
       runtime.listeners.clear();
     }
   };
@@ -357,9 +343,7 @@ class ScheduleDetails implements ScheduleDetailController {
   }
 
   private denied(error: unknown, errorCode: string): boolean {
-    if (!isNotFoundCode(errorCode) && errorCode !== 'FORBIDDEN' && !isWebchatAuthError(error)) {
-      return false;
-    }
+    if (!taskAccessDenied(error, errorCode)) return false;
     const { scheduleId, agentId } = this.state;
     this.reset({ scheduleId, agentId, phase: 'ERROR', errorCode });
     return true;
@@ -461,7 +445,9 @@ class ScheduleDetails implements ScheduleDetailController {
       if (current()) this.publish({ execution: { ...execution, phase: 'READY', detail } });
     } catch (error) {
       if (!current()) return;
-      this.publish({ execution: { ...execution, phase: 'ERROR', errorCode: taskCenterErrorCode(error) } });
+      const errorCode = taskCenterErrorCode(error);
+      if (taskAccessDenied(error, errorCode)) this.onExecutionChange?.();
+      this.publish({ execution: { ...execution, phase: 'ERROR', errorCode } });
     }
   }
 

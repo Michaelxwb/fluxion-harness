@@ -16,7 +16,7 @@ from muad_agent_runtime.infrastructure.models.runtime import Conversation
 from pydantic import JsonValue
 
 from agent_runtime.conftest import TenantContext
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+from tests.sql_capture import capture_sql
 
 
 async def _seed(
@@ -140,7 +140,7 @@ async def test_previous_exchange_projects_tool_results_within_budget(
         ])
 
     with (
-        _capture_sql(get_engine()) as sql,
+        capture_sql(get_engine()) as sql,
         patch.object(
             context_builder, "_paired_tool_results", wraps=context_builder._paired_tool_results,
         ) as pair,
@@ -208,7 +208,7 @@ async def test_first_input_reads_owner_and_summary_then_only_one_history_page(te
         tenant, rounds=0, current_message_id="current", unconsumed_run_id=pending,
     )
     builder = DbBackedContextBuilder(session_factory=get_session_factory)
-    with _capture_sql(get_engine()) as sql:
+    with capture_sql(get_engine()) as sql:
         loaded = await builder.load_history(
             tenant_id=tenant.tenant_id, conversation_id=conversation_id, user_id=tenant.platform_user_id,
             budget_tokens=1000, current_message_id="current", unconsumed_run_id=pending,
@@ -226,7 +226,7 @@ async def test_owned_history_stops_at_missing_or_deleted_conversation(tenant: Te
     builder = DbBackedContextBuilder(session_factory=get_session_factory)
 
     async def check_denied(tenant_id: str, user_id: uuid.UUID) -> None:
-        with _capture_sql(get_engine()) as sql:
+        with capture_sql(get_engine()) as sql:
             loaded = await builder.load_history(
                 tenant_id=tenant_id, conversation_id=conversation_id, user_id=user_id, budget_tokens=1000,
             )
@@ -264,7 +264,7 @@ async def test_previous_budget_counts_overlapping_pages_and_fallback_only_once(
     with (
         patch.object(context_builder, "READ_PAGE_SIZE", 1),
         patch.object(context_builder, "_event_tokens", return_value=10) as cost,
-        _capture_sql(get_engine()) as sql,
+        capture_sql(get_engine()) as sql,
     ):
         loaded = await DbBackedContextBuilder(session_factory=get_session_factory).load_history(
             tenant_id=tenant.tenant_id, conversation_id=conversation_id, user_id=tenant.platform_user_id,
@@ -301,7 +301,7 @@ async def test_reuse_respects_review_interruption_and_previous_filter(tenant: Te
         ])
     builder = DbBackedContextBuilder(session_factory=get_session_factory)
     for through, consumed in [(6, 0), (8, 0), (8, 7), (9, 7)]:
-        with _capture_sql(get_engine()) as sql:
+        with capture_sql(get_engine()) as sql:
             loaded = await builder.load_history(
                 tenant_id=tenant.tenant_id, conversation_id=conversation_id, user_id=tenant.platform_user_id,
                 budget_tokens=2_000, current_message_id="current", through_seq=through,
@@ -334,7 +334,7 @@ async def test_empty_history_skips_tool_pairing_and_reloads_after_append(tenant:
         )
 
     with (
-        _capture_sql(get_engine()) as empty,
+        capture_sql(get_engine()) as empty,
         patch.object(
             context_builder, "_paired_tool_results", wraps=context_builder._paired_tool_results,
         ) as pair,

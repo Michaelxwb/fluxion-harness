@@ -22,7 +22,7 @@ async def run_stream(factory, run, submission, endpoint, monkeypatch):
     from muad_agent_runtime.application import executor as executor_module
     from muad_agent_runtime.application import run_service as service_module
     from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+    from muad_contracts.platform_settings import NullPlatformSettingsClient
 
     from tests.agent_runtime.memory_context_support import executor_request
 

@@ -1,0 +1,58 @@
+{
+  "name": "before",
+  "style_cases_true_means_accepted": {
+    "pages/PlaceholderPage.tsx": {
+      "unchanged": true,
+      "removeHeader": false,
+      "removeSection": false,
+      "banPageCard": false,
+      "onlyImportHeader": true,
+      "onlyImportSection": true
+    },
+    "modules/agent-management/AgentPage.tsx": {
+      "unchanged": true,
+      "removeHeader": false,
+      "removeSection": false,
+      "banPageCard": false,
+      "onlyImportHeader": true,
+      "onlyImportSection": true
+    },
+    "modules/user-identity/UserPage.tsx": {
+      "unchanged": true,
+      "removeHeader": false,
+      "removeSection": false,
+      "banPageCard": false,
+      "onlyImportHeader": true,
+      "onlyImportSection": true
+    }
+  },
+  "theme_css_missing": {
+    "--semi-color-primary:": false,
+    "--app-radius:": false,
+    "body[theme-mode='dark']": false
+  },
+  "theme_default_missing": {
+    "theme-mode=\"dark\"": false
+  },
+  "branding_missing": {
+    "Fluxion Console": false
+  },
+  "inventory": {
+    "test_ui_style_contract.py": {
+      "functions": 5,
+      "names_and_decorators": "7affa56485a339c58651591dc58504e33ac2d9ce0834b01aa12bcefa19d85658"
+    },
+    "test_audit_page_contract.py": {
+      "functions": 13,
+      "names_and_decorators": "8584e8f25949d60e13ee976218cdb185220a6b41538d2d9e096ff1c5f98df6ed"
+    },
+    "test_capacity_webchat_chat_route.py": {
+      "functions": 15,
+      "names_and_decorators": "ef69852e251cfaa5613b5ec9c71d34c816bd1b8c9c86c14532d65be08fc526f8"
+    },
+    "test_skill_management_ui.py": {
+      "functions": 20,
+      "names_and_decorators": "8441ed234a75f36b13812028688f43eb7eff1ebc9b9f5f0f55c7fa09f82d9226"
+    }
+  }
+}

@@ -113,10 +113,11 @@ def _message(message_id: str, text: str) -> WeComInboundMessage:
     )
 
 
-async def test_command_message_publishes_without_a_coroutine_frame() -> None:
+@pytest.mark.parametrize("text", ["/new", "/new arg", "/confirm"])
+async def test_command_message_publishes_without_a_coroutine_frame(text: str) -> None:
     runtime, replies, publisher = _runtime(batch_journal=_MemoryJournal())
 
-    await runtime._publish_inbound(_message("command-1", "/new"))
+    await runtime._publish_inbound(_message("command-1", text))
 
     assert [event.external_message_id for event in publisher.events] == ["command-1"]
     assert replies.messages[-1]["message_id"] == "command-1"
@@ -555,3 +556,24 @@ async def test_snapshot_cannot_reacquire_during_old_connection_cleanup() -> None
         await retiring
     await runtime._reconcile()
     assert runtime._inbound_epoch(TENANT, BOT) == 2
+
+
+async def test_connector_unwinds_before_start_when_adapter_build_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_im_connector import main
+
+    redis = AsyncMock()
+    create = Mock(return_value=redis)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    monkeypatch.setenv("CONSOLE_PLATFORM_URL", "http://console.invalid")
+    monkeypatch.setenv("REDIS_CLUSTER_SEEDS", " , one:1, two:2, one:1")
+    monkeypatch.setattr(main, "create_redis_client", create)
+    monkeypatch.setattr(main, "_build_adapter", Mock(side_effect=ValueError("invalid adapter")))
+    with pytest.raises(ValueError, match="invalid adapter"):
+        async with main.lifespan(main.app):
+            pytest.fail("startup must fail")
+    assert create.call_args.kwargs["seeds"] == ["one:1", "two:2", "one:1"]
+    redis.aclose.assert_awaited_once_with()

@@ -460,10 +460,20 @@ class ConsoleProcess:
 
     def __init__(self) -> None:
         self._process: subprocess.Popen[bytes] | None = None
-        self._log = tempfile.NamedTemporaryFile(prefix="console-test-", suffix=".log", delete=False)
+        self._log = tempfile.NamedTemporaryFile(prefix="console-test-", suffix=".log")
         self.url = ""
 
     def start(self, tmp_root: Path) -> None:
+        try:
+            self._start(tmp_root)
+        except BaseException as exc:
+            try:
+                self.stop()
+            except Exception as cleanup:
+                exc.add_note(f"Console cleanup failed: {cleanup!r}")
+            raise
+
+    def _start(self, tmp_root: Path) -> None:
         artifacts = tmp_root / "artifacts"
         cache = tmp_root / "skill-cache"
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -496,25 +506,26 @@ class ConsoleProcess:
         deadline = time.monotonic() + self.READY_TIMEOUT_SEC
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
-                raise RuntimeError(
-                    f"console exited early: {Path(self._log.name).read_text(errors='replace')[-1200:]}"
-                )
+                raise RuntimeError(f"console exited early ({self._process.returncode}) on port {port}")
             try:
                 with httpx.Client(timeout=1.0) as client:
                     if client.get(f"{self.url}/healthz").status_code == 200:
                         return
             except httpx.HTTPError:
                 time.sleep(0.1)
-        raise RuntimeError("console did not become ready")
+        raise RuntimeError(f"console did not become ready on port {port}")
 
     def stop(self) -> None:
-        if self._process is not None and self._process.poll() is None:
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-        self._log.close()
+        try:
+            if self._process is not None and self._process.poll() is None:
+                self._process.terminate()
+                try:
+                    self._process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    self._process.wait(timeout=5)
+        finally:
+            self._log.close()
 
 
 class StubConsole:

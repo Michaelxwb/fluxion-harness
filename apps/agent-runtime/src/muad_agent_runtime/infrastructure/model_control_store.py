@@ -12,9 +12,10 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
+from muad_common.redis_client import RedisClient
 from muad_contracts.model_control import (
     ReservationRouting,
     active_expiry_key,
@@ -42,14 +43,6 @@ from redis.exceptions import RedisClusterException, RedisError
 from .model_control_lua import SCRIPTS
 
 MAX_BATCH_CLEANUP = 128
-
-
-class _AsyncRedis(Protocol):
-    async def execute_command(self, *args: Any, **options: Any) -> Any: ...
-
-    async def get(self, name: str) -> Any: ...
-
-    async def hgetall(self, name: str) -> Any: ...
 
 
 class ModelControlUnavailable(RuntimeError):
@@ -264,7 +257,7 @@ def _settle_result(
 class ModelControlRedisStore:
     """面向 redis-py async standalone/cluster 客户端的模型控制脚本门面。"""
 
-    def __init__(self, client: _AsyncRedis) -> None:
+    def __init__(self, client: RedisClient) -> None:
         self._client = client
         self._sha: dict[str, str] = {
             name: hashlib.sha1(script.encode("utf-8")).hexdigest()
@@ -453,20 +446,7 @@ class ModelControlRedisStore:
     async def get_lease_fields(
         self, tenant_id: str, call_attempt_id: UUID
     ) -> dict[str, str] | None:
-        key = lease_key(tenant_id, call_attempt_id)
-        validate_script_keys((key,), tenant_id=tenant_id)
-        try:
-            raw = await self._client.hgetall(key)
-        except (RedisError, RedisClusterException, OSError) as exc:
-            raise ModelControlUnavailable(type(exc).__name__) from exc
-        if not raw:
-            return None
-        return {
-            (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
-                v.decode("utf-8") if isinstance(v, bytes) else str(v)
-            )
-            for k, v in raw.items()
-        }
+        return await self._read_hash(tenant_id, lease_key(tenant_id, call_attempt_id)) or None
 
     async def get_lease_routing(
         self, tenant_id: str, call_attempt_id: UUID
@@ -880,13 +860,16 @@ class ModelControlRedisStore:
         return meta.get("server_run_id") != await self.server_run_id(tenant_id)
 
     async def get_meta(self, tenant_id: str) -> dict[str, str]:
-        key = meta_key(tenant_id)
+        return await self._read_hash(tenant_id, meta_key(tenant_id))
+
+    async def _read_hash(self, tenant_id: str, key: str) -> dict[str, str]:
         validate_script_keys((key,), tenant_id=tenant_id)
         try:
-            raw = await self._client.hgetall(key)
+            # redis-py 的同步和异步命令共用签名，这里的两种客户端都是异步的。
+            fields = cast(Awaitable[Mapping[bytes | str, bytes | str]], self._client.hgetall(key))
+            return _decode_fields(await fields)
         except (RedisError, RedisClusterException, OSError) as exc:
             raise ModelControlUnavailable(type(exc).__name__) from exc
-        return _decode_fields(raw)
 
     async def clear_control_state_for_rebuild(
         self,

@@ -11,6 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import yaml
+from muad_api.activity_messages import FixedActivityMessages
 
 from .sse import SseEvent
 
@@ -166,11 +167,10 @@ def _event_age(timestamp: str | None) -> float:
     return max(0, (datetime.now(UTC) - started).total_seconds())
 
 
-class ActivityMessages:
+class ActivityMessages(FixedActivityMessages):
     def __init__(self, catalog_path: Path, locale: str) -> None:
         document = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
         raw = document.get("activity_messages") or {}
-        self._locale = locale
         self._templates: dict[ProgressPhase, str] = {}
         for phase in ProgressPhase:
             templates = raw.get(phase.value)
@@ -180,23 +180,11 @@ class ActivityMessages:
                 templates.get(locale) or templates.get("en-US") or phase.value
             )
         fixed = raw.get("fixed")
-        self._fixed: Mapping[str, Mapping[str, str]] = fixed if isinstance(fixed, Mapping) else {}
+        super().__init__(fixed if isinstance(fixed, Mapping) else {}, locale)
 
     def render(self, progress: ExecutionProgress) -> str:
         minutes, seconds = divmod(progress.elapsed_seconds, 60)
         return self._templates[progress.phase].format(elapsed=f"{minutes:02d}:{seconds:02d}")
-
-    def fixed(self, key: str, **values: object) -> str:
-        """Localized non-error text (activity + IM command receipts).
-
-        Missing keys fall back to the key itself so a catalog gap is visible in
-        tests/logs instead of silently rendering an empty message.
-        """
-        templates = self._fixed.get(key)
-        if not isinstance(templates, Mapping):
-            return key
-        text = str(templates.get(self._locale) or templates.get("en-US") or key)
-        return text.format(**values) if values else text
 
 
 async def iter_with_ticks(

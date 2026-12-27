@@ -56,7 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 
 from agent_runtime.conftest import TenantContext
 from agent_runtime.test_capacity_webchat_clock_lease import _wait_for_lock_waiter
-from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
@@ -262,7 +262,7 @@ async def test_second_completed_skill_preserves_first_family_without_run_update(
 
     first, second = await claim("first"), await claim(winner)
     await _waiting(run)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         await commit_local_skill_result(get_session_factory(), second, _completed(winner))
         await commit_local_skill_result(get_session_factory(), first, _completed("first"))
     assert len([sql for sql in statements if "UPDATE runtime.run_record SET task_family" in sql]) == 1
@@ -285,7 +285,7 @@ async def test_repeated_trust_checks_fence_without_rewriting_operation(tenant: T
     }
     await persist_local_skill_trust(factory, owner, trust, now=now)
     later = now + timedelta(seconds=1)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         await persist_local_skill_trust(factory, owner, dict(reversed(trust.items())), now=later)
     assert any("FROM runtime.tool_operation" in sql and "FOR UPDATE" in sql for sql in statements)
     assert not any("UPDATE runtime.tool_operation" in sql for sql in statements)
@@ -295,7 +295,7 @@ async def test_repeated_trust_checks_fence_without_rewriting_operation(tenant: T
     with pytest.raises(AppError) as mismatch:
         await persist_local_skill_trust(factory, owner, {**trust, "execution_id": "other"}, now=later)
     assert mismatch.value.code == ErrorCode.TOOL_RESULT_BINDING_MISMATCH
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         await commit_local_skill_result(factory, owner, _completed("call-1"), trust_facts=trust, now=later)
     updates = [sql for sql in statements if "UPDATE runtime.tool_operation" in sql]
     assert len(updates) == 1 and "submission_json" not in updates[0]
@@ -315,7 +315,7 @@ async def test_trust_changes_preserve_json_types_and_final_registration(tenant: 
     stored = (await _fetch_operation(operation.id)).submission_json["trust"]
     assert isinstance(stored, dict) and stored["registerable"] is True
     final = {**verified, "outputs": [{"relative_path": "result.txt", "artifact_id": str(uuid.uuid4())}]}
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         await commit_local_skill_result(factory, owner, _completed("call-1"), trust_facts=final)
     updates = [sql for sql in statements if "UPDATE runtime.tool_operation" in sql]
     assert len(updates) == 1 and "submission_json" in updates[0] and "result_event_id" in updates[0]
@@ -631,7 +631,7 @@ async def test_0073_migration_legacy_defaults_constraints_and_rollback(
 
 async def test_claim_reads_clock_and_duplicate_together_after_locking_run(tenant: TenantContext) -> None:
     run = await _seed_run(tenant)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         first = await _claim(run)
         duplicate = await _claim(run)
     assert first.id == duplicate.id
@@ -693,7 +693,7 @@ async def test_operation_fence_uses_database_time_after_operation_lock(tenant: T
     await _waiting(run)
     owner = replace(_owner(operation), run_id=run.id)
     factory, engine = get_session_factory(), get_engine()
-    with _capture_sql(engine) as statements:
+    with capture_sql(engine) as statements:
         await verify_local_skill_owner(factory, owner)
     assert len(statements) == 2
     assert "FOR UPDATE" in statements[1] and "clock_timestamp()" in statements[1]
@@ -857,7 +857,7 @@ async def test_bad_deferred_audit_timestamp_does_not_block_result(tenant: Tenant
         submission_json={**frozen, "audit": pending},
     )
     await _waiting(run)
-    with _capture_sql(get_engine()) as statements:
+    with capture_sql(get_engine()) as statements:
         event_id = await commit_local_skill_result(
             get_session_factory(), _owner(operation), _completed("call-1"), now=now,
         )
