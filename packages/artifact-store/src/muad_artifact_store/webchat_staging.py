@@ -2,20 +2,60 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import hashlib
 import os
 import re
 import stat
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from typing import BinaryIO
+
+from muad_logging import get_logger
 
 from .nfs import NfsArtifactStore
 
+logger = get_logger(__name__)
 STAGING_KEY_PREFIX = "webchat/staging"
 _KEY = re.compile(rf"{STAGING_KEY_PREFIX}/[0-9a-f]{{32}}")
 _MARKER = re.compile(r"([0-9a-f]{64})\.[0-9a-f]{64}")
+WRITING = ".writing"
+
+
+async def run_staging_io[T](operation: Callable[[], T]) -> T:
+    """取消不能停止同步 IO。线程结束前不得释放文件锁或数据库登记锁。"""
+    task = asyncio.get_running_loop().run_in_executor(None, operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        result = asyncio.gather(task, return_exceptions=True)
+        while not result.done():
+            try:
+                await asyncio.shield(result)
+            except asyncio.CancelledError:
+                continue
+        if isinstance(result.result()[0], BaseException):
+            logger.warning("webchat_upload_cancelled_io_failed")
+        raise
+
+
+def lock_pending(path: Path, expected: os.stat_result) -> BinaryIO:
+    """写入方和回收方互斥。独立描述符跨写句柄关闭、改名和登记持锁，进程退出即释放。"""
+    if not stat.S_ISREG(expected.st_mode):
+        raise ValueError("invalid webchat staging file")
+    handle = os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), "rb+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(expected, os.fstat(handle.fileno())):
+            raise ValueError("webchat staging file replaced")
+        return handle
+    except BaseException:
+        handle.close()
+        raise
 
 
 def pending_root(store: NfsArtifactStore, tenant_id: str) -> Path:
@@ -82,9 +122,9 @@ class UploadPublication:
             raise ValueError("unsafe webchat staging directory")
         with os.scandir(directory) as entries:
             names = [entry.name for entry in islice(entries, 2)]
-        if not names or names == [".writing"]:
+        if not names:
             return None
-        if len(names) != 1 or not _MARKER.fullmatch(names[0]):
+        if len(names) != 1 or not (names[0] == WRITING or _MARKER.fullmatch(names[0])):
             raise ValueError("ambiguous webchat publication")
         return directory / names[0]
 
@@ -93,11 +133,15 @@ class UploadPublication:
         match = _MARKER.fullmatch(marker.name)
         if not match:
             raise ValueError("invalid webchat staging marker")
-        before = self.linked_stat(marker)
+        before = marker.lstat()
+        if not stat.S_ISREG(before.st_mode) or marker.parent != self.directory or marker.resolve() != marker:
+            raise ValueError("unsafe webchat staging marker")
         with marker.open("rb") as stream:
+            if not os.path.samestat(before, os.fstat(stream.fileno())):
+                raise ValueError("webchat publication changed")
             checksum = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
         if marker != self._bound_path(match[1], checksum):
             raise ValueError("webchat publication mismatch")
-        if not os.path.samestat(before, self.linked_stat(marker)):
+        if not os.path.samestat(before, marker.lstat()):
             raise ValueError("webchat publication changed")
         return checksum

@@ -197,6 +197,7 @@ async def test_waiting_keeps_reply_open_and_resume_streams_final_answer_once(
             idempotency_key: str | None = None,
             on_admitted: Callable[[str], Awaitable[None]] | None = None,
             replay_only: bool = False,
+            on_sending: Callable[[], None] | None = None,
         ):
             self.run_requests.append(request)
             if on_admitted is not None:
@@ -246,6 +247,7 @@ async def test_broken_stream_reconnects_from_confirmed_seq_without_creating_run(
             idempotency_key: str | None = None,
             on_admitted: Callable[[str], Awaitable[None]] | None = None,
             replay_only: bool = False,
+            on_sending: Callable[[], None] | None = None,
         ):
             self.run_requests.append(request)
             if on_admitted is not None:

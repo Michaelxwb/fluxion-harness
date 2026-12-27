@@ -55,7 +55,7 @@ def test_pending_form_falls_back_to_free_text_without_a_schema() -> None:
     source = _read(MODULE / "PendingPanel.tsx")
     assert "const freeText = fields.length === 0;" in source
     assert "chat.taskCenter.pending.freeText" in source
-    assert "{ answer: freeValue }" in source
+    assert "if (freeText) fields.push({ name: 'answer', required: true" in source
     zh, en = _locale("zh-CN"), _locale("en-US")
     for key in (
         "chat.taskCenter.pending.freeText",
@@ -103,8 +103,7 @@ def test_pending_controller_reuses_key_without_automatic_retries(tmp_path: Path)
   let attempt=answer('first');
   reject({code:'TASK_ACCESS_DENIED'});
   await attempt;
-  assert.equal(snapshot().submitErrorCode,'TASK_ACCESS_DENIED');
-  assert.equal(snapshot().answered,null);
+  assert.deepEqual(snapshot().submissions.get('one'),{phase:'ERROR',errorCode:'TASK_ACCESS_DENIED'});
   assert.equal(snapshot().items[0].interaction_id,'one');
   assert.deepEqual([lists,badges,keys],[1,1,['first']]);
   attempt=answer('retry');
@@ -114,8 +113,7 @@ def test_pending_controller_reuses_key_without_automatic_retries(tmp_path: Path)
   resolve(receipt);
   await attempt;
   assert.deepEqual([lists,badges,keys],[2,2,['first','first','changed']]);
-  assert.equal(snapshot().answered,'one');
-  assert.equal(snapshot().submitErrorCode,null);
+  assert.deepEqual(snapshot().submissions.get('one'),{phase:'ANSWERED'});
 """)
 
 
@@ -131,15 +129,13 @@ def test_pending_late_answer_cannot_publish_or_refresh(tmp_path: Path, change: s
   const before=[lists,badges];
   resolve(receipt);
   await attempt;
-  assert.equal(snapshot().answered,null);
-  assert.equal(snapshot().submitErrorCode,null);
-  assert.equal(snapshot().submitting,null);
+  assert.equal(snapshot().submissions.size,0);
   assert.deepEqual([lists,badges],before);
   await controller.load();
   const next=answer('new-key');
   resolve(receipt);
   await next;
-  assert.equal(snapshot().answered,'one');
+  assert.equal(snapshot().submissions.get('one').phase,'ANSWERED');
   assert.deepEqual([lists,badges],[before[0]+2,before[1]+2]);
 """)
 
@@ -151,8 +147,7 @@ def test_pending_rejects_wrong_receipts_and_late_failures(tmp_path: Path) -> Non
     const attempt=answer('first');
     resolve({...receipt,...bad});
     await attempt;
-    assert.equal(snapshot().answered,null);
-    assert.ok(snapshot().submitErrorCode);
+    assert.deepEqual(snapshot().submissions.get('one'),{phase:'ERROR',errorCode:'UNKNOWN'});
     assert.deepEqual([lists,badges],[1,1]);
   }
   const stale=answer('old');
@@ -162,8 +157,7 @@ def test_pending_rejects_wrong_receipts_and_late_failures(tmp_path: Path) -> Non
   await current;
   failOld({code:'TASK_ACCESS_DENIED'});
   await stale;
-  assert.equal(snapshot().answered,'one');
-  assert.equal(snapshot().submitErrorCode,null);
+  assert.deepEqual(snapshot().submissions.get('one'),{phase:'ANSWERED'});
   assert.deepEqual([lists,badges],[2,2]);
 """)
 
@@ -183,6 +177,79 @@ def test_pending_controller_list_and_badges_fail_independently(tmp_path: Path) -
   assert.equal(snapshot().badgesErrorCode,null);
   assert.equal(snapshot().badges.pending_human,2);
   assert.deepEqual([lists,badges],[3,3]);
+""")
+
+
+_TWO_QUESTIONS = """
+  const other={kind:'HUMAN',interaction_id:'two',execution_id:'second'};
+  page.items.push(other);
+  page.total=2;
+  port.getBadges=async () => {badges++; return {pending_human:page.total,needs_attention:0};};
+  await controller.load();
+  const one=answer('first');
+  const firstSuccess=resolve;
+  const two=controller.respond('two',{answer:'B'},'second');
+  const otherReceipt={...receipt,interaction_id:'two',execution_id:'second'};
+"""
+
+
+def test_independent_answers_keep_other_error_key_and_refresh_counts(tmp_path: Path) -> None:
+    _run_controller(tmp_path, _TWO_QUESTIONS + """
+  page.items=[other];
+  page.total=1;
+  firstSuccess(receipt);
+  await one;
+  reject({code:'TIMEOUT'});
+  await two;
+  assert.deepEqual([snapshot().total,snapshot().badges.pending_human],[1,1]);
+  assert.deepEqual(snapshot().items,[other]);
+  assert.deepEqual(snapshot().submissions.get('two'),{phase:'ERROR',errorCode:'TIMEOUT'});
+  assert.equal(snapshot().submissions.has('one'),false);
+  const retry=controller.respond('two',{answer:'B'},'retry');
+  const duplicate=controller.respond('two',{answer:'B'},'double-click');
+  assert.equal(keys.length,3);
+  await duplicate;
+  page.items=[];
+  page.total=0;
+  resolve(otherReceipt);
+  await retry;
+  assert.deepEqual(keys,['first','second','second']);
+  assert.deepEqual([snapshot().total,snapshot().badges.pending_human],[0,0]);
+""")
+
+
+def test_distinct_successes_share_refresh_and_survive_other_reads(tmp_path: Path) -> None:
+    _run_controller(tmp_path, _TWO_QUESTIONS + """
+  await controller.refresh();
+  page.items=[];
+  page.total=0;
+  resolve(otherReceipt);
+  firstSuccess(receipt);
+  await Promise.all([one,two]);
+  assert.deepEqual([snapshot().total,snapshot().badges.pending_human],[0,0]);
+  assert.deepEqual([lists,badges],[4,4]);
+  assert.equal(snapshot().submissions.size,0);
+""")
+
+
+def test_late_refresh_cannot_resurrect_answer_or_hide_other_error(tmp_path: Path) -> None:
+    _run_controller(tmp_path, _TWO_QUESTIONS + """
+  let staleList,staleBadges;
+  port.listPending=() => new Promise(done=>{staleList=done});
+  port.getBadges=() => new Promise(done=>{staleBadges=done});
+  resolve(otherReceipt);
+  await new Promise(done=>setImmediate(done));
+  assert.equal(snapshot().submissions.get('one').phase,'SUBMITTING');
+  assert.equal(snapshot().submissions.get('two').phase,'ANSWERED');
+  port.listPending=async()=>({...page,total:0,items:[]});
+  port.getBadges=async()=>({pending_human:0,needs_attention:0});
+  firstSuccess(receipt);
+  await one;
+  staleList(page);
+  staleBadges({pending_human:2,needs_attention:0});
+  await two;
+  assert.deepEqual([snapshot().total,snapshot().badges.pending_human],[0,0]);
+  assert.equal(snapshot().submissions.size,0);
 """)
 
 
@@ -235,7 +302,5 @@ def test_late_list_badges_and_rejection_leave_new_identity_untouched(tmp_path: P
   assert.equal(snapshot().agentId,'second');
   assert.equal(snapshot().total,0);
   assert.deepEqual(snapshot().badges,{pending_human:0,needs_attention:3});
-  assert.equal(snapshot().submitting,null);
-  assert.equal(snapshot().submitErrorCode,null);
-  assert.equal(snapshot().answered,null);
+  assert.equal(snapshot().submissions.size,0);
 """)

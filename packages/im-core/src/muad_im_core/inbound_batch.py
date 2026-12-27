@@ -49,8 +49,16 @@ class _Batch:
     suspended: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     attempted: asyncio.Event = field(default_factory=asyncio.Event)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     timer: asyncio.Task[None] | None = None
+
+    async def wait_released(self, on_retry: asyncio.Event | None) -> None:
+        if on_retry is not None:
+            await self.attempted.wait()
+            if not self.released.is_set():
+                on_retry.set()
+        await self.released.wait()
 
     def primary(self) -> BatchMember:
         return next((m for m in self.members.values() if m.frame.kind == FRAME_TEXT),
@@ -104,6 +112,7 @@ class InboundBatchCoordinator:
 
     async def register(
         self, frame: BatchFrame, settings: BatchSettings, *, wait_for_media: bool = False,
+        on_retry: asyncio.Event | None = None,
     ) -> bool:
         lease = self._lease(frame.tenant_id, frame.bot_id)
         if self._stopped or lease is None:
@@ -139,7 +148,7 @@ class InboundBatchCoordinator:
                     if not batch.sealed:
                         return not batch.suspended and self._current(frame, lease)
             # 旧批次由自己的定时器发布。释放锁后再等，下一次登记重新取当前路由。
-            await batch.attempted.wait()
+            await batch.wait_released(on_retry)
             if batch.suspended or frame.message_id in batch.members:
                 return False
         return False
@@ -198,14 +207,41 @@ class InboundBatchCoordinator:
             batch.wake.set()
             await self._save(batch)
 
-    async def flush_route(self, frame: BatchFrame, reason: str) -> None:
-        batch = self._batches.get(frame.route)
+    async def defer(self, frame: BatchFrame, event: InboundEvent) -> None:
+        """A failed direct send uses the same fenced journal and retry timer as a sealed batch."""
+        lease = self._lease(frame.tenant_id, frame.bot_id)
+        if self._stopped or lease is None:
+            raise InboundLeaseLost
+        if len(self._active) >= self._capacity:
+            raise RuntimeError("inbound batch capacity exceeded")
+        batch = self._new_batch(BatchSettings(0, 0, frame.media_count), frame.publication_route, lease)
+        self._add_member(batch, frame, self._clock())
+        batch.event, batch.sealed, batch.reason = event, True, "backpressure"
+        batch.attempted.set()
+        await batch.released.wait()
+
+    async def flush_route(
+        self, frame: BatchFrame, reason: str, *, on_retry: asyncio.Event | None = None,
+    ) -> None:
+        route = frame.publication_route
+        if route != frame.route:
+            # A stop waits for the preceding ordinary publication attempt, never for its retries.
+            await self._flush(frame.route, reason, first_only=True)
+        await self._flush(route, reason, first_only=False, on_retry=on_retry)
+
+    async def _flush(
+        self, route: str, reason: str, *, first_only: bool, on_retry: asyncio.Event | None = None,
+    ) -> None:
+        batch = self._batches.get(route)
         if batch is not None:
             async with batch.lock:
                 if not self._seal_if_due(batch, self._clock()):
                     self._seal(batch, reason)
                 batch.wake.set()
-            await batch.attempted.wait()
+            if first_only:
+                await batch.attempted.wait()
+            else:
+                await batch.wait_released(on_retry)
 
     async def flush_all(self) -> None:
         self._stopped = True
@@ -225,6 +261,7 @@ class InboundBatchCoordinator:
         for batch in batches:
             batch.suspended = True
             batch.attempted.set()
+            batch.released.set()
         for task in tasks:
             task.cancel()
         if tasks:
@@ -252,7 +289,8 @@ class InboundBatchCoordinator:
         if len(self._active) >= self._capacity:
             raise RuntimeError("batch recovery capacity exceeded")
         self._active[batch.id] = batch
-        # 接管只重放已存成员，同路由的新消息另起批次。
+        # Recovery seals pending members too. Keep their place ahead of new publications.
+        self._batches[batch.route] = batch
         for member in batch.members.values():
             self._member_index[self._identity(member.frame)] = batch.id
         self._arm(batch)
@@ -261,7 +299,7 @@ class InboundBatchCoordinator:
         if not record.member_states or record.settings is None or record.deadline_at is None:
             raise ValueError("journal lacks recoverable input")
         batch = _Batch(
-            id=record.batch_id, route=record.member_states[0].frame.route,
+            id=record.batch_id, route=record.member_states[0].frame.publication_route,
             settings=record.settings, lease=lease, deadline_at=record.deadline_at,
             deadline=self._clock() + max(0.0, (record.deadline_at - datetime.now(UTC)).total_seconds()),
             members={m.frame.message_id: m.model_copy(deep=True) for m in record.member_states},
@@ -366,6 +404,7 @@ class InboundBatchCoordinator:
         record_batch_failure(reason)
         batch.suspended = True
         batch.attempted.set()
+        batch.released.set()
         batch.wake.set()
         self._forget(batch)
 
@@ -425,10 +464,8 @@ class InboundBatchCoordinator:
             return
         finally:
             if batch.sealed:
-                # 首次发布结束前保留路由，让紧随的命令等到前批尝试入流。
-                if self._batches.get(batch.route) is batch:
-                    self._batches.pop(batch.route)
                 batch.attempted.set()
+        batch.released.set()
         self._forget(batch)
         logger.info("inbound_batch_flush batch_id=%s primary=%s members=%s reason=%s",
                     batch.id, batch.event.external_message_id, len(batch.members), batch.reason)

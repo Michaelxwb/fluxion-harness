@@ -86,7 +86,10 @@ class _OnceRuntime:
         self, request: Any, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ) -> AsyncIterator[SseEvent]:
+        if on_sending is not None:
+            on_sending()
         if self.error is not None:
             raise self.error
         if on_admitted is not None:

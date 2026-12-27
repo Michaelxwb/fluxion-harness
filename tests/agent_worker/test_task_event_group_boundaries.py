@@ -555,6 +555,14 @@ async def test_prepared_and_checkpoint_refuse_stale_ownership(
     )
     with pytest.raises(AgenticLeaseLost):
         await sink.on_tool_prepared(_prepared())
+    summary_sink = TaskEventSink(
+        tenant.session_factory, identity=identity, model=_event_model(),
+        summary=_event_model(), deadline_at=task.deadline_at,
+    )
+    with pytest.raises(AgenticLeaseLost):
+        await summary_sink.on_model_started(ModelAttempt(purpose="SUMMARY"))
+    with pytest.raises(AgenticLeaseLost):
+        await summary_sink.on_model_started(ModelAttempt())
     with pytest.raises(AgenticLeaseLost):
         await TaskCheckpointStore(tenant.session_factory, identity).persist(RunnerCheckpoint())
     sink, store = _boundary(tenant, task)
@@ -652,3 +660,41 @@ async def test_resume_reads_one_snapshot_with_only_the_latest_checkpoint(
     ))
     await store.persist(RunnerCheckpoint(turns=2, call_attempt_id=attempt.call_attempt_id))
     await read(2)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_summary_insert_failure_only_closes_mixed_event_sink(
+    tenant: TenantContext, mixed: bool,
+) -> None:
+    from muad_agent_core.model.attempts import model_events
+    from muad_agent_worker.application.agentic.compaction import SummaryGenerator
+
+    from tests.kernel_adapter_contract import ScriptedModelProvider
+
+    task = await _running_task(tenant)
+    sink = TaskEventSink(
+        tenant.session_factory, identity=ExecutionIdentity.from_task(task), deadline_at=task.deadline_at,
+        model=_event_model(), summary=_event_model(),
+    )
+    if mixed:
+        await sink.on_model_completed(ModelAttempt())
+    engine = worker_db.get_engine().sync_engine
+
+    def reject_insert(conn: object, cursor: object, statement: str, *_: object) -> None:
+        if "INSERT INTO task.task_event" in statement:
+            raise RuntimeError("injected task_event insert failure")
+
+    event.listen(engine, "before_cursor_execute", reject_insert)
+    try:
+        with model_events(sink.on_model_started, sink.on_model_completed, False):
+            summary = SummaryGenerator(ScriptedModelProvider([]), model_name="test")
+            assert await summary(()) is None
+    finally:
+        event.remove(engine, "before_cursor_execute", reject_insert)
+    if mixed:
+        with pytest.raises(RunnerPersistenceError, match="closed"):
+            await sink.on_model_started(ModelAttempt())
+        assert not await fetch_events(tenant, task.id)
+    else:
+        await sink.on_model_started(ModelAttempt())
+        assert [row.payload_json["purpose"] for row in await fetch_events(tenant, task.id)] == ["MAIN"]

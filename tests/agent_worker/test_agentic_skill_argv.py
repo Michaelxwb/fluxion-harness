@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from muad_agent_core.skill import SkillExecutionRequest, SkillExecutionResult, SkillExecutionStatus
-from muad_agent_core.tools import ToolCall, ToolError
+from muad_agent_core.tools import ToolCall, ToolError, ToolExecutionPipeline
 from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import AgenticSuspension
 from muad_agent_worker.application.agentic.tools import build_registry
@@ -66,6 +66,8 @@ def _skill(channel: str, *, execution_mode: str = "SYNC") -> SnapshotSkill:
 
 
 class _RecordingRunner:
+    args_hash: str | None = None
+
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any], tuple[str, ...], str]] = []
 
@@ -79,6 +81,7 @@ class _RecordingRunner:
         call_id: str,
         args_hash: str | None = None,
     ) -> str:
+        self.args_hash = args_hash
         self.calls.append((tool_name, dict(input), tuple(argv), call_id))
         return "ok"
 
@@ -367,3 +370,17 @@ async def test_async_child_creation_and_batch_fanout_require_original_live_paren
         assert await session.scalar(select(func.count()).select_from(TaskExecution).where(
             TaskExecution.tenant_id == tenant.tenant_id, TaskExecution.parent_id == task.id,
         )) == 0
+
+
+async def test_execute_skill_keeps_prepared_hash_when_routing_strips_spaces(tenant: TenantContext) -> None:
+    task = await insert_task(tenant, agentic_snapshot())
+    runner = _RecordingRunner()
+    tools = build_registry(load_frozen_execution(task), mcp=None, skills=runner)
+    pipeline = ToolExecutionPipeline(registry=tools.registry)
+    prepared = pipeline.prepare(
+        call_id="call-1", tool_name="execute",
+        arguments={"target": "skill", "skill_key": " deliver ", "input": {"q": "report"}},
+    )
+    result = await pipeline.execute(prepared)
+    assert result.status == "SUCCEEDED"
+    assert runner.args_hash == prepared.args_hash

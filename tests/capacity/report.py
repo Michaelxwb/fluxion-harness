@@ -93,10 +93,12 @@ REQUIRED_METRICS: tuple[str, ...] = ("admission_ms",)
 SYSTEM_ERROR_KINDS: frozenset[str] = frozenset(
     {
         FailureKind.CONVERSATION_REJECTED.value,
+        FailureKind.ADMISSION_ERROR.value,
         FailureKind.TRANSPORT_ERROR.value,
         FailureKind.SSE_REJECTED.value,
         FailureKind.SSE_ERROR.value,
         FailureKind.TERMINAL_MISSING.value,
+        FailureKind.TERMINAL_MISMATCH.value,
         FailureKind.RUN_FAILED.value,
     }
 )
@@ -1106,6 +1108,8 @@ def capture_evidence(
 def _latency_evidence(load: LoadReport) -> tuple[LatencyEvidence, ...]:
     if len(load.turns) != load.planned_attempts:
         raise EvidenceError("实际记录与计划轮次不符")
+    if load.missing_notifications:
+        raise EvidenceError("成功 Run 缺少已核实的 SSE 通知")
     seen: set[tuple[int, int]] = set()
     samples: dict[str, list[float]] = {}
     for turn in load.turns:
@@ -1114,11 +1118,12 @@ def _latency_evidence(load: LoadReport) -> tuple[LatencyEvidence, ...]:
                 or not 0 <= turn.turn_index < load.effective_turns or turn.backpressure):
             raise EvidenceError("计划轮次重复、越界或驱动背压")
         seen.add(key)
-        if turn.failure is None:
-            start = _finite_number("started_at", turn.started_at)
-            duration = _finite_number("stream_ms", turn.stream_ms)
-            if start + duration / 1000 > load.wall_seconds():
-                raise EvidenceError("成功请求的终态超出业务墙钟")
+        if turn.failure is not None:
+            continue
+        start = _finite_number("started_at", turn.started_at)
+        duration = _finite_number("stream_ms", turn.stream_ms)
+        if start + duration / 1000 > load.wall_seconds():
+            raise EvidenceError("成功请求的终态超出业务墙钟")
         for metric, value in (("admission_ms", turn.admission_ms), ("first_delta_ms", turn.first_delta_ms),
                               ("stream_ms", turn.stream_ms)):
             if value is not None:

@@ -642,11 +642,16 @@ async def test_partial_failure_resumes_with_each_call_result_in_place(harness: A
     assert "SKILL_EXECUTION_FAILED" in contents["call-2"], "部分失败不得丢另一个已到的结果"
 
 
-async def test_second_suspension_keeps_the_first_result_in_history(harness: AsyncHarness) -> None:
+@pytest.mark.parametrize("empty_first", [False, True])
+async def test_second_suspension_keeps_the_first_result_in_history(
+    harness: AsyncHarness, empty_first: bool,
+) -> None:
     """两轮异步提交：第一轮的结果在第二次挂起之后仍在历史里（不是提交回执）。"""
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.QUEUED, attempt=0)
     harness.factory.script = [tool_call_reply(staging_call("call-1", "A")), text_reply("第一轮")]
+    if empty_first:
+        harness.factory.script.insert(0, text_reply(""))
     worker = worker_loop(harness)
     await worker.run_once()
 
@@ -1440,3 +1445,47 @@ async def test_model_takeover_without_checkpoint_checks_before_tools(
     assert check.owner.task_execution_id == task.id
     assert check.attempts[0].deadline_at == frozen.deadline_at
     assert check.attempts[0].call_attempt_id == item.call_attempt_id
+
+
+@pytest.mark.parametrize(
+    "result", ["received", "cancelled", "late", "ambiguous", "other-skill", "other-tool"],
+)
+async def test_recovery_only_releases_the_verified_async_write(harness: AsyncHarness, result: str) -> None:
+    tenant = harness.tenant
+    task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
+    sink = _event_sink(tenant, task)
+    arguments = staging_call("call-1").arguments
+    for call_id, target in (("call-1", "platform:x"), ("other", "platform:y")):
+        call = ToolCall(call_id, "execute", "execute", arguments)
+        await _assistant_call(sink, call)
+        prepared = PreparedCall(
+            call=call, args_hash=compute_args_hash(arguments), args_preview={}, source="SKILL",
+            skill_key="different" if result == "other-skill" else "deliver",
+            tool_name="different" if result == "other-tool" else "deliver_report",
+            retry_safety=ToolRetrySafety.NON_RETRYABLE,
+            write_targets=frozenset({target}),
+        )
+        await sink.on_tool_prepared(prepared)
+        if result == "ambiguous" and call_id == "call-1":
+            await sink.on_tool_prepared(prepared)
+    ops = harness.operations
+    await ops.submit(
+        tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+        call_id="call-1", tool_name=STAGING_TOOL, arguments=arguments,
+    )
+    if result == "cancelled":
+        ops.cancelled.add("call-1")
+    else:
+        ops.complete("call-1", "real result", late=result == "late")
+    read = load_resume_state(tenant.session_factory, load_frozen_execution(task), operations=ops)
+    if result in {"other-skill", "other-tool"}:
+        with pytest.raises(AgenticError, match="operation tool changed"):
+            await read
+        return
+    resume = await read
+    assert resume and resume.checkpoint.failure_state
+    if result == "received":
+        assert not resume.pending and "real result" in str(resume.messages[1].content)
+    state = resume.checkpoint.failure_state
+    expected = ["platform:y"] if result == "received" else ["platform:x", "platform:y"]
+    assert state["unknown_write_targets"] == expected

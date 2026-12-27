@@ -240,7 +240,10 @@ class FakeRuntimeClient:
         idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ) -> AsyncIterator[SseEvent]:
+        if on_sending is not None:
+            on_sending()
         self.run_requests.append(request)
         self.run_keys.append(idempotency_key)
         if self.run_error is not None:

@@ -4,10 +4,15 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from muad_agent_core.model.attempt_recovery import recover_attempts
+from muad_agent_core.agent import AgentRunner, AgentRunRequest, AgentRunStatus
+from muad_agent_core.agent.continuation import ExecutionEventBatch, RunnerCheckpoint, WaitDecision
+from muad_agent_core.model.attempt_recovery import AttemptEvent, recover_attempts
 from muad_agent_core.model.attempts import ModelAttempt
 from muad_agent_core.model.errors import ModelOutcomeUnknown
+from muad_agent_core.tools import ToolRegistry
 from muad_contracts import ModelAttemptFact, ModelAttemptRef
+
+from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply
 
 pytestmark = pytest.mark.unit
 
@@ -118,3 +123,72 @@ async def test_capacity_deferrals_count_towards_retry_after_recovery() -> None:
         [("MODEL_CALL_STARTED", start), ("MODEL_CALL_COMPLETED", item.completed())], verify,
     )
     assert result.retry and result.retry.spent == 1 and result.retry.deferrals == 2
+
+
+class _WaitingPort:
+    def __init__(self) -> None:
+        self.last = RunnerCheckpoint()
+
+    async def drain_ready(self, cursor: int, limit: int) -> ExecutionEventBatch:
+        return ExecutionEventBatch((), cursor)
+
+    async def checkpoint(self, checkpoint: RunnerCheckpoint) -> None:
+        self.last = checkpoint
+
+    async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> WaitDecision:
+        self.last = checkpoint
+        return WaitDecision.WAIT
+
+
+@pytest.mark.parametrize("first", ["", "rejected", "intermediate"])
+async def test_recover_after_discarded_reply_or_multiple_waits(first: str) -> None:
+    async def verify_text(text: str) -> tuple[bool, str]:
+        return text != "rejected", "try again"
+
+    rows: list[AttemptEvent] = []
+
+    async def start(attempt: ModelAttempt) -> None:
+        rows.append(("MODEL_CALL_STARTED", attempt.started(MODEL, DEADLINE)))
+        attempt.reserved = True
+        attempt.confirm("SUCCEEDED")
+
+    async def end(attempt: ModelAttempt) -> None:
+        rows.append(("MODEL_CALL_COMPLETED", attempt.completed()))
+
+    port = _WaitingPort()
+    runner = AgentRunner(
+        provider=ScriptedModelProvider([text_reply(first), text_reply("waiting")]),
+        registry=ToolRegistry(), runtime_events=port,
+        answer_verifier=verify_text, verification_max_attempts=2,
+    )
+    evidence = Evidence(ModelAttemptFact(state="SETTLED", outcome="SUCCEEDED"))
+    for _ in range(2 if first == "intermediate" else 1):
+        result = await runner.run(
+            AgentRunRequest("test", "reply"), checkpoint=port.last,
+            on_model_started=start, on_model_completed=end,
+        )
+        assert result.status == AgentRunStatus.WAITING_TOOL
+        recovered = await recover_attempts(rows, evidence, checkpoint=port.last.call_attempt_id)
+        assert recovered.retry is None and not evidence.calls
+    assert len(rows) == 4
+    assert rows[2][1]["previous_reply"] == {
+        "call_attempt_id": rows[0][1]["call_attempt_id"],
+        "decision": "CONSUMED" if first == "intermediate" else "DISCARDED",
+    }
+    with pytest.raises(ModelOutcomeUnknown):
+        await recover_attempts(rows, evidence)  # Latest success still needs a checkpoint.
+
+
+async def test_explicit_discard_never_supersedes_unverified_settlement() -> None:
+    old = ModelAttempt()
+    new = ModelAttempt(previous_reply=(old.call_attempt_id, "DISCARDED"))
+    new.confirm("SUCCEEDED")
+    rows = [
+        ("MODEL_CALL_STARTED", old.started(MODEL, DEADLINE)),
+        ("MODEL_CALL_COMPLETED", old.completed()),
+        ("MODEL_CALL_STARTED", new.started(MODEL, DEADLINE)),
+        ("MODEL_CALL_COMPLETED", new.completed()),
+    ]
+    verify = Evidence(ModelAttemptFact(state="UNKNOWN"))
+    with pytest.raises(ModelOutcomeUnknown):
+        await recover_attempts(rows, verify, checkpoint=new.call_attempt_id)

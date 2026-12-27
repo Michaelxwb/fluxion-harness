@@ -770,6 +770,7 @@ interface ChatMessageAreaProps {
   conversationId: string | null;
   loading: boolean;
   messages: MessagesController;
+  displayed: WebchatHistoryMessage[];
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
@@ -782,12 +783,7 @@ interface ChatMessageAreaProps {
 function ChatMessageArea(props: ChatMessageAreaProps) {
   const history = props.messages.history;
   const run = props.run;
-  const completedMessages = run?.completedMessages ?? [];
-  // 历史已按 seq 有序，完成消息也已按到达顺序；两段用双指针合并，按 (run_id, seq) 去重。
-  const messages = useMemo(
-    () => mergeMessages(history.items, completedMessages),
-    [history.items, completedMessages]
-  );
+  const messages = props.displayed;
   const hasMessages = messages.length > 0;
   const thinkingAnchor =
     run === null
@@ -796,7 +792,7 @@ function ChatMessageArea(props: ChatMessageAreaProps) {
           runStatus: run.status,
           executionStatus: run.executionStatus,
           hasVisibleContent:
-            completedMessages.length > 0 ||
+            run.completedMessages.length > 0 ||
             (props.streaming !== null &&
               (props.streaming.text !== '' || props.streaming.attachments.length > 0))
         });
@@ -995,6 +991,7 @@ interface ChatWorkspaceState {
   selection: ConversationSelectionSnapshot;
   conversationId: string | null;
   messages: MessagesController;
+  displayed: WebchatHistoryMessage[];
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
@@ -1015,6 +1012,12 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   const conversationId = selection.conversationId;
   const messages = useMessages(conversations, conversationId, selection.generation);
   const run = runEvents.run;
+  // 线程与自动已读共用本次渲染的消息，流式增量尚未成为完成消息时不算已展示。
+  const completed = run?.conversationId === conversationId ? run.completedMessages : undefined;
+  const displayed = useMemo(
+    () => mergeMessages(messages.history.items, completed ?? []),
+    [messages.history.items, completed]
+  );
   const stop = useRunStopBinding(client, auth, run === null ? null : run.runId);
   const changeDraft = useScopedDraft({ conversationId, conversations, pendingSend });
   const actions = useChatWorkspaceActions({
@@ -1031,6 +1034,7 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
     selection,
     conversationId,
     messages,
+    displayed,
     run,
     streaming: runEvents.streaming,
     connection: runEvents.connection,
@@ -1059,9 +1063,11 @@ export function readableConversationId(
 function useActiveConversationRead(props: ChatWorkspaceProps, state: ChatWorkspaceState): void {
   const { notifications, conversations } = props;
   const visible = useContext(ConversationPanelVisible);
-  const { selection, messages, run } = state;
+  const { selection, messages, run, displayed } = state;
   // expectedConversationId 只描述入口。侧栏切换后以当前选择、授权详情和历史为准。
   const id = readableConversationId(visible, selection, messages.history, run);
+  const activeRunId = run && run.conversationId === id && !isTerminalRunStatus(run.status)
+    ? run.runId : selection.conversation?.active_run?.id ?? null;
   const { generation } = selection;
   const { synchronized, unreadByConversation, cursor } = notifications.snapshot;
   const unread = id ? unreadByConversation[id] : 0;
@@ -1076,9 +1082,9 @@ function useActiveConversationRead(props: ChatWorkspaceProps, state: ChatWorkspa
   }, [generation, id, viewSignal]);
   useEffect(() => {
     if (id && synchronized && unread > 0 && canRead.current()) {
-      notifications.markConversationRead(id, canRead.current);
+      notifications.markConversationRead(id, { messages: displayed, activeRunId, canRead: canRead.current });
     }
-  }, [id, generation, cursor, unread, synchronized, notifications.markConversationRead]);
+  }, [id, generation, cursor, unread, synchronized, displayed, activeRunId, notifications.markConversationRead]);
 }
 
 /**
@@ -1191,6 +1197,7 @@ function workspaceContent(props: ChatWorkspaceProps, state: ChatWorkspaceState) 
         conversationId={state.conversationId}
         loading={loading}
         messages={state.messages}
+        displayed={state.displayed}
         run={state.run}
         streaming={state.streaming}
         connection={state.connection}
@@ -1221,11 +1228,10 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   const [deleteTarget, setDeleteTarget] = useState<WebchatConversationItem | null>(null);
   useActiveConversationRead(props, state);
   useTerminalRunRefresh(state.conversationId, state.run, props.conversations);
-  const completedCount = state.run === null ? 0 : state.run.completedMessages.length;
   useStickToBottom(
     state.messages.viewportRef,
     state.streaming?.text ?? '',
-    state.messages.history.items.length + completedCount,
+    state.displayed.length,
     state.messages.history.loadingOlder
   );
   const { messageArea, composer } = workspaceContent(props, state);

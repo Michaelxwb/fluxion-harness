@@ -407,8 +407,8 @@ uv run python scripts/capacity/diag.py cpu --interval 1 --duration 180 --out /tm
 - 1000×1：功能/错误率/acceptance admission 达标，**first-delta 1.61s 仍超 1.2s SLO**。
 - 1000×8：宿主 13.43/15，runtime 稳态墙是 `persist ~2s + event_batch_wait ~0.5s +
   upstream ~1.5s`；**不得写成生产容量结论**。
-- 该轮 SSE 已是「建流前 REST 快照 + `snapshot=1`」：1000 条流不再逐流回填；driver 的初始
-  `GET /notifications` 与前端 `startWithStream` 同形。
+- 该历史轮使用建流前 REST 快照和 `snapshot=1`。表内通知数据包含快照耗时和帧间隔，
+  不可用来评估当前浏览器通知送达速度。
 - `MUAD_MODEL_SLOTS=2000` 会被 `p1_1000_steady.py` 同步到测试常量；因此最后一条
   “凭据 `max_inflight` 必须等于 `MODEL_MAX_INFLIGHT`”断言在诊断口径下会红（实际 2000 vs
   seed 16）。这是**插件的诊断覆盖**，不是产品失败；正式 E-09 不加载该插件、保持 16 槽。
@@ -500,7 +500,8 @@ CPU 只有 31%；Runtime 创建 Run 用了 130s，602 个 `RUN_QUEUE_TIMEOUT`。
 - [x] 本地 1000 SSE 复现固化：`local-macbook-1000x{1,8}-sse.yml` + `scripts/capacity/p1_1000_steady.py`（§10.4）
 - [x] 企微单 bot 1000 私聊基座：`local-macbook-1000x1-wecom.yml` +
   `tests/acceptance/capacity/test_wecom_capacity.py` + `make capacity-wecom`（§10.5）
-- [x] SSE 通知传输接入驱动：`MUAD_NOTIFICATION_TRANSPORT=sse`（driver 建流前 REST 快照 + `snapshot=1`）
+- [x] `MUAD_NOTIFICATION_TRANSPORT=sse` 先用 `live=1` 订阅，收到 `ready` 后再请求 REST 校准。
+  [通知与聊天核账](REPORTING.md#通知与聊天核账)列出各项独立计时。
 - [ ] `scripts/capacity/loadgen.py` 在 staging 实跑一次并把数字写进 §10 基线
 - [ ] E-06 真机企微：确认单 bot 的真实频率/窗口配额，并与 §10.5 本地结果对照
 - [ ] 真实平台 1000 用户：当前只有单用户真机 E2E，无 1000 个真实账号；在有真实测试租户/成员前
@@ -513,6 +514,10 @@ CPU 只有 31%；Runtime 创建 Run 用了 130s，602 个 `RUN_QUEUE_TIMEOUT`。
 ### AgentLoop 对照前的副本与进程核验
 
 ✅ 原 `agent-capacity-webchat.example.yml` 校验 Console 1×4。内网 `agent-loop-intranet.yml` 校验 2×2。二者均固定副本。Nginx 单独核对，启用渠道时还须在 profile 与清单中一起声明 Connector。
+
+两套 Console 模板都将 `PROMETHEUS_MULTIPROC_DIR` 指向本 Pod 内可写的内存型 `emptyDir`。
+每个 Pod 中的服务进程共享该目录。禁止将指标目录放入跨 Pod 共享的 PVC 或通用 ConfigMap。
+待快照写入后，逐 Pod 检查 `/metrics` 的 `muad_process_up`，其 PID 集合须与容器内的服务进程相同。
 
 ❌ 从同一 Service 地址抓四次不能证明覆盖四进程。进程按 Pod UID、容器、PID 与启动代次识别。每个容器的 cgroup 计数只取一份。
 

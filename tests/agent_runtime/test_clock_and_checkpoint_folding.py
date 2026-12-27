@@ -425,3 +425,26 @@ async def test_ambiguous_closures_cannot_release_prior_writes(async_tool_databas
             }))
     checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
     assert FailureState.from_payload(checkpoint.failure_state).unknown_write_targets == {"pending"}
+
+
+@pytest.mark.parametrize("purpose", ["SUMMARY", "MAIN"])
+async def test_attempt_read_lock_timeout_isolated_from_history(async_tool_database, purpose: str) -> None:
+    from muad_agent_core.model.attempts import ModelAttempt
+    from muad_agent_core.model.errors import ModelOutcomeUnknown
+    from muad_agent_runtime.application.execution_checkpoint import _reconcile_model
+
+    factory, _, _, run, _ = await running_source(async_tool_database)
+    attempt = ModelAttempt(purpose=purpose)
+    rows = [("MODEL_CALL_STARTED", attempt.started(uuid4(), run.deadline_at), uuid4(), 1, None)]
+    async with factory.begin() as blocker, factory.begin() as session:
+        await blocker.execute(sa.text("LOCK TABLE runtime.model_call_evidence IN ACCESS EXCLUSIVE MODE"))
+        await session.execute(sa.text("SET LOCAL lock_timeout = '80ms'"))
+        with capture_sql(async_tool_database, "model_call_evidence") as statements:
+            if purpose == "SUMMARY":
+                result = await _reconcile_model(session, factory, run, RunnerCheckpoint(), rows)
+                assert result.skip_summary
+                assert await session.scalar(sa.select(sa.literal(1))) == 1
+            else:
+                with pytest.raises(ModelOutcomeUnknown):
+                    await _reconcile_model(session, factory, run, RunnerCheckpoint(), rows)
+        assert len(statements) == 1

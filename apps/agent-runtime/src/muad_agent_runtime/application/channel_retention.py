@@ -46,19 +46,25 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import islice
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import sqlalchemy as sa
 from muad_artifact_store import NfsArtifactStore
-from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX, UploadPublication, pending_root
+from muad_artifact_store.webchat_staging import (
+    STAGING_KEY_PREFIX,
+    WRITING,
+    UploadPublication,
+    lock_pending,
+    pending_root,
+    run_staging_io,
+)
 from muad_contracts.platform_settings import parse_platform_settings
 from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -107,6 +113,43 @@ ACTION_STAGING_REMOVED = "REMOVED"
 ACTION_STAGING_ACTIVE_REFERENCE = "SKIPPED_ACTIVE_REFERENCE"
 ACTION_STAGING_GRACE = "SKIPPED_WITHIN_GRACE"
 ACTION_STAGING_PENDING = "SKIPPED_PENDING"
+
+
+type _Position = tuple[str, datetime, uuid.UUID]
+type _StreamEvent = tuple[uuid.UUID, str, datetime, uuid.UUID | None, str | None, bool | None]
+
+
+def _pending_names(root: Path) -> Generator[str, None, None]:
+    with os.scandir(root) as entries:
+        yield from (entry.name for entry in entries)
+
+
+@dataclass(slots=True)
+class RetentionCursor:
+    """每个租户的维护循环持有，游标丢失只会重新检查，不能作为可删除的依据。"""
+
+    events: _Position | None = None
+    uploads: _Position | None = None
+    _root: Path | None = None
+    _entries: Generator[str, None, None] | None = None
+
+    def close(self) -> None:
+        if self._entries is not None:
+            self._entries.close()
+            self._entries = None
+
+    def names(self, root: Path) -> Iterator[str]:
+        if root != self._root:
+            self.close()
+            self._root = root
+        if self._entries is None:
+            self._entries = _pending_names(root)
+        for _ in range(RETENTION_BATCH_SIZE):
+            name = next(self._entries, None)
+            if name is None:
+                self._entries = None
+                return
+            yield name
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,12 +336,42 @@ def _tenant_scope(column: Any, tenant_id: str | None) -> tuple[Any, ...]:
     return () if tenant_id is None else (column == tenant_id,)
 
 
+def _stream_page(
+    tenant_id: str | None, cutoff: datetime, after: _Position | None,
+) -> sa.Select[_StreamEvent]:
+    """锁定同一快照内页首至页尾的可回收行，按索引范围读取，避免逐键回表查锁。"""
+    event = CanonicalEvent
+    position = (event.tenant_id, event.create_time, event.id)
+    window = sa.select(*position).where(
+        event.is_deleted == sa.false(), event.stream_type.is_not(None),
+        event.event_type.not_in(PUBLISHED_FACT_EVENT_TYPES), event.create_time < cutoff,
+        *_tenant_scope(event.tenant_id, tenant_id),
+    )
+    if after:
+        window = window.where(sa.tuple_(*position) > after)
+    # 先按局部索引切一页键，再核实引用、尝试加锁。受保护和锁忙的行也占扫描额度。
+    page = window.order_by(*position).limit(RETENTION_BATCH_SIZE).cte("retention_page")
+    upper = sa.select(*page.c).order_by(*(c.desc() for c in page.c)).limit(1)
+    available = window.add_columns(
+        event.run_id, event.event_type, dispatch_start().label("is_start"),
+    ).where(
+        sa.tuple_(*position) <= upper.scalar_subquery(),
+        ~_active_run_reference().exists(), ~_inflight_job_reference().exists(),
+    )
+    locked = available.order_by(*position).limit(RETENTION_BATCH_SIZE).with_for_update(skip_locked=True).cte()
+    return sa.select(
+        page.c.id, page.c.tenant_id, page.c.create_time,
+        locked.c.run_id, locked.c.event_type, locked.c.is_start,
+    ).select_from(page.outerjoin(locked, locked.c.id == page.c.id)).order_by(*page.c)
+
+
 async def cleanup_stream_replay(
     session: AsyncSession,
     *,
     policy: RetentionPolicy,
     batch_size: int = RETENTION_BATCH_SIZE,
     tenant_id: str | None = None,
+    cursor: RetentionCursor | None = None,
 ) -> int:
     """回收保留期外的**流增量重放数据**（`stream_type IS NOT NULL` 的 canonical 行）。
 
@@ -311,52 +384,42 @@ async def cleanup_stream_replay(
     _require_batch_size(batch_size)
     now = await database_now(session)
     cutoff = now - timedelta(hours=policy.stream_replay_retention_hours)
-    event = CanonicalEvent
-    eligible = sa.select(event.id, event.tenant_id, event.run_id, event.event_type).where(
-        event.is_deleted.is_(False), event.stream_type.is_not(None),
-        event.event_type.not_in(PUBLISHED_FACT_EVENT_TYPES), event.create_time < cutoff,
-        *_tenant_scope(event.tenant_id, tenant_id),
-        ~_active_run_reference().exists(), ~_inflight_job_reference().exists(),
-    )
-    plain = await session.scalars(
-        eligible.where(event.event_type.not_in(TOOL_EVENTS))
-        .order_by(event.create_time, event.id).limit(batch_size).with_for_update(skip_locked=True)
-    )
-    ids = list(plain)
+    query = _stream_page(tenant_id, cutoff, cursor.events if cursor else None)
+    rows = (await session.execute(query)).all()
+    if cursor:
+        last = rows[-1] if len(rows) == RETENTION_BATCH_SIZE else None
+        cursor.events = (last.tenant_id, last.create_time, last.id) if last else None
+    ids = [row.id for row in rows if row.event_type is not None and row.event_type not in TOOL_EVENTS]
     if len(ids) < batch_size:
-        ids.extend(await _expired_tool_events(session, eligible, batch_size - len(ids)))
-    return await _soft_delete_events(session, ids=ids, now=now)
+        ids.extend(await _expired_tool_events(session, [
+            row for row in rows if row.event_type in TOOL_EVENTS and row.run_id is not None
+        ]))
+    return await _soft_delete_events(session, ids=ids[:batch_size], now=now)
 
 
 async def _expired_tool_events(
-    session: AsyncSession, eligible: sa.Select[tuple[uuid.UUID, str, uuid.UUID | None, str]], limit: int,
+    session: AsyncSession,
+    rows: Sequence[sa.Row[_StreamEvent]],
 ) -> list[uuid.UUID]:
-    """Keep evidence together for unresolved Runs. Retire starts before their closing facts."""
-    event = CanonicalEvent
-    start = dispatch_start().label("is_start")
-    query = eligible.add_columns(start).where(event.event_type.in_(TOOL_EVENTS), event.run_id.is_not(None))
-    cursor: tuple[str, uuid.UUID] | None = None
-    while True:
-        page = query if cursor is None else query.where(sa.tuple_(event.tenant_id, event.run_id) > cursor)
-        rows = (await session.execute(
-            page.order_by(event.tenant_id, event.run_id, start.desc().nulls_last(),
-                          event.seq).limit(limit).with_for_update(skip_locked=True)
-        )).all()
-        if not rows:
-            return []
-        owners = {(row.tenant_id, row.run_id) for row in rows}
-        writes, retained = await read_writes(
-            session, sa.tuple_(event.tenant_id, event.run_id).in_(owners),
-            removing={row.id for row in rows},
-        )
-        protected = {owner for owner, data in writes.items() if data.pending or data.earlier}
-        ids = [
-            row.id for row in rows if (row.tenant_id, row.run_id) not in protected
-            and ((row.tenant_id, row.run_id) not in retained or row.is_start)
-        ]
-        if ids or len(rows) < limit:
-            return ids
-        cursor = rows[-1].tenant_id, rows[-1].run_id
+    """每页只核对一次。页外或锁忙的开始事实保留，页内先删开始再删闭合证据。"""
+    if not rows:
+        return []
+    owners = {(row.tenant_id, row.run_id) for row in rows}
+    writes, retained = await read_writes(
+        session, sa.tuple_(CanonicalEvent.tenant_id, CanonicalEvent.run_id).in_(owners),
+        removing={row.id for row in rows},
+    )
+    protected = {owner for owner, data in writes.items() if data.pending or data.earlier}
+    starts, closed = [], []
+    for row in rows:
+        owner = row.tenant_id, row.run_id
+        if owner in protected:
+            continue
+        if row.is_start:
+            starts.append(row.id)
+        elif owner not in retained:
+            closed.append(row.id)
+    return starts + closed
 
 
 async def cleanup_visible_history(
@@ -445,31 +508,43 @@ def _pending_failure(exc: Exception) -> None:
     logger.warning("staged_upload_pending_check_failed", extra={"error_type": type(exc).__name__})
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingUpload:
+    item: UploadPublication
+    marker: Path | None
+    info: os.stat_result
+
+
 def _pending_batch(
-    store: NfsArtifactStore, tenant_id: str, cutoff: float, batch_size: int
-) -> dict[str, tuple[UploadPublication, Path]]:
+    store: NfsArtifactStore, tenant_id: str, cutoff: float, batch_size: int, cursor: RetentionCursor | None,
+) -> dict[str, _PendingUpload]:
     """只读预检，限定租户、目录和批量。正常登记和发送均不做扫描。"""
     root = pending_root(store, tenant_id)
-    batch: dict[str, tuple[UploadPublication, Path]] = {}
+    batch: dict[str, _PendingUpload] = {}
+    scan = cursor or RetentionCursor()
     try:
         if root.resolve() != root:
             raise ValueError("unsafe pending root")
-        with os.scandir(root) as entries:
-            for entry in islice(entries, max(RETENTION_BATCH_SIZE, batch_size)):
-                try:
-                    key = f"{STAGING_KEY_PREFIX}/{entry.name}"
-                    item = UploadPublication(store, tenant_id, key)
-                    marker = item.pending_marker()
-                    if marker is not None and item.linked_stat(marker).st_mtime <= cutoff:
-                        batch[key] = item, marker
-                        if len(batch) == batch_size:
-                            break
-                except (OSError, ValueError) as exc:
-                    _pending_failure(exc)
+        for name in scan.names(root):
+            try:
+                key = f"{STAGING_KEY_PREFIX}/{name}"
+                item = UploadPublication(store, tenant_id, key)
+                marker = item.pending_marker()
+                info = (marker or item.directory).lstat()
+                if info.st_mtime <= cutoff:
+                    batch[key] = _PendingUpload(item, marker, info)
+                    if len(batch) == batch_size:
+                        break
+            except (OSError, ValueError) as exc:
+                _pending_failure(exc)
     except FileNotFoundError:
+        scan.close()
         return batch
     except (OSError, ValueError) as exc:
         _pending_failure(exc)
+    finally:
+        if cursor is None:
+            scan.close()
     return batch
 
 
@@ -483,38 +558,77 @@ async def _locked_keys(session: AsyncSession, tenant_id: str, keys: Sequence[str
     return [identities[value] for value in locked]
 
 
-def _reconcile_publication(
-    item: UploadPublication, marker: Path, row: ChannelUpload | None, cutoff: float
-) -> StagingCleanupAction | None:
+def _unlink_unregistered(item: UploadPublication, marker: Path, info: os.stat_result) -> None:
+    """只有通过内容核属的完整发布可以删除目标。中断写入只能回收私有目录内的单链接。"""
     try:
+        item.published_stat()
+    except FileNotFoundError:
+        if info.st_nlink != 1:
+            raise ValueError("unidentified staging references") from None
+        if marker.name != WRITING:
+            item.verified_checksum(marker)
+    else:
+        if info.st_nlink != 2:
+            raise ValueError("unidentified staging references")
+        item.verified_checksum(marker)
+        if not os.path.samestat(info, item.linked_stat(marker)):
+            raise ValueError("webchat publication changed")
+        item.target.unlink()
+
+
+def _reconcile_file(
+    item: UploadPublication, marker: Path, info: os.stat_result, row: ChannelUpload | None,
+) -> StagingCleanupAction:
+    if row is not None:
         checksum = item.verified_checksum(marker)
-        info = item.linked_stat(marker)
-        if info.st_mtime > cutoff:
-            return None
-        if row is not None:
-            if (
-                row.is_deleted or row.size != info.st_size or row.checksum != checksum
-                or item.marker(row.user_id, row.entry_id, row.checksum) != marker
-            ):
-                raise ValueError("webchat registration mismatch")
-            action = StagingCleanupAction("CONFIRMED", row.id, item.storage_key)
+        if (
+            row.is_deleted or row.size != info.st_size or row.checksum != checksum
+            or item.marker(row.user_id, row.entry_id, row.checksum) != marker
+            or not os.path.samestat(info, item.linked_stat(marker))
+        ):
+            raise ValueError("webchat registration mismatch")
+        action = StagingCleanupAction("CONFIRMED", row.id, item.storage_key)
+    else:
+        _unlink_unregistered(item, marker, info)
+        action = StagingCleanupAction(ACTION_STAGING_REMOVED, None, item.storage_key, "unregistered")
+    if not os.path.samestat(info, marker.lstat()):
+        raise ValueError("webchat marker replaced")
+    marker.unlink()
+    return action
+
+
+def _reconcile_publication(
+    candidate: _PendingUpload, row: ChannelUpload | None, cutoff: float,
+) -> StagingCleanupAction | None:
+    item, marker = candidate.item, candidate.marker
+    try:
+        if item.pending_marker() != marker:
+            raise ValueError("webchat staging changed")
+        if marker is None:
+            current = item.directory.lstat()
+            if current.st_mtime > cutoff or not os.path.samestat(candidate.info, current):
+                return None
+            action = StagingCleanupAction(ACTION_STAGING_REMOVED, None, item.storage_key, "empty")
         else:
-            if info.st_nlink != 2:
-                raise ValueError("unidentified staging references")
-            item.target.unlink()
-            action = StagingCleanupAction(ACTION_STAGING_REMOVED, None, item.storage_key, "unregistered")
-        marker.unlink()
-        marker.parent.rmdir()
+            with lock_pending(marker, candidate.info) as guard:
+                info = os.fstat(guard.fileno())
+                if info.st_mtime > cutoff or not os.path.samestat(info, marker.lstat()):
+                    return None
+                action = _reconcile_file(item, marker, info, row)
+        item.directory.rmdir()
         return action
+    except BlockingIOError:
+        return StagingCleanupAction(ACTION_STAGING_PENDING, None, item.storage_key, "writing")
     except (OSError, ValueError) as exc:
         _pending_failure(exc)
         return None
 
 
 async def _reconcile_pending(
-    session: AsyncSession, store: NfsArtifactStore, tenant_id: str, cutoff: float, batch_size: int
+    session: AsyncSession, store: NfsArtifactStore, tenant_id: str, cutoff: float, batch_size: int,
+    cursor: RetentionCursor | None,
 ) -> list[StagingCleanupAction]:
-    batch = await asyncio.to_thread(_pending_batch, store, tenant_id, cutoff, batch_size)
+    batch = await run_staging_io(partial(_pending_batch, store, tenant_id, cutoff, batch_size, cursor))
     if not batch:
         return []
     keys = await _locked_keys(session, tenant_id, list(batch))
@@ -533,8 +647,8 @@ async def _reconcile_pending(
     active = set(await session.scalars(sa.select(Artifact.storage_key).join(
         RunRecord, RunRecord.id == Artifact.run_id,
     ).where(
-        Artifact.tenant_id == tenant_id, Artifact.storage_key.in_(keys), Artifact.is_deleted.is_(False),
-        RunRecord.tenant_id == tenant_id, RunRecord.is_deleted.is_(False),
+        Artifact.tenant_id == tenant_id, Artifact.storage_key.in_(keys), Artifact.is_deleted == sa.false(),
+        RunRecord.tenant_id == tenant_id, RunRecord.is_deleted == sa.false(),
         RunRecord.status.in_(ACTIVE_RUN_STATUSES),
     )))
     actions: list[StagingCleanupAction] = []
@@ -545,8 +659,9 @@ async def _reconcile_pending(
         if key in active:
             actions.append(StagingCleanupAction(ACTION_STAGING_ACTIVE_REFERENCE, None, key))
             continue
-        item, marker = batch[key]
-        action = await asyncio.to_thread(_reconcile_publication, item, marker, registered.get(key), cutoff)
+        action = await run_staging_io(
+            partial(_reconcile_publication, batch[key], registered.get(key), cutoff)
+        )
         if action:
             actions.append(action)
     return actions
@@ -566,22 +681,22 @@ def _pending_cleanup_required(store: NfsArtifactStore, row: ChannelUpload) -> bo
     return True
 
 
-async def _has_active_reference(session: AsyncSession, row: ChannelUpload) -> bool:
-    """暂存登记是否仍被**非终态 Run** 的已受理制品引用（`metadata_json.upload_id`）。"""
-    existing = await session.scalar(
-        sa.select(sa.literal(1))
-        .select_from(Artifact)
+async def _active_uploads(session: AsyncSession, rows: Sequence[ChannelUpload]) -> set[str]:
+    """锁定登记后按最新快照批量核验活跃引用，避免每行重复扫描制品。"""
+    if not rows:
+        return set()
+    upload_id = Artifact.metadata_json["upload_id"].astext
+    referenced = await session.scalars(
+        sa.select(upload_id).distinct().select_from(Artifact)
         .join(RunRecord, RunRecord.id == Artifact.run_id)
         .where(
-            Artifact.tenant_id == row.tenant_id,
-            ((Artifact.is_deleted) == sa.false()),
-            Artifact.metadata_json["upload_id"].astext == str(row.id),
-            ((RunRecord.is_deleted) == sa.false()),
+            sa.tuple_(Artifact.tenant_id, upload_id).in_([(row.tenant_id, str(row.id)) for row in rows]),
+            RunRecord.tenant_id == Artifact.tenant_id,
+            Artifact.is_deleted == sa.false(), RunRecord.is_deleted == sa.false(),
             RunRecord.status.in_(ACTIVE_RUN_STATUSES),
         )
-        .limit(1)
     )
-    return existing is not None
+    return set(referenced)
 
 
 def _staged_file_modified(store: NfsArtifactStore, row: ChannelUpload) -> datetime | None:
@@ -595,16 +710,16 @@ def _staged_file_modified(store: NfsArtifactStore, row: ChannelUpload) -> dateti
     return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
 
 
-async def _classify_staging(
-    session: AsyncSession,
+def _classify_staging(
     row: ChannelUpload,
     *,
+    active: bool,
     store: NfsArtifactStore,
     grace_cutoff: datetime,
 ) -> StagingCleanupAction:
     if _pending_cleanup_required(store, row):
         return StagingCleanupAction(ACTION_STAGING_PENDING, row.id, row.storage_key)
-    if await _has_active_reference(session, row):
+    if active:
         return StagingCleanupAction(
             action=ACTION_STAGING_ACTIVE_REFERENCE,
             upload_id=row.id,
@@ -634,6 +749,7 @@ async def cleanup_staging_uploads(
     batch_size: int = RETENTION_BATCH_SIZE,
     grace_seconds: float = STAGING_GRACE_SECONDS,
     tenant_id: str | None = None,
+    cursor: RetentionCursor | None = None,
 ) -> StagingCleanupReport:
     """清理过期未归属的暂存登记：**活跃引用与孤儿宽限保护**下软删行 + 删暂存文件。
 
@@ -649,25 +765,24 @@ async def cleanup_staging_uploads(
     grace_cutoff = now - timedelta(seconds=grace_seconds)
     # 无行的孤儿没有可回推的租户，必须由维护入口显式提供受信租户。
     actions = [] if tenant_id is None else await _reconcile_pending(
-        session, store, tenant_id, grace_cutoff.timestamp(), batch_size
+        session, store, tenant_id, grace_cutoff.timestamp(), batch_size, cursor,
     )
-    rows = list(
-        (
-            await session.scalars(
-                sa.select(ChannelUpload)
-                .where(
-                    ((ChannelUpload.is_deleted) == sa.false()),
-                    ChannelUpload.expires_at <= now,
-                    *_tenant_scope(ChannelUpload.tenant_id, tenant_id),
-                )
-                .order_by(ChannelUpload.expires_at, ChannelUpload.id)
-                .limit(batch_size)
-                .with_for_update(skip_locked=True)
-            )
-        ).all()
+    position = (ChannelUpload.tenant_id, ChannelUpload.expires_at, ChannelUpload.id)
+    query = sa.select(ChannelUpload).where(
+        ChannelUpload.is_deleted == sa.false(), ChannelUpload.expires_at <= now,
+        *_tenant_scope(ChannelUpload.tenant_id, tenant_id),
     )
+    if cursor and cursor.uploads:
+        query = query.where(sa.tuple_(*position) > cursor.uploads)
+    rows = (await session.scalars(
+        query.order_by(*position).limit(batch_size).with_for_update(skip_locked=True)
+    )).all()
+    if cursor:
+        last = rows[-1] if len(rows) == batch_size else None
+        cursor.uploads = (last.tenant_id, last.expires_at, last.id) if last else None
+    active = await _active_uploads(session, rows)
     for row in rows:
-        action = await _classify_staging(session, row, store=store, grace_cutoff=grace_cutoff)
+        action = _classify_staging(row, active=str(row.id) in active, store=store, grace_cutoff=grace_cutoff)
         actions.append(action)
         if action.action != ACTION_STAGING_REMOVED:
             continue
@@ -700,53 +815,36 @@ async def run_retention_sweep(
     grace_seconds: float = STAGING_GRACE_SECONDS,
     tenant_id: str | None = None,
     leader_check: Callable[[], Awaitable[bool]] | None = None,
+    cursor: RetentionCursor | None = None,
 ) -> RetentionReport:
-    """一次完整的保留清理扫描（独立维护循环的调用点；调用方负责提交）。
-
-    四类清理各自有界、互不阻塞；顺序固定为"流增量 → 可见历史 → 通知 → 暂存"（先回收可重建的
-    增量，再动可见历史与收件箱，最后清盘上字节），失败即抛出、由循环按既有口径记录并重试。
-    `tenant_id=None` 是本部署库的全部租户（运维口径）；按租户维护/验收传具体租户。
-    """
+    """各阶段在确认租约后独立提交，文件扫描和校验期间不持有事件行锁。"""
     async def still_leader() -> bool:
         return True if leader_check is None else await leader_check()
 
-    stream_replay_removed = (
-        await cleanup_stream_replay(
-            session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
-        )
-        if await still_leader()
-        else 0
-    )
-    history_removed = (
-        await cleanup_visible_history(
-            session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
-        )
-        if await still_leader()
-        else 0
-    )
-    notifications_removed = (
-        await cleanup_notifications(
-            session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
-        )
-        if await still_leader()
-        else 0
-    )
+    stream_replay_removed = history_removed = notifications_removed = 0
+    staging = StagingCleanupReport(actions=())
     if await still_leader():
-        staging = await cleanup_staging_uploads(
-            session,
-            artifact_root=artifact_root,
-            batch_size=batch_size,
-            grace_seconds=grace_seconds,
-            tenant_id=tenant_id,
-        )
-    else:
-        staging = StagingCleanupReport(actions=())
-    report = RetentionReport(
-        stream_replay_removed=stream_replay_removed,
-        history_removed=history_removed,
-        notifications_removed=notifications_removed,
-        staging=staging,
-    )
+        async with session.begin():
+            stream_replay_removed = await cleanup_stream_replay(
+                session, policy=policy, batch_size=batch_size, tenant_id=tenant_id, cursor=cursor,
+            )
+    if await still_leader():
+        async with session.begin():
+            history_removed = await cleanup_visible_history(
+                session, policy=policy, batch_size=batch_size, tenant_id=tenant_id,
+            )
+    if await still_leader():
+        async with session.begin():
+            notifications_removed = await cleanup_notifications(
+                session, policy=policy, batch_size=batch_size, tenant_id=tenant_id,
+            )
+    if await still_leader():
+        async with session.begin():
+            staging = await cleanup_staging_uploads(
+                session, artifact_root=artifact_root, batch_size=batch_size, grace_seconds=grace_seconds,
+                tenant_id=tenant_id, cursor=cursor,
+            )
+    report = RetentionReport(stream_replay_removed, history_removed, notifications_removed, staging)
     # 四类回收量各自记在 **amount**（条数进 label 会裂出无界时间序列）；节拍结局记 ok。
     record_counter(WEBCHAT_RETENTION_REMOVED_METRIC, stream_replay_removed, {"kind": "stream_replay"})
     record_counter(WEBCHAT_RETENTION_REMOVED_METRIC, history_removed, {"kind": "history"})

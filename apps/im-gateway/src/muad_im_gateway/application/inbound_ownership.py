@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Sequence
-from dataclasses import dataclass
-from typing import cast
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, cast
 
 from muad_contracts.im import INBOUND_GROUP, inbound_stream_key_for_shard
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
+
+if TYPE_CHECKING:
+    from .inbound import RouteKey
 
 LEASE_SECONDS = 9
 PAGE_SIZE = 32
@@ -96,7 +99,9 @@ local page = redis.call('XPENDING', key, group, cursor, upper, size+1)
 local ready, eligible, next_id = {}, 0, ''
 if #page > size then next_id = table.remove(page)[1] end
 for _,p in ipairs(page) do
-    if p[3] >= idle then eligible = eligible+1 end
+    if ARGV[8] == '1' then
+        ready[p[1]] = p[2] == reader
+    elseif p[3] >= idle then eligible = eligible+1 end
 end
 if eligible > 0 then
     local result = redis.call('XAUTOCLAIM',key,group,reader,idle,cursor,'COUNT',eligible,'JUSTID')
@@ -117,7 +122,16 @@ return {next_id,rows}
 _RETRY_PENDING = """
 local fence = redis.call('MGET',KEYS[2],KEYS[3])
 if fence[1] ~= ARGV[1] or not fence[2] then return {} end
-return redis.call('XCLAIM',KEYS[1],ARGV[2],ARGV[3],ARGV[4],unpack(ARGV,5)) or {}
+local rows = redis.call('XCLAIM',KEYS[1],ARGV[2],ARGV[3],ARGV[4],unpack(ARGV,5)) or {}
+local claimed, gone = {}, {}
+for _,row in ipairs(rows) do claimed[row[1]] = true end
+for i=5,#ARGV do
+    local id = ARGV[i]
+    if not claimed[id] and #redis.call('XPENDING',KEYS[1],ARGV[2],id,id,1) == 0 then
+        table.insert(gone,id)
+    end
+end
+return {rows,gone}
 """
 
 
@@ -133,6 +147,18 @@ def text(raw: object) -> str:
     return raw.decode() if isinstance(raw, bytes) else str(raw)
 
 
+def parse_stream_id(value: str) -> tuple[int, int] | None:
+    head, _, tail = (value or "").partition("-")
+    if not head.isdigit() or not tail.isdigit():
+        return None
+    return int(head), int(tail)
+
+
+def stream_id_less(left: str, right: str) -> bool:
+    left_id, right_id = parse_stream_id(left), parse_stream_id(right)
+    return left_id is not None and right_id is not None and left_id < right_id
+
+
 def _fields(raw: Sequence[bytes | str]) -> dict[str, str]:
     return {text(k): text(v) for k, v in zip(raw[::2], raw[1::2], strict=True)}
 
@@ -145,6 +171,14 @@ class Shard:
     upper: str
     stop: bool
     cursor: str = "0-0"
+    deferred: dict[RouteKey, str] = field(default_factory=dict)
+    revisiting: set[RouteKey] = field(default_factory=set)
+    retry_stop: bool = False
+    takeover: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        # A consumer name can outlive a lease. Only later IDs were read under this token.
+        self.takeover = self.last
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +243,7 @@ class InboundOwnership:
         return batch
 
     async def pending(self, shard: Shard, room: int, idle_ms: int) -> list[Entry]:
+        revisiting = bool(shard.revisiting)
         result = self.redis.eval(
             _PENDING,
             3,
@@ -222,6 +257,7 @@ class InboundOwnership:
             shard.upper,
             str(min(PAGE_SIZE, room)),
             str(idle_ms),
+            "1" if revisiting else "0",
         )
         response = await cast(Awaitable[tuple[str, list[tuple[str, list[str], int]]]], result)
         if not response:
@@ -230,14 +266,25 @@ class InboundOwnership:
         shard.cursor = text(cursor) or "0-0"
         if not cursor:
             shard.upper = ""
-        return [
-            Entry(shard, text(entry), _fields(fields), True, bool(ready)) for entry, fields, ready in rows
-        ]
+            shard.revisiting.clear()
+        batch = []
+        for entry, fields, ready in rows:
+            entry_id = text(entry)
+            local = revisiting and bool(ready) and stream_id_less(shard.takeover, entry_id)
+            eligible = local if revisiting else bool(ready)
+            batch.append(Entry(shard, entry_id, _fields(fields), reclaimed=not local, ready=eligible))
+        return batch
 
-    async def retry(self, shard: Shard, ids: Sequence[str], idle_ms: int) -> list[Entry]:
+    async def retry(
+        self, shard: Shard, ids: Sequence[str], idle_ms: int,
+    ) -> tuple[list[Entry], list[str]]:
         result = self.redis.eval(
             _RETRY_PENDING, 3, shard.key, owner_key(shard.key), self._heartbeat, shard.token, INBOUND_GROUP,
             self.reader, str(idle_ms), *ids,
         )
-        rows = await cast(Awaitable[list[tuple[str, list[str]]]], result)
-        return [Entry(shard, text(entry), _fields(fields), True) for entry, fields in rows]
+        response = await cast(Awaitable[tuple[list[tuple[str, list[str]]], list[str]]], result)
+        if not response:  # Lost ownership cannot prove acknowledgement.
+            return [], []
+        rows, gone = response
+        entries = [Entry(shard, text(entry), _fields(fields), True) for entry, fields in rows]
+        return entries, list(map(text, gone))

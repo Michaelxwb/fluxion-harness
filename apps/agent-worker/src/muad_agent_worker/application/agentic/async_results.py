@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -45,15 +44,6 @@ class OperationReader(Protocol):
         page: int = 1,
         page_size: int = PAGE_SIZE,
     ) -> TaskToolOperationList: ...
-
-
-@dataclass(frozen=True, slots=True)
-class DeclaredCall:
-    """只保留原声明身份与准备指纹，不携带可被意外重放的模型参数。"""
-
-    call_id: str
-    tool_name: str
-    prepared_args_hash: str | None
 
 
 def watermarks_from_payload(payload: Mapping[str, Any] | None) -> tuple[OperationWatermark, ...]:
@@ -232,7 +222,6 @@ async def read_operations(
 
 
 __all__ = [
-    "DeclaredCall",
     "OperationReader",
     "advance_watermarks",
     "all_settled",

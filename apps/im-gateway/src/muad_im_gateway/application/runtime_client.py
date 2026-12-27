@@ -151,6 +151,7 @@ class RuntimeClientPort(Protocol):
         idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ) -> AsyncIterator[SseEvent]:
         """提交 Run 并订阅它的 SSE。
 
@@ -291,6 +292,7 @@ class RuntimeClient:
         idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ) -> AsyncIterator[SseEvent]:
         headers = build_headers(
             tenant_id, trace_id, idempotency_key=idempotency_key or request.message.id,
@@ -299,11 +301,17 @@ class RuntimeClient:
         headers["Accept"] = "text/event-stream"
         if replay_only:
             headers["Prefer"] = "replay-only"
+
+        async def trace(name: str, info: dict[str, object]) -> None:
+            # Both HTTP/1.1 and HTTP/2 report this after the pool and connection waits.
+            if on_sending is not None and name.endswith(".send_request_headers.started"):
+                on_sending()
+
         admitted = False
         try:
             async with self._stream_client.stream(
                 "POST", self._url(RUNS_PATH),
-                json=request.model_dump(mode="json"), headers=headers,
+                json=request.model_dump(mode="json"), headers=headers, extensions={"trace": trace},
             ) as response:
                 decision = await _stream_admission(response)
                 admitted = True

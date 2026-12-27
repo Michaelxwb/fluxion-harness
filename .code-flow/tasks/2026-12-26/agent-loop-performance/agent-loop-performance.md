@@ -3579,7 +3579,7 @@ FEAT-16 · API-14。在原装配根按远程渠道或 Webhook 声明决定是否
 - **Source**: agent-loop-performance.backend.design.md#37-失败副作用与并发, agent-loop-performance.backend.design.md#38-自动验证, agent-loop-performance.backend.design.md#41-生产副本和预检, agent-loop-performance.backend.design.md#42-性能对照与判定, agent-loop-performance.backend.design.md#43-发布监控与回退, agent-loop-performance.backend.design.md#5-风险与依赖, agent-loop-performance.frontend.design.md#4-验证与风险
 - **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, E-01, E-02, E-03, E-04, E-05, E-06, E-07, B-01, B-02, B-03, B-04, B-05, B-06, B-07
 - **Spec-Refs**: arch/harness-arch#RULE-arch-001, arch/harness-arch#RULE-014, im/harness-im#RULE-015, im/harness-im#RULE-017, im/harness-im#RULE-006, auth/harness-auth#RULE-auth-003, secret/harness-secret#RULE-secret-001, test/harness-test#RULE-002, test/harness-test#RULE-test-001
-- **Paths**: tests/gateway/test_capacity_webchat_gateway_sse.py, tests/acceptance/msswweb/conftest.py, docs/operations/bff-agent-integration.md, tests/acceptance/msswweb/test_platform_config_isolation.py, tests/acceptance/msswweb/test_identity_api.py, tests/acceptance/msswweb/test_full_conversation.py, tests/acceptance/msswweb/test_cross_user_isolation.py, tests/acceptance/msswweb/test_conversation_boundaries.py, tests/acceptance/msswweb/test_auth_surface.py, tests/agent_runtime/test_webchat_channel_types_allowlist.py, tests/agent_runtime/test_msswweb_cross_entry_conversation.py, tests/gateway/test_msswweb_cached_resolution.py, tests/gateway/test_msswweb_chat_auth.py, tests/gateway/test_msswweb_surface.py, tests/capacity/loop_comparison.py, tests/capacity/driver.py, tests/capacity/metrics.py, tests/capacity/report.py, scripts/capacity/loadgen.py, scripts/capacity/PLAYBOOK.md, scripts/capacity/REPORTING.md, tests/capacity/test_capacity_webchat_load_driver.py, tests/capacity/test_capacity_webchat_capacity_report.py, tests/capacity/test_capacity_webchat_baseline.py, tests/capacity/test_capacity_webchat_http_probes.py, tests/capacity/test_capacity_tooling.py, tests/architecture/test_capacity_webchat_live_topology.py, tests/agent_worker/test_scheduled_task_hardening_gate.py
+- **Paths**: tests/gateway/test_capacity_webchat_gateway_sse.py, tests/acceptance/msswweb/conftest.py, docs/operations/bff-agent-integration.md, tests/acceptance/msswweb/test_platform_config_isolation.py, tests/acceptance/msswweb/test_identity_api.py, tests/acceptance/msswweb/test_full_conversation.py, tests/acceptance/msswweb/test_cross_user_isolation.py, tests/acceptance/msswweb/test_conversation_boundaries.py, tests/acceptance/msswweb/test_auth_surface.py, tests/agent_runtime/test_webchat_channel_types_allowlist.py, tests/agent_runtime/test_msswweb_cross_entry_conversation.py, tests/gateway/test_msswweb_cached_resolution.py, tests/gateway/test_msswweb_chat_auth.py, tests/gateway/test_msswweb_surface.py, tests/capacity/loop_comparison.py, tests/capacity/driver.py, tests/capacity/metrics.py, tests/capacity/report.py, scripts/capacity/loadgen.py, scripts/capacity/PLAYBOOK.md, scripts/capacity/REPORTING.md, tests/capacity/test_capacity_webchat_load_driver.py, tests/capacity/test_capacity_webchat_capacity_report.py, tests/capacity/test_capacity_webchat_baseline.py, tests/capacity/test_capacity_webchat_http_probes.py, tests/capacity/test_capacity_tooling.py, tests/architecture/test_capacity_webchat_live_topology.py, tests/agent_worker/test_scheduled_task_hardening_gate.py, .code-flow/tasks/2026-12-26/agent-loop-performance/agent-loop-performance.048-review.md, apps/agent-runtime/src/muad_agent_runtime/application/channel_retention.py, apps/agent-runtime/src/muad_agent_runtime/application/execution_checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-worker/src/muad_agent_worker/application/agentic/async_results.py, apps/agent-worker/src/muad_agent_worker/application/agentic/events.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/console-platform/frontend/src/modules/webchat/ChatPage.tsx, apps/console-platform/frontend/src/modules/webchat/hooks/useNotifications.ts, apps/console-platform/frontend/src/modules/webchat/task-center/PendingPanel.tsx, apps/console-platform/frontend/src/modules/webchat/task-center/pendingState.ts, apps/im-connector/src/muad_im_connector/runtime.py, apps/im-gateway/src/muad_im_gateway/application/inbound.py, apps/im-gateway/src/muad_im_gateway/application/inbound_ownership.py, apps/im-gateway/src/muad_im_gateway/application/inbound_streams.py, apps/im-gateway/src/muad_im_gateway/application/runtime_client.py, apps/im-gateway/src/muad_im_gateway/application/webchat_uploads.py, build/INTRANET-K8S-DEPLOY.md, build/helm-build/muad-console-platform/templates/console-platform.yaml, deploy/k8s/base/console-platform.yaml, packages/agent-core/src/muad_agent_core/agent/recovery.py, packages/agent-core/src/muad_agent_core/agent/runner.py, packages/agent-core/src/muad_agent_core/model/attempt_recovery.py, packages/agent-core/src/muad_agent_core/model/attempts.py, packages/artifact-store/src/muad_artifact_store/webchat_staging.py, packages/im-core/src/muad_im_core/inbound_batch.py, packages/im-core/src/muad_im_core/inbound_batch_journal.py, scripts/capacity/README.md, scripts/capacity/chunk_bench.py, scripts/capacity/smoke_report.py, scripts/check_agent_capacity_deployment.py, tests/agent_core/test_model_attempts.py, tests/agent_core/test_runner.py, tests/agent_runtime/test_capacity_webchat_retention.py, tests/agent_runtime/test_capacity_webchat_runtime_wiring.py, tests/agent_runtime/test_capacity_webchat_upload_runtime_api.py, tests/agent_runtime/test_capacity_webchat_upload_staging.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_context_summary.py, tests/agent_runtime/test_event_group_boundaries.py, tests/agent_worker/test_agentic_skill_argv.py, tests/agent_worker/test_scheduled_v2_agentic_summary.py, tests/agent_worker/test_scheduled_v2_async_resume.py, tests/agent_worker/test_task_event_group_boundaries.py, tests/architecture/test_capacity_webchat_console_gateway_deploy.py, tests/architecture/test_capacity_webchat_deployment_preflight.py, tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py, tests/architecture/test_capacity_webchat_runtime_worker_deploy.py, tests/architecture/test_multi_worker_state.py, tests/capacity/test_capacity_chunk_bench.py, tests/frontend/test_capacity_webchat_activity_ui.py, tests/frontend/test_capacity_webchat_frontend_wiring.py, tests/frontend/test_capacity_webchat_notification_stream.py, tests/frontend/test_scheduled_v2_pending_ui.py, tests/frontend/test_scheduled_v2_task_center_ui.py, tests/gateway/fakes.py, tests/gateway/test_capacity_webchat_upload_gateway.py, tests/gateway/test_execution_progress.py, tests/gateway/test_inbound.py, tests/gateway/test_inbound_concurrency.py, tests/gateway/test_inbound_dedupe_integration.py, tests/gateway/test_inbound_order.py, tests/gateway/test_inbound_stream_binding.py, tests/gateway/test_inbound_stream_retention.py, tests/gateway/test_message_metrics.py, tests/gateway/test_runtime_client.py, tests/gateway/test_waiting_resume.py, tests/im_connector/test_inbound_capacity.py, tests/im_connector/test_runtime_inbound.py, tests/im_connector/test_runtime_media.py, tests/im_core/test_inbound_batch.py, tests/im_core/test_inbound_batch_redis.py, tests/im_core/test_inbound_publisher.py, .code-flow/tasks/2026-12-26/codebase-simplification/codebase-simplification.048-attribution-probe.json.gz, .code-flow/tasks/2026-12-26/codebase-simplification/codebase-simplification.048-attribution-replay.json.gz, .code-flow/tasks/2026-12-26/codebase-simplification/codebase-simplification.048-attribution-scripts.md, .code-flow/tasks/2026-12-26/codebase-simplification/codebase-simplification.048-attribution.md, packages/im-core/src/muad_im_core/ingress.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -3624,6 +3624,110 @@ FEAT-16 · API-14。在原装配根按远程渠道或 Webhook 声明决定是否
     ],
     "timeout": 600,
     "parallel": false
+  },
+  {
+    "id": "review-im",
+    "argv": [
+      "uv",
+      "run",
+      "python",
+      "scripts/run_required_pytest.py",
+      "--forbid-skips",
+      "--require-db",
+      "--require-migrations",
+      "--",
+      "--tb=short",
+      "-rs",
+      "tests/gateway/test_capacity_webchat_upload_gateway.py",
+      "tests/gateway/test_execution_progress.py",
+      "tests/gateway/test_inbound.py",
+      "tests/gateway/test_inbound_concurrency.py",
+      "tests/gateway/test_inbound_dedupe_integration.py",
+      "tests/gateway/test_inbound_order.py",
+      "tests/gateway/test_inbound_stream_binding.py",
+      "tests/gateway/test_inbound_stream_retention.py",
+      "tests/gateway/test_message_metrics.py",
+      "tests/gateway/test_runtime_client.py",
+      "tests/gateway/test_waiting_resume.py",
+      "tests/im_connector/test_inbound_capacity.py",
+      "tests/im_connector/test_runtime_inbound.py",
+      "tests/im_connector/test_runtime_media.py",
+      "tests/im_core/test_inbound_batch.py",
+      "tests/im_core/test_inbound_batch_redis.py",
+      "tests/im_core/test_inbound_publisher.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  },
+  {
+    "id": "review-recovery",
+    "argv": [
+      "uv",
+      "run",
+      "python",
+      "scripts/run_required_pytest.py",
+      "--forbid-skips",
+      "--require-db",
+      "--require-migrations",
+      "--",
+      "--tb=short",
+      "-rs",
+      "tests/agent_core/test_model_attempts.py",
+      "tests/agent_core/test_runner.py",
+      "tests/agent_runtime/test_capacity_webchat_retention.py",
+      "tests/agent_runtime/test_capacity_webchat_runtime_wiring.py",
+      "tests/agent_runtime/test_capacity_webchat_upload_runtime_api.py",
+      "tests/agent_runtime/test_capacity_webchat_upload_staging.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py",
+      "tests/agent_runtime/test_context_summary.py",
+      "tests/agent_runtime/test_event_group_boundaries.py",
+      "tests/agent_worker/test_agentic_skill_argv.py",
+      "tests/agent_worker/test_scheduled_v2_agentic_summary.py",
+      "tests/agent_worker/test_scheduled_v2_async_resume.py",
+      "tests/agent_worker/test_task_event_group_boundaries.py",
+      "tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  },
+  {
+    "id": "review-console",
+    "argv": [
+      "uv",
+      "run",
+      "python",
+      "scripts/run_required_pytest.py",
+      "--forbid-skips",
+      "--require-db",
+      "--require-migrations",
+      "--",
+      "--tb=short",
+      "-rs",
+      "tests/architecture/test_capacity_webchat_console_gateway_deploy.py",
+      "tests/architecture/test_capacity_webchat_deployment_preflight.py",
+      "tests/architecture/test_capacity_webchat_runtime_worker_deploy.py",
+      "tests/architecture/test_multi_worker_state.py",
+      "tests/capacity/test_capacity_chunk_bench.py",
+      "tests/frontend/test_capacity_webchat_activity_ui.py",
+      "tests/frontend/test_capacity_webchat_frontend_wiring.py",
+      "tests/frontend/test_capacity_webchat_notification_stream.py",
+      "tests/frontend/test_scheduled_v2_pending_ui.py",
+      "tests/frontend/test_scheduled_v2_task_center_ui.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  },
+  {
+    "id": "review-typecheck",
+    "argv": [
+      "npm",
+      "--prefix",
+      "apps/console-platform/frontend",
+      "run",
+      "typecheck"
+    ],
+    "timeout": 180,
+    "parallel": false
   }
 ]
 ```
@@ -3637,6 +3741,8 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
 - **Non-goals / Compatibility**　不在生产压测或发布，不用阶段收益相互抵消。10 倍单列为挑战。模拟收件、声明测试与人工真实渠道验收分列。
 
 ### Checklist
+
+- [x] 联合返修覆盖 4 项 P1、8 项 P2 和 3 项性能验收缺陷。新增真实 HTTP、Redis、PostgreSQL 故障测试及页面控制器并发回归。保留独立的仓外、人工和整版性能验收。参见[联合返修与复核](agent-loop-performance.048-review.md)。
 
 - [x] 对照外部接入指南核对 MSSWWEB 的 v1 路由和认证、幂等、断线续读、详情与历史水位、标读、跨用户拒绝及 Web 入口隔离。用本机签发的测试断言走真实服务，与仓外 BFF 联调分列。
 
@@ -3656,6 +3762,7 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
 
 - [2026-12-26] created
 - [2026-12-27T01:22:00.202Z] started tests=4409b8e1c1db
+- [2026-12-27T10:17:07.989Z] reopen: 两次提交联合审查发现受理、续跑、压缩、清理、页面并发和性能核账缺陷，按原验收范围修复并增加故障回归；保留历史对照。
 
 ### Verification
 
@@ -3682,3 +3789,24 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
 - MSSWWEB 43/43，容量、网关与 Runtime 等 176/176，合计 219 例，无跳过。此前两条私有函数测试调用了旧签名，已改为核对内部 HTTP 列表的默认和显式范围、详情及历史的空与非空授权集合。入口授权列表早于路由快照导致停用用例误得 404。以 A、C 两个冻结包独立回放，快照可读后两版停用均立即拒绝，保留原 403 断言。普通回复两版均有 delta 和终态，独立助手消息投影另验。两种续流游标得到同序列，历史和两次标读匹配。第一次复跑中独立测试实例约 4.8 万条语句统计来自已释放临时库，发生淘汰，采集正确拒绝该窗。确认零活跃连接后只重置专用回归实例的语句统计并复跑，压测库和原始结果未改。
 - 另跑 13 项故障，全部通过。独立 Redis 停写交接，两流同编号仅重领一条，旧持有者无权确认或增加尝试，空闲键自然过期。5 项 TCP 窗核对原请求只读重放、原 Run 续读及锁释放。内部池与服务端同时到期的额外实验复现读取错误 22/64，客户端提前回收时 0/64，不断言单次 500 已定位或在冻结版已修复。
 - 详见 [整版报告](agent-loop-performance.comparison.md)、[声明记录](agent-loop-performance.048-declared.json)、[场景](agent-loop-performance.scenarios.md)。人工渠道与完整回退仍需验证。未归档或发布。
+- 2026-12-27T10:40:35.560Z FAIL commands=2/6 executed=3 deduped=0 elapsed=191957ms tests=5ee8d47fd443 head=690bc2d2da8e dirty=1 tests-changed
+  - loop-048-msswweb PASS exit=0
+  - loop-048 PASS exit=0
+  - review-im FAIL exit=2
+  - review-recovery NOT-RUN
+  - review-console NOT-RUN
+  - review-typecheck NOT-RUN
+- 2026-12-27T10:52:19.464Z FAIL commands=1/6 executed=2 deduped=0 elapsed=140423ms tests=5ee8d47fd443 head=690bc2d2da8e dirty=1 tests-changed
+  - loop-048-msswweb PASS exit=0
+  - loop-048 FAIL exit=2
+  - review-im NOT-RUN
+  - review-recovery NOT-RUN
+  - review-console NOT-RUN
+  - review-typecheck NOT-RUN
+- 2026-12-27T10:58:42.917Z PASS commands=6/6 executed=6 deduped=0 elapsed=318135ms tests=5ee8d47fd443 head=690bc2d2da8e dirty=1 tests-changed
+  - loop-048-msswweb PASS exit=0
+  - loop-048 PASS exit=0
+  - review-im PASS exit=0
+  - review-recovery PASS exit=0
+  - review-console PASS exit=0
+  - review-typecheck PASS exit=0

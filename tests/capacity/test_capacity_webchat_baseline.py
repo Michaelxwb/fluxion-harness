@@ -13,7 +13,9 @@ from datetime import UTC, datetime
 
 import pytest
 
+from scripts.capacity.loadgen import _print_summary, summarize_report
 from scripts.probe_runtime_pg import PgCounters, PgEdge, PgSampleError, PgWindow, StatementTotals
+from tests.capacity.driver import FailureKind, LoadReport, NotificationPoll, RunKind, TurnResult
 from tests.capacity.metrics import (
     LatencySummary,
     MetricsError,
@@ -21,6 +23,7 @@ from tests.capacity.metrics import (
     postgres_rate,
 )
 from tests.capacity.profile import load_profile
+from tests.capacity.report import EvidenceError, _latency_evidence
 from tests.capacity.slo import (
     SloInput,
     SloThresholds,
@@ -151,6 +154,53 @@ def _snapshot() -> PostgresSnapshot:
         event_rows=200, event_bytes=4096, connections_idle=30,
         connections_idle_in_transaction=2, connections_waiting=0,
     )
+
+
+def _load(*turns: TurnResult) -> LoadReport:
+    before = _snapshot()
+    return LoadReport(
+        RunKind.VERIFICATION, "fixture", None, 1, 0, 1, len(turns), 10, 10.5, 0, 0, turns, None,
+        (), (), before, replace(before, edge=_closing_edge(before.edge)), 9000, {}, None,
+    )
+
+
+_OK = TurnResult(0, 0, "chat", "a", 32, 0, 10, 20, 30, "COMPLETED", 1, 202, None,
+                 persisted_status="COMPLETED", completion_events=1)
+
+
+@pytest.mark.parametrize("status,count", [(None, 0), ("FAILED", 1), ("COMPLETED", 0), ("COMPLETED", 2)])
+def test_success_requires_matching_durable_terminal(status: str | None, count: int) -> None:
+    bad = replace(_OK, turn_index=1, run_id="b", admission_ms=100, persisted_status=status,
+                  completion_events=count)
+    load = _load(_OK, bad)
+    result = summarize_report(load)
+    assert result["system_error_ratio"] == 0.5 and result["attempts"] == 2
+    assert result["completed"] == 1 and result["arrivals"][1]["completion_events"] == count
+    assert result["arrivals"][1]["admission_ms"] == 100
+    assert result["admission"]["p95"] == 10 and result["first_delta"]["count"] == 1
+    assert result["failures"] == {"TERMINAL_MISMATCH": 1}
+    assert {e.metric: e.samples_ms for e in _latency_evidence(load)} == {
+        "admission_ms": (10,), "first_delta_ms": (20,), "stream_ms": (30,),
+    }
+
+
+def test_duplicate_run_or_late_completion_never_rescues_a_failure() -> None:
+    duplicate = _load(_OK, replace(_OK, turn_index=1))
+    assert not duplicate.completed() and duplicate.system_error_ratio() == 1
+    late = _load(replace(_OK, failure=FailureKind.SSE_TIMEOUT))
+    assert not late.completed() and late.failure_counts() == {"SSE_TIMEOUT": 1}
+    assert not _latency_evidence(late)
+
+
+def test_empty_snapshot_does_not_count_as_a_delivered_notification() -> None:
+    initial = NotificationPoll(0, 10, 12, 200, 20, 0, 0, "", "initial")
+    report = replace(_load(_OK), notification_polls=(initial,), notification_transport="sse")
+    assert report.notification_latency() is None
+    assert summarize_report(report)["notification_snapshot_ms"]["p95"] == 12
+    assert report.missing_notifications == 1
+    _print_summary(summarize_report(report))
+    with pytest.raises(EvidenceError, match="通知"):
+        _latency_evidence(report)
 
 
 @pytest.mark.unit

@@ -18,10 +18,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -472,6 +473,61 @@ def _clock_driver(scale: LoadScale, *, timeout: float = 0.1) -> LoadDriver:
     return driver
 
 
+@pytest.mark.parametrize("status", [429, 500, 502])
+@pytest.mark.asyncio
+async def test_admission_server_errors_are_not_quota_rejections(status: int) -> None:
+    driver = _clock_driver(LoadScale(1, 0, 1, 1))
+    await driver._clients[0].aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as client:
+        outcome = await driver._submit_turn(client, driver._plan[0], 0, "chat")
+    expected = FailureKind.ADMISSION_REJECTED if status == 429 else FailureKind.ADMISSION_ERROR
+    assert outcome.failure == expected
+
+
+def _frame(seq: int, run_id: str = "11111111-1111-1111-1111-111111111111") -> str:
+    item = dict(id=run_id, seq=seq, entry_id=run_id, agent_id=run_id, conversation_id=run_id,
+                run_id=run_id, kind="RUN_COMPLETED", summary="done", created_at="2026-12-27T00:00:00Z")
+    return f'id: {seq}\nevent: notification\ndata: ' + json.dumps({"notification": item}) + '\n\n'
+
+
+@pytest.mark.asyncio
+async def test_live_notifications_require_ready_then_calibrate_before_delivery() -> None:
+    driver = _clock_driver(LoadScale(1, 0, 1, 1))
+    await driver._clients[0].aclose()
+    driver._target = replace(driver._target, notification_transport="sse")
+    run_id = str(uuid.uuid4())
+    driver._inputs[0][0] = replace(driver._inputs[0][0], conversation_id=run_id,
+                                   run_id=run_id, started_at=0, failure=None)
+    requests: list[str] = []
+    frames = _frame(1) + _frame(3, run_id) * 2 + _frame(4)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.raw_path.decode())
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, text="event: ready\ndata: {}\n\n" + frames)
+        return httpx.Response(200, json={"data": {
+            "items": [], "page": 1, "page_size": 20, "total": 0, "unread_count": 0,
+            "next_seq": int(request.url.params["after_seq"]) + 1, "through_seq": 2,
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        probe = asyncio.create_task(driver._stream_notifications(client, driver._plan[0]))
+        try:
+            async with asyncio.timeout(1):
+                await driver._await_notifications(0)
+        finally:
+            probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+    assert requests == ["/api/v1/webchat/notifications/stream?after_seq=0&live=1",
+                        "/api/v1/webchat/notifications?after_seq=0&page_size=20&page=1",
+                        "/api/v1/webchat/notifications?after_seq=1&page_size=20&page=1"]
+    assert [p.kind for p in driver._notification_polls] == ["ready", "initial", "disconnect", "frame"]
+    assert driver._notification_polls[-1].started_at == driver._t0
+    assert driver._notification_polls[-1].next_seq == 3
+    assert driver._inputs[0][0].submit_to_notification_ms == driver._notification_polls[-1].latency_ms
+
+
 def _slow_stream(monkeypatch: pytest.MonkeyPatch, driver: LoadDriver, slow: int) -> list[int]:
     submitted: list[int] = []
 
@@ -570,6 +626,7 @@ async def test_same_inputs_closed_and_scheduled_exclude_slow_probe(
     target = LoadTarget(
         base_url=stack.proxy.url, entry_id=str(seeded_tenant.entry_id), sessions=chat_sessions[:2],
         runtime_url=stack.url_of("agent-runtime"), internal_token=stack.internal_token,
+        notification_transport="sse",
         control_session=chat_sessions[-1], control_start_sec=0, control_interval_sec=0, control_rounds=1,
     )
     original = LoadDriver._outside_probes
@@ -591,25 +648,25 @@ async def test_same_inputs_closed_and_scheduled_exclude_slow_probe(
         report = await driver._run()
         assert report.finished_at <= probe_times[-1] <= time.monotonic() - 0.15
         assert all(t.failure is None and t.persisted_status == "COMPLETED" for t in report.turns)
+        assert report.missing_notifications == 0
+        for key, metric in report.notification_metrics().items():
+            if key != "notification_poll_ms":
+                assert metric is not None and metric.count == len(report.turns)
         reports.append([(t.user_index, t.turn_index, t.text_bytes) for t in report.turns])
     assert reports[0] == reports[1]
 
 
 @pytest.mark.asyncio
 async def test_notifications_only_advance_on_complete_new_business_frames() -> None:
-    from tests.capacity.driver import notification_sequences
+    from tests.capacity.driver import notification_frames
 
-    body = (
-        'event: ready\ndata: {}\n\n: heartbeat\n\n'
-        'id: 7\nevent: notification\ndata: {"notification":{"seq":7}}\n\n'
-        'id: 8\nevent: notification\ndata: {"notification":{"seq":8}}\n\n'
-        'id: 8\nevent: notification\ndata: {"notification":{"seq":8}}\n\n'
-        'id: 9\nevent: notification\ndata: {"notification":{"seq":9}}\n'
-    )
-    assert [seq async for seq in notification_sequences(httpx.Response(200, text=body), 7)] == [8]
-    bad = 'id: 9\nevent: notification\ndata: {"notification":{"seq":10}}\n\n'
+    ready = "event: ready\ndata: {}\n\n: heartbeat\n\n"
+    body = ready + _frame(7) + _frame(8) * 2 + _frame(9)[:-1]
+    frames = [item async for item in notification_frames(httpx.Response(200, text=body), 7)]
+    assert [item.seq if item else None for item in frames] == [None, 8]
+    bad = ready + _frame(10).replace("id: 10", "id: 9")
     with pytest.raises(ValueError):
-        _ = [seq async for seq in notification_sequences(httpx.Response(200, text=bad), 7)]
+        _ = [item async for item in notification_frames(httpx.Response(200, text=bad), 7)]
 
 
 def test_visible_probe_rejects_incomplete_snapshot_and_wrong_reply() -> None:
@@ -626,15 +683,11 @@ def test_visible_probe_rejects_incomplete_snapshot_and_wrong_reply() -> None:
 
 @pytest.mark.asyncio
 async def test_live_probe_requires_one_complete_idless_ready_before_business() -> None:
-    from tests.capacity.driver import notification_sequences
+    from tests.capacity.driver import notification_frames
 
     ready = "event: ready\ndata: {}\n\n"
-    item = 'id: 8\nevent: notification\ndata: {"notification":{"seq":8}}\n\n'
-    for body in (item, ready + ready, "id: 9\n" + ready, ready.replace("{}", "null"), ready[:-1]):
+    for body in (_frame(8), ready + ready, "id: 9\n" + ready, ready.replace("{}", "null"), ready[:-1]):
         with pytest.raises(ValueError):
-            _ = [seq async for seq in notification_sequences(
-                httpx.Response(200, text=body), 7, ready=asyncio.Event(),
-            )]
-    signal = asyncio.Event()
-    seqs = notification_sequences(httpx.Response(200, text=ready + item), 7, ready=signal)
-    assert [seq async for seq in seqs] == [8] and signal.is_set()
+            _ = [item async for item in notification_frames(httpx.Response(200, text=body), 7)]
+    frames = notification_frames(httpx.Response(200, text=ready + _frame(8)), 7)
+    assert [item.seq if item else None async for item in frames] == [None, 8]

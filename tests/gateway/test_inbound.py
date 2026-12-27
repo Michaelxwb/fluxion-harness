@@ -953,6 +953,7 @@ class _MidStreamFailingRuntime(FakeRuntimeClient):
         idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ):
         self.run_requests.append(request)
         if on_admitted is not None:
@@ -1049,7 +1050,10 @@ async def test_idle_tick_flushes_the_buffered_delta(catalog: MessageCatalog) -> 
             idempotency_key: str | None = None,
             on_admitted: Callable[[str], Awaitable[None]] | None = None,
             replay_only: bool = False,
+            on_sending: Callable[[], None] | None = None,
         ) -> AsyncIterator[SseEvent]:
+            if on_sending is not None:
+                on_sending()
             self.run_requests.append(request)
             if on_admitted is not None:
                 await on_admitted("run-idle")

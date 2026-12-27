@@ -25,6 +25,7 @@ from muad_im_gateway.application.inbound_streams import (
     INBOUND_GROUP,
     InboundStreamConsumer,
     _Delivery,
+    _envelope,
 )
 from muad_im_gateway.application.runtime_client import RuntimeClient
 from muad_im_gateway.channels.base import ChannelRegistry
@@ -373,3 +374,75 @@ async def test_counter_failure_keeps_pending_without_dead_letter(
     assert (await redis_client.xpending(_STREAM, INBOUND_GROUP))["pending"] == 1
     assert not await redis_client.exists(f"{ENTRY_ATTEMPTS_PREFIX}{_STREAM}:{entry_id}")
     assert await redis_client.xlen(INBOUND_DEAD_STREAM) == 0
+
+
+async def test_cancel_at_reader_check_releases_unsent_message(
+    redis_client: Redis, catalog: MessageCatalog,
+) -> None:
+    runtime, console = FakeRuntimeClient(), FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    consumer, adapter = _gateway(redis_client, console, catalog, "first", runtime)
+    envelope = _envelope(_event().model_copy(update={"text": "test"}), adapter)
+    entered = asyncio.Event()
+
+    async def checking() -> bool:
+        entered.set()
+        await asyncio.Event().wait()
+        return True
+
+    pipeline = consumer._pipeline
+    task = asyncio.create_task(pipeline.handle_stream_event(adapter, envelope, owns=checking))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not runtime.run_keys
+    assert not await redis_client.exists(f"muad:im:dedupe:WECOM:{envelope.message_id}")
+    assert await pipeline.handle_stream_event(adapter, envelope, reclaimed=True)
+    assert runtime.run_keys == [envelope.message_id]
+
+
+@pytest.mark.parametrize("pool_busy", [True, False])
+async def test_cancel_before_or_after_sending_http_request(
+    redis_client: Redis, catalog: MessageCatalog, pool_busy: bool,
+) -> None:
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    connected, submitted, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    methods: list[bytes] = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        methods.append((await reader.readuntil(b"\r\n\r\n")).split(b" ", 1)[0])
+        connected.set()
+        await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        closed.set()
+
+    async def submitting(request: httpx.Request) -> None:
+        if request.method == "POST":
+            submitted.set()
+
+    async with await asyncio.start_server(receive, "127.0.0.1", 0) as server, httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=1), event_hooks={"request": [submitting]}, trust_env=False,
+    ) as http:
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = RuntimeClient(base, client=http)
+        consumer, adapter = _gateway(redis_client, console, catalog, "first", client)
+        envelope = _envelope(_event().model_copy(update={"text": "test"}), adapter)
+        holder = asyncio.create_task(http.get(base)) if pool_busy else None
+        if holder:
+            await asyncio.wait_for(connected.wait(), 2)
+        task = asyncio.create_task(consumer._pipeline.handle_stream_event(adapter, envelope))
+        await asyncio.wait_for(asyncio.gather(submitted.wait(), connected.wait()), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if holder:
+            holder.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await holder
+        await asyncio.wait_for(closed.wait(), 2)
+        assert methods == ([b"GET"] if pool_busy else [b"POST"])
+        ttl = await redis_client.ttl(f"muad:im:dedupe:WECOM:{envelope.message_id}")
+        assert ttl == (-2 if pool_busy else -1)

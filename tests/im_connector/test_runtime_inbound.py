@@ -6,6 +6,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -42,6 +43,8 @@ class _Replies:
 
 
 class _Publisher:
+    shards = 32
+
     def __init__(self) -> None:
         self.events: list[Any] = []
 
@@ -577,3 +580,96 @@ async def test_connector_unwinds_before_start_when_adapter_build_fails(
             pytest.fail("startup must fail")
     assert create.call_args.kwargs["seeds"] == ["one:1", "two:2", "one:1"]
     redis.aclose.assert_awaited_once_with()
+
+
+async def test_queue_budget_includes_active_frames_and_preserves_room_for_other_sources() -> None:
+    runtime, _, _ = _runtime(inbound_queue_size=3)
+    started, release, healthy = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    handled: list[str] = []
+
+    async def publish(message: WeComInboundMessage) -> None:
+        handled.append(message.message_id)
+        if message.message_id == "a":
+            started.set()
+            await release.wait()
+        if message.message_id == "b":
+            healthy.set()
+
+    runtime._publish_inbound = publish  # type: ignore[method-assign]
+    task = asyncio.create_task(runtime._inbound_loop())
+    try:
+        runtime.raw_sink(_message("a", "slow"))
+        await asyncio.wait_for(started.wait(), 1)
+        runtime.raw_sink(_message("next", "wait"))
+        runtime.raw_sink(_message("over", "busy"))
+        runtime.raw_sink(replace(_message("b", "ok"), external_user_id="another"))
+        await asyncio.wait_for(healthy.wait(), 1)
+        release.set()
+        await asyncio.wait_for(runtime._queue.join(), 1)
+        assert handled == ["a", "b", "next"]
+        assert not runtime._streams and runtime._queued == 0
+    finally:
+        await runtime._cancel_tasks((task,))
+
+
+async def test_stop_cannot_overtake_unregistered_reply_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime, replies, publisher = _runtime(batch_journal=_MemoryJournal())
+    entered, release = asyncio.Event(), asyncio.Event()
+    remember = replies.remember_message
+
+    async def blocked(**values: object) -> None:
+        if values["message_id"] == "old":
+            entered.set()
+            await release.wait()
+        await remember(**values)
+
+    monkeypatch.setattr(replies, "remember_message", blocked)
+    task = asyncio.create_task(runtime._inbound_loop())
+    try:
+        runtime.raw_sink(_message("old", "hello"))
+        await asyncio.wait_for(entered.wait(), 1)
+        runtime.raw_sink(_message("stop", "/stop"))
+        async with asyncio.timeout(1):
+            while not runtime._queue.empty():
+                await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not publisher.events
+        release.set()
+        await asyncio.wait_for(runtime._queue.join(), 2)
+        assert [event.external_message_id for event in publisher.events] == ["old", "stop"]
+    finally:
+        release.set()
+        await runtime._cancel_tasks((task,))
+        await runtime._drop_inbound_bot(TENANT, BOT)
+
+
+@pytest.mark.parametrize("next_text", ["hello", "/new"])
+async def test_stop_can_pass_an_ordinary_frame_waiting_for_retries(
+    monkeypatch: pytest.MonkeyPatch, next_text: str,
+) -> None:
+    from redis.exceptions import ResponseError
+
+    runtime, _, publisher = _runtime(batch_journal=_MemoryJournal())
+    rejected, stopped = asyncio.Event(), asyncio.Event()
+
+    async def publish(
+        event: InboundEvent, *, dedupe_ids: Sequence[str] | None, lease_valid: Callable[[], bool],
+    ) -> PublishOutcome:
+        if event.external_message_id == "stop":
+            stopped.set()
+            return PublishOutcome.PUBLISHED
+        assert event.external_message_id == "first"
+        rejected.set()
+        raise ResponseError("INBOUND_FULL")
+
+    monkeypatch.setattr(publisher, "publish", publish)
+    task = asyncio.create_task(runtime._inbound_loop())
+    try:
+        runtime.raw_sink(_message("first", "earlier"))
+        runtime.raw_sink(_message("next", next_text))
+        await asyncio.wait_for(rejected.wait(), 1)
+        runtime.raw_sink(_message("stop", "/stop"))
+        await asyncio.wait_for(stopped.wait(), 0.5)
+    finally:
+        await runtime._cancel_tasks((task,))
+        await runtime._drop_inbound_bot(TENANT, BOT)

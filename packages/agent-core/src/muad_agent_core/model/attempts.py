@@ -67,6 +67,7 @@ class ModelAttempt:
     reserved: bool = False
     retry_after: float | None = None
     deferrals: int = 0
+    previous_reply: tuple[UUID, Literal["DISCARDED", "CONSUMED"]] | None = None
     _open: bool = False
 
     @property
@@ -80,10 +81,14 @@ class ModelAttempt:
         }
 
     def started(self, model_id: UUID, deadline_at: datetime | None) -> dict[str, object]:
-        return {
+        data = {
             **self._identity(), "model_ref_id": str(model_id),
             "deadline_at": deadline_at.isoformat() if deadline_at else None,
         }
+        if self.ordinal == 1 and self.previous_reply is not None:
+            key, decision = self.previous_reply
+            data["previous_reply"] = {"call_attempt_id": str(key), "decision": decision}
+        return data
 
     def completed(self) -> dict[str, object]:
         return {

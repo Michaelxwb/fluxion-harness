@@ -67,7 +67,10 @@ class GatedRuntimeClient:
         self, request: RunRequest, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ) -> AsyncIterator[SseEvent]:
+        if on_sending is not None:
+            on_sending()
         text = request.message.text
         # 真实 Runtime 的会话内单活跃 Run：同一入口/用户/会话首条未终态时，第二条返回 RUN_BUSY。
         key = (

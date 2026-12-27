@@ -928,6 +928,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 import { ScheduleListPanel } from '__LIST__';
 import { ScheduleDetailPanel } from '__DETAIL__';
+import { PendingPanel } from '__PENDING__';
 import { formatDateTime } from '__DATETIME__';
 import zh from '__ZH__';
 import en from '__EN__';
@@ -1115,11 +1116,26 @@ function detailScenario(scenario) {
   });
 }
 
+function pendingScenario() {
+  const items=['one','two','three'].map(id=>({
+    kind:'HUMAN',interaction_id:id,schedule_name:id,question:id,deadline_at:NEXT_FIRE,input_schema:null
+  }));
+  const submissions=new Map([
+    ['one',{phase:'ANSWERED'}],
+    ['two',{phase:'ERROR',errorCode:'HUMAN_INTERACTION_EXPIRED'}]
+  ]);
+  return React.createElement(PendingPanel,{
+    state:{items,submissions,phase:'READY',page:1,pageSize:20,total:items.length},
+    onRespond:noop,onPage:noop,onRefresh:noop,onResume:noop,onOpenSchedule:noop
+  });
+}
+
 export async function renderScenarios(scenarios) {
   const markup = {};
   for (const scenario of scenarios) {
     const i18n = await i18nFor(scenario.locale);
     const node =
+      scenario.kind === 'pending' ? pendingScenario() :
       scenario.kind === 'detail' ? detailScenario(scenario) : listScenario(scenario);
     markup[scenario.id] = renderToStaticMarkup(
       React.createElement(I18nextProvider, { i18n }, node)
@@ -1316,6 +1332,7 @@ def _detail_with(**overrides: Any) -> dict[str, Any]:
 
 
 SCENARIOS = (
+    {"id": "pending-zh", "locale": "zh-CN", "kind": "pending"},
     {"id": "list-zh", "locale": "zh-CN", "agents": True,
      "state": {"items": LIST_ITEMS, "page": 1, "pageSize": 2, "total": 30,
                "badges": {"pending_human": 1, "needs_attention": 2}}},
@@ -1449,6 +1466,7 @@ def task_center_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
         _fill(
             RENDER_ENTRY.replace("__LIST__", str(LIST_TSX))
             .replace("__DETAIL__", str(DETAIL_TSX))
+            .replace("__PENDING__", str(TASK_CENTER / "PendingPanel.tsx"))
             .replace("__DATETIME__", str(DATETIME_TSX))
             .replace("__ZH__", str(LOCALES / "zh-CN.json"))
             .replace("__EN__", str(LOCALES / "en-US.json"))
@@ -1471,6 +1489,16 @@ def _tag(markup: str, testid: str) -> str:
 
 def _count(markup: str, testid: str) -> int:
     return markup.count(f'data-testid="{testid}"')
+
+
+def test_pending_feedback_is_scoped_to_the_question(task_center_render: dict[str, Any]) -> None:
+    markup = task_center_render["markup"]["pending-zh"]
+    one, two, three = markup.split('data-testid="pending-human-')[1:]
+    assert "已回答，等待任务继续" in one and "问题已超时" not in one
+    assert 'aria-disabled="true"' in _tag(one, "pending-submit-one")
+    assert "问题已超时" in two and "已回答" not in two
+    assert 'aria-disabled="false"' in _tag(two, "pending-submit-two")
+    assert "问题已超时" not in three and "已回答" not in three
 
 
 def test_controllers_are_read_only_until_the_user_acts(task_center_logic: dict[str, Any]) -> None:

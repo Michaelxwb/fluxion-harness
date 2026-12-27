@@ -103,6 +103,7 @@ class PreparedFact:
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
     read_operation: ReadOperation | None = None
+    skill_tool: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +169,7 @@ class RecoveryFold:
     has_any_fact: bool
     unresolved: tuple[PreparedFact, ...] = ()
     attempts: int = 0
+    ambiguous: frozenset[str] = frozenset()
 
 
 def synthetic_result(payload: Mapping[str, object]) -> bool:
@@ -331,7 +333,7 @@ def fold_events(events: Sequence[Mapping[str, Any]]) -> RecoveryFold:
                  and c.completed.error_code not in SYNTHETIC_OR_NOT_EXECUTED_CODES)
     return RecoveryFold(
         tuple(_turn(payload, tuple(calls[a:b])) for payload, a, b in turns),
-        tuple(calls), bool(calls), tuple(writes.unresolved()), starts + denied,
+        tuple(calls), bool(calls), tuple(writes.unresolved()), starts + denied, frozenset(writes.ambiguous),
     )
 
 
@@ -376,7 +378,9 @@ def _recovered_signal(call: CallFacts, completed: CompletedFact) -> FailureSigna
     )
 
 
-def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> FailureState:
+def replay_failure_state(
+    fold: RecoveryFold, *, max_identical_failures: int, verified_handoffs: Collection[str] = (),
+) -> FailureState:
     state = FailureState()
     for call in fold.calls:
         completed = call.completed
@@ -385,6 +389,8 @@ def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> 
                 state, _recovered_signal(call, completed), max_identical_failures=max_identical_failures,
             )
     for fact in fold.unresolved:
+        if fact.call_id in verified_handoffs and fact.call_id not in fold.ambiguous:
+            continue
         state = record_unverified_write(
             state, fact.write_targets, fact.write_operation_key,
             fallback_target=f"tool:{fact.tool_name or 'unknown'}", source_call_id=fact.call_id,
@@ -509,6 +515,7 @@ def prepared_fact(call_id: str, payload: Mapping[str, Any]) -> PreparedFact:
         source=source,
         skill_id=payload.get("skill_id") if isinstance(payload.get("skill_id"), str) else None,
         skill_key=payload.get("skill_key") if isinstance(payload.get("skill_key"), str) else None,
+        skill_tool=payload.get("tool_name") if isinstance(payload.get("tool_name"), str) else None,
         execution_mode=(
             payload.get("execution_mode")
             if isinstance(payload.get("execution_mode"), str)

@@ -973,6 +973,32 @@ const begin = async env => {
   e.controller.dispose();
 }
 
+const displayed=(messages,activeRunId=null)=>({messages,activeRunId,canRead:()=>true});
+const reply=(run_id,event_id='answer')=>({run_id,event_id,role:'ASSISTANT',text:'reply',attachments:[]});
+{
+  const e=fixture(0);
+  await begin(e);
+  const push=(id,run_id,kind,event_id)=>{
+    const row={...notification(id,++e.through,CONVERSATION_1),run_id,kind,event_id};
+    e.rows.push(row);
+    e.current().onNotification(row,row.seq);
+  };
+  push('n1','new','RUN_COMPLETED','terminal');
+  const mark=(items,active)=>e.controller.markConversationRead(CONVERSATION_1,displayed(items,active));
+  const old=[reply('old'),{...reply('new'),role:'USER'}];
+  await mark(old);
+  const before={writes:[...e.writes],calls:[...e.calls],unread:e.snapshot().unreadCount};
+  push('n2','new','RUN_WAITING_INPUT','question');
+  push('n3','new','RUN_WAITING_INPUT','other-question');
+  push('n4','new','TASK_RESULT','unseen-task');
+  await mark([...old,reply('new','question')],'new');
+  const waiting=[...e.writes];
+  await mark([...old,reply('new')]);
+  await mark([...old,reply('new')]);
+  obs.displayed={before,waiting,writes:e.writes,unread:e.snapshot().unreadCount};
+  e.controller.dispose();
+}
+
 obs.overlap=[];
 for (const n of [1,2,10]) {
   const e=fixture(n+2,{max:n+1});
@@ -981,9 +1007,9 @@ for (const n of [1,2,10]) {
   const first=e.current();
   const held=deferred();
   e.beforeWrite=()=>held.promise;
-  const marking=e.controller.markConversationRead(CONVERSATION_1);
+  const marking=e.controller.markConversationRead(CONVERSATION_1,displayed([reply(RUN_1)]));
   await flush();
-  await e.controller.markConversationRead(CONVERSATION_1);
+  await e.controller.markConversationRead(CONVERSATION_1,displayed([reply(RUN_1)]));
   await e.controller.markRead('n2');
   const before=e.calls.length;
   first.onError();
@@ -1014,7 +1040,7 @@ for (const n of [1,2,10]) {
     if(id==='n3') throw new Error('partial');
   };
   const first=e.controller.markRead('n1');
-  const rest=e.controller.markConversationRead(CONVERSATION_1);
+  const rest=e.controller.markConversationRead(CONVERSATION_1,displayed([reply(RUN_1)]));
   await flush();
   const pending=e.snapshot();
   held.resolve();
@@ -1033,7 +1059,7 @@ for (const n of [1,2,10]) {
   const held=deferred();
   let visible=true;
   e.beforeWrite=()=>held.promise;
-  const first=e.controller.markConversationRead(CONVERSATION_1,{canRead:()=>visible});
+  const first=e.controller.markConversationRead(CONVERSATION_1,{...displayed([reply(RUN_1)]),canRead:()=>visible});
   visible=false;
   held.resolve();
   await first;
@@ -1439,6 +1465,15 @@ def test_notification_retry_is_bounded_and_no_partial_window_is_published(
     assert failed["restored"]["cursor"] == 3 and failed["calls"][-2:] == [0, 2]
     assert failed["stalled"]["items"] == failed["restored"]["items"]
     assert failed["active"] == 0 and failed["timers"] == 1
+
+
+def test_unseen_reply_stays_unread_until_assistant_message_is_displayed(
+    activity_logic: dict[str, Any],
+) -> None:
+    assert activity_logic["displayed"] == {
+        "before": {"writes": [], "calls": [0], "unread": 1},
+        "waiting": ["n2"], "writes": ["n2", "n1"], "unread": 2,
+    }
 
 
 def test_notification_claims_and_write_ack_share_one_refresh(

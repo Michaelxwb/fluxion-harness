@@ -37,6 +37,11 @@ class Round:
         return len(self.samples)
 
 
+def completed_once(ref: str | None, occurrences: int, visible: str | None, persisted: str | None,
+                   terminals: int) -> bool:
+    return bool(ref) and occurrences == terminals == 1 and visible == persisted == "COMPLETED"
+
+
 def evaluate_round(
     pg: PgWindow, results: Sequence[Observation], planned: int, membership: str,
 ) -> Round:
@@ -48,8 +53,9 @@ def evaluate_round(
     for row in results:
         if not row.tenant or row.backpressure:
             raise ValueError("缺少归属或驱动发生背压")
-        if (row.failure or not row.ref or seen[row.tenant, row.ref] != 1 or row.terminals != 1
-                or row.visible != "COMPLETED" or row.persisted != "COMPLETED" or not row.matched):
+        if row.failure or not row.matched or not completed_once(
+            row.ref, seen[row.tenant, row.ref], row.visible, row.persisted, row.terminals,
+        ):
             continue
         if row.latency_ms is None or not math.isfinite(row.latency_ms) or row.latency_ms < 0:
             raise ValueError("成功执行缺少有效时延")

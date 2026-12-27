@@ -131,3 +131,21 @@ def test_process_and_container_identity_survive_only_a_stable_window() -> None:
             preflight.window_identity({"pod": member}, {"pod": changed})
     with pytest.raises(preflight.PreflightError, match="进程"):
         preflight.check_processes("console-platform", ((7, 10), (8, 15)), [7], TARGET)
+
+
+@pytest.mark.parametrize("helm", [True, False])
+def test_console_multiprocess_metrics_use_a_writable_pod_volume(helm: bool) -> None:
+    from tests.architecture.test_capacity_webchat_runtime_worker_deploy import _helm_pod_spec
+
+    _, documents = preflight.render_manifests(preflight.DEFAULT_BASE)
+    console, = preflight.build_units(documents, ("console-platform",))
+    if helm:
+        pod = _helm_pod_spec("muad-console-platform", ("console.workers=2",))
+        console = replace(console, pod_spec=pod, container=pod["containers"][0])
+    directory = console.env_value("PROMETHEUS_MULTIPROC_DIR")
+    mount, = [m for m in console.container["volumeMounts"] if m["mountPath"] == directory]
+    assert not mount.get("readOnly")
+    assert any(v["name"] == mount["name"] and "emptyDir" in v for v in console.pod_spec["volumes"])
+    assert not preflight.check_mounts((console,), documents)
+    mount["readOnly"] = True
+    assert any("PROMETHEUS_MULTIPROC_DIR" in v.message for v in preflight.check_mounts((console,), documents))

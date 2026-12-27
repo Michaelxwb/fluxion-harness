@@ -26,6 +26,7 @@ import json
 import math
 import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -33,8 +34,10 @@ from enum import StrEnum
 from typing import Any
 
 import httpx
+from muad_contracts.webchat_events import WebchatNotification, WebchatNotificationPage
 
 from tests.acceptance.capacity.stack import run_async
+from tests.capacity.loop_comparison import completed_once
 from tests.capacity.metrics import (
     TERMINAL_RUN_STATUSES,
     LatencySummary,
@@ -273,6 +276,7 @@ class FailureKind(StrEnum):
 
     CONVERSATION_REJECTED = "CONVERSATION_REJECTED"
     ADMISSION_REJECTED = "ADMISSION_REJECTED"
+    ADMISSION_ERROR = "ADMISSION_ERROR"
     ADMISSION_TIMEOUT = "ADMISSION_TIMEOUT"
     POOL_TIMEOUT = "POOL_TIMEOUT"
     TRANSPORT_ERROR = "TRANSPORT_ERROR"
@@ -280,6 +284,7 @@ class FailureKind(StrEnum):
     SSE_TIMEOUT = "SSE_TIMEOUT"
     SSE_ERROR = "SSE_ERROR"
     TERMINAL_MISSING = "TERMINAL_MISSING"
+    TERMINAL_MISMATCH = "TERMINAL_MISMATCH"
     RUN_FAILED = "RUN_FAILED"
     NOT_SENT = "NOT_SENT"
     USER_DEADLINE_EXCEEDED = "USER_DEADLINE_EXCEEDED"
@@ -308,6 +313,14 @@ class TurnResult:
     backpressure: bool = False
     persisted_status: str | None = None
     completion_events: int = 0
+    submit_to_notification_ms: float | None = None
+
+    def reconciled(self, occurrences: int) -> TurnResult:
+        if self.failure is not None or completed_once(
+            self.run_id, occurrences, self.terminal_status, self.persisted_status, self.completion_events,
+        ):
+            return self
+        return replace(self, failure=FailureKind.TERMINAL_MISMATCH)
 
 
 class ControlProbeKind(StrEnum):
@@ -426,6 +439,12 @@ class LoadReport:
     model_probe: ProbeReceipt | None
     notification_polls: tuple[NotificationPoll, ...] = ()
     steady_violations: tuple[SteadyWindowViolation, ...] = ()
+    notification_transport: str = "poll"
+
+    def __post_init__(self) -> None:
+        # 一个报告只查询一个租户。保留超时与未发结果，迟到的数据库终态不能冲抵失败。
+        seen = Counter(t.run_id for t in self.turns)
+        object.__setattr__(self, "turns", tuple(t.reconciled(seen[t.run_id]) for t in self.turns))
 
     def attempts(self) -> int:
         return sum(turn.failure != FailureKind.NOT_SENT for turn in self.turns)
@@ -470,18 +489,35 @@ class LoadReport:
     def postgres_rate(self) -> PostgresRate:
         return postgres_rate(self.postgres_before, self.postgres_after)
 
-    def notification_latency(self) -> LatencySummary | None:
-        samples = [
-            poll.latency_ms for poll in self.notification_polls
-            if poll.kind != "disconnect" and not poll.error
-        ]
+    def notification_latency(self, kind: str | None = None) -> LatencySummary | None:
+        if kind is None:
+            kind = "frame" if self.notification_transport == "sse" else "poll"
+        if kind == "frame":
+            samples = [t.submit_to_notification_ms for t in self.completed()
+                       if t.submit_to_notification_ms is not None]
+        else:
+            samples = [p.latency_ms for p in self.notification_polls if p.kind == kind and not p.error]
         return summarize_latencies(samples) if samples else None
+
+    @property
+    def missing_notifications(self) -> int:
+        if self.notification_transport != "sse":
+            return 0
+        return sum(t.submit_to_notification_ms is None for t in self.completed())
+
+    def notification_metrics(self) -> dict[str, LatencySummary | None]:
+        return {
+            "notification_poll_ms": self.notification_latency("poll"),
+            "notification_ready_ms": self.notification_latency("ready"),
+            "notification_snapshot_ms": self.notification_latency("initial"),
+            "submit_to_notification_ms": self.notification_latency("frame"),
+        }
 
     def admitted(self) -> tuple[TurnResult, ...]:
         return tuple(turn for turn in self.turns if turn.run_id is not None)
 
     def completed(self) -> tuple[TurnResult, ...]:
-        return tuple(turn for turn in self.turns if turn.terminal_status is not None)
+        return tuple(turn for turn in self.turns if turn.failure is None and not turn.backpressure)
 
     def wall_seconds(self) -> float:
         return self.finished_at - self.started_at
@@ -496,11 +532,11 @@ class LoadReport:
         return counts
 
     def admission_latency(self) -> LatencySummary | None:
-        samples = [turn.admission_ms for turn in self.turns if turn.admission_ms is not None]
+        samples = [turn.admission_ms for turn in self.completed() if turn.admission_ms is not None]
         return summarize_latencies(samples) if samples else None
 
     def first_delta_latency(self) -> LatencySummary | None:
-        samples = [turn.first_delta_ms for turn in self.turns if turn.first_delta_ms is not None]
+        samples = [turn.first_delta_ms for turn in self.completed() if turn.first_delta_ms is not None]
         return summarize_latencies(samples) if samples else None
 
 
@@ -550,11 +586,12 @@ def _body_detail(response: httpx.Response | bytes) -> str:
     return f"HTTP {response.status_code}"
 
 
-async def notification_sequences(
-    response: httpx.Response, cursor: int, *, ready: asyncio.Event | None = None,
-) -> AsyncIterator[int]:
-    """只在空行提交完整通知。控制帧和断线处的半帧都不得改变恢复游标。"""
+async def notification_frames(
+    response: httpx.Response, cursor: int,
+) -> AsyncIterator[WebchatNotification | None]:
+    """None 仅表示一次无游标的 ready。空行前不提交业务帧。"""
     event, identity, data = "", None, []
+    ready = False
     async for line in response.aiter_lines():
         if line:
             key, _, value = line.partition(":")
@@ -566,25 +603,23 @@ async def notification_sequences(
                 data.append(value)
             continue
         if event == "notification":
-            if identity is None or (ready is not None and not ready.is_set()):
+            if identity is None or not ready:
                 raise ValueError("未就绪或通知 ID 缺失")
-            seq = int(identity)
-            if seq < 1 or json.loads("\n".join(data))["notification"]["seq"] != seq:
+            item = WebchatNotification.model_validate(json.loads("\n".join(data))["notification"])
+            if item.seq != int(identity):
                 raise ValueError("通知 ID 与正文序号不符")
-            if seq > cursor:
-                cursor = seq
-                yield seq
+            if item.seq > cursor:
+                cursor = item.seq
+                yield item
         elif event == "ready":
-            if identity is not None or json.loads("\n".join(data)) != {}:
+            if ready or identity is not None or json.loads("\n".join(data)) != {}:
                 raise ValueError("通知 ready 控制帧非法")
-            if ready is not None:
-                if ready.is_set():
-                    raise ValueError("通知 ready 重复")
-                ready.set()
+            ready = True
+            yield None
         elif event not in ("", "heartbeat"):
             raise ValueError("未知通知事件")
         event, identity, data = "", None, []
-    if ready is not None and not ready.is_set():
+    if not ready:
         raise ValueError("通知未就绪已断开")
 
 
@@ -655,6 +690,8 @@ class LoadDriver:
         self._samples: list[tuple[PgActivity, int]] = []
         self._control_results: list[ControlProbeResult] = []
         self._notification_polls: list[NotificationPoll] = []
+        self._received: dict[tuple[int, str], tuple[int, float, int]] = {}
+        self._arrivals: dict[int, asyncio.Event] = {}
         self._steady_violations: list[SteadyWindowViolation] = []
         self._active_streams = 0
         self._probe_conversation_id: str | None = None
@@ -781,6 +818,7 @@ class LoadDriver:
             unit_metric_deltas=deltas,
             model_probe=model,
             notification_polls=tuple(self._notification_polls),
+            notification_transport=self._target.notification_transport,
             steady_violations=tuple(self._steady_violations),
         )
 
@@ -840,10 +878,7 @@ class LoadDriver:
             client = self._user_client(self._target.sessions[index])
             self._clients[index] = client
             try:
-                response = await client.get(
-                    self._url("/api/v1/webchat/notifications"),
-                    params={"after_seq": 0, "page_size": 1},
-                )
+                response = await client.get(self._url("/api/v1/webchat/client-config"))
                 response.raise_for_status()
             except httpx.HTTPError as exc:
                 raise DriverError(f"用户 {index} 预热失败，未开窗") from exc
@@ -868,6 +903,8 @@ class LoadDriver:
                 await self._run_turn(client, plan, turn, conversation_id)
             if self._target.hold_after_turns_sec > 0:
                 await asyncio.sleep(self._target.hold_after_turns_sec)
+            if self._target.notification_transport == "sse":
+                await self._await_notifications(plan.index)
         finally:
             notifications.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -929,13 +966,9 @@ class LoadDriver:
             return _Admission(None, None, FailureKind.TRANSPORT_ERROR, None, type(exc).__name__)
         admission_ms = (time.monotonic() - submitted) * 1000
         if response.status_code != 202:
-            return _Admission(
-                None,
-                admission_ms,
-                FailureKind.ADMISSION_REJECTED,
-                response.status_code,
-                _body_detail(response),
-            )
+            failure = (FailureKind.ADMISSION_REJECTED if response.status_code == 429
+                       else FailureKind.ADMISSION_ERROR)
+            return _Admission(None, admission_ms, failure, response.status_code, _body_detail(response))
         try:
             run_id = str(uuid.UUID(response.json()["data"]["run_id"]))
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -1105,30 +1138,60 @@ class LoadDriver:
         self, client: httpx.AsyncClient, index: int, cursor: int, kind: str
     ) -> tuple[int, bool]:
         started = time.monotonic()
-        status, items, error, complete = None, 0, "", False
+        status, items, error, through = None, 0, "", None
         size = self._target.notification_page_size
         try:
-            response = await client.get(
-                self._url("/api/v1/webchat/notifications"), params={"after_seq": cursor, "page_size": size},
-            )
-            status = response.status_code
-            response.raise_for_status()
-            data = response.json()["data"]
-            items = len(data["items"])
-            cursor = max(cursor, int(data["next_seq"]))
-            complete = cursor >= int(data["through_seq"])
+            while True:
+                response = await client.get(
+                    self._url("/api/v1/webchat/notifications"),
+                    params={"after_seq": cursor, "page_size": size, "page": 1},
+                )
+                status = response.status_code
+                response.raise_for_status()
+                page = WebchatNotificationPage.model_validate(response.json()["data"])
+                if through is None:
+                    through = page.through_seq
+                if (page.through_seq < through or page.next_seq < cursor
+                        or page.next_seq == cursor < page.through_seq
+                        or any(item.seq <= cursor for item in page.items)):
+                    raise ValueError("通知水位回退或未推进")
+                items += len(page.items)
+                cursor = page.next_seq
+                if kind == "poll" or cursor >= through:
+                    break
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             error = type(exc).__name__
         self._notification_polls.append(NotificationPoll(
             index, started, (time.monotonic() - started) * 1000, status, size, cursor, items, error, kind,
         ))
-        return cursor, complete
+        return cursor, not error
 
-    async def _stream_notifications(
-        self, client: httpx.AsyncClient, plan: UserPlan
-    ) -> None:
-        await asyncio.sleep((plan.index % 20) * 0.05)
-        after_seq, snapshot = await self._read_notifications(client, plan.index, 0, "initial")
+    async def _await_notifications(self, index: int) -> None:
+        # 只等同一用户的成功 Run。202 与通知允许乱序，计时始终用驱动的单调时钟。
+        turns = self._inputs[index]
+        pending = {t.run_id: t for t in turns if t.run_id and t.failure is None}
+        changed = self._arrivals.setdefault(index, asyncio.Event())
+        async with asyncio.timeout(self._target.request_timeout_sec):
+            while pending:
+                changed.clear()
+                for run_id, turn in list(pending.items()):
+                    if (index, run_id) not in self._received or turn.started_at is None:
+                        continue
+                    seq, received, status = self._received[index, run_id]
+                    started = self._t0 + turn.started_at
+                    ms = (received - started) * 1000
+                    if ms < 0:
+                        raise DriverError("通知早于对应请求")
+                    turns[turn.turn_index] = replace(turn, submit_to_notification_ms=ms)
+                    self._notification_polls.append(NotificationPoll(
+                        index, started, ms, status, self._target.notification_page_size, seq, 1, "", "frame",
+                    ))
+                    del pending[run_id]
+                if pending:
+                    await changed.wait()
+
+    async def _stream_notifications(self, client: httpx.AsyncClient, plan: UserPlan) -> None:
+        index, cursor = plan.index, 0
         timeout = httpx.Timeout(self._target.request_timeout_sec, read=None)
         size = self._target.notification_page_size
         while True:
@@ -1137,25 +1200,33 @@ class LoadDriver:
             try:
                 async with client.stream(
                     "GET", self._url("/api/v1/webchat/notifications/stream"),
-                    params={"after_seq": after_seq, "snapshot": int(snapshot)},
-                    headers={"Last-Event-ID": str(after_seq)} if after_seq else {}, timeout=timeout,
+                    params={"after_seq": cursor, "live": 1}, timeout=timeout,
                 ) as response:
                     status = response.status_code
                     response.raise_for_status()
-                    previous = started
-                    async for seq in notification_sequences(response, after_seq):
-                        now = time.monotonic()
-                        self._notification_polls.append(NotificationPoll(
-                            plan.index, previous, (now - previous) * 1000, status, size, seq, 1, "", "frame",
-                        ))
-                        previous, after_seq = now, seq
+                    async for item in notification_frames(response, cursor):
+                        if item is None:
+                            self._notification_polls.append(NotificationPoll(
+                                index, started, (time.monotonic() - started) * 1000,
+                                status, size, cursor, 0, "", "ready",
+                            ))
+                            after, ok = await self._read_notifications(client, index, cursor, "initial")
+                            if not ok:
+                                raise ValueError("通知校准失败")
+                            cursor = after
+                        elif item.seq > cursor:
+                            cursor = item.seq
+                            if item.kind == "RUN_COMPLETED":
+                                arrival = item.seq, time.monotonic(), status
+                                self._received.setdefault((index, str(item.run_id)), arrival)
+                                if index in self._arrivals:
+                                    self._arrivals[index].set()
             except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
                 error = type(exc).__name__
             self._notification_polls.append(NotificationPoll(
-                plan.index, started, (time.monotonic() - started) * 1000, status, size,
-                after_seq, 0, error, "disconnect",
+                index, started, (time.monotonic() - started) * 1000,
+                status, size, cursor, 0, error, "disconnect",
             ))
-            snapshot = False
             await asyncio.sleep(1.0)
 
     async def _poll_notifications(self, client: httpx.AsyncClient, plan: UserPlan) -> None:

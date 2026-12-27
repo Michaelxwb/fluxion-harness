@@ -153,6 +153,20 @@ N = ceil(目标执行并发 / 单 Pod 容量 / 目标利用率) + 冗余副本
   不回落默认值、不输出虚构 Pod 数；
 - 存储/磁盘预算按事件率 × 保留期 + 制品字节声明，另计索引/WAL/备份，不由本报告给出实测 IO 结论。
 
+## 通知与聊天核账
+
+驱动闭窗后按本租户的 Run 批量核账。只有唯一 Run、SSE 与持久终态均为 `COMPLETED`、
+完成事件恰好一次且满足预期回复，才计入完成数和成功时延。原始输入保留失败、超时和未发。
+`TERMINAL_MISMATCH` 表示终态或身份核账不符。业务受理失败中，HTTP 429 归为过载，
+其余非 202 响应计入系统错误。故意发送的非法会话探针独立于业务输入。
+
+SSE 模式在每次连接收到无 ID 的 `ready` 帧后，通过 REST 追到首个响应的 `through_seq`。
+就绪耗时 `notification_ready_ms`、整轮快照耗时 `notification_snapshot_ms`、普通轮询耗时
+`notification_poll_ms` 各自统计。只在同一用户与同一 Run 收到完整 `RUN_COMPLETED` 通知帧时，
+才记录 `submit_to_notification_ms`。计时从驱动开始提交到驱动读到通知，包含业务执行，
+使用同一单调时钟。重复帧不再计数。无样本的时延保留为空，缺少的成功 Run 通知记入
+`missing_notifications`，不得以 REST 响应或相邻帧间隔补齐。旧报告的通知混合分位不能直接对比。
+
 ## Agent Loop 的独立判定
 
 使用 `tests.capacity.loop_comparison` 复算短对话和积压任务。千用户 WebChat 保持上面的独立验收。

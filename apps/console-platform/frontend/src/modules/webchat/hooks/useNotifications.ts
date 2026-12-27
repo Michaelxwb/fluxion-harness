@@ -13,6 +13,7 @@ import type {
   WebchatAttachmentQuery,
   WebchatClient,
   WebchatClientLimits,
+  WebchatHistoryMessage,
   WebchatNotification,
   WebchatNotificationPage,
   WebchatNotificationQuery,
@@ -212,6 +213,12 @@ interface NotificationReadOptions extends WebchatRequestOptions {
   canRead?: () => boolean;
 }
 
+interface ConversationReadOptions extends WebchatRequestOptions {
+  messages: readonly WebchatHistoryMessage[];
+  activeRunId: string | null;
+  canRead: () => boolean;
+}
+
 export interface NotificationSnapshot {
   /** 仅已核对本代保留窗口、可安全自动标读时为真。 */
   synchronized: boolean;
@@ -243,10 +250,10 @@ export interface NotificationController {
     notificationId: string,
     options?: WebchatRequestOptions
   ): Promise<NotificationSnapshot>;
-  /** 标记会话内全部未读：打开/停留在活跃会话时调用，避免逐条弹通知。 */
+  /** 只标读本次消息线程已展示的回复。 */
   markConversationRead(
     conversationId: string,
-    options?: NotificationReadOptions
+    options: ConversationReadOptions
   ): Promise<NotificationSnapshot>;
   /** 经授权下载面预览白名单图片；本地拒绝显式抛出，请求失败返回 null 并留稳定码。 */
   openPreview(
@@ -726,13 +733,26 @@ async function markReadOnce(
 }
 
 async function markConversationReadOnce(
-  runtime: NotificationRuntime, conversationId: string, options?: NotificationReadOptions
+  runtime: NotificationRuntime, conversationId: string, options: ConversationReadOptions
 ): Promise<NotificationSnapshot> {
   const target = conversationId.trim();
   if (!target) throwLocal(runtime, 'NOTIFICATION_REQUIRED');
-  const ids = runtime.core.items
-    .filter(item => item.conversation_id === target && item.read_at === null)
-    .map(item => item.id);
+  const items = runtime.core.items.filter(item => item.conversation_id === target);
+  const prompts = new Set(items.filter(item => item.kind === 'RUN_WAITING_INPUT').map(item => item.event_id));
+  const events = new Map<string, string>();
+  const answered = new Set<string>();
+  for (const message of options.messages) {
+    if (message.role !== 'ASSISTANT' || (!message.text && !message.attachments.length)) continue;
+    events.set(message.event_id, message.run_id);
+    if (message.run_id !== options.activeRunId && !prompts.has(message.event_id)) {
+      answered.add(message.run_id);
+    }
+  }
+  // 终态通知引用终态事件，正文另有事件 ID。提问与任务回执则必须逐条核实，不能跨次代读。
+  const ids = items.filter(item => item.read_at === null && (item.kind === 'RUN_COMPLETED'
+    ? answered.has(item.run_id)
+    : item.event_id !== null && events.get(item.event_id) === item.run_id
+  )).map(item => item.id);
   return markItems(runtime, ids, options);
 }
 
@@ -894,8 +914,7 @@ export interface NotificationsController {
   sync(): void;
   retry(): void;
   markRead(notificationId: string): void;
-  /** 活跃会话的未读整体标读：页面在“选中且可见”时调用。 */
-  markConversationRead(conversationId: string, canRead: () => boolean): void;
+  markConversationRead(conversationId: string, options: ConversationReadOptions): void;
   openPreview(attachment: WebchatAttachment, conversationId: string): void;
   closePreview(): void;
 }
@@ -1027,8 +1046,8 @@ export function useNotifications(
     [service]
   );
   const markConversationRead = useCallback(
-    (conversationId: string, canRead: () => boolean) => {
-      fireAndForget(service.markConversationRead(conversationId, { canRead }));
+    (conversationId: string, options: ConversationReadOptions) => {
+      fireAndForget(service.markConversationRead(conversationId, options));
     },
     [service]
   );

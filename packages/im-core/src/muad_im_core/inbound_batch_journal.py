@@ -12,6 +12,7 @@ from muad_contracts.im import (
     inbound_batch_key,
     inbound_batch_member_key,
     inbound_batch_pending_key,
+    is_stop_command,
     lease_key,
     route_key,
 )
@@ -59,6 +60,10 @@ class BatchFrame:
         return route_key(channel=self.channel, tenant_id=self.tenant_id, bot_id=self.bot_id,
                          external_user_id=self.external_user_id,
                          external_conversation_id=self.external_conversation_id)
+
+    @property
+    def publication_route(self) -> str:
+        return f"stop:{self.route}" if is_stop_command(self.text) else self.route
 
 
 class BatchMember(BaseModel):

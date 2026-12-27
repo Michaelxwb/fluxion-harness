@@ -36,8 +36,14 @@ from muad_agent_core.agent import (
     Verifier,
 )
 from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.agent.recovery import (
+    CallFacts,
+    RecoveryFold,
+    fold_events,
+    history_messages,
+    replay_failure_state,
+)
 from muad_agent_core.agent.recovery import active_skills as folded_active_skills
-from muad_agent_core.agent.recovery import fold_events, history_messages, replay_failure_state
 from muad_agent_core.agent.termination import FailureState
 from muad_agent_core.calendar import CalendarUnavailable, WorkdayCalendar
 from muad_agent_core.context.compactor import split_groups
@@ -73,6 +79,7 @@ from muad_common import SharedSettings
 from muad_contracts import (
     ModelAttemptFact,
     ModelAttemptRef,
+    OperationStatus,
     OperationWatermark,
     TaskAttemptCheck,
     TaskCapacityOwner,
@@ -105,7 +112,6 @@ from ..task_outputs import load_task_outputs
 from .artifacts import TaskArtifactRoundWriter
 from .async_dispatch import AsyncCallDispatcher, EnsureChild
 from .async_results import (
-    DeclaredCall,
     OperationReader,
     merge_watermark,
     read_operations,
@@ -783,11 +789,8 @@ class FoldedHistory:
     """事件重建出来的历史、声明与恢复所需的预算/止损事实。"""
 
     messages: tuple[ModelMessage, ...]
-    declared: tuple[DeclaredCall, ...]
+    facts: RecoveryFold
     active_skills: tuple[str, ...] = ()
-    turns: int = 0
-    tool_calls: int = 0
-    failure_state: dict[str, Any] | None = None
     consumed_event_seq: int = 0
     model_events: tuple[AttemptEvent, ...] = ()
 
@@ -827,33 +830,37 @@ async def load_resume_state(
     """从事件历史恢复。检查点提供预算和等待集合，补扫可能已在执行行推进各自水位。"""
     task = frozen.task
     async_tools = _async_skill_tools(frozen)
-    checkpoint, folded = await _history_from_events(
-        sessions, task, async_tools=async_tools,
-        max_identical_failures=agent_policy(frozen).max_identical_failures,
-    )
+    checkpoint, folded = await _history_from_events(sessions, task, async_tools=async_tools)
     if checkpoint is None and not folded.messages and not folded.model_events:
         return None
     checkpoint = checkpoint or RunnerCheckpoint()
     recovery = await _check_attempts(frozen, capacity, folded.model_events, checkpoint)
-    checkpoint = replace(
-        checkpoint, model_retry=recovery.retry, skip_summary=recovery.skip_summary,
-        turns=max(checkpoint.turns, folded.turns),
-        tool_calls=max(checkpoint.tool_calls, folded.tool_calls),
-        consumed_event_seq=max(checkpoint.consumed_event_seq, folded.consumed_event_seq),
-        failure_state=folded.failure_state if folded.consumed_event_seq else checkpoint.failure_state,
-        used_call_ids=frozenset(call.call_id for call in folded.declared),
-    )
     pending = checkpoint.pending_tool_calls
     messages = folded.messages
-    if operations is not None and (folded.declared or pending):
+    handoffs: set[str] = set()
+    if operations is not None and (folded.facts.calls or pending):
         views = await _read_resume_operations(operations, task, pending)
         if views is not None:
-            messages, pending = await _resolve_calls(
+            messages, pending, handoffs = await _resolve_calls(
                 task, folded, pending, views, async_tools,
                 AsyncCallDispatcher(operations, ensure_child=ensure_child),
             )
+    failure = checkpoint.failure_state
+    if folded.consumed_event_seq:
+        state = replay_failure_state(
+            folded.facts, max_identical_failures=agent_policy(frozen).max_identical_failures,
+            verified_handoffs=handoffs,
+        )
+        failure = None if state == FailureState() else state.as_payload()
     return ResumeState(
-        checkpoint=replace(checkpoint, pending_tool_calls=pending),
+        checkpoint=replace(
+            checkpoint, pending_tool_calls=pending, model_retry=recovery.retry,
+            skip_summary=recovery.skip_summary, failure_state=failure,
+            turns=max(checkpoint.turns, len(folded.facts.turns)),
+            tool_calls=max(checkpoint.tool_calls, folded.facts.attempts),
+            consumed_event_seq=max(checkpoint.consumed_event_seq, folded.consumed_event_seq),
+            used_call_ids=frozenset(call.declaration.call_id for call in folded.facts.calls),
+        ),
         messages=messages, pending=pending, active_skills=folded.active_skills,
     )
 
@@ -878,14 +885,30 @@ async def _read_resume_operations(
         return None
 
 
+def _bound_skill(
+    call: CallFacts, name: str | None, async_tools: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Only the frozen Skill and prepared identity can release an unresolved write."""
+    prepared = call.prepared
+    if not name or name not in async_tools or not prepared or prepared.source != "SKILL":
+        return False
+    if not prepared.args_hash or prepared.tool_name != call.declaration.tool_name:
+        return False
+    if prepared.tool_name != "execute":
+        return name == prepared.tool_name
+    key, tool = async_tools[name]
+    return (prepared.skill_key or "").strip() == key and prepared.skill_tool in (None, "", tool)
+
+
 async def _resolve_calls(
     task: TaskExecution, folded: FoldedHistory, pending: Sequence[OperationWatermark],
-    views: Mapping[str, TaskToolOperationView], async_tools: Collection[str],
+    views: Mapping[str, TaskToolOperationView], async_tools: Mapping[str, tuple[str, str]],
     dispatcher: AsyncCallDispatcher,
-) -> tuple[tuple[ModelMessage, ...], tuple[OperationWatermark, ...]]:
-    declared = {call.call_id: call for call in folded.declared}
-    if len(declared) != len(folded.declared):
-        duplicates = {key for key, n in Counter(c.call_id for c in folded.declared).items() if n > 1}
+) -> tuple[tuple[ModelMessage, ...], tuple[OperationWatermark, ...], set[str]]:
+    declared = {c.declaration.call_id: c for c in folded.facts.calls}
+    if len(declared) != len(folded.facts.calls):
+        counts = Counter(c.declaration.call_id for c in folded.facts.calls)
+        duplicates = {key for key, n in counts.items() if n > 1}
         if duplicates.intersection(views):
             raise AgenticError("TOOL_OPERATION_INPUT_MISMATCH", "ambiguous declaration", retryable=False)
     verify_bindings(pending, views)
@@ -895,34 +918,43 @@ async def _resolve_calls(
         if previous is not None:
             waiting[mark.call_id] = merge_watermark(previous, mark)
     replacements: dict[str, str] = {}
+    handoffs: set[str] = set()
     for call_id, view in views.items():
         call = declared.get(call_id)
         if call is None:
             continue
-        name = view.tool_name if call.tool_name == "execute" else call.tool_name
+        bound = _bound_skill(call, view.tool_name, async_tools)
+        if call.prepared and view.tool_name and not bound:
+            raise AgenticError("TOOL_OPERATION_INPUT_MISMATCH", "operation tool changed", retryable=False)
         state = await dispatcher.ensure(
             view, tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
-            call_id=call_id, previous=waiting.get(call_id), prepared_hash=call.prepared_args_hash,
-            tool_name=name if name in async_tools else None,
+            call_id=call_id, previous=waiting.get(call_id),
+            prepared_hash=call.prepared.args_hash if call.prepared else None,
+            tool_name=view.tool_name if bound else None,
         )
         if state.content is None:
             waiting[call_id] = state.mark
         else:
             waiting.pop(call_id, None)
             replacements[call_id] = state.content
+            if (
+                bound and state.mark.consumed_event_id is not None
+                and state.mark.status is not OperationStatus.CANCELLED
+            ):
+                handoffs.add(call_id)
     # fold 已为每条声明保留唯一工具消息。仅在原位置替换，孤立回执不追加到历史中。
     messages = tuple(
         replace(message, content=replacements[message.tool_call_id])
         if message.role is ModelRole.TOOL and message.tool_call_id in replacements else message
         for message in folded.messages
     )
-    return messages, tuple(waiting[key] for key in sorted(waiting))
+    return messages, tuple(waiting[key] for key in sorted(waiting)), handoffs
 
 
-def _async_skill_tools(frozen: FrozenAgenticExecution) -> frozenset[str]:
+def _async_skill_tools(frozen: FrozenAgenticExecution) -> dict[str, tuple[str, str]]:
     """冻结快照里所有 ASYNC Skill 的注册工具名：崩后重建只对它们按调用身份重提交。"""
     skills = {entry.skill_id: entry for entry in frozen.snapshot.skills}
-    names: set[str] = set()
+    names: dict[str, tuple[str, str]] = {}
     for tool in frozen.snapshot.tools:
         skill = skills.get(tool.skill_id) if tool.skill_id is not None else None
         if (
@@ -931,8 +963,8 @@ def _async_skill_tools(frozen: FrozenAgenticExecution) -> frozenset[str]:
             and skill is not None
             and skill.execution_mode == "ASYNC"
         ):
-            names.add(skill_tool_name(tool.skill_id, tool.tool_name))
-    return frozenset(names)
+            names[skill_tool_name(tool.skill_id, tool.tool_name)] = (skill.key, tool.tool_name)
+    return names
 
 
 async def _history_from_events(
@@ -940,7 +972,6 @@ async def _history_from_events(
     task: TaskExecution,
     *,
     async_tools: Collection[str] = (),
-    max_identical_failures: int,
 ) -> tuple[RunnerCheckpoint | None, FoldedHistory]:
     """用同一条语句读取回合事实与最新检查点，避免两次读取跨越提交。"""
     events = select(TaskEvent.event_type, TaskEvent.payload_json, TaskEvent.seq).where(
@@ -964,42 +995,25 @@ async def _history_from_events(
     async with sessions() as session:
         rows = list((await session.execute(events.union_all(latest).order_by("seq"))).tuples())
     checkpoint = checkpoint_from_state(rows.pop()[1]) if rows and rows[-1][0] is None else None
-    return checkpoint, _fold_events(
-        rows, async_tools=async_tools, max_identical_failures=max_identical_failures,
-    )
+    return checkpoint, _fold_events(rows, async_tools=async_tools)
 
 
 def _fold_events(
     rows: Sequence[tuple[str, Mapping[str, object], int]],
     *,
     async_tools: Collection[str] = (),
-    max_identical_failures: int = 2,
 ) -> FoldedHistory:
     """事件 → 合法历史：保留**所有** assistant 声明，每个声明都有显式结果。"""
     fold = fold_events([{"event_type": kind, "payload": payload or {}} for kind, payload, _ in rows])
     messages = history_messages(fold, async_tools=async_tools)
-    declared = tuple(
-        DeclaredCall(
-            call.declaration.call_id,
-            call.declaration.tool_name,
-            prepared_args_hash=call.prepared.args_hash if call.prepared is not None else None,
-        )
-        for call in fold.calls
-    )
-    failure_state = replay_failure_state(fold, max_identical_failures=max_identical_failures)
     return FoldedHistory(
         messages,
-        declared,
+        fold,
         model_events=tuple(
             (kind, payload or {}) for kind, payload, _ in rows
             if kind in (TaskEventType.MODEL_CALL.value, TaskEventType.ASSISTANT_TURN.value)
         ),
         active_skills=folded_active_skills(fold),
-        turns=len(fold.turns),
-        tool_calls=fold.attempts,
-        failure_state=(
-            None if failure_state == FailureState() else failure_state.as_payload()
-        ),
         consumed_event_seq=rows[-1][2] if rows else 0,
     )
 

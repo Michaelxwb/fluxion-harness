@@ -14,6 +14,9 @@ import type {
 
 export type PendingPhase = 'IDLE' | 'LOADING' | 'READY' | 'ERROR';
 export type PendingKind = 'HUMAN' | 'NEEDS_ATTENTION' | null;
+export type Submission =
+  | { phase: 'SUBMITTING' | 'ANSWERED' }
+  | { phase: 'ERROR'; errorCode: string };
 
 export interface PendingState {
   phase: PendingPhase;
@@ -26,11 +29,7 @@ export interface PendingState {
   errorCode: string | null;
   badges: TaskCenterBadges | null;
   badgesErrorCode: string | null;
-  /** 正在提交的 interaction（用于禁用按钮并保留幂等键）。 */
-  submitting: string | null;
-  submitErrorCode: string | null;
-  /** 最近一次成功回答的 interaction：面板据此给出"已回答"反馈。 */
-  answered: string | null;
+  submissions: ReadonlyMap<string, Submission>;
 }
 
 export type PendingPort = Pick<TaskCenterClient, 'listPending' | 'getBadges' | 'respondHuman'>;
@@ -65,9 +64,7 @@ export function emptyPendingState(): PendingState {
     errorCode: null,
     badges: null,
     badgesErrorCode: null,
-    submitting: null,
-    submitErrorCode: null,
-    answered: null
+    submissions: new Map()
   };
 }
 
@@ -79,7 +76,8 @@ class PendingRequests implements PendingController {
   private state = emptyPendingState();
   private readonly listeners = new Set<(state: PendingState) => void>();
   private epoch = 0;
-  private attempt: { interactionId: string; body: string; key: string } | null = null;
+  private readonly attempts = new Map<string, { body: string; key: string }>();
+  private pendingRefresh: Promise<void> | null = null;
 
   constructor(private readonly port: PendingPort) {}
 
@@ -95,6 +93,27 @@ class PendingRequests implements PendingController {
     for (const listener of this.listeners) listener(this.state);
   }
 
+  private setSubmission(id: string, status: Submission): void {
+    this.publish({ submissions: new Map(this.state.submissions).set(id, status) });
+  }
+
+  private changeView(patch: Partial<PendingState>): void {
+    this.attempts.clear();
+    this.publish({ ...patch, submissions: new Map() });
+  }
+
+  private pageSubmissions(items: PendingItem[]): ReadonlyMap<string, Submission> {
+    if (!this.state.submissions.size) return this.state.submissions;
+    const ids = new Set(items.flatMap(item => item.kind === 'HUMAN' ? [item.interaction_id] : []));
+    const submissions = new Map(this.state.submissions);
+    for (const [id, status] of submissions) {
+      if (status.phase === 'SUBMITTING' || ids.has(id)) continue;
+      this.attempts.delete(id);
+      submissions.delete(id);
+    }
+    return submissions;
+  }
+
   private async readList(current: number): Promise<void> {
     try {
       const page: PendingPage = await this.port.listPending({
@@ -107,6 +126,7 @@ class PendingRequests implements PendingController {
       this.publish({
         phase: 'READY',
         items: page.items,
+        submissions: this.pageSubmissions(page.items),
         page: page.page,
         pageSize: page.page_size,
         total: page.total,
@@ -127,20 +147,17 @@ class PendingRequests implements PendingController {
   }
 
   private async read(keepContent: boolean, withBadges: boolean): Promise<void> {
+    this.pendingRefresh = null;
     const current = ++this.epoch;
     this.publish({
       phase: keepContent && this.state.items.length > 0 ? this.state.phase : 'LOADING',
-      errorCode: keepContent ? this.state.errorCode : null,
-      submitting: null
+      errorCode: keepContent ? this.state.errorCode : null
     });
     await Promise.all([this.readList(current), withBadges && this.readBadges(current)]);
   }
 
   load(): Promise<void> {
-    this.attempt = null;
-    this.publish({
-      items: [], total: 0, badges: null, badgesErrorCode: null, submitErrorCode: null, answered: null
-    });
+    this.changeView({ items: [], total: 0, badges: null, badgesErrorCode: null });
     return this.read(false, true);
   }
 
@@ -149,12 +166,12 @@ class PendingRequests implements PendingController {
   }
 
   setKind(kind: PendingKind): Promise<void> {
-    this.publish({ kind, page: 1, items: [], total: 0, submitErrorCode: null, answered: null });
+    this.changeView({ kind, page: 1, items: [], total: 0 });
     return this.read(false, false);
   }
 
   setPage(page: number): Promise<void> {
-    this.publish({ page: Math.max(1, page), submitErrorCode: null, answered: null });
+    this.changeView({ page: Math.max(1, page) });
     return this.read(true, false);
   }
 
@@ -170,35 +187,41 @@ class PendingRequests implements PendingController {
       (item) => item.kind === 'HUMAN' && item.interaction_id === interactionId
     );
     if (question?.kind !== 'HUMAN') return;
-    const current = this.epoch;
     const body = JSON.stringify(response);
-    const previous = this.attempt;
-    const key = previous?.interactionId === interactionId && previous.body === body
-      ? previous.key : idempotencyKey;
-    const attempt = { interactionId, body, key };
-    this.attempt = attempt;
-    this.publish({ submitting: interactionId, submitErrorCode: null, answered: null });
+    const previous = this.attempts.get(interactionId);
+    const phase = this.state.submissions.get(interactionId)?.phase;
+    if (phase === 'ANSWERED' || (phase === 'SUBMITTING' && previous?.body === body)) return;
+    const key = previous?.body === body ? previous.key : idempotencyKey;
+    const attempt = { body, key };
+    this.attempts.set(interactionId, attempt);
+    this.setSubmission(interactionId, { phase: 'SUBMITTING' });
     try {
       const receipt = await this.port.respondHuman(interactionId, response, { idempotencyKey: key });
-      if (current !== this.epoch || attempt !== this.attempt) return;
+      if (attempt !== this.attempts.get(interactionId)) return;
       if (receipt.interaction_id !== interactionId || receipt.execution_id !== question.execution_id ||
           receipt.status !== 'RESOLVED' || receipt.execution_status !== 'QUEUED') {
-        this.publish({ submitting: null, submitErrorCode: 'UNKNOWN' });
+        this.setSubmission(interactionId, { phase: 'ERROR', errorCode: 'UNKNOWN' });
         return;
       }
     } catch (error) {
-      if (current !== this.epoch || attempt !== this.attempt) return;
-      this.publish({ submitting: null, submitErrorCode: errorCodeOf(error) });
+      if (attempt !== this.attempts.get(interactionId)) return;
+      this.setSubmission(interactionId, { phase: 'ERROR', errorCode: errorCodeOf(error) });
       return;
     }
-    this.attempt = null;
-    this.publish({ submitting: null, answered: interactionId, submitErrorCode: null });
-    await this.refresh();
+    this.attempts.delete(interactionId);
+    this.setSubmission(interactionId, { phase: 'ANSWERED' });
+    // 同轮回执共用一次校准。已发出的旧读不能覆盖更新的成功回执。
+    const current = this.epoch;
+    this.pendingRefresh ??= Promise.resolve().then(() => {
+      if (current === this.epoch) return this.refresh();
+    });
+    await this.pendingRefresh;
   }
 
   invalidate(): void {
     this.epoch += 1;
-    this.attempt = null;
+    this.attempts.clear();
+    this.pendingRefresh = null;
     this.state = emptyPendingState();
   }
 

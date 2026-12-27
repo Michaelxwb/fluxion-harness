@@ -417,6 +417,7 @@ class IdleRuntime(FakeRuntimeClient):
         idempotency_key: str | None = None,
         on_admitted: Callable[[str], Awaitable[None]] | None = None,
         replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ):
         self.run_requests.append(request)
         if on_admitted is not None:

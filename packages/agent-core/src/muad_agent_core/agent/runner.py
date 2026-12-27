@@ -996,6 +996,11 @@ class AgentRunner:
                 await callback(text)
 
         outbound = tuple(state["messages"])
+        attempt = ModelAttempt()
+        # Carry the decision in the next durable STARTED before replacing the checkpoint.
+        prior = state["call_attempt_id"]
+        if prior and (feedback is not None or not (state["last_response"] or {}).get("tool_calls")):
+            attempt.previous_reply = (prior, "DISCARDED" if feedback is not None else "CONSUMED")
         if feedback is not None:
             outbound = (*outbound, ModelMessage(role=ModelRole.USER, content=feedback))
         response = await self._complete_with_recovery(
@@ -1003,7 +1008,7 @@ class AgentRunner:
             ModelRequest(
                 model_id=state["model_id"], messages=outbound, tools=self._registry.model_tools(),
                 temperature=state["temperature"], max_tokens=state["max_tokens"],
-                params=state["params"], timeout_sec=self._request_timeout_sec(state),
+                params=state["params"], timeout_sec=self._request_timeout_sec(state), attempt=attempt,
             ),
             on_delta=track_delta if stream and callback is not None else None,
         )

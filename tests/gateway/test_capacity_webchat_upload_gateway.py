@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -803,6 +804,27 @@ async def test_staging_write_failures_never_register_or_replace(
     if fault == "full":
         assert "webchat_upload_close_failed" in caplog.text
         assert "errno=28" in caplog.text
+
+
+async def test_shared_volume_excludes_cleanup_while_gateway_is_publishing(artifact_root: Path) -> None:
+    sink = webchat_uploads._StagingSink(
+        store=NfsArtifactStore(artifact_root), staging_key=f"webchat/staging/{uuid.uuid4().hex}",
+        tenant_id="tenant", user_id=uuid.uuid4(), entry_id=uuid.uuid4(), max_bytes=2048,
+    )
+    try:
+        await sink.write(memoryview(b"first"), final=False)
+        writing, = artifact_root.rglob(".writing")
+        with writing.open("rb+") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await sink.write(memoryview(b"second"), final=True)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await sink.publish()
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        await sink.finish("discard")
 
 
 async def test_cancel_waits_for_the_only_inflight_block_before_cleanup(

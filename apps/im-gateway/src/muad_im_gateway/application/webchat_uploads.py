@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import hashlib
 import os
@@ -32,13 +31,19 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, Literal, Protocol
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_artifact_store.immutable import STREAM_CHUNK_BYTES
-from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX, UploadPublication
+from muad_artifact_store.webchat_staging import (
+    STAGING_KEY_PREFIX,
+    WRITING,
+    UploadPublication,
+    lock_pending,
+    run_staging_io,
+)
 from muad_contracts import ALLOWED_ATTACHMENT_MEDIA_TYPES
 from muad_contracts.channel import AttachmentKind
 from muad_contracts.platform_settings import PlatformSettingsClient, PlatformSettingsSnapshot
@@ -53,6 +58,7 @@ from .webchat_core import WEBCHAT_CHANNEL, ChatSurface
 from .webchat_service import WebchatEntrySource, resolve_authorized_entry
 
 logger = get_logger(__name__)
+type _Disposition = Literal["discard", "keep", "confirm"]
 
 #: 上传部件的字段名（前端 `WEBCHAT_UPLOAD_FIELD` 同源）：请求里只有这一个文件部件。
 UPLOAD_FIELD_NAME = "file"
@@ -149,6 +155,7 @@ class WebchatUploadService:
             store=self._store, staging_key=_staging_key(), max_bytes=limits.max_bytes,
             tenant_id=self._tenant_id, user_id=user_id, entry_id=ref.entry_id,
         )
+        disposition: _Disposition = "discard"
         try:
             staged = await _stage_single_part(reader, sink, limits)
             registration = WebchatUploadRegistration(
@@ -157,18 +164,18 @@ class WebchatUploadService:
                 checksum=staged.checksum, filename=staged.filename, size=staged.size,
             )
             await sink.publish()
-        except BaseException:
-            await sink.discard()
-            raise
-        try:
-            data = await self._runtime.register_upload(registration, tenant_id=self._tenant_id)
-        except AppError as exc:
-            if exc.code in _REGISTRATION_REFUSED:
-                await sink.discard()
-            raise
-        view = _upload_view(data, staged)
-        await sink.confirm()
-        return view
+            disposition = "keep"
+            try:
+                data = await self._runtime.register_upload(registration, tenant_id=self._tenant_id)
+            except AppError as exc:
+                if exc.code in _REGISTRATION_REFUSED:
+                    disposition = "discard"
+                raise
+            view = _upload_view(data, staged)
+            disposition = "confirm"
+            return view
+        finally:
+            await sink.finish(disposition)
 
     async def _limits(self) -> WebchatUploadLimits:
         """动态限额唯一来源：平台设置快照 + 启动硬预算上界（设置源损坏即显式失败）。"""
@@ -232,20 +239,8 @@ async def _stage_single_part(
 
 
 async def _volume_io(operation: Callable[[], None]) -> None:
-    """同一文件只允许一个在途操作。调用被取消也要等同步 IO 停下，才能释放文件。"""
-    task = asyncio.get_running_loop().run_in_executor(None, operation)
     try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        result = asyncio.gather(task, return_exceptions=True)
-        while not result.done():
-            try:
-                await asyncio.shield(result)
-            except asyncio.CancelledError:
-                continue
-        if isinstance(result.result()[0], BaseException):
-            logger.warning("webchat_upload_cancelled_io_failed")
-        raise
+        await run_staging_io(operation)
     except FileExistsError as exc:
         raise AppError(ErrorCode.COMMON_CONFLICT) from exc
     except (OSError, ValueError) as exc:
@@ -267,6 +262,7 @@ class _StagingSink:
         self._digest = hashlib.sha256()
         self._size = 0
         self._handle: BinaryIO | None = None
+        self._guard: BinaryIO | None = None
         self._tmp: Path | None = None
         self._owned: os.stat_result | None = None
         self._published = False
@@ -291,9 +287,10 @@ class _StagingSink:
     def _write_block(self, chunk: memoryview, final: bool) -> None:
         if self._handle is None:
             self._publication.create_directory()
-            self._tmp = self._publication.directory / ".writing"
+            self._tmp = self._publication.directory / WRITING
             self._handle = self._tmp.open("xb")
             self._owned = os.fstat(self._handle.fileno())
+            self._guard = lock_pending(self._tmp, self._owned)
         if self._handle.write(chunk) != len(chunk):
             raise OSError(errno.EIO, "short webchat upload write")
         self._digest.update(chunk)
@@ -323,12 +320,20 @@ class _StagingSink:
             await _volume_io(self._close)
         await _volume_io(self._link)
 
-    async def confirm(self) -> None:
-        await _volume_io(lambda: self._cleanup(remove_target=False))
-
-    async def discard(self) -> None:
+    async def finish(self, disposition: _Disposition) -> None:
         if self._tmp is not None:
-            await _volume_io(lambda: self._cleanup(remove_target=True))
+            await _volume_io(partial(self._finish, disposition))
+
+    def _finish(self, disposition: _Disposition) -> None:
+        try:
+            if disposition != "keep":
+                self._cleanup(remove_target=disposition == "discard")
+        finally:
+            if self._guard is not None:
+                try:
+                    self._guard.close()
+                except OSError as exc:
+                    logger.warning("webchat_upload_unlock_failed errno=%s", exc.errno)
 
     def _cleanup(self, *, remove_target: bool) -> None:
         handle, self._handle = self._handle, None

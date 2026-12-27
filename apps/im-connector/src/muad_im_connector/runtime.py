@@ -18,12 +18,19 @@ import asyncio
 import contextlib
 import time
 import uuid
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
 from muad_contracts import AttachmentFailure, AttachmentRef, BotSnapshotItem, ChannelEnvelope
-from muad_contracts.im import InboundEvent
+from muad_contracts.im import (
+    InboundEvent,
+    inbound_stream_key,
+    inbound_stream_key_for_shard,
+    is_stop_command,
+    shard_for,
+)
 from muad_im_core import (
     BatchFrame,
     BatchJournal,
@@ -53,6 +60,7 @@ from muad_im_gateway.channels.base import (
     FetchedAttachment,
 )
 from muad_logging import get_logger
+from redis.exceptions import ResponseError
 
 from .channels.wecom.sdk_port import (
     WeComInboundMessage,
@@ -176,9 +184,12 @@ class ConnectorRuntime:
         #: 上行只给 `AttachmentRef`（上层不接触 URL/aes_key）。
         self._attachment_store = store
         self._max_attachment_bytes = max_bytes
-        self._queue: asyncio.Queue[tuple[WeComInboundMessage, int]] = asyncio.Queue(
-            maxsize=capacity
-        )
+        self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=capacity)
+        self._streams: dict[str, deque[tuple[WeComInboundMessage, int]]] = {}
+        self._queued = 0
+        self._preparing: dict[str, asyncio.Event] = {}
+        self._stream_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._stream_retry: dict[str, float] = {}
         self._media_slots = asyncio.Semaphore(concurrency)
         self._media_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._recovered: dict[tuple[str, str], int] = {}
@@ -398,25 +409,44 @@ class ConnectorRuntime:
 
     # ---- inbound --------------------------------------------------------------
     async def _inbound_loop(self) -> None:
-        while not self._stopped.is_set():
-            message, epoch = await self._queue.get()
-            try:
-                if self._has_inbound_lease(message.bot_id, epoch):
-                    await self._publish_inbound(message)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 单条坏消息不能停掉整个入站循环
-                record_inbound("failed")
-                logger.error(
-                    "connector_inbound_failed bot_id=%s message_id=%s error=%s: %s",
-                    message.bot_id,
-                    message.message_id,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
-                )
-            finally:
-                self._queue.task_done()
+        async with asyncio.TaskGroup() as workers:
+            while not self._stopped.is_set():
+                stream = await self._queue.get()
+                workers.create_task(self._drain_stream(stream))
+
+    async def _drain_stream(self, stream: str) -> None:
+        pending = self._streams[stream]
+        try:
+            while pending and not self._stopped.is_set():
+                message, epoch = pending[0]
+                try:
+                    if self._has_inbound_lease(message.bot_id, epoch):
+                        await self._ordered_inbound(message, epoch)
+                except Exception as exc:  # noqa: BLE001 - 单条坏消息不能停掉整个入站循环
+                    record_inbound("failed")
+                    logger.exception("connector_inbound_failed bot_id=%s message_id=%s error=%s",
+                                     message.bot_id, message.message_id, type(exc).__name__)
+                pending.popleft()
+                self._queued -= 1
+        finally:
+            self._queued -= len(self._streams.pop(stream))
+            self._queue.task_done()
+
+    async def _ordered_inbound(self, message: WeComInboundMessage, epoch: int) -> None:
+        route = self._batch_frame(message).route
+        if is_stop_command(message.text):
+            # Do not overtake an earlier frame while its reply target or batch is still being registered.
+            if earlier := self._preparing.get(route):
+                await earlier.wait()
+            if self._has_inbound_lease(message.bot_id, epoch):
+                await self._publish_inbound(message)
+            return
+        self._preparing[route] = ready = asyncio.Event()
+        try:
+            await self._publish_inbound(message)
+        finally:
+            ready.set()
+            del self._preparing[route]
 
     async def _publish_inbound(self, message: WeComInboundMessage) -> None:
         epoch = self._inbound_epoch(self._tenant_id, message.bot_id)
@@ -441,14 +471,17 @@ class ConnectorRuntime:
         if not self._has_inbound_lease(message.bot_id, epoch):
             return
         coordinator = self._batch_coordinator
+        frame = self._batch_frame(message)
+        on_retry = self._preparing.get(frame.publication_route)
         if coordinator is None or _is_command(message.text.strip()) or message.unsupported_media is not None:
             if coordinator is not None:
-                await coordinator.flush_route(self._batch_frame(message), "command")
-            await self._publish_event(await self._event_for(message), epoch)
+                await coordinator.flush_route(frame, "command", on_retry=on_retry)
+            await self._publish_event(message, epoch)
             return
-        frame = self._batch_frame(message)
         settings = BatchSettings(values.quiet_ms, values.max_wait_ms, values.max_attachments)
-        registered = await coordinator.register(frame, settings, wait_for_media=message.wait_for_media)
+        registered = await coordinator.register(
+            frame, settings, wait_for_media=message.wait_for_media, on_retry=on_retry,
+        )
         if not self._has_inbound_lease(message.bot_id, epoch):
             return
         if not registered:
@@ -585,8 +618,11 @@ class ConnectorRuntime:
             received_at=message.received_at,
         )
 
-    async def _publish_event(self, event: InboundEvent, epoch: int) -> None:
-        while not self._stopped.is_set():
+    async def _publish_event(self, message: WeComInboundMessage, epoch: int) -> None:
+        event = await self._event_for(message)
+        for attempt in range(3):
+            if self._stopped.is_set():
+                raise asyncio.CancelledError
             if not self._has_inbound_lease(event.bot_id, epoch):
                 return
             try:
@@ -602,17 +638,44 @@ class ConnectorRuntime:
                     event.external_message_id,
                     type(exc).__name__,
                 )
-                await self._sleep(1.0)
+                if not self._has_inbound_lease(event.bot_id, epoch):
+                    return
+                frame = self._batch_frame(message)
+                if not is_stop_command(message.text) and (ready := self._preparing.get(frame.route)):
+                    ready.set()
+                if self._batch_coordinator is not None:
+                    await self._batch_coordinator.defer(frame, event)
+                    return
+                if attempt == 2:
+                    raise
+                await self._sleep(2.0**attempt)
                 continue
             return
-        raise asyncio.CancelledError
 
     async def _publish_once(self, event: InboundEvent, member_ids: Sequence[str] | None = None) -> None:
         epoch = self._inbound_epoch(event.tenant_id, event.bot_id)
         if epoch is None:
             raise InboundLeaseLost
-        # Commands bypass the PUBLISHING journal write that fences normal batches.
-        if not member_ids:
+        stream = inbound_stream_key(event, shards=self._publisher.shards)
+        async with self._stream_locks[stream]:
+            # A full stream permits one probe per retry interval, including background batch timers.
+            if (delay := self._stream_retry.get(stream, 0.0) - time.monotonic()) > 0:
+                await self._sleep(delay)
+            if self._inbound_epoch(event.tenant_id, event.bot_id) != epoch:
+                raise InboundLeaseLost
+            try:
+                await self._append_event(event, member_ids, epoch, stream in self._stream_retry)
+            except ResponseError as exc:
+                if str(exc) == "INBOUND_FULL":
+                    self._stream_retry[stream] = time.monotonic() + 1.0
+                raise
+            self._stream_retry.pop(stream, None)
+
+    async def _append_event(
+        self, event: InboundEvent, member_ids: Sequence[str] | None, epoch: int, retry: bool,
+    ) -> None:
+        # Commands bypass the PUBLISHING journal write. Delayed probes must renew the ownership check.
+        if not member_ids or retry:
             current = await self._leases.read(event.tenant_id, event.bot_id)
             if current is None or current.epoch != epoch or current.owner_id != self._leases.owner_id:
                 raise InboundLeaseLost
@@ -718,15 +781,24 @@ class ConnectorRuntime:
             record_inbound("failed")
             logger.warning("connector_inbound_without_lease bot_id=%s", message.bot_id)
             return
-        try:
-            self._queue.put_nowait((message, epoch))
-        except asyncio.QueueFull:
+        shard = shard_for(self._batch_frame(message).route, self._publisher.shards)
+        stream = inbound_stream_key_for_shard(shard, stop=is_stop_command(message.text))
+        pending = self._streams.get(stream)
+        # Count queued and active frames together. A single stream cannot consume the last other slot.
+        per_stream = max(1, self._queue.maxsize - 1)
+        if self._queued >= self._queue.maxsize or (pending and len(pending) >= per_stream):
             logger.critical(
                 "connector_inbound_queue_full bot_id=%s message_id=%s",
                 message.bot_id,
                 message.message_id,
             )
             record_inbound("failed")
+            return
+        if pending is None:
+            self._queue.put_nowait(stream)
+            pending = self._streams[stream] = deque()
+        pending.append((message, epoch))
+        self._queued += 1
 
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):

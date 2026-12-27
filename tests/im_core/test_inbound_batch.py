@@ -224,12 +224,15 @@ async def test_recover_and_new_message_on_same_route_both_publish() -> None:
     coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publish)
     await coordinator.recover("tenant", "bot")
     assert await coordinator.register(_frame("t1", text="old"), settings) is False
-    assert await coordinator.register(_frame("t2", text="new"), settings)
-    gate.set()
-    for _ in range(100):
-        if events:
-            break
-        await asyncio.sleep(0.01)
+    incoming = asyncio.create_task(coordinator.register(_frame("t2", text="new"), settings))
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(incoming), timeout=0.05)
+        assert not incoming.done()
+        assert not events
+    finally:
+        gate.set()
+        assert await asyncio.wait_for(incoming, timeout=1)
     assert [member for member, _ in events] == ["t1"]
     assert coordinator.remaining(_frame("t2", text="new")) is not None
     await coordinator.flush_route(_frame("t2", text="new"), "test")

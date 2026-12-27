@@ -62,7 +62,7 @@ class TaskEventSink:
         self._batcher = batcher or TaskEventBatcher(factory)
         self._pending: list[TaskEventSeed] = []
         self._lock = asyncio.Lock()
-        self._failed = False
+        self._closed_by: type[RunnerPersistenceError | AgenticLeaseLost] | None = None
 
     async def flush(self) -> None:
         async with self._lock:
@@ -75,8 +75,8 @@ class TaskEventSink:
             await self._flush_locked(state)
 
     def _check_open(self) -> None:
-        if self._failed:
-            raise RunnerPersistenceError("task event submission closed")
+        if self._closed_by:
+            raise self._closed_by("task event submission closed")
 
     async def _flush_locked(self, checkpoint: Mapping[str, object] | None = None) -> None:
         self._check_open()
@@ -88,14 +88,23 @@ class TaskEventSink:
             )
             if self._pending and not confirmed_event_group(seqs, len(self._pending)):
                 raise ValueError("incomplete task event acknowledgement")
-        except (asyncio.CancelledError, AgenticLeaseLost):
-            self._failed = True
+        except asyncio.CancelledError:
+            self._closed_by = RunnerPersistenceError
             raise
-        except TaskEventLeaseLost as exc:
-            self._failed = True
+        except (AgenticLeaseLost, TaskEventLeaseLost) as exc:
+            self._closed_by = AgenticLeaseLost
+            if isinstance(exc, AgenticLeaseLost):
+                raise
             raise AgenticLeaseLost("task event lease lost") from exc
         except Exception as exc:
-            self._failed = True
+            # A rejected summary start must not be replayed with the main request.
+            if checkpoint is None and all(
+                seed.event_type is TaskEventType.MODEL_CALL and seed.payload.get("purpose") == "SUMMARY"
+                for seed in self._pending
+            ):
+                self._pending.clear()
+            else:
+                self._closed_by = RunnerPersistenceError
             raise RunnerPersistenceError("task event submission unconfirmed") from exc
         self._pending.clear()
 

@@ -51,6 +51,7 @@ try:
     import muad_agent_runtime.infrastructure.db as runtime_db  # type: ignore[import-untyped, unused-ignore]
     import muad_agent_worker.infrastructure.db as worker_db  # type: ignore[import-untyped, unused-ignore]
     import muad_console_platform.infrastructure.db as console_db  # type: ignore[import-untyped, unused-ignore]
+    from muad_api.metrics import MULTIPROC_ENV
     from muad_common import SharedSettings
     from muad_im_connector.settings import ConnectorSettings  # type: ignore[import-untyped, unused-ignore]
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -395,7 +396,7 @@ def _valid_hpa(documents: Sequence[Mapping[str, Any]], unit: str, resources: Res
     if not hpa:
         return False
     spec = hpa["spec"]
-    return (spec["scaleTargetRef"].get("kind", "Deployment") == "Deployment"
+    return bool(spec["scaleTargetRef"].get("kind", "Deployment") == "Deployment"
             and spec.get("minReplicas") == resources.replica_counts[unit]
             and spec.get("maxReplicas") == resources.max_replica_counts[unit])
 
@@ -408,6 +409,13 @@ def check_mounts(units: Sequence[DeploymentView], documents: Sequence[Mapping[st
             continue
         volumes = {v["name"]: v for v in unit.pod_spec.get("volumes", [])}
         mounts = {v["name"]: v for v in unit.container.get("volumeMounts", [])}
+        if unit.name == "console-platform":
+            directory = unit.effective().get(MULTIPROC_ENV)
+            if not directory or not any(
+                mount.get("mountPath") == directory and not mount.get("readOnly")
+                and "emptyDir" in volumes.get(name, {}) for name, mount in mounts.items()
+            ):
+                failures.append(Violation("storage", f"Console {MULTIPROC_ENV} 要求可写的 Pod 独立 emptyDir"))
         if unit.name in SLOT_KEYS and ("emptyDir" not in volumes.get("skill-cache", {})
                                       or "skill-cache" not in mounts):
             failures.append(Violation("storage", f"{unit.name} 必须使用本地 Skill 缓存"))
@@ -509,6 +517,9 @@ def _typed_values(unit: str | None, settings: SharedSettings) -> dict[str, objec
     values: dict[str, object] = {
         name: getattr(settings, name) for name in SharedSettings.model_fields
     }
+    if unit == "console-platform":
+        # MetricsRegistry 直接读取环境变量，对应路径和存储类型由 check_mounts 核验。
+        values[MULTIPROC_ENV.lower()] = None
     if unit == "connector":
         connector = ConnectorSettings(_env_file=None)  # type: ignore[call-arg]
         values.update(
@@ -1139,6 +1150,7 @@ def run_preflight(
     resolved_settings = (
         settings if settings is not None else settings_factory(_env_file=None)
     )
+    documents: Sequence[Mapping[str, Any]]
     if helm_rendered is None:
         renderer, documents = render_manifests(base_dir)
         migration = check_migration(documents)

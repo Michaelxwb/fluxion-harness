@@ -47,7 +47,11 @@ from .application.async_tools.runtime import set_control_dispatcher
 from .application.async_tools.supervisor import ExecutionSupervisor, reclaim_stale_executions
 from .application.attachments.tool_results import ArtifactResultWriter
 from .application.capacity_metrics import capacity_metrics_loop
-from .application.channel_retention import retention_policy_from_settings, run_retention_sweep
+from .application.channel_retention import (
+    RetentionCursor,
+    retention_policy_from_settings,
+    run_retention_sweep,
+)
 from .application.continuation_execution import continuation_executor
 from .application.executor import ExecutorFactory, default_executor_factory
 from .application.leader_election import LeaderElector, build_leader_elector
@@ -321,18 +325,22 @@ async def _retention_loop(
     from .application.leader_election import leader_lease
 
     lease = leader_lease(leader, loop_name="runtime.retention", owner=owner)
+    cursor = RetentionCursor()
     try:
         while True:
             await lease.sleep(interval_sec)
             if not await lease.ensure():
+                cursor.close()
                 continue
             await _retention_tick(
                 settings_client,
                 tenant_id=tenant_id,
                 artifact_root=artifact_root,
                 leader_check=lease.confirm,
+                cursor=cursor,
             )
     finally:
+        cursor.close()
         await lease.release()
 
 
@@ -386,6 +394,7 @@ async def _retention_tick(
     tenant_id: str,
     artifact_root: str,
     leader_check: Callable[[], Awaitable[bool]] | None = None,
+    cursor: RetentionCursor | None = None,
 ) -> None:
     try:
         snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
@@ -395,13 +404,14 @@ async def _retention_tick(
         logger.exception("webchat_retention_settings_failed")
         return
     try:
-        async with get_session_factory()() as session, session.begin():
+        async with get_session_factory()() as session:
             report = await run_retention_sweep(
                 session,
                 policy=policy,
                 artifact_root=artifact_root,
                 tenant_id=tenant_id,
                 leader_check=leader_check,
+                cursor=cursor,
             )
     except Exception:
         record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "retention"})
@@ -411,34 +421,39 @@ async def _retention_tick(
     logger.info("webchat_retention_loop_tick", extra={"summary": report.summary()})
     # 共享快照的无引用超期行复用同一 retention 入口（独立短事务；有引用行由 SQL 排除）。
     if leader_check is None or await leader_check():
-        try:
-            async with get_session_factory()() as session, session.begin():
-                snapshots_removed = await cleanup_unreferenced_snapshots(
-                    session,
-                    tenant_id=tenant_id,
-                    older_than=datetime.now(UTC) - timedelta(days=1),
-                )
-        except Exception:
-            record_outcome(
-                RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "snapshot_cleanup"}
+        await _retire_snapshots(tenant_id)
+    if leader_check is None or await leader_check():
+        await _retire_task_artifacts(artifact_root, tenant_id, policy.task_execution_history_days)
+
+
+async def _retire_snapshots(tenant_id: str) -> None:
+    try:
+        async with get_session_factory()() as session, session.begin():
+            snapshots_removed = await cleanup_unreferenced_snapshots(
+                session,
+                tenant_id=tenant_id,
+                older_than=datetime.now(UTC) - timedelta(days=1),
             )
-            logger.exception("runtime_snapshot_cleanup_failed")
-        else:
-            if snapshots_removed:
-                logger.info(
-                    "runtime_snapshot_cleanup_tick",
-                    extra={"removed": snapshots_removed},
-                )
-    # Task 产物的回收由 Runtime owner 做（Worker 不跨 schema 直写）；字节删除在两次短事务
-    # 之间，不持行锁，因此与上面的清理分开、各自成败（§3.5.11，TASK-031）。
-    if leader_check is not None and not await leader_check():
-        return
+    except Exception:
+        record_outcome(
+            RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "snapshot_cleanup"}
+        )
+        logger.exception("runtime_snapshot_cleanup_failed")
+    else:
+        if snapshots_removed:
+            logger.info(
+                "runtime_snapshot_cleanup_tick",
+                extra={"removed": snapshots_removed},
+            )
+
+
+async def _retire_task_artifacts(artifact_root: str, tenant_id: str, history_days: int) -> None:
     try:
         artifacts = await run_task_artifact_retention(
             get_session_factory(),
             artifact_root=artifact_root,
             tenant_id=tenant_id,
-            execution_history_days=policy.task_execution_history_days,
+            execution_history_days=history_days,
         )
     except Exception:
         record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifacts"})

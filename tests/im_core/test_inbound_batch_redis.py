@@ -373,3 +373,38 @@ async def test_settled_member_and_sealed_event_are_immutable(batch_redis: RedisC
     with pytest.raises(BatchConflict):
         await _save(journal, sealed.model_copy(update={"state": "PUBLISHED", "primary_message_id": "other"}))
     assert await journal.unfinished(tenant_id="tenant", bot_id="bot") == [sealed]
+
+
+async def test_full_direct_publication_survives_takeover_before_later_messages(
+    batch_redis: RedisClient,
+) -> None:
+    event = _event("a", text="/new")
+    stream = inbound_stream_key(event, shards=1)
+    await batch_redis.xadd(stream, {"event": "unread"})
+    journal = RedisBatchJournal(batch_redis)
+    publisher = InboundPublisher(batch_redis, shards=1, stream_maxlen=1, lost_after_sec=60)
+    attempted = asyncio.Event()
+
+    async def publish(item: InboundEvent, members: Sequence[str]) -> None:
+        attempted.set()
+        await publisher.publish(item, dedupe_ids=members)
+
+    first = InboundBatchCoordinator(journal=journal, publish=publish, lease=_lease)
+    waiting = asyncio.create_task(first.defer(_frame("a", text="/new"), event))
+    try:
+        await asyncio.wait_for(attempted.wait(), 2)
+        assert not waiting.done()
+        (saved,) = await journal.unfinished(tenant_id="tenant", bot_id="bot")
+        assert saved.event == event
+    finally:
+        await first.suspend_bot("tenant", "bot")
+        await asyncio.wait_for(waiting, 2)
+
+    recovered = _coordinator(batch_redis)
+    await recovered.recover("tenant", "bot")
+    await asyncio.wait_for(recovered.flush_route(_frame("b"), "command"), 2)
+    await recovered.flush_all()
+    [(old, original), (_, published)] = await batch_redis.xrange(stream)
+    assert old and original == {"event": "unread"}
+    assert InboundEvent.model_validate_json(published["event"]) == event
+    assert not await journal.unfinished(tenant_id="tenant", bot_id="bot")

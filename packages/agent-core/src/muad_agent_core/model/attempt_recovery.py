@@ -56,6 +56,17 @@ class _Recorded:
         return ModelRetry(self.logical, self.ordinal, delay, self.deferrals)
 
 
+def _consume_reply(records: dict[UUID, _Recorded], prior: object, ref: ModelAttemptRef) -> None:
+    if not isinstance(prior, Mapping) or prior.get("decision") not in ("DISCARDED", "CONSUMED"):
+        raise ModelOutcomeUnknown()
+    row = records[UUID(str(prior["call_attempt_id"]))]
+    if row.superseded or row.ref.model_id != ref.model_id:
+        raise ModelOutcomeUnknown()
+    if row.outcome not in (None, "SUCCEEDED", "DIRECT_SUCCEEDED"):
+        raise ModelOutcomeUnknown()
+    row.business = True
+
+
 def _index(rows: Iterable[AttemptEvent]) -> dict[UUID, _Recorded]:
     records: dict[UUID, _Recorded] = {}
     latest: dict[UUID, _Recorded] = {}
@@ -90,6 +101,10 @@ def _index(rows: Iterable[AttemptEvent]) -> dict[UUID, _Recorded]:
         ref = ModelAttemptRef.model_validate({
             "call_attempt_id": key, "model_id": data["model_ref_id"], "deadline_at": data["deadline_at"],
         })
+        if "previous_reply" in data:
+            if previous or data["purpose"] != "MAIN":
+                raise ModelOutcomeUnknown()
+            _consume_reply(records, data["previous_reply"], ref)
         if previous:
             if previous.business or previous.ref.model_id != ref.model_id or waits < previous.deferrals:
                 raise ModelOutcomeUnknown()
@@ -132,6 +147,7 @@ async def _reconcile(
 
 async def recover_attempts(
     rows: Iterable[AttemptEvent], verify: Verify, *, checkpoint: UUID | None = None,
+    verify_summary: Verify | None = None,
 ) -> ModelRecovery:
     main: list[AttemptEvent] = []
     summaries: list[AttemptEvent] = []
@@ -144,7 +160,7 @@ async def recover_attempts(
             (summaries if data["purpose"] == "SUMMARY" else main).append((kind, data))
     retry = await _reconcile(main, verify, summary=False, checkpoint=checkpoint)
     try:
-        await _reconcile(summaries, verify, summary=True, checkpoint=None)
+        await _reconcile(summaries, verify_summary or verify, summary=True, checkpoint=None)
     except ModelOutcomeUnknown:
         return ModelRecovery(retry, skip_summary=True)
     return ModelRecovery(retry)

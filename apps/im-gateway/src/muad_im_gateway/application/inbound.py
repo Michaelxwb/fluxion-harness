@@ -374,6 +374,10 @@ class _SeenReservation:
     accepted: bool = False
     command: StopCommand | None = None
     owns: Callable[[], Awaitable[bool]] | None = None
+    sending: bool = False
+
+    def mark_sending(self) -> None:
+        self.sending = True
 
     async def authorized_reader(self) -> bool:
         return self.owns is None or await self.owns()
@@ -1523,11 +1527,11 @@ class InboundPipeline:
                 return False
             stream = self._runtime.create_run(
                 request, tenant_id=self._tenant_id, idempotency_key=request.message.id,
-                on_admitted=accepted, replay_only=seen.replay_only,
+                on_admitted=accepted, replay_only=seen.replay_only, on_sending=seen.mark_sending,
             )
             await self._consume_stream(adapter, route, request.platform_user_id, state, stream)
         except asyncio.CancelledError:
-            if state.run_id is None:
+            if seen.sending and state.run_id is None:
                 await self._defer_admission(seen)
             raise
         except AppError as exc:

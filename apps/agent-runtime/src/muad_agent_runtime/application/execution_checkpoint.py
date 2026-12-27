@@ -416,8 +416,14 @@ async def _reconcile_model(
         except SQLAlchemyError as exc:
             raise ModelOutcomeUnknown() from exc
 
+    async def verify_summary(refs: tuple[ModelAttemptRef, ...]) -> dict[UUID, ModelAttemptFact]:
+        # A failed optional query must leave the surrounding history read usable.
+        async with session.begin_nested():
+            return await verify(refs)
+
     result = await recover_attempts(
         ((row[0], row[1]) for row in rows), verify, checkpoint=checkpoint.call_attempt_id,
+        verify_summary=verify_summary,
     )
     if result.skip_summary:
         get_logger(__name__).warning("run_summary_outcome_unknown", extra={"run_id": str(run.id)})

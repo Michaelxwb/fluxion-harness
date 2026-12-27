@@ -803,7 +803,7 @@ def _execute_skill_handler(frozen: FrozenAgenticExecution, skills: SkillToolRunn
                 input_value,
                 argv,
                 call_id=call.call_id,
-                args_hash=compute_args_hash(arguments),
+                args_hash=compute_args_hash(call.arguments),
             )
         except ToolError:
             raise

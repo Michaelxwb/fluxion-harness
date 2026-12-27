@@ -17,6 +17,7 @@ import asyncio
 import os
 import socket
 import time
+from collections import Counter
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import cast
@@ -35,8 +36,18 @@ from redis.exceptions import RedisClusterException
 from redis.typing import EncodableT, KeyT, StreamIdT
 
 from ..channels.base import ChannelAdapter, ChannelRegistry, UnknownChannelAdapterError
-from .inbound import InboundPipeline, RouteKey, _is_command, _route_key
-from .inbound_ownership import LEASE_SECONDS, PAGE_SIZE, Entry, InboundOwnership, heartbeat_key, owner_key
+from .inbound import InboundPipeline, RouteKey, _Backlog, _is_command, _route_key
+from .inbound_ownership import (
+    LEASE_SECONDS,
+    PAGE_SIZE,
+    Entry,
+    InboundOwnership,
+    Shard,
+    heartbeat_key,
+    owner_key,
+    parse_stream_id,
+    stream_id_less,
+)
 
 logger = get_logger(__name__)
 
@@ -111,10 +122,12 @@ class InboundStreamConsumer:
         self._registry = registry
         self._pipeline = pipeline
         self._backlog = pipeline.stream_backlog(max_inflight)
+        self._fresh_stops = _Backlog(self._backlog.limits)
         name = consumer_name or f"gateway:{socket.gethostname()}:{os.getpid()}"
         self._leases = InboundOwnership(redis, f"{name}:{uuid4().hex}", shards)
         self._queue: dict[tuple[str, str], _Delivery] = {}
         self._signalled: set[str] = set()
+        self._last_read: dict[bool, str] = {}
         self._readable = {True, False}
         self._changed = asyncio.Event()
         self._checks: dict[str, None] = {}
@@ -180,57 +193,135 @@ class InboundStreamConsumer:
         else:
             await asyncio.sleep(0)
 
-    def _room(self, stop: bool) -> int:
+    def _room(self, stop: bool, *, reclaimed: bool = False) -> int:
         limits = self._backlog.limits
-        limit = limits.max_commands if stop else limits.max_pending
-        return limit - sum(item.entry.shard.stop == stop for item in self._queue.values())
+        if not stop:
+            return limits.max_pending - sum(not item.entry.shard.stop for item in self._queue.values())
+        return limits.max_commands - sum(
+            item.entry.shard.stop and item.entry.reclaimed == reclaimed for item in self._queue.values()
+        )
 
     async def _retry_pending(self) -> None:
+        for lane in self._leases.owned.values():
+            if lane.retry_stop and not lane.upper:
+                lane.upper = lane.last
+                lane.retry_stop = False
         retry: dict[str, list[str]] = {}
         for item in self._queue.values():
             if not item.running and not item.entry.ready:
                 retry.setdefault(item.entry.shard.key, []).append(item.entry.id)
         for key, ids in retry.items():
-            shard = self._leases.owned[key]
+            shard = self._leases.owned.get(key)
+            if shard is None:
+                continue
             for offset in range(0, len(ids), PAGE_SIZE):
-                for entry in await self._leases.retry(shard, ids[offset:offset+PAGE_SIZE], RECLAIM_IDLE_MS):
-                    self._queue[key, entry.id].entry = entry
+                entries, gone = await self._leases.retry(shard, ids[offset:offset+PAGE_SIZE], RECLAIM_IDLE_MS)
+                if self._stopped.is_set() or self._leases.owned.get(key) is not shard:
+                    return
+                for entry_id in gone:
+                    self._queue.pop((key, entry_id), None)
+                for entry in entries:
+                    if pending := self._queue.get((key, entry.id)):
+                        pending.entry = entry
+
+    def _enqueue(self, entries: list[Entry], counts: Counter[RouteKey]) -> int:
+        if self._stopped.is_set():
+            return 0
+        added = 0
+        for entry in entries:
+            shard = entry.shard
+            key = shard.key, entry.id
+            if key in self._queue:
+                continue
+            if shard.stop and not entry.ready:
+                shard.retry_stop = True
+                continue
+            item = _Delivery(entry)
+            if not shard.stop:
+                if item.route in shard.deferred or counts[item.route] >= self._backlog.limits.max_per_route:
+                    # Leave excess payloads in the PEL. Remember just the first ID per saturated route.
+                    shard.deferred.setdefault(item.route, entry.id)
+                    if shard.revisiting:
+                        shard.revisiting.discard(item.route)
+                        if not shard.revisiting:
+                            # Every paused source has a new cursor. Avoid rescanning the entire PEL.
+                            shard.cursor, shard.upper = "0-0", ""
+                    continue
+                counts[item.route] += 1
+            self._queue[key] = item
+            added += 1
+        return added
+
+    def _resume_deferred(self, shard: Shard, counts: Counter[RouteKey]) -> None:
+        if shard.upper or not shard.deferred:
+            return
+        if any(counts[route] < self._backlog.limits.max_per_route for route in shard.deferred):
+            # Revisit the ordered suffix before accepting any new entry on this shard.
+            shard.cursor = next(iter(shard.deferred.values()))
+            shard.upper = shard.last
+            shard.revisiting.update(shard.deferred)
+            shard.deferred.clear()
+
+    async def _read_fresh(self, keys: list[str], room: int, stop: bool) -> list[Entry]:
+        if not keys or stop not in self._readable:
+            return []
+        if len(keys) > room:
+            last = self._last_read.get(stop)
+            if last and last in keys:
+                offset = keys.index(last) + 1
+                keys = keys[offset:] + keys[:offset]
+            keys.sort(key=lambda key: key not in self._signalled)
+        selected = keys[:room]
+        self._last_read[stop] = selected[-1]
+        batch = await self._leases.read(selected, room)
+        self._signalled.difference_update(selected)
+        if not batch:
+            self._readable.discard(stop)
+        return batch
 
     async def _read_lane(self, stop: bool) -> bool:
         room = self._room(stop)
         if room <= 0:
             return False
-        keys = []
+        shards = [s for s in self._leases.owned.values() if s.stop == stop]
+        counts: Counter[RouteKey] = Counter()
         progress = False
-        for shard in self._leases.owned.values():
-            if shard.stop != stop:
-                continue
+        if stop:
+            # Check for new commands before spending any remaining slots on old decisions.
+            if any(s.upper for s in shards):
+                self._readable.add(True)
+            fresh = await self._read_fresh([s.key for s in shards], room, True)
+            room -= self._enqueue(fresh, counts)
+            room = min(room, self._room(True, reclaimed=True))
+            if not room:
+                return bool(fresh)
+            progress = bool(fresh)
+        else:
+            counts.update(item.route for item in self._queue.values() if not item.entry.shard.stop)
+        for shard in shards:
+            self._resume_deferred(shard, counts)
             if shard.upper:
+                # The PEL snapshot can include a delivery that finishes XACK before the reply arrives.
+                queued = {item.entry.id for item in self._queue.values() if item.entry.shard is shard}
                 batch = await self._leases.pending(shard, room, RECLAIM_IDLE_MS)
-                for entry in batch:
-                    self._queue[shard.key, entry.id] = _Delivery(entry)
-                room -= len(batch)
+                progress |= bool(batch)
+                if queued:
+                    batch = [entry for entry in batch if entry.id not in queued]
+                room -= self._enqueue(batch, counts)
                 if not room:
                     return True
-                progress |= bool(batch)
-            if not shard.upper:
-                keys.append(shard.key)
-        if not keys or stop not in self._readable:
-            return progress
-        keys.sort(key=lambda key: key not in self._signalled)
-        batch = await self._leases.read(keys[:room], room)
-        if not batch:
-            self._readable.discard(stop)
-        for entry in batch:
-            self._queue[entry.shard.key, entry.id] = _Delivery(entry)
-        return progress or bool(batch)
+        if not stop:
+            fresh = await self._read_fresh([s.key for s in shards if not s.upper], room, False)
+            self._enqueue(fresh, counts)
+            progress |= bool(fresh)
+        return progress
 
     async def _wait_for_input(self) -> None:
         # Only XREAD blocks. After waking, lease validation and XREADGROUP are atomic.
         self._signalled.clear()
         room = {stop: self._room(stop) for stop in (True, False)}
         streams: dict[KeyT, StreamIdT] = {
-            s.key: s.last for s in self._leases.owned.values() if room[s.stop] > 0 and not s.upper
+            s.key: s.last for s in self._leases.owned.values() if room[s.stop] > 0 and (not s.upper or s.stop)
         }
         delay = max(0.01, min(1.0, self._renew_at - time.monotonic(), RECLAIM_INTERVAL_SEC))
         if not streams:
@@ -266,6 +357,10 @@ class InboundStreamConsumer:
         except (redis.RedisError, RedisClusterException, OSError) as exc:
             logger.warning("inbound_shard_release_failed error=%s", type(exc).__name__)
 
+    def _budget(self, entry: Entry) -> _Backlog:
+        # Ordinary commands and verification attempts cannot spend the fresh stop allowance.
+        return self._fresh_stops if entry.shard.stop and not entry.reclaimed else self._backlog
+
     def _dispatch_ready(self) -> None:
         blocked: set[RouteKey] = set()
         for item in self._queue.values():
@@ -276,9 +371,10 @@ class InboundStreamConsumer:
                 blocked.add(key)
             if item.running or not item.entry.ready or self._stopped.is_set():
                 continue
-            if not self._backlog.admits(key, command=command):
+            budget = self._budget(item.entry)
+            if not budget.admits(key, command=command):
                 continue
-            self._backlog.take(key, command=command)
+            budget.take(key, command=command)
             item.running = True
             task = asyncio.create_task(self._dispatch(item))
             self._tasks.add(task)
@@ -293,9 +389,13 @@ class InboundStreamConsumer:
         except Exception:
             logger.exception("inbound_dispatch_failed")
         finally:
+            if entry.shard.stop and self._queue.get(key) is item:
+                # Verification-only retries have no ordering dependency on new stop commands.
+                entry.shard.retry_stop = True
+                del self._queue[key]
             item.running = False
             item.entry = replace(entry, ready=False)
-            self._backlog.release(item.route, command=item.command)
+            self._budget(entry).release(item.route, command=item.command)
             self._changed.set()
 
     async def _owns(self, entry: Entry) -> bool:
@@ -453,7 +553,7 @@ class InboundStreamConsumer:
         # 上限：有 pending 时停在 pending 之前；否则可以裁到 last-delivered 的后继。
         limit = pending_min or _stream_id_next(last_delivered)
         time_cutoff = f"{int(time.time() * 1000) - self._retention_ms}-0"
-        cutoff = time_cutoff if _stream_id_less(time_cutoff, limit) else limit
+        cutoff = time_cutoff if stream_id_less(time_cutoff, limit) else limit
         if _stream_id_le(cutoff, "0-0"):
             return
         await self._redis.xtrim(key, minid=cutoff, approximate=False)
@@ -493,25 +593,13 @@ def _envelope(event: InboundEvent, adapter: ChannelAdapter) -> ChannelEnvelope:
     )
 
 
-def _parse_stream_id(value: str) -> tuple[int, int] | None:
-    head, _, tail = (value or "").partition("-")
-    if not head.isdigit() or not tail.isdigit():
-        return None
-    return int(head), int(tail)
-
-
-def _stream_id_less(left: str, right: str) -> bool:
-    left_id, right_id = _parse_stream_id(left), _parse_stream_id(right)
-    return left_id is not None and right_id is not None and left_id < right_id
-
-
 def _stream_id_le(left: str, right: str) -> bool:
-    left_id, right_id = _parse_stream_id(left), _parse_stream_id(right)
+    left_id, right_id = parse_stream_id(left), parse_stream_id(right)
     return left_id is not None and right_id is not None and left_id <= right_id
 
 
 def _stream_id_next(value: str) -> str:
-    parsed = _parse_stream_id(value)
+    parsed = parse_stream_id(value)
     if parsed is None:
         return value
     return f"{parsed[0]}-{parsed[1] + 1}"

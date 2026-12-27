@@ -103,7 +103,7 @@ class InboundPublisher:
         if lost_after_sec < 1:
             raise ValueError("lost_after_sec must be positive")
         self._redis = redis
-        self._shards = shards
+        self.shards = shards
         self._maxlen = stream_maxlen
         self._lost_after_sec = lost_after_sec
         self._pause = pause_before_xadd_sec
@@ -148,7 +148,7 @@ class InboundPublisher:
         return PublishOutcome.PUBLISHED
 
     async def _xadd(self, event: InboundEvent) -> str:
-        stream = inbound_stream_key(event, shards=self._shards)
+        stream = inbound_stream_key(event, shards=self.shards)
         result = self._redis.eval(
             _APPEND, 1, stream, INBOUND_GROUP, str(self._maxlen),
             "event_id", str(event.event_id), "channel", event.channel, "tenant_id", event.tenant_id,
