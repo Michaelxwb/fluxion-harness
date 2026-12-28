@@ -1,7 +1,7 @@
 from .base import PlatformAdapter
 from .generic_http import CREDENTIAL_SCHEMA, PLATFORM_CONFIG_SCHEMA, GenericHttpAdapter
 from .mss import MSSAdapter
-from .mss_ai_channel import MSSAIChannelAdapter
+from .mss_server import MSSServerAdapter
 from .mss_config import PlatformAuthError
 from .registry import (
     PlatformAdapterAlreadyRegistered,
@@ -11,7 +11,7 @@ from .registry import (
 
 __all__ = [
     "MSSAdapter",
-    "MSSAIChannelAdapter",
+    "MSSServerAdapter",
     "PlatformAuthError",
     "CREDENTIAL_SCHEMA",
     "PLATFORM_CONFIG_SCHEMA",

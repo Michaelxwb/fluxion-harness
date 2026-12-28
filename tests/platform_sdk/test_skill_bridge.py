@@ -621,7 +621,7 @@ async def test_list_platforms_empty_catalog_still_only_reports_declared_keys(
     assert [item["available"] for item in payload["platforms"]] == [True, True]
 
 
-async def test_list_platforms_marks_no_session_platform_as_not_checked(
+async def test_list_platforms_reports_credential_platform_as_available(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_list(monkeypatch, ("no-auth",))
@@ -638,8 +638,9 @@ async def test_list_platforms_marks_no_session_platform_as_not_checked(
 
     assert completed.returncode == 0, completed.stderr
     payload = json.loads(completed.stdout)
-    assert payload["platforms"][0]["available"] is None
-    assert payload["platforms"][0]["reason"] == "session_not_applicable"
+    assert payload["platforms"][0]["available"] is True
+    assert payload["platforms"][0]["reason"] == "credentials_injected"
+    assert payload["platforms"][0]["authentication"] == "credential"
 
 
 async def test_list_platforms_budget_interruption_marks_remaining_not_checked(
