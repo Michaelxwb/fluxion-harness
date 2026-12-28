@@ -1,9 +1,0 @@
-{
-  "name": "mss-host-exec",
-  "author": "fluxion-harness",
-  "version": "1.3.2",
-  "description": "mss-server 通道：列出托管终端、把单条命令下发到指定终端并取回结果、把本地文件分块上传到 POSIX 终端，或把终端文件分块拉回本地；地址与凭据只由调用方在参数中给出；多命令文本会被拒绝。",
-  "platforms": ["mss-ai-channel"],
-  "runtime": "script",
-  "entrypoint": "scripts/run.py"
-}
