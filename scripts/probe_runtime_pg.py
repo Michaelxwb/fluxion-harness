@@ -27,7 +27,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from urllib.parse import unquote, urlsplit
@@ -76,6 +76,7 @@ SETTINGS = [
     "log_min_duration_statement",
     "shared_preload_libraries",
     "pg_stat_statements.track",
+    "pg_stat_statements.track_planning",
     "pg_stat_statements.max",
     "listen_addresses",
     "port",
@@ -475,6 +476,14 @@ class StatementTotals:
     total_exec_ms: float
     stats_reset_us: int
     dealloc: int
+    plans: int
+    total_plan_ms: float
+    shared_blks_hit: int
+    shared_blks_read: int
+    temp_blks_read: int
+    temp_blks_written: int
+    wal_bytes: int
+    tracking_plans: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,6 +496,8 @@ class PgEdge:
     observed_at: float
     counters: PgCounters
     statements: StatementTotals | None
+    # None 只供诊断。0 表示已核对目标库无业务连接，其余为本边界逐条刷新的连接数。
+    flushed_connections: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,6 +505,12 @@ class PgDelta:
     counters: PgCounters
     statement_calls: int | None
     server_exec_ms: float | None
+    statement_blocks: int | None = None
+    statement_plans: int | None = None
+    server_plan_ms: float | None = None
+    statement_temp_read: int | None = None
+    statement_temp_written: int | None = None
+    statement_wal_bytes: int | None = None
 
     @property
     def statement_source(self) -> str:
@@ -508,12 +525,15 @@ def _validate_edge(edge: PgEdge) -> None:
         raise PgSampleError("PG 统计刷新边界无效")
     if edge.target_oid <= 0 or edge.server_started_us <= 0:
         raise PgSampleError("缺少目标 OID 或实例启动代次")
-    if any(value < 0 for value in asdict(edge.counters).values()):
+    if any(not math.isfinite(value) or value < 0 for value in asdict(edge.counters).values()):
         raise PgSampleError("PG 统计计数为负")
+    if edge.flushed_connections is not None and edge.flushed_connections < 0:
+        raise PgSampleError("PG 刷新连接数无效")
     stmt = edge.statements
     if stmt is not None and (
-        not math.isfinite(stmt.total_exec_ms) or stmt.stats_reset_us <= 0
-        or min(stmt.calls, stmt.total_exec_ms, stmt.dealloc) < 0
+        stmt.stats_reset_us <= 0 or any(
+            not math.isfinite(value) or value < 0 for value in asdict(stmt).values()
+        )
     ):
         raise PgSampleError("语句统计无效")
 
@@ -538,12 +558,21 @@ def pg_delta(before: PgEdge, after: PgEdge) -> PgDelta:
         return PgDelta(PgCounters(**deltas), None, None)
     if left is None or right is None or (
         left.stats_reset_us != right.stats_reset_us or left.dealloc != right.dealloc
+        or left.tracking_plans != right.tracking_plans
     ):
-        raise PgSampleError("语句统计缺侧、重置或淘汰")
-    calls, elapsed = right.calls - left.calls, right.total_exec_ms - left.total_exec_ms
-    if calls < 0 or elapsed < 0:
+        raise PgSampleError("语句统计缺侧、重置、淘汰或规划统计配置变化")
+    if any(value < getattr(left, name) for name, value in asdict(right).items()):
         raise PgSampleError("语句统计倒退")
-    return PgDelta(PgCounters(**deltas), calls, elapsed)
+    return PgDelta(
+        PgCounters(**deltas), right.calls - left.calls, right.total_exec_ms - left.total_exec_ms,
+        statement_blocks=(right.shared_blks_hit - left.shared_blks_hit
+                          + right.shared_blks_read - left.shared_blks_read),
+        statement_plans=right.plans - left.plans if right.tracking_plans else None,
+        server_plan_ms=right.total_plan_ms - left.total_plan_ms if right.tracking_plans else None,
+        statement_temp_read=right.temp_blks_read - left.temp_blks_read,
+        statement_temp_written=right.temp_blks_written - left.temp_blks_written,
+        statement_wal_bytes=right.wal_bytes - left.wal_bytes,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,6 +586,20 @@ class PgWindow:
         if not self.before.observed_at <= self.started_at < self.finished_at <= self.after.flush_started_at:
             raise PgSampleError("PG 统计窗未包围业务窗")
         return pg_delta(self.before, self.after)
+
+    def calibrated_delta(self, *, expected_calls: int, explained_block_gap: int) -> PgDelta:
+        """专项窗口只接受已核对的顶层调用（含刷新）和有独立证据的库级额外开销。"""
+        delta = self.delta()
+        if self.before.flushed_connections is None or self.after.flushed_connections is None:
+            raise PgSampleError("缺少业务连接刷新或全部关池证据")
+        if delta.statement_blocks is None or delta.server_plan_ms is None:
+            raise PgSampleError("缺少顶层语句或规划统计")
+        if expected_calls < self.after.flushed_connections or delta.statement_calls != expected_calls:
+            raise PgSampleError("顶层语句调用与实发数量不符")
+        gap = delta.counters.logical_blocks - delta.statement_blocks
+        if explained_block_gap < 0 or gap != explained_block_gap:
+            raise PgSampleError("库级与顶层语句逻辑块差额无法解释")
+        return delta
 
 
 async def _stat_db_row(conn: asyncpg.Connection, target: PgTarget) -> asyncpg.Record:
@@ -594,9 +637,17 @@ async def _stat_statements_calls(
             """
             SELECT COALESCE(sum(s.calls), 0)::bigint AS calls,
                    COALESCE(sum(s.total_exec_time::numeric), 0)::float AS total_exec_ms,
+                   COALESCE(sum(s.plans), 0)::bigint AS plans,
+                   COALESCE(sum(s.total_plan_time::numeric), 0)::float AS total_plan_ms,
+                   COALESCE(sum(s.shared_blks_hit), 0)::bigint AS shared_blks_hit,
+                   COALESCE(sum(s.shared_blks_read), 0)::bigint AS shared_blks_read,
+                   COALESCE(sum(s.temp_blks_read), 0)::bigint AS temp_blks_read,
+                   COALESCE(sum(s.temp_blks_written), 0)::bigint AS temp_blks_written,
+                   COALESCE(sum(s.wal_bytes), 0)::bigint AS wal_bytes,
+                   current_setting('pg_stat_statements.track_planning') = 'on' AS tracking_plans,
                    (extract(epoch FROM i.stats_reset) * 1000000)::bigint AS stats_reset_us, i.dealloc
               FROM pg_stat_statements_info i
-              LEFT JOIN pg_stat_statements(false) s ON s.dbid = $1
+              LEFT JOIN pg_stat_statements(false) s ON s.dbid = $1 AND s.toplevel
              GROUP BY i.stats_reset, i.dealloc
             """,
             target_oid,
@@ -608,7 +659,7 @@ async def _stat_statements_calls(
     return StatementTotals(**dict(row))
 
 
-# 跨进程统计由各后端异步刷新，不在采样连接上调用仅影响自身的 pg_stat_force_next_flush。
+# 无法控制业务连接时只作诊断，延迟读取不能证明业务后端已刷新。
 STATS_FLUSH_SEC = 1.1
 
 
@@ -620,16 +671,56 @@ class PgMonitor:
     async def counters(self) -> asyncpg.Record:
         return await _stat_db_row(self.connection, self.target)
 
-    async def edge(self) -> PgEdge:
+    async def _idle_clients(self, expected: set[int]) -> dict[int, int]:
+        rows = await self.connection.fetch(
+            "SELECT pid, state, backend_type, "
+            "(extract(epoch FROM state_change) * 1000000)::bigint AS changed_us "
+            "FROM pg_stat_activity WHERE datid = $1 AND datname = $2",
+            self.target.oid, self.target.name,
+        )
+        if {r["pid"] for r in rows} != expected:
+            raise PgSampleError("目标库有未覆盖的业务连接或后台进程")
+        if any(r["state"] != "idle" or r["backend_type"] != "client backend" for r in rows):
+            raise PgSampleError("统计边界仍有活跃业务或未提交事务")
+        return {int(r["pid"]): int(r["changed_us"]) for r in rows}
+
+    async def _flush_clients(self, clients: Sequence[asyncpg.Connection]) -> dict[int, int]:
+        if any(c.is_closed() or c.is_in_transaction() for c in clients):
+            raise PgSampleError("刷新要求已归还的空闲业务连接")
+        pids = {c.get_server_pid() for c in clients}
+        if len(pids) != len(clients):
+            raise PgSampleError("同一业务连接重复登记")
+        await self._idle_clients(pids)
+        # 强制刷新只对发起它的后端有效。此条顶层语句本身也计入校准调用数。
+        for client in clients:
+            row = await client.fetchrow(
+                "SELECT pg_stat_force_next_flush(), pg_backend_pid() AS pid, current_database() AS db, "
+                "(extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint AS started_us"
+            )
+            if row is None or (
+                row["db"], row["pid"], row["started_us"]
+            ) != (self.target.name, client.get_server_pid(), self.target.server_started_us):
+                raise PgSampleError("刷新连接与目标数据库或实例不符")
+        return await self._idle_clients(pids)
+
+    async def edge(self, *, business_connections: Sequence[asyncpg.Connection] | None = None) -> PgEdge:
+        """专项采集传全部业务连接；全部关池传空序列。省略只作诊断。"""
         start = time.monotonic()
-        await asyncio.sleep(STATS_FLUSH_SEC)
+        clients = None
+        if business_connections is None:
+            await asyncio.sleep(STATS_FLUSH_SEC)
+        else:
+            clients = await self._flush_clients(business_connections)
         flushed_at = time.monotonic()
         values = dict(await self.counters())
         reset_us = values.pop("reset_us")
         statements = await _stat_statements_calls(self.connection, self.target.oid)
+        if clients is not None and await self._idle_clients(set(clients)) != clients:
+            raise PgSampleError("采样期间业务连接活动导致错窗")
         return PgEdge(
             self.target.oid, self.target.server_started_us, reset_us, start, flushed_at,
             time.monotonic(), PgCounters(**values), statements,
+            flushed_connections=None if clients is None else len(clients),
         )
 
     async def idle_transactions(self, limit: int | None) -> tuple[tuple[str, float], ...]:
@@ -876,10 +967,10 @@ async def top_statements(
     try:
         rows = await monitor.connection.fetch(
             """
-            SELECT queryid, calls, total_exec_time, mean_exec_time, rows,
-                   shared_blks_read, shared_blks_hit, wal_bytes
+            SELECT queryid, calls, plans, total_plan_time, total_exec_time, mean_exec_time, rows,
+                   shared_blks_read, shared_blks_hit, temp_blks_read, temp_blks_written, wal_bytes
               FROM pg_stat_statements(false)
-             WHERE dbid = $1
+             WHERE dbid = $1 AND toplevel
              ORDER BY CASE WHEN $2::text = 'total' THEN total_exec_time ELSE calls END DESC
              LIMIT $3
             """,

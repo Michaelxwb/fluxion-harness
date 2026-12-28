@@ -172,8 +172,8 @@ class TaskSubmissionService:
     ) -> TaskSubmission:
         """与业务行同事务写入首次响应（不 commit）。
 
-        partial unique 是 advisory 锁之外的兜底：并发落败者拿回赢家那一行，并按指纹判定
-        重放还是冲突——绝不静默覆盖首次结果。
+        创建 Task 的保存点同时保护执行与回执，由创建入口处理冲突。
+        其他命令已经取得身份锁，保留提交服务的局部保存点和冲突复查。
         """
         row = TaskSubmission(
             id=uuid.uuid4(),
@@ -187,17 +187,23 @@ class TaskSubmissionService:
             schedule_draft_id=schedule_draft_id,
             response_json=response,
         )
+        if endpoint is SubmissionEndpoint.TASKS:
+            return await self._insert(row)
         try:
             async with self._session.begin_nested():
-                self._session.add(row)
-                await self._session.flush()
+                return await self._insert(row)
         except IntegrityError:
-            winner = await self._find_row(tenant_id, idempotency_key, endpoint)
+            winner = await self.find_replay(
+                tenant_id=tenant_id, idempotency_key=idempotency_key,
+                endpoint=endpoint, fingerprint=request_fingerprint,
+            )
             if winner is None:
                 raise
-            if winner.request_fingerprint != request_fingerprint:
-                raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH) from None
             return winner
+
+    async def _insert(self, row: TaskSubmission) -> TaskSubmission:
+        self._session.add(row)
+        await self._session.flush()
         return row
 
     async def _find_row(

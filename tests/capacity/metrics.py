@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
+import asyncpg
 import httpx
 
 from scripts.probe_runtime_pg import (
@@ -379,6 +380,13 @@ class StatementStat:
     calls: int
     total_exec_ms: float
     mean_exec_ms: float
+    plans: int
+    total_plan_ms: float
+    shared_blks_hit: int
+    shared_blks_read: int
+    temp_blks_read: int
+    temp_blks_written: int
+    wal_bytes: int
 
 
 def postgres_rate(before: PostgresSnapshot, after: PostgresSnapshot) -> PostgresRate:
@@ -480,13 +488,16 @@ class PostgresMetrics:
             return await self._opening(monitor)
 
     @asynccontextmanager
-    async def measure(self) -> AsyncIterator[PgMeasurement]:
+    async def measure(
+        self, *, business_connections: Sequence[asyncpg.Connection] | None = None,
+    ) -> AsyncIterator[PgMeasurement]:
+        """SQL 对照传入两侧可核对的业务连接，或在窗口边界关池并传空序列。"""
         self._require_outside()
         measurement: PgMeasurement | None = None
         closing_edge: PgEdge | None = None
         try:
             async with pg_monitor(self._database_url, self._monitor_database) as monitor:
-                before = await self._opening(monitor)
+                before = await self._opening(monitor, business_connections)
                 self._measuring = True
                 measurement = PgMeasurement(monitor, before, time.monotonic())
                 try:
@@ -495,7 +506,7 @@ class PostgresMetrics:
                     if measurement.finished_at is None:
                         measurement.finished_at = time.monotonic()
                     activity = await self.sample(monitor)
-                    closing_edge = await monitor.edge()
+                    closing_edge = await monitor.edge(business_connections=business_connections)
             # 先释放监控连接，再为窗外对账占用一个业务连接。
             self._measuring = False
             runs = await self._fetch_runs(before.edge.target_oid)
@@ -516,10 +527,13 @@ class PostgresMetrics:
         finally:
             self._measuring = False
 
-    async def _opening(self, monitor: PgMonitor) -> PostgresSnapshot:
+    async def _opening(
+        self, monitor: PgMonitor, business_connections: Sequence[asyncpg.Connection] | None = None,
+    ) -> PostgresSnapshot:
         runs = await self._fetch_runs(monitor.target.oid)
         activity = await self.sample(monitor)
-        return PostgresSnapshot(**asdict(activity), edge=await monitor.edge(), **runs)
+        edge = await monitor.edge(business_connections=business_connections)
+        return PostgresSnapshot(**asdict(activity), edge=edge, **runs)
 
     async def sample(self, monitor: PgMonitor) -> PgActivity:
         """仅查活动与锁。按后端归属过滤也能捕获 database 为空的事务 ID 等待锁。"""
@@ -659,6 +673,10 @@ class PostgresMetrics:
             StatementStat(
                 query_id=row["queryid"], calls=int(row["calls"]),
                 total_exec_ms=float(row["total_exec_time"]), mean_exec_ms=float(row["mean_exec_time"]),
+                plans=int(row["plans"]), total_plan_ms=float(row["total_plan_time"]),
+                shared_blks_hit=int(row["shared_blks_hit"]), shared_blks_read=int(row["shared_blks_read"]),
+                temp_blks_read=int(row["temp_blks_read"]), temp_blks_written=int(row["temp_blks_written"]),
+                wal_bytes=int(row["wal_bytes"]),
             )
             for row in rows
         )

@@ -38,6 +38,7 @@ from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_artifact_store import NfsArtifactStore
 from muad_common import TickBatcher, TickEntry, process_settings
 from muad_common.db_counters import db_stage, db_stage_scope
+from muad_common.db_errors import is_unique_violation
 from muad_common.tick_batcher import Renewal, RenewalBatch, drain_renewals, probe_cancel_hints
 from muad_contracts import (
     OUTBOUND_CHANNELS,
@@ -103,6 +104,7 @@ from ..infrastructure.db_clock import database_now
 from ..infrastructure.model_config_reader import MemberRef, ModelConfigReader
 from ..infrastructure.models.async_tools import RunContinuation, ToolOperation
 from ..infrastructure.models.runtime import (
+    UNIQUE_RUN_SUBMISSION_INDEX,
     Artifact,
     CanonicalEvent,
     ChannelUpload,
@@ -179,7 +181,6 @@ from .attachments.reference import attachment_ref
 from .channel_conversations import (
     CONVERSATION_ARCHIVED,
     ConversationScope,
-    assert_entry_attribution,
     conversation_scope_of,
     create_entry_conversation,
     enforce_conversation_limit,
@@ -2975,21 +2976,18 @@ class RunService:
         *,
         channel: ChannelContext,
     ) -> Conversation:
-        """新建会话；带 Idempotency-Key 时按设计 §3.4.2 持久重放，不创建第二会话。
-
-        渠道身份（入口 + 外线线程）随会话冻结，并把该入口线程的**当前指针原地切换**到新会话
-        （design §3.3）；新建**不取消**任何既有会话的 Run。
-        """
+        """创建会话只切换入口指针，不取消旧 Run。竞争落败须回滚会话与指针。"""
         scope = ConversationScope(
-            tenant_id=tenant_id,
-            user_id=platform_user_id,
-            agent_id=agent_id,
-            entry_id=channel.entry_id,
-            external_thread_id=channel.external_thread_id,
+            tenant_id=tenant_id, user_id=platform_user_id, agent_id=agent_id,
+            entry_id=channel.entry_id, external_thread_id=channel.external_thread_id,
         )
+        if not idempotency_key:
+            conversation = await self._open_entry_conversation(scope)
+            await self._session.commit()
+            return conversation
+
         fingerprint = submission_fingerprint(
             endpoint=ENDPOINT_CREATE_CONVERSATION,
-            # `tenant_id` 与 `endpoint` 是 RULE-api-002 要求的两个判别键；入口/线程同属幂等身份
             key_payload={
                 "tenant_id": tenant_id,
                 "agent_id": str(agent_id),
@@ -2998,33 +2996,25 @@ class RunService:
                 "external_thread_id": channel.external_thread_id,
             },
         )
-        if idempotency_key:
-            replay = await self._find_conversation_replay(tenant_id, idempotency_key, fingerprint, scope)
-            if replay is not None:
-                return replay
+        replay = await self._find_conversation_replay(scope, idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         conversation = await self._open_entry_conversation(scope)
-        if not idempotency_key:
-            await self._session.commit()
-            return conversation
-        await self._submissions.record_in(
-            self._session,
-            tenant_id=tenant_id,
-            idempotency_key=idempotency_key,
-            endpoint=ENDPOINT_CREATE_CONVERSATION,
-            actor_user_id=platform_user_id,
-            run_id=None,
-            conversation_id=conversation.id,
-            request_fingerprint=fingerprint,
-        )
         try:
+            await self._submissions.record_in(
+                self._session, tenant_id=tenant_id, idempotency_key=idempotency_key,
+                endpoint=ENDPOINT_CREATE_CONVERSATION, actor_user_id=platform_user_id,
+                run_id=None, conversation_id=conversation.id, request_fingerprint=fingerprint,
+            )
             await self._session.commit()
         except IntegrityError as exc:
-            # 并发同 key 幂等记录落败：读取首次提交结果（与 create-run 同口径）
             await self._session.rollback()
-            replay = await self._find_conversation_replay(tenant_id, idempotency_key, fingerprint, scope)
-            if replay is not None:
-                return replay
-            raise AppError(ErrorCode.COMMON_CONFLICT) from exc
+            if not is_unique_violation(exc, UNIQUE_RUN_SUBMISSION_INDEX):
+                raise
+            replay = await self._find_conversation_replay(scope, idempotency_key, fingerprint)
+            if replay is None:
+                raise AppError(ErrorCode.COMMON_CONFLICT) from exc
+            return replay
         return conversation
 
     async def _open_entry_conversation(self, scope: ConversationScope) -> Conversation:
@@ -3054,31 +3044,25 @@ class RunService:
         return conversation
 
     async def _find_conversation_replay(
-        self,
-        tenant_id: str,
-        idempotency_key: str,
-        fingerprint: str,
-        scope: ConversationScope,
+        self, scope: ConversationScope, idempotency_key: str, fingerprint: str,
     ) -> Conversation | None:
-        """幂等重放：先核当前身份的入口归属，再返回既有会话（不借缓存读回别的入口结果）。"""
         replay = await self._submissions.find_replay_in(
-            self._session,
-            tenant_id=tenant_id,
-            idempotency_key=idempotency_key,
-            endpoint=ENDPOINT_CREATE_CONVERSATION,
-            fingerprint=fingerprint,
+            self._session, tenant_id=scope.tenant_id, idempotency_key=idempotency_key,
+            endpoint=ENDPOINT_CREATE_CONVERSATION, fingerprint=fingerprint,
         )
-        if replay is None or replay.conversation_id is None:
+        if replay is None:
             return None
-        conversation = await self._load_conversation(replay.conversation_id, tenant_id)
-        assert_entry_attribution(conversation, scope)
-        return conversation
-
-    async def _load_conversation(self, conversation_id: uuid.UUID, tenant_id: str) -> Conversation:
+        if replay.conversation_id is None or replay.actor_user_id != scope.user_id:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        # 创建回执固定到原入口和线程，即使同一用户在另一入口也可阅读该会话。
         conversation = await self._session.scalar(
             sa.select(Conversation).where(
-                Conversation.id == conversation_id,
-                Conversation.tenant_id == tenant_id,
+                Conversation.id == replay.conversation_id,
+                Conversation.tenant_id == scope.tenant_id,
+                Conversation.user_id == scope.user_id,
+                Conversation.agent_id == scope.agent_id,
+                Conversation.channel_account_id == scope.entry_id,
+                sa.func.coalesce(Conversation.external_thread_id, "") == scope.external_thread_id,
                 Conversation.is_deleted.is_(False),
             )
         )

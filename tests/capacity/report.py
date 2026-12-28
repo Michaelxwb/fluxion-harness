@@ -26,16 +26,19 @@ import json
 import math
 import re
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import TypeAdapter
 
 from scripts import check_agent_capacity_deployment as preflight
-from scripts.probe_runtime_pg import PgSampleError, PgWindow
+from scripts.probe_runtime_pg import PgDelta, PgSampleError, PgWindow
 from tests.capacity.driver import FailureKind, LoadReport, RunKind
+from tests.capacity.loop_comparison import Round, completed_once, verify_operations
 from tests.capacity.metrics import MetricsError, summarize_latencies
 from tests.capacity.profile import CapacityProfile, HardwareSpec, ResourceProfile
 
@@ -63,6 +66,10 @@ __all__ = [
     "SharedBudgetFacts",
     "SloEvidence",
     "SloResult",
+    "SqlInput",
+    "SqlResources",
+    "SqlResult",
+    "SqlWindow",
     "UnitDeploymentFacts",
     "Verdict",
     "WorkloadEvidence",
@@ -78,6 +85,7 @@ __all__ = [
     "parse_evidence",
     "recommend_replicas",
     "render_markdown",
+    "verify_sql_window",
     "write_evidence",
 ]
 
@@ -2063,6 +2071,195 @@ def _unit_counts(
 ) -> dict[str, int]:
     mapping = _strict_object(path, value, units)
     return {unit: _positive_int(f"{path}.{unit}", mapping[unit]) for unit in units}
+
+
+@dataclass(frozen=True, slots=True)
+class SqlInput:
+    """采集前冻结脱敏操作身份和预期。摘要须包括权限、顺序、总数或原始回执全文。"""
+
+    token: str
+    kind: Literal["create", "run", "task", "task_existing", "task_complete", "replay",
+                  "reject", "page", "cycle"]
+    http: int | None
+    digest: str
+    effects: tuple[str, ...] = ()
+    code: str | None = None
+    first: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SqlResult:
+    """一个逻辑输入对应一行，effects 按新增次数逐一列出。未核实用 None。"""
+
+    token: str
+    started_at: float
+    finished_at: float
+    http: int | None
+    digest: str | None
+    effects: tuple[str, ...] | None
+    code: str | None = None
+    tenant: str | None = None
+    ref: str | None = None
+    visible: str | None = None
+    persisted: str | None = None
+    terminals: int | None = None
+    live_leases: int | None = None
+    first_ms: float | None = None
+    retries: int = 0
+    failure: Literal["failed", "timeout"] | None = None
+    published: bool = False
+
+    @property
+    def elapsed_ms(self) -> float:
+        return (self.finished_at - self.started_at) * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class SqlResources:
+    app_cpu_ms: float | None
+    pg_cpu_ms: float | None
+    peak_bytes: int | None
+    connection_ms: float | None
+    lock_wait_ms: float | None
+    redis_cpu_ms: float | None
+    read_bytes: int | None
+    written_bytes: int | None
+    memory_disk: bool
+
+    def blockers(self) -> tuple[str, ...]:
+        missing = []
+        for name, value in asdict(self).items():
+            if name == "memory_disk":
+                continue
+            if value is None:
+                missing.append(name)
+            else:
+                _finite_number(name, value)
+        if self.memory_disk:
+            missing.append("physical_io")
+        return tuple(missing)
+
+
+@dataclass(frozen=True, slots=True)
+class SqlWindow:
+    pg: PgDelta
+    resources: SqlResources
+    inputs: tuple[SqlInput, ...]
+    issued: tuple[SqlResult, ...]
+    incorrect: tuple[str, ...]
+    blockers: tuple[str, ...]
+    seconds: float
+
+    @property
+    def correct(self) -> int:
+        return len(self.inputs) - len(self.incorrect)
+
+    @property
+    def accounting(self) -> dict[str, int]:
+        expected = {row.token: Counter(row.effects) for row in self.inputs}
+        timeouts = sum(r.failure == "timeout" for r in self.issued)
+        return {
+            "planned": len(self.inputs), "issued": len(self.issued), "correct": self.correct,
+            "failed": len(self.incorrect) - timeouts, "timeout": timeouts,
+            "retries": sum(r.retries for r in self.issued),
+            "excess_effects": sum((Counter(r.effects) - expected[r.token]).total()
+                                  for r in self.issued if r.effects is not None),
+            "unknown_effects": sum(r.effects is None for r in self.issued),
+        }
+
+    @property
+    def blocks_per_correct(self) -> float | None:
+        return self.pg.counters.logical_blocks / self.correct if self.correct else None
+
+    @property
+    def blocks_per_second(self) -> float:
+        return self.pg.counters.logical_blocks / self.seconds
+
+    def checked_round(self) -> Round:
+        if self.blockers:
+            raise EvidenceError(f"SQL 计量窗无法参与对照 {self.blockers}")
+        return Round(len(self.inputs), self.seconds, self.pg.counters.logical_blocks,
+                     tuple(r.elapsed_ms for r in self.issued),
+                     tuple(r.first_ms for r in self.issued if r.first_ms is not None))
+
+
+def _sql_expected(item: SqlInput) -> None:
+    _text("预期摘要", item.digest)
+    effects = Counter(item.effects)
+    if item.kind == "reject":
+        if not item.code or item.http is None or not 400 <= item.http < 600:
+            raise EvidenceError("预期拒绝缺少 HTTP 状态或业务码")
+    elif item.kind == "cycle":
+        if item.http is not None:
+            raise EvidenceError("后台周期没有 HTTP 状态")
+    elif item.http is None or not 200 <= item.http < 300:
+        raise EvidenceError("预期成功的 HTTP 状态无效")
+    if item.kind in ("page", "cycle", "reject", "replay"):
+        if effects:
+            raise EvidenceError("重放、拒绝或读取不能产生新增副作用")
+        return
+    required = {
+        "create": ("receipt",),
+        "run": ("execution",),
+        "task": ("receipt", "execution", "queued"),
+        "task_existing": ("receipt",),
+        "task_complete": ("receipt", "execution", "queued", "claim", "complete"),
+    }
+    if item.kind not in required or any(effects[k] != 1 for k in required[item.kind]):
+        raise EvidenceError("计划缺少唯一的受理或执行事实")
+    if item.kind == "task_existing" and (effects["execution"] or effects["queued"]):
+        raise EvidenceError("复用已有执行不能重复创建或排队")
+
+
+def _sql_matches(item: SqlInput, result: SqlResult, occurrences: int) -> bool:
+    if result.failure or (result.http, result.code, result.digest) != (item.http, item.code, item.digest):
+        return False
+    if result.effects is None or Counter(result.effects) != Counter(item.effects):
+        return False
+    if item.first != (result.first_ms is not None):
+        return False
+    if item.kind == "cycle":
+        return result.published
+    if item.kind in ("run", "task", "task_existing", "task_complete"):
+        if not result.tenant or not result.ref or occurrences != 1:
+            return False
+        if item.kind in ("task", "task_existing"):
+            return result.visible == "QUEUED"
+        if item.kind == "task_complete" and result.live_leases != 0:
+            return False
+        return result.terminals is not None and completed_once(
+            result.ref, occurrences, result.visible, result.persisted, result.terminals,
+        )
+    return True
+
+
+def verify_sql_window(
+    pg: PgWindow, plan: Sequence[SqlInput], issued: Sequence[SqlResult], resources: SqlResources,
+    *, expected_calls: int, explained_block_gap: int,
+) -> SqlWindow:
+    """核实整窗。保留失败输入的时延和成本，混合负载只计算一份组合成本。"""
+    delta = pg.calibrated_delta(expected_calls=expected_calls, explained_block_gap=explained_block_gap)
+    verify_operations([p.token for p in plan], [r.token for r in issued])
+    expected = {p.token: p for p in plan}
+    counts = Counter((r.tenant, r.ref) for r in issued if expected[r.token].kind != "replay")
+    incorrect = []
+    for row in issued:
+        item = expected[row.token]
+        _sql_expected(item)
+        _non_negative_int("重试次数", row.retries)
+        if not pg.started_at <= row.started_at <= row.finished_at <= pg.finished_at:
+            raise EvidenceError("发起时间或最后完成时间超出业务窗")
+        if row.first_ms is not None and not 0 <= row.first_ms <= row.elapsed_ms:
+            raise EvidenceError("首段时间越过完成边界")
+        if not _sql_matches(item, row, counts[row.tenant, row.ref]):
+            incorrect.append(row.token)
+    blockers = list(resources.blockers())
+    if incorrect:
+        blockers.append("incorrect")
+    if len({(p.kind, p.first) for p in plan}) != 1:
+        blockers.append("mixed")
+    return SqlWindow(delta, resources, tuple(plan), tuple(issued), tuple(incorrect),
+                     tuple(blockers), pg.finished_at - pg.started_at)
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI 入口

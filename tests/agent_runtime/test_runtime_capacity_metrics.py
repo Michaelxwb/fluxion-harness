@@ -12,14 +12,18 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import sqlalchemy as sa
 from muad_agent_runtime import metrics as runtime_metrics
+from muad_agent_runtime.application import capacity_metrics
 from muad_agent_runtime.application.capacity_metrics import (
+    CapacityGauges,
     publish_capacity_gauges,
     read_capacity_gauges,
 )
 from muad_agent_runtime.application.run_service import (
     AdmissionQueueFull,
     BoundedAdmissionGate,
+    process_admission_gate,
 )
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure import db_timing
@@ -31,6 +35,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_api import metrics, render_metrics
 from sqlalchemy import text
+
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -242,3 +248,140 @@ async def test_s13_memory_enqueue_is_bounded_by_queue_cap(
     assert await _insert(session, run, 1) is False
     # 只做了队列计数查询；没有继续读 snapshot/插入 job。
     assert session.scalar.await_count == 1
+
+
+async def _seed_capacity_history(now: datetime) -> None:
+    async with runtime_db.get_session_factory()() as session:
+        conversation_id = await session.scalar(
+            sa.select(Conversation.id).where(Conversation.tenant_id == TENANT).limit(1)
+        )
+        assert conversation_id is not None
+        await session.execute(
+            sa.insert(RunRecord),
+            [
+                dict(
+                    tenant_id=TENANT, conversation_id=conversation_id, user_id=USER, agent_id=AGENT,
+                    status=status, input_text="history", trace_id=uuid.uuid4().hex,
+                    queue_stage="WAITING_MODEL", queued_at=now - timedelta(days=1),
+                )
+                for status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
+                for _ in range(512)
+            ],
+        )
+        await session.execute(
+            sa.update(MemoryConsolidationJob)
+            .where(MemoryConsolidationJob.tenant_id == TENANT)
+            .values(next_attempt_at=now + timedelta(days=1), lease_until=now + timedelta(hours=1))
+        )
+        await session.execute(
+            sa.insert(MemoryConsolidationJob),
+            [
+                dict(
+                    tenant_id=TENANT, conversation_id=conversation_id, user_id=USER, run_id=uuid.uuid4(),
+                    snapshot_id=uuid.uuid4(), through_seq=seq, status=status, enqueued_scope_revision=0,
+                )
+                for status in ("PENDING", "DONE", "SKIPPED", "FAILED")
+                for seq in range(1, 129)
+            ],
+        )
+        await session.commit()
+
+
+async def _seed_capacity_queues(now: datetime) -> None:
+    runtime = _run(status=RunStatus.CREATED, queue_stage="WAITING_RUNTIME", queued_at=now - timedelta(days=1))
+    model = _run(status=RunStatus.RUNNING, queue_stage="WAITING_MODEL", queued_at=None)
+    model.create_time = now - timedelta(hours=1)
+    deleted = _run(status=RunStatus.RUNNING, queue_stage="WAITING_MODEL", queued_at=now - timedelta(days=2))
+    deleted.is_deleted = True
+    runs = [
+        runtime, model, deleted,
+        _run(status=RunStatus.WAITING_TOOL, queue_stage=None, queued_at=None),
+        _run(status=RunStatus.WAITING_INPUT, queue_stage=None, queued_at=None),
+    ]
+    async with runtime_db.get_session_factory()() as session:
+        session.add_all(
+            Conversation(id=run.conversation_id, tenant_id=TENANT, user_id=USER, agent_id=AGENT)
+            for run in runs
+        )
+        await session.flush()
+        session.add_all(runs)
+        await session.commit()
+
+
+async def test_capacity_filters_before_aggregation_in_one_query(capacity_db: dict[str, str]) -> None:
+    factory = runtime_db.get_session_factory()
+    async with factory() as session:
+        now = await session.scalar(sa.select(sa.func.statement_timestamp()))
+    assert isinstance(now, datetime)
+    await _seed_capacity_rows()
+    await _seed_capacity_history(now)
+    await _seed_capacity_queues(now)
+    empty = await read_capacity_gauges(factory, tenant_id=f"{TENANT}-empty")
+    assert empty.queue_depth == empty.oldest_queue_age_sec == {"WAITING_RUNTIME": 0, "WAITING_MODEL": 0}
+    assert empty.execution_inflight == empty.open_runs == 0
+    assert empty.memory_jobs == {"PENDING": 0, "RUNNING": 0, "RETRY": 0}
+    with capture_sql(runtime_db.get_engine()) as statements:
+        async with process_admission_gate():
+            gauges = await read_capacity_gauges(factory, tenant_id=TENANT)
+    [statement] = statements
+    sql = " ".join(statement.lower().split())
+    assert sql.startswith("select ") and "statement_timestamp()" in sql
+    run_where = sql.partition("from runtime.run_record where ")[2]
+    assert sql.count("run_record.status in (") == run_where.count("run_record.status in (") == 1
+    memory_where = sql.partition("from runtime.memory_consolidation_job where ")[2].partition("group by")[0]
+    assert "run_record.is_deleted = false" in run_where
+    assert "memory_consolidation_job.is_deleted = false" in memory_where
+    assert "memory_consolidation_job.status in (" in memory_where
+    assert " or " in memory_where and "memory_consolidation_job.status =" in memory_where
+    assert gauges.queue_depth == {"WAITING_RUNTIME": 3, "WAITING_MODEL": 1}
+    assert gauges.open_runs == 7 and gauges.execution_inflight == 1
+    assert gauges.memory_jobs == {"PENDING": 130, "RUNNING": 1, "RETRY": 1}
+    assert gauges.admission_inflight == 1 and gauges.admission_waiting == 0
+    # 两队列分别用 queued_at、create_time 反推同一条 SELECT 的数据库时间。
+    async with factory() as session:
+        end = await session.scalar(sa.select(sa.func.statement_timestamp()))
+    ages = gauges.oldest_queue_age_sec
+    sampled = now - timedelta(days=1) + timedelta(seconds=ages["WAITING_RUNTIME"])
+    assert now <= sampled <= end
+    assert sampled == now - timedelta(hours=1) + timedelta(seconds=ages["WAITING_MODEL"])
+
+
+async def test_capacity_loop_recovers_after_read_then_publish_failure(
+    capacity_db: dict[str, str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _seed_capacity_rows()
+    engine = runtime_db.get_engine().sync_engine
+    reads = 0
+    attempts: list[tuple[int, int, int]] = []
+    recovered = asyncio.Event()
+
+    def fail_first_read(*args: object) -> None:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise TimeoutError("capacity read")
+
+    def publish(gauges: CapacityGauges) -> None:
+        attempts.append((reads, engine.pool.checkedout(), gauges.open_runs))
+        if len(attempts) == 1:
+            raise RuntimeError("capacity publish")
+        recovered.set()
+
+    monkeypatch.setattr(capacity_metrics, "publish_capacity_gauges", publish)
+    sa.event.listen(engine, "before_cursor_execute", fail_first_read)
+    task = asyncio.create_task(
+        capacity_metrics.capacity_metrics_loop(
+            runtime_db.get_session_factory(), tenant_id=TENANT, interval_sec=0.01
+        )
+    )
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=5)
+    finally:
+        task.cancel()
+        sa.event.remove(engine, "before_cursor_execute", fail_first_read)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert attempts == [(2, 0, 3), (3, 0, 3)]
+    assert engine.pool.checkedout() == 0
+    warnings = [r for r in caplog.records if r.getMessage() == "capacity_metrics_sample_failed"]
+    assert [r.levelname for r in warnings] == ["WARNING", "WARNING"]

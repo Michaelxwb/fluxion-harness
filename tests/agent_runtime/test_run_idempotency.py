@@ -12,10 +12,15 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.run_submission import (
+    ENDPOINT_CANCEL_ACTIVE,
+    ENDPOINT_CREATE_CONVERSATION,
+    ENDPOINT_CREATE_RUN,
+    SUBMISSION_REJECTED,
     RunSubmissionService,
+    stop_submission_id,
     submission_fingerprint,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     RunRecord,
@@ -23,6 +28,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+
+from tests.sql_capture import capture_sql
 
 TENANT = f"idem-{uuid.uuid4()}"
 USER = uuid.uuid4()
@@ -228,3 +235,62 @@ def test_fingerprint_rejects_non_finite_numbers() -> None:
         submission_fingerprint(endpoint="create-run", key_payload={"threshold": float("nan")})
 
     assert excinfo.value.code == str(ErrorCode.COMMON_VALIDATION_ERROR)
+
+
+@pytest.mark.integration
+async def test_replay_uses_live_receipt_for_exact_tenant_key_and_endpoint() -> None:
+    service = RunSubmissionService(get_session_factory)
+    run_id, conversation_id = await _seed_run()
+    identity = dict(tenant_id=TENANT, idempotency_key=uuid.uuid4().hex, endpoint=ENDPOINT_CREATE_RUN)
+    fingerprint = submission_fingerprint(endpoint=ENDPOINT_CREATE_RUN, key_payload={"tenant_id": TENANT})
+    async with get_session_factory()() as session:
+        async def record() -> RunSubmission:
+            return await service.record_in(
+                session, **identity, actor_user_id=USER, run_id=run_id,
+                conversation_id=conversation_id, request_fingerprint=fingerprint,
+            )
+
+        old = await record()
+        old.is_deleted = True
+        await session.flush()
+        with capture_sql(get_engine(), "FROM runtime.run_submission") as reads:
+            assert await service.find_replay_in(session, **identity, fingerprint=fingerprint) is None
+            live = await record()
+            assert live.id != old.id
+            assert await service.find_replay_in(session, **identity, fingerprint=fingerprint) is live
+            for other in (
+                {"tenant_id": f"{TENANT}-other"},
+                {"endpoint": ENDPOINT_CREATE_CONVERSATION},
+                {"idempotency_key": uuid.uuid4().hex},
+            ):
+                replay = await service.find_replay_in(session, **(identity | other), fingerprint=fingerprint)
+                assert replay is None
+        assert len(reads) == 5
+        assert all("run_submission.is_deleted = false" in sql.lower() for sql in reads)
+        await session.commit()
+
+
+@pytest.mark.integration
+async def test_stop_replay_uses_original_id_even_for_deleted_decision() -> None:
+    service = RunSubmissionService(get_session_factory)
+    key = uuid.uuid4().hex
+    fingerprint = submission_fingerprint(
+        endpoint=ENDPOINT_CANCEL_ACTIVE, message_id=key, key_payload={"tenant_id": TENANT},
+    )
+    decision = RunSubmission(
+        id=stop_submission_id(key), tenant_id=TENANT, actor_user_id=USER, idempotency_key=key,
+        endpoint=ENDPOINT_CANCEL_ACTIVE, request_fingerprint=fingerprint, is_deleted=True,
+        status=SUBMISSION_REJECTED, response_status=404, terminal_result_json={"code": "NO_ACTIVE_RUN"},
+    )
+    async with get_session_factory()() as session:
+        session.add(decision)
+        await session.flush()
+        with capture_sql(get_engine()) as reads:
+            replay = await service.find_replay_in(
+                session, tenant_id=TENANT, idempotency_key=key,
+                endpoint=ENDPOINT_CANCEL_ACTIVE, fingerprint=fingerprint,
+            )
+        assert replay is decision and replay.is_deleted
+        [sql] = reads
+        where = sql.lower().partition("where ")[2]
+        assert "run_submission.id =" in where and "run_submission.is_deleted" not in where

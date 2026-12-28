@@ -711,13 +711,16 @@ class RunInterrupt(StandardColumnsMixin, Base):
     proposal_json: Mapped[dict[str, JsonValue] | None] = mapped_column(JSONB)
 
 
+UNIQUE_RUN_SUBMISSION_INDEX = "uq_run_submission_tenant_key_endpoint"
+
+
 class RunSubmission(StandardColumnsMixin, Base):
     """Run 创建/续跑的持久化幂等记录（B-01/RULE-api-002）。"""
 
     __tablename__ = "run_submission"
     __table_args__ = (
         sa.Index(
-            "uq_run_submission_tenant_key_endpoint",
+            UNIQUE_RUN_SUBMISSION_INDEX,
             "tenant_id",
             "idempotency_key",
             "endpoint",

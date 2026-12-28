@@ -7,17 +7,20 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_agent_core.adjudication.settings import AdjudicationSettings
-from muad_agent_runtime.application.run_service import snapshot_policy
+from muad_agent_runtime.application.channel_conversations import ConversationScope
+from muad_agent_runtime.application.run_service import RunService, snapshot_policy
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation, ToolOperation
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
+    ChannelConversation,
     ChannelNotification,
     Conversation,
     RunAdmissionCounter,
@@ -31,6 +34,7 @@ from muad_agent_runtime.infrastructure.runtime_snapshot_store import (
     snapshot_content_hash,
     snapshot_content_values,
 )
+from muad_agent_runtime.main import app
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import CompletionMode, OperationStatus, ResolveDefinitionResponse
@@ -47,6 +51,7 @@ from sqlalchemy import event, select
 
 from agent_runtime import test_capacity_webchat_upload_runtime_api as uploads
 from agent_runtime.conftest import FakeResolveClient, TenantContext, parse_sse
+from agent_runtime.http_server import serve_bound
 from tests.internal_service import service_headers
 from tests.stop_command import stop_command, stop_request
 
@@ -1193,6 +1198,163 @@ async def test_create_conversation_replays_by_idempotency_key(
     without_key = await client.post("/v1/conversations", json=body, headers=_headers(tenant))
     assert without_key.status_code == 200
     assert without_key.json()["data"]["conversation_id"] != first.json()["data"]["conversation_id"]
+
+
+def _webchat_creation(tenant: TenantContext, entry_id: uuid.UUID) -> dict[str, object]:
+    return {
+        "agent_id": str(tenant.agent_id),
+        "platform_user_id": str(tenant.platform_user_id),
+        "channel": {
+            "type": "WEBCHAT", "entry_id": str(entry_id),
+            "bot_id": "web", "external_conversation_id": "thread-1",
+        },
+    }
+
+
+async def _check_creation(tenant: TenantContext, winner: uuid.UUID) -> None:
+    async with get_session_factory()() as db:
+        for model, column in (
+            (Conversation, Conversation.id),
+            (ChannelConversation, ChannelConversation.conversation_id),
+            (RunSubmission, RunSubmission.conversation_id),
+        ):
+            rows = await db.scalars(select(column).where(
+                model.tenant_id == tenant.tenant_id, model.is_deleted.is_(False),
+            ))
+            assert rows.all() == [winner]
+
+
+@pytest.mark.parametrize("case", ["flush", "commit", "mismatch", "rollback"])
+async def test_create_conversation_two_misses(
+    client: AsyncClient, tenant: TenantContext, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """Two real HTTP requests miss the receipt before either can create the conversation."""
+    pids: list[int] = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = RunService._open_entry_conversation
+
+    async def after_miss(service: RunService, scope: ConversationScope) -> Conversation:
+        raw = await (await service._session.connection()).get_raw_connection()
+        pids.append(raw.driver_connection.get_server_pid())
+        if len(pids) == 1:
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=10)
+        result = await original(service, scope)
+        if not release.is_set() and case == "rollback":
+            await service._session.rollback()
+            raise AppError(ErrorCode.COMMON_CONFLICT)
+        if release.is_set() and case == "commit":
+            # Leave this session's receipt pending until commit's implicit ORM flush.
+            monkeypatch.setattr(service._session, "flush", AsyncMock())
+        return result
+
+    monkeypatch.setattr(RunService, "_open_entry_conversation", after_miss)
+    body = _webchat_creation(tenant, ENTRY_ID)
+    other = _webchat_creation(tenant, uuid.uuid4()) if case == "mismatch" else body
+    headers = {**_headers(tenant), "Idempotency-Key": str(uuid.uuid4())}
+    async with (
+        serve_bound(app) as url,
+        AsyncClient(base_url=url, headers=client.headers, trust_env=False) as http,
+    ):
+        slow = asyncio.create_task(http.post("/v1/conversations", headers=headers, json=other))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            first = await http.post("/v1/conversations", headers=headers, json=body)
+        finally:
+            release.set()
+            late = await slow
+        replay = await http.post("/v1/conversations", headers=headers, json=body)
+    assert len(set(pids)) == 2
+    assert first.status_code == (409 if case == "rollback" else 200)
+    assert late.status_code == (409 if case == "mismatch" else 200)
+    if case == "mismatch":
+        assert late.json()["code"] == "IDEMPOTENCY_MISMATCH"
+    winner = replay.json()["data"]["conversation_id"]
+    assert all(r.json()["data"]["conversation_id"] == winner for r in (first, late) if r.is_success)
+    await _check_creation(tenant, uuid.UUID(winner))
+
+
+@pytest.mark.parametrize("other_constraint", [False, True])
+async def test_conversation_integrity_error_without_winner(
+    client: AsyncClient, tenant: TenantContext, other_constraint: bool,
+) -> None:
+    """Inject a duplicate in one transaction, so rollback leaves no winner to replay."""
+    def duplicate(mapper: sa.orm.Mapper[RunSubmission], conn: sa.Connection, row: RunSubmission) -> None:
+        conn.execute(sa.insert(RunSubmission).values(
+            id=row.id if other_constraint else uuid.uuid4(),
+            tenant_id=row.tenant_id, actor_user_id=row.actor_user_id,
+            idempotency_key=str(uuid.uuid4()) if other_constraint else row.idempotency_key,
+            endpoint=row.endpoint, request_fingerprint=row.request_fingerprint,
+        ))
+
+    headers = {**_headers(tenant), "Idempotency-Key": str(uuid.uuid4())}
+    body = _webchat_creation(tenant, ENTRY_ID)
+    event.listen(RunSubmission, "after_insert", duplicate)
+    try:
+        if other_constraint:
+            with pytest.raises(sa.exc.IntegrityError):
+                await client.post("/v1/conversations", headers=headers, json=body)
+        else:
+            failed = await client.post("/v1/conversations", headers=headers, json=body)
+            assert failed.status_code == 409
+            assert failed.json()["code"] == "COMMON_CONFLICT"
+    finally:
+        event.remove(RunSubmission, "after_insert", duplicate)
+    retry = await client.post("/v1/conversations", headers=headers, json=body)
+    assert retry.status_code == 200
+    await _check_creation(tenant, uuid.UUID(retry.json()["data"]["conversation_id"]))
+
+
+async def test_conversation_commit_reply_lost(
+    client: AsyncClient, tenant: TenantContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = RunService._open_entry_conversation
+    created: list[uuid.UUID] = []
+
+    async def lose_reply(service: RunService, scope: ConversationScope) -> Conversation:
+        result = await original(service, scope)
+        commit = service._session.commit
+
+        async def disconnect() -> None:
+            await commit()
+            raise ConnectionResetError("commit acknowledgement lost")
+
+        created.append(result.id)
+        monkeypatch.setattr(service._session, "commit", disconnect)
+        return result
+
+    headers = {**_headers(tenant), "Idempotency-Key": str(uuid.uuid4())}
+    body = _webchat_creation(tenant, ENTRY_ID)
+    monkeypatch.setattr(RunService, "_open_entry_conversation", lose_reply)
+    with pytest.raises(ConnectionResetError):
+        await client.post("/v1/conversations", headers=headers, json=body)
+    retry = await client.post("/v1/conversations", headers=headers, json=body)
+    assert retry.status_code == 200
+    assert created == [uuid.UUID(retry.json()["data"]["conversation_id"])]
+    await _check_creation(tenant, created[0])
+
+
+@pytest.mark.parametrize("field", [
+    "agent_id", "user_id", "external_thread_id", "channel_account_id", "actor_user_id",
+])
+async def test_conversation_replay_rechecks_linked_row(
+    client: AsyncClient, tenant: TenantContext, field: str,
+) -> None:
+    headers = {**_headers(tenant), "Idempotency-Key": str(uuid.uuid4())}
+    body = _webchat_creation(tenant, ENTRY_ID)
+    first = await client.post("/v1/conversations", headers=headers, json=body)
+    winner = uuid.UUID(first.json()["data"]["conversation_id"])
+    value = "other" if field == "external_thread_id" else uuid.uuid4()
+    async with get_session_factory()() as db:
+        model = RunSubmission if field == "actor_user_id" else Conversation
+        identity = RunSubmission.conversation_id if field == "actor_user_id" else Conversation.id
+        await db.execute(sa.update(model).where(
+            model.tenant_id == tenant.tenant_id, identity == winner,
+        ).values({field: value}))
+        await db.commit()
+    replay = await client.post("/v1/conversations", headers=headers, json=body)
+    assert replay.status_code == 404
+    assert replay.json()["code"] == "COMMON_NOT_FOUND"
 
 
 async def test_resolve_error_propagates_as_envelope(

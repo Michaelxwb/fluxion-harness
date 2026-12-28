@@ -3,7 +3,7 @@
 只读真实持久事实与进程内准入闸门，不做估算：
 
 - `runtime_queue_depth{stage}`：本租户仍在初始排队（WAITING_RUNTIME/WAITING_MODEL）的 Run 数；
-- `runtime_oldest_queue_age_seconds{stage}`：最老排队 Run 的等待秒数（PG `now()` 计算）；
+- `runtime_oldest_queue_age_seconds{stage}`：最老排队 Run 的等待秒数（PG `statement_timestamp()` 计算）；
 - `runtime_execution_inflight`：已离开队列、正在执行的 Run 数；
 - `runtime_open_runs`：非终态 Run 总数；
 - `runtime_memory_job_queue{state}`：memory consolidation 的 PENDING/RUNNING/RETRY；
@@ -42,7 +42,9 @@ logger = get_logger(__name__)
 
 QUEUE_STAGES: Final = ("WAITING_RUNTIME", "WAITING_MODEL")
 ACTIVE_RUN_STATUSES: Final = ("CREATED", "RUNNING", "WAITING_TOOL", "WAITING_INPUT")
-MEMORY_JOB_STATES: Final = ("PENDING", "RUNNING", "RETRY")
+_PENDING_JOB_STATES: Final = ("PENDING", "RETRY")
+_RUNNING_JOB_STATE: Final = "RUNNING"
+MEMORY_JOB_STATES: Final = (_PENDING_JOB_STATES[0], _RUNNING_JOB_STATE, _PENDING_JOB_STATES[1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,16 +58,44 @@ class CapacityGauges:
     admission_waiting: int
 
 
+def _memory_job_counts(tenant_id: str) -> sa.ColumnElement[dict[str, int]]:
+    memory_sub = (
+        select(
+            MemoryConsolidationJob.status.label("state"),
+            func.count().label("job_count"),
+        )
+        .where(
+            MemoryConsolidationJob.tenant_id == tenant_id,
+            MemoryConsolidationJob.is_deleted == sa.false(),
+            sa.or_(
+                MemoryConsolidationJob.status.in_(_PENDING_JOB_STATES),
+                MemoryConsolidationJob.status == _RUNNING_JOB_STATE,
+            ),
+        )
+        .group_by(MemoryConsolidationJob.status)
+        .subquery()
+    )
+    return (
+        select(
+            func.coalesce(
+                func.jsonb_object_agg(memory_sub.c.state, memory_sub.c.job_count),
+                sa.text("'{}'::jsonb"),
+            )
+        )
+        .select_from(memory_sub)
+        .scalar_subquery()
+    )
+
+
 async def _read_gauges_row(factory: SessionFactory, tenant_id: str) -> sa.Row[Any]:
     age_expr = func.extract(
         "epoch",
         func.statement_timestamp()
         - func.coalesce(RunRecord.queued_at, RunRecord.create_time),
     )
-    active = RunRecord.status.in_(ACTIVE_RUN_STATUSES)
-    columns: list[Any] = []
+    columns: list[sa.ColumnElement[object]] = []
     for stage in QUEUE_STAGES:
-        stage_condition = sa.and_(active, RunRecord.queue_stage == stage)
+        stage_condition = RunRecord.queue_stage == stage
         columns.append(func.count().filter(stage_condition).label(f"count_{stage}"))
         columns.append(func.max(age_expr).filter(stage_condition).label(f"age_{stage}"))
     columns.append(
@@ -78,36 +108,15 @@ async def _read_gauges_row(factory: SessionFactory, tenant_id: str) -> sa.Row[An
         )
         .label("inflight")
     )
-    columns.append(func.count().filter(active).label("open_runs"))
-    memory_sub = (
-        select(
-            MemoryConsolidationJob.status.label("state"),
-            func.count().label("job_count"),
-        )
-        .where(
-            MemoryConsolidationJob.tenant_id == tenant_id,
-            MemoryConsolidationJob.is_deleted.is_(False),
-        )
-        .group_by(MemoryConsolidationJob.status)
-        .subquery()
-    )
-    memory_json = (
-        select(
-            func.coalesce(
-                func.jsonb_object_agg(memory_sub.c.state, memory_sub.c.job_count),
-                sa.text("'{}'::jsonb"),
-            )
-        )
-        .select_from(memory_sub)
-        .scalar_subquery()
-    )
-    columns.append(memory_json.label("memory_jobs"))
+    columns.append(func.count().label("open_runs"))
+    columns.append(_memory_job_counts(tenant_id).label("memory_jobs"))
     statement = (
         select(*columns)
         .select_from(RunRecord)
         .where(
             RunRecord.tenant_id == tenant_id,
-            RunRecord.is_deleted.is_(False),
+            RunRecord.is_deleted == sa.false(),
+            RunRecord.status.in_(ACTIVE_RUN_STATUSES),
         )
     )
     async with factory() as session:

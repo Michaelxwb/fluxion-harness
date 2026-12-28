@@ -17,13 +17,22 @@ import asyncpg
 import pytest
 from muad_common import SharedSettings
 
-from scripts.probe_runtime_pg import PgMonitor, PgSampleError, pg_monitor, top_statements
+from scripts.probe_runtime_pg import PgMonitor, PgSampleError, PgWindow, pg_monitor, top_statements
+from tests.capacity.loop_comparison import Round, compare_sql_pairs, sql_noise
 from tests.capacity.metrics import (
     MetricsError,
     PostgresMetrics,
     PrometheusSample,
     UnitMetricsSnapshot,
     aggregate_metric_deltas,
+)
+from tests.capacity.report import (
+    EvidenceError,
+    SqlInput,
+    SqlResources,
+    SqlResult,
+    SqlWindow,
+    verify_sql_window,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -220,6 +229,146 @@ def test_load_config_rejects_invalid_payloads(
         payload.pop("tenant_id")
     with pytest.raises(loadgen.LoadgenError, match=message):
         loadgen.load_config(_write(tmp_path, payload))
+
+
+_RESOURCES = SqlResources(1, 2, 4_000, 3, 0, 1, 0, 0, False)
+
+
+def _sql_window(
+    plan: list[SqlInput], issued: list[SqlResult], resources: SqlResources = _RESOURCES,
+) -> SqlWindow:
+    from tests.capacity.test_capacity_webchat_baseline import _closing_edge, _edge
+
+    before = _edge()
+    pg = PgWindow(before, 10, 10.5, _closing_edge(before))
+    return verify_sql_window(pg, plan, issued, resources, expected_calls=1, explained_block_gap=0)
+
+
+@pytest.mark.unit
+def test_sql_window_checks_each_issue_and_keeps_failed_costs() -> None:
+    page = SqlInput("p", "page", 200, "ordered-empty-page")
+    result = SqlResult("p", 10, 10.2, 200, page.digest, ())
+    plan = [page, replace(page, token="q", digest="ordered-full-page")]
+    other = replace(result, token="q", digest=plan[1].digest, retries=1)
+    complete = _sql_window(plan, [other, result])
+    assert complete.blocks_per_correct == 25.5 and complete.blocks_per_second == 102
+    assert complete.checked_round().succeeded == 2 and complete.issued[0].retries == 1
+    assert complete.accounting["retries"] == 1
+    for missing in ([result], [result, result]):
+        with pytest.raises(ValueError, match="重复"):
+            _sql_window(plan, missing)
+    with pytest.raises(EvidenceError, match="超出"):
+        _sql_window(plan, [result, replace(other, finished_at=10.51)])
+    for bad in (replace(other, digest=page.digest), replace(other, failure="timeout"),
+                replace(other, failure="failed"), replace(other, effects=None)):
+        partial = _sql_window(plan, [result, bad])
+        assert partial.incorrect == ("q",) and partial.blocks_per_correct == 51
+        assert partial.accounting["timeout"] == int(bad.failure == "timeout")
+        assert partial.accounting["unknown_effects"] == int(bad.effects is None)
+        assert _sql_window(plan[1:], [bad]).blocks_per_correct is None
+        with pytest.raises(EvidenceError, match="incorrect"):
+            partial.checked_round()
+    mixed = _sql_window([page, replace(plan[1], kind="replay")], [result, other])
+    assert mixed.blocks_per_correct == 25.5 and mixed.blockers == ("mixed",)
+    for invalid in (replace(_RESOURCES, app_cpu_ms=None), replace(_RESOURCES, memory_disk=True)):
+        with pytest.raises(EvidenceError):
+            _sql_window([page], [result], invalid).checked_round()
+
+
+@pytest.mark.unit
+def test_sql_window_checks_first_receipt_terminal_and_side_effects() -> None:
+    run = SqlInput("r", "run", 200, "output", ("execution",), first=True)
+    row = SqlResult("r", 10, 10.25, 200, run.digest, run.effects, tenant="a", ref="id",
+                    visible="COMPLETED", persisted="COMPLETED", terminals=1, first_ms=25)
+    assert _sql_window([run], [row]).checked_round().first_ms == (25,)
+    for bad in (replace(row, terminals=2), replace(row, persisted=None),
+                replace(row, visible="FAILED"), replace(row, first_ms=None)):
+        assert not _sql_window([run], [bad]).correct
+    duplicate = _sql_window([run, replace(run, token="s")], [row, replace(row, token="s")])
+    assert not duplicate.correct
+    task = SqlInput("t", "task", 200, "queued", ("receipt", "execution", "queued", "wake"))
+    queued = SqlResult("t", 10, 10.1, 200, task.digest, task.effects, tenant="a", ref="id",
+                       visible="QUEUED")
+    assert _sql_window([task], [queued]).correct == 1
+    extra = _sql_window([task], [replace(queued, effects=task.effects + ("wake",))])
+    assert not extra.correct and extra.accounting["excess_effects"] == 1
+    finish = replace(task, kind="task_complete", effects=(*task.effects, "claim", "complete"))
+    done = replace(queued, effects=finish.effects, visible="COMPLETED", persisted="COMPLETED",
+                   terminals=1, live_leases=0)
+    assert not _sql_window([finish], [queued]).correct
+    assert not _sql_window([finish], [replace(done, live_leases=1)]).correct
+    assert _sql_window([finish], [done]).correct == 1
+    for item in (replace(task, kind="replay", effects=()),
+                 SqlInput("t", "reject", 409, "conflict", code="IDEMPOTENCY_MISMATCH")):
+        ok = replace(queued, effects=(), digest=item.digest, code=item.code, http=item.http)
+        assert _sql_window([item], [ok]).correct == 1
+        for wrong in (replace(ok, digest="new"), replace(ok, effects=("wake",)), replace(ok, code="x")):
+            assert not _sql_window([item], [wrong]).correct
+    cycle = SqlInput("t", "cycle", None, "all-gauges")
+    gauges = replace(queued, effects=(), http=None, digest=cycle.digest)
+    assert not _sql_window([cycle], [gauges]).correct
+    assert _sql_window([cycle], [replace(gauges, published=True)]).correct == 1
+
+
+@pytest.mark.unit
+def test_sql_pairs_recompute_pooled_tails_and_stratify_whole_rounds() -> None:
+    # AB 每对节省 50%，BA 每对节省 25%。分层后每次重采样均为 37.5%。
+    base = Round(100, 2, 1200, (10,) * 100, (4,) * 100)
+    slow = replace(base, samples=(20,) * 100)
+    candidate = Round(100, 1, 600, (8,) * 100, (2,) * 100)
+    pairs = [(slow if i == 0 else base, replace(candidate, logical_blocks=600 if i < 3 else 900), i < 3)
+             for i in range(6)]
+    noise = sql_noise([(left, left, order) for left, _, order in pairs])
+    result = compare_sql_pairs(pairs, noise, must_reduce=True)
+    assert result.draws == 10_000 and result.seed == 20261228
+    blocks = result.metrics["blocks"]
+    assert blocks.accepted and blocks.lower == blocks.improvement == .375
+    assert (blocks.ab, blocks.ba) == (.5, .25)
+    assert result.metrics["rate"].lower == 1
+    assert result.metrics["first_p95"].lower == .5
+    tail = result.metrics["p95"]
+    assert tail.accepted and tail.baseline == 20 and tail.improvement == .6 and tail.lower == .2
+    assert not result.metrics["p99"].sufficient and not result.metrics["p99"].accepted
+    with pytest.raises(ValueError, match="六对"):
+        sql_noise(pairs[:-1])
+    with pytest.raises(ValueError, match="每序"):
+        compare_sql_pairs([*pairs[:5], pairs[0]], noise, must_reduce=True)
+    with pytest.raises(ValueError, match="首段"):
+        sql_noise([(base, replace(candidate, first_ms=()), True)] * 6)
+
+
+@pytest.mark.unit
+def test_sql_pairs_refuse_order_bias_zero_baseline_and_noise_traps() -> None:
+    base = Round(500, 2, 1_000, (0,) * 500)
+    aa = [(base, replace(base, logical_blocks=1_025 if i == 0 else 990), i < 3) for i in range(6)]
+    noise = sql_noise(aa)
+    assert noise["blocks"].p95 == pytest.approx(.025)
+    assert not noise["p95"].relative
+    ab = [(base, replace(base, logical_blocks=500 if i < 3 else 1_100, samples=(2,) * 500), i < 3)
+          for i in range(6)]
+    result = compare_sql_pairs(ab, noise, must_reduce=True)
+    assert result.metrics["blocks"].lower == pytest.approx(.2) and not result.metrics["blocks"].accepted
+    assert result.metrics["p99"].improvement == -2 and not result.metrics["p99"].accepted
+    almost = [(base, replace(base, logical_blocks=990), i < 3) for i in range(6)]
+    cycles = compare_sql_pairs(almost, sql_noise(aa, background=True), must_reduce=True, background=True)
+    assert set(cycles.metrics) == {"rate", "blocks", "blocks_per_second"}
+    assert not cycles.metrics["blocks"].accepted and not cycles.metrics["blocks_per_second"].accepted
+    with pytest.raises(ValueError, match="零基数"):
+        sql_noise([*aa[:-1], (replace(base, samples=(1,) * 500), base, False)])
+
+
+@pytest.mark.unit
+def test_sql_pairs_weight_cost_and_rate_by_complete_windows() -> None:
+    small = Round(10, 1, 100, (1,) * 10)
+    big = Round(90, 9, 900, (2,) * 90)
+    aa = [(small, small, True), (big, big, False)] * 3
+    pairs = [(small, replace(small, seconds=2, logical_blocks=120), True),
+             (big, replace(big, seconds=6, logical_blocks=480), False)] * 3
+    result = compare_sql_pairs(pairs, sql_noise(aa), must_reduce=False)
+    assert result.metrics["rate"].baseline == 10 and result.metrics["rate"].candidate == 12.5
+    assert result.metrics["blocks"].candidate == 6 and result.metrics["blocks"].lower == .4
+    assert not result.metrics["rate"].accepted and not result.metrics["blocks"].accepted
+    assert result.metrics["p50"].sufficient and not result.metrics["p95"].sufficient
 
 
 def _isolated_dsn() -> str:

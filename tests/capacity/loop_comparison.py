@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from scripts.probe_runtime_pg import PgWindow
@@ -31,6 +31,7 @@ class Round:
     seconds: float
     logical_blocks: int
     samples: tuple[float, ...]
+    first_ms: tuple[float, ...] = ()
 
     @property
     def succeeded(self) -> int:
@@ -157,3 +158,151 @@ def entry_regressions(pairs: Sequence[Pair]) -> set[str]:
             if percentile(after, rank / 100) > percentile(before, rank / 100):
                 failures.add(f"p{rank}")
     return failures
+
+
+# SQL 专项按顺序分层，用相对改善和 A/A 噪声判读。旧版绝对差仍用于复算历史报告。
+SQL_DRAWS = 10_000
+SQL_MINIMUM = {50: 100, 95: 400, 99: 2_000}
+
+
+@dataclass(frozen=True, slots=True)
+class SqlNoise:
+    p95: float
+    relative: bool
+    samples: int
+
+
+@dataclass(frozen=True, slots=True)
+class SqlChange:
+    baseline: float
+    candidate: float
+    improvement: float
+    ab: float
+    ba: float
+    lower: float
+    noise: SqlNoise
+    samples: int
+    sufficient: bool
+    accepted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SqlComparison:
+    seed: int
+    draws: int
+    metrics: Mapping[str, SqlChange]
+
+
+def _validate_sql_pairs(pairs: Sequence[Pair]) -> None:
+    if len(pairs) < 6:
+        raise ValueError("至少需要六对独立计量窗")
+    first = bool(pairs[0][0].first_ms)
+    for a, b, order in pairs:
+        if type(order) is not bool or a.planned != b.planned:
+            raise ValueError("配对顺序或计划不符")
+        for row in (a, b):
+            if not row.planned or row.succeeded != row.planned or row.logical_blocks < 0:
+                raise ValueError("配对计划、正确数或逻辑块无效")
+            if not math.isfinite(row.seconds) or row.seconds <= 0:
+                raise ValueError("计量窗时长无效")
+            if len(row.first_ms) != (row.succeeded if first else 0):
+                raise ValueError("首段样本不完整")
+            if any(not math.isfinite(t) or t < 0 for t in (*row.samples, *row.first_ms)):
+                raise ValueError("操作时延无效")
+            if any(t > end for t, end in zip(row.first_ms, row.samples, strict=False)):
+                raise ValueError("首段晚于完成")
+
+
+def _sql_values(rounds: Sequence[Round], background: bool) -> dict[str, float]:
+    count = sum(row.succeeded for row in rounds)
+    seconds = sum(row.seconds for row in rounds)
+    blocks = sum(row.logical_blocks for row in rounds)
+    values = {"blocks": blocks / count, "rate": count / seconds}
+    if background:
+        return {**values, "blocks_per_second": blocks / seconds}
+    for prefix, samples in (
+        ("", [t for row in rounds for t in row.samples]),
+        ("first_", [t for row in rounds for t in row.first_ms]),
+    ):
+        if samples:
+            for rank in SQL_MINIMUM:
+                values[f"{prefix}p{rank}"] = percentile(samples, rank / 100)
+    return values
+
+
+def _improvement(metric: str, baseline: float, candidate: float) -> float:
+    delta = candidate - baseline if metric == "rate" else baseline - candidate
+    return delta / baseline if baseline else delta
+
+
+def sql_noise(pairs: Sequence[Pair], *, background: bool = False) -> dict[str, SqlNoise]:
+    """同版独立轮对的差值绝对值 P95。原单位和相对差不混算。"""
+    _validate_sql_pairs(pairs)
+    samples = sum(a.succeeded for a, _, _ in pairs)
+    differences: dict[str, list[float]] = {}
+    units: dict[str, bool] = {}
+    for a, b, _ in pairs:
+        candidate = _sql_values((b,), background)
+        for key, value in _sql_values((a,), background).items():
+            if units.setdefault(key, bool(value)) != bool(value):
+                raise ValueError("同版噪声混有零基数与非零基数")
+            differences.setdefault(key, []).append(abs(_improvement(key, value, candidate[key])))
+    return {k: SqlNoise(percentile(v, .95), units[k], samples) for k, v in differences.items()}
+
+
+def _sql_gain(
+    pairs: Sequence[Pair], noise: Mapping[str, SqlNoise], background: bool,
+) -> dict[str, float]:
+    before = _sql_values([a for a, _, _ in pairs], background)
+    after = _sql_values([b for _, b, _ in pairs], background)
+    if noise.keys() != before.keys() or any(bool(v) != noise[k].relative for k, v in before.items()):
+        raise ValueError("噪声与配对指标或基数单位不一致")
+    return {k: _improvement(k, v, after[k]) for k, v in before.items()}
+
+
+def _sql_bounds(
+    pairs: Sequence[Pair], groups: Sequence[Sequence[int]], noise: Mapping[str, SqlNoise],
+    background: bool, seed: int,
+) -> dict[str, float]:
+    rng = random.Random(seed)
+    # 合并相同索引多重集的重复计算，每次抽样仍完整保留轮对、顺序分层和抽中次数。
+    draws = Counter(
+        tuple(sorted(i for group in groups for i in rng.choices(group, k=len(group))))
+        for _ in range(SQL_DRAWS)
+    )
+    values: dict[str, list[float]] = {k: [] for k in noise}
+    for indices, repeats in draws.items():
+        gain = _sql_gain([pairs[i] for i in indices], noise, background)
+        for k, value in gain.items():
+            values[k].extend([value] * repeats)
+    return {k: percentile(v, .05) for k, v in values.items()}
+
+
+def compare_sql_pairs(
+    pairs: Sequence[Pair], noise: Mapping[str, SqlNoise], *, must_reduce: bool,
+    background: bool = False, seed: int = 20261228,
+) -> SqlComparison:
+    """基准、候选顺序固定。第三项 True 为 AB，False 为 BA。样本不足仅提供观测值。"""
+    _validate_sql_pairs(pairs)
+    groups = [[i for i, p in enumerate(pairs) if p[2] == order] for order in (True, False)]
+    if any(len(group) < 3 for group in groups):
+        raise ValueError("AB 和 BA 每序至少三对")
+    if any(not math.isfinite(n.p95) or n.p95 < 0 or n.samples <= 0 for n in noise.values()):
+        raise ValueError("同版噪声无效")
+    before = _sql_values([a for a, _, _ in pairs], background)
+    after = _sql_values([b for _, b, _ in pairs], background)
+    overall = _sql_gain(pairs, noise, background)
+    ab, ba = (_sql_gain([pairs[i] for i in g], noise, background) for g in groups)
+    bounds = _sql_bounds(pairs, groups, noise, background, seed)
+    count = sum(a.succeeded for a, _, _ in pairs)
+    minimum = {f"{prefix}p{rank}": n for rank, n in SQL_MINIMUM.items() for prefix in ("", "first_")}
+    changes = {}
+    for k, gain in overall.items():
+        enough = min(count, noise[k].samples) >= minimum.get(k, 1)
+        if must_reduce and k in ("blocks", "blocks_per_second"):
+            accepted = min(ab[k], ba[k]) > 0 and bounds[k] > noise[k].p95
+        else:
+            accepted = min(ab[k], ba[k], bounds[k]) >= -noise[k].p95
+        changes[k] = SqlChange(before[k], after[k], gain, ab[k], ba[k], bounds[k],
+                               noise[k], count, enough, enough and accepted)
+    return SqlComparison(seed, SQL_DRAWS, changes)

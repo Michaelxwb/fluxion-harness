@@ -1,24 +1,36 @@
-"""TASK-001：容量基线纯函数层 —— SLO 判定、PG 速率/状态对账。
+"""容量基线 —— SLO 判定、PG 速率/状态对账与专项窗口校准。
 
 真实边界：
-- 本文件不连服务、不造伪造回执；输入是驱动已采集的真实样本结构
-  （`LatencySummary` / `PostgresSnapshot`），输出是逐项可复核的 SLO 判定。
+- 纯函数测试使用采样结构验证判定，专项校准在真实独立 PostgreSQL 库核对。
 - 断言的阈值来自 profile 或场景契约（S-16/S-17/S-18），不在用例里另立默认值。
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime
+from time import monotonic
 
+import asyncpg
 import pytest
 
 from scripts.capacity.loadgen import _print_summary, summarize_report
-from scripts.probe_runtime_pg import PgCounters, PgEdge, PgSampleError, PgWindow, StatementTotals
+from scripts.probe_runtime_pg import (
+    PgCounters,
+    PgEdge,
+    PgSampleError,
+    PgWindow,
+    StatementTotals,
+    pg_connection,
+    pg_monitor,
+)
+from tests.acceptance.datastores import clone_datastore, drop_datastore
 from tests.capacity.driver import FailureKind, LoadReport, NotificationPoll, RunKind, TurnResult
 from tests.capacity.metrics import (
     LatencySummary,
     MetricsError,
+    PostgresMetrics,
     PostgresSnapshot,
     postgres_rate,
 )
@@ -131,7 +143,12 @@ def _edge() -> PgEdge:
             tup_returned=0, tup_fetched=0, tup_inserted=0, tup_updated=0, tup_deleted=0,
             deadlocks=0, wal_instance_bytes=4096,
         ),
-        statements=StatementTotals(10, 4.0, 100, 0),
+        statements=StatementTotals(
+            10, 4.0, 100, 0, plans=1, total_plan_ms=0.5, shared_blks_hit=100,
+            shared_blks_read=50, temp_blks_read=0, temp_blks_written=0,
+            wal_bytes=100, tracking_plans=True,
+        ),
+        flushed_connections=0,
     )
 
 
@@ -142,7 +159,11 @@ def _closing_edge(before: PgEdge) -> PgEdge:
         counters=replace(
             before.counters, xact_commit=1400, blks_hit=150, blks_read=51, wal_instance_bytes=13096,
         ),
-        statements=StatementTotals(11, 6.0, 100, 0),
+        statements=StatementTotals(
+            11, 6.0, 100, 0, plans=2, total_plan_ms=0.75, shared_blks_hit=150,
+            shared_blks_read=51, temp_blks_read=2, temp_blks_written=3,
+            wal_bytes=150, tracking_plans=True,
+        ),
     )
 
 
@@ -257,6 +278,111 @@ def test_postgres_no_extension_never_invents_server_timing() -> None:
     delta = PgWindow(before, 10.1, 10.4, after).delta()
     assert delta.statement_calls is None and delta.server_exec_ms is None
     assert "全进程" in delta.statement_source and "客户端耗时" in delta.statement_source
+
+
+@pytest.mark.unit
+def test_calibrated_pg_cost_uses_database_once_and_requires_independent_evidence() -> None:
+    before = _edge()
+    after = _closing_edge(before)
+    window = PgWindow(before, 10.0, 10.5, after)
+    delta = window.calibrated_delta(expected_calls=1, explained_block_gap=0)
+    assert delta.counters.logical_blocks == delta.statement_blocks == 51
+    assert (delta.statement_plans, delta.server_plan_ms, delta.server_exec_ms) == (1, .25, 2)
+    assert (delta.statement_temp_read, delta.statement_temp_written, delta.statement_wal_bytes) == (2, 3, 50)
+    extra = replace(after, counters=replace(after.counters, blks_hit=153))
+    measured = replace(window, after=extra).calibrated_delta(expected_calls=1, explained_block_gap=3)
+    assert measured.counters.logical_blocks == 54 and measured.statement_blocks == 51
+    assert after.statements and before.statements
+    for invalid in (
+        replace(window, after=extra),
+        replace(window, before=replace(before, flushed_connections=None)),
+        replace(window, after=replace(after, flushed_connections=2)),
+        replace(window, before=replace(before, statements=None), after=replace(after, statements=None)),
+        replace(window, after=replace(after, statements=replace(after.statements, shared_blks_hit=99))),
+        replace(
+            window, after=replace(after, statements=replace(after.statements, total_plan_ms=float("nan"))),
+        ),
+        replace(window, after=replace(after, statements=replace(after.statements, wal_bytes=99))),
+        replace(
+            window, before=replace(before, statements=replace(before.statements, tracking_plans=False)),
+            after=replace(after, statements=replace(after.statements, tracking_plans=False)),
+        ),
+    ):
+        with pytest.raises(PgSampleError):
+            invalid.calibrated_delta(expected_calls=1, explained_block_gap=0)
+    with pytest.raises(PgSampleError, match="实发"):
+        window.calibrated_delta(expected_calls=2, explained_block_gap=0)
+
+
+@pytest.mark.integration
+async def test_closed_pool_edges_reject_untracked_clients_and_keep_failed_round(
+    isolated_datastore: dict[str, str],
+) -> None:
+    dsn = isolated_datastore["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    metrics = PostgresMetrics(dsn, tenant_id="sql-calibration")
+    async with metrics.measure(business_connections=()) as quiet:
+        assert (await metrics.sample(quiet.monitor)).connections_total == 0
+    window = quiet.window()
+    assert window.before.flushed_connections == window.after.flushed_connections == 0
+    assert window.delta().counters.logical_blocks == 0
+    async with pg_monitor(dsn) as mon, pg_connection(dsn) as owner:
+        with pytest.raises(PgSampleError, match="未覆盖"):
+            await mon.edge(business_connections=())
+        with pytest.raises(PgSampleError, match="重复"):
+            await mon.edge(business_connections=[owner, owner])
+        async with owner.transaction():
+            with pytest.raises(PgSampleError, match="空闲"):
+                await mon.edge(business_connections=[owner])
+        with pytest.raises(PgSampleError, match="未覆盖"):
+            async with metrics.measure(business_connections=()):
+                pytest.fail("未登记的业务连接不能开窗")
+        assert metrics.failed_windows[-1].reason == "目标库有未覆盖的业务连接或后台进程"
+
+
+@pytest.mark.integration
+async def test_after_per_backend_flush_each_database_accounts_only_its_own_work(
+    isolated_datastore: dict[str, str], datastore_template: dict[str, str],
+) -> None:
+    dsn = isolated_datastore["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    admin = await asyncio.to_thread(clone_datastore, datastore_template)
+    try:
+        setup = await asyncpg.connect(dsn, database=admin["name"])
+        try:
+            available = "pg_stat_statements" in await setup.fetchval("SHOW shared_preload_libraries")
+            if available:
+                await setup.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        finally:
+            await setup.close()
+        async with (
+            pg_monitor(dsn, admin["name"]) as mon,
+            pg_connection(dsn) as first,
+            pg_connection(dsn) as second,
+        ):
+            clients = [first, second]
+            sql = "SELECT count(*) FROM pg_catalog.pg_class"
+            for client in [mon.connection, *clients]:
+                if available:
+                    await client.execute("SET pg_stat_statements.track_planning = on")
+                assert await client.fetchval(sql) > 0
+            before = await mon.edge(business_connections=clients)
+            for workers, calls in ((clients, 4), ([mon.connection], 2)):
+                start = monotonic()
+                for worker in workers:
+                    assert await worker.fetchval(sql) > 0
+                end = monotonic()
+                after = await mon.edge(business_connections=clients)
+                window = PgWindow(before, start, end, after)
+                if available:
+                    delta = window.calibrated_delta(expected_calls=calls, explained_block_gap=0)
+                    assert (delta.counters.logical_blocks > 0) == (workers is clients)
+                else:
+                    with pytest.raises(PgSampleError, match="缺少顶层语句"):
+                        window.calibrated_delta(expected_calls=calls, explained_block_gap=0)
+                before = after
+    finally:
+        await asyncio.to_thread(
+            drop_datastore, admin["name"], admin["admin_database_url"], admin["redis_url"],
+        )
 
 
 @pytest.mark.unit

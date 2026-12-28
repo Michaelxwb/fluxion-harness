@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request
 from muad_api import ApiResponse, ok, paginate
 from muad_api.security import require_internal_service
+from muad_common.db_errors import is_unique_violation
 from muad_contracts import CreateTaskRequest, TaskStatus, TaskType, TriggerType
 from muad_logging import get_logger
 from pydantic import JsonValue
@@ -27,6 +28,7 @@ from ..application.task_command_preflight import check_task_commands
 from ..application.task_service import TERMINAL_STATUSES, TaskProgress, TaskService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
+from ..infrastructure.models.task_submission import UNIQUE_SUBMISSION_INDEX
 from ..infrastructure.wakeup_hint import Wakeup
 from .deps import (
     ActorUserId,
@@ -225,12 +227,9 @@ async def create_task(
     submissions = TaskSubmissionService(session)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), body.idempotency_key)
     fingerprint = submission_fingerprint(
-        endpoint=SubmissionEndpoint.TASKS,
-        tenant_id=body.tenant_id,
-        actor_user_id=body.actor_user_id,
-        action=body,
+        endpoint=SubmissionEndpoint.TASKS, tenant_id=body.tenant_id,
+        actor_user_id=body.actor_user_id, action=body,
     )
-
     replay = partial(
         submissions.find_replay,
         tenant_id=body.tenant_id,
@@ -256,8 +255,10 @@ async def create_task(
                 response=response,
                 task_id=task.id,
             )
-    except IntegrityError:
-        # 并发落败者：首次提交已由赢家落库，读取其结果重放。
+    except IntegrityError as exc:
+        if not is_unique_violation(exc, UNIQUE_SUBMISSION_INDEX):
+            raise
+        # 整个创建保存点已回滚。只重放首份回执，执行可能已被领取。
         already = await replay()
         if already is None:
             raise

@@ -21,6 +21,7 @@ from muad_contracts import (
     TaskStatus,
     TerminalStatus,
     TriggerType,
+    canonical_json,
     web_surface_channels_from_settings,
 )
 from muad_contracts.platform_settings import (
@@ -40,8 +41,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, with_expression
 
 from ..delivery.records import DeliveryKind, DeliveryState
-from ..infrastructure.models.task import TaskDelivery, TaskEvent, TaskExecution
-from .delivery_routes import upsert_delivery_route
+from ..infrastructure.models.runtime_operations import RuntimeOperation
+from ..infrastructure.models.task import DeliveryRoute, TaskDelivery, TaskEvent, TaskExecution
+from .delivery_routes import compute_route_hash, upsert_delivery_route
 from .platform_settings import resolve_platform_settings
 from .runtime_operations import prepare_submission
 from .task_events import EntityType, TaskEventType, append_event
@@ -81,6 +83,16 @@ _TASK_PAGE = (
     .order_by(TaskExecution.create_time.desc())
 )
 _TASK_COUNT = select(func.count()).select_from(TaskExecution)
+_IMMEDIATE_ROUTE_HASH = (
+    select(DeliveryRoute.route_hash)
+    .where(
+        DeliveryRoute.id == TaskExecution.immediate_route_id,
+        DeliveryRoute.tenant_id == TaskExecution.tenant_id,
+        DeliveryRoute.platform_user_id == TaskExecution.actor_user_id,
+        DeliveryRoute.is_deleted.is_(False),
+    )
+    .scalar_subquery()
+)
 _BACKGROUND_ONLY = (
     TaskExecution.trigger_type == str(TriggerType.IMMEDIATE),
     TaskExecution.schedule_id.is_(None),
@@ -159,13 +171,41 @@ def validate_execution_snapshot(snapshot: dict[str, Any]) -> None:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
 
 
-def _source_identity(payload: CreateTaskRequest) -> dict[str, object]:
+def _creation_identity(payload: CreateTaskRequest) -> dict[str, object]:
     source = payload.runtime_operation
     return {
+        "tenant_id": payload.tenant_id,
+        "idempotency_key": payload.idempotency_key,
+        "agent_id": payload.agent_id,
+        "actor_user_id": payload.actor_user_id,
+        "task_type": str(payload.task_type),
+        "skill_id": payload.skill_id,
+        "skill_artifact_id": payload.skill_artifact_id,
+        "skill_execution_mode": str(payload.skill_execution_mode or SkillExecutionMode.ASYNC),
+        "trigger_type": str(TriggerType.IMMEDIATE),
+        "source_run_id": payload.source_run_id,
         "source_operation_id": source.operation_id if source else None,
         "source_tool_call_id": source.source_tool_call_id if source else None,
         "completion_mode": source.completion_mode if source else None,
     }
+
+
+def _verified_execution(
+    task: TaskExecution | None, payload: CreateTaskRequest, operation: RuntimeOperation | None,
+) -> TaskExecution:
+    """已有执行也可能从未登记过回执。只复用已核实的原任务和原操作。"""
+    if task is None:
+        raise AppError(ErrorCode.COMMON_CONFLICT)
+    if (
+        task.parent_id is not None
+        or any(getattr(task, name) != value for name, value in _creation_identity(payload).items())
+        or (task.immediate_route_id is None) != (payload.delivery_route is None)
+        or (operation is not None and operation.task_id != task.id)
+        or canonical_json(task.input_json) != canonical_json(payload.input)
+        or (operation is None and not _matches_creation_snapshot(task, payload))
+    ):
+        raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+    return task
 
 
 class TaskService:
@@ -182,20 +222,17 @@ class TaskService:
     async def create(self, payload: CreateTaskRequest) -> TaskExecution:
         validate_execution_snapshot(payload.execution_snapshot)
         operation = await prepare_submission(self._session, payload)
-        existing = await self._find_by_idempotency_key(payload.tenant_id, payload.idempotency_key)
+        existing = await self._find_by_idempotency_key(payload)
         if existing is not None:
-            return existing
+            return _verified_execution(existing, payload, operation)
         # 任务创建边界取一次平台设置快照：新 Task 用它冻结默认，存量行一律不动。
-        operation_settings = await self._task_settings(payload.tenant_id)
-        task_settings = operation_settings.task
+        settings = await self._task_settings(payload.tenant_id)
         route_id = await self._resolve_route(payload)
         local_channels = web_surface_channels_from_settings(self._settings)
         channel = payload.delivery_route.channel if payload.delivery_route else None
         if channel is not None and channel not in local_channels and channel not in OUTBOUND_CHANNELS:
             raise AppError(ErrorCode.COMMON_VALIDATION_ERROR, data={"reason": "UNKNOWN_CHANNEL"})
-        values = self._creation_values(
-            payload, task_settings, egress_enabled=operation_settings.egress.enabled
-        )
+        values = self._creation_values(payload, settings.task, egress_enabled=settings.egress.enabled)
         values["immediate_route_id"] = route_id
         statement = (
             pg_insert(TaskExecution)
@@ -208,10 +245,8 @@ class TaskService:
         )
         inserted_id = (await self._session.execute(statement)).scalar_one_or_none()
         if inserted_id is None:
-            deduped = await self._find_by_idempotency_key(payload.tenant_id, payload.idempotency_key)
-            if deduped is None:
-                raise AppError(ErrorCode.COMMON_CONFLICT)
-            return deduped
+            deduped = await self._find_by_idempotency_key(payload, resolved_route_id=route_id)
+            return _verified_execution(deduped, payload, operation)
         await append_event(
             self._session,
             tenant_id=payload.tenant_id,
@@ -242,26 +277,12 @@ class TaskService:
     ) -> dict[str, object]:
         task_id = uuid.uuid4()
         now = datetime.now(UTC)
-        snapshot, frozen_hash = _creation_snapshot(payload, task_settings)
-        if payload.runtime_operation is not None:
-            frozen_egress = snapshot.get("egress_enabled")
-            if type(frozen_egress) is not bool and (egress_enabled or "egress_enabled" in snapshot):
-                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-        elif egress_enabled or "egress_enabled" in snapshot:
-            snapshot = {**snapshot, "egress_enabled": egress_enabled}
-            frozen_hash = snapshot_hash(snapshot)
+        snapshot, frozen_hash = _creation_snapshot(
+            payload, task_settings.execution_timeout_sec, egress_enabled,
+        )
         return {
             "id": task_id,
-            "tenant_id": payload.tenant_id,
-            "source_run_id": payload.source_run_id,
-            **_source_identity(payload),
-            "agent_id": payload.agent_id,
-            "actor_user_id": payload.actor_user_id,
-            "task_type": str(payload.task_type),
-            "skill_id": payload.skill_id,
-            "skill_artifact_id": payload.skill_artifact_id,
-            "skill_execution_mode": str(payload.skill_execution_mode or SkillExecutionMode.ASYNC),
-            "trigger_type": str(TriggerType.IMMEDIATE),
+            **_creation_identity(payload),
             "status": str(TaskStatus.QUEUED),
             "input_json": payload.input,
             "execution_snapshot_schema_version": (
@@ -271,7 +292,6 @@ class TaskService:
             ),
             "execution_snapshot_json": snapshot,
             "snapshot_hash": frozen_hash,
-            "idempotency_key": payload.idempotency_key,
             "priority": INITIAL_PRIORITY,
             "attempt": 0,
             "max_attempts": 1 if payload.runtime_operation else task_settings.max_attempts,
@@ -465,16 +485,34 @@ class TaskService:
             # 取消掉的是一个 Parent：它自己终态了，扇入要看一眼 Child 是否都已终态。
             await settle_child(self._session, task, now)
 
-    async def _find_by_idempotency_key(self, tenant_id: str, key: str) -> TaskExecution | None:
-        return (
-            await self._session.execute(
-                select(TaskExecution).where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.idempotency_key == key,
-                    TaskExecution.is_deleted.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
+    async def _find_by_idempotency_key(
+        self, payload: CreateTaskRequest, *, resolved_route_id: uuid.UUID | None = None,
+    ) -> TaskExecution | None:
+        conditions = (
+            TaskExecution.tenant_id == payload.tenant_id,
+            TaskExecution.idempotency_key == payload.idempotency_key,
+            TaskExecution.is_deleted.is_(False),
+        )
+        route = payload.delivery_route
+        # 操作已核对完整请求指纹。普通任务只在尚未解析路由时随命中的执行读原目标。
+        if route is not None and payload.runtime_operation is None and resolved_route_id is None:
+            stmt: sa.Select[tuple[TaskExecution, str | None]] = select(
+                TaskExecution, _IMMEDIATE_ROUTE_HASH,
+            ).where(*conditions)
+            row = (await self._session.execute(stmt)).tuples().one_or_none()
+            if row is None:
+                return None
+            task, digest = row
+            if digest != compute_route_hash(payload.tenant_id, payload.actor_user_id, route):
+                raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+            return task
+        existing = (await self._session.scalars(select(TaskExecution).where(*conditions))).one_or_none()
+        if (
+            existing is not None and resolved_route_id is not None
+            and existing.immediate_route_id != resolved_route_id
+        ):
+            raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+        return existing
 
     async def _task_settings(self, tenant_id: str) -> PlatformSettings:
         """任务默认的唯一来源：该租户当前平台设置（源不可读即明确失败，RULE-06）。"""
@@ -540,21 +578,40 @@ async def enqueue_execution_delivery(
     )
 
 
+def _matches_creation_snapshot(task: TaskExecution, payload: CreateTaskRequest) -> bool:
+    """普通任务的超时和出站能力由首次创建冻结。重试不得复查当前平台设置。"""
+    stored = task.execution_snapshot_json
+    egress_enabled = stored.get("egress_enabled", False)
+    if type(egress_enabled) is not bool:
+        return False
+    try:
+        timeout_sec = task_execution_timeout(stored)
+    except ValueError as exc:
+        raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH) from exc
+    _, digest = _creation_snapshot(payload, timeout_sec, egress_enabled)
+    return digest == task.snapshot_hash
+
+
 def _creation_snapshot(
-    payload: CreateTaskRequest,
-    settings: TaskSettings,
+    payload: CreateTaskRequest, timeout_sec: int, egress_enabled: bool,
 ) -> tuple[dict[str, JsonValue], str]:
+    snapshot = payload.execution_snapshot
     try:
         if payload.runtime_operation is not None:
-            task_execution_timeout(payload.execution_snapshot)
-            return payload.execution_snapshot, payload.snapshot_hash
+            task_execution_timeout(snapshot)
+            frozen_egress = snapshot.get("egress_enabled")
+            if type(frozen_egress) is not bool and (egress_enabled or "egress_enabled" in snapshot):
+                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+            return snapshot, payload.snapshot_hash
         # 入站快照若已带冻结超时，先校验其 schema 范围；越界不得被创建期策略静默覆盖。
-        budget = payload.execution_snapshot.get("budget")
+        budget = snapshot.get("budget")
         if isinstance(budget, dict) and "execution_timeout_sec" in budget:
             validate_task_execution_timeout(budget["execution_timeout_sec"])
-        frozen = freeze_task_execution_timeout(payload.execution_snapshot, settings.execution_timeout_sec)
+        frozen = freeze_task_execution_timeout(snapshot, timeout_sec)
     except ValueError as exc:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
+    if egress_enabled or "egress_enabled" in frozen:
+        frozen["egress_enabled"] = egress_enabled
     return frozen, snapshot_hash(frozen)
 
 

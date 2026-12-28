@@ -12,6 +12,7 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskExecution,
 )
 from muad_agent_worker.main import app
+from muad_agent_worker.worker.claimer import TaskClaimer
 from muad_api import AppError
 from muad_contracts import CompletionMode, DeliveryRouteInput, RuntimeOperationInput
 from muad_contracts.platform_settings import (
@@ -374,7 +375,13 @@ async def test_wakeup_hint_failure_does_not_lose_task(
             "/internal/tasks", json=payload, headers=internal_service_headers(tenant.tenant_id)
         )
         assert response.status_code == 200, response.text
-        assert notifier.calls >= 1, "提交后应尝试发布 wakeup hint"
+        task = await TaskClaimer(tenant.session_factory, tenant.settings).claim_one("poller")
+        assert task is not None and str(task.id) == response.json()["data"]["task_id"]
+        replay = await client.post(
+            "/internal/tasks", json=payload, headers=internal_service_headers(tenant.tenant_id),
+        )
+        assert replay.status_code == 200 and replay.json()["data"] == response.json()["data"]
+        assert notifier.calls == 1, "提示失败也只允许首次提交尝试唤醒"
         assert await _task_count(tenant, tenant.tenant_id) == 1
     finally:
         app.state.wakeup_notifier = None
