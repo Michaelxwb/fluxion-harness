@@ -38,7 +38,7 @@ from sqlalchemy import String, false, func, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only, with_expression
+from sqlalchemy.orm import aliased, load_only, with_expression, with_loader_criteria
 
 from ..delivery.records import DeliveryKind, DeliveryState
 from ..infrastructure.models.runtime_operations import RuntimeOperation
@@ -59,7 +59,7 @@ CANCELABLE_STATUSES = (
 
 
 # 本人和管理列表共用摘要字段。租约、幂等键等内部字段不参与投影。
-_LIST_COLUMNS = load_only(
+_LIST_COLUMNS = (
     TaskExecution.id, TaskExecution.tenant_id, TaskExecution.agent_id, TaskExecution.actor_user_id,
     TaskExecution.schedule_id, TaskExecution.source_run_id, TaskExecution.source_operation_id,
     TaskExecution.source_tool_call_id, TaskExecution.snapshot_hash, TaskExecution.task_type,
@@ -71,17 +71,31 @@ _LIST_COLUMNS = load_only(
     TaskExecution.failure_class, TaskExecution.attempt, TaskExecution.max_attempts,
     TaskExecution.cancel_requested, TaskExecution.deadline_at, TaskExecution.not_before,
     TaskExecution.create_time, TaskExecution.update_time, TaskExecution.started_at, TaskExecution.finished_at,
-    raiseload=True,
 )
 # 保留 JSON 原始类型，避免把非字符串的 name/key 转成可见文本。
 _FIRST_SKILL = func.jsonb_array_element(TaskExecution.execution_snapshot_json["skills"], 0, type_=JSONB)
 _LIST_SKILL = func.jsonb_build_object("name", _FIRST_SKILL["name"], "key", _FIRST_SKILL["key"], type_=JSONB)
-_TASK_PAGE = (
-    select(TaskExecution)
-    .options(_LIST_COLUMNS, with_expression(TaskExecution.list_skill, _LIST_SKILL))
-    .execution_options(populate_existing=True)
-    .order_by(TaskExecution.create_time.desc())
-)
+
+
+def _task_page() -> sa.Select[tuple[TaskExecution]]:
+    page = (
+        select(*_LIST_COLUMNS, TaskExecution.execution_snapshot_json)
+        .order_by(TaskExecution.create_time.desc())
+        .limit(sa.bindparam("page_size", type_=sa.Integer))
+        .offset(sa.bindparam("page_offset", type_=sa.Integer))
+        .subquery("task_page")
+    )
+    task = aliased(TaskExecution, page)
+    columns = (getattr(task, column.key) for column in _LIST_COLUMNS)
+    return (
+        select(task)
+        .options(load_only(*columns, raiseload=True), with_expression(task.list_skill, _LIST_SKILL))
+        .execution_options(populate_existing=True)
+        .order_by(task.create_time.desc())
+    )
+
+
+_TASK_PAGE = _task_page()
 _TASK_COUNT = select(func.count()).select_from(TaskExecution)
 _IMMEDIATE_ROUTE_HASH = (
     select(DeliveryRoute.route_hash)
@@ -394,8 +408,12 @@ class TaskService:
             conditions.append(TaskExecution.deadline_at >= deadline_from)
         if deadline_to is not None:
             conditions.append(TaskExecution.deadline_at <= deadline_to)
-        stmt = _TASK_PAGE.where(*conditions).limit(page_size).offset((page - 1) * page_size)
-        items = (await self._session.scalars(stmt)).all()
+        # 筛选只作用于分页前的实体。外层别名仅负责页内投影。
+        stmt = _TASK_PAGE.options(
+            with_loader_criteria(TaskExecution, sa.and_(*conditions), propagate_to_loaders=False)
+        )
+        params = {"page_size": page_size, "page_offset": (page - 1) * page_size}
+        items = (await self._session.scalars(stmt, params)).all()
         count = _TASK_COUNT.where(*conditions)
         total = (await self._session.execute(count)).scalar_one()
         return list(items), int(total)

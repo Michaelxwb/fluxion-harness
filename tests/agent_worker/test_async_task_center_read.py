@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -15,12 +16,14 @@ from muad_agent_worker.application.task_service import _LIST_SKILL, TaskService
 from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_contracts import TaskStatus, TaskType
 from sqlalchemy import Text, event, func, inspect, select, update
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import internal_service_headers, persist_task
 from tests.async_tool_helpers import seed_operation
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -117,15 +120,19 @@ async def test_background_list_filters_children_and_projects_counts(async_tool_d
     assert row["has_artifacts"] is True
 
 
-async def test_list_preserves_parent_and_child_rows_and_out_of_range_total(async_tool_database) -> None:
+async def test_list_preserves_parent_and_child_rows_and_out_of_range_total(
+    async_tool_database: AsyncEngine,
+) -> None:
     factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
     tenant = f"test-{uuid4()}"
     parent, success, failed = await _seed_background_tree(factory, tenant)
     async with factory() as session:
         service = TaskService(session)
         rows = await list_payloads(service, tenant, [failed, parent, success])
-        empty, total = await service.list(tenant, page=2, page_size=3)
-        assert await list_payloads(service, tenant, empty) == []
+        with capture_sql(async_tool_database) as reads:
+            empty, total = await service.list(tenant, page=2, page_size=3)
+            assert await list_payloads(service, tenant, empty) == []
+        assert len(reads) == 2
 
     assert total == 3
     assert [
@@ -138,28 +145,33 @@ async def test_list_preserves_parent_and_child_rows_and_out_of_range_total(async
     ]
 
 
-async def test_list_projects_only_summaries_on_a_tied_page(async_tool_database) -> None:
+async def test_list_projects_only_summaries_on_a_tied_page(async_tool_database: AsyncEngine) -> None:
     factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
     tenant = f"test-{uuid4()}"
-    parent, first, second = await _seed_background_tree(factory, tenant)
+    parent, _, _ = await _seed_background_tree(factory, tenant)
     async with factory() as session, session.begin():
         await session.execute(
             update(TaskExecution)
             .where(TaskExecution.tenant_id == tenant)
             .values(create_time=parent.create_time)
         )
-    async with factory() as session:
+    # 以相同时间、排序和偏移量的原表查询为准，不为并列行补一个新的 ID 排序。
+    ordered = (
+        select(TaskExecution)
+        .where(TaskExecution.tenant_id == tenant, TaskExecution.is_deleted.is_(False))
+        .order_by(TaskExecution.create_time.desc())
+        .limit(1)
+    )
+    async with factory() as session, factory() as reference:
         service = TaskService(session)
-        items, total = await service.list(tenant, page=2, page_size=1)
-        assert total == 3 and len(items) == 1
-        task = items[0]
-        assert task.id in {parent.id, first.id, second.id}
-        with pytest.raises(InvalidRequestError, match="raiseload"):
-            _ = task.idempotency_key
-        assert {"lease_owner", "trace_id", "heartbeat_at"} <= inspect(task).unloaded
-        async with factory() as reference:
-            full = await TaskService(reference).get(tenant, task.id)
-        assert await list_payloads(service, tenant, items) == await list_payloads(service, tenant, [full])
+        for page in (1, 2, 3):
+            full = (await reference.scalars(ordered.offset(page - 1))).one()
+            items, total = await service.list(tenant, page=page, page_size=1)
+            assert total == 3 and [item.id for item in items] == [full.id]
+            with pytest.raises(InvalidRequestError, match="raiseload"):
+                _ = items[0].idempotency_key
+            assert {"lease_owner", "trace_id", "heartbeat_at"} <= inspect(items[0]).unloaded
+            assert await list_payloads(service, tenant, items) == await list_payloads(service, tenant, [full])
 
 
 @pytest.mark.parametrize(("skills", "expected"), [
@@ -181,6 +193,8 @@ async def test_list_skill_matches_full_detail_in_the_same_session(
     factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
     task, _, _ = await seed_operation(factory)
     snapshot = {"skills": skills, "other": {"instructions": "detail only"}}
+    first = skills[0] if isinstance(skills, list) and skills else None
+    projection = {field: first.get(field) if isinstance(first, dict) else None for field in ("name", "key")}
     async with factory() as writer, writer.begin():
         task.execution_snapshot_json = snapshot
         writer.add(task)
@@ -189,11 +203,13 @@ async def test_list_skill_matches_full_detail_in_the_same_session(
         service = TaskService(session)
         items, total = await service.list(tenant)
         assert total == 1
+        assert items[0].list_skill == projection
         assert "execution_snapshot_json" in inspect(items[0]).unloaded
         with pytest.raises(InvalidRequestError, match="raiseload"):
             _ = items[0].execution_snapshot_json
         (listed,) = await list_payloads(service, tenant, items)
         full, events, children = await service.detail(tenant, task.id)
+        assert full is items[0]
         detail = detail_payload(full, events, children)
         assert detail["execution_snapshot"] == snapshot
         assert detail["skill_name"] == listed["skill_name"] == (expected or f"SKILL {str(task.id)[:8]}")
@@ -203,6 +219,7 @@ async def test_list_skill_matches_full_detail_in_the_same_session(
         assert full.execution_snapshot_json == snapshot
         assert detail_payload(full, [], [])["skill_name"] == listed["skill_name"]
         items, _ = await service.list(tenant)
+        assert items[0] is full and items[0].list_skill == projection
         assert await list_payloads(service, tenant, items) == [listed]
         assert (await service.get(tenant, task.id)).execution_snapshot_json == snapshot
 
@@ -223,25 +240,33 @@ async def test_list_reads_only_name_and_key_from_large_scoped_snapshot(
     task.execution_snapshot_json = {"skills": [{"name": "日报", "key": "report", "prompt": "大" * 32768}]}
     async with factory() as writer, writer.begin():
         writer.add_all([task, *others, foreign])
-    statements: list[str] = []
+    statements: list[tuple[str, set[str]]] = []
 
-    def capture(conn: object, cursor: object, statement: str, *args: object) -> None:
-        statements.append(statement)
+    def capture(conn: object, cursor: DBAPICursor, statement: str, *args: object) -> None:
+        statements.append((statement, {column[0] for column in cursor.description or ()}))
 
     async with factory() as session:
         service = TaskService(session)
         connection = (await session.connection()).sync_connection
-        event.listen(connection, "before_cursor_execute", capture)
+        event.listen(connection, "after_cursor_execute", capture)
         try:
             items, total = await service.list(
                 tenant, actor_user_id=task.actor_user_id, agent_ids=[task.agent_id],
             )
             (row,) = await list_payloads(service, tenant, items)
         finally:
-            event.remove(connection, "before_cursor_execute", capture)
+            event.remove(connection, "after_cursor_execute", capture)
         assert total == 1 and row["task_id"] == str(task.id) and row["skill_name"] == "日报"
         assert len(statements) == 3
-        assert "jsonb_build_object" in statements[0] and "execution_snapshot_json," not in statements[0]
+        page_sql, columns = statements[0]
+        assert {"id", "snapshot_hash", "create_time"} <= columns and "execution_snapshot_json" not in columns
+        assert len(re.findall(r"\btask\.task_execution\b(?!\.)", page_sql)) == 1
+        assert re.search(r"jsonb_build_object.*?\bFROM\s+\(\s*SELECT\b", page_sql, re.S)
+        _, scope = page_sql.split("WHERE")
+        assert {"tenant_id", "is_deleted", "actor_user_id", "agent_id"} <= set(
+            re.findall(r"task_execution\.(\w+)", scope.split("LIMIT")[0])
+        )
+        assert "execution_snapshot_json" not in statements[1][0]
         assert items[0].list_skill == {"name": "日报", "key": "report"}
         full_bytes, projected_bytes = (await session.execute(
             select(
@@ -424,11 +449,15 @@ async def test_background_agent_set_keeps_actor_filter_and_rejects_empty_values(
     actor, first, second = uuid4(), uuid4(), uuid4()
     selected = await persist_task(tenant, actor_user_id=actor, agent_id=first, source_run_id=uuid4())
     await persist_task(tenant, actor_user_id=actor, source_run_id=uuid4())
-    await persist_task(tenant, agent_id=second, source_run_id=uuid4())
+    other = await persist_task(tenant, agent_id=second, source_run_id=uuid4())
     auth = internal_service_headers(
         tenant.tenant_id, **{"X-Actor-User-Id": str(actor), "X-Caller-Service": "muad-im-gateway"}
     )
-    params = {"agent_ids": f"{first},{second}", "background_only": "true"}
+    params = {
+        "agent_ids": f"{first},{second}",
+        "background_only": "true",
+        "actor_user_id": str(other.actor_user_id),
+    }
     result = await client.get("/internal/tasks", headers=auth, params=params)
     assert result.status_code == 200, result.text
     data = result.json()["data"]

@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～011 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～012 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -771,7 +771,7 @@ FEAT-03 · API-03。先在 010 的实现复现 128 个无直接追踪号的 Task
 
 ## TASK-012: 让管理、本人和 WebChat 列表仅解析页内任务快照
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#32-方案选型, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**: S-04, S-05, B-02, E-03
@@ -813,8 +813,8 @@ FEAT-04 · API-04。在 `TaskService.list` 复用同一 conditions 与 _LIST_COL
 
 ### Checklist
 
-- [ ] 核分页语句仅引用一次执行表，列表游标无完整快照，空页两句、非空三句。验证新会话未选列访问受阻及详情先读、列表先读两种顺序的 DTO 和返回字节。
-- [ ] 复用 E 版证据包 lists/webchat 的真实服务和 Redis 授权验证，计入认证、名称补齐、进度、传输和序列化。内置 WebChat 覆盖真实助手选项投影、全部与指定助手和空范围，Console 覆盖后页用户筛选及名称回退，核对默认与外部契约不变。小样本核管理首页、本人偏移 2,200、WebChat 第 148 页偏移 2,205 及各防退入口。019 分别判定。
+- [x] 核分页语句仅引用一次执行表，列表游标无完整快照，空页两句、非空三句。验证新会话未选列访问受阻及详情先读、列表先读两种顺序的 DTO 和返回字节。
+- [x] 复用 E 版证据包 lists/webchat 的真实服务和 Redis 授权验证，计入认证、名称补齐、进度、传输和序列化。内置 WebChat 覆盖真实助手选项投影、全部与指定助手和空范围，Console 覆盖后页用户筛选及名称回退，核对默认与外部契约不变。小样本核管理首页、本人偏移 2,200、WebChat 第 148 页偏移 2,205 及各防退入口。019 分别判定。
 
 ### Spec Delta
 
@@ -825,10 +825,15 @@ FEAT-04 · API-04。在 `TaskService.list` 复用同一 conditions 与 _LIST_COL
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T12:55:25.423Z] started tests=fb14c19f94a8
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [三个任务列表与复核](database-sql-performance.012-lists.md)。首个候选有语句构造开销，已改为固定投影与每次绑定筛选。两版各 1,152 个输入全数核对，最终版管理首页 15,582 → 486 块、本人深页 13,719 → 519、WebChat 深页 13,734 → 504。保留应用 CPU 及空授权、拒绝耗时风险至 019。
+- 2026-12-28T13:09:35.085Z PASS commands=1/1 executed=1 deduped=0 elapsed=23719ms tests=fb14c19f94a8 head=71f97773a437 dirty=1
+  - sql-012 PASS exit=0
+- 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 84 项，未跳过。两包离线核账通过。未运行人工浏览器验收。
+
 
 ## TASK-013: 评估共享快照冲突查找的实际锁成本
 

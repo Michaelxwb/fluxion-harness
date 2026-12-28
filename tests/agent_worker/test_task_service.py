@@ -288,6 +288,49 @@ async def test_list_filters_and_pagination(tenant: TenantContext) -> None:
         assert len(second_page) == 1
 
 
+async def test_list_scopes_both_page_and_count_before_offset(tenant: TenantContext) -> None:
+    end = datetime.now(UTC)
+    start, deadline = end - timedelta(minutes=1), end + timedelta(hours=1)
+    oldest = await persist_task(tenant, create_time=start, deadline_at=deadline)
+    await persist_task(tenant, create_time=end, deadline_at=deadline, skill_id=oldest.skill_id)
+    await persist_task(tenant, create_time=end, deadline_at=deadline)
+    await persist_task(tenant, create_time=end, deadline_at=deadline + timedelta(seconds=1),
+                       skill_id=oldest.skill_id)
+    async with tenant.session_factory() as session:
+        service = TaskService(session, tenant.settings)
+        items, total = await service.list(
+            tenant.tenant_id, skill_id=oldest.skill_id, start_time=start, end_time=end,
+            deadline_from=deadline, deadline_to=deadline, page=2, page_size=1,
+        )
+        assert total == 2 and [row.id for row in items] == [oldest.id]
+        fragment = str(oldest.id)[:13].upper()
+        with capture_sql(get_engine()) as reads:
+            found, count = await service.list(tenant.tenant_id, keyword=f"  {fragment}_%  ")
+        assert count == 1 and [row.id for row in found] == [oldest.id]
+        assert len(reads) == 2 and all("ILIKE" in sql and fragment not in sql for sql in reads)
+        assert await service.list(
+            tenant.tenant_id, agent_id=oldest.agent_id, agent_ids=(uuid.uuid4(),)
+        ) == ([], 0)
+
+
+async def test_page_template_rebinds_tenant_actor_and_grants(tenant: TenantContext) -> None:
+    first = await persist_task(tenant)
+    second = await persist_task(tenant)
+    foreign = f"other-{uuid.uuid4()}"
+    async with tenant.session_factory() as session:
+        service = TaskService(session, tenant.settings)
+        for scope, actor, agents, expected in (
+            (tenant.tenant_id, first.actor_user_id, (first.agent_id,), [first.id]),
+            (foreign, first.actor_user_id, (first.agent_id,), []),
+            (tenant.tenant_id, second.actor_user_id, (first.agent_id,), []),
+            (tenant.tenant_id, second.actor_user_id, (first.agent_id, second.agent_id), [second.id]),
+            (tenant.tenant_id, first.actor_user_id, (), []),
+            (tenant.tenant_id, first.actor_user_id, (first.agent_id,), [first.id]),
+        ):
+            items, total = await service.list(scope, actor_user_id=actor, agent_ids=agents)
+            assert total == len(expected) and [row.id for row in items] == expected
+
+
 async def test_snapshot_required_keys_are_enforced(tenant: TenantContext) -> None:
     """快照缺少必需版本键时拒绝创建（设计 §3.3.3）。"""
     payload = create_task_payload(tenant, idempotency_key="snap-missing")
