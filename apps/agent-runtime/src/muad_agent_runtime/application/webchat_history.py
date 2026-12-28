@@ -376,12 +376,13 @@ class WebchatHistoryService:
         conversation_id: uuid.UUID,
         *,
         policy: ConversationPolicy | None = None,
+        include_internal: bool = True,
     ) -> dict[str, Any]:
         """API-13 / FX-01：核属后的会话级执行轨迹聚合（四段式只读视图）。
 
         按会话 id 读取事件 / 工具审计 / 中断 / 工件四类数据，交给纯投影 `build_trajectory`
-        按 seq / 时间升序合并。工具事件白名单投影、工件隐藏存储键，`args_preview_json`
-        等 argv 掩码绝不外泄。软删行与内部 `TRANSCRIPT` 工件一律剔除。
+        按 seq / 时间升序合并。审核诊断 `adjudication` 始终返回；`include_internal=False`
+        时省略 payload、参数、证据、存储键等明细。软删行与内部 `TRANSCRIPT` 工件一律剔除。
         """
         conversation = await load_explicit_conversation(
             self._session, _conversation_scope(scope), conversation_id
@@ -435,6 +436,7 @@ class WebchatHistoryService:
             tool_audits=list(tool_audits),
             interrupts=list(interrupts),
             artifacts=list(artifacts),
+            include_internal=include_internal,
         )
 
     async def resolve_conversation_scope(

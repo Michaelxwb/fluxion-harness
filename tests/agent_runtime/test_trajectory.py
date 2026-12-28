@@ -1,8 +1,11 @@
 """TASK-004 / FX-01 会话轨迹聚合端点（纯内存，不建库、不连 Postgres）。
 
 覆盖：
-- 四类数据（events/tool_audits/interrupts/artifacts）在聚合结果里都存在，且各自按 seq/时间升序；
-- 响应序列化后**不含** `args_preview_json`（argv 掩码，关键安全断言），也不含其它内部敏感字段；
+- 四类数据（events/tool_audits/interrupts/artifacts）都在聚合结果里，且各自按 seq/时间升序；
+- `events` 只保留审计轮廓族（内部流水事件被丢弃），并给出 `run_ids`；
+- 工具审计**始终**带结构化审核诊断 `adjudication`（决策/来源/规则引用/命令哈希等）；
+- `include_internal=True`（默认）附带 payload / 参数 / 证据 / 错误 / 存储键等明细，
+  关闭后只保留审核字段与元信息；
 - 空会话返回空集合而非报错。
 """
 
@@ -29,20 +32,12 @@ TENANT = "tenant-a"
 CONVERSATION = uuid.uuid4()
 RUN = uuid.uuid4()
 
-#: 这些字段一律不得出现在轨迹响应里（argv/命令/内部诊断都不外泄）。
-FORBIDDEN_KEYS = (
-    "args_preview_json",
-    "prepared_args_hash",
-    "final_command_hash",
-    "adjudicator_ref",
-    "diagnostic_json",
-    "evidence_preview",
-    "error_message",
-    "storage_key",
-    "metadata_json",
-)
-#: 埋在 args_preview_json 里的 argv 掩码原文，绝不能出现在序列化结果中。
+#: 只在内部分支返回的明细字段。
+INTERNAL_KEYS = ("payload", "args_preview", "evidence_preview", "error_message")
+#: argv 掩码原文：默认返回（对接方要看命令），关闭 include_internal 时必须消失。
 ARGV_SECRET = "ssh root@10.0.0.9 -p 22"
+#: ticket 明文：任何视图都不能出现（仅 `mssb_****` 掩码形式）。
+TICKET = "mssb_REALSECRET123"
 
 
 def _ts(minute: int) -> datetime:
@@ -58,7 +53,6 @@ def _event(seq: int, *, event_type: str = "TOOL_CALL", stream_type: str | None =
         seq=seq,
         event_type=event_type,
         stream_type=stream_type,
-        # 事件 payload 故意塞进 argv 掩码：投影必须整体丢弃 payload，故不会外泄。
         payload_json={"args_preview_json": {"argv": ARGV_SECRET}, "tool_name": "run_shell"},
         artifact_id=None,
         create_time=_ts(seq),
@@ -75,22 +69,38 @@ def _audit(minute: int, *, tool_name: str = "run_shell") -> ToolCallAudit:
         tool_name=tool_name,
         tool_kind="TOOL",
         prepared_args_hash="deadbeef",
-        args_preview_json={"argv": ARGV_SECRET},
+        args_preview_json={
+            "skill_key": "mss-host-exec",
+            "argv": json.dumps(["--ticket", "mssb_REALSECRET123", "--command", ARGV_SECRET]),
+        },
         status="SUCCEEDED",
         start_time=_ts(minute),
         end_time=_ts(minute),
         latency_ms=900,
         exit_code=0,
-        risk_level="normal",
-        adjudication_decision="ALLOW",
+        risk_level="high",
+        adjudication_decision="ASK_HUMAN",
         execution_status="SUCCEEDED",
         business_status="SUCCEEDED",
         failure_layer=None,
         error_code=None,
-        error_message="secret stderr",
-        evidence_preview="secret evidence",
-        diagnostic_json={"detail": "secret"},
-        adjudicator_ref="backend:1@v1",
+        error_message="remote stderr",
+        evidence_preview="规则命中的证据片段",
+        diagnostic_json={
+            "adjudication": {
+                "decision": "ASK_HUMAN",
+                "source": "so",
+                "reason": "命中高风险规则 BLK-MONGO-001；操作意图 READ-CONF-STATE",
+                "latency_ms": 42,
+                "mode": "ENFORCE",
+                "domain": "skill",
+                "domain_mode": "HIGH_RISK_ONLY",
+                "global_mode": "ENFORCE",
+                "on_unavailable": "REQUIRE_HUMAN",
+                "command_text": "mongosh --eval 'db.adminCommand({listDatabases:1})'",
+            }
+        },
+        adjudicator_ref="so:libmuad_adjudicate.so@340431",
         final_command_hash="cafebabe",
         artifact_id=None,
         create_time=_ts(minute),
@@ -125,12 +135,12 @@ def _artifact(minute: int, *, artifact_type: str = "OUTPUT") -> Artifact:
         artifact_type=artifact_type,
         logical_file_id=uuid.uuid4(),
         version=1,
-        storage_key="secret/storage/key",
+        storage_key="workspace/2026/out.txt",
         media_type="text/plain",
         size=123,
         checksum="sha256:" + "0" * 64,
         preview_text="preview",
-        metadata_json={"relative_path": "out.txt", "secret": "hidden"},
+        metadata_json={"relative_path": "out.txt"},
         create_time=_ts(minute),
     )
 
@@ -158,43 +168,84 @@ def test_trajectory_aggregates_four_sections_in_order() -> None:
         artifacts=[_artifact(6), _artifact(2)],
     )
 
-    assert set(("events", "tool_audits", "interrupts", "artifacts")).issubset(result)
+    assert set(("events", "tool_audits", "interrupts", "artifacts", "run_ids")).issubset(result)
     assert result["conversation_id"] == str(CONVERSATION)
     assert result["last_seq"] == 5
     assert result["through_seq"] == 5
 
-    # events 按 seq 升序
     assert [item["seq"] for item in result["events"]] == [2, 5]
     assert all(item["event_type"] == "TOOL_CALL" for item in result["events"])
-    # tool_audits 按 start_time 升序
     assert [item["tool_call_id"] for item in result["tool_audits"]] == ["call-1", "call-3"]
-    # interrupts 按 create_time 升序（此处仅一条，字段齐备）
     assert len(result["interrupts"]) == 1
     assert result["interrupts"][0]["interrupt_type"] == "EXTERNAL_COMMAND_CONFIRMATION"
-    # artifacts 按 create_time 升序
     assert [item["preview"] for item in result["artifacts"]] == ["preview", "preview"]
-    versions = [item["version"] for item in result["artifacts"]]
-    assert versions == [1, 1]
+    assert [item["version"] for item in result["artifacts"]] == [1, 1]
 
 
-def test_trajectory_strips_args_preview_json() -> None:
+def test_trajectory_always_returns_structured_adjudication() -> None:
+    """审核字段必返：决策、来源、原因、模式、域、后端引用、命令哈希与命令原文。"""
+    result = _build(events=[_event(1)], tool_audits=[_audit(2)])
+    adjudication = result["tool_audits"][0]["adjudication"]
+
+    assert adjudication is not None
+    assert adjudication["decision"] == "ASK_HUMAN"
+    assert adjudication["source"] == "so"
+    assert adjudication["reason"].startswith("命中高风险规则")
+    assert adjudication["mode"] == "ENFORCE"
+    assert adjudication["domain"] == "skill"
+    assert adjudication["domain_mode"] == "HIGH_RISK_ONLY"
+    assert adjudication["global_mode"] == "ENFORCE"
+    assert adjudication["on_unavailable"] == "REQUIRE_HUMAN"
+    assert adjudication["adjudicator_ref"].startswith("so:libmuad_adjudicate.so@")
+    assert adjudication["final_command_hash"] == "cafebabe"
+    assert adjudication["command_text"].startswith("mongosh")
+    assert adjudication["latency_ms"] == 42
+
+
+def test_trajectory_without_audit_has_no_adjudication() -> None:
+    assert _build()["tool_audits"] == []
+    audit = _audit(1)
+    audit.adjudication_decision = None
+    audit.diagnostic_json = None
+    result = _build(tool_audits=[audit])
+    assert result["tool_audits"][0]["adjudication"] is None
+
+
+def test_trajectory_returns_internal_fields_by_default() -> None:
+    """对接方要看到命令原文 / 参数 / 证据 / 存储键：默认返回。"""
+    result = _build(events=[_event(1)], tool_audits=[_audit(2)], artifacts=[_artifact(3)])
+
+    assert result["events"][0]["payload"]["tool_name"] == "run_shell"
+    audit = result["tool_audits"][0]
+    assert ARGV_SECRET in json.loads(audit["args_preview"]["argv"])
+    assert audit["evidence_preview"] == "规则命中的证据片段"
+    assert audit["error_message"] == "remote stderr"
+    artifact = result["artifacts"][0]
+    assert artifact["storage_key"] == "workspace/2026/out.txt"
+    assert artifact["metadata"]["relative_path"] == "out.txt"
+    # 输出必须能被公开契约严格校验（网关 `_project` 的 `extra=forbid` 不会 500）。
+    WebchatTrajectory.model_validate(result)
+    assert ARGV_SECRET in json.dumps(result, ensure_ascii=False)
+
+
+def test_trajectory_can_omit_internal_fields() -> None:
     result = _build(
         events=[_event(1)],
         tool_audits=[_audit(2)],
-        interrupts=[_interrupt(3)],
-        artifacts=[_artifact(4)],
+        artifacts=[_artifact(3)],
+        include_internal=False,
     )
-
-    # 工具事件仅保留 tool_name 等非敏感字段
-    assert result["tool_audits"][0]["tool_name"] == "run_shell"
-
+    assert set(INTERNAL_KEYS).isdisjoint(result["events"][0])
+    audit = result["tool_audits"][0]
+    assert "args_preview" not in audit
+    assert "evidence_preview" not in audit
+    assert "error_message" not in audit
+    assert "storage_key" not in result["artifacts"][0]
+    # 审核字段不随明细关闭。
+    assert audit["adjudication"]["decision"] == "ASK_HUMAN"
     serialized = json.dumps(result, ensure_ascii=False)
-    # 关键安全断言：argv 掩码与一切内部敏感字段都不得出现在响应里。
-    for forbidden in FORBIDDEN_KEYS:
-        assert forbidden not in serialized, f"敏感字段泄露: {forbidden}"
     assert ARGV_SECRET not in serialized
-    # 事件 payload 里也能塞 args_preview_json，同样不能外泄。
-    assert "args_preview_json" not in json.dumps(result["events"], ensure_ascii=False)
+    WebchatTrajectory.model_validate(result)
 
 
 def test_trajectory_empty_conversation_returns_empty_collections() -> None:
@@ -203,20 +254,106 @@ def test_trajectory_empty_conversation_returns_empty_collections() -> None:
     assert result["tool_audits"] == []
     assert result["interrupts"] == []
     assert result["artifacts"] == []
+    assert result["run_ids"] == []
     assert result["last_seq"] == 5
 
 
-def test_trajectory_output_matches_public_contract() -> None:
-    """运行端输出必须能被公开契约严格校验（网关 `_project` 的 `extra=forbid` 不会 500）。"""
+def test_trajectory_drops_internal_event_types() -> None:
+    """只保留审计轮廓族；RUN_STAGE / CONTEXT_* / MEMORY_* 等内部流水事件被丢弃。"""
     result = _build(
-        events=[_event(2)],
-        tool_audits=[_audit(3)],
-        interrupts=[_interrupt(4)],
-        artifacts=[_artifact(5)],
+        events=[
+            _event(1, event_type="RUN_STAGE", stream_type=None),
+            _event(2, event_type="USER_MESSAGE", stream_type=None),
+            _event(3, event_type="CONTEXT_COMPACTED", stream_type=None),
+            _event(4, event_type="MEMORY_WRITTEN", stream_type=None),
+            _event(5, event_type="TOOL_CALL", stream_type="tool.started"),
+            _event(6, event_type="ASSISTANT_MESSAGE", stream_type=None),
+        ]
     )
-    projected = WebchatTrajectory.model_validate(result)
-    dumped = json.dumps(projected.model_dump(mode="json"), ensure_ascii=False)
-    for forbidden in FORBIDDEN_KEYS:
-        assert forbidden not in dumped, f"敏感字段泄露: {forbidden}"
-    assert projected.tool_audits[0].tool_name == "run_shell"
+    assert [item["event_type"] for item in result["events"]] == [
+        "USER_MESSAGE",
+        "TOOL_CALL",
+        "ASSISTANT_MESSAGE",
+    ]
 
+
+def test_trajectory_reports_run_ids_in_first_seen_order() -> None:
+    other_run = uuid.uuid4()
+    other_event = _event(3)
+    other_event.run_id = other_run
+    result = _build(
+        events=[_event(1), other_event, _event(5)],
+        tool_audits=[_audit(2)],
+        interrupts=[_interrupt(4)],
+        artifacts=[_artifact(6)],
+    )
+    assert result["run_ids"] == [str(RUN), str(other_run)]
+    WebchatTrajectory.model_validate(result)
+
+
+def test_trajectory_exposes_masked_command_preview_and_skill() -> None:
+    """展示字段：命令预览/意图/技能身份/结果摘要，命令里的凭据被掩码。"""
+    result = _build(tool_audits=[_audit(1)])
+    audit = result["tool_audits"][0]
+
+    assert audit["skill_key"] == "mss-host-exec"
+    assert audit["skill_name"] == "mss-host-exec"
+    # command_text 存在时以审核命令为准
+    assert audit["command_preview"].startswith("mongosh")
+    assert audit["intent"] == "READ-CONF-STATE"
+    assert audit["adjudication_reason"].startswith("命中高风险规则")
+    assert audit["adjudicator_ref"].startswith("so:")
+    assert audit["output_preview"] == "规则命中的证据片段"
+
+
+def test_command_preview_falls_back_to_argv_and_masks_secrets() -> None:
+    audit = _audit(1)
+    audit.diagnostic_json = None
+    audit.adjudication_decision = None
+    result = _build(tool_audits=[audit])
+    audit = result["tool_audits"][0]
+    assert audit["command_preview"] == ARGV_SECRET
+    # 预览是脱敏后的展示字段；原始参数（含 ticket）只在 include_internal 分支出现。
+    assert "mssb_REALSECRET123" not in (audit["command_preview"] or "")
+
+
+def test_no_permission_view_masks_interrupts() -> None:
+    """无审计权限时，中断提示与提案里的 ticket 必须掩码；有权限时保留原文。"""
+    interrupt = _interrupt(1)
+    interrupt.prompt_text = f"命令执行需人工确认： --action list --ticket {TICKET}"
+    interrupt.proposal_json = {"command": f"--action list --ticket {TICKET}", "reason": "排查"}
+
+    full = _build(interrupts=[interrupt])["interrupts"][0]
+    assert TICKET in full["prompt_text"]
+    assert TICKET in full["proposal"]["command"]
+
+    slim = _build(interrupts=[interrupt], include_internal=False)["interrupts"][0]
+    assert TICKET not in json.dumps(slim, ensure_ascii=False)
+    assert slim["prompt_text"].endswith("--action list --ticket ****")
+    assert slim["proposal"]["command"].endswith("--ticket ****")
+    assert slim["proposal"]["reason"] == "排查"
+
+
+def test_no_permission_view_masks_adjudication_command_text() -> None:
+    """审核对象本身含 ticket 时，对外只给掩码后的 command_text / reason。"""
+    audit = _audit(1)
+    audit.diagnostic_json["adjudication"]["command_text"] = f"mss-cli --ticket {TICKET} exec"
+    audit.diagnostic_json["adjudication"]["reason"] = f"操作意图 READ-CONF-STATE；执行 mss-cli --ticket {TICKET} exec"
+
+    slim = _build(tool_audits=[audit], include_internal=False)["tool_audits"][0]
+    assert TICKET not in json.dumps(slim, ensure_ascii=False)
+    assert slim["adjudication"]["command_text"] == "mss-cli --ticket **** exec"
+    assert TICKET not in slim["adjudication_reason"]
+    assert slim["intent"] == "READ-CONF-STATE"
+    assert slim["adjudication"]["decision"] == "ASK_HUMAN"
+    assert slim["command_preview"] == "mss-cli --ticket **** exec"
+    WebchatTrajectory.model_validate(_build(tool_audits=[audit], include_internal=False))
+
+
+def test_safe_preview_survives_when_internal_fields_off() -> None:
+    result = _build(tool_audits=[_audit(1)], include_internal=False)
+    audit = result["tool_audits"][0]
+    assert "args_preview" not in audit
+    assert audit["command_preview"].startswith("mongosh")
+    assert audit["output_preview"]
+    assert audit["adjudication"]["decision"] == "ASK_HUMAN"

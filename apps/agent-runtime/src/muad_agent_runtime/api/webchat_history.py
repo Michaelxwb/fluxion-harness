@@ -348,11 +348,12 @@ async def get_conversation_trajectory(
     entry_id: EntryId,
     entry_agnostic: EntryAgnostic = False,
     channel_types: ChannelTypes = None,
+    include_internal: bool = True,
 ) -> ApiResponse[dict[str, Any]]:
     """API-13 / FX-01：会话级执行轨迹聚合（核属后四段式只读视图）。
 
-    事件 / 工具审计 / 中断 / 工件按 seq / 时间升序合并；工具事件白名单投影，
-    `args_preview_json` 等 argv 掩码不外泄。核属与保留期裁决同详情接口。
+    事件只保留审计轮廓族；工具审计始终带审核诊断 `adjudication`（决策/来源/规则引用/
+    命令哈希等）。`include_internal=false` 时省略 payload、参数、证据、存储键等明细。
     """
     webchat = await _webchat_settings(settings_client, tenant_id)
     view = await WebchatHistoryService(session).get_trajectory(
@@ -366,6 +367,7 @@ async def get_conversation_trajectory(
         ),
         conversation_id,
         policy=_conversation_policy(webchat),
+        include_internal=include_internal,
     )
     return ok(request.app.state.message_catalog, view)
 

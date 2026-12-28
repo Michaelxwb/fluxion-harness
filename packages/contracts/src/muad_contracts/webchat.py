@@ -720,7 +720,7 @@ class WebchatClientConfig(WebchatContract):
 
 
 class WebchatTrajectoryEvent(WebchatContract):
-    """会话轨迹事件轮廓：只暴露事件元信息，**不含 payload / 内部事件正文**。"""
+    """会话轨迹事件轮廓；`payload` 为事件负载明细，默认返回，可关。"""
 
     event_id: UUID
     seq: ChatCount
@@ -728,11 +728,29 @@ class WebchatTrajectoryEvent(WebchatContract):
     event_type: ChatText
     stream_type: ChatText | None = None
     artifact_id: UUID | None = None
+    payload: JsonValue | None = None
     created_at: AwareDatetime
 
 
+class WebchatTrajectoryAdjudication(WebchatContract):
+    """审核诊断：与 Console 事件详情的 EventAdjudication 同构，`decision` 必有。"""
+
+    decision: ChatText
+    source: ChatText | None = None
+    reason: StrictStr | None = None
+    latency_ms: ChatCount | None = None
+    mode: ChatText | None = None
+    domain: ChatText | None = None
+    domain_mode: ChatText | None = None
+    global_mode: ChatText | None = None
+    on_unavailable: ChatText | None = None
+    adjudicator_ref: ChatText | None = None
+    final_command_hash: ChatText | None = None
+    command_text: StrictStr | None = None
+
+
 class WebchatTrajectoryToolAudit(WebchatContract):
-    """工具调用审计：白名单投影，**绝不含 args_preview_json 等 argv 掩码字段**。"""
+    """工具调用审计：始终返回审核诊断 `adjudication`；参数/证据明细默认返回，可关。"""
 
     audit_id: UUID
     run_id: UUID
@@ -747,6 +765,21 @@ class WebchatTrajectoryToolAudit(WebchatContract):
     exit_code: int | None = None
     risk_level: ChatText | None = None
     adjudication_decision: ChatText | None = None
+    adjudication: WebchatTrajectoryAdjudication | None = None
+    #: 界面展示用的命令预览：从 `command_field` 指向的指令提取并做掩码，始终返回。
+    command_preview: StrictStr | None = None
+    intent: ChatText | None = None
+    adjudication_reason: StrictStr | None = None
+    adjudicator_ref: ChatText | None = None
+    final_command_hash: ChatText | None = None
+    #: 技能身份（当前 `tool_kind=SKILL` 时取自参数的 `skill_key`）。
+    skill_key: ChatText | None = None
+    skill_name: ChatText | None = None
+    #: 执行结果摘要（掩码 + 截断），始终返回。
+    output_preview: StrictStr | None = None
+    args_preview: JsonValue | None = None
+    evidence_preview: StrictStr | None = None
+    error_message: StrictStr | None = None
     error_code: ChatText | None = None
     artifact_id: UUID | None = None
     start_time: AwareDatetime
@@ -769,7 +802,7 @@ class WebchatTrajectoryInterrupt(WebchatContract):
 
 
 class WebchatTrajectoryArtifact(WebchatContract):
-    """工件元信息：**不含 storage_key / metadata_json**；`checksum` 供下载校验。"""
+    """工件元信息；`storage_key`/`metadata` 默认返回，可关。`checksum` 供下载校验。"""
 
     artifact_id: UUID
     run_id: UUID | None = None
@@ -780,15 +813,22 @@ class WebchatTrajectoryArtifact(WebchatContract):
     preview: StrictStr | None = None
     logical_file_id: UUID
     version: ChatPositiveCount
+    storage_key: ChatText | None = None
+    metadata: JsonValue | None = None
     created_at: AwareDatetime
 
 
 class WebchatTrajectory(WebchatContract):
-    """API-13 / FX-01 会话级执行轨迹聚合：四段式，各段按 seq / 时间升序。"""
+    """API-13 / FX-01 会话级执行轨迹聚合：四段式，各段按 seq / 时间升序。
+
+    `events` 只保留与审计轮廓一致的事件族（消息 / 工具 / 模型 / 提交操作），
+    `run_ids` 给出本页涉及的执行 id 序列（按首次出现顺序），便于按 run 对账。
+    """
 
     conversation_id: UUID
     last_seq: ChatCount
     through_seq: ChatCount
+    run_ids: list[UUID] = Field(default_factory=list)
     events: list[WebchatTrajectoryEvent] = Field(default_factory=list)
     tool_audits: list[WebchatTrajectoryToolAudit] = Field(default_factory=list)
     interrupts: list[WebchatTrajectoryInterrupt] = Field(default_factory=list)

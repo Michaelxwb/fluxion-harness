@@ -205,6 +205,7 @@ def _read_scope(
     *,
     entry_agnostic: bool = False,
     channel_types: Sequence[str] | None = None,
+    include_internal: bool = False,
 ) -> dict[str, str]:
     """入口显式读取的核属维度（与 TASK-050 内部端点的查询参数同形）。
 
@@ -220,6 +221,8 @@ def _read_scope(
         params["entry_agnostic"] = "true"
     if channel_types:
         params["channel_types"] = ",".join(channel_types)
+    # 显式下发：内部端点默认返回明细，对外入口必须显式关闭，避免把原始参数带出去。
+    params["include_internal"] = "true" if include_internal else "false"
     return params
 
 
@@ -530,8 +533,13 @@ class RuntimeClient:
         entry_id: UUID,
         entry_agnostic: bool = False,
         channel_types: Sequence[str] | None = None,
+        include_internal: bool = False,
     ) -> dict[str, Any]:
-        """API-13 / FX-01 会话级执行轨迹聚合（入口显式；跨入口按 user + Agent）。"""
+        """API-13 / FX-01 会话级执行轨迹聚合（入口显式；跨入口按 user + Agent）。
+
+        `include_internal=False`（对外默认）：只回安全预览与审核诊断，原始参数/存储键
+        仅对持有服务令牌的审计方可见。
+        """
         return await self._get_internal_json(
             INTERNAL_TRAJECTORY_PATH.format(conversation_id=conversation_id),
             tenant_id,
@@ -541,6 +549,7 @@ class RuntimeClient:
                 entry_id,
                 entry_agnostic=entry_agnostic,
                 channel_types=channel_types,
+                include_internal=include_internal,
             ),
         )
 
