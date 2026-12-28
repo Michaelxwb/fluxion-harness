@@ -1189,6 +1189,12 @@ async def operation_groups(tenant: TenantContext, audit_seed: AuditSeed) -> Asyn
               FROM runtime.run_record WHERE id = :run_id
         """), {"deleted_run": deleted_run, "run_id": run_id})
         await session.execute(text("""
+            INSERT INTO task.task_event (tenant_id, entity_type, entity_id, seq, event_type, trace_id)
+            VALUES (:foreign, 'EXECUTION', :task, 1, 'QUEUED', 'foreign'),
+                   (:tenant, 'EXECUTION', :task, 3, 'QUEUED', 'later'),
+                   (:tenant, 'EXECUTION', :task, 2, 'QUEUED', 'historical')
+        """), {"foreign": f"other-{run_id}", "task": run_id, "tenant": tenant.tenant_id})
+        await session.execute(text("""
             INSERT INTO runtime.egress_audit
                    (id, tenant_id, run_id, task_id, user_id, operation, result_status, is_deleted,
                     target_type, target, policy_decision, create_time)
@@ -1197,11 +1203,13 @@ async def operation_groups(tenant: TenantContext, audit_seed: AuditSeed) -> Asyn
         """), [
             {"id": audit_id, "tenant": owner, "run": run, "task": task, "user": audit_seed.user_id,
              "action": action, "status": status, "deleted": deleted, "offset": offset,
-             "decision": "DENY" if status == "BLOCKED" else "ALLOW"}
+             "decision": "DENY" if status in {"BLOCKED", "DENIED"} else "ALLOW"}
             for audit_id, owner, run, task, action, status, deleted, offset in [
                 (uuid.uuid4(), tenant.tenant_id, run_id, None, "WEBCHAT", "OK", False, 1),
                 (task_first, tenant.tenant_id, run_id, run_id, "task-blocked", "BLOCKED", False, 2),
                 (task_last, tenant.tenant_id, run_id, run_id, "task-latest", "OK", False, 2),
+                (uuid.uuid4(), tenant.tenant_id, run_id, run_id, "task-denied", "DENIED", False, 1),
+                (uuid.uuid4(), tenant.tenant_id, run_id, run_id, "task-failed", "FAILED", False, 0),
                 (uuid.uuid4(), tenant.tenant_id, deleted_run, None, "orphan", "OK", False, 3),
                 (uuid.uuid4(), tenant.tenant_id, run_id, None, "deleted", "BLOCKED", True, 4),
                 (uuid.uuid4(), other_tenant, run_id, None, "foreign", "BLOCKED", False, 4),
@@ -1224,10 +1232,12 @@ async def test_operation_group_ownership_and_page_boundaries(
     client: AsyncClient, tenant: TenantContext, operation_groups: AuditSeed
 ) -> None:
     first, second, empty = [
-        await _page(client, tenant, page=page, page_size=2) for page in (1, 2, 3)
+        await _page(client, tenant, page=page, page_size=2, include_filter_options=page == 1)
+        for page in (1, 2, 3)
     ]
     assert first["total"] == second["total"] == empty["total"] == 4
     assert empty["items"] == []
+    assert first["filter_options"]["result_statuses"] == ["BLOCKED", "DENIED", "FAILED", "SUCCESS"]
     orphan, task = first["items"]
     run, config = second["items"]
     assert (orphan["audit_type"], orphan["action"]) == ("EGRESS", "orphan")
@@ -1235,15 +1245,22 @@ async def test_operation_group_ownership_and_page_boundaries(
     assert (run["audit_type"], run["result_status"]) == ("RUN", "SUCCESS")
     assert run["audit_id"] == str(operation_groups.run_id)
     assert task["run_id"] == task["task_id"] == run["audit_id"]
+    # 归属 UUID 相同但缺失执行行时，按请求 task_id 取历史证据，不能借用对话的追踪号。
+    assert orphan["trace_id"] == run["trace_id"] == operation_groups.trace_id
+    assert task["trace_id"] == "historical"
     assert (task["audit_type"], task["action"], task["result_status"]) == ("EGRESS", "task-latest", "BLOCKED")
-    assert (task["egress_count"], task["egress_blocked_count"]) == (2, 1)
+    assert (task["egress_count"], task["egress_blocked_count"]) == (4, 2)
     assert (run["egress_count"], run["egress_blocked_count"]) == (2, 1)
+    assert (await _page(client, tenant, trace_id="historical"))["items"] == [task]
 
     detail = {"view": "detail", "audit_type": "EGRESS"}
     run_calls = await _page(client, tenant, run_id=run["audit_id"], **detail)
     task_calls = await _page(client, tenant, task_id=task["task_id"], **detail)
     assert [item["action"] for item in run_calls["items"]] == ["WEBCHAT", "mcp.tool"]
-    assert [item["action"] for item in task_calls["items"]] == ["task-latest", "task-blocked"]
+    assert [item["action"] for item in task_calls["items"]] == [
+        "task-latest", "task-blocked", "task-denied", "task-failed"
+    ]
+    assert {item["trace_id"] for item in task_calls["items"]} == {"historical"}
     assert task_calls["items"][0]["audit_id"] == task["audit_id"]
 
 
@@ -1265,4 +1282,15 @@ async def test_operation_filters_apply_before_egress_aggregation(
     blocked = await _page(client, tenant, result_status="BLOCKED")
     (task,) = blocked["items"]
     assert blocked["total"] == 1 and task["action"] == "task-blocked"
-    assert task["result_status"] == "BLOCKED" and "egress_count" not in task
+    assert task["result_status"] == "BLOCKED" and task["trace_id"] == "historical"
+    assert "egress_count" not in task
+
+    task_id = await _seed_task_run(tenant.tenant_id, operation_groups, task_id=operation_groups.run_id)
+    async with get_session_factory().begin() as session:
+        await session.execute(
+            text("UPDATE task.task_execution SET trace_id='' WHERE tenant_id=:tenant AND id=:task"),
+            {"tenant": tenant.tenant_id, "task": task_id},
+        )
+    # 仅筛受阻请求时，成功的执行未并入列表，空串仍阻止历史回退。
+    replay = await _page(client, tenant, result_status="BLOCKED")
+    assert replay["items"] == [{**task, "trace_id": ""}]

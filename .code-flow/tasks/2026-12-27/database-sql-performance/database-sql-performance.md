@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～010 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～011 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -708,7 +708,7 @@ FEAT-03 · API-03。沿用仓储的 _where、_list_source、_operation_source �
 
 ## TASK-011: 单独核算审计出网追踪成本并裁决是否调整
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-010
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#32-方案选型, database-sql-performance.backend.design.md#性能设计, database-sql-performance.backend.design.md#53-未决问题
 - **Scenarios**: S-02, S-03, B-01, E-02
@@ -747,8 +747,8 @@ FEAT-03 · API-03。先在 010 的实现复现 128 个无直接追踪号的 Task
 
 ### Checklist
 
-- [ ] 保存 count、page、filter_options 的来源分项，核对归属、字段显隐、代表请求、排序、总数和选项。
-- [ ] 同时对照 010 与纯修复版，记录采用或保留理由及剩余成本。用小样本核完整请求成本，019 统一复核 FEAT-03。
+- [x] 保存 count、page、filter_options 的来源分项，核对归属、字段显隐、代表请求、排序、总数和选项。
+- [x] 同时对照 010 与纯修复版，记录采用或保留理由及剩余成本。用小样本核完整请求成本，019 统一复核 FEAT-03。
 
 ### Spec Delta
 
@@ -759,10 +759,15 @@ FEAT-03 · API-03。先在 010 的实现复现 128 个无直接追踪号的 Task
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T12:49:26.326Z] started tests=f333b81bdf1e
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [出网回查裁决](database-sql-performance.011-egress.md)。候选在两档各 75 对语句、512 个 HTTP 输入及 37 项查询回归通过。小租户含选项首页 532 → 1,286 块，两档均回退且缺真实频率。保留 010 的出网逻辑，仅合入回归与证据。
+- 2026-12-28T12:54:41.557Z PASS commands=1/1 executed=1 deduped=0 elapsed=16656ms tests=f333b81bdf1e head=f54a1d96b3b9 dirty=1
+  - sql-011 PASS exit=0
+- 保留版在隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 49 项，未跳过。证据包 55 个文件校验和离线复算通过。未运行人工浏览器验收。
+
 
 ## TASK-012: 让管理、本人和 WebChat 列表仅解析页内任务快照
 
