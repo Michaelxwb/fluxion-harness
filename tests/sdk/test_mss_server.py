@@ -137,6 +137,51 @@ async def test_admin_mutation_is_rejected_without_any_credential() -> None:
     assert raised.value.detail.get("reason") == "admin_api_read_only"
 
 
+async def test_path_normalization_bypasses_are_rejected() -> None:
+    """urljoin/服务端会消解点段、重复斜杠、编码，判定与实发路径必须一致。"""
+    for path in (
+        "/api/./admin/session/open",
+        "/api/x/../admin/session/open",
+        "/api/../internal/health",
+        "/api//admin/session/open",
+        "/api/%2e%2e/internal/health",
+        "/api/admin/session/open?x=1",
+        "/api/admin/session/open#frag",
+    ):
+        with pytest.raises(PlatformAuthError) as raised:
+            await MSSServerAdapter().prepare_request(
+                _platform(), None, _request(path, method="GET"), _secret(token="tok-123")
+            )
+        assert raised.value.code == "PLATFORM_TARGET_INVALID", path
+
+
+async def test_admin_prefix_match_ignores_case_and_trailing_slash() -> None:
+    adapter = MSSServerAdapter()
+    admin = _secret(
+        username="ai-user",
+        password="ai-pass",
+        admin_username="admin",
+        admin_password="admin-pass",
+        admin_token="adm-token",
+    )
+    for path in ("/api/ADMIN/session/open", "/api/Admin/session/open", "/api/admin"):
+        with pytest.raises(PlatformAuthError) as raised:
+            await adapter.prepare_request(_platform(), None, _request(path, method="POST"), admin)
+        assert raised.value.detail.get("reason") == "admin_api_read_only", path
+    prepared = await adapter.prepare_request(
+        _platform(), None, _request("/api/admin", method="GET"), admin
+    )
+    assert prepared.headers["X-Mss-Admin-Token"] == "adm-token"
+
+
+async def test_prepared_url_matches_validated_path() -> None:
+    """URL 直接由已校验路径拼接，避免任何库层面的路径归一化。"""
+    prepared = await MSSServerAdapter().prepare_request(
+        _platform(), None, _request("/api/v1/ai/exec"), _secret(token="tok-123")
+    )
+    assert prepared.url == "https://mss.example/api/v1/ai/exec"
+
+
 async def test_path_outside_allowlist_is_rejected() -> None:
     with pytest.raises(PlatformAuthError) as raised:
         await MSSServerAdapter().prepare_request(

@@ -84,7 +84,7 @@ sequenceDiagram
 
 约束：
 
-- 路径必须相对、无 `..`、无空白、无 scheme（否则 `PLATFORM_HTTP_TARGET_REQUIRED`）；
+- 路径必须以 `/` 开头，禁止 `.`/`..` 段、重复斜杠、反斜杠、query/fragment、空白、百分号编码与 scheme（否则 `PLATFORM_HTTP_TARGET_REQUIRED`/`PLATFORM_TARGET_INVALID`）；校验与实际发送使用同一条未归一化路径，不交给 URL 库消解；
 - 请求体 ≤ 1 MiB，响应体截断到 256 KiB（`truncated: true`）；
 - 子进程只能透传 `X-Mss-Session-Ticket`，`Authorization`/`Cookie` 等一律丢弃、由平台生成；
 - 非 2xx 不抛异常，原样交给技能判定（技能侧再归一为 `http_401` 等）；

@@ -3485,8 +3485,8 @@ packages/platform-sdk/src/muad_platform_sdk/skill_access.py,47,_QUERY_METHODS,fr
 packages/platform-sdk/src/muad_platform_sdk/skill_access.py,48,_MAX_REQUEST_BYTES,1024 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/platform-sdk/src/muad_platform_sdk/skill_access.py,49,_MAX_RESPONSE_BYTES,256 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/platform-sdk/src/muad_platform_sdk/skill_access.py,50,_DEFAULT_TIMEOUT_SECONDS,20.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/platform-sdk/src/muad_platform_sdk/skill_access.py,184,SELECTED,'SELECTED',python-constant,code,状态或错误码，不是时间参数
-packages/platform-sdk/src/muad_platform_sdk/skill_access.py,185,NONE,'NONE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/platform-sdk/src/muad_platform_sdk/skill_access.py,189,SELECTED,'SELECTED',python-constant,code,状态或错误码，不是时间参数
+packages/platform-sdk/src/muad_platform_sdk/skill_access.py,190,NONE,'NONE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 packages/platform-sdk/src/muad_platform_sdk/skill_bridge.py,37,BROKER_BUDGET_EXCEEDED,'PLATFORM_SESSION_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/platform-sdk/src/muad_platform_sdk/skill_bridge.py,38,BROKER_INTERNAL_ERROR,'broker_internal_error',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/platform-sdk/src/muad_platform_sdk/skill_bridge.py,39,MAX_BROKER_CONNECTIONS,8,python-constant,code,协议标识、枚举、schema、文本或实现常量

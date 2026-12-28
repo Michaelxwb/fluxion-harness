@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import json
 from typing import Literal
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
@@ -138,19 +138,50 @@ def _base_url(platform: PlatformConfig, settings: MSSettings) -> str:
     return raw
 
 
+def _normalize_path(path: str) -> str:
+    """严格校验并归一化相对路径，保证"判定路径 == 实际发送路径"。
+
+    拒绝一切可被 HTTP 库或服务端重新解释的形式：点段（`.`/`..`）、重复斜杠、
+    百分号编码、反斜杠、query/fragment、空白与控制字符。不依赖 urljoin 做
+    归一化——它会把点段消解成另一条路径，使白名单/管理判定与实际请求不一致。
+    """
+    text = (path or "").strip()
+    if (
+        not text.startswith("/")
+        or text.startswith("//")
+        or "://" in text
+        or "\\" in text
+        or "//" in text
+        or "?" in text
+        or "#" in text
+        or "%" in text
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in text)
+        or any(part in {"..", "."} for part in text.split("/"))
+    ):
+        raise PlatformAuthError("PLATFORM_TARGET_INVALID", detail={"reason": "path_not_normalized"})
+    return text
+
+
 def _resolve_url(platform: PlatformConfig, settings: MSSettings, path: str) -> str:
     base = _base_url(platform, settings)
-    if not path or not path.startswith("/") or path.startswith("//") or "\\" in path or "://" in path:
-        raise PlatformAuthError("PLATFORM_TARGET_INVALID")
-    return urljoin(base.rstrip("/") + "/", path.lstrip("/"))
+    return base.rstrip("/") + path
+
+
+def _matches_prefix(path: str, prefixes: list[str]) -> bool:
+    """前缀匹配大小写不敏感、容忍无尾斜杠，避免 /api/ADMIN 或 /api/admin 漏判。"""
+    lowered = path.lower()
+    return any(
+        lowered == prefix.rstrip("/").lower() or lowered.startswith(prefix.lower())
+        for prefix in prefixes
+    )
 
 
 def _path_allowed(settings: MSSettings, path: str) -> bool:
-    return any(path.startswith(prefix) for prefix in settings.request_path_allowlist)
+    return _matches_prefix(path, settings.request_path_allowlist)
 
 
 def _is_admin_path(settings: MSSettings, path: str) -> bool:
-    return any(path.startswith(prefix) for prefix in settings.admin_path_prefixes)
+    return _matches_prefix(path, settings.admin_path_prefixes)
 
 
 def _assert_target_allowed(settings: MSSettings, path: str, method: str) -> None:
@@ -252,9 +283,10 @@ class MSSServerAdapter:
     ) -> PreparedRequest:
         settings = _settings(platform)
         method = (request.target.method or "").upper()
-        path = request.target.path
-        if method not in _HTTP_METHODS or not path:
+        if method not in _HTTP_METHODS or not request.target.path:
             raise PlatformAuthError("PLATFORM_HTTP_TARGET_REQUIRED")
+        # 先归一化再判定，之后 URL 与凭据选择都复用同一条路径，杜绝"判定≠实发"。
+        path = _normalize_path(request.target.path)
         _assert_target_allowed(settings, path, method)
         url = _resolve_url(platform, settings, path)
         headers = {"Accept": "application/json"}

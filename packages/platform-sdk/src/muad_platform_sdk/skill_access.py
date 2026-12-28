@@ -51,12 +51,17 @@ _DEFAULT_TIMEOUT_SECONDS = 20.0
 
 
 def _platform_target_path(path: str) -> str:
+    """代理路径只接受原样可发送的绝对路径：不信任何会被重新解释的写法。"""
     text = (path or "").strip()
     if (
         not text.startswith("/")
         or text.startswith("//")
         or "://" in text
         or "\\" in text
+        or "//" in text
+        or "?" in text
+        or "#" in text
+        or "%" in text
         or any(part in {"..", "."} for part in text.split("/"))
         or any(ch.isspace() for ch in text)
     ):

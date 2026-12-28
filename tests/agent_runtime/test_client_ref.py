@@ -223,32 +223,44 @@ def _load_migration():
     return module
 
 
-def test_migration_0074_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch) -> None:
+class _RecordingOp:
+    """记录迁移 op 调用，避免依赖真实数据库。"""
+
+    def __init__(self, calls: list[tuple[str, tuple, dict]]) -> None:
+        self._calls = calls
+
+    def add_column(self, *args, **kwargs) -> None:
+        self._calls.append(("add_column", args, kwargs))
+
+    def create_index(self, *args, **kwargs) -> None:
+        self._calls.append(("create_index", args, kwargs))
+
+    def drop_index(self, *args, **kwargs) -> None:
+        self._calls.append(("drop_index", args, kwargs))
+
+    def drop_column(self, *args, **kwargs) -> None:
+        self._calls.append(("drop_column", args, kwargs))
+
+
+def _run_migration(monkeypatch: pytest.MonkeyPatch) -> tuple[object, list[tuple[str, tuple, dict]]]:
     module = _load_migration()
+    calls: list[tuple[str, tuple, dict]] = []
+    monkeypatch.setattr(module, "op", _RecordingOp(calls))
+    return module, calls
+
+
+def test_migration_0074_revision_follows_main_0073() -> None:
+    module = _load_migration()
+    # 主分支已占用 0073，本迁移必须顺延并指向它，否则 Alembic 双头。
     assert module.revision == "0074"
     assert module.down_revision == "0073"
 
-    calls: list[tuple[str, tuple, dict]] = []
 
-    class _FakeOp:
-        def add_column(self, *args, **kwargs) -> None:
-            calls.append(("add_column", args, kwargs))
-
-        def create_index(self, *args, **kwargs) -> None:
-            calls.append(("create_index", args, kwargs))
-
-        def drop_index(self, *args, **kwargs) -> None:
-            calls.append(("drop_index", args, kwargs))
-
-        def drop_column(self, *args, **kwargs) -> None:
-            calls.append(("drop_column", args, kwargs))
-
-    monkeypatch.setattr(module, "op", _FakeOp())
-
+def test_migration_0074_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch) -> None:
+    module, calls = _run_migration(monkeypatch)
     module.upgrade()
     module.downgrade()
     module.upgrade()
-
     assert [call[0] for call in calls] == [
         "add_column",
         "create_index",
@@ -258,17 +270,13 @@ def test_migration_0074_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch
         "create_index",
     ]
     # upgrade 两次的形状完全一致（可重复执行同一正向变更集）。
-    def _add_column_shape(call: tuple[str, tuple, dict]) -> tuple:
-        _, args, kwargs = call
-        column = args[1]
-        return (args[0], column.name, str(column.type), column.nullable, kwargs["schema"])
+    assert _call_shape(calls[0]) == _call_shape(calls[4])
+    assert _call_shape(calls[1]) == _call_shape(calls[5])
 
-    def _create_index_shape(call: tuple[str, tuple, dict]) -> tuple:
-        _, args, kwargs = call
-        return (args[0], args[1], tuple(args[2]), kwargs["unique"], str(kwargs["postgresql_where"]))
 
-    assert _add_column_shape(calls[0]) == _add_column_shape(calls[4])
-    assert _create_index_shape(calls[1]) == _create_index_shape(calls[5])
+def test_migration_0074_schema_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    module, calls = _run_migration(monkeypatch)
+    module.upgrade()
 
     table_name, column = calls[0][1][0], calls[0][1][1]
     assert table_name == "conversation"
@@ -284,6 +292,14 @@ def test_migration_0074_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch
     assert calls[1][2]["unique"] is True
     assert calls[1][2]["schema"] == "runtime"
     assert "is_deleted = false" in str(calls[1][2]["postgresql_where"]).lower()
+
+
+def _call_shape(call: tuple[str, tuple, dict]) -> tuple:
+    name, args, kwargs = call
+    if name == "add_column":
+        column = args[1]
+        return (name, args[0], column.name, str(column.type), column.nullable, kwargs["schema"])
+    return (name, args[0], args[1], tuple(args[2]), kwargs["unique"], str(kwargs["postgresql_where"]))
 
 
 # --- 3. 创建持久化 + 按 client_ref 查回 ------------------------------------------------
