@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～013 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～014 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -897,7 +897,7 @@ FEAT-05 · API-05。在 insert_shared 统计真实插入、同内容竞争、冲
 
 ## TASK-014: 评估控制提交失败时定位原续跑行的成本
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**:
@@ -934,8 +934,8 @@ FEAT-05 · API-05。分别计量真实拒绝与提交结果未知，只评估 _f
 
 ### Checklist
 
-- [ ] 保留两类失败的真实频率、操作身份、回滚和重试结果，核无重复结算或错误唤醒。
-- [ ] 对照完整失败处理事务与等待，单独记录采纳或保留原实现的理由。
+- [x] 保留两类失败的真实频率、操作身份、回滚和重试结果，核无重复结算或错误唤醒。
+- [x] 对照完整失败处理事务与等待，单独记录采纳或保留原实现的理由。
 
 ### Spec Delta
 
@@ -946,10 +946,15 @@ FEAT-05 · API-05。分别计量真实拒绝与提交结果未知，只评估 _f
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T13:20:20.122Z] started tests=edeef3988d8e
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [提交失败与续跑](database-sql-performance.014-control.md)。两类各 64 个计时输入全部核对。另验证真实 Worker 提交后丢响应、拒绝、租约失效、续跑范围及回滚恢复。历史缺少两类失败的业务频率，未知分支均时上升，保留原实现。
+- 2026-12-28T13:24:37.227Z PASS commands=1/1 executed=1 deduped=0 elapsed=13899ms tests=edeef3988d8e head=069a46f8e7ae dirty=1
+  - sql-014 PASS exit=0
+- 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 28 项，未跳过。另单跑新增 6 项通过。核账包离线复算通过。
+
 
 ## TASK-015: 评估到期扫描和逐行结算的整轮收益
 
