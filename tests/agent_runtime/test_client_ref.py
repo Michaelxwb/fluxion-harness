@@ -3,7 +3,7 @@
 覆盖：
 
 - 模型声明：`client_ref` 可空、`(tenant_id, client_ref) WHERE is_deleted = false` 部分唯一索引；
-- 迁移 0073：up → down → up 可逆且可重复（迁移链其余 revision 是 PG 专属，本机无 PG，
+- 迁移 0074：up → down → up 可逆且可重复（迁移链其余 revision 是 PG 专属，本机无 PG，
   因此用假 `op` 记录 Alembic 调用，验证 DDL 语句而不是整链执行）；
 - 创建链路持久化：`create_entry_conversation(..., client_ref=...)` 落库后可按 client_ref 查回；
 - 按 client_ref 软删：走既有 `ConversationDeletionService`（`is_deleted` 语义），删除后不再可查，
@@ -206,7 +206,7 @@ def test_conversation_declares_client_ref_with_partial_unique_index() -> None:
     assert "is_deleted = false" in str(predicate).lower()
 
 
-# --- 2. 迁移 0073 up → down → up ------------------------------------------------------
+# --- 2. 迁移 0074 up → down → up ------------------------------------------------------
 
 
 def _load_migration():
@@ -214,19 +214,19 @@ def _load_migration():
         Path(__file__).resolve().parents[2]
         / "migrations"
         / "versions"
-        / "0073_conversation_client_ref.py"
+        / "0074_conversation_client_ref.py"
     )
-    spec = importlib.util.spec_from_file_location("migration_0073", path)
+    spec = importlib.util.spec_from_file_location("migration_0074", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_migration_0073_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_migration_0074_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_migration()
-    assert module.revision == "0073"
-    assert module.down_revision == "0072"
+    assert module.revision == "0074"
+    assert module.down_revision == "0073"
 
     calls: list[tuple[str, tuple, dict]] = []
 
