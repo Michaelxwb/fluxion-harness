@@ -155,7 +155,7 @@ class RuntimeSnapshotStore:
                 .where(
                     RuntimeSnapshot.tenant_id == snapshot.tenant_id,
                     RuntimeSnapshot.content_hash == snapshot.content_hash,
-                    RuntimeSnapshot.is_deleted.is_(False),
+                    RuntimeSnapshot.is_deleted == sa.false(),
                 )
                 .with_for_update(read=True, key_share=True)
             )

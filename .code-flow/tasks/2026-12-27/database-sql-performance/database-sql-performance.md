@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～012 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～013 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -837,7 +837,7 @@ FEAT-04 · API-04。在 `TaskService.list` 复用同一 conditions 与 _LIST_COL
 
 ## TASK-013: 评估共享快照冲突查找的实际锁成本
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**:
@@ -873,8 +873,8 @@ FEAT-05 · API-05。在 insert_shared 统计真实插入、同内容竞争、冲
 
 ### Checklist
 
-- [ ] 记录冲突比例与每次成本，复核并发下只有同内容可复用且无悬空引用。
-- [ ] 按真实频率核净收益和等待，给出独立采用或保持现状的证据。
+- [x] 记录冲突比例与每次成本，复核并发下只有同内容可复用且无悬空引用。
+- [x] 按真实频率核净收益和等待，给出独立采用或保持现状的证据。
 
 ### Spec Delta
 
@@ -885,10 +885,15 @@ FEAT-05 · API-05。在 insert_shared 统计真实插入、同内容竞争、冲
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T13:11:42.117Z] started tests=b2e6ad0b8c7c
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [共享快照冲突](database-sql-performance.013-snapshot.md)。两组各 64 个计时请求逐项核完。原种子回读 5.5 → 5.5 块，增加不同内容后 631.53 → 8.53 块，完整请求 1,628.25 → 1,004.75 块。仅纳入冲突回读谓词，正常表无额外收益，持锁与 CPU 在 019 复核。
+- 2026-12-28T13:19:27.387Z PASS commands=1/1 executed=1 deduped=0 elapsed=7511ms tests=b2e6ad0b8c7c head=a16d1abe0176 dirty=1
+  - sql-013 PASS exit=0
+- 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 16 项，未跳过。两种分布、四个克隆的窗口与引用均核对通过，生产并发竞争率未知。
+
 
 ## TASK-014: 评估控制提交失败时定位原续跑行的成本
 
