@@ -40,8 +40,8 @@ def _secret(**payload: str) -> SecretValue:
     return SecretValue(value=json.dumps(payload), version="v1")
 
 
-def _request(path: str = "/api/v1/ai/exec") -> PlatformRequest:
-    return PlatformRequest(target=PlatformTarget(method="POST", path=path), payload={"q": 1})
+def _request(path: str = "/api/v1/ai/exec", method: str = "POST") -> PlatformRequest:
+    return PlatformRequest(target=PlatformTarget(method=method, path=path), payload={"q": 1})
 
 
 def test_adapter_identity_and_schemas() -> None:
@@ -89,7 +89,7 @@ async def test_admin_path_uses_admin_credential_and_token_header() -> None:
     prepared = await MSSServerAdapter().prepare_request(
         _platform(),
         None,
-        _request("/api/admin/state"),
+        _request("/api/admin/state", method="GET"),
         _secret(
             username="ai-user",
             password="ai-pass",
@@ -105,10 +105,53 @@ async def test_admin_path_uses_admin_credential_and_token_header() -> None:
 
 async def test_admin_path_without_admin_credential_falls_back_to_ai_credential() -> None:
     prepared = await MSSServerAdapter().prepare_request(
-        _platform(), None, _request("/api/admin/state"), _secret(token="tok-123")
+        _platform(), None, _request("/api/admin/state", method="GET"), _secret(token="tok-123")
     )
     assert prepared.headers["Authorization"] == "Bearer tok-123"
     assert "X-Mss-Admin-Token" not in prepared.headers
+
+
+async def test_admin_mutation_is_rejected_even_with_admin_credential() -> None:
+    """管理接口写操作（绑定/关闭会话）必须由人完成：注入凭据前就拒绝。"""
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        with pytest.raises(PlatformAuthError) as raised:
+            await MSSServerAdapter().prepare_request(
+                _platform(),
+                None,
+                _request("/api/admin/session/open", method=method),
+                _secret(
+                    admin_username="admin", admin_password="admin-pass", admin_token="adm-token"
+                ),
+            )
+        assert raised.value.code == "PLATFORM_ACCESS_DENIED"
+        assert raised.value.detail.get("reason") == "admin_api_read_only"
+
+
+async def test_admin_mutation_is_rejected_without_any_credential() -> None:
+    """没有凭据也不能把写请求打到管理路径：拒绝与凭据是否存在无关。"""
+    with pytest.raises(PlatformAuthError) as raised:
+        await MSSServerAdapter().prepare_request(
+            _platform(), None, _request("/api/admin/session/open", method="POST"), None
+        )
+    assert raised.value.code == "PLATFORM_ACCESS_DENIED"
+    assert raised.value.detail.get("reason") == "admin_api_read_only"
+
+
+async def test_path_outside_allowlist_is_rejected() -> None:
+    with pytest.raises(PlatformAuthError) as raised:
+        await MSSServerAdapter().prepare_request(
+            _platform(), None, _request("/internal/health"), _secret(token="tok-123")
+        )
+    assert raised.value.code == "PLATFORM_ACCESS_DENIED"
+    assert raised.value.detail.get("reason") == "path_not_allowed"
+
+
+async def test_validate_rejects_unsafe_path_prefixes() -> None:
+    adapter = MSSServerAdapter()
+    for bad in (["api/"], ["/api/../"], ["/api\\"], ["https://evil/"], []):
+        assert await adapter.validate(
+            _platform(request_path_allowlist=bad), PlatformSession()
+        ) is False
 
 
 async def test_authenticate_is_disabled_because_human_opens_session() -> None:
@@ -133,7 +176,10 @@ async def test_validate_rejects_invalid_configuration() -> None:
 async def test_credential_rejects_half_admin_password() -> None:
     with pytest.raises(PlatformAuthError) as raised:
         await MSSServerAdapter().prepare_request(
-            _platform(), None, _request("/api/admin/state"), _secret(username="u", password="p", admin_username="admin")
+            _platform(),
+            None,
+            _request("/api/admin/state", method="GET"),
+            _secret(username="u", password="p", admin_username="admin"),
         )
     assert raised.value.code == "CREDENTIAL_INVALID"
 

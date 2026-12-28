@@ -42,7 +42,9 @@ runtime，由平台用 Console 下发的凭证补鉴权头并代发；只有人�
 }
 ```
 
-- `/api/admin/*`（列机器）优先用 `admin_*`；没配则回落到 AI 凭据（若 mss-server 允许 AI 只读免 admin-token，就可直接用）。
+- `/api/admin/*`（列机器）等管理路径只允许**只读方法**：`GET` 用 `admin_*` 凭据，未配则回落到 AI 凭据（若 mss-server 允许 AI 只读免 admin-token，就可直接用）。
+- 管理路径的写操作（`POST/PUT/PATCH/DELETE`，如 `/api/admin/session/open|close`）一律拒绝（`PLATFORM_ACCESS_DENIED`，`reason=admin_api_read_only`）——绑定/关闭会话必须由人在管理台完成，管理凭据不进入技能侧。
+- 代理路径受白名单约束：`request_path_allowlist`（默认 `/api/`），`admin_path_prefixes`（默认 `/api/admin/`）；越界请求在注入凭据前拒绝（`reason=path_not_allowed`）。
 - `admin_username` 与 `admin_password` 必须成对出现，否则 `CREDENTIAL_INVALID`。
 
 ## 2. 涉及的代码

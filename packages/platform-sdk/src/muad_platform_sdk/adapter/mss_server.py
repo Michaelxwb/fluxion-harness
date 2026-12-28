@@ -27,6 +27,8 @@ from ..types import (
 from .mss_config import PlatformAuthError
 
 _HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+#: 管理接口只允许只读方法；写操作（绑定/关闭会话等）必须由人在管理台执行。
+_ADMIN_READ_METHODS = frozenset({"GET"})
 
 
 class MSSettings(BaseModel):
@@ -48,6 +50,23 @@ class MSSettings(BaseModel):
     )
     ticket_field: str = Field(default="ticket", min_length=1, title="预留：open 响应中的 ticket 字段名")
     timeout_seconds: int = Field(default=20, ge=1, le=120, title="请求超时秒数")
+    request_path_allowlist: list[str] = Field(
+        default_factory=lambda: ["/api/"], title="允许代理的路径前缀（白名单，其余一律拒绝）"
+    )
+    admin_path_prefixes: list[str] = Field(
+        default_factory=lambda: ["/api/admin/"], title="管理接口路径前缀（仅这些路径使用管理凭据）"
+    )
+
+    @model_validator(mode="after")
+    def _validate_path_prefixes(self) -> MSSettings:
+        for name in ("request_path_allowlist", "admin_path_prefixes"):
+            prefixes = getattr(self, name)
+            if not prefixes:
+                raise ValueError(f"{name} must not be empty")
+            for prefix in prefixes:
+                if not prefix.startswith("/") or ".." in prefix or "\\" in prefix or "://" in prefix:
+                    raise ValueError(f"{name} prefix must be an absolute path without traversal: {prefix}")
+        return self
 
 
 class MSSCredential(BaseModel):
@@ -126,9 +145,29 @@ def _resolve_url(platform: PlatformConfig, settings: MSSettings, path: str) -> s
     return urljoin(base.rstrip("/") + "/", path.lstrip("/"))
 
 
+def _path_allowed(settings: MSSettings, path: str) -> bool:
+    return any(path.startswith(prefix) for prefix in settings.request_path_allowlist)
+
+
+def _is_admin_path(settings: MSSettings, path: str) -> bool:
+    return any(path.startswith(prefix) for prefix in settings.admin_path_prefixes)
+
+
+def _assert_target_allowed(settings: MSSettings, path: str, method: str) -> None:
+    """路径白名单 + 管理接口只读：任何不满足的目标在注入凭据前拒绝。
+
+    管理接口的写操作（绑定/关闭会话等）必须由人在管理台完成，技能侧一律拒绝，
+    避免管理凭据被用于变更平台状态。
+    """
+    if not _path_allowed(settings, path):
+        raise PlatformAuthError("PLATFORM_ACCESS_DENIED", detail={"reason": "path_not_allowed"})
+    if _is_admin_path(settings, path) and method not in _ADMIN_READ_METHODS:
+        raise PlatformAuthError("PLATFORM_ACCESS_DENIED", detail={"reason": "admin_api_read_only"})
+
+
 def _headers_for_path(settings: MSSettings, credential: MSSCredential, path: str) -> dict[str, str]:
-    """管理台接口用管理凭据，其余走 AI 凭据；管理凭据缺省时回落到 AI 凭据。"""
-    if path.startswith("/api/admin/") and (
+    """管理台只读接口用管理凭据，其余走 AI 凭据；管理凭据缺省时回落到 AI 凭据。"""
+    if _is_admin_path(settings, path) and (
         credential.admin_token is not None or credential.admin_username is not None
     ):
         return _admin_headers(settings, credential)
@@ -216,6 +255,7 @@ class MSSServerAdapter:
         path = request.target.path
         if method not in _HTTP_METHODS or not path:
             raise PlatformAuthError("PLATFORM_HTTP_TARGET_REQUIRED")
+        _assert_target_allowed(settings, path, method)
         url = _resolve_url(platform, settings, path)
         headers = {"Accept": "application/json"}
         secret = _credential(credential)
