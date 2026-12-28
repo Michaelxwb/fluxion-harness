@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～008 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～009 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -558,7 +558,7 @@ FEAT-02 · API-02。仅调整 `TaskService._find_by_idempotency_key` 的未删�
   - sql-008 PASS exit=0
 ## TASK-009: 联验 WebChat 断流、附件、停止和跨服务提交
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-006, TASK-007, TASK-008
 - **Source**: database-sql-performance.backend.design.md#24-范围与边界, database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#252-功能验收场景, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**: S-01, S-07, E-01, E-05, E-06
@@ -612,8 +612,8 @@ FEAT-02 · API-02 · NFR-04。经真实 Gateway、Runtime、Worker、Redis 核�
 
 ### Checklist
 
-- [ ] 在真实 HTTP 受理后丢响应并复查持久事实。分开记录撤权与无效登录，重试不重复执行、投递或唤醒。
-- [ ] 小样本核对大租户 Run、Task 首次与重放四组入口，分开 Task 执行查重实际命中与未命中。核对小租户、竞争、拒绝、停止、附件和恢复的结果与成本，019 正式判定。
+- [x] 在真实 HTTP 受理后丢响应并复查持久事实。分开记录撤权与无效登录，重试不重复执行、投递或唤醒。
+- [x] 小样本核对大租户 Run、Task 首次与重放四组入口，分开 Task 执行查重实际命中与未命中。核对小租户、竞争、拒绝、停止、附件和恢复的结果与成本，019 正式判定。
 
 ### Spec Delta
 
@@ -624,10 +624,14 @@ FEAT-02 · API-02 · NFR-04。经真实 Gateway、Runtime、Worker、Redis 核�
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T12:28:07.270Z] started tests=d832933c9a3a
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [提交组合对照与复算](database-sql-performance.009-combined.md)。仅将 006、007、008 合到 004 对照树，四组八实例 1,792 个计时输入均已核对，20 项离线自检通过。大租户 Run 首次和重放均耗时上升，交 019 复核。172 项回归与 6 项真实 HTTP 验收通过。WebChat 经回环代理丢弃受理后响应，两种附件流程都只保留一个 Run 及一批文件。断流追尾、指定停止、重试旧停止、撤权 403、无效登录 401 和双登录删除都已核对。Worker 收到响应头后模拟读取失败，在正常和单次提示失败下均可经 PG 领取，领取后重放仍返回首次 QUEUED，仅尝试发布一次。未运行后台常驻轮询循环。合版后另做五项浏览器人工验收。
+- 2026-12-28T12:36:55.950Z PASS commands=2/2 executed=2 deduped=0 elapsed=131616ms tests=d832933c9a3a head=c2f7c4266bde dirty=1
+  - sql-009 PASS exit=0
+  - sql-009-http PASS exit=0
 
 ## TASK-010: 延后操作审计的 Task 追踪回查并精简筛选选项
 

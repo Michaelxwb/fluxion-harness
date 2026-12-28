@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_worker.application.submissions import (
@@ -20,13 +21,20 @@ from muad_agent_worker.application.submissions import (
     submission_fingerprint,
 )
 from muad_agent_worker.infrastructure.db import get_engine
-from muad_agent_worker.infrastructure.models.task import TaskExecution
+from muad_agent_worker.infrastructure.models.task import TaskDelivery, TaskEvent, TaskExecution
 from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
+from muad_agent_worker.infrastructure.wakeup_hint import RedisWakeupNotifier, Wakeup
+from muad_agent_worker.main import app
+from muad_agent_worker.worker.claimer import TaskClaimer
 from muad_api import AppError
+from muad_contracts import WAKEUP_CHANNEL_TASK, DeliveryRouteInput
 from muad_contracts.platform_settings import default_platform_settings
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
+from agent_worker.helpers import create_task_payload, internal_service_headers
+from tests.agent_runtime.http_server import serve_bound
 from tests.sql_capture import capture_sql
 
 COUNT_SUBMISSIONS = sa.text("SELECT count(*) FROM task.task_submission WHERE tenant_id = :tenant_id")
@@ -135,6 +143,71 @@ async def test_same_key_same_payload_replays_first_response(tenant: TenantContex
     assert first == second
     assert await _scalar(tenant, COUNT_TASKS) == 1
     assert await _scalar(tenant, COUNT_SUBMISSIONS) == 1
+
+
+async def _submitted_once(tenant: TenantContext, key: str) -> TaskSubmission:
+    async with tenant.session_factory() as session:
+        receipt = (await session.scalars(sa.select(TaskSubmission).where(
+            TaskSubmission.tenant_id == tenant.tenant_id,
+        ))).one()
+        assert receipt.idempotency_key == key and receipt.response_json["status"] == "QUEUED"
+        assert receipt.response_json["task_id"] == str(receipt.task_id)
+        for query in (
+            sa.select(TaskExecution.id).where(TaskExecution.tenant_id == tenant.tenant_id),
+            sa.select(TaskDelivery.execution_id).where(TaskDelivery.tenant_id == tenant.tenant_id),
+            sa.select(TaskEvent.entity_id).where(
+                TaskEvent.tenant_id == tenant.tenant_id, TaskEvent.event_type == "QUEUED",
+            ),
+        ):
+            assert (await session.scalars(query)).one() == receipt.task_id
+        return receipt
+
+
+@pytest.mark.parametrize("lose_hint", [False, True])
+async def test_lost_http_response_replays_after_polling_claim(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch, lose_hint: bool,
+) -> None:
+    request = create_task_payload(
+        tenant, delivery_route=DeliveryRouteInput(channel="WEBCHAT", bot_id="bot", external_user_id="user"),
+    )
+    body = request.model_dump(mode="json")
+    headers = internal_service_headers(tenant.tenant_id, **{"Idempotency-Key": request.idempotency_key})
+    attempts: list[tuple[str, str]] = []
+    delivered: list[int] = []
+
+    async def lose_response(response: httpx.Response) -> None:
+        assert response.status_code == 200
+        raise httpx.ReadError("lost task response", request=response.request)
+
+    async with (
+        Redis.from_url(tenant.settings.require_redis_url(), decode_responses=True) as redis,
+        serve_bound(app) as url,
+        httpx.AsyncClient(base_url=url, headers=headers) as client,
+    ):
+        assert await redis.ping()
+        publish = redis.publish
+
+        async def record(channel: str, message: str) -> int:
+            attempts.append((channel, message))
+            if lose_hint and len(attempts) == 1:
+                raise ConnectionError("lost wakeup")
+            delivered.append(await publish(channel, message))
+            return delivered[-1]
+
+        monkeypatch.setattr(redis, "publish", record)
+        monkeypatch.setattr(app.state, "wakeup_notifier", RedisWakeupNotifier(redis), raising=False)
+        client.event_hooks["response"].append(lose_response)
+        with pytest.raises(httpx.ReadError, match="lost task response"):
+            await client.post("/internal/tasks", json=body)
+        client.event_hooks["response"].remove(lose_response)
+        first = await _submitted_once(tenant, request.idempotency_key)
+        task = await TaskClaimer(tenant.session_factory, tenant.settings).claim_one("poller")
+        assert task and task.id == first.task_id and task.status == "RUNNING"
+        replay = await client.post("/internal/tasks", json=body)
+        assert replay.status_code == 200 and replay.json()["data"] == first.response_json
+    assert (await _submitted_once(tenant, request.idempotency_key)).id == first.id
+    assert attempts == [(WAKEUP_CHANNEL_TASK, Wakeup.SUBMITTED.value)]
+    assert len(delivered) == int(not lose_hint)
 
 
 @pytest.mark.parametrize(
