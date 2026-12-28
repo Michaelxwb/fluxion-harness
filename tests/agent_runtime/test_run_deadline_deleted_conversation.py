@@ -7,12 +7,15 @@ runtime 每个 tick 刷一条 `run_deadline_sweep_failed`。
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from datetime import timedelta
+from contextlib import aclosing
+from datetime import datetime, timedelta
 
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application import run_deadline
+from muad_agent_runtime.application.event_tail_hub import EventTailHub, NullWakeupHint
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
 from muad_api import AppError
@@ -108,15 +111,98 @@ async def test_deadline_sweep_isolates_a_failing_candidate(runtime_factory, monk
         assert row is not None
         row.deadline_at = sa.func.now() - timedelta(seconds=60)
 
-    original = run_deadline._expire_one
+    original = run_deadline.write_maintenance_failure
 
-    async def flaky(factory, candidate, now):  # type: ignore[no-untyped-def]
-        if candidate.id == first.id:
+    async def flaky(session: AsyncSession, run: RunRecord, code: str) -> int:
+        seq = await original(session, run, code)
+        if run.id == first.id:
             raise AppError("COMMON_INTERNAL_ERROR", "probe")
-        return await original(factory, candidate, now)
+        return seq
 
-    monkeypatch.setattr(run_deadline, "_expire_one", flaky)
-    assert await run_deadline.expire_runs(runtime_factory) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(run_deadline, "write_maintenance_failure", flaky)
+        assert await run_deadline.expire_runs(runtime_factory) == 1
     async with runtime_factory() as session:
         row = await session.get(RunRecord, second.id)
         assert row is not None and row.status == "FAILED"
+        pending = await session.get(RunRecord, first.id)
+        assert pending is not None and pending.status == "RUNNING" and pending.admission_released_at is None
+        assert (
+            await session.scalar(sa.select(CanonicalEvent.id).where(CanonicalEvent.run_id == first.id))
+            is None
+        )
+    assert await run_deadline.expire_runs(runtime_factory) == 1
+    assert await run_deadline.expire_runs(runtime_factory) == 0
+
+
+class _UnavailableHint(NullWakeupHint):
+    enabled = True
+
+    async def publish(self, payload: str) -> None:
+        raise ConnectionError("injected hint failure")
+
+
+async def test_two_sweeps_settle_once_and_remote_tail_recovers_lost_hint(
+    runtime_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, run = await seed_submission(runtime_factory)
+    await _expire_deadline(runtime_factory, run.id)
+    writer = EventTailHub(hint=_UnavailableHint())
+    reader = EventTailHub(session_factory=lambda: runtime_factory, fallback_poll_sec=30)
+    monkeypatch.setattr(run_deadline, "get_event_tail_hub", lambda: writer)
+    barrier = asyncio.Barrier(2)
+    original = run_deadline._expire_one
+
+    async def at_lock(
+        factory: async_sessionmaker[AsyncSession],
+        candidate: RunRecord,
+        now: datetime | None,
+    ) -> int:
+        await barrier.wait()
+        return await original(factory, candidate, now)
+
+    monkeypatch.setattr(run_deadline, "_expire_one", at_lock)
+    async with (
+        asyncio.timeout(10),
+        aclosing(writer),
+        aclosing(reader),
+        aclosing(reader.tail(tenant_id=run.tenant_id, conversation_id=run.conversation_id)) as stream,
+    ):
+        assert not (await anext(stream)).rows
+        async with asyncio.TaskGroup() as tasks:
+            scans = [tasks.create_task(run_deadline.expire_runs(runtime_factory)) for _ in range(2)]
+        assert sorted(task.result() for task in scans) == [0, 1]
+        assert writer.stats().hint_failures == 1
+        await reader._poll_channels()
+        events = (await anext(stream)).rows
+        assert sum(event.event_type == "RUN_FAILED" for event in events) == 1
+        assert await run_deadline.expire_runs(runtime_factory) == 0
+    async with runtime_factory() as session:
+        saved = await session.get(RunRecord, run.id)
+        assert saved is not None and saved.admission_released_at is not None
+
+
+async def test_sweep_skips_completed_candidate_and_drains_next_page(
+    runtime_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    runs = [(await seed_submission(runtime_factory))[2] for _ in range(5)]
+    for run in runs:
+        await _expire_deadline(runtime_factory, run.id)
+    async with runtime_factory.begin() as session:
+        saved = await session.get(RunRecord, runs[0].id, with_for_update=True)
+        assert saved is not None
+        saved.status = "COMPLETED"
+        saved.end_time = sa.func.now()
+    # 传入锁前的旧候选，锁内必须重读状态。
+    assert await run_deadline._expire_one(runtime_factory, runs[0], None) == 0
+    for expected in (2, 2, 0):
+        assert await run_deadline.expire_runs(runtime_factory, limit=2) == expected
+    async with runtime_factory() as session:
+        failed = await session.scalars(
+            sa.select(CanonicalEvent.run_id).where(
+                CanonicalEvent.run_id.in_([run.id for run in runs]),
+                CanonicalEvent.event_type == "RUN_FAILED",
+            )
+        )
+        assert sorted(failed) == sorted(run.id for run in runs[1:])

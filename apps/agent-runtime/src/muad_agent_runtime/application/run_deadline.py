@@ -9,7 +9,7 @@ from uuid import UUID, uuid5
 
 from muad_contracts import RunStatus
 from muad_logging import get_logger
-from sqlalchemy import func, select, update
+from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactory
@@ -39,7 +39,7 @@ async def expire_runs(factory: SessionFactory, *, now: datetime | None = None, l
                 .where(
                     RunRecord.status.in_(ACTIVE_STATUSES),
                     RunRecord.deadline_at <= func.now(),
-                    RunRecord.is_deleted.is_(False),
+                    RunRecord.is_deleted == false(),
                 )
                 .order_by(RunRecord.deadline_at, RunRecord.id)
                 .limit(limit)
