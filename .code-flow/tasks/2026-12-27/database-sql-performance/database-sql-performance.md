@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～019 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。[018 Worker](database-sql-performance.018-worker.md) 672 条全部核账，固定放行 B 两序都慢，保留风险。[019 合版判定](database-sql-performance.019-combined.md) 已复算 114 对新样本与 54 对历史同版，15 项防退未过，停止放量。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～020 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。[018 Worker](database-sql-performance.018-worker.md) 672 条全部核账，固定放行 B 两序都慢，保留风险。[019 合版判定](database-sql-performance.019-combined.md) 已复算 114 对新样本与 54 对历史同版，15 项防退未过，停止放量。[020 回退](database-sql-performance.020-rollback.md) 七阶段核验通过。功能见证另记于 [场景清单](database-sql-performance.scenarios.md)。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -1268,7 +1268,7 @@ NFR-01、02、03 · TC-10。汇总各项采纳与保留记录，按 004 清单�
 
 ## TASK-020: 演练保留并发修复的分服务回退并交接人工验收
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-018, TASK-019
 - **Source**: database-sql-performance.backend.design.md#42-发布与回滚, database-sql-performance.backend.design.md#契约与演进, database-sql-performance.backend.design.md#24-范围与边界, database-sql-performance.backend.design.md#252-功能验收场景, database-sql-performance.backend.design.md#33-架构设计
 - **Scenarios**: S-01, S-07, E-01, E-05, E-06, S-02, S-03, B-01, E-02, S-04, S-05, B-02, E-03, S-06, E-04
@@ -1314,8 +1314,8 @@ NFR-03、04 · 设计 §4.2。用最终组合在隔离栈按服务演练纯修�
 
 ### Checklist
 
-- [ ] 留存三段读取对照和分服务撤回步骤，复核最终组合与 018、019 版本一致，确认无数据转换或补写。
-- [ ] 交付 13 项必验清单，017 纳入才追加 S-06、E-04。明确各项前置、脱敏证据位置和当前执行状态，未执行保留待验，等待用户验收和代码审查。
+- [x] 留存三段读取对照和分服务撤回步骤，复核最终组合与 018、019 版本一致，确认无数据转换或补写。
+- [x] 交付 13 项必验清单，017 纳入才追加 S-06、E-04。明确各项前置、脱敏证据位置和当前执行状态，未执行保留待验，等待用户验收和代码审查。
 
 ### Spec Delta
 
@@ -1326,7 +1326,11 @@ NFR-03、04 · 设计 §4.2。用最终组合在隔离栈按服务演练纯修�
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T19:50:46.282Z] started tests=059df540e7d3
 
 ### Verification
 
-- 尚未执行
+- 2026-12-29 同一清单完成七段真实服务切换与业务快照核验，另库七组双连接 49 例、补充契约 27 项均通过。证据包离线校验通过。[逐段撤回与交接](database-sql-performance.020-rollback.md) 已交付，13 项必验和另 2 项均交接浏览器执行。019 性能未通过。
+- 2026-12-28T19:55:57.655Z PASS commands=1/1 executed=1 deduped=0 elapsed=39240ms tests=059df540e7d3 head=3099e6d95d91 dirty=1
+  - sql-020 PASS exit=0
+- task finish 通过 173 项声明测试。仅代表声明回归与本项演练完成。保留 018、019 性能阻断，未归档、未发布。
