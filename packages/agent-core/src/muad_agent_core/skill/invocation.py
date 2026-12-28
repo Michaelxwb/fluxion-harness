@@ -15,8 +15,52 @@ import jsonschema
 from jsonschema import FormatChecker
 from muad_contracts import SkillInvocationContract
 from muad_contracts.skill_invocation import validate_skill_argv
+from pydantic import ValidationError
 
 ValidationPhase = Literal["shape", "rendered"]
+CONTRACT_MISSING = "CONTRACT_MISSING"
+CONTRACT_INVALID = "CONTRACT_INVALID"
+
+
+class SkillContractError(ValueError):
+    """A contract problem the caller translates into its own tool error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        detail: Mapping[str, Any],
+        retryable: bool,
+    ) -> None:
+        self.message = message
+        self.reason = reason
+        self.detail = dict(detail)
+        self.retryable = retryable
+        super().__init__(message)
+
+    @property
+    def diagnostic(self) -> dict[str, object] | None:
+        repair = self.detail.get("repair")
+        if self.reason in (CONTRACT_MISSING, CONTRACT_INVALID):
+            detail = {"reason": self.reason}
+            if repair == "REIMPORT_SKILL":
+                detail["repair"] = repair
+            return {"detail": detail, "action_owner": "ADMIN"}
+        if self.reason not in (
+            "CHANNEL_MISMATCH", "BOOLEAN_MUST_BE_FLAG", "MISSING_VALUE", "DUPLICATE_OPTION",
+            "INVALID_OPTION", "UNKNOWN_OPTION", "INVALID", "INVALID_TYPE", "INVALID_VALUE",
+            "INVALID_FORMAT", "MISSING_REQUIRED", "UNKNOWN_ARGUMENT", "POSITIONAL_NOT_SUPPORTED",
+            "SHORT_OPTION_NOT_SUPPORTED",
+        ):
+            return None
+        detail = {"reason": self.reason}
+        if repair in (
+            "FIX_SKILL_ARGV", "FIX_SKILL_INPUT", "PROVIDE_SKILL_ARGV",
+            "PROVIDE_SKILL_INPUT", "USE_DECLARED_CHANNEL", "USE_LONG_OPTIONS",
+        ):
+            detail["repair"] = repair
+        return {"detail": detail}
 
 
 class SkillInvocationError(ValueError):
@@ -56,6 +100,46 @@ class SkillInvocationError(ValueError):
         if self.detail:
             data["detail"] = dict(self.detail)
         return data
+
+
+def guard_skill_invocation(
+    frontmatter: Mapping[str, Any] | None,
+    *,
+    input_data: Mapping[str, Any],
+    argv: Sequence[str],
+) -> None:
+    """Validate the default entrypoint's declared channel and rendered values."""
+    raw = frontmatter.get("invocation_contract") if isinstance(frontmatter, Mapping) else None
+    if raw is None:
+        raise SkillContractError(
+            "Skill invocation contract is missing; re-import the Skill",
+            reason=CONTRACT_MISSING,
+            detail={"reason": CONTRACT_MISSING, "repair": "REIMPORT_SKILL"},
+            retryable=False,
+        )
+    try:
+        contract = SkillInvocationContract.model_validate(raw)
+    except ValidationError as exc:
+        raise SkillContractError(
+            "Skill invocation contract is invalid; re-import the Skill",
+            reason=CONTRACT_INVALID,
+            detail={"reason": CONTRACT_INVALID, "repair": "REIMPORT_SKILL"},
+            retryable=False,
+        ) from exc
+    try:
+        validate_skill_invocation(
+            contract,
+            input_data=input_data,
+            argv=argv,
+            phase="rendered",
+        )
+    except SkillInvocationError as exc:
+        raise SkillContractError(
+            f"{exc.field}: {exc.reason}",
+            reason=exc.reason,
+            detail=exc.as_detail(),
+            retryable=True,
+        ) from exc
 
 
 def validate_skill_invocation(

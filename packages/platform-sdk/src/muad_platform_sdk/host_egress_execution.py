@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import httpx
 from muad_contracts.shared_egress import FrozenIdentityBudgets, TrustedInvocation
+from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .egress_attempt_audit import AttemptObserver
@@ -40,6 +41,8 @@ from .persistent_egress import PersistentEgressScopes
 from .shared_host_transport import HostRoute, SharedHostTransport
 from .shared_http_transport import RequestLifetime
 from .shared_redis import RedisCommands, SharedLimitExceeded, SharedRedisMeter
+
+logger = get_logger(__name__)
 
 TargetResolver = Callable[
     [AttemptMetadata],
@@ -93,6 +96,11 @@ class HostEgressExecution:
         self._transports: list[SharedHostTransport] = []
         self._close_lock, self._closed = asyncio.Lock(), asyncio.Event()
         self._closing, self._started = False, False
+        self._holds = 0
+        self._holds_released = asyncio.Event()
+        self._holds_released.set()
+        self._detached_tasks: set[asyncio.Task[None]] = set()
+        self._resource_closer_task: asyncio.Task[None] | None = None
 
     @classmethod
     async def create(
@@ -223,6 +231,61 @@ class HostEgressExecution:
         self._transports.append(transport)
         return transport
 
+    def begin_hold(self) -> Callable[[], None]:
+        """Keep this egress host and its brokers alive after the Run segment yields."""
+        self._require_open()
+        self._holds += 1
+        self._holds_released.clear()
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._holds = max(0, self._holds - 1)
+            if self._holds == 0:
+                self._holds_released.set()
+
+        return release
+
+    def has_active_ownership(self) -> bool:
+        return self._holds > 0 or any(
+            not task.done() for task in self._detached_tasks
+        )
+
+    def _track_detached(self, task: asyncio.Task[None]) -> None:
+        self._detached_tasks.add(task)
+        task.add_done_callback(self._detached_tasks.discard)
+
+    def schedule_resource_closer(
+        self, closer: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Run resource cleanup only after all detached local-skill holds finish."""
+        if self._resource_closer_task is not None:
+            return
+
+        async def _close_after_detached() -> None:
+            try:
+                while True:
+                    await self._holds_released.wait()
+                    pending = [
+                        task for task in self._detached_tasks if not task.done()
+                    ]
+                    if not pending:
+                        break
+                    await asyncio.gather(*pending, return_exceptions=True)
+                await closer()
+            except Exception as exc:  # noqa: BLE001 - background cleanup must be visible
+                logger.error(
+                    "host_egress_deferred_close_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+
+        self._resource_closer_task = asyncio.create_task(
+            _close_after_detached(), name="host-egress-deferred-close"
+        )
+
     async def run[T](self, operation: Callable[[], Awaitable[T]]) -> T:
         self._require_open()
         if self._started:
@@ -237,8 +300,9 @@ class HostEgressExecution:
             refresh_seconds=self._settings.source_refresh_seconds,
             stop_margin_seconds=self._settings.stop_margin_seconds,
             close_clients=self.aclose,
+            on_detached=self._track_detached,
         )
-        return await supervisor.run(operation)
+        return await supervisor.run(operation, keep_alive=self._holds_released)
 
     async def aclose(self) -> None:
         async with self._close_lock:

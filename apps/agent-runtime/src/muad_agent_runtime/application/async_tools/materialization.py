@@ -1,7 +1,9 @@
 """Bounded immutable inbox batches become append-only model context facts."""
 
+import hashlib
 from collections.abc import Mapping
 from datetime import datetime
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
@@ -19,18 +21,27 @@ from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ...infrastructure.db import SessionFactory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation, ToolResultInbox
-from ...infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
+from ...infrastructure.models.runtime import (
+    Artifact,
+    CanonicalEvent,
+    Conversation,
+    RunRecord,
+    RuntimeSnapshot,
+)
 from ...infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from ...metrics import (
     BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
     CONTEXT_COMPACTION_METRIC,
     record_outcome,
 )
+from ..attachments.commit_verification import verify_artifacts_committed
 from ..attachments.tool_results import (
+    TOOL_RESULT_ARTIFACT_TYPE,
     ArtifactResultWriter,
     PreparedToolResults,
     reference_payload,
@@ -59,47 +70,44 @@ def external_data(event_type: str, payload: Mapping[str, object]) -> str:
 
 async def _read_batch(
     factory: SessionFactory, identity: ExecutionIdentity, limit: int
-) -> tuple[RunRecord, tuple[ToolResultInbox, ...], ToolResultBudget]:
-    async with factory() as session:
-        run_row = (
-            await session.execute(
-                select(
-                    RunRecord.id,
-                    RunRecord.tenant_id,
-                    RunRecord.conversation_id,
-                    RunRecord.snapshot_id,
-                    RunRecord.status,
-                    RunRecord.lease_owner,
-                    RunRecord.execution_epoch,
-                    RunRecord.lease_until,
-                    RunRecord.deadline_at,
-                ).where(
-                    RunRecord.id == identity.run_id,
-                    RunRecord.tenant_id == identity.tenant_id,
-                    ((RunRecord.is_deleted) == sa.false()),
-                )
-            )
-        ).mappings().first()
-        if run_row is None:
-            raise ExecutionLeaseLost("materialization source missing")
-        run = RunRecord(**dict(run_row))
-        ensure_execution(run, identity, await database_now(session))
-        rows = tuple(
-            await session.scalars(
-                select(ToolResultInbox)
-                .where(
-                    ToolResultInbox.tenant_id == identity.tenant_id,
-                    ToolResultInbox.run_id == identity.run_id,
-                    ((ToolResultInbox.materialized) == sa.false()),
-                    ((ToolResultInbox.late) == sa.false()),
-                    ((ToolResultInbox.is_deleted) == sa.false()),
-                )
-                .order_by(ToolResultInbox.receipt_seq, ToolResultInbox.id)
-                .limit(limit)
-            )
+) -> tuple[RunRecord, tuple[ToolResultInbox, ...], ToolResultBudget] | None:
+    # Empty drains still validate the lease and frozen snapshot, without fetching policy JSON.
+    statement = (
+        select(RunRecord, ToolResultInbox, sa.func.statement_timestamp())
+        .options(load_only(
+            RunRecord.tenant_id, RunRecord.conversation_id, RunRecord.snapshot_id,
+            RunRecord.status, RunRecord.lease_owner, RunRecord.execution_epoch,
+            RunRecord.lease_until, RunRecord.deadline_at,
+        ))
+        .join(RuntimeSnapshot, sa.and_(
+            RuntimeSnapshot.id == RunRecord.snapshot_id,
+            RuntimeSnapshot.tenant_id == RunRecord.tenant_id,
+            RuntimeSnapshot.is_deleted.is_(False),
+        ))
+        .outerjoin(ToolResultInbox, sa.and_(
+            ToolResultInbox.tenant_id == RunRecord.tenant_id,
+            ToolResultInbox.run_id == RunRecord.id,
+            ToolResultInbox.materialized.is_(False),
+            ToolResultInbox.late.is_(False),
+            ToolResultInbox.is_deleted.is_(False),
+        ))
+        .where(
+            RunRecord.id == identity.run_id,
+            RunRecord.tenant_id == identity.tenant_id,
+            RunRecord.is_deleted.is_(False),
         )
-        if run.snapshot_id is None:
-            raise ExecutionLeaseLost("materialization snapshot missing")
+        .order_by(ToolResultInbox.receipt_seq, ToolResultInbox.id)
+        .limit(limit)
+    )
+    async with factory() as session:
+        batch = (await session.execute(statement)).all()
+        if not batch:
+            raise ExecutionLeaseLost("materialization source or snapshot missing")
+        run, first, instant = batch[0]
+        ensure_execution(run, identity, instant)
+        if first is None:
+            return None
+        rows = tuple(row[1] for row in batch)
         try:
             policy_row = await RuntimeSnapshotStore(session).load_columns(
                 run.snapshot_id, identity.tenant_id, ("policy_json",)
@@ -123,9 +131,10 @@ async def materialize_results(
 ) -> tuple[CanonicalEvent, ...]:
     if isinstance(batch_limit, bool) or not 1 <= batch_limit <= 100:
         raise ValueError("batch limit must be in 1..100")
-    run, rows, frozen = await _read_batch(factory, identity, batch_limit)
-    if not rows:
+    batch = await _read_batch(factory, identity, batch_limit)
+    if batch is None:
         return ()
+    run, rows, frozen = batch
     budget, publisher = settings or frozen, writer or ArtifactResultWriter(process_settings().artifact_root)
     prepared = PreparedToolResults()
     try:
@@ -470,3 +479,102 @@ async def materialize_late_results(
             committed_ids = await _commit_late(factory, run, rows, prepared)
             committed += len(committed_ids)
     return committed
+
+
+async def _existing_results(
+    session: AsyncSession, run: RunRecord, selected: dict[str, tuple[str, str]],
+) -> dict[str, str]:
+    source = Artifact.metadata_json["source_event_id"].astext
+    rows = await session.execute(
+        select(source, Artifact.id, Artifact.checksum, Artifact.size, Artifact.preview_text)
+        .where(
+            Artifact.tenant_id == run.tenant_id, Artifact.run_id == run.id,
+            Artifact.artifact_type == TOOL_RESULT_ARTIFACT_TYPE,
+            Artifact.is_deleted.is_(False), source.in_(selected.keys()),
+        )
+    )
+    refs: dict[str, str] = {}
+    for key, artifact_id, checksum, size, preview in rows:
+        data = selected[key][1].encode()
+        if checksum != "sha256:" + hashlib.sha256(data).hexdigest() or size != len(data):
+            raise ValueError("local result checksum mismatch")
+        refs[key] = reference_payload(dict(
+            artifact_id=str(artifact_id), checksum=checksum, size=size, preview=preview or "",
+        ))
+    return refs
+
+
+async def _register_results(
+    factory: SessionFactory, run: RunRecord, selected: dict[str, tuple[str, str]],
+    prepared: PreparedToolResults, writer: ArtifactResultWriter,
+) -> dict[str, str]:
+    identity = ExecutionIdentity.of(run)
+    committing = False
+    try:
+        async with factory() as session, session.begin():
+            locked, _ = await lock_execution(session, identity, await database_now(session))
+            ensure_execution(locked, identity, await database_now(session))
+            existing = await _existing_results(session, run, selected)
+            if existing:
+                if len(existing) != len(selected):
+                    raise ValueError("incomplete delayed result batch")
+                return existing
+            session.add_all(prepared.rows)
+            await session.flush()
+            committing = True
+    except BaseException:
+        if committing:
+            status = await verify_artifacts_committed(lambda: factory, [r.id for r in prepared.rows])
+            committing = status != "absent"
+        raise
+    finally:
+        if not committing:
+            await writer.discard_prepared(prepared)
+    return {key: reference_payload(ref) for key, ref in prepared.references.items()}
+
+
+async def materialize_local_round(
+    factory: SessionFactory, run: RunRecord, events: dict[UUID, dict[str, Any]],
+    writer: ArtifactResultWriter, budget: ToolResultBudget, inline_limit: int,
+) -> dict[str, str]:
+    contents = {str(key): item["content"] for key, item in events.items()}
+    candidates = [
+        RoundCandidate(str(key), len(item["content"].encode()))
+        for key, item in events.items() if not item.get("inline_only")
+    ]
+    chosen = set(select_round_persists(
+        candidates, persist_threshold_bytes=budget.persist_threshold_bytes,
+        round_budget_bytes=budget.round_budget_bytes,
+    ))
+    selected = {
+        str(key): (item["tool_name"], item["content"]) for key, item in events.items()
+        if str(key) in chosen or len(item["content"].encode()) > inline_limit
+    }
+    if not selected:
+        return contents
+    try:
+        async with factory() as session:
+            existing = await _existing_results(session, run, selected)
+        # A reviewed sibling may finish on a later suspension of this same assistant turn.
+        contents.update(existing)
+        selected = {key: value for key, value in selected.items() if key not in existing}
+        if not selected:
+            return contents
+        prepared = await writer.prepare_round(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+            results=[(key, name, text) for key, (name, text) in selected.items()],
+            preview_head_bytes=budget.preview_head_bytes,
+            preview_tail_bytes=budget.preview_tail_bytes,
+        )
+        for row in prepared.rows:
+            key = row.metadata_json["tool_call_id"]
+            row.metadata_json["source_event_id"] = key
+            row.metadata_json["tool_call_id"] = events[UUID(key)]["tool_call_id"]
+            row.user_id, row.agent_id = run.user_id, run.agent_id
+        return contents | await _register_results(factory, run, selected, prepared, writer)
+    except ExecutionLeaseLost:
+        raise
+    except Exception as exc:
+        logger.warning("local_round_externalization_failed", extra={"error_type": type(exc).__name__})
+        record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "tool_results"})
+        return contents

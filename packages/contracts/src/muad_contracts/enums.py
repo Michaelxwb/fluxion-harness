@@ -177,6 +177,11 @@ class OperationStatus(StrEnum):
     LATE = "LATE"
 
 
+class OperationKind(StrEnum):
+    TASK = "TASK"
+    LOCAL_SKILL = "LOCAL_SKILL"
+
+
 class ControlOutboxStatus(StrEnum):
     PENDING = "PENDING"
     SENT = "SENT"

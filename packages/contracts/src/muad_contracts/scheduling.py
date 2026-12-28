@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
@@ -24,9 +25,11 @@ from pydantic import (
     Field,
     RootModel,
     TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from .canonical import ensure_strict_json
 from .egress_budget import EffectiveEgressBudget
@@ -64,7 +67,7 @@ from .model_pool import (
     SettlementOutcome,
     _require_settlement_shape,
 )
-from .skill_invocation import validate_skill_argv
+from .skill_invocation import SkillInvocationContract, validate_skill_argv
 from .skill_results import frozen_skill_result_contract
 from .tasks import ContractModel, DeliveryRouteInput
 from .tool_runtime import TaskToolOperationOwner
@@ -200,21 +203,21 @@ class AgenticBudget(ContractModel):
     max_tokens: int = Field(default=0, ge=0)
 
 
-def _validate_tool_entry(entry: str) -> None:
-    """工具策略条目只接受平台词表；未知前缀是理解错误，不静默丢弃。"""
+def _parse_tool_entry(entry: str) -> ToolAllowlistEntry | None:
+    """平台工具在运行时注册，其余条目按物料端口的同一契约校验。"""
     if entry == "*":
-        return
+        return None
     parts = entry.split(":", 2)
     if parts[0] == "PLATFORM" and len(parts) == 2 and parts[1]:
-        return
-    if parts[0] == "MCP" and len(parts) == 3 and parts[1] and parts[2]:
-        return
-    if parts[0] == "SKILL" and len(parts) == 3 and parts[2]:
+        return None
+    if parts[0] == "MCP" and len(parts) == 3:
+        return ToolAllowlistEntry(source="MCP", server_key=parts[1], tool_name=parts[2])
+    if parts[0] == "SKILL" and len(parts) == 3:
         try:
-            UUID(parts[1])
-        except ValueError as exc:
-            raise ValueError("SKILL tools_allow entries must carry a skill UUID") from exc
-        return
+            skill_id = UUID(parts[1])
+        except ValueError:
+            raise ValueError("SKILL tools_allow entries must carry a skill UUID") from None
+        return ToolAllowlistEntry(source="SKILL", skill_id=skill_id, tool_name=parts[2])
     raise ValueError(
         "tools_allow entries must be '*', PLATFORM:<tool>, MCP:<server>:<tool> "
         "or SKILL:<uuid>:<tool>"
@@ -283,23 +286,12 @@ class AgentTurnPayload(ContractModel):
         if "*" in entries and len(entries) > 1:
             raise ValueError("tools_allow '*' cannot be combined with explicit tools")
         for entry in entries:
-            _validate_tool_entry(entry)
+            _parse_tool_entry(entry)
         return entries
 
     def allowlist_entries(self) -> list[ToolAllowlistEntry]:
         """`SKILL:`/`MCP:` 字符串 → 结构化条目；平台工具不是材料依赖，由运行时注册。"""
-        entries: list[ToolAllowlistEntry] = []
-        for raw in self.tools_allow:
-            parts = raw.split(":", 2)
-            if parts[0] == "SKILL" and len(parts) == 3:
-                entries.append(
-                    ToolAllowlistEntry(source="SKILL", skill_id=UUID(parts[1]), tool_name=parts[2])
-                )
-            elif parts[0] == "MCP" and len(parts) == 3:
-                entries.append(
-                    ToolAllowlistEntry(source="MCP", server_key=parts[1], tool_name=parts[2])
-                )
-        return entries
+        return [entry for raw in self.tools_allow if (entry := _parse_tool_entry(raw)) is not None]
 
 
 SchedulePayload = Annotated[
@@ -1114,7 +1106,7 @@ class TaskToolOperationCancelResponse(ContractModel):
 #: v4 是定时任务三种模式共用的快照版本；v3（单 Skill）由立即任务构建器保留到 TASK-016。
 SCHEDULE_SNAPSHOT_SCHEMA_VERSION = 4
 
-#: 快照里**绝不允许**出现的键（递归检查）：密钥只以引用形式存在，hash 也必须剥离。
+#: 禁止赋值。已识别的 JSON Schema 中，属性名是声明，定义内容仍需检查。
 FORBIDDEN_SNAPSHOT_KEYS = frozenset(
     {
         "api_key",
@@ -1129,16 +1121,122 @@ FORBIDDEN_SNAPSHOT_KEYS = frozenset(
 )
 
 
-def _reject_secret_keys(value: object, *, path: str = "") -> None:
-    """递归拒绝密钥键；Secret 进入快照即失败，而不是“打印时再脱敏”。"""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if isinstance(key, str) and key.strip().lower() in FORBIDDEN_SNAPSHOT_KEYS:
-                raise ValueError(f"snapshot must not embed secrets: {path}/{key}")
-            _reject_secret_keys(item, path=f"{path}/{key}")
-    elif isinstance(value, list):
+_SCHEMA_TYPES = frozenset({"array", "boolean", "integer", "null", "number", "object", "string"})
+_SUBSCHEMA = frozenset({
+    "items", "additionalItems", "contains", "additionalProperties", "propertyNames",
+    "not", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema",
+})
+_SCHEMA_LIST = frozenset({"items", "prefixItems", "allOf", "anyOf", "oneOf"})
+_SCHEMA_MAP = frozenset({"$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"})
+
+
+def _valid_schema_shape(node: object, declarations: set[int]) -> bool:
+    """只核对会取得豁免的结构边，default、enum 等值仍由普通扫描处理。"""
+    if isinstance(node, bool):
+        return True
+    if not isinstance(node, dict):
+        return False
+    declared = node.get("type", "object")
+    types = declared if isinstance(declared, list) else [declared]
+    if not types or any(not isinstance(t, str) or t not in _SCHEMA_TYPES for t in types):
+        return False
+    if len(set(types)) != len(types):
+        return False
+    for key, child in node.items():
+        if key == "properties" or key in _SCHEMA_MAP:
+            if not isinstance(child, dict):
+                return False
+            for entry in child.values():
+                if key == "dependencies" and isinstance(entry, list):
+                    if not all(isinstance(name, str) for name in entry):
+                        return False
+                elif not _valid_schema_shape(entry, declarations):
+                    return False
+            if key == "properties":
+                if "object" not in types:
+                    return False
+                declarations.add(id(child))
+        elif key in _SCHEMA_LIST and (key != "items" or isinstance(child, list)):
+            if not isinstance(child, list) or not child:
+                return False
+            if not all(_valid_schema_shape(part, declarations) for part in child):
+                return False
+        elif key in _SUBSCHEMA and not _valid_schema_shape(child, declarations):
+            return False
+    return True
+
+
+def _declares_property(
+    root: dict[str, Any], path: list[str | int], properties: dict[str, object], declarations: set[int]
+) -> bool:
+    if not path or path[-1] != "properties":
+        return False
+    if id(properties) in declarations:
+        return True
+    match path[:5]:
+        case ["tools", int(i), "input_schema", *_]:
+            schema = root["tools"][i]["input_schema"]
+        case ["mcp", int(i), "definitions", int(j), field] if field in ("input_schema", "inputSchema"):
+            schema = root["mcp"][i]["definitions"][j][field]
+        case ["skills", int(i), "frontmatter", "invocation_contract", "schema"]:
+            contract = root["skills"][i]["frontmatter"]["invocation_contract"]
+            try:
+                SkillInvocationContract.model_validate(contract)
+            except ValidationError:
+                return False
+            schema = contract["schema"]
+        case _:
+            return False
+    # model_dump 的树在本次扫描期间保持存活。结构错误立即拒绝，已收集的位置不会复用。
+    return _valid_schema_shape(schema, declarations) and id(properties) in declarations
+
+
+def snapshot_error_path(path: Sequence[str | int]) -> str:
+    """只输出固定字段和下标，动态属性名、用户实参和额外字段不进日志。"""
+    safe = _SUBSCHEMA | _SCHEMA_MAP | _SCHEMA_LIST | TaskExecutionSnapshotV4.model_fields.keys() | {
+        "runtime_config", "model_json", "params", "pool_members", "summary_model", "headers",
+        "frontmatter", "invocation_contract", "schema", "input_schema", "inputSchema",
+        "properties", "default", "examples", "enum", "const", *SnapshotBudget.model_fields,
+    }
+    return "".join(
+        f"[{part}]" if isinstance(part, int) else "/" + (
+            part if part in safe and (not i or path[i - 1] not in _SCHEMA_MAP | {"properties"}) else "*"
+        )
+        for i, part in enumerate(path)
+    ) or "/"
+
+
+_CONTAINERS = (list, dict)
+
+
+def _reject_secret_keys(root: dict[str, Any]) -> None:
+    _scan_keys(root, root, [], set())
+
+
+def _scan_keys(
+    value: dict[str, Any] | list[Any], root: dict[str, Any], path: list[str | int], declarations: set[int]
+) -> None:
+    if isinstance(value, list):
         for index, item in enumerate(value):
-            _reject_secret_keys(item, path=f"{path}[{index}]")
+            if type(item) in _CONTAINERS:
+                path.append(index)
+                _scan_keys(item, root, path, declarations)
+                path.pop()
+        return
+    for key, item in value.items():
+        normalized = key.strip().lower()
+        if normalized in FORBIDDEN_SNAPSHOT_KEYS and not _declares_property(
+            root, path, value, declarations
+        ):
+            prefix = snapshot_error_path(path).rstrip("/")
+            raise PydanticCustomError(
+                "snapshot_secret_key", "snapshot must not embed secrets: {path}",
+                {"path": f"{prefix}/{normalized}"},
+            )
+        if type(item) in _CONTAINERS:
+            path.append(key)
+            _scan_keys(item, root, path, declarations)
+            path.pop()
 
 
 class SnapshotAgent(ContractModel):
@@ -1257,6 +1355,7 @@ class TaskExecutionSnapshotV4(ContractModel):
     AGENTIC 0..N 个（allowlist 涉及的 Skill artifact 全部冻结）。
     """
 
+    model_config = ConfigDict(hide_input_in_errors=True)
     schema_version: Literal[4] = 4
     mode: ScheduleMode
     snapshot_bytes: int = Field(default=0, ge=0)

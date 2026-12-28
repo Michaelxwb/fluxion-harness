@@ -53,6 +53,10 @@ class CancellationProbe:
     def reason(self) -> str | None:
         return self._reason
 
+    @property
+    def cancel_event(self) -> asyncio.Event:
+        return self._stop
+
     def is_cancelled(self) -> bool:
         return self._stop.is_set()
 

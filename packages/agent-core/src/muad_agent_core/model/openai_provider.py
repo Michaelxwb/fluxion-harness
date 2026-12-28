@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -79,15 +80,33 @@ class OpenAICompatibleProvider:
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._api_key = api_key.value if isinstance(api_key, SecretValue) else api_key
+        self._timeout_sec = timeout_sec
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=timeout_sec, transport=transport)
 
+    def _total_timeout_sec(self, request: ModelRequest) -> float:
+        requested = request.timeout_sec if request.timeout_sec is not None else self._timeout_sec
+        return min(requested, MAX_MODEL_REQUEST_MS / 1000.0)
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
-        response = await self._post(request)
-        return self._parse(response)
+        try:
+            async with asyncio.timeout(self._total_timeout_sec(request)):
+                response = await self._post(request)
+                return self._parse(response)
+        except TimeoutError as exc:
+            raise ModelUnavailableError("model request timed out") from exc
 
     async def stream(self, request: ModelRequest, on_delta: DeltaCallback) -> ModelResponse:
         """SSE 流式调用：逐块回调文本增量，最终返回组装后的完整响应。"""
+        try:
+            async with asyncio.timeout(self._total_timeout_sec(request)):
+                return await self._stream_once(request, on_delta)
+        except TimeoutError as exc:
+            raise ModelUnavailableError("model request timed out") from exc
+
+    async def _stream_once(
+        self, request: ModelRequest, on_delta: DeltaCallback
+    ) -> ModelResponse:
         payload = self._payload(request)
         payload["stream"] = True
         try:
@@ -281,6 +300,12 @@ class OpenAICompatibleProvider:
     def _payload(self, request: ModelRequest) -> dict[str, Any]:
         return self.request_payload(request, self._model, self._base_url)
 
+    @staticmethod
+    def output_budget_field(model_id: str, base_url: str) -> str:
+        if model_id.lower().startswith("gpt") or base_url.rstrip("/") == OPENAI_OFFICIAL_BASE_URL:
+            return "max_completion_tokens"
+        return "max_tokens"
+
     @classmethod
     def request_payload(cls, request: ModelRequest, model_id: str, base_url: str) -> dict[str, Any]:
         """供发送端和请求体预算检查共用同一份协议转换。"""
@@ -300,10 +325,10 @@ class OpenAICompatibleProvider:
         # 内部预占仍使用 max_tokens，输出预算字段名在这里按上游契约换算：
         # GPT 系列（包括经代理/网关访问，如自建 OpenAI 兼容网关）与官方端点的
         # 新式模型都只认 max_completion_tokens；其余模型沿用 max_tokens。
-        if "max_tokens" in payload and (
-            model.startswith("gpt") or base_url == OPENAI_OFFICIAL_BASE_URL
-        ):
-            payload["max_completion_tokens"] = payload.pop("max_tokens")
+        if "max_tokens" in payload:
+            field = cls.output_budget_field(model, base_url)
+            if field != "max_tokens":
+                payload[field] = payload.pop("max_tokens")
         # gpt-6-luna 在 /chat/completions 下不允许「函数工具 + 推理强度」并存，
         # 带工具时必须显式声明不推理；这与走官方还是走网关无关。
         if model == "gpt-6-luna" and payload.get("tools"):

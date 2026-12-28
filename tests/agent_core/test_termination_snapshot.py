@@ -244,7 +244,7 @@ async def test_skill_content_failure_allows_a_normal_reply_and_keeps_the_evidenc
             "status": "FAILED",
             "stdout": "",
             "stderr": json.dumps(
-                {"ok": False, "code": "PLATFORM_AUTH_REJECTED", "message": "rejected"}
+                {"ok": False, "error": {"code": "PLATFORM_AUTH_REJECTED", "message": "rejected"}}
             ),
             "result": None,
             "exit_code": 3,
@@ -263,7 +263,7 @@ async def test_skill_content_failure_allows_a_normal_reply_and_keeps_the_evidenc
                 status="FAILED",
                 stdout="",
                 stderr=json.dumps(
-                    {"ok": False, "code": "PLATFORM_AUTH_REJECTED", "message": "rejected"}
+                    {"ok": False, "error": {"code": "PLATFORM_AUTH_REJECTED", "message": "rejected"}}
                 ),
                 result=None,
                 exit_code=3,

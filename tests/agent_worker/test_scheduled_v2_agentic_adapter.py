@@ -36,6 +36,7 @@ from muad_agent_worker.application.agentic.checkpoints import (
     checkpoint_from_state,
 )
 from muad_agent_worker.application.agentic.run import AgenticDependencies
+from muad_agent_worker.application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import ASYNC_SUBMITTED_PROMPT
 from muad_agent_worker.application.agentic.tools import build_registry
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
@@ -56,6 +57,7 @@ from muad_agent_worker.worker.execution_outcomes import (
     OutcomeKind,
     interpret_execution,
 )
+from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_agent_worker.worker.service import WorkerLoop
 from muad_api import AppError, ErrorCode
 from muad_contracts import (
@@ -168,7 +170,20 @@ def agentic_snapshot(
                 source="ADMIN",
                 risk_level="normal",
                 execution_mode="ASYNC",
-                frontmatter={"key": "deliver", "name": "投递报告", "description": "异步投递"},
+                frontmatter={
+                    "key": "deliver",
+                    "name": "投递报告",
+                    "description": "异步投递",
+                    "invocation_contract": {
+                        "version": 1,
+                        "invocation": "stdin",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                    },
+                },
             )
         ],
         tools=[
@@ -613,12 +628,9 @@ class WorkerAdapterHarness:
             },
         )
 
-    def _skill_runner(self, task: TaskExecution, suspension: Any, egress) -> Any:
-        from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
-        frozen = load_frozen_execution(task)
+    def _skill_runner(self, frozen: FrozenAgenticExecution, suspension: Any, egress) -> Any:
         return AgenticSkillTools(
-            task=task,
+            task=frozen.task,
             resolver=self._artifact_resolver,  # type: ignore[arg-type]
             executor=object(),  # type: ignore[arg-type]
             settings=self._tenant.settings,
@@ -839,7 +851,7 @@ async def test_human_question_opens_interaction_and_checkpoint(
     harness = worker_adapter
     harness._executor = AgenticTaskExecutor(  # noqa: SLF001
         deps=_deps_for(tenant, harness),
-        skill_runner=lambda task, suspension, egress: human_runner(suspension),
+        skill_runner=lambda frozen, suspension, egress: human_runner(suspension),
     )
     harness._factory.script = [tool_call_reply(harness.staging_call())]  # noqa: SLF001
     task = await insert_task(tenant)
@@ -1066,8 +1078,6 @@ async def test_registry_only_contains_allowlisted_and_granted_tools(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
     """allowlist 之外的工具不注册；冻结授权撤销后即使 allowlist 有也不注册。"""
-    from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
     task = await insert_task(worker_adapter._tenant, agentic_snapshot())  # noqa: SLF001
     frozen = load_frozen_execution(task)
     registered = build_registry(frozen, mcp=None, skills=None)
@@ -1086,8 +1096,6 @@ async def test_worker_host_passes_the_original_input_with_a_stable_message_id(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
     from muad_agent_worker.application.agentic.scheduled_turn import base_messages, task_run_input
-    from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
     task = await insert_task(worker_adapter._tenant, agentic_snapshot())  # noqa: SLF001
     frozen = load_frozen_execution(task)
     original = task_run_input(frozen, None)
@@ -1104,8 +1112,6 @@ async def test_skill_tool_without_input_schema_accepts_free_form_arguments(
     worker_adapter: WorkerAdapterHarness,
 ) -> None:
     """Skill 没有服务端 input schema：`input` 仍是任意 JSON，不能把参数挡成 {}。"""
-    from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
-
     snapshot = agentic_snapshot()
     for tool in snapshot["tools"]:
         if tool.get("source") == "SKILL":
@@ -1441,6 +1447,83 @@ async def test_round_artifact_selection_and_rollback(tenant: TenantContext) -> N
         (ToolResult(content="z" * 200, call_id="call-3", externalizable=False),)
     )
     assert inline[0].content == "z" * 200, "externalizable=False 的正文不得再次外置"
+
+
+async def test_agentic_skill_tool_guards_invocation_contract_before_work(
+    tenant: TenantContext,
+) -> None:
+    from muad_agent_worker.application.agentic.suspension import AgenticSuspension
+
+    task = await insert_task(tenant)
+    contract = {
+        "version": 1,
+        "invocation": "argv",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "company-id": {"type": "string", "pattern": "^[0-9]+$"},
+                "no-wecom-push": {"type": "boolean"},
+            },
+            "required": ["company-id"],
+            "additionalProperties": False,
+        },
+    }
+    skill = SnapshotSkill(
+        skill_id=SKILL_ID,
+        key="deliver",
+        artifact_id=ARTIFACT_ID,
+        version="1.0.0",
+        checksum=CHECKSUM,
+        storage_key="skills/deliver.zip",
+        source="ADMIN",
+        execution_mode="SYNC",
+        frontmatter={"invocation_contract": contract},
+    )
+    tools = AgenticSkillTools(
+        task=task,
+        resolver=StubResolver(),  # type: ignore[arg-type]
+        executor=object(),  # type: ignore[arg-type]
+        settings=tenant.settings,
+        sessions=tenant.session_factory,
+        suspension=AgenticSuspension(execution_id=task.id),
+        operations=None,
+        workspace_store=None,
+        create_async_child=False,
+        skills={},
+    )
+    with pytest.raises(TaskExecutionError) as invalid:
+        await tools.call(
+            skill,
+            f"skill::{SKILL_ID}::deliver_report",
+            {},
+            ("--company-id", "not-digits"),
+            call_id="bad-argument",
+        )
+    assert invalid.value.code == "SKILL_INVOCATION_INVALID"
+    assert invalid.value.retryable is True
+    assert invalid.value.detail and invalid.value.detail["reason"] == "INVALID_VALUE"
+
+    missing = skill.model_copy(update={"frontmatter": {}})
+    with pytest.raises(TaskExecutionError) as no_contract:
+        await tools.call(
+            missing,
+            f"skill::{SKILL_ID}::deliver_report",
+            {},
+            (),
+            call_id="missing-contract",
+        )
+    assert no_contract.value.code == "SKILL_INVOCATION_INVALID"
+    assert no_contract.value.retryable is False
+    from muad_agent_worker.application.agentic.tools import _skill_error
+
+    assert _skill_error(no_contract.value).outcome().evidence.diagnostic == {
+        "detail": {"reason": "CONTRACT_MISSING", "repair": "REIMPORT_SKILL"},
+        "action_owner": "ADMIN",
+    }
+    assert _skill_error(TaskExecutionError(
+        "SKILL_INVOCATION_INVALID", "error", detail={"reason": "CONTRACT_MISSING"}
+    )).outcome().evidence.diagnostic is None
+    assert no_contract.value.detail and no_contract.value.detail["reason"] == "CONTRACT_MISSING"
 
 
 async def test_degraded_memory_block_is_empty_and_non_blocking(

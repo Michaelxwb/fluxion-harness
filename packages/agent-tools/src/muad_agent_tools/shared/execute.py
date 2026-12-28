@@ -104,15 +104,13 @@ def _execute_description(
 ) -> str:
     descriptions = {
         "skill": (
-            "Execute a skill with target=skill, skill_key, JSON input and optional literal argv. "
-            "SYNC skills accept timeout_sec. ASYNC skills return a background task receipt; "
-            "their results appear in the task center and are delivered to the conversation. "
-            "For an ASYNC skill, present the resolved argument summary and ask the user to "
-            "confirm with ask_user before calling execute; call it only after the user agrees. "
-            "Once the user has confirmed the summary, call execute immediately; do not ask for "
-            "another confirmation, even if you fill in optional defaults. "
-            "Invalid arguments return a fixable error before any task is created. "
-            "For instructions-only or MCP-only skills, load the skill and use its MCP tools directly. "
+            "Use target=skill with skill_key, JSON input and optional literal argv. "
+            "SYNC accepts timeout_sec. Before ASYNC, summarize resolved arguments and get "
+            "confirmation via ask_user. After approval execute immediately and do not ask for "
+            "another confirmation even if adding optional defaults. ASYNC returns a background task receipt. "
+            "Results reach the task center and conversation. Invalid arguments are fixable "
+            "before task creation. For instructions-only or MCP-only skills, use load_skill "
+            "and call their MCP tools directly. "
             "A skill's scripts can use session-manager get-state for platforms in its manifest."
         ),
         "draft": (
@@ -121,13 +119,10 @@ def _execute_description(
             "SKILL_OUTPUT_DIR is temporary."
         ),
         "workspace": (
-            "Run a command in the user's workspace with target=workspace and command. "
-            "Call execute directly to run the command; do NOT use ask_user to pre-confirm "
-            "whether to run it—the platform automatically triggers human review when the "
-            "command needs approval. "
-            "Workspace files are shared across this user's runs for the agent. "
-            "For a complete user artifact, write the desired format directly to a workspace file. "
-            "Keep stdout bounded and use the generated file when stdout is truncated."
+            "Call execute directly with target=workspace and command. The platform handles "
+            "required approvals. Do not ask for pre-approval. Files persist across this "
+            "user's runs for the agent. Write complete artifacts in the requested file format. "
+            "Bound stdout and use the file if output is truncated."
         ),
     }
     if multi_tool:
@@ -139,19 +134,18 @@ def _execute_description(
     parts = [descriptions[target] for target in targets]
     if "workspace" in targets and platform_sessions:
         parts.append(
-            "session-manager is a workspace CLI. For a platform session status request, call "
-            f'execute with target=workspace and command="{SESSION_MANAGER_LIST_COMMAND}". '
-            "Omit platforms to check all authorized sessions. "
-            "If the user names platforms, pass those keys. "
-            "Report each platform's status. For a state file or an explicit refresh, pass platforms and "
-            "run session-manager get-state --platform <key> or session-manager refresh --platform <key>."
+            "Check session status via the workspace CLI with "
+            f'target=workspace and command="{SESSION_MANAGER_LIST_COMMAND}". '
+            "Omit platforms to check all authorized sessions or pass the requested keys. "
+            "Report each status. For a state file or explicit refresh, pass platforms and run "
+            "session-manager get-state --platform <key> or session-manager refresh --platform <key>."
         )
     if "draft" in targets and "workspace" in targets:
-        parts.append("Test draft code with target=draft. Do not write under skill-drafts/ in workspace.")
+        parts.append("Never write under skill-drafts/ in workspace.")
     parts.append(
-        "Tool output may report a failure even when the command exits successfully. "
-        "Use a corrected invocation supplied by a tool error when it serves the user's request. "
-        "Explain unresolved failures to the user and avoid repeating the failed call unchanged."
+        "Check business results even if the command exits successfully. Use suggested corrections "
+        "that match the request. Explain unresolved errors and avoid repeating the failed call unchanged. "
+        "If the outcome is unknown, keep the receipt and check status before retrying."
     )
     parts.append("Platform access is fail-closed. Do not output credentials.")
     return " ".join(parts)

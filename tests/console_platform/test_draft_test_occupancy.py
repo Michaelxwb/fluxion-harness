@@ -129,7 +129,11 @@ async def test_acquire_busy_release_and_delete_archive_guard(
             assert archive_busy.value.code == ErrorCode.DRAFT_TEST_BUSY
             with pytest.raises(AppError) as delete_busy:
                 await service.delete_draft(
-                    str(ctx["tenant"]), ctx["owner"], ctx["agent"], ctx["draft_id"]
+                    str(ctx["tenant"]),
+                    ctx["owner"],
+                    ctx["agent"],
+                    ctx["draft_id"],
+                    expected_revision=2,
                 )
             assert delete_busy.value.code == ErrorCode.DRAFT_TEST_BUSY
 
@@ -160,7 +164,11 @@ async def test_acquire_busy_release_and_delete_archive_guard(
             )
             assert data
             deleted = await service.delete_draft(
-                str(ctx["tenant"]), ctx["owner"], ctx["agent"], ctx["draft_id"]
+                str(ctx["tenant"]),
+                ctx["owner"],
+                ctx["agent"],
+                ctx["draft_id"],
+                expected_revision=2,
             )
             assert deleted["deleted"] is True
 

@@ -695,3 +695,10 @@ def test_service_routes_are_exercised_against_mocked_console_api(tmp_path: Path)
     agent_pages = [item for item in requests if item["url"] == "/skills/skill-1/agents"]
     assert [item["params"]["page"] for item in agent_pages] == [1, 2]
     assert observation["agents"] == ["agent-1", "agent-2"]
+
+
+@pytest.mark.parametrize(("locale", "hint"), [("zh-CN", "相对路径"), ("en-US", "relative path")])
+def test_entrypoint_error_preserves_path_without_python_restriction(locale: str, hint: str) -> None:
+    message = _locale(locale)["skill.import.error.defaultScriptInvalid"]
+    assert message.count("{{path}}") == 1
+    assert hint in message and ".py" not in message

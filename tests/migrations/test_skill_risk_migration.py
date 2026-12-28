@@ -1,6 +1,6 @@
 """Migration 0072: skill.risk_level / run_record.effective_risk / tool_call_audit.risk_level.
 
-接审核合并迁移 0071 之后，保持单 head 且审核相关迁移在迁移链末尾：
+接审核合并迁移 0071 之后，保持单 head：
 
 - `control.skill.risk_level` NOT NULL default 'normal'（存量行回填 normal）；
 - `runtime.run_record.effective_risk` nullable（NULL = 未调用过 skill）；
@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import subprocess
 import sys
 import uuid
@@ -82,19 +81,12 @@ def test_migration_revision_chain_and_columns() -> None:
     assert "'normal'" in source
 
 
-def test_migration_chain_has_single_head_at_review_tail() -> None:
-    """迁移链单头，且审核相关迁移（0069/0071 + 本迁移 0072）位于链尾。"""
-    revisions: set[str] = set()
-    parents: set[str] = set()
-    for path in (ROOT / "migrations/versions").glob("*.py"):
-        source = path.read_text(encoding="utf-8")
-        revision = re.search(r'^revision\s*=\s*"([^"]+)"', source, re.M)
-        down = re.search(r'^down_revision\s*=\s*"([^"]+)"', source, re.M)
-        if revision:
-            revisions.add(revision.group(1))
-        if down:
-            parents.add(down.group(1))
-    assert revisions - parents == {"0072"}
+def test_migration_chain_has_single_head() -> None:
+    from alembic.script import ScriptDirectory
+
+    scripts = ScriptDirectory(str(ROOT / "migrations"))
+    assert len(scripts.get_heads()) == 1
+    assert scripts.get_revision("0073").down_revision == "0072"
 
 
 @_requires_db

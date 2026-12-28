@@ -1297,10 +1297,12 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "muad-artifact-store" },
+    { name = "muad-common" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
     { name = "muad-platform-sdk" },
     { name = "muad-skill-sdk" },
+    { name = "pillow" },
     { name = "pyyaml" },
     { name = "requests" },
 ]
@@ -1311,10 +1313,12 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "jsonschema", specifier = ">=4,<5" },
     { name = "muad-artifact-store", editable = "packages/artifact-store" },
+    { name = "muad-common", editable = "packages/common" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "muad-skill-sdk", editable = "packages/skill-sdk" },
+    { name = "pillow", specifier = ">=12,<13" },
     { name = "pyyaml", specifier = ">=6,<7" },
     { name = "requests", specifier = ">=2.32,<3" },
 ]
@@ -1336,11 +1340,6 @@ dependencies = [
     { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "muad-skill-sdk" },
-    { name = "openpyxl" },
-    { name = "pillow" },
-    { name = "pypdf" },
-    { name = "python-docx" },
-    { name = "python-pptx" },
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
@@ -1360,11 +1359,6 @@ requires-dist = [
     { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "muad-skill-sdk", editable = "packages/skill-sdk" },
-    { name = "openpyxl", specifier = ">=3.1,<4" },
-    { name = "pillow", specifier = ">=12,<13" },
-    { name = "pypdf", specifier = ">=5,<7" },
-    { name = "python-docx", specifier = ">=1.1,<2" },
-    { name = "python-pptx", specifier = ">=1.0,<2" },
     { name = "redis", specifier = ">=5,<7" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1378,6 +1372,10 @@ dependencies = [
     { name = "muad-agent-core" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
+    { name = "openpyxl" },
+    { name = "pypdf" },
+    { name = "python-docx" },
+    { name = "python-pptx" },
 ]
 
 [package.metadata]
@@ -1385,6 +1383,10 @@ requires-dist = [
     { name = "muad-agent-core", editable = "packages/agent-core" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "openpyxl", specifier = ">=3.1,<4" },
+    { name = "pypdf", specifier = ">=5,<7" },
+    { name = "python-docx", specifier = ">=1.1,<2" },
+    { name = "python-pptx", specifier = ">=1.0,<2" },
 ]
 
 [[package]]
@@ -1405,7 +1407,6 @@ dependencies = [
     { name = "muad-logging" },
     { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
-    { name = "pillow" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "types-croniter" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1426,7 +1427,6 @@ requires-dist = [
     { name = "muad-logging", editable = "packages/logging-kit" },
     { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
-    { name = "pillow", specifier = ">=12,<13" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "types-croniter", specifier = ">=2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1459,6 +1459,12 @@ requires-dist = [
 name = "muad-artifact-store"
 version = "0.1.0"
 source = { editable = "packages/artifact-store" }
+dependencies = [
+    { name = "muad-logging" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "muad-logging", editable = "packages/logging-kit" }]
 
 [[package]]
 name = "muad-common"

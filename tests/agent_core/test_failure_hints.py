@@ -116,6 +116,94 @@ def test_hint_is_deterministic() -> None:
 @pytest.mark.parametrize(
     ("reason", "zh_fragment", "en_fragment"),
     [
+        ("CONTRACT_MISSING", "缺少调用契约", "lacks an invocation contract"),
+        ("CONTRACT_INVALID", "调用契约无效", "invocation contract is invalid"),
+    ],
+)
+def test_skill_invocation_contract_errors_are_distinct_admin_actions(
+    reason: str, zh_fragment: str, en_fragment: str
+) -> None:
+    detail = {"reason": reason, "repair": "REIMPORT_SKILL"}
+    zh = failure_hint("SKILL_INVOCATION_INVALID", locale="zh-CN", detail=detail)
+    en = failure_hint("SKILL_INVOCATION_INVALID", locale="en-US", detail=detail)
+
+    assert zh.known and en.known
+    assert zh_fragment in zh.title
+    assert en_fragment in en.title
+    assert "管理员重新导入" in zh.next_step
+    assert "administrator can reimport" in en.next_step
+    assert zh.action_owner == en.action_owner == "ADMIN"
+
+
+def test_skill_invocation_contract_without_repair_does_not_invent_action() -> None:
+    zh = failure_hint(
+        "SKILL_INVOCATION_INVALID",
+        locale="zh-CN",
+        detail={"reason": "CONTRACT_MISSING"},
+    )
+    en = failure_hint(
+        "SKILL_INVOCATION_INVALID",
+        locale="en-US",
+        detail={"reason": "CONTRACT_MISSING"},
+    )
+    assert "缺少调用契约" in zh.title
+    assert "lacks an invocation contract" in en.title
+    assert "重新导入" not in zh.next_step
+    assert "reimport" not in en.next_step.lower()
+    assert zh.action_owner == en.action_owner == "ADMIN"
+
+
+def test_skill_invocation_input_failure_uses_generic_hint_without_owner() -> None:
+    zh = failure_hint(
+        "SKILL_INVOCATION_INVALID",
+        locale="zh-CN",
+        detail={"reason": "CHANNEL_MISMATCH", "field": "payload.input"},
+    )
+    en = failure_hint(
+        "SKILL_INVOCATION_INVALID",
+        locale="en-US",
+        detail={"reason": "CHANNEL_MISMATCH", "field": "payload.input"},
+    )
+    assert zh.known and en.known
+    assert "技能调用无效" in zh.title
+    assert "skill invocation is invalid" in en.title.lower()
+    assert zh.action_owner is None and en.action_owner is None
+
+
+def test_skill_invocation_without_detail_does_not_guess_contract_cause() -> None:
+    zh = failure_hint("SKILL_INVOCATION_INVALID", locale="zh-CN")
+    en = failure_hint("SKILL_INVOCATION_INVALID", locale="en-US")
+    assert "缺少调用契约" not in zh.title and "调用契约无效" not in zh.title
+    assert "lacks an invocation contract" not in en.title.lower()
+    assert "invocation contract is invalid" not in en.title.lower()
+    assert zh.action_owner is None and en.action_owner is None
+
+
+def test_template_and_contract_failure_codes_have_aligned_hints() -> None:
+    invalid_zh = failure_hint("INVALID_ARGUMENTS", locale="zh-CN")
+    invalid_en = failure_hint("INVALID_ARGUMENTS", locale="en-US")
+    assert invalid_zh.known and invalid_en.known
+    assert invalid_zh.action_owner == invalid_en.action_owner == "USER"
+    assert "请求信息" in invalid_zh.title
+    assert "request" in invalid_en.title.lower()
+
+    violation_zh = failure_hint("SKILL_OUTPUT_CONTRACT_VIOLATION", locale="zh-CN")
+    violation_en = failure_hint("SKILL_OUTPUT_CONTRACT_VIOLATION", locale="en-US")
+    assert violation_zh.known and violation_en.known
+    assert violation_zh.action_owner == violation_en.action_owner == "ADMIN"
+    assert "约定" in violation_zh.title
+    assert "report its failure" in violation_en.title.lower()
+    assert "工具执行失败" not in violation_zh.title
+    assert "A tool failed" not in violation_en.title
+
+    for code in ("PLATFORM_AUTH_REJECTED", "PLATFORM_BUSINESS_ERROR", "SKILL_EXECUTION_FAILED"):
+        assert failure_hint(code, locale="zh-CN").known
+        assert failure_hint(code, locale="en-US").known
+
+
+@pytest.mark.parametrize(
+    ("reason", "zh_fragment", "en_fragment"),
+    [
         ("CONTRACT_MISSING", "缺少定时执行配置", "lacks scheduling configuration"),
         ("CONTRACT_INVALID", "定时执行配置无效", "scheduling configuration is invalid"),
     ],

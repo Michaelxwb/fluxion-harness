@@ -130,6 +130,28 @@ uv run pytest -q -s -p smoke_report -p p1_1000_steady \
 - SSE 驱动会在建流前做一次 REST 快照并发送 `snapshot=1`，与浏览器前端同形；不要用
   `after_seq=0` 直接建流去测“空回填”成本。
 
+## long_io_skill_measurements.py — 长 IO/输出复制/共享树基线（I03/I04/I07）
+
+真实本地文件读写对比 1 MiB 分块流式（现默认）与平台可用 `sendfile`/`copy_file_range`（含校验语义、篡改拒绝、跨卷标记），测量并发 `asyncio.to_thread` 复制等待/尾延迟/事件循环 lag/取消等待/锁状态，以及共享单树 `scan_workspace_usage` 扫描与隔离/TTL/凭据边界。只测量不改生产路径，结果与决策见 `LONG_IO_BASELINE.md`。
+
+```bash
+uv run python scripts/capacity/long_io_skill_measurements.py --json-out /tmp/long-io.json
+MUAD_CAPACITY_DATABASE_URL='postgresql+asyncpg://...' \
+  uv run python scripts/capacity/long_io_skill_measurements.py --json-out /tmp/long-io.json
+```
+
+## long_io_skill_profile.py — 长 IO Skill 混合容量 harness（FEAT-21）
+
+真实四单元隔离栈 + 真实 PG/Redis/HTTP 模型探针；N 阶梯混合长执行 Sync Skill（受控 HTTP 下载/上传、
+workspace 大文件读写、大输出登记）与流式对话。输出 JSON + Markdown 报告，并做指标 label 低基数审计；
+基线见 `LONG_IO_PROFILE_BASELINE.md`。复跑：
+
+```bash
+uv run python scripts/capacity/long_io_skill_profile.py \
+  --profile tests/capacity/profiles/long-io-skill-mixed.example.yml \
+  --ladder 1,2 --json-out /tmp/longio-profile.json --report-out /tmp/longio-profile.md
+```
+
 ## diag.py — 诊断子命令
 
 ```bash

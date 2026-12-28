@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from datetime import datetime
@@ -241,3 +242,167 @@ def test_json_text_uses_structured_key_policy_even_when_truncated() -> None:
             assert "CANARY" not in result
             assert '"input_tokens":12' in result
     assert "CANARY" not in redact_text('{"credentials":{"key":"CANARY"}}')
+
+def test_redact_text_preserves_normal_fields_in_escaped_json() -> None:
+    inner = '{"api_key": "CANARY", "name": "should-keep", "success": true}'
+    text = json.dumps({"content": inner})
+    redacted = redact_text(text)
+    assert "CANARY" not in redacted
+    outer = json.loads(redacted)
+    inner_redacted = json.loads(outer["content"])
+    assert inner_redacted == {
+        "api_key": "***",
+        "name": "should-keep",
+        "success": True,
+    }
+
+
+def test_redact_text_masks_multiple_escaped_json_fields_and_keeps_structure() -> None:
+    raw = '{\"api_key\": \"CANARY\", \"token\": \"SECOND\", \"name\": \"keep\", \"success\": false}'
+    redacted = redact_text(raw)
+    assert "CANARY" not in redacted and "SECOND" not in redacted
+    assert redacted == (
+        '{\"api_key\": \"***\", \"token\": \"***\", '
+        '\"name\": \"keep\", \"success\": false}'
+    )
+    assert json.loads(redacted.replace("\\\"", "\"")) == {
+        "api_key": "***",
+        "token": "***",
+        "name": "keep",
+        "success": False,
+    }
+
+
+def test_redact_text_handles_nested_multiple_escape_levels_and_truncated_escaped_json() -> None:
+    inner = '{"api_key": "CANARY", "name": "should-keep", "success": true}'
+    once = json.dumps({"content": inner})
+    twice = json.dumps({"outer": once})
+    redacted = redact_text(twice)
+    assert "CANARY" not in redacted
+    assert "should-keep" in redacted and "success" in redacted
+    assert json.loads(redacted)["outer"]
+
+    truncated = json.dumps({"content": '{"api_key": "CANARY'})
+    assert "CANARY" not in redact_text(truncated)
+    assert "CANARY" not in redact_text('{"content": "{\\"api_key\\": \\"CANARY')
+
+
+def test_redact_text_escaped_json_keeps_diagnostic_token_fields() -> None:
+    raw = '{\"input_tokens\": 12, \"api_key\": \"CANARY\", \"history_budget_tokens\": 251904}'
+    redacted = redact_text(raw)
+    assert "CANARY" not in redacted
+    assert '\"input_tokens\": 12' in redacted
+    assert '\"history_budget_tokens\": 251904' in redacted
+
+def test_redact_text_handles_structured_object_value_without_dropping_siblings() -> None:
+    plain = '{"credentials":{"key":"CANARY"},"name":"keep","success":true}'
+    plain_redacted = redact_text(plain)
+    assert "CANARY" not in plain_redacted
+    assert json.loads(plain_redacted) == {
+        "credentials": "***",
+        "name": "keep",
+        "success": True,
+    }
+
+    inner = '{"credentials": {"key": "CANARY"}, "name": "keep", "success": true}'
+    escaped = json.dumps({"content": inner})
+    escaped_redacted = redact_text(escaped)
+    assert "CANARY" not in escaped_redacted
+    inner_redacted = json.loads(json.loads(escaped_redacted)["content"])
+    assert inner_redacted == {
+        "credentials": "***",
+        "name": "keep",
+        "success": True,
+    }
+
+@pytest.mark.parametrize(
+    "value",
+    [123, True, False, None, "CANARY\\", {"nested": "CANARY\\"}, ["CANARY\\"]],
+)
+def test_redact_text_keeps_nested_json_valid_for_special_sensitive_values(value: Any) -> None:
+    inner = json.dumps({"api_key": value, "name": "keep", "success": True})
+    expected = {"api_key": "***", "name": "keep", "success": True}
+
+    plain_redacted = redact_text(inner)
+    assert "CANARY" not in plain_redacted
+    assert json.loads(plain_redacted) == expected
+
+    outer_redacted = redact_text(json.dumps({"content": inner}))
+    assert "CANARY" not in outer_redacted
+    assert json.loads(json.loads(outer_redacted)["content"]) == expected
+
+    raw_redacted = redact_text(inner.replace('"', '\\"'))
+    assert "CANARY" not in raw_redacted
+    assert json.loads(raw_redacted.replace('\\"', '"')) == expected
+
+
+def test_redact_text_preserves_normal_trailing_backslash_field_in_nested_json() -> None:
+    inner = json.dumps(
+        {"api_key": "CANARY\\", "name": "keep\\", "success": True}
+    )
+    expected = {"api_key": "***", "name": "keep\\", "success": True}
+
+    plain = redact_text(inner)
+    assert "CANARY" not in plain
+    assert json.loads(plain) == expected
+
+    outer = redact_text(json.dumps({"content": inner}))
+    assert "CANARY" not in outer
+    assert json.loads(json.loads(outer)["content"]) == expected
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"city":"杭州","limit":5}',
+        '{"city": "杭州", "limit": 5}',
+        '[1,2]',
+        '1.00',
+        '1e3',
+        '{"nested":{"values":[1,2],"enabled":true,"none":null}}',
+        '{\"city\":\"杭州\",\"limit\":5}',
+        '{\"city\": \"杭州\", \"limit\": 5}',
+    ],
+)
+def test_redact_text_leaves_plain_json_exactly_unchanged(text: str) -> None:
+    assert redact_text(text) == text
+
+def test_redact_text_masks_all_duplicate_json_key_occurrences() -> None:
+    for text in (
+        '{"api_key":"TEST_CANARY","api_key":"***"}',
+        '{"api_key":"TEST_CANARY","api_key":"***","name":"keep"}',
+        '{"payload":{"api_key":"TEST_CANARY"},"payload":{"api_key":"***"},"name":"keep"}',
+    ):
+        redacted = redact_text(text)
+        assert "TEST_CANARY" not in redacted
+        json.loads(redacted)
+    assert redact_text('{"a":1,"a":2}') == '{"a":1,"a":2}'
+
+    inner = '{"api_key":"TEST_CANARY","api_key":"***","name":"keep"}'
+    outer = redact_text(json.dumps({"content": inner}))
+    assert "TEST_CANARY" not in outer
+    inner_redacted = json.loads(json.loads(outer)["content"])
+    assert inner_redacted["api_key"] == "***" and inner_redacted["name"] == "keep"
+
+    raw_rescaped = redact_text(inner.replace('"', '\\"'))
+    assert "TEST_CANARY" not in raw_rescaped
+    assert json.loads(raw_rescaped.replace('\\"', '"'))["api_key"] == "***"
+
+def test_redact_text_masks_duplicate_json_keys_with_unicode_escapes() -> None:
+    for text in (
+        '{"api_key":"TEST_CANARY","\\u0061pi_key":"***"}',
+        '{"\\u0061pi_key":"TEST_CANARY","api_key":"***"}',
+        '{"\\u0061pi_key":123,"api_key":"***"}',
+        '{"\\u0061pi_key":"TEST_CANARY"}',
+        '{"payload":{"\\u0061pi_key":"TEST_CANARY","api_key":"***"},"payload":{"\\u0061pi_key":"***"}}',
+    ):
+        redacted = redact_text(text)
+        assert "TEST_CANARY" not in redacted
+        json.loads(redacted)
+    assert redact_text('{"\\u0063ity":"杭州","city":"上海"}') == '{"\\u0063ity":"杭州","city":"上海"}'
+
+    inner = '{"api_key":"TEST_CANARY","\\u0061pi_key":"***"}'
+    outer = redact_text(json.dumps({"content": inner}))
+    assert "TEST_CANARY" not in outer
+    assert "TEST_CANARY" not in json.loads(outer)["content"]
+    raw = redact_text(inner.replace('"', '\\"'))
+    assert "TEST_CANARY" not in raw

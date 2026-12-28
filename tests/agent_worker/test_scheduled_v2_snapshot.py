@@ -12,8 +12,10 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
+from muad_agent_worker.application.agentic.snapshot import FrozenExecutionError, load_frozen_execution
 from muad_agent_worker.application.schedule_admission import (
     AdmissionError,
     AdmissionOutcome,
@@ -33,6 +35,7 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from muad_agent_worker.scheduler.client import ConsoleResolveClient, ScheduleMaterialsError
 from muad_contracts import (
     ResolvedAgent,
     ResolvedMcpServer,
@@ -52,6 +55,7 @@ from muad_contracts import (
     schedule_snapshot_hash,
 )
 from muad_contracts.platform_settings import default_platform_settings
+from muad_logging.formatter import TextLogFormatter
 
 from agent_worker.conftest import TenantContext
 
@@ -499,9 +503,88 @@ async def _seed_fire(
     return seeded
 
 
-async def test_snapshot_is_reconstructable_from_the_persisted_json_alone(
-    tenant: TenantContext,
+def _failure_logs(caplog: pytest.LogCaptureFixture, marker: str) -> list[tuple[str, str, str]]:
+    formatter = TextLogFormatter("worker")
+    logs = []
+    for record in caplog.records:
+        assert marker not in formatter.format(record)
+        fields = vars(record)
+        if fields.get("code") == "SCHEMA_INCOMPATIBLE":
+            assert not record.exc_info and not record.stack_info
+            logs.append((fields["source"], fields["error_type"], fields["reason"]))
+    return logs
+
+
+async def test_fire_and_resume_recheck_the_same_revision_without_leaking_values(
+    tenant: TenantContext, caplog: pytest.LogCaptureFixture,
 ) -> None:
+    seeded = await _seed_fire(tenant)
+    async with tenant.session_factory() as session:
+        revision = await session.get(TaskScheduleRevision, seeded.revision_id)
+        assert revision is not None
+        fire = admission_request_from_revision(
+            revision, tenant_id=tenant.tenant_id, agent_id=seeded.agent_id,
+            actor_user_id=seeded.actor_user_id, scheduled_at=datetime.now(UTC),
+        )
+    materials = make_materials(mode=ScheduleMode.AGENTIC)
+    contract = materials.skills[0].frontmatter["invocation_contract"]
+    contract["schema"]["properties"]["api_key"] = {"type": "string"}
+    client = FakeMaterialsClient(materials)
+    service = ScheduleAdmissionService(client, settings=default_platform_settings())
+    marker = uuid.uuid4().hex
+    for request in (fire, seeded.request):
+        accepted = await service.admit(request)
+        assert accepted.snapshot is not None
+        skill = accepted.snapshot["skills"][0]
+        assert skill["frontmatter"]["invocation_contract"] == contract
+    assert not _failure_logs(caplog, marker)
+    materials.model.params[marker] = {"api_key": marker}
+    for request in (fire, seeded.request):
+        failed = await service.admit(request)
+        assert failed.error == classify_failure("SCHEMA_INCOMPATIBLE")
+        assert failed.snapshot is None
+    client.errors.append(ScheduleMaterialsError(marker, code="SCHEMA_INCOMPATIBLE"))
+    assert (await service.admit(fire)).error == failed.error
+    assert len(client.calls) == 5
+    assert _failure_logs(caplog, marker) == [
+        ("snapshot_build", "secret_key", "/model/model_json/params/*/api_key"),
+        ("snapshot_build", "secret_key", "/model/model_json/params/*/api_key"),
+        ("materials", "resolve_failed", "SCHEMA_INCOMPATIBLE"),
+    ]
+
+
+async def test_revision_and_template_diagnostics_hide_payloads(
+    tenant: TenantContext, caplog: pytest.LogCaptureFixture,
+) -> None:
+    seeded = await _seed_fire(tenant)
+    async with tenant.session_factory() as session:
+        revision = await session.get(TaskScheduleRevision, seeded.revision_id)
+    assert revision is not None
+    marker = "private_" + uuid.uuid4().hex
+    for payload in (
+        {"kind": marker},
+        {"kind": "AGENT_TURN", "prompt": "p", "tools_allow": ["MCP:" + marker * 4 + ":t"]},
+        {"kind": "AGENT_TURN", "prompt": "p", "tools_allow": [f"SKILL:{uuid.uuid4()}:{marker * 6}"]},
+        {"kind": "AGENT_TURN", "prompt": "{{" + marker + "}}"},
+    ):
+        revision.payload_json = payload
+        with pytest.raises(AdmissionRejected) as rejected:
+            admission_request_from_revision(
+                revision, tenant_id=tenant.tenant_id, agent_id=seeded.agent_id,
+                actor_user_id=seeded.actor_user_id,
+            )
+        assert rejected.value.error == classify_failure("SCHEMA_INCOMPATIBLE")
+        assert marker not in str(rejected.value)
+        assert rejected.value.__suppress_context__
+    assert _failure_logs(caplog, marker) == [
+        ("revision", "invalid_payload", "/payload_json"),
+        ("revision", "invalid_payload", "/payload_json"),
+        ("revision", "invalid_payload", "/payload_json"),
+        ("template", "invalid_template", "/payload_json"),
+    ]
+
+
+async def _persist_agentic_snapshot(tenant: TenantContext) -> uuid.UUID:
     seeded = await _seed_fire(tenant)
     outcome = build_snapshot(
         make_materials(mode=ScheduleMode.AGENTIC, memory=_memory_materials()),
@@ -526,7 +609,7 @@ async def test_snapshot_is_reconstructable_from_the_persisted_json_alone(
             trigger_type="SCHEDULED",
             task_type="AGENTIC",
             status="QUEUED",
-            input_json={},
+            input_json={"mode": "AGENTIC", "prompt": "检查一次"},
             idempotency_key=f"scheduled-{uuid.uuid4()}",
             not_before=now,
             deadline_at=now + timedelta(hours=1),
@@ -537,15 +620,20 @@ async def test_snapshot_is_reconstructable_from_the_persisted_json_alone(
         await session.flush()
         fire.execution_id = execution.id
         await session.flush()
-        execution_id = execution.id
+        return execution.id
 
+
+async def test_snapshot_is_reconstructable_from_the_persisted_json_alone(
+    tenant: TenantContext,
+) -> None:
+    execution_id = await _persist_agentic_snapshot(tenant)
     # 只读落库 JSON 重建：不查任何当前配置，哈希与字节数自洽。
     async with tenant.session_factory() as session:
         stored = await session.get(TaskExecution, execution_id)
         assert stored is not None
         assert stored.execution_snapshot_schema_version == 4
         assert stored.snapshot_bytes == schedule_snapshot_bytes(stored.execution_snapshot_json)
-        rebuilt = load_schedule_snapshot(stored.execution_snapshot_json)
+        rebuilt = load_frozen_execution(stored).snapshot
         assert rebuilt.model_dump(mode="json")["snapshot_bytes"] == stored.snapshot_bytes
         assert schedule_snapshot_hash(rebuilt.model_dump(mode="json")) == stored.snapshot_hash
         assert rebuilt.skills[0].key == "report"
@@ -554,6 +642,34 @@ async def test_snapshot_is_reconstructable_from_the_persisted_json_alone(
     # v3 文档不能冒充 v4：拒绝而不是猜字段。
     with pytest.raises(ValueError):
         load_schedule_snapshot({"schema_version": 3, "agent": {}, "model": {}})
+
+
+def test_frozen_execution_rejects_tampering_and_redacts_invalid_snapshots(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    skill_id = uuid.uuid4()
+    outcome = build_snapshot(
+        make_materials(mode=ScheduleMode.AGENTIC, skill_id=skill_id),
+        _agentic_request(skill_id), default_platform_settings(),
+    )
+    assert outcome.snapshot is not None
+    task = TaskExecution(
+        id=uuid.uuid4(), tenant_id="test-admission", **execution_snapshot_columns(outcome)
+    )
+    marker = uuid.uuid4().hex
+    outcome.snapshot["agent"]["instructions"] = marker
+    with pytest.raises(FrozenExecutionError) as error:
+        load_frozen_execution(task)
+    assert error.value.code == "SNAPSHOT_HASH_MISMATCH"
+    outcome.snapshot["agent"]["runtime_config"][marker] = {"token": marker}
+    with pytest.raises(FrozenExecutionError) as error:
+        load_frozen_execution(task)
+    assert error.value.code == "SCHEMA_INCOMPATIBLE"
+    assert marker not in str(error.value)
+    assert error.value.__suppress_context__
+    assert _failure_logs(caplog, marker) == [
+        ("snapshot_load", "secret_key", "/agent/runtime_config/*/token"),
+    ]
 
 
 async def test_permanent_failure_marks_attention_without_a_fake_execution(
@@ -612,8 +728,6 @@ async def test_once_permanent_failure_ends_the_schedule(tenant: TenantContext) -
 
 
 async def test_transient_failure_retries_once_and_keeps_cron_active(tenant: TenantContext) -> None:
-    from muad_agent_worker.scheduler.client import ScheduleMaterialsError
-
     seeded = await _seed_fire(tenant)
     client = FakeMaterialsClient(
         errors=[
@@ -753,3 +867,49 @@ async def test_push_to_webchat_fails_before_any_materials_call(tenant: TenantCon
     assert outcome.error is not None
     assert outcome.error.code == "SCHEDULE_DELIVERY_UNSUPPORTED"
     assert client.calls == []
+
+
+@pytest.mark.parametrize("budget", [None, [], "never-log-budget"])
+def test_invalid_budget_fails_without_echoing_values(
+    budget: object, caplog: pytest.LogCaptureFixture,
+) -> None:
+    materials = make_materials(mode=ScheduleMode.AGENTIC)
+    materials.agent.runtime_config["budget"] = budget
+    result = build_snapshot(
+        materials, _agentic_request(materials.skills[0].skill_id), default_platform_settings()
+    )
+    assert result.error == classify_failure("SCHEMA_INCOMPATIBLE")
+    assert _failure_logs(caplog, "never-log-budget") == [
+        ("snapshot_build", "invalid_schema", "/agent/runtime_config/budget")
+    ]
+
+
+@pytest.mark.parametrize("body", [b"{", b"[]", b"{}", b'{"data":{"agent":"MARKER"}}'])
+async def test_malformed_console_success_is_safe_transient_failure(
+    body: bytes, caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    async with httpx.AsyncClient(transport=transport) as http:
+        service = ScheduleAdmissionService(
+            ConsoleResolveClient("http://console", http), settings=default_platform_settings()
+        )
+        outcome = await service.admit(_agentic_request(uuid.uuid4()))
+    assert outcome.error == AdmissionError("RESOLVE_UNAVAILABLE", False, "RETRY_LATER")
+    assert not _failure_logs(caplog, "MARKER")
+
+
+@pytest.mark.parametrize(
+    ("code", "repair"),
+    [
+        ("ARTIFACT_INVALID", "REIMPORT_SKILL"),
+        ("WILDCARD_NOT_SUPPORTED", "PROVIDE_TOOL_NAME"),
+        ("GRANT_REVOKED", "UPDATE_SCHEDULE_DEPENDENCY"),
+        ("SCHEMA_INCOMPATIBLE", "RESTORE_TOOL_GRANT"),
+        ("AGENT_MISSING", "ENABLE_AGENT"),
+    ],
+)
+def test_materials_only_accepts_known_repairs(code: str, repair: str) -> None:
+    data = {"admission_code": code, "repair": repair}
+    assert classify_failure("ERROR", data) == AdmissionError(code, True, repair)
+    assert classify_failure(code, {"repair": "MARKER"}) == classify_failure(code)
+    assert classify_failure(code, {"admission_code": []}) == classify_failure("RESOLVE_UNAVAILABLE")

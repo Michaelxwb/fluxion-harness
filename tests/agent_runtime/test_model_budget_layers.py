@@ -20,10 +20,10 @@ from muad_contracts.platform_settings import AgentSettings
 
 
 def test_request_budget_is_clamped_to_remaining_total_budget() -> None:
-    """单次预算 > 剩余总预算时被夹到剩余（下限 0）。"""
+    """单次预算先被算法上限夹住，再被剩余总预算收紧（下限 0）。"""
     budget = ModelBudget(deadline_ms=90_000, max_model_retries=3)
 
-    assert budget.request_timeout_ms() == 90_000
+    assert budget.request_timeout_ms() == MAX_MODEL_REQUEST_MS
     assert budget.request_timeout_ms(elapsed_ms=80_000) == 10_000
     assert budget.request_timeout_ms(elapsed_ms=90_000) == 0
     assert budget.request_timeout_ms(elapsed_ms=999_999) == 0

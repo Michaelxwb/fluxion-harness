@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import NAMESPACE_URL, uuid5
 
@@ -43,6 +43,7 @@ from muad_contracts import (
     TaskStatus,
     TerminalStatus,
 )
+from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,7 +55,7 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
-from ..scheduler.recurrence import build_rule, initial_fire_at
+from ..scheduler.recurrence import Advance, build_rule, initial_fire_at
 from .batch_fanin import settle_child
 from .schedule_admission import (
     AdmissionError,
@@ -92,6 +93,9 @@ DEFAULT_REASON = "USER_REQUEST"
 
 class AdmissionPort(Protocol):
     """恢复时的准入端口：`ScheduleAdmissionService` 结构兼容，测试可注入假实现。"""
+
+    @property
+    def settings(self) -> PlatformSettings: ...
 
     async def admit(
         self, request: AdmissionRequest, *, retry_transient_once: bool = False
@@ -517,7 +521,9 @@ class ScheduleService:
         if scope is None:
             raise _state_invalid(expected_status)
         revision = scope.revision
-        outcome = await self._admit(baseline, scope, admission)
+        advance = self._resume_advance(baseline, revision)
+        scheduled_at = advance.next_fire_at if isinstance(advance, Advance) else None
+        outcome = await self._admit(baseline, scope, admission, scheduled_at)
 
         schedule = await _lock_schedule(
             self._session,
@@ -535,7 +541,7 @@ class ScheduleService:
         schedule.fire_lease_until = None
         if not outcome.accepted:
             return await self._refuse_resume(schedule, revision, outcome.error)
-        await self._activate(schedule, revision, reason)
+        await self._activate(schedule, advance, reason)
         await self._session.flush()
         return LifecycleOutcome(schedule=schedule)
 
@@ -618,6 +624,7 @@ class ScheduleService:
         schedule: TaskSchedule,
         scope: RevisionDelivery,
         admission: AdmissionPort | None,
+        scheduled_at: datetime | None,
     ) -> AdmissionOutcome:
         revision = scope.revision
         delivery_error = delivery_error_for_revision(
@@ -637,6 +644,9 @@ class ScheduleService:
                 tenant_id=schedule.tenant_id,
                 agent_id=schedule.agent_id,
                 actor_user_id=schedule.owner_user_id,
+                deadline_at=self._now + timedelta(hours=admission.settings.task.default_deadline_hours),
+                scheduled_at=scheduled_at,
+                workday_calendar=admission.settings.locale.workday_calendar,
                 delivery_channel=scope.delivery_channel if scope.route_active else None,
             )
         except AdmissionRejected as exc:
@@ -701,22 +711,28 @@ class ScheduleService:
     async def _activate(
         self,
         schedule: TaskSchedule,
-        revision: TaskScheduleRevision,
+        advance: Advance | ScheduleEndReason,
         reason: str | None,
     ) -> None:
-        end_reason = await self._resume_end_reason(schedule, revision)
-        schedule.fire_lease_owner = None
-        schedule.fire_lease_until = None
-        if end_reason is not None:
+        if isinstance(advance, ScheduleEndReason):
             schedule.status = ENDED
-            schedule.end_reason = end_reason.value
+            schedule.end_reason = advance.value
             schedule.ended_at = self._now
             schedule.next_fire_at = None
             schedule.update_time = self._now
             await self._schedule_event(
-                schedule, TaskEventType.ENDED, {"reason": end_reason.value}
+                schedule, TaskEventType.ENDED, {"reason": advance.value}
             )
             return
+        schedule.next_fire_at = advance.next_fire_at
+        # gap 槽是计划 occurrence：恢复后的首个可触发槽之前被跳过的槽同样计数并留事件。
+        schedule.occurrence_count += advance.slots_consumed
+        for event in advance.gap_events:
+            await self._schedule_event(
+                schedule,
+                TaskEventType(event.type.value),
+                {"local_date": event.local_date, "local_time": event.local_time},
+            )
         schedule.status = ACTIVE
         schedule.end_reason = None
         schedule.ended_at = None
@@ -729,9 +745,9 @@ class ScheduleService:
             {"reason": reason or DEFAULT_REASON, "next_fire_at": _iso(schedule.next_fire_at)},
         )
 
-    async def _resume_end_reason(
+    def _resume_advance(
         self, schedule: TaskSchedule, revision: TaskScheduleRevision
-    ) -> ScheduleEndReason | None:
+    ) -> Advance | ScheduleEndReason:
         """从 now 重算指针；没有未来槽或策略已到终点即终态，不补发暂停期。"""
         try:
             rule = build_rule(
@@ -761,16 +777,7 @@ class ScheduleService:
             return ScheduleEndReason.COMPLETED
         if policy.until is not None and advance.next_fire_at > policy.until:
             return ScheduleEndReason.COMPLETED
-        schedule.next_fire_at = advance.next_fire_at
-        # gap 槽是计划 occurrence：恢复后的首个可触发槽之前被跳过的槽同样计数并留事件。
-        schedule.occurrence_count += advance.slots_consumed
-        for event in advance.gap_events:
-            await self._schedule_event(
-                schedule,
-                TaskEventType(event.type.value),
-                {"local_date": event.local_date, "local_time": event.local_time},
-            )
-        return None
+        return advance
 
     async def _schedule_event(
         self, schedule: TaskSchedule, event_type: TaskEventType, payload: dict[str, object]

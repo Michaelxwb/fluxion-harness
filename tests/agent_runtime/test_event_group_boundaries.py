@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -521,3 +521,247 @@ async def test_checkpoint_port_flushes_buffered_group_before_checkpoint() -> Non
 
 async def _not_cancelled() -> bool:
     return False
+
+
+async def test_drained_tool_completed_event_persists_tool_call_fact() -> None:
+    """外层消费者退出后，drainer 仍把已确认的工具完成事件写入 canonical_event。"""
+    from muad_agent_core.tools import ToolConcurrency, ToolResult
+    from muad_agent_runtime.application.run_service import STREAM_BUSINESS_TYPES
+
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    drained: list[str] = []
+    persist_started = asyncio.Event()
+    release_persist = asyncio.Event()
+
+    async def persist_drained(events: Sequence[ExecutorEvent]) -> None:
+        persist_started.set()
+        await release_persist.wait()
+        entries = tuple(
+            EventBatchEntry(
+                tenant_id=seed.tenant_id,
+                conversation_id=seed.conversation_id,
+                run_id=seed.run_id,
+                identity=ExecutionIdentity(seed.tenant_id, seed.run_id, INSTANCE, 1),
+                event_type=STREAM_BUSINESS_TYPES.get(event.type, event.type),
+                payload=event.data,
+                stream_type=event.type,
+            )
+            for event in events
+        )
+        await batcher.submit_group(entries)
+        drained.extend(event.type for event in events)
+
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def slow_work(arguments: dict[str, Any], *, call: Any) -> ToolResult:
+        del arguments, call
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.02)
+            cleaned.set()
+            return ToolResult("confirmed-after-cancel")
+        return ToolResult("unexpected")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="work",
+            description="work",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=slow_work,
+            concurrency=ToolConcurrency.PARALLEL_READ,
+            resource_key=lambda arguments, name="work": name,
+        )
+    )
+
+    class Provider:
+        calls = 0
+
+        async def complete(self, request: Any) -> ModelResponse:
+            del request
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="call-drain", name="work", arguments={}),),
+            )
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(
+            id=uuid.uuid4(), key="drain-owner", revision=1, instructions="", runtime_config={}
+        ),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            model_id="test",
+            revision=1,
+            protocol="OPENAI",
+            base_url="http://localhost",
+            params={},
+        ),
+        input_text="go",
+        is_cancel_requested=_not_cancelled,
+        persist_drained_events=persist_drained,
+    )
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline()),
+        request=request,
+    )
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(entered.wait(), 1.0)
+        consumer.cancel("consumer-stop")
+        await asyncio.wait_for(persist_started.wait(), 1.0)
+        release_persist.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consumer, 1.0)
+        assert cleaned.is_set()
+        assert "tool.completed" in drained
+        rows = await _rows(seed)
+        completed = [
+            row
+            for row in rows
+            if row.event_type == "TOOL_CALL"
+            and (row.payload_json or {}).get("state") == "COMPLETED"
+        ]
+        assert len(completed) == 1
+        assert completed[0].stream_type == "tool.completed"
+        payload = completed[0].payload_json or {}
+        assert payload["tool_call_id"] == "call-drain"
+        assert payload["status"] == "OK"
+        assert payload["content"] == "confirmed-after-cancel"
+    finally:
+        await batcher.aclose()
+
+
+async def test_drained_remaining_group_after_consumer_took_first_event() -> None:
+    """消费者取出事件组首条后退出：drainer 持久化剩余组事件，且不因生产者结束被取消。"""
+    from muad_agent_core.tools import ToolResult
+    from muad_agent_runtime.application.run_service import STREAM_BUSINESS_TYPES
+
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    drained: list[tuple[str, ...]] = []
+    persist_started = asyncio.Event()
+    release_persist = asyncio.Event()
+    drain_cancelled = asyncio.Event()
+
+    async def persist_drained(events: Sequence[ExecutorEvent]) -> None:
+        persist_started.set()
+        try:
+            await release_persist.wait()
+        except asyncio.CancelledError:
+            drain_cancelled.set()
+            raise
+        entries = tuple(
+            EventBatchEntry(
+                tenant_id=seed.tenant_id,
+                conversation_id=seed.conversation_id,
+                run_id=seed.run_id,
+                identity=ExecutionIdentity(seed.tenant_id, seed.run_id, INSTANCE, 1),
+                event_type=STREAM_BUSINESS_TYPES.get(event.type, event.type),
+                payload=event.data,
+                stream_type=event.type,
+            )
+            for event in events
+        )
+        await batcher.submit_group(entries)
+        drained.append(tuple(event.type for event in events))
+
+    async def work(arguments: dict[str, Any], *, call: Any) -> ToolResult:
+        del arguments, call
+        return ToolResult("worked")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="work",
+            description="work",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=work,
+        )
+    )
+
+    class Provider:
+        calls = 0
+
+        async def complete(self, request: Any) -> ModelResponse:
+            del request
+            self.calls += 1
+            if self.calls == 1:
+                return ModelResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=(ModelToolCall(id="call-partial", name="work", arguments={}),),
+                )
+            return ModelResponse(content="done", finish_reason="stop")
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(
+            id=uuid.uuid4(), key="partial-owner", revision=1, instructions="", runtime_config={}
+        ),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            model_id="test",
+            revision=1,
+            protocol="OPENAI",
+            base_url="http://localhost",
+            params={},
+        ),
+        input_text="go",
+        is_cancel_requested=_not_cancelled,
+        persist_drained_events=persist_drained,
+    )
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline()),
+        request=request,
+    )
+    stream = executor.run()
+    taken = asyncio.Event()
+    hold = asyncio.Event()
+    seen: list[str] = []
+
+    async def consume() -> None:
+        try:
+            async for event in stream:
+                seen.append(event.type)
+                if event.type == "tool.completed":
+                    taken.set()
+                    await hold.wait()
+        finally:
+            await stream.aclose()
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(taken.wait(), 2.0)
+        assert "tool.completed" in seen and seen.count("model.started") == 1
+        consumer.cancel("consumer-stop")
+        await asyncio.wait_for(persist_started.wait(), 2.0)
+        release_persist.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await asyncio.wait_for(consumer, 2.0)
+        assert str(caught.value) == "consumer-stop"
+        assert not drain_cancelled.is_set()
+        assert drained == [("model.started",)]
+        rows = await _rows(seed)
+        assert any(
+            row.stream_type == "model.started" and row.event_type == "MODEL_CALL_STARTED"
+            for row in rows
+        )
+    finally:
+        release_persist.set()
+        if not consumer.done():
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+        await batcher.aclose()

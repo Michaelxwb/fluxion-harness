@@ -24,8 +24,6 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from muad_agent_core.sandbox import workspace_layout_from_settings
-from muad_agent_core.sandbox.workspace import task_attempt_directory
-from muad_agent_core.sandbox.workspace_shell import WORKSPACE_DELIVER_ROOT
 from muad_api import ApiResponse, AppError, ErrorCode, InternalServiceDep, ok
 from muad_common import process_settings
 from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
@@ -34,7 +32,6 @@ from pydantic import ValidationError
 from ..application.attachments.reference import attachment_ref
 from ..application.attachments.task_artifacts import (
     TASK_ARTIFACT_SIZE_LIMIT,
-    load_task_owner,
     resolve_task_artifact_version,
     write_task_artifact,
     write_task_artifact_from_workspace,
@@ -83,32 +80,10 @@ async def write_workspace_task_artifact_endpoint(
     _guard: InternalServiceDep,
 ) -> ApiResponse[Any]:
     """从共享 workspace PVC 登记 Task 输出；请求只带元数据，不带字节。"""
-    owner = await load_task_owner(
-        session, tenant_id=tenant_id, execution_id=payload.task_execution_id
-    )
-    if owner is None:
-        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
     settings = getattr(request.app.state, "settings", None) or process_settings()
-    layout = workspace_layout_from_settings(settings)
-    workspace_dir = layout.workspace_dir(
-        tenant_id=owner.tenant_id,
-        user_id=str(owner.actor_user_id),
-        agent_id=str(owner.agent_id),
-    )
-    output_root = WORKSPACE_DELIVER_ROOT if payload.origin == "WORKSPACE" else "outputs"
-    output_parts = (
-        *workspace_dir.relative_to(layout.root).parts,
-        output_root,
-        str(owner.execution_id),
-        task_attempt_directory(payload.attempt),
-    )
     result = await write_task_artifact_from_workspace(
-        session,
-        tenant_id=tenant_id,
-        request=payload,
-        workspace_root=layout.root,
-        output_parts=output_parts,
-        store=store,
+        session, tenant_id=tenant_id, request=payload,
+        layout=workspace_layout_from_settings(settings), store=store,
     )
     return ok(request.app.state.message_catalog, result.model_dump(mode="json"))
 

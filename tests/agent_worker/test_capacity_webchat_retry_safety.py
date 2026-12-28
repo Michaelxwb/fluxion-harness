@@ -188,9 +188,11 @@ if attempt == 1 and payload.get("lose_first_response"):
     # 远端成功、应答丢失：这是**可重试形状**的失败；是否有副作用由冻结的 retry_safety 裁决。
     sys.stderr.write(json.dumps({
         "ok": False,
-        "code": "UPSTREAM_RESPONSE_LOST",
-        "message": "upstream response lost after applying the effect",
-        "retryable": True,
+        "error": {
+            "code": "UPSTREAM_RESPONSE_LOST",
+            "message": "upstream response lost after applying the effect",
+            "retryable": True,
+        },
     }))
     sys.stderr.flush()
     os._exit(7)
@@ -607,9 +609,13 @@ async def test_b234_lost_lease_keeps_unverified_outcome_and_is_not_requeued(
         await _wait_for(lambda: len(effect_probe.writes) == 1)
         assert _process_alive(int(pid_file.read_text()))
 
+        async def failing_batch(*args: Any, **kwargs: Any) -> dict[Any, Any]:
+            raise RuntimeError("database is down")
+
         async def failing_renew(task_id: uuid.UUID) -> tuple[bool, bool]:
             raise RuntimeError("database is down")
 
+        monkeypatch.setattr(worker_service, "renew_tasks_batch", failing_batch)
         monkeypatch.setattr(worker, "_renew_lease", failing_renew)
         state = await _wait_state(factory, task.id, lambda item: item.status in TERMINAL_STATUSES)
         assert state.status == "FAILED"

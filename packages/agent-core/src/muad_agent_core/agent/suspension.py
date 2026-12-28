@@ -25,7 +25,7 @@ from uuid import UUID
 from muad_contracts import OperationStatus, OperationWatermark
 
 from ..model.provider import ModelMessage
-from .continuation import RunnerCheckpoint
+from .continuation import RunnerCheckpoint, WaitDecision
 
 
 class SuspensionKind(StrEnum):
@@ -138,7 +138,7 @@ class ToolSuspensionPort(Protocol):
     @property
     def suspend_request(self) -> SuspensionRequest | None: ...
 
-    async def suspend(self, progress: RunnerCheckpoint) -> None: ...
+    async def suspend(self, progress: RunnerCheckpoint) -> WaitDecision | None: ...
 
 
 __all__ = [

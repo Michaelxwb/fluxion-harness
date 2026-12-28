@@ -83,7 +83,7 @@ class AgentService:
             )
         ) or ""
         detail["instructions"] = agent.instructions
-        detail["runtime_config"] = agent.runtime_config
+        detail["runtime_config"] = sanitize_payload(agent.runtime_config)
         detail["create_time"] = agent.create_time.isoformat()
         detail.update(await self.agent_counts(tenant_id, agent.id))
         return detail

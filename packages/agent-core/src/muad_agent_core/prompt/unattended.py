@@ -37,8 +37,7 @@ _INTERNAL_TOKEN_PATTERN = re.compile(r"(?i)(?:<{1,2}|\[{1,2})?\s*NO_REPLY\s*(?:>
 UNATTENDED_CONTRACT = """Unattended scheduled run:
 - Nobody is available to answer questions, clarify requirements, or approve actions.
 - Your final reply is the deliverable the user will read.
-- Use record_result(no_change) when nothing changed; the platform then suppresses the text
-  message while still delivering attachments.
+- Use record_result(no_change) when nothing changed.
 - Check exits and business results. If fresh data is unavailable, stop the report and
   record_result(blocked). Do not substitute earlier files without permission. Reusing
   a layout excludes data. Cite authorized sources and gaps. A successful empty query is a valid result.

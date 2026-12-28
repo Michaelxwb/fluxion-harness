@@ -4,4 +4,4 @@
 
 - 规划文档不代表已交付能力，不进入当前总设的模块表、部署单元与容量口径。
 - 进入版本范围后，先补 PRD/场景，再用 `design-full.md` 写需求与设计一体化文档。
-- 当前规划：`18-浏览器引擎方案.md`（Browser Service）。
+- 当前规划：`18-浏览器引擎方案.md`（Browser Service）、`19-AgentLoop工具目录与Codex接入.md`（Agent Loop 工具与 Codex 接入评估）。

@@ -10,7 +10,6 @@ WorkerLoop 落等待状态。
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -46,9 +45,17 @@ from muad_agent_core.model import ModelMessage, ModelRole, ModelUsage
 from muad_agent_core.prompt import PromptSkill, resolve_zone
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore
 from muad_agent_core.skill import SkillArtifactResolver, SkillExecutor
-from muad_agent_core.tools import AttachmentReadTools, ResolvedAttachment, ToolExecutionPipeline
-from muad_agent_core.tools.attachments import TextCursor, read_text_segment
+from muad_agent_core.tools import ToolExecutionPipeline
 from muad_agent_core.tools.result_budget import derive_tool_result_budget
+from muad_agent_tools.shared.attachments import (
+    ATTACHMENT_NOT_FOUND,
+    AttachmentExtractor,
+    AttachmentReadTools,
+    AttachmentToolError,
+    ResolvedAttachment,
+    TextCursor,
+    resolve_file_attachment,
+)
 from muad_api import AppError
 from muad_common import SharedSettings
 from muad_contracts import OperationWatermark
@@ -62,7 +69,7 @@ from ...infrastructure.console_credentials import ConsoleCredentialClient
 from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
-from ...infrastructure.task_artifact_client import TaskArtifactClient
+from ...infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
 from ...infrastructure.task_capacity_client import TaskCapacityClient
 from ...infrastructure.task_operation_client import (
     TaskOperationClient,
@@ -70,7 +77,7 @@ from ...infrastructure.task_operation_client import (
     operation_result_content,
 )
 from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
-from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
+from ...metrics import CONTEXT_COMPACTION_METRIC, record_document_parse, record_outcome
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
 from ..skill_command_adjudication import raise_run_effective_risk
@@ -96,9 +103,9 @@ from .mcp import (
 )
 from .model import CapacityModelPool, ModelTarget
 from .output_tools import ListOutputsTool
-from .scheduled_turn import base_messages, load_scheduled_turn, task_run_input
+from .scheduled_turn import ScheduledTurn, base_messages, task_run_input
 from .session_context import SessionContextReader
-from .snapshot import FrozenAgenticExecution, load_frozen_execution
+from .snapshot import FrozenAgenticExecution
 from .suspension import AgenticSuspension, SuspensionBoundary
 from .task_query import DbTaskQuery
 from .tools import (
@@ -233,30 +240,25 @@ def _attachment_tools(deps: AgenticDependencies, frozen: FrozenAgenticExecution)
         artifact_id: str, offset: int, limit: int, cursor: TextCursor | None
     ) -> ResolvedAttachment:
         assert deps.artifacts is not None
-        ref = await deps.artifacts.read(
-            tenant_id=frozen.tenant_id,
-            execution_id=frozen.execution_id,
-            artifact_id=artifact_id,
-        )
-        path = store.resolve(ref.storage_key)
-        if ref.media_type.startswith("image/") or limit <= 0:
-            data = await asyncio.to_thread(path.read_bytes)
-            total = None
-            next_cursor = None
-        else:
-            data, total, next_cursor = await asyncio.to_thread(
-                read_text_segment, path, offset, limit, cursor
+        try:
+            ref = await deps.artifacts.read(
+                tenant_id=frozen.tenant_id,
+                execution_id=frozen.execution_id,
+                artifact_id=artifact_id,
             )
-        return ResolvedAttachment(
-            artifact_id=artifact_id,
-            media_type=ref.media_type,
-            filename=ref.filename or artifact_id,
-            data=data,
-            total_chars=total,
-            next_cursor=next_cursor,
+        except TaskArtifactError as exc:
+            raise AttachmentToolError(
+                ATTACHMENT_NOT_FOUND, "附件不存在或不可访问"
+            ) from exc
+        return await resolve_file_attachment(
+            artifact_id=artifact_id, media_type=ref.media_type, filename=ref.filename or "",
+            kind=ref.kind, size=ref.size, resolve_path=lambda: store.resolve(ref.storage_key),
+            offset=offset, limit=limit, cursor=cursor,
         )
 
-    return AttachmentReadTools(resolve)
+    return AttachmentReadTools(
+        resolve, extractor=AttachmentExtractor(observer=record_document_parse)
+    )
 
 
 async def _mcp_servers(
@@ -390,9 +392,9 @@ async def _effective_risk_bridge(
 
 async def execute_agentic(
     deps: AgenticDependencies,
-    task: TaskExecution,
     frozen: FrozenAgenticExecution,
     *,
+    scheduled: ScheduledTurn | None,
     identity: ExecutionIdentity,
     workspace_egress: HostEgressExecution | None = None,
     skill_runner_factory: Callable[[AgenticSuspension], SkillToolRunner] | None = None,
@@ -424,12 +426,6 @@ async def execute_agentic(
         deps.sessions, identity, before_persist=events.flush
     )
     platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
-    scheduled = await load_scheduled_turn(
-        deps.sessions,
-        frozen,
-        deps.session_context,
-        workday_calendar=platform_defaults.workday_calendar,
-    )
     recorder = ResultRecorder()
     platform = (
         ScheduledPlatformTools(
@@ -546,7 +542,9 @@ async def execute_agentic(
         answer_verifier=build_verifier(frozen.output_contract),
         verification_max_attempts=1,
     )
-    history_messages = resume.messages if resume is not None else base_messages(frozen, scheduled)
+    history_messages = base_messages(frozen, scheduled)
+    if resume is not None:
+        history_messages += resume.messages
     run_input = task_run_input(frozen, scheduled)
     material_scan_end, head_end = _worker_history_meta(history_messages, run_input)
     request = AgentRunRequest(
@@ -703,6 +701,7 @@ async def _run_kernel(
     result = await runner.run(
         request,
         is_cancelled=probe.is_cancelled,
+        cancel_event=probe.cancel_event,
         on_model_started=events.on_model_started,
         on_model_completed=events.on_model_completed,
         on_assistant_turn=events.on_assistant_turn,
@@ -831,7 +830,7 @@ def _int_param(params: Mapping[str, Any], key: str) -> int | None:
 
 @dataclass(frozen=True, slots=True)
 class ResumeState:
-    """恢复同一个执行：宿主自己落库的 checkpoint + 重建的历史 + 仍未终态的调用。"""
+    """恢复同一个执行：宿主落库的 checkpoint、事件历史和未终态调用。基础消息统一在执行时装配。"""
 
     checkpoint: RunnerCheckpoint
     messages: tuple[ModelMessage, ...]
@@ -854,10 +853,9 @@ class FoldedHistory:
 
 async def load_resume_state(
     sessions: async_sessionmaker[AsyncSession],
-    task: TaskExecution,
+    frozen: FrozenAgenticExecution,
     *,
     operations: OperationReader | None,
-    session_context: SessionContextReader | None = None,
     ensure_child: Callable[[str, Any, str, Mapping[str, Any]], Any] | None = None,
 ) -> ResumeState | None:
     """按事件事实恢复同一执行；checkpoint 只是可选的水位，不是恢复入口。
@@ -865,6 +863,7 @@ async def load_resume_state(
     先 fold 出每个 assistant 回合与其声明/ prepared / completed 事实，再按 `call_id` 对账：
     没有 checkpoint 也要恢复；声明窗口补显式 `NOT_EXECUTED`，不重跑模型、不重放原始参数。
     """
+    task = frozen.task
     checkpoint = RunnerCheckpoint()
     has_checkpoint = False
     async with sessions() as session:
@@ -880,8 +879,6 @@ async def load_resume_state(
     if row is not None:
         checkpoint = checkpoint_from_state(row.state_json)
         has_checkpoint = True
-    frozen = load_frozen_execution(task)
-    scheduled = await load_scheduled_turn(sessions, frozen, session_context)
     async_tools = _async_skill_tools(frozen)
     folded = await _history_from_events(
         sessions,
@@ -910,7 +907,7 @@ async def load_resume_state(
             consumed_event_seq=folded.consumed_event_seq,
             failure_state=folded.failure_state,
         )
-    messages = [*base_messages(frozen, scheduled), *folded.messages]
+    messages = list(folded.messages)
     pending = list(checkpoint.pending_tool_calls)
     has_history = has_checkpoint or bool(folded.messages)
     if operations is not None and (has_history or pending):

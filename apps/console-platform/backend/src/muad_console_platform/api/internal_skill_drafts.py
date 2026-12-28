@@ -321,9 +321,10 @@ async def delete_draft(
     tenant_id: Annotated[str, Query(min_length=1, max_length=64)],
     owner_user_id: Annotated[uuid.UUID, Query()],
     agent_id: Annotated[uuid.UUID, Query()],
+    expected_revision: Annotated[int, Query(ge=1)],
 ) -> ApiResponse[Any]:
     data = await SkillDraftService(session).delete_draft(
-        tenant_id, owner_user_id, agent_id, draft_id
+        tenant_id, owner_user_id, agent_id, draft_id, expected_revision=expected_revision
     )
     await session.commit()
     return ok(request.app.state.message_catalog, data)

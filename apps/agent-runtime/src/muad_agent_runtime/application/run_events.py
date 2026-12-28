@@ -125,6 +125,16 @@ class EventAppend:
     source_event_id: uuid.UUID | None = None
     event_id: uuid.UUID | None = None
 
+    @classmethod
+    def run_stage(
+        cls, tenant_id: str, conversation_id: uuid.UUID, run_id: uuid.UUID,
+        status: WebchatExecutionStatus,
+    ) -> EventAppend:
+        return cls(
+            tenant_id, conversation_id, run_id, RUN_STAGE_EVENT,
+            status.model_dump(mode="json"), stream_type=RUN_STAGE_STREAM_TYPE,
+        )
+
 
 class EventWriter:
     """事务内使用；随事务提交/回滚，回滚不留事件、不推 seq。"""
@@ -319,11 +329,6 @@ class EventWriter:
         载荷由契约 DTO 直接序列化（`extra=forbid`），工具参数/密钥/原始推理/正文都不经此路；
         与产生它的 Run 行状态在**同一事务**提交（调用方的事务边界）。
         """
-        return await self.append(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            event_type=RUN_STAGE_EVENT,
-            stream_type=RUN_STAGE_STREAM_TYPE,
-            payload=status.model_dump(mode="json"),
-        )
+        stage = EventAppend.run_stage(tenant_id, conversation_id, run_id, status)
+        (seq,) = await self.append_many((stage,))
+        return seq

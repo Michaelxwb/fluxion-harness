@@ -26,7 +26,8 @@ class SourceSegmentSupervisor:
     def __init__(self, *, authority: PGSegmentAuthority, execution_id: uuid.UUID,
                  claim: SourceClaim, reader: SourceReader, meter: FencedRedisMeter,
                  refresh_seconds: float, stop_margin_seconds: float,
-                 close_clients: Callable[[], Awaitable[None]]) -> None:
+                 close_clients: Callable[[], Awaitable[None]],
+                 on_detached: Callable[[asyncio.Task[None]], None] | None = None) -> None:
         if any(not math.isfinite(v) or v <= 0 for v in (refresh_seconds, stop_margin_seconds)):
             raise ValueError("positive finite refresh and stop margin required")
         if str(execution_id) != meter.grant.execution_id:
@@ -35,6 +36,7 @@ class SourceSegmentSupervisor:
         self._claim, self._reader, self._meter = claim, reader, meter
         self._refresh_seconds, self._stop_margin = refresh_seconds, stop_margin_seconds
         self._close_clients = close_clients
+        self._on_detached = on_detached
         self._stop_at: float | None = None
         self._bound: AuthorizedSegment | None = None
         self._used = False
@@ -114,24 +116,70 @@ class SourceSegmentSupervisor:
         except TimeoutError:
             logger.warning("egress_segment_stop_receipt_timeout")
 
-    async def run[T](self, operation: Callable[[], Awaitable[T]]) -> T:
+    async def run[T](
+        self,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        keep_alive: asyncio.Event | None = None,
+    ) -> T:
         if self._used:
             raise IdentityUnavailable("execution supervisor is single-use")
         self._used = True
         await self._refresh()  # Never start business without both PG and Redis grants.
         work = asyncio.create_task(_invoke(operation))
         watch = asyncio.create_task(self._watch())
+        detached: asyncio.Task[None] | None = None
         try:
             await asyncio.wait({work, watch}, return_when=asyncio.FIRST_COMPLETED)
             if watch.done():
                 await watch
             if self._stop_at is None or time.monotonic() >= self._stop_at:
                 raise self._stop_deadline_error()
-            return await work
+            result = await work
+            if keep_alive is not None and not keep_alive.is_set():
+                detached = asyncio.create_task(
+                    self._finish_detached(watch, keep_alive, work),
+                    name="egress-detached-cleanup",
+                )
+                if self._on_detached is not None:
+                    self._on_detached(detached)
+                return result
+            return result
         finally:
+            if detached is None:
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
+                await self._stop(work)
+
+    async def _finish_detached(
+        self,
+        watch: asyncio.Task[None],
+        keep_alive: asyncio.Event,
+        work: asyncio.Task[object],
+    ) -> None:
+        waiter = asyncio.create_task(keep_alive.wait())
+        try:
+            done, _ = await asyncio.wait({watch, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            if watch in done:
+                try:
+                    await watch
+                except Exception as exc:  # noqa: BLE001 - source authorization/renewal ended
+                    logger.warning(
+                        "egress_detached_source_stopped",
+                        extra={"error_type": type(exc).__name__},
+                    )
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
-            await self._stop(work)
+            try:
+                await self._stop(work)
+            except Exception as exc:  # noqa: BLE001 - background cleanup must stay visible
+                logger.warning(
+                    "egress_detached_stop_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
 
 
 def _retrieve_result[T](task: asyncio.Future[T]) -> None:

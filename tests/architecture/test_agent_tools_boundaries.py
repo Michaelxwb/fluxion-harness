@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,3 +45,41 @@ def test_agent_tools_has_no_python_module_level_settings_access() -> None:
     for path in sorted(TOOLS.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
         assert "process_settings" not in text, f"{path.relative_to(ROOT)} reads process settings"
+
+
+PARSER_IMPORTS = frozenset(("pypdf", "docx", "openpyxl", "pptx"))
+PARSER_PACKAGES = ("pypdf", "python-docx", "openpyxl", "python-pptx")
+
+
+def _top_level_imports(tree: ast.AST) -> set[str]:
+    roots: set[str] = set()
+
+    def walk(node: ast.AST, in_function: bool) -> None:
+        inside = in_function or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if not inside and isinstance(node, ast.Import):
+            roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif not inside and isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            roots.add(node.module.split(".", 1)[0])
+        for child in ast.iter_child_nodes(node):
+            walk(child, inside)
+
+    walk(tree, False)
+    return roots
+
+
+def _dependency_names(path: Path) -> set[str]:
+    project = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
+    return {str(item).split(">=", 1)[0].split("<", 1)[0] for item in project["dependencies"]}
+
+
+def test_attachment_parser_dependencies_have_one_source_and_no_top_level_imports() -> None:
+    tools_deps = _dependency_names(ROOT / "packages/agent-tools/pyproject.toml")
+    for package in PARSER_PACKAGES:
+        assert package in tools_deps, f"agent-tools must declare {package}"
+    for app in ("apps/agent-runtime", "apps/agent-worker"):
+        deps = _dependency_names(ROOT / app / "pyproject.toml")
+        assert not (deps & set(PARSER_PACKAGES)), f"{app} must not duplicate parser deps"
+    for path in sorted(TOOLS.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        overlap = _top_level_imports(tree) & PARSER_IMPORTS
+        assert not overlap, f"{path.relative_to(ROOT)} has top-level parser import {sorted(overlap)}"

@@ -31,12 +31,14 @@ from muad_agent_core.sandbox import (
 from muad_agent_core.skill import (
     OutputRegistrationRecord,
     SkillArtifactResolver,
+    SkillContractError,
     SkillExecutionError,
     SkillExecutionRequest,
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
     apply_output_report,
+    guard_skill_invocation,
     output_registration_report,
 )
 from muad_agent_core.tools import ToolResult, skill_result_outcome
@@ -67,8 +69,8 @@ from muad_platform_sdk.skill_access import SkillPlatformContext
 from muad_skill_sdk.skill_package import SkillPackage, SkillPackageError, locate_package_root
 from muad_skill_sdk.skill_resources import (
     MAX_INLINE_SKILL_BYTES,
+    MAX_RESOURCE_PAGE_LINES,
     RESOURCE_PAGE_BYTES,
-    RESOURCE_PAGE_LINES,
     ResourceNotTextError,
     line_page,
     resolve_resource,
@@ -150,6 +152,15 @@ class AgenticSkillTools:
         call_id: str,
         args_hash: str | None = None,
     ) -> str | ToolResult:
+        try:
+            guard_skill_invocation(skill.frontmatter, input_data=input, argv=argv)
+        except SkillContractError as exc:
+            raise TaskExecutionError(
+                "SKILL_INVOCATION_INVALID",
+                exc.message,
+                retryable=exc.retryable,
+                detail=exc.detail,
+            ) from exc
         if skill.execution_mode == "ASYNC":
             return await self._submit(skill, tool_name, input, argv, call_id, args_hash=args_hash)
         return await self._execute(skill, input, argv, call_id)
@@ -300,7 +311,7 @@ class AgenticSkillTools:
         relative: str,
         *,
         offset_line: int = 0,
-        limit_lines: int = RESOURCE_PAGE_LINES,
+        limit_lines: int = MAX_RESOURCE_PAGE_LINES,
     ) -> str:
         skill = next((item for item in self._skills.values() if item.key == skill_key), None)
         if skill is None:

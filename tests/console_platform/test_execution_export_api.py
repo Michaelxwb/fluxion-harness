@@ -222,6 +222,7 @@ async def test_e05_builder_cannot_export(client: AsyncClient, tenant: TenantCont
 
 
 def test_export_filename_status_marks_partial_when_succeeded_has_failures() -> None:
+    """`partial` is intentional for SUCCEEDED-with-failures; keep it, do not unify to succeeded."""
     from types import SimpleNamespace
 
     from muad_console_platform.application.execution_export_service import (

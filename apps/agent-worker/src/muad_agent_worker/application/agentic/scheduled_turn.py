@@ -31,10 +31,10 @@ from muad_agent_core.prompt import (
 )
 from muad_contracts import ScheduleWindow, SessionTarget, TriggerType
 from muad_logging import get_logger
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ...infrastructure.models.task import TaskSchedule, TaskScheduleRevision
+from ...infrastructure.models.task import TaskExecution, TaskSchedule, TaskScheduleRevision
 from .errors import AgenticError
 from .memory import frozen_memory_message
 from .session_context import (
@@ -68,6 +68,58 @@ class ScheduledTurn:
     scratch_revision: int = 0
 
 
+async def _schedule_state(
+    sessions: async_sessionmaker[AsyncSession], task: TaskExecution
+) -> tuple[UUID, str, dict[str, Any] | None, dict[str, Any], int, str]:
+    if task.schedule_revision_id is None:
+        raise AgenticError(
+            "SCHEDULE_REVISION_MISSING",
+            "scheduled execution has no frozen schedule revision",
+            retryable=False,
+        )
+    statement = (
+        select(
+            TaskSchedule.id, TaskSchedule.name, TaskSchedule.last_result_json,
+            TaskSchedule.scratch_json, TaskSchedule.scratch_revision, TaskScheduleRevision.timezone,
+        )
+        .outerjoin(
+            TaskScheduleRevision,
+            and_(
+                TaskScheduleRevision.id == task.schedule_revision_id,
+                TaskScheduleRevision.schedule_id == TaskSchedule.id,
+                TaskScheduleRevision.tenant_id == TaskSchedule.tenant_id,
+                TaskScheduleRevision.is_deleted.is_(False),
+            ),
+        )
+        .where(
+            TaskSchedule.id == task.schedule_id,
+            TaskSchedule.tenant_id == task.tenant_id,
+            TaskSchedule.is_deleted.is_(False),
+        )
+    )
+    async with sessions() as session:
+        row = (await session.execute(statement)).one_or_none()
+    if row is None:
+        raise AgenticError(
+            "SCHEDULE_MISSING",
+            "scheduled execution references a missing schedule",
+            retryable=False,
+        )
+    if row.timezone is None:
+        raise AgenticError(
+            "SCHEDULE_REVISION_MISSING",
+            "scheduled execution references a missing revision",
+            retryable=False,
+        )
+    try:
+        zone = resolve_zone(row.timezone)
+    except ValueError as exc:
+        raise AgenticError(
+            "SCHEDULE_TIMEZONE_INVALID", str(exc), retryable=False
+        ) from exc
+    return row.id, row.name, row.last_result_json, row.scratch_json, row.scratch_revision, zone.key
+
+
 async def load_scheduled_turn(
     sessions: async_sessionmaker[AsyncSession],
     frozen: FrozenAgenticExecution,
@@ -77,7 +129,6 @@ async def load_scheduled_turn(
 ) -> ScheduledTurn | None:
     """Load/rendered turn for a scheduled AGENT_TURN; immediate executions have none."""
     task = frozen.task
-    payload = task.input_json if isinstance(task.input_json, Mapping) else {}
     if task.trigger_type != str(TriggerType.SCHEDULED):
         return None
     if task.scheduled_at is None:
@@ -86,97 +137,36 @@ async def load_scheduled_turn(
             "execution has no frozen occurrence time",
             retryable=False,
         )
-    if task.schedule_revision_id is None:
-        raise AgenticError(
-            "SCHEDULE_REVISION_MISSING",
-            "scheduled execution has no frozen schedule revision",
-            retryable=False,
-        )
-    async with sessions() as session:
-        schedule = await session.scalar(
-            select(TaskSchedule).where(
-                TaskSchedule.id == task.schedule_id,
-                TaskSchedule.tenant_id == task.tenant_id,
-                TaskSchedule.is_deleted.is_(False),
-            )
-        )
-        revision = await session.scalar(
-            select(TaskScheduleRevision).where(
-                TaskScheduleRevision.id == task.schedule_revision_id,
-                TaskScheduleRevision.tenant_id == task.tenant_id,
-                TaskScheduleRevision.is_deleted.is_(False),
-            )
-        )
-    if schedule is None:
-        raise AgenticError(
-            "SCHEDULE_MISSING",
-            "scheduled execution references a missing schedule",
-            retryable=False,
-        )
-    if revision is None:
-        raise AgenticError(
-            "SCHEDULE_REVISION_MISSING",
-            "scheduled execution references a missing revision",
-            retryable=False,
-        )
-    timezone = revision.timezone
-    job_id = schedule.id
-    job_name = schedule.name
-    last_result = schedule.last_result_json
-    scratch = schedule.scratch_json
-    scratch_revision = int(schedule.scratch_revision or 0)
-    try:
-        zone = resolve_zone(timezone)
-    except ValueError as exc:
-        raise AgenticError(
-            "SCHEDULE_TIMEZONE_INVALID", str(exc), retryable=False
-        ) from exc
-    context = dict(frozen.fire_context)
+    job_id, name, last_result, scratch, scratch_revision, timezone = await _schedule_state(sessions, task)
+    payload = task.input_json if isinstance(task.input_json, Mapping) else {}
+    context = frozen.fire_context
     # 未显式声明窗口时：提示里的 {{previous_day}} 表示覆盖昨天，否则覆盖触发当天。
     window = _window(
         _window_value(payload) or _window_value(context),
         scheduled_at=task.scheduled_at,
-        timezone=zone.key,
+        timezone=timezone,
         default_offset=-1 if _PREVIOUS_DAY_VARIABLE.search(frozen.goal) else 0,
     )
     try:
         prompt = render_time_variables(
-            frozen.goal,
-            at=task.scheduled_at,
-            timezone=zone.key,
-            workday_calendar=workday_calendar,
+            frozen.goal, at=task.scheduled_at, timezone=timezone, workday_calendar=workday_calendar,
         )
     except ValueError as exc:
         raise AgenticError("AGENTIC_INPUT_INVALID", str(exc), retryable=False) from exc
     rendered = render_scheduled_turn_prompt(
-        prompt=prompt,
-        job_id=str(job_id),
-        name=job_name,
-        scheduled_at=task.scheduled_at,
-        timezone=zone.key,
-        window=window,
-        previous_result=last_result,
+        prompt=prompt, job_id=str(job_id), name=name, scheduled_at=task.scheduled_at,
+        timezone=timezone, window=window, previous_result=last_result,
         scratch=scratch,
         scratch_revision=scratch_revision,
     )
     target = _session_target(frozen)
     history = await _session_history(
-        reader,
-        target=target,
-        context=context,
-        tenant_id=task.tenant_id,
-        owner_user_id=task.actor_user_id,
-        agent_id=task.agent_id,
+        reader, target=target, context=context, tenant_id=task.tenant_id,
+        owner_user_id=task.actor_user_id, agent_id=task.agent_id,
     )
     return ScheduledTurn(
-        schedule_id=job_id,
-        name=job_name,
-        timezone=zone.key,
-        scheduled_at=task.scheduled_at,
-        window=window,
-        prompt=rendered,
-        history=history,
-        session_target=str(target),
+        schedule_id=job_id, name=name, timezone=timezone, scheduled_at=task.scheduled_at,
+        window=window, prompt=rendered, history=history, session_target=str(target),
         scratch_revision=scratch_revision,
     )
 

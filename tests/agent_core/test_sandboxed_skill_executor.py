@@ -145,6 +145,55 @@ async def test_execute_uses_e_s_b_flags_and_imports_adjacent_module(tmp_path: Pa
     assert not list(root.rglob("__pycache__"))
 
 
+async def test_cached_precompiled_package_runs_read_only_and_corrupt_pyc_falls_back(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import zipfile
+
+    from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
+
+    artifact_root = tmp_path / "nfs"
+    storage_key = "skills/pre/c1/skill.zip"
+    source = artifact_root / storage_key
+    source.parent.mkdir(parents=True)
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("SKILL.md", "---\nname: pre\n---\n")
+        archive.writestr(
+            "scripts/main.py",
+            "import json, helper, sys\n"
+            "print(json.dumps({'value': helper.VALUE, "
+            "'flags': [sys.flags.ignore_environment, sys.flags.dont_write_bytecode]}))\n",
+        )
+        archive.writestr("scripts/helper.py", "VALUE = 42\n")
+    original_zip = source.read_bytes()
+    checksum = "sha256:" + hashlib.sha256(original_zip).hexdigest()
+    statuses: list[str] = []
+    cache = SkillArtifactCache(
+        NfsArtifactStore(artifact_root),
+        tmp_path / "cache",
+        on_precompile_status=statuses.append,
+    )
+    ready = await cache.ensure(
+        artifact_id="c1", storage_key=storage_key, checksum=checksum
+    )
+    assert statuses == ["PRECOMPILED"]
+    pycs = sorted(ready.rglob("*.pyc"))
+    assert pycs, "cache preparation must precompile Python sources"
+
+    result = await _executor().execute(_request(ready))
+    assert result.status is SkillExecutionStatus.SUCCEEDED
+    assert result.result == {"value": 42, "flags": [1, 1]}
+    assert source.read_bytes() == original_zip
+
+    for pyc in pycs:
+        pyc.write_bytes(b"corrupt-bytecode")
+    fallback = await _executor().execute(_request(ready))
+    assert fallback.status is SkillExecutionStatus.SUCCEEDED
+    assert fallback.result == {"value": 42, "flags": [1, 1]}
+    assert list(ready.rglob("__pycache__"))
+
+
 async def test_execute_receives_stdin_and_structured_result(tmp_path: Path) -> None:
     root = _package(
         tmp_path / "skill",

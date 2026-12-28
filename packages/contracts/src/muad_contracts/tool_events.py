@@ -73,7 +73,7 @@ class ToolEventOutcome(_ToolEventModel):
     evidence_preview: str = ""
     exit_code: int | None = None
     execution_status: str | None = None
-    review_progress: tuple[str, int, int] | None = None
+    review_progress: tuple[str, int, int, int, str] | None = None
     customer_options: tuple[dict[str, str], ...] = ()
     #: Pre-dispatch gate attribution; only present on a retry-gated call.
     gate_reason: Literal[

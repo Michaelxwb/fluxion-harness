@@ -15,12 +15,12 @@ from muad_agent_runtime.application.attachments.tools import (
     ATTACHMENT_SCOPE_INVALID,
     DELIVER_ARTIFACT_TOOL,
     LIST_ATTACHMENTS_TOOL,
-    READ_ATTACHMENT_TOOL,
     AttachmentToolError,
     AttachmentToolSet,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
+from muad_agent_tools.shared.attachments import READ_ATTACHMENT_TOOL
 from muad_contracts import DeliveryResponse, DeliveryRouteInput, delivery_target_key
 
 from .conftest import TenantContext

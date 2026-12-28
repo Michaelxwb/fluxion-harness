@@ -8,13 +8,16 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_runtime.application.async_tools.continuation_service import (
+    ExecutionLeaseLost,
     checkpoint_execution,
+    claim_continuation,
     renew_execution,
+    try_wait,
 )
 from muad_agent_runtime.infrastructure.models.async_tools import RunContinuation
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 
-from tests.async_tool_continuations import running_source
+from tests.async_tool_continuations import operation, receipt, running_source
 
 pytestmark = pytest.mark.integration
 
@@ -108,3 +111,38 @@ async def test_checkpoint_folds_max_event_seq_into_insert_and_update(async_tool_
         )
         assert saved is not None
         assert saved.context_upto_seq == 3 and saved.turns == 2
+
+
+async def test_wait_and_resume_allocate_one_range_and_write_checkpoint_once(async_tool_database) -> None:
+    factory, context, skill, run, identity = await running_source(async_tool_database)
+    op = await operation(factory, context, skill)
+    with _capture_sql(async_tool_database) as waiting:
+        await try_wait(factory, identity, RunnerCheckpoint(turns=1), assistant_text="working")
+    assert sum(sql.startswith("INSERT INTO runtime.run_continuation") for sql in waiting) == 1
+    assert not any(sql.startswith("UPDATE runtime.run_continuation") for sql in waiting)
+    assert not any("tool_result_inbox" in sql and "FOR UPDATE" in sql for sql in waiting)
+    async with factory() as session:
+        saved = (await session.scalars(sa.select(RunContinuation))).one()
+        wait_seq = await session.scalar(sa.select(CanonicalEvent.seq).where(
+            CanonicalEvent.run_id == run.id, CanonicalEvent.event_type == "RUN_WAITING_TOOL",
+        ))
+        assert saved.context_upto_seq == wait_seq
+    await receipt(factory, run, op, {"ready": True})
+    with _capture_sql(async_tool_database) as resumed:
+        assert await claim_continuation(factory, instance_id="next", lease_sec=30)
+    for statements in (waiting, resumed):
+        assert sum(sql.startswith("UPDATE runtime.conversation SET last_seq") for sql in statements) == 1
+
+
+async def test_empty_inbox_checks_execution_in_one_statement(async_tool_database) -> None:
+    from dataclasses import replace
+
+    from muad_agent_runtime.application.async_tools.materialization import materialize_results
+
+    factory, _, _, _, identity = await running_source(async_tool_database)
+    with _capture_sql(async_tool_database) as statements:
+        assert await materialize_results(factory, identity) == ()
+    assert len(statements) == 1
+    assert "policy_json" not in statements[0]
+    with pytest.raises(ExecutionLeaseLost):
+        await materialize_results(factory, replace(identity, epoch=identity.epoch + 1))

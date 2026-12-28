@@ -25,8 +25,12 @@ from muad_contracts import (
     schedule_snapshot_hash,
 )
 from muad_contracts.i18n import normalize_locale
+from muad_logging import get_logger
 
 from ...infrastructure.models.task import TaskExecution
+from ...metrics import structured_log_fields
+
+logger = get_logger(__name__)
 
 #: 执行输入（Fire 冻结）的键；缺一个就是确定性失败，不从快照或当前配置猜。
 PROMPT_KEY = "prompt"
@@ -134,12 +138,17 @@ def load_frozen_execution(task: TaskExecution) -> FrozenAgenticExecution:
         raise FrozenExecutionError("SNAPSHOT_MISSING", "execution has no frozen snapshot object")
     try:
         snapshot = load_schedule_snapshot(raw)
+        if snapshot.mode is not ScheduleMode.AGENTIC:
+            raise ScheduleSnapshotInvalid("mode_mismatch", "/mode")
     except ScheduleSnapshotInvalid as exc:
-        raise FrozenExecutionError("SCHEMA_INCOMPATIBLE", str(exc)) from exc
-    if snapshot.mode is not ScheduleMode.AGENTIC:
-        raise FrozenExecutionError(
-            "SCHEMA_INCOMPATIBLE", f"agentic executor received mode={snapshot.mode.value}"
+        logger.warning(
+            "schedule_snapshot_invalid",
+            extra=structured_log_fields(
+                tenant_id=task.tenant_id, execution_id=str(task.id), source="snapshot_load",
+                code=exc.code, error_type=exc.reason, reason=exc.path,
+            ),
         )
+        raise FrozenExecutionError(exc.code, "invalid frozen execution snapshot") from None
     frozen_hash = schedule_snapshot_hash(raw)
     if frozen_hash != task.snapshot_hash:
         raise FrozenExecutionError(

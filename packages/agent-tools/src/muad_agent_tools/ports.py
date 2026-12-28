@@ -15,6 +15,8 @@ from uuid import UUID
 
 from muad_agent_core.tools import ArtifactRef
 
+from .shared.attachments import ResolvedAttachment, TextCursor
+
 TerminalRunOutcome = Literal["any", "failed", "completed", "cancelled"]
 
 
@@ -56,6 +58,16 @@ class PortError(RuntimeError):
         self.code = code
         self.message = message
         super().__init__(message)
+
+
+class AttachmentPort(Protocol):
+    async def resolve(
+        self,
+        artifact_id: str,
+        offset: int,
+        limit: int,
+        cursor: TextCursor | None,
+    ) -> ResolvedAttachment: ...
 
 
 class ExportArtifactSource(StrEnum):
@@ -156,6 +168,7 @@ class DraftPort(Protocol):
 
 __all__ = [
     "ArtifactWritePort",
+    "AttachmentPort",
     "ConsoleExportPort",
     "ConsoleExportResult",
     "DeliveryOutcome",

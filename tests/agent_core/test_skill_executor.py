@@ -13,6 +13,7 @@ from muad_agent_core.skill import (
     SkillExecutionStatus,
 )
 from muad_agent_core.skill.executor import attach_platform_report, platform_session_summary
+from muad_agent_core.tools.outcome import skill_result_outcome
 from muad_platform_sdk.skill_access import PlatformAttempt, PlatformSessionReport
 
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -435,6 +436,35 @@ async def test_missing_node_reports_explicit_error(tmp_path: Path) -> None:
     _script(tmp_path, "run.mjs", "console.log('hi');")
     with pytest.raises(SkillExecutionError, match="Node.js is required"):
         await ScriptSkillExecutor().execute(_request(tmp_path, env={"PATH": str(tmp_path)}))
+
+
+async def test_argparse_early_exit_is_failed_without_fake_envelope(tmp_path: Path) -> None:
+    _script(
+        tmp_path,
+        "main.py",
+        "import argparse\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--company-id', required=True)\n"
+        "parser.parse_args()\n",
+    )
+
+    result = await ScriptSkillExecutor().execute(_request(tmp_path))
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.exit_code == 2
+    assert result.result is None
+    assert "--company-id" in result.stderr
+    outcome = skill_result_outcome(
+        status=str(result.status),
+        stdout=result.stdout,
+        stderr=result.stderr,
+        result=result.result,
+        exit_code=result.exit_code,
+        output_truncated=result.output_truncated,
+    )
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert outcome.retryable is False
+    assert outcome.control.outcome_known is False
 
 
 async def test_default_script_symlink_cannot_escape_package(tmp_path: Path) -> None:

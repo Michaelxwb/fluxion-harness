@@ -29,6 +29,7 @@ from muad_agent_core.skill import (
 from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
+from muad_agent_core.skill.sandboxed import frozen_script
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings, process_settings
 from muad_contracts import ArtifactPurpose, TriggerType, WaitKind
@@ -113,10 +114,12 @@ class TaskExecutionError(Exception):
         failure_layer: str | None = None,
         exit_code: int | None = None,
         diagnostic: Mapping[str, Any] | None = None,
+        detail: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = code not in NON_RETRYABLE_CODES if retryable is None else retryable
+        self.detail = dict(detail) if detail else None
         self.platform_sessions = platform_sessions
         self.result = result
         self.evidence_preview = evidence_preview
@@ -277,6 +280,10 @@ async def apply_worker_result_contract(
     metadata = skill.get("frontmatter")
     if not isinstance(metadata, Mapping):
         metadata = skill
+    try:
+        request = replace(request, script=frozen_script(request.ready_dir, metadata))
+    except SkillExecutionError as exc:
+        raise TaskExecutionError(exc.code, exc.message, retryable=False) from exc
     try:
         contract = frozen_skill_result_contract(metadata, checksum=str(skill["checksum"]))
     except (ValueError, ValidationError) as exc:

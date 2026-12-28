@@ -4,11 +4,13 @@ import asyncio
 import json
 import mimetypes
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from functools import partial
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from typing import Any, Protocol
 
 from muad_agent_core.agent import AgentPolicy
@@ -46,6 +48,7 @@ from muad_agent_core.skill import (
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
+from muad_agent_core.skill.sandboxed import frozen_script
 from muad_agent_core.skill.selection import select_entry_script
 from muad_agent_core.tools import (
     ArtifactRef,
@@ -63,7 +66,16 @@ from muad_agent_core.tools import (
     shell_outcome,
     skill_result_outcome,
 )
-from muad_agent_core.tools.outcome import BusinessStatus, FailureLayer
+from muad_agent_core.tools.outcome import (
+    BusinessStatus,
+    FailureLayer,
+    tool_exception_outcome,
+    visible_nul,
+)
+from muad_agent_core.tools.result import (
+    completed_event,
+    completed_from_result,
+)
 from muad_agent_tools.shared.execute import execute_definition, workspace_result
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -76,6 +88,7 @@ from muad_contracts import (
     ResolvedSkill,
     SkillExecutionMode,
     ToolRetrySafety,
+    canonical_json,
 )
 from muad_contracts.egress_identity import egress_operation_key
 from muad_contracts.enums import OUTBOUND_CHANNELS
@@ -108,7 +121,6 @@ from muad_skill_sdk.skill_resources import (
     MAX_RESOURCE_PAGE_LINES,
     MAX_SEARCH_HITS,
     RESOURCE_PAGE_BYTES,
-    RESOURCE_PAGE_LINES,
     ResourceNotTextError,
     line_page,
     resource_index,
@@ -117,17 +129,36 @@ from muad_skill_sdk.skill_resources import (
 from pydantic import JsonValue, ValidationError
 from redis.exceptions import RedisClusterException, RedisError
 
+from ..infrastructure.db import get_session_factory
 from ..metrics import (
+    NUL_REPLACEMENTS_TOTAL,
     SANDBOX_OUTPUT_LIMIT_METRIC,
     SANDBOX_TIMEOUT_METRIC,
     SKILL_EXECUTION_DURATION_SECONDS,
     SKILL_EXECUTION_METRIC,
     SKILL_LOAD_METRIC,
     SKILL_OUTPUT_PATH_INVALID_METRIC,
+    SKILL_PRECOMPILE_METRIC,
+    record_counter,
     record_latency,
     record_outcome,
 )
+from .async_tools.local_skill_wait import (
+    LocalSkillFenceRejected,
+    LocalSkillOwner,
+    claim_local_skill_operation,
+    interrupted_result,
+    lock_local_output,
+    persist_local_skill_trust,
+)
+from .attachments.output_service import RegistrationExpired, RegistrationGuard
+from .attachments.tool_results import preview_head_tail
 from .draft_tools import SkillDraftTools
+from .local_skill_supervisor import (
+    LocalSkillCompletion,
+    LocalSkillEntry,
+    LocalSkillWaitConfig,
+)
 from .skill_invocation_guard import SkillContractError, guard_skill_invocation
 from .task_client import TaskSubmissionContext
 from .worker_errors import WorkerResponseError
@@ -222,6 +253,7 @@ class SkillToolError(ToolError):
         retryable: bool | None = None,
         platform_sessions: dict[str, object] | None = None,
         *,
+        diagnostic: Mapping[str, object] | None = None,
         outcome_known: bool = True,
     ) -> None:
         super().__init__(
@@ -230,6 +262,7 @@ class SkillToolError(ToolError):
             detail=detail,
             retryable=retryable,
             platform_sessions=platform_sessions,
+            diagnostic=diagnostic,
             outcome_known=outcome_known,
         )
 
@@ -239,6 +272,7 @@ def build_default_skill_cache(settings: SharedSettings | None = None) -> SkillAr
     return SkillArtifactCache(
         NfsArtifactStore(resolved.artifact_root),
         resolved.skill_cache_root,
+        on_precompile_status=lambda status: record_outcome(SKILL_PRECOMPILE_METRIC, status),
     )
 
 
@@ -287,6 +321,7 @@ def build_skill_registry(
     egress: HostEgressExecution | None = None,
     trace_observer: AttemptObserver | None = None,
     load_platform_base_urls: PlatformBaseURLLoader | None = None,
+    local_wait: LocalSkillWaitConfig | None = None,
 ) -> ToolRegistry:
     tool_set = SkillToolSet(
         cache=cache,
@@ -309,6 +344,7 @@ def build_skill_registry(
         egress=egress,
         trace_observer=trace_observer,
         load_platform_base_urls=load_platform_base_urls,
+        local_wait=local_wait,
     )
     return tool_set.registry()
 
@@ -338,7 +374,9 @@ class SkillToolSet:
         trace_observer: AttemptObserver | None = None,
         load_platform_base_urls: PlatformBaseURLLoader | None = None,
         async_retry_safety: ToolRetrySafety = DEFAULT_TOOL_RETRY_SAFETY,
+        local_wait: LocalSkillWaitConfig | None = None,
     ) -> None:
+        self._local_wait = local_wait
         self._egress = egress
         self._trace_observer = trace_observer
         self._load_platform_base_urls = load_platform_base_urls
@@ -441,7 +479,7 @@ class SkillToolSet:
         raw = package.instructions.encode("utf-8")
         resources, index_truncated = resource_index(package.root)
         data: dict[str, object] = {
-            "manifest": _manifest_payload(package),
+            "manifest": _manifest_payload(package, skill.frontmatter),
             "instructions": raw[:MAX_INLINE_SKILL_BYTES].decode("utf-8", errors="ignore"),
             "resources": resources,
         }
@@ -464,7 +502,7 @@ class SkillToolSet:
         package = await self._package(skill)
         target = _resolve_resource(package.root, relative)
         offset_line = arguments.get("offset_line", 0)
-        limit_lines = arguments.get("limit_lines", RESOURCE_PAGE_LINES)
+        limit_lines = arguments.get("limit_lines", MAX_RESOURCE_PAGE_LINES)
         if type(offset_line) is not int or offset_line < 0:
             raise SkillToolError(
                 "COMMON_VALIDATION_ERROR", "offset_line must be a non-negative integer."
@@ -572,6 +610,7 @@ class SkillToolSet:
             argv=argv,
             timeout_sec=self._call_timeout(arguments),
             call_id=call.call_id,
+            tool_name=call.name,
         )
 
     async def search_skills(
@@ -1029,16 +1068,7 @@ class SkillToolSet:
         self._packages[skill.key] = package
         return package
 
-    async def _execute(
-        self,
-        ready_dir: Path,
-        input_data: Mapping[str, Any],
-        *,
-        skill: ResolvedSkill,
-        call_id: str,
-        argv: tuple[str, ...] = (),
-        timeout_sec: float | None = None,
-    ) -> ToolResult:
+    def _execution_keys(self, skill: ResolvedSkill, call_id: str) -> tuple[str, str]:
         try:
             invocation_id = egress_operation_key("TOOL_CALL", call_id)
         except ValueError as exc:
@@ -1054,31 +1084,96 @@ class SkillToolSet:
         execution_id = (
             _workspace_execution_id(self._execution_id, call_id) if self._execution_id else uuid.uuid4().hex
         )
+        return invocation_id, execution_id
+
+    async def _execute(
+        self, ready_dir: Path, input_data: Mapping[str, Any],
+        *,
+        skill: ResolvedSkill,
+        call_id: str,
+        argv: tuple[str, ...] = (),
+        timeout_sec: float | None = None,
+        tool_name: str = "execute",
+    ) -> ToolResult:
+        invocation_id, execution_id = self._execution_keys(skill, call_id)
         lease = await self._acquire_execution_workspace(execution_id)
+        handed_off = False
+        workspace_dir = lease.workspace_dir if lease is not None else self._workspace_dir
         try:
-            result = await self._run_executor(
-                ready_dir,
-                input_data,
-                skill=skill,
-                argv=argv,
-                execution_id=execution_id,
-                workspace_dir=lease.workspace_dir if lease is not None else self._workspace_dir,
-                invocation_id=invocation_id,
-                timeout_sec=timeout_sec,
+            config = self._local_wait
+            cancel_event = asyncio.Event() if config is not None else None
+            execution = self._run_executor(
+                ready_dir, input_data, skill=skill, argv=argv, execution_id=execution_id,
+                workspace_dir=workspace_dir, invocation_id=invocation_id,
+                timeout_sec=timeout_sec, cancel_event=cancel_event,
             )
-            self._record_execution(skill, result)
-            return _skill_tool_result(
-                result,
-                await self._register_outputs(
-                    result,
-                    workspace_dir=lease.workspace_dir if lease is not None else self._workspace_dir,
-                    execution_id=execution_id,
-                ),
-                call_id=call_id,
+            if config is None or cancel_event is None:
+                result = await execution
+            else:
+                started_at = monotonic()
+                task = asyncio.create_task(execution)
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=config.grace_sec)
+                    if not done:
+                        handed_off = await self._hand_off_local_wait(
+                            task, cancel_event, started_at=started_at, skill=skill,
+                            input_data=input_data, call_id=call_id, tool_name=tool_name, argv=argv,
+                            timeout_sec=timeout_sec, execution_id=execution_id,
+                            workspace_dir=workspace_dir, lease=lease,
+                        )
+                except BaseException:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+                if handed_off:
+                    return ToolResult(content="", deferred=True)
+                if not done:
+                    return await self._stop_local_for_human_conflict(task, call_id=call_id)
+                result = await task
+            return await self._complete_inline(
+                result, skill=skill, call_id=call_id, workspace_dir=workspace_dir, execution_id=execution_id,
             )
         finally:
-            if lease is not None:
+            if lease is not None and not handed_off:
                 await self._release_execution_workspace(lease)
+
+    async def _stop_local_for_human_conflict(
+        self, task: asyncio.Task[SkillExecutionResult], *, call_id: str
+    ) -> ToolResult:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        message = (
+            "A user or memory question is pending in this round; the local Skill "
+            "was stopped before handoff and its side effects are unconfirmed."
+        )
+        return ToolResult(
+            content=ToolError(
+                "COMMON_CONFLICT", message, retryable=False, outcome_known=False
+            ).content(),
+            outcome=tool_exception_outcome(
+                code="COMMON_CONFLICT",
+                message=message,
+                retryable=False,
+                sent=True,
+                outcome_known=False,
+            ),
+            call_id=call_id,
+        )
+
+    async def _complete_inline(
+        self,
+        result: SkillExecutionResult,
+        *,
+        skill: ResolvedSkill,
+        call_id: str,
+        workspace_dir: Path | None,
+        execution_id: str,
+    ) -> ToolResult:
+        self._record_execution(skill, result)
+        outputs = await self._register_outputs(
+            result, workspace_dir=workspace_dir, execution_id=execution_id
+        )
+        return _skill_tool_result(result, outputs, call_id=call_id)
 
     async def _run_executor(
         self,
@@ -1091,12 +1186,14 @@ class SkillToolSet:
         invocation_id: str,
         argv: tuple[str, ...] = (),
         timeout_sec: float | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> SkillExecutionResult:
         try:
             deadline = self._timeout_sec if timeout_sec is None else timeout_sec
             broker, platform_context = await self._execution_egress(skill, invocation_id, deadline)
             request = SkillExecutionRequest(
                 ready_dir=ready_dir,
+                script=frozen_script(ready_dir, skill.frontmatter),
                 input=input_data,
                 argv=argv,
                 timeout_sec=deadline,
@@ -1106,6 +1203,7 @@ class SkillToolSet:
                 risk_level=skill.risk_level,
                 egress_broker=broker,
                 platform_context=platform_context,
+                cancel_event=cancel_event,
             )
             return await self._execute_result_contract(request, skill)
         except SkillExecutionError as exc:
@@ -1126,6 +1224,265 @@ class SkillToolSet:
             raise SkillToolError(code, str(exc)) from exc
         except MeteringUnavailable:
             raise SkillToolError("EGRESS_METERING_UNAVAILABLE", "shared metering unavailable") from None
+
+    async def _hand_off_local_wait(
+        self,
+        task: asyncio.Task[SkillExecutionResult],
+        cancel_event: asyncio.Event,
+        *,
+        started_at: float,
+        skill: ResolvedSkill,
+        input_data: Mapping[str, Any],
+        call_id: str,
+        tool_name: str,
+        argv: tuple[str, ...],
+        timeout_sec: float | None,
+        execution_id: str,
+        workspace_dir: Path | None,
+        lease: WorkspaceLease | None,
+    ) -> bool:
+        config = self._local_wait
+        assert config is not None
+        if config.human_pending() or not config.suspension.try_reserve_local():
+            return False
+        release_egress = None
+        try:
+            owner, claimed_at = await self._claim_local_owner(
+                config, skill, input_data, call_id, tool_name, argv, timeout_sec, execution_id,
+            )
+            if self._egress is not None:
+                release_egress = self._egress.begin_hold()
+            entry = LocalSkillEntry(
+                owner=owner, call_id=call_id, tool_name=tool_name, task=task,
+                cancel_event=cancel_event, ready=asyncio.Event(), lease_sec=config.lease_sec,
+                complete=partial(self._complete_long_skill, workspace_dir=workspace_dir),
+                release=partial(self._release_local_wait, lease, release_egress),
+                claim_started=claimed_at, execution_id=execution_id,
+                record_execution=partial(self._record_local_execution, skill, started_at),
+            )
+            config.suspension.stage(
+                owner=owner, call_id=call_id, ready=entry.ready, abort=entry.mark_cancel,
+            )
+            config.supervisor.register(entry)
+        except BaseException:
+            config.suspension.unstage(call_id)
+            config.suspension.release_local()
+            if release_egress is not None:
+                release_egress()
+            raise
+        if config.mark_deferred_handed_off is not None:
+            config.mark_deferred_handed_off(call_id)
+        return True
+
+    async def _claim_local_owner(
+        self, config: LocalSkillWaitConfig, skill: ResolvedSkill, input_data: Mapping[str, Any],
+        call_id: str, tool_name: str, argv: tuple[str, ...], timeout_sec: float | None,
+        execution_id: str,
+    ) -> tuple[LocalSkillOwner, float]:
+        workspace_relative_dir = f"outputs/{execution_id}"
+        submission: dict[str, object] = {
+            "schema_version": 1,
+            "tool_call_id": call_id,
+            "tool_name": tool_name,
+            "skill_key": skill.key,
+            "skill": skill.model_dump(mode="json"),
+            "source": str(skill.source),
+            "input": dict(input_data),
+            "argv": list(argv),
+            "timeout_sec": self._timeout_sec if timeout_sec is None else timeout_sec,
+            "execution_id": execution_id,
+            "workspace_relative_dir": workspace_relative_dir,
+            "source_run_epoch": config.identity.epoch,
+            "trust": {
+                "execution_id": execution_id,
+                "workspace_relative_dir": workspace_relative_dir,
+                "registerable": None,
+                "outputs": [],
+            },
+        }
+        input_hash = "sha256:" + sha256(canonical_json(submission).encode()).hexdigest()
+        # The Run snapshot owns the full Skill definition. Keep its immutable identity here.
+        submission["skill"] = skill.model_dump(
+            mode="json", include={"skill_id", "artifact_id", "version", "checksum"},
+        )
+        audit = config.deferred_audit_snapshot(call_id) if config.deferred_audit_snapshot else None
+        if audit is not None:
+            submission["audit"] = audit
+        claim_started = monotonic()
+        operation = await claim_local_skill_operation(
+            get_session_factory(), config.identity, actor_user_id=config.actor_user_id,
+            source_tool_call_id=call_id, input_hash=input_hash,
+            submission_json=submission, lease_sec=config.lease_sec,
+        )
+        if operation.execution_owner is None or operation.execution_epoch is None:
+            raise RuntimeError("claimed local skill operation missing ownership")
+        return LocalSkillOwner(
+            operation.tenant_id, operation.id, operation.execution_owner,
+            operation.execution_epoch, config.identity.run_id,
+        ), claim_started
+
+    async def _release_local_wait(
+        self, lease: WorkspaceLease | None, release_egress: Callable[[], None] | None,
+    ) -> None:
+        try:
+            if lease is not None:
+                await self._release_execution_workspace(lease)
+        finally:
+            if release_egress is not None:
+                release_egress()
+
+    def _record_local_execution(
+        self, skill: ResolvedSkill, started_at: float, result: SkillExecutionResult | None,
+    ) -> None:
+        recorded = result or SkillExecutionResult(
+            status=SkillExecutionStatus.CANCELLED,
+            duration_ms=max(0, int((monotonic() - started_at) * 1000)),
+        )
+        self._record_execution(skill, recorded)
+
+    async def _complete_long_skill(
+        self,
+        entry: LocalSkillEntry,
+        result: SkillExecutionResult | None,
+        error: BaseException | None,
+        *,
+        workspace_dir: Path | None,
+    ) -> LocalSkillCompletion:
+        owner, call_id, tool_name = entry.owner, entry.call_id, entry.tool_name
+        execution_id = entry.execution_id
+        assert execution_id is not None
+        managed_dir = f"outputs/{execution_id}"
+        if error is not None:
+            trust: dict[str, JsonValue] = {
+                "execution_id": execution_id,
+                "workspace_relative_dir": managed_dir,
+                "registerable": False,
+                "reason": "NOT_SUCCEEDED",
+                "outputs": [],
+            }
+            if isinstance(error, asyncio.CancelledError):
+                entry.record_once(None)
+                return LocalSkillCompletion(
+                    interrupted_result(call_id, tool_name), None, None, trust, "CANCELLED"
+                )
+            return await self._complete_long_error(
+                error, call_id=call_id, tool_name=tool_name,
+                workspace_dir=workspace_dir, execution_id=execution_id, trust=trust,
+            )
+        if result is None:
+            raise RuntimeError("local skill execution produced neither result nor error")
+        entry.record_once(result)
+        return await self._complete_local_result(
+            result, owner=owner, call_id=call_id, tool_name=tool_name,
+            workspace_dir=workspace_dir, execution_id=execution_id,
+        )
+
+    async def _complete_local_result(
+        self, result: SkillExecutionResult, *, owner: LocalSkillOwner, call_id: str,
+        tool_name: str, workspace_dir: Path | None, execution_id: str,
+    ) -> LocalSkillCompletion:
+        workspace = result.workspace_dir or workspace_dir
+        managed_dir = f"outputs/{execution_id}"
+        trust = _local_skill_trust(
+            result, (), execution_id=execution_id, workspace=workspace, managed_dir=managed_dir,
+        )
+        if result.outputs and trust["registerable"] and self._output_registrar is not None:
+            await persist_local_skill_trust(get_session_factory(), owner, trust)
+        outputs = await self._register_outputs(
+            result, workspace_dir=workspace_dir, execution_id=execution_id,
+            guard=lambda session: lock_local_output(session, owner, call_id),
+        )
+        registered_ids = [
+            uuid.UUID(str(output["artifact_id"])) for output in outputs if output.get("artifact_id")
+        ]
+        tool_result = _skill_tool_result(result, outputs, call_id=call_id)
+        if outputs:
+            trust = _local_skill_trust(
+                result, outputs, execution_id=execution_id, workspace=workspace, managed_dir=managed_dir,
+            )
+        return await self._finalize_local_completion(
+            tool_result, status="OK", call_id=call_id, tool_name=tool_name,
+            trust=trust, exit_reason=_skill_exit_reason(result),
+            artifact_ids=tuple(registered_ids),
+        )
+
+    async def _complete_long_error(
+        self,
+        error: BaseException,
+        *,
+        call_id: str,
+        tool_name: str,
+        workspace_dir: Path | None,
+        execution_id: str,
+        trust: dict[str, JsonValue],
+    ) -> LocalSkillCompletion:
+        if isinstance(error, ToolError):
+            outcome, content = error.outcome(), error.content()
+        else:
+            code = str(getattr(error, "code", "COMMON_INTERNAL_ERROR") or "COMMON_INTERNAL_ERROR")
+            retryable = getattr(error, "retryable", None)
+            retryable = retryable if isinstance(retryable, bool) else None
+            known = getattr(error, "outcome_known", True) is True
+            sent = getattr(error, "sent", False) is True
+            outcome = tool_exception_outcome(
+                code=code, message=str(error), retryable=retryable,
+                sent=sent, outcome_known=known,
+            )
+            content = ToolError(
+                code, str(error), retryable=retryable, sent=sent, outcome_known=known
+            ).content()
+        tool_result = ToolResult(content=content, outcome=outcome, call_id=call_id)
+        return await self._finalize_local_completion(
+            tool_result, status="ERROR", call_id=call_id, tool_name=tool_name,
+            trust=trust, exit_reason="FAILED",
+        )
+
+    async def _finalize_local_completion(
+        self,
+        tool_result: ToolResult,
+        *,
+        status: str,
+        call_id: str,
+        tool_name: str,
+        trust: dict[str, JsonValue],
+        exit_reason: str,
+        artifact_ids: tuple[uuid.UUID, ...] = (),
+    ) -> LocalSkillCompletion:
+        config = self._local_wait
+        assert config is not None
+        content = tool_result.content
+        nul_count = content.count("\x00")
+        if nul_count:
+            content = visible_nul(content)
+            tool_result = replace(tool_result, content=content)
+            record_counter(
+                NUL_REPLACEMENTS_TOTAL, nul_count, {"layer": "tool"}
+            )
+            logger.warning(
+                "tool_result_nul_sanitized",
+                extra={
+                    "run_id": str(config.identity.run_id),
+                    "tool_name": tool_name,
+                    "nul_count": nul_count,
+                },
+            )
+        call = ToolCall(call_id=call_id, name=tool_name, arguments={})
+        budget = config.result_budget
+        preview = None
+        if content:
+            preview = preview_head_tail(
+                content,
+                head_bytes=budget.preview_head_bytes,
+                tail_bytes=budget.preview_tail_bytes,
+            )
+        completed = replace(
+            completed_from_result(call, tool_result, status),
+            handler_entered=True,
+            nul_count=nul_count,
+        )
+        return LocalSkillCompletion(
+            completed_event(completed), preview, None, trust, exit_reason, artifact_ids,
+        )
 
     async def _execute_result_contract(
         self, request: SkillExecutionRequest, skill: ResolvedSkill,
@@ -1252,6 +1609,7 @@ class SkillToolSet:
         *,
         workspace_dir: Path | None = None,
         execution_id: str | None = None,
+        guard: RegistrationGuard | None = None,
     ) -> list[dict[str, Any]]:
         assessment = assess_skill_outputs(result)
         registrar = self._output_registrar
@@ -1315,10 +1673,17 @@ class SkillToolSet:
                             registrar,
                             output,
                             workspace_relative_path=workspace_relative,
+                            guard=guard,
                         )
+                    elif guard is not None:
+                        raise LocalSkillFenceRejected("missing guarded output path")
                     else:
                         entry["artifact_id"] = await registrar.register(output)
                     entry["version"] = 1
+                except RegistrationExpired as exc:
+                    raise LocalSkillFenceRejected("local output registration expired") from exc
+                except LocalSkillFenceRejected:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - 登记失败必须可见，不能吞掉
                     error = str(getattr(exc, "code", type(exc).__name__))
                     entry["error"] = error
@@ -1502,11 +1867,12 @@ def _guard_invocation(
             "SKILL_INVOCATION_INVALID",
             exc.message,
             dict(exc.detail),
+            diagnostic=exc.diagnostic,
             retryable=exc.retryable,
         ) from exc
 
 
-def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
+def _manifest_payload(package: SkillPackage, metadata: Mapping[str, object]) -> dict[str, Any]:
     manifest = package.manifest
     payload: dict[str, Any] = {
         "name": manifest.name,
@@ -1515,7 +1881,7 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
         "platform_label": manifest.platform_label,
     }
     try:
-        entrypoint = select_entry_script(package.root)
+        entrypoint = frozen_script(package.root, metadata) or select_entry_script(package.root)
     except SkillExecutionError:
         entrypoint = None
     if entrypoint is not None:
@@ -1525,6 +1891,52 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
             mode="json", by_alias=True
         )
     return payload
+
+
+def _skill_exit_reason(result: SkillExecutionResult) -> str:
+    if result.status is SkillExecutionStatus.TIMED_OUT:
+        return "TIMED_OUT"
+    if result.status is SkillExecutionStatus.CANCELLED:
+        return "CANCELLED"
+    if result.status is SkillExecutionStatus.FAILED:
+        return "FAILED"
+    return "COMPLETED"
+
+
+def _local_skill_trust(
+    result: SkillExecutionResult,
+    outputs: Sequence[Mapping[str, Any]],
+    *,
+    execution_id: str,
+    workspace: Path | None,
+    managed_dir: str,
+) -> dict[str, JsonValue]:
+    assessment = assess_skill_outputs(result)
+    by_path = {str(entry.get("relative_path") or ""): entry for entry in outputs}
+    items: list[JsonValue] = []
+    for output in result.outputs:
+        entry = by_path.get(output.relative_path, {})
+        items.append(
+            {
+                "relative_path": output.relative_path,
+                "workspace_relative_path": _workspace_relative_output_path(
+                    workspace, output, managed_dir=managed_dir
+                ),
+                "size": output.size,
+                "checksum": output.checksum,
+                "artifact_id": (
+                    str(entry["artifact_id"]) if entry.get("artifact_id") else None
+                ),
+                "error": str(entry["error"]) if entry.get("error") else None,
+            }
+        )
+    return {
+        "execution_id": execution_id,
+        "workspace_relative_dir": managed_dir,
+        "registerable": assessment.registerable,
+        "reason": str(result.output_notice or assessment.reason),
+        "outputs": items,
+    }
 
 
 def _registration_records(

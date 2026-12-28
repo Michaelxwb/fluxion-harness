@@ -103,6 +103,44 @@ function RecentActivity({ agentId }: { agentId: string }) {
   );
 }
 
+function runtimeConfigValue(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value === undefined) {
+    return '';
+  }
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function RuntimeConfigSection({ config }: { config: AgentDetail['runtime_config'] | undefined }) {
+  const { t } = useTranslation();
+  const entries = Object.entries(config ?? {});
+  return (
+    <>
+      <div className="detail-section-title">{t('agent.detail.runtimeConfig')}</div>
+      {entries.length === 0 ? (
+        <EmptyState title={t('agent.detail.runtimeConfigEmpty')} />
+      ) : (
+        <DetailGrid
+          items={entries.map(([key, value]) => ({
+            label: key,
+            value: (
+              <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                {runtimeConfigValue(value)}
+              </span>
+            )
+          }))}
+        />
+      )}
+    </>
+  );
+}
+
 export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
   const { t } = useTranslation();
   const [detail, setDetail] = useState<AgentDetail | null>(null);
@@ -185,6 +223,7 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
                 { fullWidth: true, label: t('agent.form.instructions'), value: detail.instructions }
               ]}
             />
+            <RuntimeConfigSection config={detail.runtime_config} />
             <div className="detail-section-title">{t('agent.detail.recentActivity')}</div>
             <RecentActivity agentId={detail.id} />
           </>

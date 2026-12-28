@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -9,8 +10,12 @@ from typing import Any, cast
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .environment import SCHEDULER_POLL_INTERVAL_SEC, LiveStack, run_db, seed_v2_schedule
+from tests.acceptance.capacity.execution_support import prepare_model_control
+
+from .environment import MODEL_API_KEY, SCHEDULER_POLL_INTERVAL_SEC, LiveStack, run_db, seed_v2_schedule
+from .test_delivery import _my_deliveries, _task_row, _wait
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 
@@ -157,6 +162,94 @@ def test_s02_cron_fire_creates_single_task_with_current_artifact(
     assert trigger_type == "SCHEDULED"
     assert str(linked_schedule) == schedule_id
     assert task_status in TERMINAL | {"QUEUED", "RUNNING", "WAITING_EXTERNAL", "WAITING_HUMAN"}
+
+
+async def _assert_no_credential_in_events_or_audits(
+    factory: async_sessionmaker[AsyncSession], tenant: str, task_id: uuid.UUID,
+) -> None:
+    async with factory() as session:
+        rows = await session.scalars(
+            text(
+                "SELECT to_jsonb(e) FROM task.task_event e WHERE tenant_id = :tenant "
+                "UNION ALL SELECT to_jsonb(a) FROM runtime.model_invocation_audit a "
+                "WHERE tenant_id = :tenant "
+                "UNION ALL SELECT to_jsonb(t) FROM runtime.tool_call_audit t WHERE tenant_id = :tenant"
+            ),
+            {"tenant": tenant},
+        )
+        assert MODEL_API_KEY not in str(rows.all())
+        calls = await session.scalars(
+            text(
+                "SELECT tool_name FROM runtime.tool_call_audit "
+                "WHERE tenant_id = :tenant AND task_id = :task "
+                "UNION ALL SELECT event_type FROM task.task_event "
+                "WHERE tenant_id = :tenant AND entity_id = :task AND entity_type = 'EXECUTION' "
+                "AND event_type = 'TOOL_CALL'"
+            ),
+            {"tenant": tenant, "task": task_id},
+        )
+        assert calls.all() == []
+
+
+async def _set_declaration(
+    factory: async_sessionmaker[AsyncSession], live_stack: LiveStack, enabled: bool,
+) -> None:
+    async with factory() as session, session.begin():
+        params = {"tenant": live_stack.tenant_id, "skill": live_stack.skill_id}
+        artifact, frontmatter = (await session.execute(
+            text("SELECT a.id, a.frontmatter_json FROM control.skill_artifact a "
+                 "JOIN control.skill s ON s.current_artifact_id = a.id "
+                 "WHERE s.tenant_id = :tenant AND s.id = :skill FOR UPDATE OF a"),
+            params,
+        )).one()
+        properties = frontmatter["invocation_contract"]["schema"]["properties"]
+        if enabled:
+            assert "api_key" not in properties
+            properties["api_key"] = {"type": "string"}
+        else:
+            del properties["api_key"]
+        await session.execute(
+            text("UPDATE control.skill_artifact SET frontmatter_json = CAST(:doc AS jsonb) "
+                 "WHERE id = :id AND skill_id = :skill"),
+            {**params, "id": artifact, "doc": json.dumps(frontmatter)},
+        )
+
+
+def test_agent_turn_freezes_unused_owner_skill_and_delivers_once(
+    live_stack: LiveStack, http: httpx.Client,
+) -> None:
+    prompt = f"Report status {uuid.uuid4().hex} without using any skills."
+    prepare_model_control(live_stack.tenant_id)
+    run_db(lambda factory: _set_declaration(factory, live_stack, True))
+    try:
+        schedule_id = seed_v2_schedule(live_stack, cron="0 3 * * *", agent_prompt=prompt)
+        task_id, _, _, snapshot, *_ = _wait_task(live_stack, schedule_id)
+        assert snapshot["mode"] == "AGENTIC"
+        skill = next(s for s in snapshot["skills"] if s["skill_id"] == str(live_stack.skill_id))
+        schema = skill["frontmatter"]["invocation_contract"]["schema"]
+        assert schema["properties"]["api_key"] == {"type": "string"}
+        assert _wait(lambda: _task_row(live_stack, str(task_id))["status"] in TERMINAL, 60)
+        assert _task_row(live_stack, str(task_id))["status"] == "COMPLETED", (
+            _schedule_tasks(live_stack, schedule_id)[0][5:]
+        )
+        assert _wait(lambda: _task_row(live_stack, str(task_id))["delivery_status"] == "DELIVERED", 60)
+        assert len(_schedule_tasks(live_stack, schedule_id)) == 1
+        assert _task_row(live_stack, str(task_id))["message_key"] == f"execution:{task_id}:final"
+        deliveries = [
+            item for item in _my_deliveries(live_stack, http)
+            if item.get("external_conversation_id") == schedule_id
+        ]
+        assert [item["kind"] for item in deliveries] == ["active"]
+        requests = http.get(f"{live_stack.llm_url}/requests").json()["requests"]
+        assert any(prompt in str(request["messages"]) for request in requests)
+        assert MODEL_API_KEY not in str((snapshot, requests))
+        run_db(
+            lambda factory: _assert_no_credential_in_events_or_audits(factory, live_stack.tenant_id, task_id)
+        )
+        for process in live_stack.processes.values():
+            assert MODEL_API_KEY not in process.log_path.read_text(errors="replace")
+    finally:
+        run_db(lambda factory: _set_declaration(factory, live_stack, False))
 
 
 def test_b142_current_artifact_change_only_affects_new_fire(

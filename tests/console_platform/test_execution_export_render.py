@@ -28,6 +28,7 @@ def test_mask_credentials_preserves_diagnostic_token_counts() -> None:
         "input_tokens": 123,
         "output_tokens": 45,
         "token_coverage": 88.5,
+        "history_budget_tokens": 251904,
         "api_key": "sk-live-secret",
         "password": "p@ss",
         "Authorization": "Bearer abc.def",
@@ -38,6 +39,7 @@ def test_mask_credentials_preserves_diagnostic_token_counts() -> None:
     assert masked["input_tokens"] == 123
     assert masked["output_tokens"] == 45
     assert masked["token_coverage"] == 88.5
+    assert masked["history_budget_tokens"] == 251904
     assert "sk-live-secret" not in json.dumps(masked)
     assert "abc.def" not in json.dumps(masked)
     assert "p@ss" not in json.dumps(masked)
@@ -89,6 +91,83 @@ def test_max_events_trims_to_the_configured_limit_exactly() -> None:
     assert rendered.omitted_events == 3
     assert rendered.total_events == 6
     assert rendered.truncated is True
+
+
+def test_compaction_stats_distinguish_dropped_marker_degraded_unique_and_summary() -> None:
+    from tests.console_platform.test_execution_diagnosis import _run_bundle
+
+    bundle = _run_bundle(status="COMPLETED", error_code=None)
+    section = bundle.sections["runtime.canonical_event"]
+    rows = [
+        *section.rows,
+        {
+            "seq": 99,
+            "event_type": "CONTEXT_COMPACTED",
+            "create_time": "2026-11-19T00:00:05+00:00",
+            "payload_json": {
+                "layers": {
+                    "summary": {
+                        "layer": "summary",
+                        "fired": True,
+                        "groups": 19,
+                        "bytes_saved": 9000,
+                    },
+                    "budget": {
+                        "layer": "budget",
+                        "fired": True,
+                        "groups": 3,
+                        "bytes_saved": 4000,
+                        "dropped_records": 4,
+                        "degraded_groups": 2,
+                        "degraded_tools": ["read a", "read b"],
+                        "degraded_call_ids": ["call-a", "call-b"],
+                    },
+                }
+            },
+        },
+        {
+            "seq": 100,
+            "event_type": "CONTEXT_COMPACTED",
+            "create_time": "2026-11-19T00:00:06+00:00",
+            "payload_json": {
+                "layers": {
+                    "budget": {
+                        "layer": "budget",
+                        "fired": True,
+                        "groups": 0,
+                        "bytes_saved": 0,
+                        "degraded_groups": 1,
+                        "degraded_call_ids": ["call-a"],
+                    }
+                }
+            },
+        },
+    ]
+    sections = dict(bundle.sections)
+    sections["runtime.canonical_event"] = type(section)(status="ok", rows=tuple(rows))
+    bundle = type(bundle)(
+        kind=bundle.kind,
+        record=bundle.record,
+        sections=sections,
+        truncation=bundle.truncation,
+        database_snapshot=bundle.database_snapshot,
+    )
+    report = build_report(bundle, build_diagnosis(bundle))
+    stats = report["summary"]["compaction"]
+    assert stats["budget_fired"] == 2
+    assert stats["groups_dropped"] == 3
+    assert stats["marker_only"] == 1
+    assert stats["degraded_occurrences"] == 3
+    assert stats["degraded_unique_results"] == 2
+    assert stats["summary_fired"] == 1
+    assert stats["summary_groups"] == 19
+    assert stats["summary_bytes_saved"] == 9000
+    assert report["summary"]["degraded_occurrences"] == 3
+    assert report["summary"]["degraded_unique_results"] == 2
+    markdown = render_markdown(report)
+    assert "## 压缩统计" in markdown
+    assert "occurrences=3" in markdown and "unique_results=2" in markdown
+    assert "marker-only=1" in markdown
 
 
 def test_task_counts_follow_the_final_trimmed_timeline() -> None:

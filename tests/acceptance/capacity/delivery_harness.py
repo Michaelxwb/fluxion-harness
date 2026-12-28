@@ -265,6 +265,7 @@ def seed_delivery_control(
     model_max_inflight: int = 16,
     platform_settings: Mapping[str, Any] | None = None,
     redis_url: str | None = None,
+    api_key: str = PROBE_API_KEY,
 ) -> SeededDelivery:
     """写入本租户的真实控制面：模型/凭据/Agent/网页入口/用户/Token（可选 Skill/企微机器人）。
 
@@ -298,8 +299,8 @@ def seed_delivery_control(
                     provider_key="openai",
                     # 占位地址：栈起来后由 `bind_probe_credential` 回填真实探针地址。
                     base_url="http://127.0.0.1:1/v1",
-                    api_key=PROBE_API_KEY,
-                    api_key_digest=hashlib.sha256(PROBE_API_KEY.encode()).hexdigest(),
+                    api_key=api_key,
+                    api_key_digest=hashlib.sha256(api_key.encode()).hexdigest(),
                     max_inflight=model_max_inflight,
                 )
                 session.add(credential)

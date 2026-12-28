@@ -7,6 +7,8 @@ Runtime / Worker / Console 共用本模块，避免三处各自定义阈值。
 from __future__ import annotations
 
 import codecs
+import io
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 MAX_INSTRUCTION_BYTES = 1024 * 1024
@@ -137,6 +139,70 @@ def _attach_preview(
     return budget - cost, False
 
 
+def _line_page(
+    lines: Iterable[tuple[str, int]],
+    *,
+    offset_line: int,
+    limit_lines: int,
+    byte_limit: int,
+) -> tuple[str, int, bool, int]:
+    if offset_line < 0 or limit_lines < 1:
+        raise ValueError("offset_line must be >= 0 and limit_lines must be positive")
+    selected: list[str] = []
+    total = 0
+    bytes_used = 0
+    blocked = False
+    for line, size in lines:
+        total += 1
+        if total <= offset_line:
+            continue
+        if len(selected) >= limit_lines or blocked:
+            continue
+        if bytes_used + size > byte_limit:
+            blocked = True
+            if selected:
+                # 当前行无法完整放入本页：截断本页，保留它在下一页的起点。
+                continue
+            # 首行就超预算：仍返回这一行，否则 next_offset_line 不前进会形成空页死循环。
+        selected.append(line)
+        bytes_used += size
+    next_offset = offset_line + len(selected)
+    truncated = next_offset < total
+    if not selected and offset_line >= total:
+        return "", total, False, total
+    return "".join(selected), next_offset, truncated, total
+
+
+def _file_lines(path: Path) -> Iterator[tuple[str, int]]:
+    with path.open("rb") as stream:
+        for raw in stream:
+            try:
+                yield raw.decode("utf-8"), len(raw)
+            except UnicodeDecodeError as exc:
+                raise ResourceNotTextError(str(path)) from exc
+
+
+def _text_lines(text: str) -> Iterator[tuple[str, int]]:
+    for line in io.StringIO(text, newline=""):
+        yield line, len(line.encode("utf-8"))
+
+
+def line_page_text(
+    text: str,
+    *,
+    offset_line: int,
+    limit_lines: int,
+    byte_limit: int = MAX_RESOURCE_BYTES,
+) -> tuple[str, int, bool, int]:
+    """纯文本版 `line_page`；返回 (content, next_offset_line, truncated, total_lines)。"""
+    return _line_page(
+        _text_lines(text),
+        offset_line=offset_line,
+        limit_lines=limit_lines,
+        byte_limit=byte_limit,
+    )
+
+
 def line_page(
     path: Path,
     *,
@@ -149,36 +215,12 @@ def line_page(
     单行放不进剩余字节预算时，本页到此为止；不跳过该行继续取后面的行。
     `next_offset_line` 始终按**已消费（返回）的行数**推进，避免跨页丢失或重复。
     """
-    if offset_line < 0 or limit_lines < 1:
-        raise ValueError("offset_line must be >= 0 and limit_lines must be positive")
-    selected: list[str] = []
-    total = 0
-    bytes_used = 0
-    blocked = False
-    with path.open("rb") as stream:
-        for raw in stream:
-            total += 1
-            if total <= offset_line:
-                continue
-            if len(selected) >= limit_lines or blocked:
-                continue
-            if bytes_used + len(raw) > byte_limit:
-                blocked = True
-                if selected:
-                    # 当前行无法完整放入本页：截断本页，保留它在下一页的起点。
-                    continue
-                # 首行就超预算：仍返回这一行，否则 next_offset_line 不前进会形成空页死循环。
-            try:
-                line = raw.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ResourceNotTextError(str(path)) from exc
-            selected.append(line)
-            bytes_used += len(raw)
-    next_offset = offset_line + len(selected)
-    truncated = next_offset < total
-    if not selected and offset_line >= total:
-        return "", total, False, total
-    return "".join(selected), next_offset, truncated, total
+    return _line_page(
+        _file_lines(path),
+        offset_line=offset_line,
+        limit_lines=limit_lines,
+        byte_limit=byte_limit,
+    )
 
 
 def search_literal(
@@ -249,6 +291,7 @@ __all__ = [
     "WARN_INSTRUCTION_BYTES",
     "is_binary_bytes",
     "line_page",
+    "line_page_text",
     "read_text_prefix",
     "resolve_resource",
     "resource_index",

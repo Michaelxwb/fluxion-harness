@@ -383,7 +383,10 @@ python -E -s -B <script>
 约定：
 
 - `SKILL_OUTPUT_DIR` 每次执行独立，两次执行结果互不影响；
-- `SKILL_DATA_DIR` 按 user + Agent 持久化，跨 Run 共享；
+- `SKILL_DATA_DIR` 按 user + Agent 持久化，跨 Run 共享；同 Agent 下所有正式 Python Skill、会话与定时任务共享同一份 `data/`，跨 Agent 隔离。
+- 共享业务数据可直接跨 Skill 读写；自身缓存/临时状态放独立子目录；更新文件用同目录临时文件 + `os.replace` 原子写；并发读改写按业务需要做版本检查/互斥；平台不按 Skill 限制目录、不加分布式锁。
+- 共享 `data/` 中的业务密钥对同 Agent 所有正式 Skill 可见，建议放独立子目录并明确共享范围；平台 Owner 凭据不得写入共享目录、日志、快照或导出。
+- `skill-drafts/`、`draft-tests/` 草稿目录对 workspace shell、正式 Python Skill 与宿主 workspace 工具隐藏或拒绝（含 canonical symlink 目标）；JS/offline 入口不挂共享数据。
 - 老 Skill 的 `cache` / `logs` / `companies` 迁到 `SKILL_DATA_DIR`，报告等单次结果写
   `SKILL_OUTPUT_DIR`；
 - `SKILL_OUTPUT_DIR` 可能为空（非 Skill 上下文），脚本必须先判空；
@@ -1282,7 +1285,9 @@ workspace 持久化的是**磁盘/PVC，不是运行内存**：
 | `/skill` | 已批准 Skill 包 | 只读，随 Artifact 版本 |
 
 - `SKILL_OUTPUT_DIR` 每次执行新建，两次执行互不影响；`execution_id` 由调用方生成（Runtime 按 Run + 工具调用，Worker 用 Task ID），同一 user + Agent 内不复用；
-- `SKILL_DATA_DIR` 跨 Run 共享，用于 `companies`、`logs`、`cache` 等持久数据；
+- `SKILL_DATA_DIR` 跨 Run 共享，用于 `companies`、`logs`、`cache` 等持久数据；同用户同 Agent 下所有正式 Python Skill、会话与定时任务共享 `data/`（跨 Agent 隔离），业务数据可跨 Skill 共享；Skill 自身缓存/临时状态放独立子目录，完整写用同目录临时文件 + `os.replace`，并发读改写按业务需要做版本检查/互斥；平台不按 Skill 限制目录、不加分布式锁；
+- 草稿 `skill-drafts/` 与 `draft-tests/<draft_id>/data` 原位保留，workspace shell、正式 Python Skill 与宿主 workspace 工具不能暴露或读取这些目录（含符号链接目标），JS/offline 入口不挂共享数据；
+- 共享 `data/` 中的业务密钥对同 Agent 所有正式 Skill 可见，建议放独立子目录并明确共享范围；平台 Owner 凭据不得写入共享目录、日志、快照或导出；
 - 脚本必须先判空再写；`SKILL_OUTPUT_DIR` 为空时不写文件；
 - 持久数据写入用临时文件 + `os.replace`，避免半写。
 

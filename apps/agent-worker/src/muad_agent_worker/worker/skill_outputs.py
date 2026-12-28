@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from muad_logging import get_logger
 from ..application.agentic.outputs import RegisteredSkillOutput
 from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
+from ..metrics import record_output_registration
 
 logger = get_logger(__name__)
 
@@ -34,8 +36,24 @@ async def register_skill_outputs(
     """
     if not result.outputs:
         return ()
+    total_bytes = sum(output.size for output in result.outputs)
+    record_output_registration(
+        "collect",
+        "ok",
+        amount=total_bytes,
+        hash_bytes=total_bytes,
+        logical_read_bytes=total_bytes,
+    )
+    trust_started = asyncio.get_running_loop().time()
     assessment = assess_skill_outputs(result)
+    trust_duration = asyncio.get_running_loop().time() - trust_started
     if not assessment.registerable:
+        record_output_registration(
+            "trust",
+            "failed",
+            amount=total_bytes,
+            duration_seconds=trust_duration,
+        )
         reason = result.output_notice or assessment.reason
         logger.warning(
             "task_output_registration_rejected",
@@ -52,7 +70,14 @@ async def register_skill_outputs(
                 for output in result.outputs
             )
         return ()
+    record_output_registration(
+        "trust",
+        "ok",
+        amount=total_bytes,
+        duration_seconds=trust_duration,
+    )
     if artifacts is None:
+        record_output_registration("submit", "failed", amount=total_bytes)
         if failures is not None:
             failures.extend(
                 {
@@ -66,6 +91,7 @@ async def register_skill_outputs(
     registered: list[RegisteredSkillOutput] = []
     for output in result.outputs:
         if not output.path.is_file():
+            record_output_registration("submit", "failed", amount=output.size)
             logger.warning(
                 "task_output_missing",
                 extra={"task_id": str(task.id), "relative_path": output.relative_path},
@@ -89,7 +115,9 @@ async def register_skill_outputs(
                 lease_epoch=task.lease_epoch,
                 purpose=purpose,
             )
+            record_output_registration("submit", "ok", amount=output.size)
         except (OSError, TaskArtifactError) as exc:
+            record_output_registration("submit", "failed", amount=output.size)
             error_code = str(getattr(exc, "code", type(exc).__name__))
             logger.warning(
                 "task_output_registration_failed",

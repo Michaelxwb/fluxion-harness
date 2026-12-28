@@ -67,10 +67,7 @@ class ResultRecorder:
         registry.register(
             ToolDefinition(
                 name=RECORD_RESULT_TOOL,
-                description=(
-                    "Record this unattended run's outcome. Use no_change when nothing changed: "
-                    "the platform suppresses the text message but still delivers attachments."
-                ),
+                description="Record the outcome of this unattended run.",
                 input_schema=RECORD_RESULT_SCHEMA,
                 effect=ToolEffect.READ,
                 handler=record,

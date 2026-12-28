@@ -122,3 +122,24 @@ async def test_artifact_routes_enforce_tenant_scope(
     )
     assert missing.status_code == 404
     assert missing.json()["code"] == "COMMON_NOT_FOUND"
+
+
+async def test_import_and_new_version_freeze_explicit_js(
+    client: AsyncClient, skill_env: SkillContext,
+) -> None:
+    first = demo_package(top_dir="card", extra_files={"scripts/card.mjs": "console.log(1)"})
+    response = await import_skill(
+        client, skill_env, first, version="1.0.0", default_script="scripts/card.mjs",
+    )
+    assert response.status_code == 200, response.text
+    skill = response.json()["data"]
+    assert skill["current_artifact"]["frontmatter"]["entrypoint"] == "scripts/card.mjs"
+    second = demo_package(extra_files={"scripts/card.cjs": "console.log(2)"})
+    url = f"/api/v1/skills/{skill['id']}/artifacts"
+    for path, expected in (("card.cjs", 400), ("scripts/card.cjs", 200)):
+        uploaded = await client.post(
+            url, files={"file": ("skill.zip", second, "application/zip")},
+            data={"version": "1.1.0", "default_script": path}, headers=tenant_headers(skill_env),
+        )
+        assert uploaded.status_code == expected, uploaded.text
+    assert uploaded.json()["data"]["frontmatter"]["entrypoint"] == "scripts/card.cjs"

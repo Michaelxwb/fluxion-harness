@@ -18,6 +18,26 @@ def test_default_executable_skill_template_declares_the_contract() -> None:
     assert "必须写 `invocation_contract`" in template
 
 
+def test_creator_requires_clarification_before_probing_other_skills() -> None:
+    skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+
+    assert "## 开始前门禁" in skill_md
+    for needle in (
+        "ask_user",
+        "其他业务 Skill",
+        "同类业务 Skill",
+        "session-manager",
+        "唯一例外",
+        "skill_draft",
+        "action=`import`",
+        "定时任务",
+        "不要猜测",
+        "❌ 反例",
+        "✅ 正例",
+    ):
+        assert needle in skill_md, f"门禁说明缺少关键词：{needle}"
+
+
 def test_platform_skill_fork_imports_the_effective_package_directly() -> None:
     skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
 
@@ -34,3 +54,15 @@ def test_contract_reference_explains_the_import_gate() -> None:
     )
     assert "默认必须写契约" in reference
     assert "导入/激活会强制校验" in reference
+
+
+def test_language_guidance_allows_supported_assets_but_requires_python_for_network() -> None:
+    skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+
+    assert "网络/业务请求必须用 Python" in skill_md
+    assert ".html/.css/.js/.mjs/.cjs" in skill_md
+    assert "统一使用 **Python**" not in skill_md
+    assert "不要生成非 Python 脚本" not in skill_md
+    assert "scripts/render.mjs" in skill_md
+    assert "无需 Python 包装" in skill_md
+    assert "仅本次可见" in skill_md

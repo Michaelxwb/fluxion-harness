@@ -68,9 +68,11 @@ def test_skill_failure_envelope_carries_code_and_retryable() -> None:
     envelope = json.dumps(
         {
             "ok": False,
-            "code": "UPSTREAM_5XX",
-            "message": "upstream returned 502",
-            "retryable": True,
+            "error": {
+                "code": "UPSTREAM_5XX",
+                "message": "upstream returned 502",
+                "retryable": True,
+            },
         }
     )
     outcome = skill_execution_outcome(
@@ -250,7 +252,7 @@ def test_confirmed_start_failure_allows_model_retry() -> None:
 
 def test_failure_envelope_must_be_the_last_json_object() -> None:
     envelope = json.dumps(
-        {"ok": False, "code": "UPSTREAM_5XX", "message": "upstream 502", "retryable": True}
+        {"ok": False, "error": {"code": "UPSTREAM_5XX", "message": "upstream 502", "retryable": True}}
     )
     outcome = skill_execution_outcome(
         _skill_payload(

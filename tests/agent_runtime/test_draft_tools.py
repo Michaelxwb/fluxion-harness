@@ -93,6 +93,8 @@ def test_definitions_expose_one_action_tool() -> None:
     }
     assert "artifact_id" in schema["properties"]
     assert "skill_key" in schema["properties"]
+    assert schema["properties"]["offset_line"] == {"type": "integer", "minimum": 0}
+    assert schema["properties"]["limit_lines"]["maximum"] == 2000
     assert schema["additionalProperties"] is False
 
 
@@ -211,6 +213,45 @@ def test_description_states_path_base_and_submit_keeps_the_draft() -> None:
     assert "does not release or delete" in description
     assert "skill_key" in description
     assert "read_skill_resource" in description
+    assert "write(draft_id|key, path, content, expected_revision)" in description
+    assert "delete(draft_id|key, expected_revision[, path])" in description
+    assert "import(draft_id|key, artifact_id|skill_key, expected_revision)" in description
+    assert (
+        "submit(draft_id|key, expected_revision[, version, default_script])" in description
+    )
+    assert "required when addressing a draft by draft_id" in description
+    assert "only when the draft is addressed by key" in description
+    schema = _tools(_FakeClient()).definitions()[0].input_schema
+    assert "required for write/delete/import/submit with draft_id".lower() in schema[
+        "properties"
+    ]["expected_revision"]["description"].lower()
+    creator = (
+        __import__("pathlib").Path(__file__).resolve().parents[2]
+        / "skills/self-skill-creator/SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "delete" in creator and "draft_id` 寻址必须带当前 `expected_revision`" in creator
+    assert "write/delete/import/submit" in creator
+
+
+async def test_description_revision_contract_matches_all_state_changing_actions() -> None:
+    client = _FakeClient()
+    packages = _FakePackages(_zip_bytes([("SKILL.md", b"x")]))
+    tools = SkillDraftTools(client, _Context(), packages=packages)
+    calls = {
+        "write": lambda: tools.write(
+            {"draft_id": "draft-1", "path": "SKILL.md", "content": "x"}, call_id="c1"
+        ),
+        "delete": lambda: tools.delete({"draft_id": "draft-1", "path": "SKILL.md"}, call_id="c1"),
+        "import": lambda: tools.import_package(
+            {"draft_id": "draft-1", "artifact_id": "artifact-1"}, call_id="c1"
+        ),
+        "submit": lambda: tools.submit({"draft_id": "draft-1"}, call_id="c1"),
+    }
+    for action, call in calls.items():
+        payload = await _payload(call())
+        assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+        assert f"{action}: missing expected_revision" in payload["error"]["message"]
+    assert not [entry for entry in client.calls if entry[0] in {"write", "delete", "submit", "apply"}]
 
 
 async def test_read_defaults_to_the_draft_root_listing() -> None:
@@ -219,6 +260,148 @@ async def test_read_defaults_to_the_draft_root_listing() -> None:
     _, _, kwargs = client.calls[0]
     assert kwargs["path"] == ""
     assert kwargs["agent_id"] == _Context().agent_id
+
+
+async def test_read_pages_utf8_text_and_preserves_binary_directory_shapes() -> None:
+    class _Files(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mode = "text"
+
+        async def read(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("read", args, kwargs))
+            path = kwargs["path"]
+            if self.mode == "dir":
+                return {
+                    "type": "directory",
+                    "path": "",
+                    "entries": [],
+                    "revision": 6,
+                }
+            if path == "assets/logo.png":
+                return {
+                    "type": "file",
+                    "path": path,
+                    "content": "iVBORw0KGgo=",
+                    "encoding": "base64",
+                    "size": 8,
+                    "revision": 6,
+                }
+            return {
+                "type": "file",
+                "path": path,
+                "content": "".join(f"line-{i}\n" for i in range(300)),
+                "encoding": "utf-8",
+                "size": 2400,
+                "revision": 6,
+            }
+
+    client = _Files()
+    tools = _tools(client)
+    first = json.loads(
+        await tools.read(
+            {"draft_id": "draft-1", "path": "scripts/run.py"}, call_id="c1"
+        )
+    )
+    assert first["revision"] == 6
+    assert first["total_lines"] == 300
+    assert first["truncated"] is False
+    assert first["next_offset_line"] == 300
+    assert first["content"] == "".join(f"line-{i}\n" for i in range(300))
+
+    explicit = json.loads(
+        await tools.read(
+            {
+                "draft_id": "draft-1",
+                "path": "scripts/run.py",
+                "limit_lines": 200,
+            },
+            call_id="c2",
+        )
+    )
+    assert explicit["truncated"] is True
+    assert explicit["next_offset_line"] == 200
+    rest = json.loads(
+        await tools.read(
+            {
+                "draft_id": "draft-1",
+                "path": "scripts/run.py",
+                "offset_line": explicit["next_offset_line"],
+                "limit_lines": 200,
+            },
+            call_id="c2b",
+        )
+    )
+    assert rest["truncated"] is False
+    assert rest["next_offset_line"] == 300
+    assert explicit["content"] + rest["content"] == "".join(
+        f"line-{i}\n" for i in range(300)
+    )
+
+    beyond = json.loads(
+        await tools.read(
+            {
+                "draft_id": "draft-1",
+                "path": "scripts/run.py",
+                "offset_line": 999,
+            },
+            call_id="c3",
+        )
+    )
+    assert beyond["content"] == ""
+    assert beyond["truncated"] is False
+    assert beyond["total_lines"] == 300
+
+    binary = json.loads(
+        await tools.read(
+            {"draft_id": "draft-1", "path": "assets/logo.png"}, call_id="c4"
+        )
+    )
+    assert binary == {
+        "type": "file",
+        "path": "assets/logo.png",
+        "content": "iVBORw0KGgo=",
+        "encoding": "base64",
+        "size": 8,
+        "revision": 6,
+    }
+
+    client.mode = "dir"
+    directory = json.loads(
+        await tools.read({"draft_id": "draft-1"}, call_id="c5")
+    )
+    assert directory == {
+        "type": "directory",
+        "path": "",
+        "entries": [],
+        "revision": 6,
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"offset_line": -1},
+        {"offset_line": "0"},
+        {"offset_line": True},
+        {"limit_lines": 0},
+        {"limit_lines": 2001},
+        {"limit_lines": "10"},
+        {"limit_lines": False},
+    ],
+)
+async def test_read_rejects_invalid_paging_parameters_before_http(
+    arguments: dict[str, Any],
+) -> None:
+    client = _FakeClient()
+    payload = await _payload(
+        _tools(client).read(
+            {"draft_id": "draft-1", "path": "SKILL.md", **arguments},
+            call_id="c1",
+        )
+    )
+    assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert client.calls == []
 
 
 async def test_get_and_status_use_the_run_agent_scope() -> None:
@@ -308,6 +491,39 @@ async def test_write_requires_expected_revision() -> None:
         )
     )
     assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    message = payload["error"]["message"]
+    assert "missing expected_revision" in message
+    assert "positive integer" not in message
+    assert "key" in message
+
+
+async def test_missing_and_invalid_expected_revision_have_distinct_messages() -> None:
+    client = _FakeClient()
+    tools = _tools(client)
+
+    missing = await _payload(
+        tools.submit({"draft_id": "d", "version": "1.0.0"}, call_id="c1")
+    )
+    assert missing["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert "missing expected_revision" in missing["error"]["message"]
+    assert "positive integer" not in missing["error"]["message"]
+
+    invalid = await _payload(
+        tools.write(
+            {"draft_id": "d", "path": "SKILL.md", "content": "x", "expected_revision": 0},
+            call_id="c2",
+        )
+    )
+    assert invalid["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert "positive integer" in invalid["error"]["message"]
+    assert "missing expected_revision" not in invalid["error"]["message"]
+
+    explicit = await tools.write(
+        {"draft_id": "draft-1", "path": "SKILL.md", "content": "x", "expected_revision": 9},
+        call_id="c3",
+    )
+    assert json.loads(explicit)["call"] == "write"
+    assert client.calls[-1][2]["expected_revision"] == 9
 
 
 async def test_client_uses_internal_service_header_and_contract_paths() -> None:
@@ -532,13 +748,29 @@ async def test_import_rejects_artifact_id_and_skill_key_together() -> None:
     assert client.calls == []
 
 
-async def test_import_with_draft_id_fetches_the_current_revision() -> None:
-    """按 draft_id 寻址时解析不出 revision —— 先取元信息，再由 apply 的 CAS 兜并发。"""
+async def test_import_with_draft_id_requires_explicit_expected_revision() -> None:
+    """按 draft_id 寻址时不再额外取元信息：缺失直接给出可修正提示并保留 CAS。"""
     client = _FakeClient()
     tools = _import_tools(client, _FakePackages(_zip_bytes([("SKILL.md", b"x")])))
-    await tools.import_package({"draft_id": "draft-1", "artifact_id": "artifact-1"}, call_id="c1")
-    assert [call[0] for call in client.calls] == ["metadata", "apply"]
-    assert client.calls[1][2]["expected_revision"] == 4
+    payload = await _payload(
+        tools.import_package({"draft_id": "draft-1", "artifact_id": "artifact-1"}, call_id="c1")
+    )
+    assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert "missing expected_revision" in payload["error"]["message"]
+    assert [call[0] for call in client.calls] == []
+
+    payload = json.loads(
+        await tools.import_package(
+            {
+                "draft_id": "draft-1",
+                "artifact_id": "artifact-1",
+                "expected_revision": 4,
+            },
+            call_id="c2",
+        )
+    )
+    assert payload["imported_files"] == ["SKILL.md"]
+    assert [call[0] for call in client.calls] == ["apply"]
 
 
 async def test_import_surfaces_reader_errors_without_writing() -> None:
@@ -616,3 +848,46 @@ async def test_archive_by_id_and_key_use_the_same_conditional_contract() -> None
     assert requests[0].url.path.endswith(f"/{draft_id}/archive")
     assert requests[1].url.path.endswith("/by-key/demo/review-archive")
     assert requests[1].url.params["owner_user_id"] == context.owner_user_id
+
+
+async def test_delete_whole_draft_requires_and_forwards_expected_revision() -> None:
+    client = _FakeClient()
+    tools = _tools(client)
+    with pytest.raises(ToolError) as missing:
+        await tools.delete({"draft_id": "draft-1"}, call_id="c1")
+    assert "delete: missing expected_revision" in missing.value.message
+    with pytest.raises(ToolError) as invalid:
+        await tools.delete(
+            {"draft_id": "draft-1", "expected_revision": 0}, call_id="c1"
+        )
+    assert "positive integer" in invalid.value.message
+    await tools.delete(
+        {"draft_id": "draft-1", "expected_revision": 4}, call_id="c1"
+    )
+    name, _, kwargs = client.calls[-1]
+    assert name == "delete"
+    assert kwargs["expected_revision"] == 4
+
+
+async def test_delete_file_missing_and_invalid_expected_revision_are_distinct() -> None:
+    client = _FakeClient()
+    tools = _tools(client)
+    with pytest.raises(ToolError) as missing:
+        await tools.delete(
+            {"draft_id": "draft-1", "path": "scripts/run.py"}, call_id="c1"
+        )
+    assert "delete: missing expected_revision" in missing.value.message
+    with pytest.raises(ToolError) as invalid:
+        await tools.delete(
+            {"draft_id": "draft-1", "path": "scripts/run.py", "expected_revision": 0},
+            call_id="c1",
+        )
+    assert "positive integer" in invalid.value.message
+    await tools.delete(
+        {"draft_id": "draft-1", "path": "scripts/run.py", "expected_revision": 4},
+        call_id="c1",
+    )
+    name, _, kwargs = client.calls[-1]
+    assert name == "delete_file"
+    assert kwargs["expected_revision"] == 4
+    assert kwargs["path"] == "scripts/run.py"

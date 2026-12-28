@@ -154,8 +154,17 @@ def read_bytes_at(parent_fd: int, name: str) -> bytes:
         return stream.read()
 
 
-def write_bytes_at(parent_fd: int, name: str, data: bytes, *, mode: int = 0o644) -> None:
-    """同目录临时文件 + `os.replace` 原子写入；目标已存在时整体替换。"""
+def write_stream_at(
+    parent_fd: int,
+    name: str,
+    source_stream: object,
+    *,
+    chunk_bytes: int = 1024 * 1024,
+    mode: int = 0o644,
+) -> None:
+    """逐块复制流到同目录临时文件，fsync 后 `os.replace`；不整文件进内存。"""
+    if chunk_bytes < 1:
+        raise ValueError("chunk_bytes must be positive")
     name = _checked_name(name)
     temp_name = ""
     descriptor = -1
@@ -174,10 +183,11 @@ def write_bytes_at(parent_fd: int, name: str, data: bytes, *, mode: int = 0o644)
     if descriptor < 0:
         raise FileExistsError(f"could not allocate a temporary file next to {name}")
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        with os.fdopen(descriptor, "wb") as target:
+            while chunk := source_stream.read(chunk_bytes):  # type: ignore[attr-defined]
+                target.write(chunk)
+            target.flush()
+            os.fsync(target.fileno())
         os.replace(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
     except BaseException:
         try:
@@ -187,7 +197,52 @@ def write_bytes_at(parent_fd: int, name: str, data: bytes, *, mode: int = 0o644)
         raise
 
 
+def write_bytes_at(parent_fd: int, name: str, data: bytes, *, mode: int = 0o644) -> None:
+    """同目录临时文件 + `os.replace` 原子写入；目标已存在时整体替换。"""
+    from io import BytesIO
+
+    write_stream_at(parent_fd, name, BytesIO(data), mode=mode)
+
+
+def copy_file_into_dir_no_follow(
+    destination: Path | str,
+    relative_parts: Iterable[str | os.PathLike[str]],
+    source_path: Path | str,
+    *,
+    chunk_bytes: int = 1024 * 1024,
+) -> None:
+    """在受信根下逐级不跟随 symlink 打开目标目录，再用有界流复制文件。"""
+    parts = _checked_parts(relative_parts)
+    if not parts:
+        raise UnsafePathError("file path is empty")
+    directory_fd = open_dir_no_follow(destination, parts[:-1], create=True)
+    try:
+        flags = _OPEN_FILE_FLAGS | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            source_fd = os.open(Path(source_path), flags)
+        except OSError as exc:
+            if exc.errno in _UNSAFE_ERRNOS:
+                raise UnsafePathError(f"unsafe source path rejected: {source_path}") from exc
+            raise
+        source = None
+        try:
+            info = os.fstat(source_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise UnsafePathError(f"source is not a regular file: {source_path}")
+            source = os.fdopen(source_fd, "rb")
+            source_fd = -1
+            write_stream_at(directory_fd, parts[-1], source, chunk_bytes=chunk_bytes)
+        finally:
+            if source is not None:
+                source.close()
+            elif source_fd >= 0:
+                os.close(source_fd)
+    finally:
+        os.close(directory_fd)
+
+
 __all__ = [
+    "copy_file_into_dir_no_follow",
     "UnsafePathError",
     "assert_no_symlink_chain",
     "canonical_root",
@@ -199,4 +254,5 @@ __all__ = [
     "stat_at",
     "unlink_at",
     "write_bytes_at",
+    "write_stream_at",
 ]

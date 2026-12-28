@@ -43,6 +43,7 @@ def test_threshold_fixture_returns_the_same_retryable_error() -> None:
     assert completed.returncode == 1
     envelope = json.loads(completed.stderr.strip().splitlines()[-1])
     assert envelope == {
+        "ok": False,
         "error": {
             "code": "UAT_ALWAYS_FAIL",
             "message": "uat fail retryable",

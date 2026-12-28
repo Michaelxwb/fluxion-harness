@@ -9,9 +9,9 @@
 
 ## Rules
 
-- [RULE-secret-001] 密钥明文存于各 Owner 表（模型 `control.model_credential.api_key`、Bot `secret`、MCP `auth_secret`、用户/共享凭据 `credential_json`；平台侧只有历史休眠列 `project_platform.auth_secret`，不得读写），跨表以主键引用，不再使用 `secret_ref`/SecretProvider；密钥不得进入日志、`config_audit_log`、Snapshot、LLM Prompt 或 API 响应（对外以 `*_configured` 表达）；Console 凭据编辑弹窗的**按需回显**是下文列出的受控例外，只允许那一条显式路径回明文。
+- [RULE-secret-001] 密钥明文存于各 Owner 表（模型 `control.model_credential.api_key`、Bot `secret`、MCP `auth_secret`、用户/共享凭据 `credential_json`；平台侧只有历史休眠列 `project_platform.auth_secret`，不得读写），跨表以主键引用，不再使用 `secret_ref`/SecretProvider；**平台 Owner 密钥**不得进入日志、`config_audit_log`、Snapshot、LLM Prompt 或 API 响应（对外以 `*_configured` 表达）；Console 凭据编辑弹窗的**按需回显**是下文列出的受控例外，只允许那一条显式路径回明文；**Skill 自带业务配置/密钥不在此禁令范围**，允许随 Skill 包、草稿、`SKILL_DATA_DIR` 上传、保存、读取、执行，平台文件链路不因业务密钥拒绝或强制脱敏；平台全局日志/事件/导出仍按既有 `muad_logging.redaction` 脱敏。
 
-- [RULE-001] 密钥不得进入 CanonicalEvent、`tool_call_audit`、`egress_audit`、`model_invocation_audit`、IM 出站消息、Skill package 及其 `SKILL.md`；验收以 canary 反查的实际表范围为准。
+- [RULE-001] 平台 Owner 密钥不得进入 CanonicalEvent、`tool_call_audit`、`egress_audit`、`model_invocation_audit`、IM 出站消息；Skill 自带业务配置/密钥允许随 Skill 包、草稿及 `SKILL_DATA_DIR` 上传、保存、读取、执行，不因业务凭据被平台或 `self-skill-review` 按凭据拒绝；平台全局日志/事件/导出仍按既有 redaction 脱敏；验收以 canary 反查的实际表范围为准。
 
 - [RULE-002] 平台失败原因在离开适配器前必须把本次 `ak`/`sk`/`headers` 的具体值替换为 `***`，再进入 Skill stderr 或工具结果；日志只记 code 与状态，不记原文。
 
@@ -29,8 +29,8 @@
 
 - 所有密钥明文存于各 Owner 表并以主键引用：模型 `control.model_credential.api_key`（逻辑模型 `model_definition` 只保留 `provider_key`，经 `model_deployment` 复合 FK 引用同租户凭据；旧 `model_definition.api_key`/`base_url` 已由 0027 物理删除）、Bot `bot_account.secret`、MCP `mcp_server.auth_secret`、用户/共享凭据 `user_credential_ref.credential_json` / `shared_credential_ref.credential_json`。**平台侧例外**：`project_platform.auth_secret` 是历史遗留的**休眠列**——模型与迁移里确有该列，但 `platform_service.create/update` 从不读写、平台快照不回显、`tests/console_platform/test_platforms_api.py` 断言响应不含它。平台凭据一律走用户/共享凭据表；该列**不得读写，待迁移剔除**。与 `harness-project-platform` 的同名条目对称（两处必须一起改）。
 - 不再有 SecretRef/SecretProvider；跨表引用只使用主键（model_id/bot_account_id/mcp_server_id/platform_id/user_id）。
-- 脱敏边界不变：密钥不得进入日志、`config_audit_log`、RuntimeSnapshot、LLM Prompt、IM 消息与 API 响应（对外只回 `*_configured`）。
-- **禁止面比上述更宽**：密钥同样不得进入 CanonicalEvent、`tool_call_audit`、`egress_audit`、`model_invocation_audit`、IM 出站消息、Skill package 及其 `SKILL.md`。**验收覆盖面以 canary 反查的实际范围为准，勿高估**：`tests/acceptance/im_gateway/test_secrets_and_readiness.py` 的 canary 清单恰为 `runtime.runtime_snapshot` / `runtime.egress_audit` / `runtime.tool_call_audit` / `runtime.model_invocation_audit` 四张表（另加 IM 出站文本与 bot 快照两侧），**不含** `runtime.canonical_event`、`control.config_audit_log`、Skill package 与 `SKILL.md`（`skill_validator.py` 无密钥扫描）。因此「不得进入」是约定，其中一部分**未被机检**——新增落库面时必须自查，不要因为「canary 全绿」就认为已覆盖。
+- 脱敏边界不变：**平台 Owner 密钥**不得进入日志、`config_audit_log`、RuntimeSnapshot、LLM Prompt、IM 消息与 API 响应（对外只回 `*_configured`）；Skill 自带业务配置/密钥允许随 Skill 包、草稿及 `SKILL_DATA_DIR` 原样上传/保存/读取/执行，平台不因业务密钥拒绝或强制脱敏；全局日志/事件/导出仍按既有 `muad_logging.redaction` 脱敏。
+- **禁止面比上述更宽**：**平台 Owner 密钥**不得进入 CanonicalEvent、`tool_call_audit`、`egress_audit`、`model_invocation_audit`、IM 出站消息；Skill 自带业务配置/密钥允许随 Skill 包、草稿及 `SKILL_DATA_DIR` 上传、保存、读取、执行，不因业务凭据被平台或 `self-skill-review` 按凭据拒绝；平台全局日志/事件/导出仍按既有 redaction 脱敏。**验收覆盖面以 canary 反查的实际范围为准，勿高估**：`tests/acceptance/im_gateway/test_secrets_and_readiness.py` 的 canary 清单恰为 `runtime.runtime_snapshot` / `runtime.egress_audit` / `runtime.tool_call_audit` / `runtime.model_invocation_audit` 四张表（另加 IM 出站文本与 bot 快照两侧），**不含** `runtime.canonical_event`、`control.config_audit_log`。因此「不得进入」是约定，其中一部分**未被机检**——新增落库面时必须自查，不要因为「canary 全绿」就认为已覆盖。
 - **唯一受控例外**：内部 bot 快照按最小凭据边界携带 secret，且仅对带 `X-Internal-Service` 的内部调用可见；匿名/越权访问必须 `403 FORBIDDEN`（同上用例断言 canary 存在与不存在两侧）。除该例外，任何"为了联调/调试带上密钥"的做法都属违规。
 - **第三条明文出口（受控例外，与 API-08/09 并列）**：`POST /internal/runtime/resolve-definition` 的响应含模型明文 `api_key`，这是**有意契约**（`tests/console_internal/test_resolve_definition_api.py` 断言该字段必在响应里），故只能门控、不能删字段。Console 的内部解析端点统一由 `require_service_identity` 门控（`internal_runtime` 的 `resolve-definition`/`admission-materials`/`resolve-model`/`resolve-credentials`/`resolve-egress-access`，以及 `internal_platform_settings`；2026-09-28 补齐），调用方 Worker/Runtime 必须发 `X-Internal-Service`。
   - ✅ 端点带 `require_service_identity` + 调用方带 `X-Internal-Service` 头。
@@ -100,3 +100,7 @@ api_key = model.api_key or os.environ.get("MODEL_API_KEY")   # 密钥清空时�
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-004","op":"remove","rule":"RULE-004","payload_sha256":"c0cf16381f8ff5c64ec139e2cfda6fddb9b2bc80f9b9e8e71bbd6057b4865730","at":"2026-12-09T16:00:36.491Z"}
 
 - {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-002#DELTA-002","op":"add","rule":"RULE-005","payload_sha256":"261612bbe6b650e982c56e662d9a71f73f11b512ec1f55f27c89e9499ee86fbc","at":"2026-12-18T17:59:03.847Z"}
+
+- {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-001","op":"update","rule":"RULE-secret-001","payload_sha256":"cbfa45a3bc85030a1fa3273c9bd0560e1fb2f29139f522e0fb3a077f68016960","at":"2026-12-23T12:56:55.550Z"}
+
+- {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-002","op":"update","rule":"RULE-001","payload_sha256":"2931b2a82b6115e91887de860207c57732dd19c9200c0300e15b4fecec9b71c0","at":"2026-12-23T12:56:55.551Z"}

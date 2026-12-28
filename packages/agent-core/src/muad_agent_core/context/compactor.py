@@ -110,6 +110,7 @@ class LayerOutcome:
     retained_from_seq: int | None = None
     degraded_groups: int = 0
     degraded_tools: tuple[str, ...] = ()
+    degraded_call_ids: tuple[str, ...] = ()
 
     @property
     def bytes_saved(self) -> int:
@@ -125,6 +126,7 @@ class LayerOutcome:
             "retained_from_seq": self.retained_from_seq,
             "degraded_groups": self.degraded_groups,
             "degraded_tools": list(self.degraded_tools),
+            "degraded_call_ids": list(self.degraded_call_ids),
         }
 
 
@@ -196,6 +198,19 @@ def _tool_labels(groups: Sequence[Group]) -> tuple[str, ...]:
     return tuple(labels[:MAX_TOOL_ENTRIES])
 
 
+def _degraded_call_ids(groups: Sequence[Group]) -> tuple[str, ...]:
+    ids: list[str] = []
+    for group in groups:
+        for message in group:
+            if (
+                message.role is ModelRole.TOOL
+                and message.tool_call_id
+                and message.tool_call_id not in ids
+            ):
+                ids.append(message.tool_call_id)
+    return tuple(ids)
+
+
 def _dropped_tool_summary(dropped: Sequence[Group]) -> tuple[str, ...]:
     entries: list[str] = []
     for group in dropped:
@@ -217,7 +232,7 @@ def _omitted_result_text(call: ModelToolCall | None, message: ModelMessage) -> s
     name = call.name if call is not None else "tool"
     return (
         f"{OMISSION_MARKER_PREFIX} 工具结果已省略：{name}{_short_arguments(call)}，"
-        f"原大小 {size} 字节；需要细节时用原参数重新读取（支持分段续读），"
+        f"原大小 {size} 字节；需要细节时优先按可用分页或原文引用续读，"
         "不要凭记忆猜测内容。"
     )
 
@@ -421,6 +436,7 @@ def _fit_outcome(
         retained_from_seq=min(retained_seqs, default=None),
         degraded_groups=len(degraded),
         degraded_tools=_tool_labels(degraded),
+        degraded_call_ids=_degraded_call_ids(degraded),
     )
 
 
@@ -429,7 +445,7 @@ def fit_history(
     *,
     budget_tokens: int,
 ) -> tuple[ContextPlan, LayerOutcome | None]:
-    """Protect prefix/pinned/head/latest round, then fill newest-to-oldest before dropping.
+    """Protect prefix/pinned/head/latest round, then fill working before older.
 
     整组装不下时先尝试占位保留（工具结果换成可续读线索），仍装不下才整组丢弃。
     """
@@ -442,11 +458,11 @@ def fit_history(
     protected_working = _protected_working(working)
     used = _protected_tokens(plan, older, working, protected_older, protected_working)
 
-    kept_older, degraded_older, used = _fill_groups(
-        older, protected_older, used, budget_tokens
-    )
-    kept_working, degraded_working, _ = _fill_groups(
+    kept_working, degraded_working, used = _fill_groups(
         working, protected_working, used, budget_tokens
+    )
+    kept_older, degraded_older, _ = _fill_groups(
+        older, protected_older, used, budget_tokens
     )
 
     dropped = [

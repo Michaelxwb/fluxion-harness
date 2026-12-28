@@ -1,8 +1,8 @@
 # 主模型图片处理
 
-Kubernetes 基础清单在 [configmap.yaml](../../deploy/k8s/base/configmap.yaml) 的 `data.MODEL_IMAGES` 中列出默认值。[agent-runtime.yaml](../../deploy/k8s/base/agent-runtime.yaml) 通过 `envFrom` 引入 `muad-common`。如部署环境改用 Secret，需将相同的 JSON 字符串注入环境变量 `MODEL_IMAGES`，仅挂载文件不会生效。
+Kubernetes 基础清单在 [configmap.yaml](../../deploy/k8s/base/configmap.yaml) 的 `data.MODEL_IMAGES` 中列出默认值。[agent-runtime.yaml](../../deploy/k8s/base/agent-runtime.yaml) 和 [agent-worker.yaml](../../deploy/k8s/base/agent-worker.yaml) 通过 `envFrom` 引入 `muad-common`。如部署环境改用 Secret，需将相同的 JSON 字符串注入环境变量 `MODEL_IMAGES`，仅挂载文件不会生效。
 
-Runtime 启动时读取可选环境变量 `MODEL_IMAGES`。省略或设为 `{}` 使用默认值。按模型设置时，键为实际传给模型的 model_id，区分大小写。模型条目继承 defaults，只覆盖显式填写的字段。修改后需要重启 Runtime 进程。使用 ConfigMap 时把 JSON 作为字符串传入，避免 YAML 把它解析为映射。
+Runtime 和 Worker 启动时读取可选环境变量 `MODEL_IMAGES`。省略或设为 `{}` 使用默认值。按模型设置时，键为实际传给模型的 model_id，区分大小写。模型条目继承 defaults，只覆盖显式填写的字段。修改后需要重启 Runtime 和 Worker 进程。使用 ConfigMap 时把 JSON 作为字符串传入，避免 YAML 把它解析为映射。
 
 ```yaml
 MODEL_IMAGES: '{"concurrency":1,"defaults":{"long_ratio":3,"long_side":4096},"models":{"deepseek-flash":{"max_tiles":6,"max_blocks":10},"text-only":{"enabled":false}}}'
@@ -16,7 +16,13 @@ MODEL_IMAGES: '{"concurrency":1,"defaults":{"long_ratio":3,"long_side":4096},"mo
 
 ## 配置参考
 
-顶层 max_inline_images 默认 5，限制当前消息直接内联的原图数量。顶层 concurrency 默认 1，限制每个 Runtime 进程同时执行图片预处理的线程数。其余字段写入 defaults 或 models 中的模型条目。
+顶层 max_inline_images 默认 5，限制当前消息直接内联的原图数量。顶层 concurrency 默认 1，限制每个 Runtime 或 Worker 进程同时执行图片预处理的线程数。并发请求在宿主执行槽内异步等待，获得解码额度后才提交到线程池。等待期间取消或超时会移除等待者。已开始的解码继续占用额度直到线程完成，迟到的结果丢弃。
+
+两个宿主在容量预占前统一校验、切片和估算图片 token。启动事件、首次凭据解析、排队、预处理、容量等待、退避和 HTTP 共用单次含图请求的截止时间。重试复用本轮处理结果，消息变化时重新计算。Runtime 选定的端点若要求更长的输出预算字段且会超出整包上限，在同一次预占内重新适配。
+
+容量预占已发出时先收取控制端的响应。派发前取消或超时会按 NOT_SENT 归还本次取得的额度。复用他人预占或提交结果不明时由原持有者或对账流程处理。上游超时且缺少完成证据时记录 UNKNOWN。已收到完成证据时继续结算，因此调用返回时间可能包含额外的收尾耗时。
+
+监控两个服务的 `model_images_total`，按 outcome 查看原图、缩放、切片及拒绝次数。其余字段写入 defaults 或 models 中的模型条目。
 
 | 字段 | 默认值 | 含义 |
 |---|---:|---|

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from .extras import extra_fields
@@ -24,7 +26,13 @@ _SENSITIVE_KEY = (
 )
 _SENSITIVE_KEY_PATTERN = re.compile(_SENSITIVE_KEY, re.IGNORECASE)
 _DIAGNOSTIC_TOKEN_KEYS = frozenset(
-    {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}
+    {
+        "input_tokens",
+        "output_tokens",
+        "max_tokens",
+        "token_coverage",
+        "history_budget_tokens",
+    }
 )
 _VALUE_PATTERN = (
     r'"(?:\\.|[^"\\])*(?:"|\\?\Z)|'
@@ -37,6 +45,41 @@ _KEY_VALUE_PATTERN = re.compile(
 )
 _JSON_KEY = re.compile(r"""(?P<quote>["'])(?P<key>[\w.:-]+)(?P=quote)\s*:\s*""")
 _JSON_VALUE = re.compile(_VALUE_PATTERN)
+_ESCAPED_JSON_KEY = re.compile(r'(?P<quote>\\+")(?P<key>[\w.:-]+)(?P=quote)\s*:\s*')
+_ESCAPED_QUOTE = re.compile(r'\\+"')
+_UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
+_MAX_JSON_REDACTION_DEPTH = 32
+_NO_JSON = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _JsonPairs:
+    pairs: tuple[tuple[str, Any], ...]
+
+
+def _json_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any] | _JsonPairs:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            return _JsonPairs(tuple(pairs))
+        result[key] = value
+    return result
+
+
+def _dump_json_value(value: Any) -> str:
+    if isinstance(value, _JsonPairs):
+        return "{" + ", ".join(
+            f"{json.dumps(key, ensure_ascii=False)}: {_dump_json_value(item)}"
+            for key, item in value.pairs
+        ) + "}"
+    if isinstance(value, dict):
+        return "{" + ", ".join(
+            f"{json.dumps(key, ensure_ascii=False)}: {_dump_json_value(item)}"
+            for key, item in value.items()
+        ) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_dump_json_value(item) for item in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(
     r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
@@ -84,30 +127,87 @@ def _mask_cookie_header(match: re.Match[str]) -> str:
     return prefix + ";".join(parts)
 
 
-def _mask_json_fields(text: str) -> str:
-    """stderr 可能含前缀、多个 JSON 或半个值，逐键处理，不要求整段可解析。"""
-    pieces: list[str] = []
-    cursor = 0
-    for key in _JSON_KEY.finditer(text):
-        if key.start() < cursor or not is_sensitive_key(key["key"]):
-            continue
-        start = key.end()
-        pieces.append(text[cursor:start])
-        # 复合凭据或损坏的值无法可靠确定边界，保守遮住余下内容。
-        value = _JSON_VALUE.match(text, start)
-        if value is None or text[start] in "{[":
-            pieces.append(REDACTED)
-            return "".join(pieces)
-        pieces.append(_mask_value_literal(value[0]))
-        cursor = value.end()
-    if not pieces:
-        return text
-    pieces.append(text[cursor:])
-    return "".join(pieces)
+def _mask_json_value_literal(value: str) -> str:
+    if value[:1] in {'"', "'"}:
+        quote = value[0]
+        return f"{quote}***{quote}"
+    return '"***"'
 
 
-def redact_text(value: str) -> str:
+def _redact_json_data(value: Any, depth: int) -> Any:
+    if isinstance(value, _JsonPairs):
+        return _JsonPairs(tuple(
+            (
+                key,
+                REDACTED
+                if is_sensitive_key(str(key))
+                else _redact_json_data(item, depth),
+            )
+            for key, item in value.pairs
+        ))
+    if isinstance(value, dict):
+        return {
+            key: (
+                REDACTED
+                if is_sensitive_key(str(key))
+                else _redact_json_data(item, depth)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json_data(item, depth) for item in value]
+    if isinstance(value, str):
+        return _redact_text_layers(value, depth + 1)
+    return value
+
+
+def _redact_text_layers(value: str, depth: int) -> str:
+    if depth <= _MAX_JSON_REDACTION_DEPTH:
+        parsed: Any = _NO_JSON
+        if value.lstrip()[:1] in {"{", "[", '"'}:
+            try:
+                parsed = json.loads(value, object_pairs_hook=_json_object_pairs)
+            except (TypeError, ValueError):
+                pass
+        if parsed is not _NO_JSON:
+            redacted = _redact_json_data(parsed, depth)
+            if redacted == parsed:
+                return value
+            try:
+                return json.dumps(redacted, ensure_ascii=False)
+            except TypeError:
+                return _dump_json_value(redacted)
+            except (ValueError, RecursionError):
+                pass
+        if _ESCAPED_JSON_KEY.search(value):
+            try:
+                decoded = json.loads('"' + value + '"')
+            except (TypeError, ValueError):
+                decoded = None
+            if (
+                isinstance(decoded, str)
+                and (
+                    json.dumps(decoded, ensure_ascii=False)[1:-1] == value
+                    or json.dumps(decoded)[1:-1] == value
+                )
+            ):
+                try:
+                    json.loads(decoded)
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    redacted_decoded = _redact_text_layers(decoded, depth + 1)
+                    if redacted_decoded == decoded:
+                        return value
+                    return json.dumps(redacted_decoded, ensure_ascii=False)[1:-1]
+            if not _UNESCAPED_QUOTE.search(value):
+                decoded = value.replace('\\"', '"')
+                redacted = _redact_text_layers(decoded, depth + 1)
+                if redacted == decoded:
+                    return value
+                return redacted.replace('"', '\\"')
     value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
+    value = _mask_escaped_json_fields(value)
     value = _mask_json_fields(value)
     value = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, value)
     value = _SET_COOKIE_PATTERN.sub(
@@ -124,6 +224,154 @@ def redact_text(value: str) -> str:
         ),
         value,
     )
+
+
+def _escaped_quote_matches(token: str, candidate: str) -> bool:
+    base = len(token) - 1
+    run = len(candidate) - 1
+    if base <= 0 or run < base:
+        return False
+    return (run - base) % (base + 1) == 0
+
+
+def _escaped_string_close(text: str, start: int, token: str) -> int | None:
+    for close in _ESCAPED_QUOTE.finditer(text, start):
+        if _escaped_quote_matches(token, close.group(0)):
+            return close.end()
+    return None
+
+
+def _json_container_end(text: str, start: int) -> int:
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    quote_char: str | None = None
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote_char is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote_char:
+                quote_char = None
+        elif char in {'"', "'"}:
+            quote_char = char
+        elif char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(text)
+
+
+def _escaped_container_end(text: str, start: int) -> int:
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    quote_token: str | None = None
+    index = start
+    while index < len(text):
+        if quote_token is not None:
+            match = _ESCAPED_QUOTE.search(text, index)
+            if match is None:
+                return len(text)
+            if _escaped_quote_matches(quote_token, match.group(0)):
+                quote_token = None
+            index = match.end()
+            continue
+        match = _ESCAPED_QUOTE.match(text, index)
+        if match is not None:
+            quote_token = match.group(0)
+            index = match.end()
+            continue
+        char = text[index]
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(text)
+
+
+def _mask_json_fields(text: str) -> str:
+    """stderr 可能含前缀、多个 JSON 或半个值，逐键处理，不要求整段可解析。"""
+    pieces: list[str] = []
+    cursor = 0
+    for key in _JSON_KEY.finditer(text):
+        if key.start() < cursor or not is_sensitive_key(key["key"]):
+            continue
+        start = key.end()
+        pieces.append(text[cursor:start])
+        if start < len(text) and text[start] in "{[":
+            end = _json_container_end(text, start)
+            pieces.append('"***"')
+            cursor = end
+            continue
+        value = _JSON_VALUE.match(text, start)
+        if value is None:
+            pieces.append('"***"')
+            return "".join(pieces)
+        pieces.append(_mask_json_value_literal(value[0]))
+        cursor = value.end()
+    if not pieces:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _escaped_json_value_span(
+    text: str, start: int, quote_prefix: str
+) -> tuple[int, int, str] | None:
+    if start >= len(text):
+        return None
+    quote = _ESCAPED_QUOTE.match(text, start)
+    if quote is not None:
+        token = quote.group(0)
+        close_end = _escaped_string_close(text, quote.end(), token)
+        return start, close_end if close_end is not None else len(text), f"{token}***{token}"
+    if text[start] in "{[":
+        return (
+            start,
+            _escaped_container_end(text, start),
+            f"{quote_prefix}***{quote_prefix}",
+        )
+    end = start
+    while end < len(text) and text[end] not in ",}]\n\r":
+        end += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    if end == start:
+        return None
+    return start, end, f"{quote_prefix}***{quote_prefix}"
+
+
+def _mask_escaped_json_fields(text: str) -> str:
+    """Nested JSON strings in exports/logs escape quotes; mask only that value span."""
+    pieces: list[str] = []
+    cursor = 0
+    for key in _ESCAPED_JSON_KEY.finditer(text):
+        if key.start() < cursor or not is_sensitive_key(key["key"]):
+            continue
+        span = _escaped_json_value_span(text, key.end(), key["quote"])
+        if span is None:
+            continue
+        start, end, replacement = span
+        pieces.append(text[cursor:start])
+        pieces.append(replacement)
+        cursor = end
+    if not pieces:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def redact_text(value: str) -> str:
+    return _redact_text_layers(value, 0)
 
 
 def redact_value(value: Any) -> Any:

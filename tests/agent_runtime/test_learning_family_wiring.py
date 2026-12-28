@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -10,7 +11,11 @@ import sqlalchemy as sa
 from muad_agent_core.model import ModelMessage, ModelRole, ModelToolCall
 from muad_agent_core.tools import AssistantTurn, ToolCall, ToolCompleted, not_applicable_outcome
 from muad_agent_runtime.application.context_settings import frozen_learning_payload, learning_of
-from muad_agent_runtime.application.executor import _ExecutorEventEmitter, skill_family_from_tool_calls
+from muad_agent_runtime.application.executor import (
+    ExecutorRequest,
+    _ExecutorEventEmitter,
+    skill_family_from_tool_calls,
+)
 from muad_agent_runtime.application.memory_cache import MemoryCandidateCache
 from muad_agent_runtime.application.memory_context import MemoryContextLoader
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
@@ -114,17 +119,20 @@ async def test_s01_family_lane_follows_skill_and_agent_fallback(database_guard: 
         await _cleanup(tenant)
 
 
+def _definition() -> ResolveDefinitionResponse:
+    return ResolveDefinitionResponse(
+        agent=ResolvedAgent(id=AGENT_ID, key="demo", revision=1, instructions="fixed", runtime_config={}),
+        model=ResolvedModel(id=uuid.uuid4(), revision=1, model_id="probe", base_url="http://127.0.0.1:1"),
+    )
+
+
 def test_s02_freezes_learning_settings_into_snapshot() -> None:
     payload = frozen_learning_payload({"learning": {"learning_enabled": True, "retrieval_min_score": 0.7}})
     assert payload["learning_enabled"] is True
     assert payload["retrieval_min_score"] == 0.7
     assert payload["retrieval_preference_items"] == 3
 
-    resolved = ResolveDefinitionResponse(
-        agent=ResolvedAgent(id=AGENT_ID, key="demo", revision=1, instructions="fixed", runtime_config={}),
-        model=ResolvedModel(id=uuid.uuid4(), revision=1, model_id="probe", base_url="http://127.0.0.1:1"),
-    )
-    snapshot = build_snapshot(tenant_id="t", resolved=resolved, learning=payload)
+    snapshot = build_snapshot(tenant_id="t", resolved=_definition(), learning=payload)
     frozen = learning_of(snapshot.policy_json)
     assert frozen.enabled is True
     assert frozen.min_score == 0.7
@@ -141,59 +149,34 @@ async def test_emitter_switches_task_family_only_after_successful_skill_turn() -
         def set_task_family(self, family: str) -> None:
             calls.append(family)
 
+    async def cancelled() -> bool:
+        return False
+
+    resolved = _definition()
     emitter = _ExecutorEventEmitter(
-        queue=__import__("asyncio").Queue(),
+        queue=asyncio.Queue(),
         window=DeltaWindow(flush_interval_sec=0.05, flush_bytes=4096),
-        request=SimpleNamespace(draft_reply=SimpleNamespace(standalone=False)),
+        request=ExecutorRequest(resolved.agent, resolved.model, "", cancelled),
         model_trace=None,
         memory=SimpleNamespace(loader=_Loader()),
     )
 
-    async def _noop(event) -> None:
-        return None
-
-    emitter.emit = _noop  # type: ignore[method-assign]
-    await emitter.on_assistant_turn(
-        AssistantTurn(
-            ModelMessage(
-                role=ModelRole.ASSISTANT,
-                content="",
-                tool_calls=[
-                    ModelToolCall(
-                        id="c1",
-                        name="execute",
-                        arguments={"target": "skill", "skill_key": "demo"},
-                    )
-                ],
-            ),
-            (
-                ToolCall(
-                    "c1", "execute", "execute", {"target": "skill", "skill_key": "demo"}
-                ),
-            ),
+    def skill_turn(call_id: str) -> AssistantTurn:
+        arguments = {"target": "skill", "skill_key": "demo"}
+        call = ModelToolCall(call_id, "execute", arguments)
+        return AssistantTurn(
+            ModelMessage(role=ModelRole.ASSISTANT, content="", tool_calls=[call]),
+            (ToolCall(call_id, "execute", "execute", arguments),),
         )
-    )
+
+    await emitter.on_assistant_turn(skill_turn("c1"))
     assert calls == []
     await emitter.on_tool_completed(
         ToolCompleted("c1", "execute", "ERROR", not_applicable_outcome(), "")
     )
     assert calls == []
-    await emitter.on_assistant_turn(
-        AssistantTurn(
-            ModelMessage(
-                role=ModelRole.ASSISTANT,
-                content="",
-                tool_calls=[
-                    ModelToolCall(
-                        id="c2",
-                        name="execute",
-                        arguments={"target": "skill", "skill_key": "demo"},
-                    )
-                ],
-            ),
-            (ToolCall("c2", "execute", "execute", {"target": "skill", "skill_key": "demo"}),),
-        )
-    )
+    await emitter.on_assistant_turn(skill_turn("c2"))
+    assert calls == []
     await emitter.on_tool_completed(
         ToolCompleted("c2", "execute", "OK", not_applicable_outcome(), "")
     )

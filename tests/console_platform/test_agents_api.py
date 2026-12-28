@@ -23,6 +23,31 @@ def _payload(tenant: TenantContext, key: str) -> dict[str, object]:
     }
 
 
+async def test_agent_detail_sanitizes_runtime_config_secrets(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    payload = _payload(tenant, f"agent-runtime-{uuid.uuid4().hex[:8]}")
+    payload["runtime_config"] = {
+        "temperature": 0.2,
+        "api_key": "sk-runtime-canary",
+        "nested": {"token": "token-runtime-canary"},
+    }
+    created = await client.post("/api/v1/agents", json=payload, headers=_headers(tenant))
+    assert created.status_code == 200, created.text
+    assert "sk-runtime-canary" not in created.text
+    assert "token-runtime-canary" not in created.text
+    agent_id = created.json()["data"]["id"]
+
+    detail = await client.get(f"/api/v1/agents/{agent_id}", headers=_headers(tenant))
+    assert detail.status_code == 200, detail.text
+    data = detail.json()["data"]
+    assert data["runtime_config"]["temperature"] == 0.2
+    assert "api_key" not in data["runtime_config"]
+    assert "token" not in str(data["runtime_config"])
+    assert "sk-runtime-canary" not in detail.text
+    assert "token-runtime-canary" not in detail.text
+
+
 async def test_create_get_and_list_pagination(client: AsyncClient, tenant: TenantContext) -> None:
     created = await client.post(
         "/api/v1/agents", json=_payload(tenant, "agent-alpha"), headers=_headers(tenant)

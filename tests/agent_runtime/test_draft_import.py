@@ -78,11 +78,23 @@ def test_empty_archive_yields_no_members() -> None:
     assert extract_package_members(_zip([])) == ()
 
 
-@pytest.mark.parametrize("name", ["../escape.py", "/abs.py", "a\\b.py", "a//b.py", "a/./b.py"])
+@pytest.mark.parametrize(
+    "name",
+    ["../escape.py", "/abs.py", "a\\b.py", "a//b.py", "a/./b.py", "line\u2028break.py"],
+)
 def test_illegal_member_paths_reject_the_whole_package(name: str) -> None:
     with pytest.raises(PackageImportError) as raised:
         extract_package_members(_zip([("ok.py", b"x"), (name, b"y")]))
     assert raised.value.code == "DRAFT_PATH_INVALID"
+
+
+def test_illegal_member_error_display_escapes_control_and_bidi_characters() -> None:
+    with pytest.raises(PackageImportError) as raised:
+        extract_package_members(_zip([("bad\nname\u202e.py", b"x")]))
+    assert raised.value.code == "DRAFT_PATH_INVALID"
+    assert "\n" not in raised.value.message
+    assert "\u202e" not in raised.value.message
+    assert "\\u202e" in raised.value.message
 
 
 def test_symlink_member_rejects_the_whole_package() -> None:

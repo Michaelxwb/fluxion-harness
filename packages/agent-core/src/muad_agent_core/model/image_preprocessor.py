@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import base64
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
+from typing import Literal
 
-from muad_agent_core.model import ImagePart
-from muad_api import AppError
-from muad_api.error_codes import ErrorCode
 from muad_common.model_images import ImagePolicy
 from PIL import Image, ImageOps
+
+from .provider import ImagePart
+
+
+class ImageError(Exception):
+    def __init__(self, code: Literal["MODEL_IMAGE_LIMIT", "MODEL_IMAGE_INVALID", "MODEL_IMAGE_UNSUPPORTED"]):
+        self.code = code
+        super().__init__(code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,9 +45,8 @@ def inspect_image(part: ImagePart, policy: ImagePolicy) -> Source:
     with Image.open(BytesIO(data), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
         w, h = image.size
         if w * h > policy.max_pixels:
-            raise AppError(ErrorCode.MODEL_IMAGE_LIMIT)
-        if image.getexif().get(274) in (5, 6, 7, 8):
-            w, h = h, w
+            raise ImageError("MODEL_IMAGE_LIMIT")
+        # 分片配额只依赖长短边。PNG 的 getexif 可能触发完整解码，方向留到裁剪前处理。
         mime = Image.MIME[image.format or ""]
         animated = getattr(image, "is_animated", False)
         # 变换时会再次打开并解码源图，预检阶段无需重复解码。
@@ -52,7 +57,7 @@ def inspect_image(part: ImagePart, policy: ImagePolicy) -> Source:
 
 def allocate(sources: list[Source], policy: ImagePolicy) -> list[int]:
     if len(sources) > policy.max_blocks:
-        raise AppError(ErrorCode.MODEL_IMAGE_LIMIT)
+        raise ImageError("MODEL_IMAGE_LIMIT")
     counts = [1] * len(sources)
     wanted = [s.wanted(policy) for s in sources]
     for _ in range(min(sum(wanted), policy.max_blocks) - len(sources)):
@@ -101,19 +106,20 @@ def _fit(image: Image.Image, jpeg: bool, tiled: bool, policy: ImagePolicy, limit
         if len(data) <= limit:
             return data
         scale *= policy.shrink_factor
-    raise AppError(ErrorCode.MODEL_IMAGE_LIMIT)
+    raise ImageError("MODEL_IMAGE_LIMIT")
 
 
 def render(source: Source, count: int, policy: ImagePolicy, limit: int) -> list[ImagePart]:
     if count == 1 and source.length <= policy.max_side and source.size <= limit:
         return [ImagePart(source.mime, source.part.data_base64, source.part.artifact_id)]
     if source.animated:
-        raise AppError(ErrorCode.MODEL_IMAGE_UNSUPPORTED)
+        raise ImageError("MODEL_IMAGE_UNSUPPORTED")
     jpeg = source.mime == "image/jpeg"
     result: list[ImagePart] = []
     with Image.open(BytesIO(base64.b64decode(source.part.data_base64, validate=True))) as original:
         ImageOps.exif_transpose(original, in_place=True)
-        for box in regions(source, count, policy.overlap):
+        oriented = replace(source, width=original.width, height=original.height)
+        for box in regions(oriented, count, policy.overlap):
             with original.crop(box) as crop:
                 if not jpeg and crop.mode not in ("RGB", "RGBA", "L", "LA"):
                     crop = crop.convert("RGBA")
@@ -132,6 +138,6 @@ def checked_source(part: ImagePart, policy: ImagePolicy) -> Source:
     try:
         return inspect_image(part, policy)
     except Image.DecompressionBombError as exc:
-        raise AppError(ErrorCode.MODEL_IMAGE_LIMIT) from exc
+        raise ImageError("MODEL_IMAGE_LIMIT") from exc
     except (OSError, ValueError, SyntaxError, OverflowError) as exc:
-        raise AppError(ErrorCode.MODEL_IMAGE_INVALID) from exc
+        raise ImageError("MODEL_IMAGE_INVALID") from exc

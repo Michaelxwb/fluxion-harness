@@ -1,6 +1,8 @@
+import asyncio
 import dataclasses
 import logging
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,7 +22,7 @@ from muad_agent_core.prompt import (
     prompt_skill,
     render_skill_entry,
 )
-from muad_agent_core.tools import ToolRegistry
+from muad_agent_core.tools import ToolConcurrency, ToolRegistry
 from muad_agent_runtime.api.deps import get_executor_factory
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
@@ -29,6 +31,7 @@ from muad_agent_runtime.application.executor import (
     RunExecutor,
     resolve_model_api_key,
 )
+from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord
 from muad_agent_runtime.main import app
@@ -175,37 +178,60 @@ class _QuestionProvider(StaticProvider):
         )
 
 
-def _question_factory(provider: _QuestionProvider) -> ExecutorFactory:
+def _question_executor(
+    request: ExecutorRequest, provider: ModelProvider, registry: ToolRegistry,
+) -> RunExecutor:
     from muad_agent_runtime.application.executor import flushable_event_port
     from muad_agent_runtime.application.human_question import HumanQuestion
 
+    ctx = request.run_context
+    assert ctx and ctx.submission_id and request.execution_identity and request.runtime_events
+    question = HumanQuestion(
+        get_session_factory(), request.execution_identity, ctx.submission_id, None,
+        flush_pending=flushable_event_port(request.runtime_events).flush_pending,
+    )
+    registry.register(question.definition())
+    runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
+    return AgentRunnerExecutor(runner=runner, request=request)
+
+
+def _question_factory(provider: _QuestionProvider) -> ExecutorFactory:
     async def factory(request: ExecutorRequest) -> RunExecutor:
-        ctx = request.run_context
-        assert ctx and ctx.submission_id and request.execution_identity and request.runtime_events
         assert request.execution and request.execution.locale == "en-US"
         assert request.input_text == ("3" if provider.requests else "请用中文回答。")
-        question = HumanQuestion(
-            get_session_factory(), request.execution_identity, ctx.submission_id, None,
-            flush_pending=flushable_event_port(request.runtime_events).flush_pending,
-        )
-        registry = ToolRegistry()
-        registry.register(question.definition())
-        runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
-        return AgentRunnerExecutor(runner=runner, request=request)
+        return _question_executor(request, provider, ToolRegistry())
 
     return factory
+
+
+async def _wait_for_question(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, payload: dict[str, Any],
+    factory: ExecutorFactory, settings: PlatformSettingsClient,
+) -> uuid.UUID:
+    from contextlib import aclosing
+
+    from muad_agent_runtime.application.run_service import RunService
+    from muad_contracts import RunRequest
+
+    async with get_session_factory()() as session, asyncio.timeout(20):
+        service = RunService(
+            session, fake_resolve, "test-instance", executor_factory=factory, settings_client=settings,
+            supervisor=app.state.execution_supervisor,
+        )
+        started = await service.start(RunRequest.model_validate(payload), tenant.tenant_id)
+        # Waiting for user input leaves the Run open. Stop reading at the same boundary as Gateway.
+        async with aclosing(started.events) as stream:
+            async for event in stream:
+                if event.type == "run.stage" and event.data.get("stage") == "WAITING_INPUT":
+                    return started.run_id
+            pytest.fail("the first submission did not reach the question")
 
 
 async def test_answering_three_uses_original_default_after_console_change(
     client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
 ) -> None:
-    import asyncio
-    from contextlib import aclosing
-
     from muad_agent_runtime.api.deps import get_platform_settings_client
     from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
-    from muad_agent_runtime.application.run_service import RunService
-    from muad_contracts import RunRequest
 
     class Settings:
         locale = "en-US"
@@ -221,31 +247,84 @@ async def test_answering_three_uses_original_default_after_console_change(
     payload = _payload(tenant)
     payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
     payload["message"]["text"] = "请用中文回答。"
-    async with get_session_factory()() as session, asyncio.timeout(20):
-        service = RunService(
-            session, fake_resolve, "test-instance", executor_factory=factory, settings_client=settings,
-            supervisor=app.state.execution_supervisor,
-        )
-        started = await service.start(RunRequest.model_validate(payload), tenant.tenant_id)
-        # Waiting for user input leaves the Run open. Stop reading at the same boundary as Gateway.
-        async with aclosing(started.events) as stream:
-            async for event in stream:
-                if event.type == "run.stage" and event.data.get("stage") == "WAITING_INPUT":
-                    break
-            else:
-                pytest.fail("the first submission did not reach the question")
+    run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, settings)
     settings.locale = "zh-CN"
     payload["message"].update(id=f"msg-{uuid.uuid4()}", text="3")
     response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
     assert response.status_code == 200
     events = parse_sse(response.text)
-    assert events[0]["run_id"] == str(started.run_id)
+    assert events[0]["run_id"] == str(run_id)
     assert [e["data"]["reply_locale"] for e in events if e["type"] == "run.reply_locale"] == ["en-US"]
     first, second = provider.requests
     assert "Use Chinese (zh-CN)" in str(first.messages[0].content)
     assert "Use English (en-US)" in str(second.messages[0].content)
     selection = 'selected=3: "Build MSSP first, keep MSSW as a placeholder"'
     assert any(selection in str(m.content) for m in second.messages), second.messages
+
+
+async def _skill_submissions(tenant: TenantContext, run_id: uuid.UUID) -> list[tuple[object, str]]:
+    from muad_agent_runtime.infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
+    from sqlalchemy import select
+
+    async with get_session_factory()() as session:
+        submissions = (await session.execute(
+            select(ToolOperation.submission_json, ToolControlOutbox.command)
+            .outerjoin(ToolControlOutbox, ToolControlOutbox.operation_id == ToolOperation.id)
+            .where(ToolOperation.tenant_id == tenant.tenant_id, ToolOperation.run_id == run_id)
+        )).all()
+    return [(body["input"], command) for body, command in submissions]
+
+
+@pytest.mark.parametrize(("answer", "approve"), [("确认执行", True), ("拒绝执行", False)])
+async def test_async_skill_after_user_answer(
+    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
+    tmp_path: Path, answer: str, approve: bool,
+) -> None:
+    """脚本只驱动模型决策。真实挂起、回答、恢复和提交入库，阻断向 Worker 的派发。"""
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
+    from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
+    from muad_agent_runtime.application.executor import build_registry
+    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+
+    from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
+    from agent_runtime.test_execution_defaults_settings import _cache
+    from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
+
+    skill = _skill({"invocation_contract": CONTRACT})
+    fake_resolve.response.skills[:] = [skill]
+    ask = ModelToolCall(id="ask", name="ask_user", arguments={"question": "确认 preflight(message=hi)？"})
+    execute = ModelToolCall(id="run", name="execute", arguments={
+        "target": "skill", "skill_key": skill.key, "input": {"message": "hi"},
+    })
+    replies = [tool_call_reply(execute), text_reply("等待回执")] if approve else [text_reply("已取消")]
+    provider = ScriptedModelProvider([tool_call_reply(ask), *replies])
+    dispatcher = AsyncMock(spec=ControlDispatcher)
+
+    async def factory(request: ExecutorRequest) -> RunExecutor:
+        registry = build_registry(
+            request=request, cache=_cache(tmp_path), audit_writer=None, mcp_adapter=None,
+            task_submitter=DurableTaskSubmitter(get_session_factory(), dispatcher),
+        )
+        return _question_executor(request, provider, registry)
+
+    app.dependency_overrides[get_executor_factory] = lambda: factory
+    payload = _payload(tenant)
+    payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
+    payload["message"]["text"] = "用 preflight 执行 message=hi"
+    run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, NullPlatformSettingsClient())
+    assert await _skill_submissions(tenant, run_id) == []
+    payload["message"].update(id=f"msg-{uuid.uuid4()}", text=answer)
+    response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[-1]["run_id"] == str(run_id) and events[-1]["type"] == "run.completed"
+    assert any(answer in str(message.content) for message in provider.requests[1].messages)
+    expected = [({"message": "hi"}, "SUBMIT")] if approve else []
+    assert await _skill_submissions(tenant, run_id) == expected
+    assert dispatcher.dispatch_operation.await_count == int(approve)
 
 
 async def test_executor_request_carries_resolved_skills(
@@ -631,3 +710,712 @@ async def test_window_limited_chat_completes_and_recovers_with_registered_output
     assert recovered.final_text == body + _window_limit_reply("en-US")
     assert provider.model_calls == 3
     assert provider.tool_calls == ["window-query"]
+
+
+@pytest.mark.unit
+async def test_cancel_event_aborts_inflight_tool_without_tool_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolResult
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.01)
+    entered, aborted = asyncio.Event(), asyncio.Event()
+    cancelled = {"value": False}
+
+    async def is_cancel_requested() -> bool:
+        return cancelled["value"]
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            aborted.set()
+        return ToolResult("late")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-1", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions="be helpful"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=is_cancel_requested,
+    )
+    provider = ToolProvider()
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=provider, registry=registry), request=request
+    )
+
+    async def consume() -> list[Any]:
+        return [event async for event in executor.run()]
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(entered.wait(), 1.0)
+    cancelled["value"] = True
+    events = await asyncio.wait_for(task, 2.0)
+    assert aborted.is_set()
+    assert provider.calls == 1
+    assert not any(event.type == "tool.completed" for event in events)
+
+
+@pytest.mark.unit
+async def test_parallel_cancel_event_aborts_all_tools_without_exception_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolResult
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.01)
+    started = {"one": asyncio.Event(), "two": asyncio.Event()}
+    cleaned = {"one": asyncio.Event(), "two": asyncio.Event()}
+    cancelled = {"value": False}
+
+    async def is_cancel_requested() -> bool:
+        return cancelled["value"]
+
+    def slow_handler(name: str, delay: float):
+        async def slow(arguments: Any, *, call: Any) -> ToolResult:
+            started[name].set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(delay)
+                cleaned[name].set()
+            return ToolResult("late")
+
+        return slow
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    ModelToolCall(id="slow-1", name="one", arguments={}),
+                    ModelToolCall(id="slow-2", name="two", arguments={}),
+                ),
+            )
+
+    registry = ToolRegistry()
+    for name, delay in (("one", 0.01), ("two", 0.15)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=slow_handler(name, delay),
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions="be helpful"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=is_cancel_requested,
+    )
+    provider = ToolProvider()
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=provider, registry=registry, parallel_limit=4),
+        request=request,
+    )
+
+    async def consume() -> list[Any]:
+        return [event async for event in executor.run()]
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(
+        asyncio.gather(started["one"].wait(), started["two"].wait()), 1.0
+    )
+    cancelled["value"] = True
+    events = await asyncio.wait_for(task, 2.0)
+    assert cleaned["one"].is_set() and cleaned["two"].is_set()
+    assert provider.calls == 1
+    assert not any(event.type == "tool.completed" for event in events)
+
+
+@pytest.mark.unit
+async def test_outer_consumer_cancel_during_tool_cleanup_does_not_deadlock() -> None:
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import (
+        ToolDefinition,
+        ToolEffect,
+        ToolExecutionPipeline,
+        ToolResult,
+    )
+
+    entered = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    cleaned = asyncio.Event()
+    audits: list[Any] = []
+    closed = {"value": False}
+
+    class _Audit:
+        def prepare(self, call: Any) -> None:
+            pass
+
+        async def record(self, event: Any) -> None:
+            audits.append(event)
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(0.05)
+            cleaned.set()
+            return ToolResult("confirmed-after-cancel")
+        return ToolResult("unexpected")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-1", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions="be helpful"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=_not_cancelled,
+    )
+    provider = ToolProvider()
+    runner = AgentRunner(
+        provider=provider,
+        registry=registry,
+        tool_pipeline=ToolExecutionPipeline(registry=registry, audit=_Audit()),
+    )
+
+    async def close() -> None:
+        close_started.set()
+        await release_close.wait()
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(runner=runner, request=request, close=close)
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(entered.wait(), 1.0)
+    consumer.cancel("consumer-stop")
+    await asyncio.wait_for(cleanup_started.wait(), 1.0)
+    consumer.cancel("again")
+    await asyncio.wait_for(close_started.wait(), 1.0)
+    consumer.cancel("close-again")
+    release_close.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(consumer, 1.0)
+    assert str(caught.value) == "consumer-stop"
+    assert cleaned.is_set()
+    assert [event.status for event in audits] == ["SUCCEEDED"]
+    assert closed["value"] is True
+
+
+async def _not_cancelled() -> bool:
+    return False
+
+
+@pytest.mark.unit
+async def test_first_cancel_during_normal_close_propagates_after_cleanup() -> None:
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    closed = {"value": False}
+
+    class Provider:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            del request
+            return ModelResponse(content="done", finish_reason="stop")
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="close-owner", revision=1, instructions=""),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=_not_cancelled,
+    )
+
+    async def close() -> None:
+        close_started.set()
+        await release_close.wait()
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=Provider(), registry=ToolRegistry()),
+        request=request,
+        close=close,
+    )
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(close_started.wait(), 2.0)
+    consumer.cancel("shutdown")
+    await asyncio.sleep(0)
+    release_close.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(consumer, 2.0)
+    assert str(caught.value) == "shutdown"
+    assert closed["value"] is True
+    assert consumer.cancelled()
+
+
+@pytest.mark.unit
+async def test_first_cancel_when_close_finishes_same_tick_propagates() -> None:
+    closed = {"value": False}
+    holder: dict[str, asyncio.Task[None]] = {}
+
+    class Provider:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            del request
+            return ModelResponse(content="done", finish_reason="stop")
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="close-race", revision=1, instructions=""),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=_not_cancelled,
+    )
+
+    async def close() -> None:
+        holder["task"].cancel("shutdown-race")
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=Provider(), registry=ToolRegistry()),
+        request=request,
+        close=close,
+    )
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    holder["task"] = consumer
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(consumer, 2.0)
+    assert str(caught.value) == "shutdown-race"
+    assert closed["value"] is True
+    assert consumer.cancelled()
+
+
+@pytest.mark.unit
+async def test_cancel_probe_failure_still_cancels_cleans_and_preserves_cancel() -> None:
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import (
+        ToolDefinition,
+        ToolEffect,
+        ToolExecutionPipeline,
+        ToolResult,
+    )
+
+    entered = asyncio.Event()
+    probe_failed = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    cleaned = asyncio.Event()
+    audits: list[Any] = []
+    drained: list[str] = []
+    closed = {"value": False}
+
+    async def broken_cancel_probe() -> bool:
+        probe_failed.set()
+        raise RuntimeError("cancel-probe-db-down")
+
+    async def persist_drained(events: Any) -> None:
+        drained.extend(event.type for event in events)
+
+    class _Audit:
+        def prepare(self, call: Any) -> None:
+            pass
+
+        async def record(self, event: Any) -> None:
+            audits.append(event)
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(0.02)
+            cleaned.set()
+            return ToolResult("confirmed-after-cancel")
+        return ToolResult("unexpected")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-probe", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="probe-fail", revision=1, instructions="help"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=broken_cancel_probe,
+        persist_drained_events=persist_drained,
+    )
+    provider = ToolProvider()
+    runner = AgentRunner(
+        provider=provider,
+        registry=registry,
+        tool_pipeline=ToolExecutionPipeline(registry=registry, audit=_Audit()),
+    )
+
+    async def close() -> None:
+        close_started.set()
+        await release_close.wait()
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(runner=runner, request=request, close=close)
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(entered.wait(), probe_failed.wait()), 2.0
+        )
+        await asyncio.sleep(0)
+        consumer.cancel("consumer-stop")
+        await asyncio.wait_for(cleanup_started.wait(), 2.0)
+        await asyncio.wait_for(close_started.wait(), 2.0)
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await asyncio.wait_for(consumer, 2.0)
+        assert str(caught.value) == "consumer-stop"
+        assert cleaned.is_set()
+        assert closed["value"] is True
+        assert "tool.completed" in drained
+        assert [event.status for event in audits] == ["SUCCEEDED"]
+        assert provider.calls == 1
+    finally:
+        release_close.set()
+        if not consumer.done():
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+
+
+def _probe_executor(probe: Any, *, name: str) -> AgentRunnerExecutor:
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key=name, revision=1, instructions="help"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=probe,
+    )
+    return AgentRunnerExecutor(
+        runner=AgentRunner(provider=StaticProvider(content="ok"), registry=ToolRegistry()),
+        request=request,
+    )
+
+
+@pytest.mark.unit
+async def test_cancel_probe_transient_failure_recovers_and_cancels_inflight_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolResult
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.02)
+    entered, failed, aborted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    state = {"cancelled": False, "calls": 0}
+
+    async def is_cancel_requested() -> bool:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            failed.set()
+            raise RuntimeError("transient-cancel-probe-db-error")
+        return bool(state["cancelled"])
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        del arguments, call
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            aborted.set()
+        return ToolResult("late")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-recover", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="probe-recover", revision=1, instructions="help"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=is_cancel_requested,
+    )
+    provider = ToolProvider()
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=provider, registry=registry), request=request
+    )
+
+    async def consume() -> list[Any]:
+        return [event async for event in executor.run()]
+
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(entered.wait(), 2.0)
+        await asyncio.wait_for(failed.wait(), 2.0)
+        for _ in range(50):
+            if "cancel_probe_failed" in caplog.text:
+                break
+            await asyncio.sleep(0.01)
+        assert "cancel_probe_failed" in caplog.text
+        assert not aborted.is_set()
+        state["cancelled"] = True
+        events = await asyncio.wait_for(task, 2.0)
+    assert aborted.is_set()
+    assert state["calls"] >= 2
+    assert provider.calls == 1
+    assert not any(event.type == "tool.completed" for event in events)
+
+
+@pytest.mark.unit
+async def test_poll_cancel_continuous_failures_backoff_and_recover(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+
+    real_sleep = asyncio.sleep
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_BACKOFF_MAX_FACTOR", 4)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", fake_sleep)
+    calls = 0
+
+    async def is_cancel_requested() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls <= 6:
+            raise RuntimeError("db-down")
+        return True
+
+    executor = _probe_executor(is_cancel_requested, name="probe-backoff")
+    cancelled = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        task = asyncio.create_task(executor._poll_cancel(cancelled))
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        assert task in done
+        await task
+    assert cancelled.is_set()
+    assert calls == 7
+    assert delays == pytest.approx([0.01, 0.02, 0.04, 0.04, 0.04, 0.04])
+    warnings = [r for r in caplog.records if "cancel_probe_failed" in r.getMessage()]
+    assert len(warnings) == 6
+
+
+@pytest.mark.unit
+async def test_poll_cancel_propagates_cancelled_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def is_cancel_requested() -> bool:
+        raise asyncio.CancelledError("probe-cancelled")
+
+    executor = _probe_executor(is_cancel_requested, name="probe-cancelled")
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await executor._poll_cancel(asyncio.Event())
+    assert str(caught.value) == "probe-cancelled"
+    assert "cancel_probe_failed" not in caplog.text
+
+
+@pytest.mark.unit
+async def test_poll_cancel_cancellation_during_backoff_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+
+    real_sleep = asyncio.sleep
+    sleeping = asyncio.Event()
+
+    async def observed_sleep(delay: float) -> None:
+        sleeping.set()
+        await real_sleep(delay)
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 5.0)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", observed_sleep)
+
+    async def is_cancel_requested() -> bool:
+        raise RuntimeError("db-down")
+
+    executor = _probe_executor(is_cancel_requested, name="probe-backoff-cancel")
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        poller = asyncio.create_task(executor._poll_cancel(asyncio.Event()))
+        await asyncio.wait_for(sleeping.wait(), 1.0)
+        poller.cancel("cleanup-cancel")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await poller
+    assert str(caught.value) == "cleanup-cancel"
+    assert len([r for r in caplog.records if "cancel_probe_failed" in r.getMessage()]) == 1
+
+
+@pytest.mark.unit
+async def test_cancel_poll_with_real_cancel_probe_backs_off_until_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    import muad_agent_runtime.application.executor as executor_module
+    import muad_agent_runtime.application.run_service as run_service_module
+
+    clock = {"now": 0.0}
+
+    async def fake_sleep(delay: float) -> None:
+        clock["now"] += delay
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 1.0)
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_BACKOFF_MAX_FACTOR", 32)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        run_service_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"]),
+    )
+    expected_query_times = [0.0, 1.0, 3.0, 7.0, 15.0, 31.0, 63.0, 95.0]
+
+    def make_callbacks(
+        hint_hit: bool, query_times: list[float]
+    ) -> tuple[Any, Any]:
+        async def hint_set() -> bool:
+            return hint_hit
+
+        async def check_db() -> bool:
+            query_times.append(clock["now"])
+            if len(query_times) <= 7:
+                raise RuntimeError("db-down")
+            return True
+
+        return hint_set, check_db
+
+    for redis_hint_hit in (True, False):
+        clock["now"] = 0.0
+        query_times: list[float] = []
+        hint_set, check_db = make_callbacks(redis_hint_hit, query_times)
+        probe = run_service_module._CancelProbe(
+            hint_set=hint_set, check_db=check_db, fallback_sec=5.0
+        )
+        executor = _probe_executor(probe.check, name=f"real-probe-{redis_hint_hit}")
+        cancelled = asyncio.Event()
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="muad_agent_runtime.application.executor"
+        ):
+            await executor._poll_cancel(cancelled)
+        assert cancelled.is_set()
+        assert query_times == expected_query_times
+        assert (
+            len([r for r in caplog.records if "cancel_probe_failed" in r.getMessage()])
+            == 7
+        )

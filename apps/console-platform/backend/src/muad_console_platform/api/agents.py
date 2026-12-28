@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.agent_mcp_service import AgentMcpService
 from ..application.agent_service import AgentService
-from ..application.audit_service import AuditActor
+from ..application.audit_service import AuditActor, sanitize_payload
 from ..application.auth_cache_invalidator import InvalidationPlan, auth_cache_directory
 from ..application.channel_admin_service import ChannelAdminService
 from ..application.chat_session_directory import ChatSessionDirectory
@@ -39,7 +39,9 @@ router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 
 
 def _detail(agent: AgentDefinition) -> dict[str, Any]:
-    return AgentDetail.model_validate(agent).model_dump(mode="json")
+    payload = AgentDetail.model_validate(agent).model_dump(mode="json")
+    payload["runtime_config"] = sanitize_payload(agent.runtime_config)
+    return payload
 
 
 def _item(agent: AgentDefinition) -> dict[str, Any]:

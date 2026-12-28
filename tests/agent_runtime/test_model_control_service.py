@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -308,19 +309,22 @@ async def test_settle_wrong_identity_does_not_mutate_pg() -> None:
     assert after.update_time == before.update_time
 
 
-async def test_reserve_evidence_failure_releases_unsent_capacity(monkeypatch) -> None:
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_reserve_evidence_failure_releases_unsent_capacity(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
     seed = await _seed(key_max=1)
     await ready_control(TENANT)
     service = _service()
 
     async def fail_insert(self, session, record: EvidenceRecord):
-        raise RuntimeError("boom")
+        raise error("boom")
 
     monkeypatch.setattr(
         "muad_agent_runtime.infrastructure.model_call_evidence.ModelCallEvidenceStore.insert",
         fail_insert,
     )
-    with pytest.raises(RuntimeError):
+    with pytest.raises(error):
         await service.reserve(tenant_id=TENANT, lease_owner="rt-1",
                               request=await _request(seed))
     from muad_common import SharedSettings

@@ -82,29 +82,50 @@ response = requests.get(base_url + "/api/v1/items", headers={"Cookie": cookie}, 
 - 取登录态失败时，失败文案必须来自 `platform_sessions` 里的实际失败平台，不要写死 `mssp` / `mssw`。
 - 401/403 不会自动刷新登录态；重新执行 `get-state` 后再发起请求。
 
-失败出口建议直接把异常 message 交给平台（不要吞成“处理失败”）：
+失败出口统一为 **stderr 最后一条 JSON 错误信封** 并非零退出（真正失败不要吞成成功，也不要只用 `{"ok":false}`）：
 
 ```python
+import json
+import sys
+
+
+def _emit_error(code: str, message: str, retryable: bool = False) -> None:
+    print(
+        json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": code,
+                    "message": (message or "处理失败，请稍后重试")[:500],
+                    "retryable": retryable,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+
+
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
+    except AuthError as error:
+        _emit_error("PLATFORM_AUTH_REJECTED", str(error), retryable=False)
+        sys.exit(1)
+    except BusinessError as error:
+        _emit_error("PLATFORM_BUSINESS_ERROR", str(error), retryable=False)
+        sys.exit(1)
+    except ValueError as error:
+        _emit_error("INVALID_ARGUMENTS", str(error), retryable=True)
+        sys.exit(1)
     except Exception as error:  # fail loud: stderr + 非零退出
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": {
-                        "code": "SKILL_EXECUTION_FAILED",
-                        "message": str(error) or "处理失败，请稍后重试",
-                        "retryable": False,
-                    },
-                },
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
+        _emit_error("SKILL_EXECUTION_FAILED", str(error), retryable=False)
         sys.exit(1)
 ```
+
+- 参数/鉴权/业务异常使用可区分且非空的 `code`，`message` 必须脱敏（不回显 Cookie、令牌、密码或内部地址），`retryable` 必须是布尔值；只有可修正参数错误才设 `retryable=true`，未知副作用不自动重试。
+- `argparse` 解析失败也是失败出口：用自定义 `ArgumentParser.error` 抛错并走同一信封，不要只在 stderr 打 usage 后直接退出。
+- 成功 stdout 只保留一个机器可读 JSON；大结果只输出有界摘要（完整内容写到 `SKILL_OUTPUT_DIR` 附件），必要交付物写入失败时按失败信封退出，不得声称已交付。
 
 ## 本地开发
 

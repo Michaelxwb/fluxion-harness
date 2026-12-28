@@ -53,7 +53,12 @@ from ..application.agentic.run import (
     execute_agentic,
     load_resume_state,
 )
-from ..application.agentic.snapshot import FrozenAgenticExecution, load_frozen_execution
+from ..application.agentic.scheduled_turn import ScheduledTurn, load_scheduled_turn
+from ..application.agentic.snapshot import (
+    FrozenAgenticExecution,
+    FrozenExecutionError,
+    load_frozen_execution,
+)
 from ..application.agentic.suspension import AgenticSuspension, pending_payload
 from ..application.human_interactions import human_answer_content, load_human_answer
 from ..infrastructure.console_credentials import CredentialResolutionError
@@ -83,7 +88,7 @@ ASYNC_WAIT_SEC = 60
 HUMAN_INPUT_KIND = "HUMAN_INPUT"
 
 SkillRunnerFactory = Callable[
-    [TaskExecution, AgenticSuspension, HostEgressExecution | None], AgenticSkillTools
+    [FrozenAgenticExecution, AgenticSuspension, HostEgressExecution | None], AgenticSkillTools
 ]
 
 
@@ -110,16 +115,17 @@ class AgenticTaskExecutor:
         return self._deps.operations
 
     async def execute(self, task: TaskExecution) -> dict[str, Any]:
-        frozen = load_frozen_execution(task)
-        identity = _identity(task)
         try:
+            frozen = load_frozen_execution(task)
+            identity = _identity(task)
+            # 恢复可能补建异步子任务，先核对冻结槽所属计划和修订。
+            scheduled = await load_scheduled_turn(self._deps.sessions, frozen, self._deps.session_context)
             # 已持久化事件是恢复事实；checkpoint 只提供可选的进度水位。
             resume = await load_resume_state(
                 self._deps.sessions,
-                task,
+                frozen,
                 operations=self._deps.operations,
-                session_context=self._deps.session_context,
-                ensure_child=partial(self._ensure_child, task),
+                ensure_child=partial(self._ensure_child, frozen),
             )
             # Human 续接的答案不是持久事件：恢复后按 resolved_at 注入成本轮的一条 USER 消息。
             if resume is not None and task.last_resume_reason == HUMAN_RESUME_REASON:
@@ -128,7 +134,9 @@ class AgenticTaskExecutor:
                 # 崩后重建：还有调用没终态，历史里那些 tool 消息只是提交回执。补写等待，
                 # 不跑模型（否则会得到"声明了 tool_call 却没有结果"的非法回合）。
                 return _pending_envelope(resume)
-            outcome = await self._run_agentic(task, frozen, identity, resume)
+            outcome = await self._run_agentic(frozen, scheduled, identity, resume)
+        except FrozenExecutionError as exc:
+            raise TaskExecutionError(exc.code, str(exc), retryable=False) from None
         except RunnerCancelled as exc:
             return _cancelled(exc)
         except (RunnerDeadlineExceeded, SourceDeadlineReached) as exc:
@@ -152,23 +160,23 @@ class AgenticTaskExecutor:
         return _envelope(outcome, task)
 
     async def _ensure_child(
-        self, task: TaskExecution, call_id: str, operation_id: UUID,
+        self, frozen: FrozenAgenticExecution, call_id: str, operation_id: UUID,
         tool_name: str, arguments: Mapping[str, Any],
     ) -> UUID | None:
-        runner = self._skill_runner(task, AgenticSuspension(execution_id=task.id), None)
+        runner = self._skill_runner(frozen, AgenticSuspension(execution_id=frozen.execution_id), None)
         return await runner.ensure_child(
             call_id=call_id, operation_id=operation_id, tool_name=tool_name, arguments=arguments,
         )
 
     async def _run_agentic(
-        self, task: TaskExecution, frozen: FrozenAgenticExecution,
+        self, frozen: FrozenAgenticExecution, scheduled: ScheduledTurn | None,
         identity: ExecutionIdentity, resume: ResumeState | None,
     ) -> AgenticOutcome:
         async with AsyncExitStack() as stack:
             deps = self._deps
             egress = await stack.enter_async_context(
                 task_egress(
-                    task,
+                    frozen.task,
                     deps.settings,
                     deps.sessions,
                     (*[skill.key for skill in frozen.snapshot.skills], "workspace_shell"),
@@ -185,8 +193,9 @@ class AgenticTaskExecutor:
 
             async def execute() -> AgenticOutcome:
                 return await execute_agentic(
-                    deps, task, frozen, identity=identity, resume=resume, workspace_egress=egress,
-                    skill_runner_factory=lambda suspension: self._skill_runner(task, suspension, egress),
+                    deps, frozen, scheduled=scheduled, identity=identity, resume=resume,
+                    workspace_egress=egress,
+                    skill_runner_factory=lambda suspension: self._skill_runner(frozen, suspension, egress),
                 )
 
             return await execute() if egress is None else await egress.run(execute)

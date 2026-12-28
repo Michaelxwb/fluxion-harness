@@ -1,0 +1,15 @@
+# TASK-019 FEAT-21 profile: mixed streaming chat + long-running Sync IO Skill.
+name: long-io-skill-mixed
+ladder: [1, 2]
+skill:
+  sleep_sec: 2.5
+  download_bytes: 1048576
+  upload_bytes: 1048576
+  workspace_file_bytes: 4194304
+  output_bytes: 1048576
+chat:
+  runs_per_step: 2
+  latency_ms: 80
+  chunk_interval_ms: 5
+  deltas: 6
+run_timeout_sec: 120

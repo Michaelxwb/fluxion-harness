@@ -768,6 +768,14 @@ async def test_b295_lifespan_exit_stops_the_skill_process_group(
 # --------------------------------------------------------------------------------------
 
 
+RETRYABLE_SKILL = """\
+import json, sys
+error = {'code': 'UPSTREAM_FAILED', 'message': 'upstream failed', 'retryable': True}
+sys.stderr.write(json.dumps({'ok': False, 'error': error}))
+sys.exit(1)
+"""
+
+
 async def test_b295_old_task_policy_is_not_backfilled_with_new_defaults(
     isolated_worker: IsolatedWorker,
     real_skill_cache: SkillArtifactCache,
@@ -783,18 +791,9 @@ async def test_b295_old_task_policy_is_not_backfilled_with_new_defaults(
     monkeypatch.setenv("TASK_CANCEL_CHECK_SEC", "1")
 
     factory = isolated_worker.factory
-    storage_key, checksum = _publish_skill(
-        tmp_path,
-        body=(
-            "import json, sys\n"
-            "sys.stderr.write(json.dumps({'ok': False, 'code': 'UPSTREAM_FAILED', "
-            "'message': 'upstream failed', 'retryable': True}))\n"
-            "sys.exit(1)\n"
-        ),
-    )
+    storage_key, checksum = _publish_skill(tmp_path, body=RETRYABLE_SKILL)
     # 旧形状：冻结时还没有 budget.retry_safety 这一叶
-    old_artifact = uuid.uuid4()
-    frozen_artifact = uuid.uuid4()
+    old_artifact, frozen_artifact = uuid.uuid4(), uuid.uuid4()
     old_snapshot = _snapshot(old_artifact, storage_key, checksum, retry_safety=None)
     frozen_snapshot = _snapshot(frozen_artifact, storage_key, checksum, retry_safety="IDEMPOTENT")
     old_task = await _seed_task(

@@ -767,19 +767,16 @@ class BackgroundTaskToolSet:
             ),
             (
                 DRAFT_SCHEDULE_TOOL,
-                "Runtime supplies the preview. Explain only the business requirements. "
-                "Do not ask for a channel by default. Use NONE to stop push or PUSH to restore it. "
-                "Prepare a NEW scheduled task for the user to confirm. It only creates a draft: "
-                "nothing runs and nothing is saved until the user confirms the card in the chat. "
-                "Decide from the business request, without asking the user to pick internals: "
-                "pure notification -> REMINDER; fixed skill and fixed parameters -> SKILL_PLAN; "
-                "runtime judgment, multiple tools or context -> AGENT_TURN. If the intent is "
-                "ambiguous, ask ONE business question (for example whether the customer/scope "
-                "is fixed) instead of guessing or offering an internal option menu. "
-                "Use delivery.intent=NONE when asked not to push. Otherwise "
-                "normally omit delivery. Call it once per independent customer/target. Omit "
-                "timezone to use the platform default; ask only when the user's intent depends "
-                "on a different IANA timezone.",
+                "Draft a NEW schedule. For creation, changes and run promotion, Runtime supplies "
+                "the preview. Explain only business requirements. Nothing runs or changes until "
+                "the user confirms the latest preview in a later turn. Never confirm it yourself. "
+                "Choose from the request without exposing internal options. "
+                "pure notification -> REMINDER, fixed skill and fixed parameters -> SKILL_PLAN, "
+                "runtime judgment, multiple tools or context -> AGENT_TURN. "
+                "For unclear intent or missing required values, ask ONE business question. "
+                "Never guess or switch to AGENT_TURN to bypass missing values. "
+                "Draft once per independent customer or target. Omit timezone for the platform "
+                "default. Ask only if the request depends on a different IANA timezone.",
                 draft_schema,
                 ToolEffect.WRITE,
                 self._draft_schedule,
@@ -788,12 +785,9 @@ class BackgroundTaskToolSet:
             ),
             (
                 DRAFT_SCHEDULE_UPDATE_TOOL,
-                "Runtime supplies the preview. Explain only the business requirements. "
-                "Do not ask for a channel by default. Use NONE to stop push or PUSH to restore it. "
-                "Prepare a CHANGE to one of the user's schedules (same fields as "
-                f"{DRAFT_SCHEDULE_TOOL}, plus schedule_id or query to locate it). Repeat the "
-                "COMPLETE new configuration except delivery: omit delivery unless changing it. The preview "
-                "shows the before/after diff. It only creates a draft — the user must confirm it.",
+                f"Draft a CHANGE using {DRAFT_SCHEDULE_TOOL} fields plus schedule_id or query. "
+                "Provide the complete new configuration including timezone. Omit delivery to "
+                "keep the existing intent and target. The preview shows the diff.",
                 update_schema,
                 ToolEffect.WRITE,
                 self._draft_schedule_update,
@@ -802,16 +796,11 @@ class BackgroundTaskToolSet:
             ),
             (
                 PROMOTE_RUN_TOOL,
-                "Runtime supplies the preview. Explain only the business requirements. "
-                "Do not ask for a channel by default. Use NONE to stop push or PUSH to restore it. "
-                "Turn one of the user's completed Runs into a NEW scheduled task draft. It reuses "
-                "the exact skill, stdin input and argv recorded from a successful "
-                "execute(target=skill) call in that run, binds date values to scheduler "
-                "variables such as {{previous_day}}, and only creates a draft: nothing runs and "
-                "nothing is saved until the user confirms the card. Use this instead of asking "
-                "the user to restate parameters. Provide the schedule time and the user's "
-                "instruction; omit timezone to use the platform default. Never invent skill "
-                "parameters from prose.",
+                "Draft a NEW schedule from a completed Run. Reuse the exact skill, stdin input "
+                "and argv from its successful execute(target=skill) call, binding dates to "
+                "variables such as {{previous_day}}. Never infer parameters from prose or ask "
+                "the user to repeat them. Supply the time and original instruction. Omit timezone "
+                "for the platform default.",
                 _schema(_PROMOTE_ARGS, ("run_id", "instruction", "recurrence")),
                 ToolEffect.WRITE,
                 self._promote_run,

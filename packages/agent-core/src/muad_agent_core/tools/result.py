@@ -13,6 +13,14 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from muad_contracts.tool_events import (
+    ToolCompletedEvent,
+    ToolEventFollowUp,
+)
+from muad_contracts.tool_events import (
+    ToolEventArtifact as ContractToolEventArtifact,
+)
+
 from .identity import ToolCall
 from .outcome import (
     AgentDisposition,
@@ -20,11 +28,37 @@ from .outcome import (
     RetryDisposition,
     not_applicable_outcome,
     platform_sessions_summary,
+    tool_event_outcome,
     tool_exception_outcome,
 )
 
 if TYPE_CHECKING:
     from ..model.provider import ModelMessage
+
+
+#: 外置工具结果的续读提示；写入侧与重建侧共用同一 payload 实现。
+REFERENCE_READ_HINT = (
+    "需要原文/完整内容时调用 read_attachment(artifact_id, offset, limit)；"
+    "每页最多 20000 字符，可用 cursor/offset 分段续读"
+)
+
+
+def reference_payload(
+    *, artifact_id: str, size: int, checksum: str, preview: str
+) -> str:
+    """外置结果的模型可见形态：引用四键保持并附确定性续读提示。"""
+    return json.dumps(
+        {
+            "artifact": {
+                "artifact_id": artifact_id,
+                "size": size,
+                "checksum": checksum,
+                "preview": preview,
+            },
+            "read_hint": REFERENCE_READ_HINT,
+        },
+        ensure_ascii=False,
+    )
 
 
 class ArtifactRole(StrEnum):
@@ -88,6 +122,8 @@ class ToolResult:
     call_id: str = ""
     #: 工具可声明“正文本身必须内联”（read_attachment/load_skill），整轮外置不得再包装。
     externalizable: bool = True
+    #: 工具已转入持久等待：本轮不产出工具消息或完成事实，由等待结果按同一 call_id 落库。
+    deferred: bool = False
 
     def with_identity(self, call: ToolCall) -> ToolResult:
         return ToolResult(
@@ -101,6 +137,7 @@ class ToolResult:
             artifacts=self.artifacts,
             call_id=call.call_id,
             externalizable=self.externalizable,
+            deferred=self.deferred,
         )
 
 
@@ -256,6 +293,40 @@ def _follow_up_from_message(message: object) -> ToolFollowUp | None:
             text="\n".join(texts) or None,
         )
     return ToolFollowUp(kind="text", text="\n".join(texts) or None)
+
+
+def completed_event(completed: ToolCompleted) -> ToolCompletedEvent:
+    """Project a typed tool completion into the canonical/wire event shape."""
+    return ToolCompletedEvent(
+        tool_call_id=completed.tool_call_id,
+        tool_name=completed.tool_name,
+        status=completed.status,
+        handler_entered=completed.handler_entered,
+        attempt=completed.attempt,
+        read_scope=completed.read_scope,
+        outcome=tool_event_outcome(completed.outcome),
+        content=completed.content,
+        artifacts=[
+            ContractToolEventArtifact(
+                artifact_id=item.artifact_id,
+                role=str(item.role),
+                media_type=item.media_type,
+                filename=item.filename,
+                checksum=item.checksum,
+                size=item.size,
+            )
+            for item in completed.artifacts
+        ],
+        follow_ups=[
+            ToolEventFollowUp(
+                kind=item.kind,
+                artifact_id=item.artifact_id,
+                media_type=item.media_type,
+                text=item.text,
+            )
+            for item in completed.follow_ups
+        ],
+    )
 
 
 def failure_result(call: ToolCall, error: ToolError, *, status: str = "FAILED") -> ToolExecutionResult:

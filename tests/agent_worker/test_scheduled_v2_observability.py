@@ -47,6 +47,7 @@ CLOSED_LABELS = frozenset(
     {
         "type",
         "status",
+        "stage",
         "reason",
         "loop",
         "layer",

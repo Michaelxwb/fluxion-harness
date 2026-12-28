@@ -133,7 +133,8 @@ def test_t032_main_registers_each_independent_loop_through_the_supervisor() -> N
     lifespan = _function(tree, "lifespan")
     start_calls = _calls(lifespan, "start")
     assert start_calls, "lifespan 没有启动监督器"
-    assert _calls(lifespan, "aclose"), "lifespan 没有等待监督器关闭"
+    assert "await attempt('supervisor', supervisor.aclose)" in ast.unparse(lifespan)
+    assert "await operation()" in ast.unparse(_function(tree, "attempt"))
     direct = _calls(lifespan, "create_task")
     assert direct, "lifespan 应保留 metrics 计数循环"
     for call in direct:

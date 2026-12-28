@@ -185,6 +185,24 @@ def declared_entrypoint(root: Path) -> Path | None:
     if "entrypoint" not in data:
         return None
     entrypoint = data["entrypoint"]
+    resolved = resolve_entrypoint(root, entrypoint)
+    if not resolved.is_file():
+        # **声明了入口但文件不在 ⇒ 降级，而不是把整个包判死**（2026-10-03）。
+        # 旧行为是直接抛 `SKILL_PACKAGE_INVALID`，于是一个同时带着**可用的** `scripts/main.py`
+        # 和一份过时/写错的清单入口的包，会**从"能跑"整个变成不可用**——而清单过去是被忽略的。
+        # 降级的安全性：候选脚本都在**同一个包内**、同一作者、同一信任域，回退不等于越权。
+        # 但要**留痕**：静默忽略一个声明会掩盖作者的笔误，所以按 WARNING 记下两个路径。
+        logger.warning(
+            "skill_entrypoint_missing declared=%s root=%s action=fallback_to_search_order",
+            entrypoint,
+            root,
+        )
+        return None
+    return resolved
+
+
+def resolve_entrypoint(root: Path, entrypoint: object) -> Path:
+    """Validate a package-relative script path before applying the caller's missing-file policy."""
     if not isinstance(entrypoint, str) or not entrypoint.strip():
         raise SkillPackageError("entrypoint must be a non-empty relative path")
     if "\x00" in entrypoint:
@@ -201,18 +219,6 @@ def declared_entrypoint(root: Path) -> Path | None:
         raise SkillPackageError("entrypoint escapes the skill package")
     if not is_script_path(path):
         raise SkillPackageError("unsupported entrypoint extension")
-    if not resolved.is_file():
-        # **声明了入口但文件不在 ⇒ 降级，而不是把整个包判死**（2026-10-03）。
-        # 旧行为是直接抛 `SKILL_PACKAGE_INVALID`，于是一个同时带着**可用的** `scripts/main.py`
-        # 和一份过时/写错的清单入口的包，会**从"能跑"整个变成不可用**——而清单过去是被忽略的。
-        # 降级的安全性：候选脚本都在**同一个包内**、同一作者、同一信任域，回退不等于越权。
-        # 但要**留痕**：静默忽略一个声明会掩盖作者的笔误，所以按 WARNING 记下两个路径。
-        logger.warning(
-            "skill_entrypoint_missing declared=%s root=%s action=fallback_to_search_order",
-            entrypoint,
-            root,
-        )
-        return None
     return resolved
 
 

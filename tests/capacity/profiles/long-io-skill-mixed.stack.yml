@@ -1,0 +1,34 @@
+# Local isolated-stack topology for the TASK-019 long-IO Skill mixed profile.
+workload:
+  users: 8
+  active_runs_per_user: 1
+  ramp_sec: 0
+  steady_sec: 10
+  turns_per_user: 1
+  input_distribution:
+    think_time_ms: {p50: 0, p95: 0, max: 0}
+    text_bytes: {p50: 64, p95: 256, max: 1024}
+  attachment_distribution:
+    ratio: 0
+model:
+  mode: CONTROLLED_PROBE
+  probe_latency_ms: {p50: 50, p95: 50, max: 50}
+  output_distribution: {p50: 16, p95: 32, max: 64}
+slo:
+  admission_p95_ms: 1000
+  admission_p99_ms: 2000
+  framework_first_delta_p95_ms: 5000
+  recovery_max_sec: 60
+  max_system_error_ratio: 0.05
+resources:
+  hardware:
+    console-platform: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 2048, memory_limit_mb: 4096}
+    agent-runtime: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 2048, memory_limit_mb: 4096}
+    agent-worker: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 2048}
+    im-gateway: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 2048}
+  process_counts: {console-platform: 1, agent-runtime: 1, agent-worker: 1, im-gateway: 1}
+  replica_counts: {console-platform: 1, agent-runtime: 1, agent-worker: 1, im-gateway: 1}
+  max_replica_counts: {console-platform: 1, agent-runtime: 1, agent-worker: 1, im-gateway: 1}
+  pg_connection_budget: 64
+  fd_budget: 4096
+  storage_budget: {event_bytes_per_day: 5368709120, retention_days: 30, artifact_bytes: 107374182400}

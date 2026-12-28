@@ -19,6 +19,7 @@ from muad_agent_core.skill import (
 )
 from muad_agent_core.tools import ToolCall, ToolResult
 from muad_agent_runtime.application.attachments.output_service import (
+    OutputScope,
     SkillOutputArtifactRegistrar,
 )
 from muad_agent_runtime.application.attachments.tools import (
@@ -441,15 +442,28 @@ async def test_runner_confirmed_delivery_clears_pending_and_keeps_failure_eviden
     assert failure_state.blocked_attempts
 
 
+class _RecordingWriter:
+    def __init__(self, scope: OutputScope) -> None:
+        self.scope = scope
+        self.ids: dict[tuple[str, str], uuid.UUID] = {}
+        self.calls: list[tuple[str, str]] = []
+
+    async def find_trusted_skill_output(self, *, workspace_relative_path: str, checksum: str) -> None:
+        return None
+
+    async def save_registered_file(
+        self, output: OutputFile, *, relative_path: str, **options: object,
+    ) -> uuid.UUID:
+        key = (relative_path, output.checksum)
+        self.calls.append(key)
+        return self.ids.setdefault(key, uuid.uuid4())
+
+
 @pytest.mark.asyncio
 async def test_registration_trust_is_shared_across_registrars_and_blocks_media_bypass(
     tmp_path: Path,
 ) -> None:
     from muad_agent_runtime.application.attachments.final_media import FinalMediaRegistrar
-    from muad_agent_runtime.application.attachments.output_service import (
-        OutputScope,
-        SkillOutputArtifactRegistrar,
-    )
 
     run_id = uuid.uuid4()
     conversation_id = uuid.uuid4()
@@ -466,27 +480,17 @@ async def test_registration_trust_is_shared_across_registrars_and_blocks_media_b
     target.write_text("partial", encoding="utf-8")
     relative = target.relative_to(workspace).as_posix()
 
-    class _FakeWriter:
-        def __init__(self) -> None:
-            self.scope = scope
-            self.saves: list[str] = []
-
-        async def save_registered(self, data, *, relative_path, media_type, kind, metadata=None):
-            del data, media_type, kind, metadata
-            self.saves.append(relative_path)
-            return uuid.uuid4()
-
-    first_writer = _FakeWriter()
+    first_writer = _RecordingWriter(scope)
     first = SkillOutputArtifactRegistrar(first_writer)  # type: ignore[arg-type]
     first.record_rejected(relative, "SKILL_STDOUT_LIMIT")
 
-    second_writer = _FakeWriter()
+    second_writer = _RecordingWriter(scope)
     second = SkillOutputArtifactRegistrar(second_writer)  # type: ignore[arg-type]
     media = FinalMediaRegistrar(workspace_dir=workspace, registrar=second)
     rendered = await media.apply(f"结论\n\nMEDIA: {relative}")
 
     assert "未能附加文件" in rendered
-    assert second_writer.saves == []
+    assert second_writer.calls == []
 
 
 @pytest.mark.asyncio
@@ -494,10 +498,6 @@ async def test_rejected_execution_directory_blocks_unenumerated_file_and_changed
     tmp_path: Path,
 ) -> None:
     from muad_agent_runtime.application.attachments.final_media import FinalMediaRegistrar
-    from muad_agent_runtime.application.attachments.output_service import (
-        OutputScope,
-        SkillOutputArtifactRegistrar,
-    )
 
     run_id = uuid.uuid4()
     scope = OutputScope(tenant_id="tenant-trust-2", run_id=run_id, conversation_id=uuid.uuid4())
@@ -509,28 +509,18 @@ async def test_rejected_execution_directory_blocks_unenumerated_file_and_changed
     unlisted.write_text("should not register", encoding="utf-8")
     relative = unlisted.relative_to(workspace).as_posix()
 
-    class _FakeWriter:
-        def __init__(self) -> None:
-            self.scope = scope
-            self.saves: list[str] = []
-
-        async def save_registered(self, data, *, relative_path, media_type, kind, metadata=None):
-            del data, media_type, kind, metadata
-            self.saves.append(relative_path)
-            return uuid.uuid4()
-
-    writer = _FakeWriter()
+    writer = _RecordingWriter(scope)
     registrar = SkillOutputArtifactRegistrar(writer)  # type: ignore[arg-type]
     registrar.mark_skill_execution(
         f"outputs/{execution_id}", registerable=False, reason="SANDBOX_OUTPUT_LIMIT"
     )
     media = FinalMediaRegistrar(
         workspace_dir=workspace,
-        registrar=SkillOutputArtifactRegistrar(_FakeWriter()),  # type: ignore[arg-type]
+        registrar=SkillOutputArtifactRegistrar(_RecordingWriter(scope)),  # type: ignore[arg-type]
     )
     rendered = await media.apply(f"MEDIA: {relative}")
     assert "未能附加文件" in rendered
-    assert writer.saves == []
+    assert writer.calls == []
 
     allowed_execution = "skill-" + uuid.uuid4().hex
     allowed_dir = workspace / "outputs" / allowed_execution
@@ -539,7 +529,7 @@ async def test_rejected_execution_directory_blocks_unenumerated_file_and_changed
     allowed_file.write_text("v1", encoding="utf-8")
     allowed_rel = allowed_file.relative_to(workspace).as_posix()
     allowed_checksum = checksum_file(allowed_file)
-    allowed_writer = _FakeWriter()
+    allowed_writer = _RecordingWriter(scope)
     allowed_registrar = SkillOutputArtifactRegistrar(allowed_writer)  # type: ignore[arg-type]
     allowed_registrar.mark_skill_execution(
         f"outputs/{allowed_execution}", registerable=True, reason="OK"
@@ -552,7 +542,7 @@ async def test_rejected_execution_directory_blocks_unenumerated_file_and_changed
     allowed_file.write_text("v2", encoding="utf-8")
     changed = FinalMediaRegistrar(
         workspace_dir=workspace,
-        registrar=SkillOutputArtifactRegistrar(_FakeWriter()),  # type: ignore[arg-type]
+        registrar=SkillOutputArtifactRegistrar(_RecordingWriter(scope)),  # type: ignore[arg-type]
     )
     rendered_changed = await changed.apply(f"MEDIA: {allowed_rel}")
     assert "未能附加文件" in rendered_changed
@@ -562,10 +552,6 @@ async def test_rejected_execution_directory_blocks_unenumerated_file_and_changed
 async def test_same_file_registered_via_skill_and_workspace_path_reuses_identity(
     tmp_path: Path,
 ) -> None:
-    from muad_agent_runtime.application.attachments.output_service import (
-        OutputScope,
-        SkillOutputArtifactRegistrar,
-    )
 
     workspace = tmp_path / "workspace"
     execution = "skill-" + uuid.uuid4().hex
@@ -577,19 +563,7 @@ async def test_same_file_registered_via_skill_and_workspace_path_reuses_identity
     checksum = checksum_file(target)
     scope = OutputScope(tenant_id="tenant-identity", run_id=uuid.uuid4(), conversation_id=uuid.uuid4())
 
-    class _DedupWriter:
-        def __init__(self) -> None:
-            self.scope = scope
-            self.ids: dict[tuple[str, str], uuid.UUID] = {}
-            self.calls: list[tuple[str, str]] = []
-
-        async def save_registered(self, data, *, relative_path, media_type, kind, metadata=None):
-            del data, media_type, kind, metadata
-            key = (relative_path, checksum)
-            self.calls.append(key)
-            return self.ids.setdefault(key, uuid.uuid4())
-
-    writer = _DedupWriter()
+    writer = _RecordingWriter(scope)
     registrar = SkillOutputArtifactRegistrar(writer)  # type: ignore[arg-type]
     registrar.mark_skill_execution(
         f"outputs/{execution}", registerable=True, reason="OK"

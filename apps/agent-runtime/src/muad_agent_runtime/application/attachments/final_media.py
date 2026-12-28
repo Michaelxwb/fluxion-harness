@@ -7,12 +7,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from muad_agent_tools.shared.attachments import AttachmentToolError
+
 from .output_service import OutputArtifactError, SkillOutputArtifactRegistrar
-from .tools import AttachmentToolError, resolve_workspace_file
+from .tools import resolve_workspace_file
 
 #: 一条消息最多兼容解析多少个附件；超出的引用同样生成可见失败说明。
 MAX_MEDIA_ITEMS = 10
@@ -94,7 +97,9 @@ class FinalMediaRegistrar:
         registered = 0
         for path in parsed.paths:
             try:
-                output = resolve_workspace_file(self._workspace_dir, path)
+                output = await asyncio.to_thread(
+                    resolve_workspace_file, self._workspace_dir, path
+                )
                 await self._registrar.register(output)
             except AttachmentToolError as exc:
                 notes.append(f"未能附加文件「{path}」：{exc.message}")

@@ -109,3 +109,145 @@ async def test_e01_checksum_mismatch_rejected(tmp_path: Path) -> None:
         )
     assert getattr(exc.value, "code", "") == "SKILL_ARTIFACT_INTEGRITY_ERROR"
     assert not any((cache_root / "skills").rglob("READY")) if (cache_root / "skills").exists() else True
+
+
+# ---- FEAT-16 / TASK-015：READY 前预编译、降级可见、包源只读 ----
+
+
+def _source_with_files(
+    artifact_root: Path, storage_key: str, files: dict[str, str | bytes]
+) -> str:
+    source = artifact_root / storage_key
+    source.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(source, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+async def test_cache_precompiles_python_files_before_ready(tmp_path: Path) -> None:
+    artifact_root = tmp_path / "nfs"
+    cache_root = tmp_path / "cache"
+    storage_key = "skills/pre/a1/skill.zip"
+    checksum = _source_with_files(
+        artifact_root,
+        storage_key,
+        {
+            "SKILL.md": "---\nname: pre\n---\n",
+            "scripts/main.py": "import json, helper\nprint(json.dumps({'v': helper.VALUE}))\n",
+            "helper.py": "VALUE = 42\n",
+        },
+    )
+    source = artifact_root / storage_key
+    original_source = source.read_bytes()
+    statuses: list[str] = []
+    cache = SkillArtifactCache(
+        NfsArtifactStore(artifact_root),
+        cache_root,
+        on_precompile_status=statuses.append,
+    )
+
+    ready = await cache.ensure(artifact_id="a1", storage_key=storage_key, checksum=checksum)
+
+    assert (ready / "READY").exists()
+    assert statuses == ["PRECOMPILED"]
+    assert list(ready.rglob("*.pyc")), "READY cache must contain precompiled bytecode"
+    assert source.read_bytes() == original_source, "artifact store must stay untouched"
+
+    source.unlink()
+    hit = await cache.ensure(artifact_id="a1", storage_key=storage_key, checksum=checksum)
+    assert hit == ready
+    assert statuses == ["PRECOMPILED"], "READY cache hit must not precompile again"
+
+    other_checksum = _source_with_files(
+        artifact_root,
+        "skills/pre/a2/skill.zip",
+        {"SKILL.md": "---\nname: other\n---\n", "other.py": "VALUE = 7\n"},
+    )
+    other = await cache.ensure(
+        artifact_id="a2",
+        storage_key="skills/pre/a2/skill.zip",
+        checksum=other_checksum,
+    )
+    assert other != ready
+    assert statuses == ["PRECOMPILED", "PRECOMPILED"]
+    assert list(other.rglob("*.pyc"))
+
+
+async def test_precompile_failure_degrades_visibly_without_failing_cache(
+    tmp_path: Path, caplog
+) -> None:
+    import logging
+
+    artifact_root = tmp_path / "nfs"
+    cache_root = tmp_path / "cache"
+    storage_key = "skills/pre/bad/skill.zip"
+    checksum = _source_with_files(
+        artifact_root,
+        storage_key,
+        {
+            "SKILL.md": "---\nname: bad\n---\n",
+            "scripts/main.py": "print('ok')\n",
+            "scripts/broken.py": "def broken(:\n",
+        },
+    )
+    statuses: list[str] = []
+    cache = SkillArtifactCache(
+        NfsArtifactStore(artifact_root),
+        cache_root,
+        on_precompile_status=statuses.append,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="muad_artifact_store.skill_cache"):
+        ready = await cache.ensure(
+            artifact_id="bad", storage_key=storage_key, checksum=checksum
+        )
+    assert (ready / "READY").exists()
+    assert statuses == ["DEGRADED"]
+    assert any("skill_precompile_degraded" in record.getMessage() for record in caplog.records)
+    assert any(p.name.startswith("main.") for p in ready.rglob("*.pyc"))
+
+    no_python = _source_with_files(
+        artifact_root,
+        "skills/pre/doc/skill.zip",
+        {"SKILL.md": "---\nname: doc\n---\n"},
+    )
+    skipped: list[str] = []
+    other_cache = SkillArtifactCache(
+        NfsArtifactStore(artifact_root),
+        tmp_path / "cache2",
+        on_precompile_status=skipped.append,
+    )
+    await other_cache.ensure(
+        artifact_id="doc",
+        storage_key="skills/pre/doc/skill.zip",
+        checksum=no_python,
+    )
+    assert skipped == ["SKIPPED"]
+
+    # 回调失败也不能让主执行失败（降级可见但不阻断）。
+    failing_statuses: list[str] = []
+
+    def broken_callback(status: str) -> None:
+        failing_statuses.append(status)
+        raise RuntimeError("metrics down")
+
+    third = SkillArtifactCache(
+        NfsArtifactStore(artifact_root),
+        tmp_path / "cache3",
+        on_precompile_status=broken_callback,
+    )
+    ready2 = await third.ensure(
+        artifact_id="bad2", storage_key=storage_key, checksum=checksum
+    )
+    assert (ready2 / "READY").exists()
+    assert failing_statuses == ["DEGRADED"]
+
+
+def test_runtime_and_worker_metric_catalogs_expose_precompile_counter() -> None:
+    from muad_agent_runtime.metrics import CATALOG as runtime_catalog
+    from muad_agent_worker.metrics import CATALOG as worker_catalog
+
+    for catalog in (runtime_catalog, worker_catalog):
+        entries = {name: (kind, labels) for name, kind, labels, _help in catalog}
+        assert entries["skill_precompile_total"] == ("counter", ("status",))

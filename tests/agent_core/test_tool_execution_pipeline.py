@@ -9,6 +9,7 @@ import pytest
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolRegistry, ToolResult
 from muad_agent_core.tools.pipeline import (
     PreparedToolCall,
+    ToolExecutionAudit,
     ToolExecutionPipeline,
     ToolPolicyDecision,
     compute_args_hash,
@@ -54,18 +55,37 @@ class RecordingAudit:
     def prepare(self, call: PreparedToolCall) -> None:
         assert call.args_hash.startswith("sha256:")
 
-    async def record(self, event: dict[str, Any]) -> None:
+    async def record(self, event: ToolExecutionAudit) -> None:
         self.events.append(
             {
                 "status": event.status,
                 "prepared_args_hash": event.prepared.args_hash,
                 "error_code": event.error_code,
+                "audit": event.audit,
             }
         )
 
 
 def _pipeline(audit: RecordingAudit, policy=None) -> ToolExecutionPipeline:
     return ToolExecutionPipeline(registry=_registry(), audit=audit, policy=policy)
+
+
+async def test_deferred_result_keeps_async_policy_audit() -> None:
+    async def policy(call: PreparedToolCall) -> ToolPolicyDecision:
+        return ToolPolicyDecision(True, audit={"decision": "allow"})
+
+    async def defer(arguments: dict[str, Any], *, call: ToolCall) -> ToolResult:
+        return ToolResult("", deferred=True)
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("wait", "wait", {"type": "object"}, ToolEffect.READ, defer))
+    audit = RecordingAudit()
+    pipeline = ToolExecutionPipeline(registry=registry, audit=audit, policy=policy)
+    prepared = pipeline.prepare(call_id="wait-1", tool_name="wait", arguments={})
+    assert isinstance(prepared, PreparedToolCall)
+    result = await pipeline.execute(prepared)
+    assert result.status == "DEFERRED"
+    assert [(e["status"], e["audit"]) for e in audit.events] == [("DEFERRED", {"decision": "allow"})]
 
 
 async def test_b113_happy_path_schema_then_handler_then_audit() -> None:
@@ -265,3 +285,253 @@ async def test_schema_error_names_missing_required_field() -> None:
 async def test_schema_error_names_numeric_bound() -> None:
     content = await _schema_failure({"command": "ok", "timeout_sec": 0})
     assert "timeout_sec must be > 0" in content
+    assert "example: timeout_sec = 1" in content
+
+
+async def test_schema_error_includes_minimal_safe_examples_without_instance_values() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="bounded",
+            description="bounded",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["fast", "safe"]},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                    "config": {
+                        "type": "object",
+                        "properties": {
+                            "flag": {"type": "boolean", "default": False},
+                        },
+                        "required": ["flag"],
+                    },
+                    "choice": {
+                        "oneOf": [
+                            {"type": "integer", "minimum": 3},
+                            {"type": "string", "enum": ["auto"]},
+                        ]
+                    },
+                },
+                "required": ["mode", "limit", "config", "choice"],
+            },
+            effect=ToolEffect.READ,
+            handler=_echo_handler,
+        )
+    )
+    pipeline = ToolExecutionPipeline(registry=registry)
+
+    async def fail(arguments: dict[str, Any]) -> str:
+        result = await pipeline.execute(
+            pipeline.prepare(call_id="ex", tool_name="bounded", arguments=arguments)
+        )
+        assert result.result.outcome.error_code == "SCHEMA_INVALID"
+        return json.loads(result.result.content)["error"]["message"]
+
+    mode = await fail({"mode": "secret-mode", "limit": 1, "config": {"flag": True}, "choice": 3})
+    assert "mode must be one of fast, safe" in mode
+    assert "example: mode = \"fast\"" in mode
+    assert "secret-mode" not in mode
+
+    limit = await fail({"mode": "fast", "limit": 99, "config": {"flag": True}, "choice": 3})
+    assert "limit must be <= 20" in limit and "example: limit = 20" in limit
+
+    missing = await fail({"mode": "fast", "limit": 1, "choice": 3})
+    assert "missing required field(s) config" in missing
+    assert "example: config = {\"flag\": false}" in missing
+
+    nested = await fail({"mode": "fast", "limit": 1, "config": {"flag": "secret-flag"}, "choice": 3})
+    assert "config.flag must be boolean" in nested
+    assert "example: config.flag = false" in nested
+    assert "secret-flag" not in nested
+
+    choice = await fail({"mode": "fast", "limit": 1, "config": {"flag": True}, "choice": 1})
+    assert "choice must be >= 3" in choice
+    assert "example: choice = 3" in choice
+
+
+async def test_schema_error_numeric_examples_honor_exclusive_and_range_bounds() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="ranges",
+            description="ranges",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "positive": {"type": "number", "exclusiveMinimum": 0},
+                    "negative": {"type": "number", "exclusiveMaximum": 0},
+                    "bounded": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "exclusive_int": {"type": "integer", "exclusiveMinimum": 2},
+                },
+                "required": ["positive", "negative", "bounded", "exclusive_int"],
+            },
+            effect=ToolEffect.READ,
+            handler=_echo_handler,
+        )
+    )
+    pipeline = ToolExecutionPipeline(registry=registry)
+
+    async def message(arguments: dict[str, Any]) -> str:
+        result = await pipeline.execute(
+            pipeline.prepare(call_id="range", tool_name="ranges", arguments=arguments)
+        )
+        assert result.result.outcome.error_code == "SCHEMA_INVALID"
+        return json.loads(result.result.content)["error"]["message"]
+
+    base = {"positive": 1, "negative": -1, "bounded": 2, "exclusive_int": 3}
+    assert "example: positive = 1" in await message({**base, "positive": 0})
+    assert "example: negative = -1" in await message({**base, "negative": 0.5})
+    assert "must be <= 5" in await message({**base, "bounded": 99})
+    assert "example: bounded = 5" in await message({**base, "bounded": 99})
+    assert "example: exclusive_int = 3" in await message({**base, "exclusive_int": 2})
+
+
+async def test_schema_error_string_examples_honor_pattern_format_and_length() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="strings",
+            description="strings",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "company_id": {"type": "string", "pattern": "^[0-9]+$", "minLength": 4},
+                    "email": {"type": "string", "format": "email"},
+                    "short": {"type": "string", "maxLength": 3},
+                    "impossible": {"type": "string", "minLength": 5, "maxLength": 2},
+                },
+                "required": ["company_id", "email", "short"],
+            },
+            effect=ToolEffect.READ,
+            handler=_echo_handler,
+        )
+    )
+    pipeline = ToolExecutionPipeline(registry=registry)
+
+    async def message(arguments: dict[str, Any]) -> str:
+        result = await pipeline.execute(
+            pipeline.prepare(call_id="str", tool_name="strings", arguments=arguments)
+        )
+        assert result.result.outcome.error_code == "SCHEMA_INVALID"
+        return json.loads(result.result.content)["error"]["message"]
+
+    base = {"company_id": "1234", "email": "a@b.co", "short": "abc"}
+    company = await message({**base, "company_id": "bad"})
+    assert "example: company_id = \"0000\"" in company
+    email = await message({**base, "email": 123})
+    assert "example: email = \"user@example.com\"" in email
+    short = await message({**base, "short": "long"})
+    assert "example: short = \"str\"" in short or "example: short = \"abc\"" in short
+    impossible = await message({**base, "impossible": "abcde"})
+    assert "example: impossible" not in impossible
+
+
+async def test_schema_error_numeric_examples_skip_impossible_ranges() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="conflict",
+            description="conflict",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "impossible": {"type": "number", "minimum": 5, "maximum": 4},
+                },
+                "required": ["impossible"],
+            },
+            effect=ToolEffect.READ,
+            handler=_echo_handler,
+        )
+    )
+    pipeline = ToolExecutionPipeline(registry=registry)
+    result = await pipeline.execute(
+        pipeline.prepare(call_id="conflict", tool_name="conflict", arguments={"impossible": 1})
+    )
+    message = json.loads(result.result.content)["error"]["message"]
+    assert "example: impossible" not in message
+
+
+async def test_schema_error_skips_complex_patterns_and_checks_simple_candidates() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="patterns",
+            description="patterns",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "day": {
+                        "type": "string",
+                        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                    },
+                    "code": {"type": "string", "pattern": "^[A-Z]{2}\\d{3}$"},
+                    "slug": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-]+$",
+                        "minLength": 6,
+                    },
+                    "report_email": {
+                        "type": "string",
+                        "format": "email",
+                        "pattern": "^[^@]+@example\\.com$",
+                    },
+                },
+                "required": ["day", "code", "slug", "report_email"],
+            },
+            effect=ToolEffect.READ,
+            handler=_echo_handler,
+        )
+    )
+    pipeline = ToolExecutionPipeline(registry=registry)
+
+    async def message(arguments: dict[str, Any]) -> str:
+        result = await pipeline.execute(
+            pipeline.prepare(call_id="pat", tool_name="patterns", arguments=arguments)
+        )
+        assert result.result.outcome.error_code == "SCHEMA_INVALID"
+        return json.loads(result.result.content)["error"]["message"]
+
+    base = {
+        "day": "2026-01-01",
+        "code": "AB123",
+        "slug": "abc_123",
+        "report_email": "user@example.com",
+    }
+    day = await message({**base, "day": "bad"})
+    assert "example:" not in day
+    code = await message({**base, "code": "bad"})
+    assert "example:" not in code
+    slug = await message({**base, "slug": "bad"})
+    assert 'example: slug = "aaaaaa"' in slug
+    email = await message({**base, "report_email": 123})
+    assert "example:" not in email
+
+
+def test_schema_examples_are_bounded_valid_and_private() -> None:
+    import tracemalloc
+
+    import jsonschema
+    from muad_agent_core.tools.pipeline import schema_problem
+
+    incomplete = jsonschema.ValidationError("sensitive input", validator="enum", schema={})
+    assert schema_problem(incomplete) == "invalid tool arguments: arguments failed enum"
+    for schema in (
+        {"type": "string", "minLength": 10**8},
+        {"type": "array", "minItems": 10**8, "items": {"type": "array", "minItems": 10**8}},
+        {"type": "string", "pattern": "^x{100000000}$"},
+        {"oneOf": [{"type": "integer"}, {"type": "number"}]},
+        {"type": "string", "default": "secret-value", "writeOnly": True},
+    ):
+        error = next(jsonschema.Draft202012Validator(schema).iter_errors(None))
+        tracemalloc.start()
+        try:
+            message = schema_problem(error)
+            assert tracemalloc.get_traced_memory()[1] < 256_000
+        finally:
+            tracemalloc.stop()
+        assert len(message.encode()) <= 1024
+        assert "example:" not in message and "secret-value" not in message
+    schema = {"type": "integer", "minimum": 1, "multipleOf": 5, "default": -2}
+    error = next(jsonschema.Draft202012Validator(schema).iter_errors(0))
+    jsonschema.validate(json.loads(schema_problem(error).split(" = ")[1]), schema)

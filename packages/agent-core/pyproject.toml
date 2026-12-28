@@ -3,6 +3,8 @@ name = "muad-agent-core"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+  "muad-common",
+  "pillow>=12,<13",
   "muad-contracts",
   "muad-artifact-store",
   "muad-logging",
@@ -28,6 +30,7 @@ where = ["src"]
 "*" = ["py.typed"]
 
 [tool.uv.sources]
+muad-common = { workspace = true }
 muad-contracts = { workspace = true }
 muad-artifact-store = { workspace = true }
 muad-logging = { workspace = true }

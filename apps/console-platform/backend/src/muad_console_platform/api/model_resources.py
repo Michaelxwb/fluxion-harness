@@ -17,7 +17,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from muad_api import ApiResponse, ok, paginate
 from muad_contracts.model_pool import (
     ModelCredentialConfig,
@@ -36,6 +36,7 @@ from ..application.model_probe_service import ModelProbeService
 from ..application.model_quota_service import ModelQuotaGroupService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.control import ModelCredential, ModelQuotaGroup
+from ..metrics import record_model_credential_edit_echo
 from .deps import (
     AccountTenantId,
     AdminAccount,
@@ -110,11 +111,23 @@ async def create_credential(
 async def get_credential(
     credential_id: uuid.UUID,
     request: Request,
+    response: Response,
     tenant_id: TenantId,
     session: Session,
+    include_secret: bool = Query(default=False),
 ) -> ApiResponse[Any]:
+    """读取凭据：默认仅 `configured`；仅 ADMIN 编辑读取按需回显当前 Key。
+
+    本路由整组只对 ADMIN 开放；`include_secret=true` 的明文出口必须 `no-store`，
+    不进入列表/默认响应/日志/审计，仅记录无标识的受控回显事件计数。
+    """
     credential = await ModelCredentialService(session).get_credential(tenant_id, credential_id)
-    return ok(request.app.state.message_catalog, _item(credential))
+    response.headers["Cache-Control"] = "no-store"
+    payload = _item(credential)
+    if include_secret:
+        payload["api_key"] = credential.api_key
+        record_model_credential_edit_echo()
+    return ok(request.app.state.message_catalog, payload)
 
 
 @router.put("/{credential_id}")

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from muad_agent_core.tools import reference_payload as _shared_reference_payload
 from muad_agent_core.tools.outcome import visible_nul
 from muad_logging import get_logger
 from pydantic import JsonValue
@@ -59,16 +59,11 @@ def reference_payload(reference: Mapping[str, Any]) -> str:
     写入侧（`ToolCallRecorder`）与重建侧（`context_builder`）必须用**同一个**序列化：否则
     "重建的那份 == 当时真正发出去的那份"就不成立（design ADR-05）。
     """
-    return json.dumps(
-        {
-            "artifact": {
-                "artifact_id": reference["artifact_id"],
-                "size": reference["size"],
-                "checksum": reference["checksum"],
-                "preview": reference["preview"],
-            }
-        },
-        ensure_ascii=False,
+    return _shared_reference_payload(
+        artifact_id=str(reference["artifact_id"]),
+        size=int(reference["size"]),
+        checksum=str(reference["checksum"]),
+        preview=str(reference["preview"]),
     )
 
 

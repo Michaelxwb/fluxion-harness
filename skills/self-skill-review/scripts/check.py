@@ -18,12 +18,11 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-ALLOWED_SUFFIXES = {
-    ".md", ".json", ".py", ".txt", ".yaml", ".yml", ".csv", ".tsv",
-    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf",
+SCRIPT_SUFFIXES = {".py", ".js", ".mjs", ".cjs"}
+TEXT_SUFFIXES = SCRIPT_SUFFIXES | {
+    ".md", ".json", ".yaml", ".yml", ".txt", ".csv", ".html", ".css", ".svg",
 }
-RETIRED_SUFFIXES = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".sh", ".bash"}
-TEXT_SUFFIXES = {".md", ".json", ".py", ".yaml", ".yml", ".txt"}
+ALLOWED_SUFFIXES = TEXT_SUFFIXES | {".png", ".jpg"}
 DIRECT_HTTP_MODULES = {
     "httpx", "aiohttp", "urllib.request", "http.client",
 }
@@ -50,12 +49,10 @@ INTERNAL_URL_RE = re.compile(
     r"|192\.168\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?=[:/]|$)"
 )
-CREDENTIAL_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|cookie)\b"
-    r"\s*[:=]\s*([\"'])(?P<value>[^\"']{8,})\2"
-)
-PLACEHOLDER_MARKERS = ("<", "example", "placeholder", "your-", "xxxx", "****", "redacted")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+# Mirrors muad_skill_sdk.skill_resources; checker stays stdlib-only for sandbox use.
+INSTRUCTION_WARN_BYTES = 64 * 1024
+ARG_LONG_OPTION_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 # Rule ids are for tracking and suppression. User-facing reports lead with the
 # problem title so an author does not need to know the SS-Rxxx catalog.
@@ -71,9 +68,15 @@ RULE_TITLES = {
     "SS-R009": "失败路径没有正确报错",
     "SS-R010": "文件写入位置不安全",
     "SS-R011": "session-manager 的 Skill 名称不匹配",
-    "SS-R012": "硬编码凭据或内部地址",
+    "SS-R012": "硬编码内部地址",
     "SS-R013": "Python 语法错误",
     "SS-R014": "缺少作者信息",
+    "SS-R015": "失败分支缺少可解析的错误信封",
+    "SS-R016": "默认入口与调用契约矛盾",
+    "SS-R017": "大结果同时写文件和完整 stdout",
+    "SS-R018": "共享状态并发保护不足",
+    "SS-R019": "指令体积达到告警线",
+    "SS-R020": "疑似跨目录重复搬运最终文件",
 }
 SEVERITY_LABELS = {"error": "错误", "warning": "警告"}
 
@@ -117,11 +120,6 @@ def _check_file_types(target: Path, files) -> list[Finding]:
         suffix = path.suffix.lower()
         if path.is_symlink():
             findings.append(_finding("SS-R001", path, target, 1, "symlinks are not allowed in a Skill"))
-        elif suffix in RETIRED_SUFFIXES:
-            findings.append(_finding(
-                "SS-R001", path, target, 1,
-                f"{suffix} is retired; self-built Skills must be Python (scripts/run.py)",
-            ))
         elif suffix not in ALLOWED_SUFFIXES:
             findings.append(_finding(
                 "SS-R001", path, target, 1, f"unsupported file type: {suffix or '<none>'}",
@@ -164,30 +162,157 @@ def _load_manifest(target: Path, findings: list[Finding]):
     return data
 
 
-def _load_frontmatter(target: Path, findings: list[Finding]):
+def _strip_yaml_scalar(value: str) -> str:
+    text = value.strip()
+    if " #" in text:
+        text = text.split(" #", 1)[0].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1]
+    return text
+
+
+def _yaml_children(lines: list[tuple[int, str]], key: str) -> tuple[int, list[tuple[int, str]]]:
+    if not lines:
+        return 0, []
+    indent = len(lines[0][1]) - len(lines[0][1].lstrip())
+    for pos, (number, line) in enumerate(lines):
+        match = re.match(rf"^(\s*){key}\s*:\s*$", line)
+        if not match or len(match.group(1)) != indent:
+            continue
+        children = []
+        for item in lines[pos + 1:]:
+            if len(item[1]) - len(item[1].lstrip()) <= len(match.group(1)):
+                break
+            children.append(item)
+        return number, children
+    return 0, []
+
+
+def _required_options(schema_lines: list[tuple[int, str]], indent: int) -> tuple[int, list[str]]:
+    for pos, (number, line) in enumerate(schema_lines):
+        match = re.match(r"^(\s*)required\s*:\s*(.*)$", line)
+        if not match or len(match.group(1)) != indent:
+            continue
+        rest = match.group(2)
+        if rest.startswith("[") and rest.endswith("]"):
+            return number, [_strip_yaml_scalar(v) for v in rest[1:-1].split(",") if v.strip()]
+        names = []
+        if not rest:
+            for _, following in schema_lines[pos + 1:]:
+                item = re.match(r"^(\s*)-\s+(.+)$", following)
+                if not item or len(item.group(1)) < indent:
+                    break
+                names.append(_strip_yaml_scalar(item.group(2)))
+        return number, names
+    return 0, []
+
+
+def _contract_properties(schema_lines: list[tuple[int, str]], schema_indent: int) -> dict | None:
+    properties: dict[str, dict] = {}
+    for pos, (_line_no, line) in enumerate(schema_lines):
+        props_match = re.match(r"^(\s*)properties\s*:\s*(.*)$", line)
+        if not props_match or len(props_match.group(1)) != schema_indent:
+            continue
+        rest = props_match.group(2).strip()
+        if rest:
+            if rest in {"{}", "null"}:
+                break
+            # Inline non-empty properties mapping is not parsed deterministically; skip R016 safely.
+            return None
+        props_indent = len(props_match.group(1))
+        property_indent = None
+        current: str | None = None
+        for next_no, next_line in schema_lines[pos + 1:]:
+            if next_line.strip():
+                indent = len(next_line) - len(next_line.lstrip())
+                if indent <= props_indent:
+                    break
+                if property_indent is None:
+                    property_indent = indent
+                if indent == property_indent:
+                    definition = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:\s*(.*)$", next_line)
+                    if definition:
+                        current = definition.group(1)
+                        properties[current] = {"type": None, "line": next_no}
+                        inline = definition.group(2).strip()
+                        type_match = re.search(r"\btype\s*:\s*([A-Za-z]+)", inline)
+                        if type_match:
+                            properties[current]["type"] = type_match.group(1)
+                elif current is not None and indent > (property_indent or 0):
+                    type_match = re.match(r"^\s*type\s*:\s*([A-Za-z]+)", next_line)
+                    if type_match:
+                        properties[current]["type"] = type_match.group(1)
+        break
+    return properties
+
+
+def _parse_invocation_contract(lines: list[str], header_end: int):
+    """Parse the deterministic YAML subset used by invocation_contract frontmatter."""
+    header = []
+    for index in range(1, header_end):
+        line = lines[index].split(" #", 1)[0].rstrip()
+        if line.strip() and not line.startswith("#"):
+            header.append((index + 1, line))
+    start, contract_lines = _yaml_children(header, "invocation_contract")
+    if not contract_lines:
+        return None
+    invocation = None
+    invocation_line = start
+    for line_no, line in contract_lines:
+        match = re.match(r"^\s*invocation\s*:\s*(.+?)\s*$", line)
+        if match:
+            invocation = _strip_yaml_scalar(match.group(1))
+            invocation_line = line_no
+            break
+    schema_line, schema_lines = _yaml_children(contract_lines, "schema")
+    if invocation not in {"argv", "stdin"} or not schema_lines:
+        return None
+    first = schema_lines[0][1]
+    indent = len(first) - len(first.lstrip())
+    required_line, required = _required_options(schema_lines, indent)
+    properties = _contract_properties(schema_lines, indent)
+    if properties is None:
+        return None
+    return {
+        "invocation": invocation,
+        "invocation_line": invocation_line,
+        "properties": properties,
+        "required": required,
+        "required_line": required_line or schema_line,
+        "line": start,
+    }
+
+
+def _load_frontmatter(target: Path, findings: list[Finding], executable: bool):
     path = target / "SKILL.md"
     if not path.is_file():
         findings.append(_finding("SS-R003", path, target, 1, "SKILL.md is missing"))
-        return None, 1
+        return None, 1, None
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         findings.append(_finding("SS-R003", path, target, 1, "SKILL.md is unreadable"))
-        return None, 1
+        return None, 1, None
     if not lines or lines[0].strip() != "---":
         findings.append(_finding("SS-R003", path, target, 1, "SKILL.md frontmatter is missing"))
-        return None, 1
+        return None, 1, None
     for index in range(1, len(lines)):
         if lines[index].strip() != "---":
             continue
-        for number, line in enumerate(lines[1:index], 2):
+        header = lines[1:index]
+        if executable and not any(re.match(r"^invocation_contract\s*:", line) for line in header):
+            findings.append(_finding(
+                "SS-R004", path, target, 1, "executable Skills require invocation_contract",
+            ))
+        contract = _parse_invocation_contract(lines, index)
+        for number, line in enumerate(header, 2):
             match = re.match(r"^name:\s*(.+?)\s*$", line)
             if match:
-                return match.group(1).strip("'\""), number
+                return match.group(1).strip("'\""), number, contract
         findings.append(_finding("SS-R003", path, target, 1, "SKILL.md frontmatter has no name"))
-        return None, 1
+        return None, 1, contract
     findings.append(_finding("SS-R003", path, target, 1, "SKILL.md frontmatter is not closed"))
-    return None, 1
+    return None, 1, None
 
 
 def _check_manifest_fields(target: Path, manifest) -> list[Finding]:
@@ -236,16 +361,26 @@ def _check_manifest_fields(target: Path, manifest) -> list[Finding]:
                 "manifest platforms must be an array of platform names",
             )
         )
-    entrypoint = manifest.get("entrypoint")
-    if entrypoint is not None:
-        line = _line_containing(path, '"entrypoint"')
-        if not isinstance(entrypoint, str) or not entrypoint.endswith(".py"):
-            findings.append(_finding("SS-R004", path, target, line, "entrypoint must be a .py file"))
-        elif not (target / entrypoint).is_file():
-            findings.append(
-                _finding("SS-R004", path, target, line, f"entrypoint does not exist: {entrypoint}")
-            )
+    if "entrypoint" in manifest and not _valid_entrypoint(target, manifest["entrypoint"]):
+        findings.append(_finding(
+            "SS-R004", path, target, _line_containing(path, '"entrypoint"'),
+            "entrypoint must be an existing package-relative .py/.js/.mjs/.cjs file",
+        ))
     return findings
+
+
+def _valid_entrypoint(target: Path, value: object) -> bool:
+    if not isinstance(value, str) or "\x00" in value or "\\" in value or re.match(r"^[A-Za-z]:", value):
+        return False
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts or path.suffix.lower() not in SCRIPT_SUFFIXES:
+        return False
+    candidate = target
+    for part in path.parts:
+        candidate /= part
+        if candidate.is_symlink():
+            return False
+    return candidate.is_file()
 
 
 def _check_identity(target: Path, manifest, frontmatter, frontmatter_line: int) -> list[Finding]:
@@ -420,26 +555,214 @@ def _call_name(node) -> str:
     return _dotted_name(node)
 
 
-def _check_fail_loud(path: Path, target: Path, tree) -> list[Finding]:
-    findings = []
-    for handler in ast.walk(tree):
-        if not isinstance(handler, ast.ExceptHandler):
+_STATUS_SAMPLES = tuple(range(100, 600))
+
+
+def _status_name(node: ast.AST) -> str | None:
+    name = _dotted_name(node).lower()
+    if "status" in name or "response_code" in name:
+        return name
+    return None
+
+
+def _eval_status_predicate(node: ast.AST, status: int) -> bool | None:
+    if isinstance(node, ast.BoolOp):
+        values = [_eval_status_predicate(item, status) for item in node.values]
+        if any(value is None for value in values):
+            return None
+        if isinstance(node.op, ast.And):
+            return all(bool(value) for value in values)
+        return any(bool(value) for value in values)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        value = _eval_status_predicate(node.operand, status)
+        return None if value is None else not value
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return None
+    left = node.left
+    right = node.comparators[0]
+    if _status_name(left) is None:
+        return None
+    if isinstance(right, ast.Constant) and type(right.value) is int:
+        target: object = right.value
+    elif isinstance(right, (ast.Tuple, ast.List, ast.Set)) and all(
+        isinstance(item, ast.Constant) and type(item.value) is int for item in right.elts
+    ):
+        target = [item.value for item in right.elts]
+    else:
+        return None
+    op = node.ops[0]
+    if isinstance(op, ast.Eq):
+        return status == target
+    if isinstance(op, ast.NotEq):
+        return status != target
+    if isinstance(op, ast.Lt):
+        return status < target  # type: ignore[operator]
+    if isinstance(op, ast.LtE):
+        return status <= target  # type: ignore[operator]
+    if isinstance(op, ast.Gt):
+        return status > target  # type: ignore[operator]
+    if isinstance(op, ast.GtE):
+        return status >= target  # type: ignore[operator]
+    if isinstance(op, ast.In):
+        return status in target  # type: ignore[operator]
+    if isinstance(op, ast.NotIn):
+        return status not in target  # type: ignore[operator]
+    return None
+
+
+def _status_compare(node: ast.AST) -> tuple[str, str | None]:
+    """Classify HTTP status comparisons: (kind, 'failure'|'success'|None)."""
+    if isinstance(node, ast.BoolOp):
+        kinds = [_status_compare(item) for item in node.values]
+        if isinstance(node.op, ast.And):
+            # `status >= 200 and status < 300` is neither a failure-only branch.
+            return "none", None
+        failures = [kind for kind, result in kinds if result == "failure"]
+        if failures:
+            return failures[0], "failure"
+        successes = [kind for kind, result in kinds if result == "success"]
+        if successes and len(successes) == len(kinds):
+            return successes[0], "success"
+        return "none", None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        kind, result = _status_compare(node.operand)
+        if result == "failure":
+            return kind, "success"
+        if result == "success":
+            return kind, "failure"
+        return kind, None
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return "none", None
+    left_name = _dotted_name(node.left).lower()
+    right = node.comparators[0]
+    if left_name.endswith(".ok") or left_name == "ok":
+        if isinstance(node.ops[0], ast.Eq) and isinstance(right, ast.Constant):
+            return "response.ok", "success" if right.value is True else "failure"
+        if isinstance(node.ops[0], ast.NotEq) and isinstance(right, ast.Constant):
+            return "response.ok", "failure" if right.value is True else "success"
+        return "response.ok", None
+    if _status_name(node.left) is None:
+        return "none", None
+    truth = [_eval_status_predicate(node, status) for status in _STATUS_SAMPLES]
+    if any(value is None for value in truth):
+        return "status", None
+    true_statuses = [status for status, value in zip(_STATUS_SAMPLES, truth, strict=True) if value]
+    false_statuses = [status for status, value in zip(_STATUS_SAMPLES, truth, strict=True) if not value]
+    if not true_statuses:
+        return "status", None
+    if all(status >= 400 for status in true_statuses):
+        return "status", "failure"
+    if all(status < 400 for status in true_statuses):
+        return "status", "success"
+    if false_statuses and all(status >= 400 for status in false_statuses):
+        return "status", "success"
+    return "status", None
+
+
+def _is_failure_status_test(node: ast.AST) -> bool:
+    return _status_compare(node)[1] == "failure"
+
+
+def _failure_if_branches(tree) -> list[tuple[ast.If, list[ast.AST]]]:
+    branches: list[tuple[ast.If, list[ast.AST]]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
             continue
-        for node in ast.walk(handler):
-            if not isinstance(node, ast.Call):
+        _kind, result = _status_compare(node.test)
+        if result == "failure":
+            branches.append((node, list(node.body)))
+        elif result == "success" and node.orelse:
+            branches.append((node, list(node.orelse)))
+    return branches
+
+
+def _is_zero_exit_call(node: ast.Call) -> bool:
+    if _call_name(node.func) not in {"sys.exit", "exit"}:
+        return False
+    if not node.args:
+        return True
+    argument = node.args[0]
+    if isinstance(argument, ast.Constant):
+        return argument.value == 0 or argument.value is None or argument.value is False
+    return False
+
+
+def _failure_termination(
+    nodes: list[ast.AST], main: bool, facts: dict[str, dict[str, bool]],
+) -> tuple[bool, bool]:
+    """Raising a business exception ends a branch but leaves envelope writing to its caller."""
+    terminates = False
+    for statement in nodes:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                helper = facts.get(node.func.id, {})
+                if helper.get("exits"):
+                    return True, True
+                terminates |= helper.get("terminates", False)
+            if _direct_failure_termination(node):
+                if _exits_process(node):
+                    return True, True
+                terminates = True
+            if (main and isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)
+                    and type(node.value.value) is int and node.value.value != 0):
+                return True, True
+    return terminates, False
+
+
+def _check_helper_exit_rules(
+    nodes,
+    path: Path,
+    target: Path,
+    helper_facts: dict[str, dict[str, bool]],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    seen: set[tuple[str, int]] = set()
+    for node in nodes:
+        for child in ast.walk(node):
+            if not (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id in helper_facts
+            ):
                 continue
-            name = _call_name(node.func)
-            if name in {"sys.exit", "exit"} and node.args:
-                argument = node.args[0]
-                if isinstance(argument, ast.Constant) and argument.value == 0:
+            name = child.func.id
+            facts = helper_facts[name]
+            if facts.get("zero_exit"):
+                marker = ("zero", child.lineno)
+                if marker not in seen:
+                    seen.add(marker)
                     findings.append(_finding(
-                        "SS-R009", path, target, node.lineno,
-                        "error path exits 0; failures must exit non-zero",
+                        "SS-R009", path, target, child.lineno,
+                        f"error path calls helper {name}() which exits 0; "
+                        "failures must exit non-zero",
                     ))
-            if name == "print":
+            if facts.get("stdout"):
+                marker = ("stdout", child.lineno)
+                if marker not in seen:
+                    seen.add(marker)
+                    findings.append(_finding(
+                        "SS-R009", path, target, child.lineno,
+                        f"error path calls helper {name}() which writes to stdout; "
+                        "failures must go to stderr",
+                    ))
+    return findings
+
+
+def _check_fail_loud(
+    nodes: list[ast.AST], path: Path, target: Path, helper_facts: dict[str, dict[str, bool]],
+) -> list[Finding]:
+    findings = _check_helper_exit_rules(nodes, path, target, helper_facts)
+    for statement in nodes:
+        for node in ast.walk(statement):
+            if _direct_zero_exit(node):
+                action = "raises SystemExit(0)" if isinstance(node, ast.Raise) else "exits 0"
+                findings.append(_finding(
+                    "SS-R009", path, target, node.lineno,
+                    f"error path {action}; failures must exit non-zero",
+                ))
+            elif isinstance(node, ast.Call) and _call_name(node.func) == "print":
                 file_keyword = next((kw for kw in node.keywords if kw.arg == "file"), None)
-                writes_stdout = file_keyword is None or _call_name(file_keyword.value) == "sys.stdout"
-                if writes_stdout:
+                if file_keyword is None or _call_name(file_keyword.value) == "sys.stdout":
                     findings.append(_finding(
                         "SS-R009", path, target, node.lineno,
                         "error path writes to stdout; failures must go to stderr",
@@ -458,9 +781,56 @@ def _open_mode(call: ast.Call) -> str:
 
 def _is_write_call(call: ast.Call) -> bool:
     name = _call_name(call.func)
-    if name == "open":
+    if name in {"open", "io.open"} or (
+        isinstance(call.func, ast.Attribute) and call.func.attr == "open"
+    ):
         return any(flag in _open_mode(call) for flag in "wax+")
+    if isinstance(call.func, ast.Attribute) and call.func.attr in {"write_text", "write_bytes"}:
+        return True
     return name.endswith((".write_text", ".write_bytes"))
+
+
+def _function_receives_env_path(tree, function) -> bool:
+    """Allow small helpers whose caller passes an env-derived output/state path."""
+    if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    env_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(child, ast.Constant)
+                and isinstance(child.value, str)
+                and ("SKILL_OUTPUT_DIR" in child.value or "SKILL_DATA_DIR" in child.value)
+                for child in ast.walk(node.value)
+            ):
+                for assigned in node.targets:
+                    if isinstance(assigned, ast.Name):
+                        env_names.add(assigned.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+            and any(
+                isinstance(child, ast.Constant)
+                and isinstance(child.value, str)
+                and ("SKILL_OUTPUT_DIR" in child.value or "SKILL_DATA_DIR" in child.value)
+                for child in ast.walk(node.value)
+            )
+        ):
+            env_names.add(node.target.id)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id != function.name:
+            continue
+        args = [*node.args, *(kw.value for kw in node.keywords)]
+        for arg in args:
+            if any(
+                isinstance(child, ast.Name) and child.id in env_names
+                for child in ast.walk(arg)
+            ):
+                return True
+    return False
 
 
 def _check_output_dir(path: Path, target: Path, source: str, tree, parents) -> list[Finding]:
@@ -487,12 +857,26 @@ def _check_output_dir(path: Path, target: Path, source: str, tree, parents) -> l
             continue
         function = _enclosing_function(node, parents)
         scope = ast.get_source_segment(source, function) if function else source
-        if "SKILL_OUTPUT_DIR" not in (scope or "") and "SKILL_DATA_DIR" not in (scope or ""):
+        if (
+            "SKILL_OUTPUT_DIR" not in (scope or "")
+            and "SKILL_DATA_DIR" not in (scope or "")
+            and not _function_receives_env_path(tree, function)
+        ):
             findings.append(_finding(
                 "SS-R010", path, target, node.lineno,
                 "file write does not use SKILL_OUTPUT_DIR or SKILL_DATA_DIR",
             ))
     return findings
+
+
+def _branch_has_raise(nodes: list[ast.AST]) -> bool:
+    return any(
+        isinstance(child, ast.Raise)
+        and child.exc is not None
+        and not (isinstance(child.exc, ast.Call) and _call_name(child.exc.func) == "SystemExit")
+        for node in nodes
+        for child in ast.walk(node)
+    )
 
 
 def _collect_string_constants(tree) -> dict[str, str]:
@@ -515,14 +899,12 @@ def _collect_string_constants(tree) -> dict[str, str]:
                 constants[node.target.id] = node.value.value
     return constants
 
-
 def _resolve_string(node, constants: dict[str, str]):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.Name):
         return constants.get(node.id)
     return None
-
 
 def _skill_name_argument(call: ast.Call):
     for node in ast.walk(call):
@@ -533,7 +915,6 @@ def _skill_name_argument(call: ast.Call):
             if isinstance(element, ast.Constant) and element.value == "--skill-name":
                 return elements[index + 1]
     return None
-
 
 def _check_session_manager(path: Path, target: Path, tree, expected_name) -> list[Finding]:
     findings = []
@@ -559,7 +940,6 @@ def _check_session_manager(path: Path, target: Path, tree, expected_name) -> lis
                 f"session-manager skill name {value!r} does not match manifest name {expected_name!r}",
             ))
     return findings
-
 
 def _check_platform_usage(target: Path, manifest, parsed) -> list[Finding]:
     platforms = manifest.get("platforms") if isinstance(manifest, dict) else None
@@ -618,6 +998,995 @@ def _check_platform_usage(target: Path, manifest, parsed) -> list[Finding]:
         )]
     return []
 
+def _stderr_payload_expr(call: ast.Call):
+    """Return the payload expression for stderr print/write calls, else None."""
+    name = _call_name(call.func)
+    if name == "print":
+        file_keyword = next((kw for kw in call.keywords if kw.arg == "file"), None)
+        if file_keyword is None or _call_name(file_keyword.value) != "sys.stderr":
+            return None
+        return call.args[0] if call.args else None
+    if name == "sys.stderr.write":
+        return call.args[0] if call.args else None
+    return None
+
+
+def _local_dict_assignments(nodes) -> dict[str, ast.Dict]:
+    assignments: dict[str, ast.Dict] = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Dict)
+        ):
+            assignments[node.target.id] = node.value
+    return assignments
+
+
+def _dict_ast_kind(node: ast.Dict) -> str:
+    mapping: dict[str, ast.AST] = {}
+    for key, value in zip(node.keys, node.values, strict=True):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            return "unknown"
+        mapping[key.value] = value
+    if "ok" in mapping:
+        ok_node = mapping["ok"]
+        if isinstance(ok_node, ast.Constant):
+            return "envelope" if ok_node.value is False else "diagnostic"
+        return "unknown"
+    if "error" in mapping:
+        error_node = mapping["error"]
+        if isinstance(error_node, ast.Dict):
+            return "envelope"
+        if isinstance(error_node, (ast.Constant, ast.List, ast.Tuple, ast.JoinedStr)):
+            return "diagnostic"
+        return "unknown"
+    return "diagnostic"
+
+
+def _json_value_kind(value: object) -> str:
+    if not isinstance(value, dict):
+        return "diagnostic"
+    if "ok" in value:
+        return "envelope" if value.get("ok") is False else "diagnostic"
+    if "error" in value:
+        return "envelope" if isinstance(value.get("error"), dict) else "diagnostic"
+    return "diagnostic"
+
+
+def _stderr_payload_kind(expr, local_dicts=None) -> str:
+    """Classify stderr payload intent: failure envelope vs ordinary diagnostic."""
+    if expr is None:
+        return "unknown"
+    inner = expr
+    wrapped = False
+    if isinstance(expr, ast.Call):
+        if _call_name(expr.func) == "json.dumps" and expr.args:
+            inner = expr.args[0]
+            wrapped = True
+        elif _call_name(expr.func) in {"str", "repr", "format"}:
+            return "diagnostic"
+        else:
+            return "unknown"
+    if isinstance(inner, ast.Name) and local_dicts and inner.id in local_dicts:
+        inner = local_dicts[inner.id]
+    if isinstance(inner, ast.Dict):
+        return _dict_ast_kind(inner)
+    if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
+        if wrapped:
+            return "diagnostic"
+        try:
+            parsed = json.loads(inner.value)
+        except (TypeError, ValueError):
+            return "diagnostic"
+        return _json_value_kind(parsed)
+    if isinstance(expr, (ast.Constant, ast.List, ast.Tuple, ast.JoinedStr)):
+        return "diagnostic"
+    if isinstance(inner, (ast.Constant, ast.List, ast.Tuple, ast.JoinedStr)):
+        return "diagnostic"
+    return "unknown"
+
+
+def _assess_envelope_mapping_value(mapping: dict) -> tuple[str, str]:
+    if "ok" not in mapping:
+        return (
+            "invalid",
+            "failure envelope missing ok=false (fix: emit ok=false and error{code,message,retryable})",
+        )
+    if not isinstance(mapping["ok"], ast.AST) and mapping["ok"] is not False:
+        return (
+            "invalid",
+            "failure envelope must set ok=false (fix: emit ok=false and error{code,message,retryable})",
+        )
+    if "error" not in mapping:
+        return (
+            "invalid",
+            "failure envelope missing error object/code (fix: emit error{code,message,retryable})",
+        )
+    error_value = mapping.get("error")
+    if isinstance(error_value, ast.AST) and not isinstance(error_value, (ast.List, ast.Tuple)):
+        return "unknown", "failure envelope error object is dynamic; verify error.code is a non-empty string"
+    if not isinstance(error_value, dict):
+        return "invalid", "failure envelope error field must be an object with non-empty code"
+    if "code" not in error_value:
+        return "invalid", "failure envelope missing error.code (fix: emit a stable non-empty error.code)"
+    code_value = error_value.get("code")
+    if not isinstance(code_value, ast.AST) and (
+        not isinstance(code_value, str) or not code_value.strip()
+    ):
+        return "invalid", "failure envelope error.code must be a non-empty string"
+    if "message" not in error_value:
+        return (
+            "invalid",
+            "failure envelope missing error.message (fix: emit safe readable error.message)",
+        )
+    message_value = error_value.get("message")
+    if not isinstance(message_value, ast.AST) and (
+        not isinstance(message_value, str) or not message_value.strip()
+    ):
+        return "invalid", "failure envelope error.message must be a non-empty string"
+    if "retryable" not in error_value:
+        return (
+            "invalid",
+            "failure envelope missing error.retryable (fix: emit boolean error.retryable)",
+        )
+    if not isinstance(error_value["retryable"], (bool, ast.AST)):
+        return "invalid", "failure envelope error.retryable must be a boolean"
+    return "valid", ""
+
+
+def _literal_fields(node: ast.Dict) -> dict[str, object]:
+    return {
+        key.value: value.value if isinstance(value, ast.Constant) else value
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+
+
+def _assess_envelope_expr(expr, local_dicts=None) -> tuple[str, str]:
+    """Classify statically visible stderr payload as valid/invalid/unknown."""
+    invalid = (
+        "invalid", "stderr failure output is not a JSON object envelope "
+        "(fix: emit ok=false and error{code,message,retryable})",
+    )
+    inner = expr
+    if isinstance(expr, ast.Call):
+        if _call_name(expr.func) != "json.dumps" or not expr.args:
+            return (
+                "unknown", "stderr error envelope is generated dynamically; "
+                "verify last JSON line has ok=false and error.code",
+            )
+        inner = expr.args[0]
+    if isinstance(inner, ast.Name) and local_dicts and inner.id in local_dicts:
+        inner = local_dicts[inner.id]
+    if isinstance(inner, ast.Dict):
+        mapping = _literal_fields(inner)
+        if isinstance(mapping.get("error"), ast.Dict):
+            mapping["error"] = _literal_fields(mapping["error"])
+        return _assess_envelope_mapping_value(mapping)
+    if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
+        if isinstance(expr, ast.Call):
+            return invalid
+        try:
+            parsed = json.loads(inner.value)
+        except ValueError:
+            return invalid
+        return _assess_envelope_mapping_value(parsed) if isinstance(parsed, dict) else invalid
+    if isinstance(expr, (ast.Constant, ast.List, ast.Tuple)):
+        return invalid
+    return (
+        "unknown", "stderr error envelope is not a static dict; "
+        "verify last JSON line has ok=false and error.code",
+    )
+
+
+def _scope_nodes(node):
+    """Walk one function scope without descending into nested definitions."""
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield from _scope_nodes(child)
+
+
+def _helper_definitions(tree) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    return {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _exits_process(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call):
+        return _call_name(node.func) in {"sys.exit", "exit"} and not _is_zero_exit_call(node)
+    return (
+        isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+        and _call_name(node.exc.func) == "SystemExit" and not _direct_zero_exit(node)
+    )
+
+
+def _direct_failure_termination(node: ast.AST) -> bool:
+    if isinstance(node, ast.Raise):
+        return not _direct_zero_exit(node)
+    return _exits_process(node)
+
+
+def _direct_zero_exit(node) -> bool:
+    if isinstance(node, ast.Call) and _call_name(node.func) in {"sys.exit", "exit"}:
+        return _is_zero_exit_call(node)
+    if isinstance(node, ast.Raise):
+        return (
+            (isinstance(node.exc, ast.Call) and _call_name(node.exc.func) == "SystemExit"
+             and (not node.exc.args or (
+                 isinstance(node.exc.args[0], ast.Constant)
+                 and (node.exc.args[0].value == 0 or node.exc.args[0].value is None)
+             )))
+            or (isinstance(node.exc, ast.Name) and node.exc.id == "SystemExit")
+        )
+    return False
+
+
+def _helper_facts(
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+) -> tuple[dict[str, list[ast.AST]], dict[str, dict[str, bool]]]:
+    """Each fact can propagate at most once per edge, including recursive calls."""
+    scopes = {name: list(_scope_nodes(function)) for name, function in functions.items()}
+    callers: dict[str, set[str]] = {name: set() for name in functions}
+    facts = {}
+    for name, nodes in scopes.items():
+        calls = [node for node in nodes if isinstance(node, ast.Call)]
+        for call in calls:
+            if isinstance(call.func, ast.Name) and call.func.id in functions:
+                callers[call.func.id].add(name)
+        facts[name] = {
+            "stderr": any(_stderr_payload_expr(call) is not None for call in calls),
+            "stdout": any(
+                _call_name(call.func) == "sys.stdout.write"
+                or (_call_name(call.func) == "print" and not _prints_to_stderr(call))
+                for call in calls
+            ),
+            "zero_exit": any(_direct_zero_exit(node) for node in nodes),
+            "terminates": any(_direct_failure_termination(node) for node in nodes),
+            "exits": any(_exits_process(node) for node in nodes),
+        }
+    pending = [name for name, flags in facts.items() if any(flags.values())]
+    while pending:
+        callee = pending.pop()
+        for caller in callers[callee]:
+            changed = False
+            for key, present in facts[callee].items():
+                if present and not facts[caller][key]:
+                    facts[caller][key] = True
+                    changed = True
+            if changed:
+                pending.append(caller)
+    return scopes, facts
+
+
+def _last_stderr_call(nodes: list[ast.AST], writers: set[str]) -> ast.Call:
+    return max(
+        (
+            node for node in nodes if isinstance(node, ast.Call) and (
+                _stderr_payload_expr(node) is not None
+                or (isinstance(node.func, ast.Name) and node.func.id in writers)
+            )
+        ),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+
+
+def _helper_analysis(
+    tree: ast.AST,
+) -> tuple[dict[str, tuple[str, str]], dict[str, dict[str, bool]], dict[str, str]]:
+    scopes, facts = _helper_facts(_helper_definitions(tree))
+    writers = {name for name, flags in facts.items() if flags["stderr"]}
+    helpers: dict[str, tuple[str, str]] = {}
+    kinds: dict[str, str] = {}
+    delegates: dict[str, str] = {}
+    for name in writers:
+        last = _last_stderr_call(scopes[name], writers)
+        expr = _stderr_payload_expr(last)
+        if expr is None:
+            delegates[name] = last.func.id
+        else:
+            local_dicts = _local_dict_assignments(scopes[name])
+            helpers[name] = _assess_envelope_expr(expr, local_dicts)
+            kinds[name] = _stderr_payload_kind(expr, local_dicts)
+
+    # Follow only the final possible write. A cycle has no statically known last output.
+    for name in delegates:
+        path: set[str] = set()
+        current = name
+        while current not in helpers and current not in path:
+            path.add(current)
+            current = delegates[current]
+        status = helpers.get(current, (
+            "unknown", "recursive helpers write stderr; verify the final JSON error envelope",
+        ))
+        kind = kinds.get(current, "unknown")
+        for caller in path:
+            helpers[caller] = status
+            kinds[caller] = kind
+    return helpers, facts, kinds
+
+
+def _prints_to_stderr(call: ast.Call) -> bool:
+    file_keyword = next((kw for kw in call.keywords if kw.arg == "file"), None)
+    return file_keyword is not None and _call_name(file_keyword.value) == "sys.stderr"
+
+
+def _handler_only_reraises(handler: ast.ExceptHandler) -> bool:
+    calls = [node for node in ast.walk(handler) if isinstance(node, ast.Call)]
+    raises = [node for node in ast.walk(handler) if isinstance(node, ast.Raise)]
+    return not calls and bool(raises) and all(
+        node.exc is None
+        or not (isinstance(node.exc, ast.Call) and _call_name(node.exc.func) == "SystemExit")
+        for node in raises
+    )
+
+
+def _failure_stderr_outputs(nodes, helpers):
+    outputs = []
+    for node in nodes:
+        for child in ast.walk(node):
+            if not isinstance(child, ast.Call):
+                continue
+            name = _call_name(child.func)
+            if name in {"print", "sys.stderr.write"}:
+                expr = _stderr_payload_expr(child)
+                if expr is not None:
+                    outputs.append((child.lineno, child.col_offset, "direct", child, expr))
+            elif isinstance(child.func, ast.Name) and child.func.id in helpers:
+                outputs.append(
+                    (child.lineno, child.col_offset, "helper", child, helpers[child.func.id])
+                )
+    outputs.sort(key=lambda item: (item[0], item[1]))
+    return outputs
+
+
+def _missing_failure_output(
+    nodes: list[ast.AST], path: Path, target: Path, fallback_line: int, delegated_warning: bool,
+) -> list[Finding]:
+    if delegated_warning:
+        unknown_calls = [
+            child
+            for node in nodes
+            for child in ast.walk(node)
+            if isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Name)
+            and child.func.id not in {"print", "exit", "SystemExit", "str", "int", "len", "range"}
+        ]
+        if unknown_calls:
+            return [
+                _finding(
+                    "SS-R015",
+                    path,
+                    target,
+                    unknown_calls[0].lineno,
+                    "failure branch delegates error output; review that delegated writer ends stderr "
+                    "with a JSON envelope containing ok=false and error.code",
+                    severity="warning",
+                )
+            ]
+    return [
+        _finding(
+            "SS-R015",
+            path,
+            target,
+            fallback_line,
+            "failure branch has no stderr JSON error envelope; fix: print ok=false with "
+            "error{code,message,retryable} as the last stderr line",
+        )
+    ]
+
+
+def _check_failures(path: Path, target: Path, tree: ast.AST, parents: dict) -> list[Finding]:
+    findings: list[Finding] = []
+    helpers, facts, kinds = _helper_analysis(tree)
+    branches = [(node, [node]) for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)]
+    branches.extend(_failure_if_branches(tree))
+    for branch, nodes in branches:
+        findings.extend(_check_fail_loud(nodes, path, target, facts))
+        handler = isinstance(branch, ast.ExceptHandler)
+        if handler and _handler_only_reraises(branch):
+            continue
+        if not handler and _branch_has_raise(nodes):
+            continue
+        function = _enclosing_function(branch, parents)
+        main = isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name == "main"
+        terminates, exits = _failure_termination(nodes, main, facts)
+        terminal = exits if handler else terminates
+        outputs = _failure_stderr_outputs(nodes, helpers)
+        if not outputs:
+            if terminal:
+                findings.extend(_missing_failure_output(nodes, path, target, branch.lineno, handler))
+            continue
+        line, _col, kind, node, payload = outputs[-1]
+        if kind == "helper":
+            intent = kinds[node.func.id]
+            status, detail = payload
+        else:
+            assignments = _local_dict_assignments(
+                [child for statement in nodes for child in ast.walk(statement)]
+            )
+            intent = _stderr_payload_kind(payload, assignments)
+            status, detail = _assess_envelope_expr(payload, assignments)
+        if not terminal and intent == "diagnostic":
+            continue
+        if not terminal and intent == "unknown":
+            findings.append(_finding(
+                "SS-R015", path, target, line,
+                "non-terminating branch writes dynamic stderr output; verify whether it is "
+                "a recoverable diagnostic or a failure envelope", severity="warning",
+            ))
+            continue
+        if status in {"invalid", "unknown"}:
+            severity = "warning" if status == "unknown" else "error"
+            findings.append(_finding("SS-R015", path, target, line, detail, severity=severity))
+        if not terminates:
+            findings.append(_finding(
+                "SS-R009", path, target, line,
+                "failure path prints an error envelope but does not exit non-zero",
+            ))
+    return findings
+
+
+def _argument_flags(node: ast.Call) -> tuple[bool | None, bool | None]:
+    unknown = any(kw.arg is None for kw in node.keywords)
+    required = boolean = None if unknown else False
+    for keyword in node.keywords:
+        value = keyword.value
+        if keyword.arg == "required":
+            required = bool(value.value) if isinstance(value, ast.Constant) else None
+        if keyword.arg == "action":
+            if isinstance(value, ast.Constant):
+                boolean = value.value in ("store_true", "store_false")
+            elif _call_name(value).endswith("BooleanOptionalAction"):
+                boolean = True
+            else:
+                boolean = None
+    return required, boolean
+
+
+def _argparse_options(tree: ast.AST) -> dict:
+    options: dict[str, dict] = {}
+    uses_argparse = dynamic = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node.func).rsplit(".", 1)[-1]
+        if name == "ArgumentParser":
+            uses_argparse = True
+        if name != "add_argument":
+            continue
+        uses_argparse = True
+        required, boolean = _argument_flags(node)
+        for arg in node.args:
+            if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+                dynamic = True
+                continue
+            raw = arg.value
+            if raw.startswith("-") and not ARG_LONG_OPTION_RE.fullmatch(raw):
+                continue
+            options[raw.removeprefix("--")] = {
+                "required": required,
+                "boolean": boolean,
+                "line": node.lineno,
+                "positional": not raw.startswith("--"),
+            }
+    return {"uses_argparse": uses_argparse, "options": options, "dynamic": dynamic}
+
+
+def _uses_stdin(tree) -> tuple[bool, int]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "stdin":
+            if isinstance(node.value, ast.Name) and node.value.id == "sys":
+                return True, node.lineno
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
+            return True, node.lineno
+    return False, 1
+
+
+def _uses_argv(tree) -> tuple[bool, int]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "argv":
+            if isinstance(node.value, ast.Name) and node.value.id == "sys":
+                return True, node.lineno
+    return False, 1
+
+
+def _check_invocation_contract(
+    target: Path, contract, parsed: list[tuple[Path, str, ast.AST]], manifest
+) -> list[Finding]:
+    if not isinstance(contract, dict):
+        return []
+    entrypoint: Path | None = None
+    if isinstance(manifest, dict) and isinstance(manifest.get("entrypoint"), str):
+        candidate = target / manifest["entrypoint"]
+        if candidate.is_file() and candidate.suffix == ".py":
+            entrypoint = candidate.resolve()
+    if entrypoint is None:
+        fallback = target / "scripts" / "run.py"
+        if fallback.is_file():
+            entrypoint = fallback
+    if entrypoint is None:
+        return []
+    entry = next((item for item in parsed if item[0].resolve() == entrypoint), None)
+    if entry is None:
+        return []
+    script_path, _source, tree = entry
+    findings = []
+    invocation = contract["invocation"]
+    arg_info = _argparse_options(tree)
+    stdin_used, stdin_line = _uses_stdin(tree)
+    if invocation == "argv" and stdin_used:
+        findings.append(_finding(
+            "SS-R016", script_path, target, stdin_line,
+            "entrypoint reads stdin but invocation_contract declares argv; "
+            "fix: switch contract to stdin or accept argv long options",
+        ))
+    if invocation == "stdin":
+        argv_used, argv_line = _uses_argv(tree)
+        if argv_used or arg_info["uses_argparse"]:
+            line = argv_line if argv_used else next(
+                (item["line"] for item in arg_info["options"].values()), 1
+            )
+            findings.append(_finding(
+                "SS-R016", script_path, target, line,
+                "entrypoint parses CLI arguments but invocation_contract declares stdin; "
+                "fix: switch contract to argv or read JSON from stdin",
+            ))
+        return findings
+
+    if arg_info["uses_argparse"]:
+        findings.extend(_check_argument_options(target, contract, arg_info))
+    return findings
+
+
+def _check_argument_options(target: Path, contract: dict, arg_info: dict) -> list[Finding]:
+    skill_md = target / "SKILL.md"
+    findings = []
+    options = arg_info["options"]
+    contract_props = contract.get("properties") or {}
+    contract_required = set(contract.get("required") or [])
+    positional = sorted(name for name, item in options.items() if item["positional"])
+    if positional:
+        findings.append(_finding(
+            "SS-R016", skill_md, target, contract["line"],
+            f"argv contract does not accept positional arguments {positional}; "
+            "fix: declare long options (--name) in both argparse and invocation_contract",
+        ))
+    arg_names = {name for name, item in options.items() if not item["positional"]}
+    missing = [] if arg_info["dynamic"] else sorted(set(contract_props) - arg_names)
+    undeclared = sorted(arg_names - set(contract_props))
+    if missing or undeclared:
+        findings.append(_finding(
+            "SS-R016", skill_md, target, contract["line"],
+            f"invocation_contract long options contradict entrypoint argparse "
+            f"(missing in script: {missing}, undeclared in contract: {undeclared}); "
+            "fix: make --long-option names match the contract",
+        ))
+    for name in sorted(set(contract_props) & arg_names):
+        item = options[name]
+        expected_required = name in contract_required
+        if item["required"] is not None and item["required"] != expected_required:
+            findings.append(_finding(
+                "SS-R016", skill_md, target, contract["required_line"],
+                f"option --{name} required mismatch: script required={item['required']} "
+                f"contract required={expected_required}; fix: align required fields",
+            ))
+        declared_type = (contract_props.get(name) or {}).get("type")
+        if item["boolean"] and declared_type not in {None, "boolean"}:
+            findings.append(_finding(
+                "SS-R016", skill_md, target, contract["line"],
+                f"option --{name} is a boolean flag in argparse but contract type={declared_type!r}; "
+                "fix: declare type: boolean",
+            ))
+        if declared_type == "boolean" and item["boolean"] is False:
+            findings.append(_finding(
+                "SS-R016", skill_md, target, contract["line"],
+                f"contract option --{name} is boolean but argparse expects a value; "
+                "fix: use action='store_true' or match the declared type",
+            ))
+    return findings
+
+
+def _payload_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Call) and _call_name(node.func) == "json.dumps" and node.args:
+        first = node.args[0]
+        if isinstance(first, ast.Name):
+            return first.id
+    return None
+
+
+def _write_payload_names(call: ast.Call) -> set[str]:
+    names: set[str] = set()
+    name = _call_name(call.func)
+    if name in {"json.dump", "json.dumps"}:
+        target = _payload_name(call.args[0]) if call.args else None
+    elif name == "print":
+        target = _payload_name(call.args[0]) if call.args else None
+    elif isinstance(call.func, ast.Attribute) and call.func.attr in {"write_text", "write_bytes"}:
+        target = _payload_name(call.args[0]) if call.args else None
+    elif isinstance(call.func, ast.Attribute) and call.func.attr == "write":
+        owner = _call_name(call.func.value)
+        if owner in {"sys.stderr", "sys.stdout"}:
+            return names
+        target = _payload_name(call.args[0]) if call.args else None
+    elif isinstance(call.func, ast.Attribute) and call.func.attr == "writelines":
+        target = None
+    elif name in {"open", "io.open"} or (
+        isinstance(call.func, ast.Attribute) and call.func.attr == "open"
+    ):
+        target = None
+    else:
+        target = None
+    if target:
+        names.add(target)
+    return names
+
+
+def _check_large_stdout(path: Path, target: Path, tree) -> list[Finding]:
+    findings = []
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        scoped = list(_scope_nodes(function))
+        write_payload: set[str] = set()
+        file_writes = False
+        for node in scoped:
+            if not isinstance(node, ast.Call):
+                continue
+            if _is_write_call(node) or _call_name(node.func) == "json.dump":
+                if _call_name(node.func) in {"print", "sys.stdout.write", "sys.stderr.write"}:
+                    continue
+                file_writes = True
+                write_payload |= _write_payload_names(node)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "write":
+                owner = _call_name(node.func.value)
+                if owner not in {"sys.stderr", "sys.stdout"}:
+                    file_writes = True
+                    write_payload |= _write_payload_names(node)
+        if not file_writes or not write_payload:
+            continue
+        for node in scoped:
+            if not isinstance(node, ast.Call):
+                continue
+            stdout_target = None
+            if _call_name(node.func) == "print":
+                file_keyword = next((kw for kw in node.keywords if kw.arg == "file"), None)
+                if file_keyword is None or _call_name(file_keyword.value) == "sys.stdout":
+                    stdout_target = _payload_name(node.args[0]) if node.args else None
+            elif _call_name(node.func) == "sys.stdout.write" and node.args:
+                stdout_target = _payload_name(node.args[0])
+            if stdout_target and stdout_target in write_payload:
+                findings.append(_finding(
+                    "SS-R017", path, target, node.lineno,
+                    "large result is written to a file and printed fully to stdout; "
+                    "fix: print a bounded summary and keep the full file as an attachment",
+                    severity="warning",
+                ))
+    return findings
+
+
+def _output_var_names(function) -> set[str]:
+    names: set[str] = set()
+    if function is None:
+        return names
+    assignments: list[tuple[list[ast.Name], ast.AST]] = []
+    for node in _scope_nodes(function):
+        if isinstance(node, ast.Assign):
+            targets = [target for target in node.targets if isinstance(target, ast.Name)]
+            assignments.append((targets, node.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            assignments.append(([node.target], node.value))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    assignments.append(([item.optional_vars], item.context_expr))
+    changed = True
+    while changed:
+        changed = False
+        for targets, value in assignments:
+            if not _output_dir_reference(names, value):
+                continue
+            for target in targets:
+                if target.id not in names:
+                    names.add(target.id)
+                    changed = True
+    return names
+
+
+def _output_dir_reference(names: set[str], node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id in names:
+            return True
+        if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            if "SKILL_OUTPUT_DIR" in child.value:
+                return True
+    return False
+
+
+def _data_dir_reference(data_vars: set[str], node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id in data_vars:
+            return True
+        if (
+            isinstance(child, ast.Constant)
+            and isinstance(child.value, str)
+            and "SKILL_DATA_DIR" in child.value
+        ):
+            return True
+    return False
+
+
+def _data_var_names(tree) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(child, ast.Constant)
+                and isinstance(child.value, str)
+                and "SKILL_DATA_DIR" in child.value
+                for child in ast.walk(node.value)
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        names.add(target.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+            and any(
+                isinstance(child, ast.Constant)
+                and isinstance(child.value, str)
+                and "SKILL_DATA_DIR" in child.value
+                for child in ast.walk(node.value)
+            )
+        ):
+            names.add(node.target.id)
+    return names
+
+
+def _model_data_scope(source: str, function, data_vars: set[str] | None = None) -> bool:
+    if function is None:
+        return "SKILL_DATA_DIR" in (source or "")
+    data_vars = data_vars or set()
+    for child in _scope_nodes(function):
+        if isinstance(child, ast.Name) and child.id in data_vars:
+            return True
+        if (
+            isinstance(child, ast.Constant)
+            and isinstance(child.value, str)
+            and "SKILL_DATA_DIR" in child.value
+        ):
+            return True
+    return False
+
+
+def _has_protection_markers(source: str, function) -> bool:
+    if function is None:
+        return False
+    for node in _scope_nodes(function):
+        if isinstance(node, ast.Call):
+            name = _call_name(node.func)
+            if name in {"os.replace", "os.rename", "fcntl.flock", "fcntl.lockf", "os.open"}:
+                if name != "os.open" or "O_EXCL" in _string_constants(node):
+                    return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"replace", "rename"}:
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+                    return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "lock", "acquire", "flock",
+            }:
+                return True
+            if _call_name(node.func).endswith(("Lock", "Semaphore")):
+                return True
+        if isinstance(node, ast.Attribute) and re.search(
+            r"revision|version|lock", node.attr, re.IGNORECASE
+        ):
+            return True
+        if isinstance(node, ast.Name) and re.search(
+            r"revision|version|lock", node.id, re.IGNORECASE
+        ):
+            return True
+    return False
+
+
+def _is_read_call(node: ast.Call) -> bool:
+    name = _call_name(node.func)
+    if name in {"open", "io.open"} or (
+        isinstance(node.func, ast.Attribute) and node.func.attr == "open"
+    ):
+        return not _is_write_call(node)
+    return isinstance(node.func, ast.Attribute) and node.func.attr in {"read_text", "read_bytes"}
+
+
+def _write_target(call: ast.Call) -> ast.AST | None:
+    if isinstance(call.func, ast.Attribute) and call.func.attr in {"write_text", "write_bytes"}:
+        return call.func.value
+    if _call_name(call.func) in {"open", "io.open"} or (
+        isinstance(call.func, ast.Attribute) and call.func.attr == "open"
+    ):
+        if call.args:
+            return call.args[0]
+        return next((kw.value for kw in call.keywords if kw.arg == "file"), None)
+    return None
+
+
+def _is_append_only_open(call: ast.Call) -> bool:
+    if not (
+        _call_name(call.func) in {"open", "io.open"}
+        or (isinstance(call.func, ast.Attribute) and call.func.attr == "open")
+    ):
+        return False
+    mode = _open_mode(call)
+    return "a" in mode and not any(flag in mode for flag in "wx+")
+
+
+def _check_shared_state(
+    path: Path, target: Path, source: str, tree, parents, data_vars, outputs,
+) -> list[Finding]:
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _is_write_call(node):
+            continue
+        if _is_append_only_open(node):
+            continue
+        function = _enclosing_function(node, parents)
+        if not _model_data_scope(source, function, data_vars):
+            continue
+        if _has_protection_markers(source, function):
+            continue
+        # Ordinary deliverables under SKILL_OUTPUT_DIR are not shared state.
+        output_names = outputs(function)
+        target_expr = _write_target(node)
+        if target_expr is not None and _output_dir_reference(output_names, target_expr):
+            continue
+        line_text = source.splitlines()[node.lineno - 1] if node.lineno <= len(source.splitlines()) else ""
+        if "SKILL_OUTPUT_DIR" in line_text:
+            continue
+        reads_in_scope = any(
+            isinstance(child, ast.Call) and _is_read_call(child)
+            for child in _scope_nodes(function or tree)
+        )
+        reason = (
+            "read-modify-write of shared SKILL_DATA_DIR state has no visible concurrency protection"
+            if reads_in_scope
+            else "direct overwrite of shared SKILL_DATA_DIR state is not atomic"
+        )
+        findings.append(_finding(
+            "SS-R018", path, target, node.lineno,
+            f"{reason}; fix: write a temp file + os.replace and use revision/CAS or a lock",
+            severity="warning",
+        ))
+    return findings
+
+
+_TEMP_PATH_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:temp|tmp|cache|staging)(?:[^a-z0-9]|$)|\.(?:part|tmp)(?:$|[^a-z0-9])"
+)
+
+
+def _pathish_markers(node: ast.AST) -> str:
+    parts: list[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            parts.append(child.id)
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            parts.append(child.value)
+    return " ".join(parts).lower()
+
+
+def _copy_destination(node: ast.Call) -> ast.AST | None:
+    if len(node.args) >= 2:
+        return node.args[1]
+    for keyword in node.keywords:
+        if keyword.arg in {"dst", "dest"}:
+            return keyword.value
+    return None
+
+
+def _copy_source(node: ast.Call) -> ast.AST | None:
+    return node.args[0] if node.args else None
+
+
+def _looks_temporary(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    return bool(_TEMP_PATH_RE.search(_pathish_markers(node)))
+
+
+def _file_suffixes(node: ast.AST | None) -> set[str]:
+    if node is None:
+        return set()
+    return {
+        Path(child.value).suffix.lower()
+        for child in ast.walk(node)
+        if isinstance(child, ast.Constant)
+        and isinstance(child.value, str)
+        and Path(child.value).suffix
+    }
+
+
+def _redundant_copy(node: ast.Call, outputs: set[str]) -> bool:
+    dest = _copy_destination(node)
+    src = _copy_source(node)
+    if dest is None or _looks_temporary(src) or not _output_dir_reference(outputs, dest):
+        return False
+    source_suffixes = _file_suffixes(src)
+    dest_suffixes = _file_suffixes(dest)
+    return not (source_suffixes and dest_suffixes and source_suffixes.isdisjoint(dest_suffixes))
+
+
+def _check_redundant_move(path: Path, target: Path, tree, parents, data_vars, outputs) -> list[Finding]:
+    findings = []
+    copy_calls = {"shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.move"}
+    delivered: set[tuple[ast.AST, str]] = set()
+    candidates: list[tuple[ast.AST, str, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node.func)
+        if name in copy_calls:
+            if _redundant_copy(node, outputs(_enclosing_function(node, parents))):
+                findings.append(_finding(
+                    "SS-R020", path, target, node.lineno,
+                    f"{name} copies a file into the output directory; "
+                    "fix: generate the final deliverable directly in SKILL_OUTPUT_DIR "
+                    "(ignore intentional format conversion/cache copies)", severity="warning",
+                ))
+            continue
+        if not _is_write_call(node):
+            continue
+        function = _enclosing_function(node, parents)
+        dest = _write_target(node)
+        if function is None or dest is None:
+            continue
+        names = [
+            item.value for item in ast.walk(node)
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            and item.value.endswith((".json", ".md", ".html", ".csv", ".txt", ".pdf", ".xlsx"))
+        ]
+        if _output_dir_reference(outputs(function), dest):
+            delivered.update((function, filename) for filename in names)
+        elif names and not (_is_append_only_open(node) or _looks_temporary(dest)
+                            or _data_dir_reference(data_vars, dest)):
+            candidates.append((function, names[0], node.lineno))
+    for function, filename, line in candidates:
+        if (function, filename) in delivered:
+            findings.append(_finding(
+                "SS-R020", path, target, line,
+                f"same final filename {filename!r} is written outside and inside the output directory; "
+                "fix: generate the final deliverable directly in SKILL_OUTPUT_DIR", severity="warning",
+            ))
+    return findings
+
+
+def _check_instruction_size(target: Path) -> list[Finding]:
+    path = target / "SKILL.md"
+    if not path.is_file():
+        return []
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size < INSTRUCTION_WARN_BYTES:
+        return []
+    return [_finding(
+        "SS-R019", path, target, 1,
+        f"SKILL.md is {size} bytes (warning line {INSTRUCTION_WARN_BYTES}); "
+        "fix: split detailed guidance into references/ (import hard limit stays unchanged)",
+        severity="warning",
+    )]
+
 
 def _check_python(path: Path, target: Path, source: str, tree, expected_name) -> list[Finding]:
     parents = _index_parents(tree)
@@ -625,7 +1994,19 @@ def _check_python(path: Path, target: Path, source: str, tree, expected_name) ->
     findings += _check_direct_http(path, target, tree)
     findings += _check_manual_headers(path, target, tree)
     findings += _check_subprocess_requests(path, target, tree)
-    findings += _check_fail_loud(path, target, tree)
+    findings += _check_failures(path, target, tree, parents)
+    findings += _check_large_stdout(path, target, tree)
+    data_vars = _data_var_names(tree)
+    module_outputs = _output_var_names(tree)
+    scoped_outputs = {None: module_outputs}
+
+    def outputs(function: ast.AST | None) -> set[str]:
+        if function not in scoped_outputs:
+            scoped_outputs[function] = module_outputs | _output_var_names(function)
+        return scoped_outputs[function]
+
+    findings += _check_shared_state(path, target, source, tree, parents, data_vars, outputs)
+    findings += _check_redundant_move(path, target, tree, parents, data_vars, outputs)
     findings += _check_output_dir(path, target, source, tree, parents)
     findings += _check_session_manager(path, target, tree, expected_name)
     return findings
@@ -635,7 +2016,7 @@ def _check_python(path: Path, target: Path, source: str, tree, expected_name) ->
 # text checks and report
 # --------------------------------------------------------------------------- #
 
-def _check_text_secrets(target: Path, files) -> list[Finding]:
+def _check_internal_urls(target: Path, files) -> list[Finding]:
     findings = []
     for path in files:
         if path.suffix.lower() not in TEXT_SUFFIXES or path.is_symlink():
@@ -647,9 +2028,6 @@ def _check_text_secrets(target: Path, files) -> list[Finding]:
         for number, line in enumerate(lines, 1):
             if INTERNAL_URL_RE.search(line):
                 findings.append(_finding("SS-R012", path, target, number, "hard-coded internal URL"))
-            match = CREDENTIAL_RE.search(line)
-            if match and not any(marker in match.group("value").lower() for marker in PLACEHOLDER_MARKERS):
-                findings.append(_finding("SS-R012", path, target, number, "hard-coded credential"))
     return findings
 
 
@@ -668,9 +2046,13 @@ def check_skill(target: Path) -> list[Finding]:
     files = _iter_files(target)
     findings = _check_file_types(target, files)
     manifest = _load_manifest(target, findings)
-    frontmatter, frontmatter_line = _load_frontmatter(target, findings)
+    executable = (isinstance(manifest, dict) and "entrypoint" in manifest) or any(
+        path.parent == target / "scripts" and path.suffix.lower() in SCRIPT_SUFFIXES for path in files
+    )
+    frontmatter, frontmatter_line, contract = _load_frontmatter(target, findings, executable)
     findings += _check_manifest_fields(target, manifest)
     findings += _check_identity(target, manifest, frontmatter, frontmatter_line)
+    findings += _check_instruction_size(target)
 
     parsed = []
     for path in files:
@@ -686,9 +2068,10 @@ def check_skill(target: Path) -> list[Finding]:
     elif isinstance(frontmatter, str):
         expected_name = frontmatter
     findings += _check_platform_usage(target, manifest, parsed)
+    findings += _check_invocation_contract(target, contract, parsed, manifest)
     for path, source, tree in parsed:
         findings += _check_python(path, target, source, tree, expected_name)
-    findings += _check_text_secrets(target, files)
+    findings += _check_internal_urls(target, files)
     return _deduplicate(findings)
 
 
@@ -759,6 +2142,12 @@ def _render_markdown(target: Path, findings: list[Finding]) -> str:
 
 
 def _write_report(path: Path, text: str) -> bool:
+    env_out = (os.environ.get("SKILL_OUTPUT_DIR") or "").strip()
+    if env_out:
+        root = os.path.realpath(env_out)
+        if os.path.commonpath([root, os.path.realpath(str(path))]) != root:
+            sys.stderr.write("self-skill-review: report path must be inside SKILL_OUTPUT_DIR\n")
+            return False
     try:
         path.write_text(text, encoding="utf-8")
     except OSError as exc:

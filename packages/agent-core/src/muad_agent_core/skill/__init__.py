@@ -35,7 +35,14 @@ from .draft_shell import (
     extract_draft_archive,
 )
 from .executor import ScriptSkillExecutor
-from .invocation import SkillInvocationError, validate_skill_invocation
+from .invocation import (
+    CONTRACT_INVALID,
+    CONTRACT_MISSING,
+    SkillContractError,
+    SkillInvocationError,
+    guard_skill_invocation,
+    validate_skill_invocation,
+)
 from .outputs import (
     ASSESSMENT_REASONS,
     OutputAssessmentReason,
@@ -86,6 +93,9 @@ __all__ = [
     "apply_output_report",
     "assess_skill_outputs",
     "output_registration_report",
+    "CONTRACT_INVALID",
+    "CONTRACT_MISSING",
+    "SkillContractError",
     "SkillInvocationError",
     "SkillManifest",
     "SkillOutputLimitError",
@@ -97,5 +107,6 @@ __all__ = [
     "checksum_file",
     "collect_outputs",
     "collect_outputs_async",
+    "guard_skill_invocation",
     "validate_skill_invocation",
 ]

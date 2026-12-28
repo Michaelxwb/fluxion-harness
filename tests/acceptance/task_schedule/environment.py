@@ -310,6 +310,7 @@ def seed_v2_schedule(
     next_fire_at: datetime | None = None,
     name: str | None = None,
     input_template: dict[str, Any] | None = None,
+    agent_prompt: str | None = None,
     with_submission_event: bool = False,
 ) -> str:
     """直插 v2 Schedule + Revision + DeliveryRoute（创建入口已是 Draft + 确认）。
@@ -322,7 +323,7 @@ def seed_v2_schedule(
         "channel": "WECOM",
         "bot_id": getattr(live_stack, "bot_id", "e2e-no-bot"),
         "external_user_id": "e2e-external-user",
-        "external_conversation_id": "e2e-conversation",
+        "external_conversation_id": str(schedule_id) if agent_prompt is not None else "e2e-conversation",
     }
     payload = {
         "kind": "SKILL_PLAN",
@@ -331,6 +332,8 @@ def seed_v2_schedule(
         "argv": [],
         "window": {"kind": "DAY", "offset": 0},
     }
+    if agent_prompt is not None:
+        payload = {"kind": "AGENT_TURN", "prompt": agent_prompt, "tools_allow": []}
 
     async def seed(factory: Any) -> None:
         async with factory() as session, session.begin():
@@ -340,13 +343,14 @@ def seed_v2_schedule(
                     "(id, tenant_id, channel, bot_id, platform_user_id, external_user_id, "
                     " external_conversation_id, route_json, route_hash, status, is_deleted) "
                     "VALUES (:id, :tenant, 'WECOM', :bot_id, :user_id, 'e2e-external-user', "
-                    " 'e2e-conversation', CAST(:route_json AS jsonb), :route_hash, 'ACTIVE', false)"
+                    " :conversation, CAST(:route_json AS jsonb), :route_hash, 'ACTIVE', false)"
                 ),
                 {
                     "id": route_id,
                     "tenant": live_stack.tenant_id,
                     "bot_id": getattr(live_stack, "bot_id", "e2e-no-bot"),
                     "user_id": live_stack.platform_user_id,
+                    "conversation": route_json["external_conversation_id"],
                     "route_json": json.dumps(route_json),
                     "route_hash": "sha256:" + route_id.hex,
                 },
@@ -375,15 +379,17 @@ def seed_v2_schedule(
                     " payload_kind, payload_json, session_target, tools_policy_json, delivery_intent, "
                     " delivery_route_id, preflight_json, created_by, "
                     " is_deleted) "
-                    "VALUES (:id, :tenant, :schedule_id, 1, 'SKILL', 'e2e schedule', 'e2e schedule', "
+                    "VALUES (:id, :tenant, :schedule_id, 1, :mode, 'e2e schedule', 'e2e schedule', "
                     " :recurrence_kind, :cron, :run_at, 'Asia/Shanghai', '{}'::jsonb, '{}'::jsonb, "
-                    " 'SKILL_PLAN', CAST(:payload AS jsonb), 'isolated', '{}'::jsonb, 'PUSH', "
+                    " :kind, CAST(:payload AS jsonb), 'isolated', '{}'::jsonb, 'PUSH', "
                     " :route_id, '{}'::jsonb, :owner, false)"
                 ),
                 {
                     "id": revision_id,
                     "tenant": live_stack.tenant_id,
                     "schedule_id": schedule_id,
+                    "mode": "AGENTIC" if agent_prompt is not None else "SKILL",
+                    "kind": payload["kind"],
                     "recurrence_kind": recurrence_kind,
                     "cron": cron,
                     "run_at": run_at,

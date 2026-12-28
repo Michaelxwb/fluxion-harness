@@ -512,3 +512,26 @@ def test_pending_tool_calls_must_be_unique_in_the_checkpoint() -> None:
     watermark = _watermark("call-1")
     with pytest.raises(ValueError, match="call_id"):
         RunnerCheckpoint(pending_tool_calls=(watermark, watermark))
+
+
+async def test_final_turn_persists_once_and_only_advances_consumed_events_after_model() -> None:
+    class Incoming(RecordingEvents):
+        async def drain_ready(self, cursor: int, limit: int) -> ExecutionEventBatch:
+            self.drains += 1
+            if self.drains == 2:
+                return ExecutionEventBatch((ModelMessage(ModelRole.USER, "update"),), 7)
+            return ExecutionEventBatch((), cursor)
+
+        async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> WaitDecision:
+            self.checkpoints.append(checkpoint)
+            return WaitDecision.FINISH
+
+    events = Incoming("incoming")
+    runner = AgentRunner(
+        provider=ScriptedModelProvider([_text("first"), _text("done")]),
+        registry=_registry([]),
+        runtime_events=events,
+    )
+    result = await runner.run(AgentRunRequest(model_id="m", instructions="i"))
+    assert result.final_text == "done"
+    assert [(cp.turns, cp.consumed_event_seq) for cp in events.checkpoints] == [(1, 0), (2, 7)]

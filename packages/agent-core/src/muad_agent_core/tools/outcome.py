@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -354,7 +355,7 @@ class ExecutionOutcome:
     control: FailureControl = field(default_factory=FailureControl)
     evidence: ExecutionEvidence = field(default_factory=ExecutionEvidence)
     execution_status: SkillCallStatus | None = None
-    review_progress: tuple[str, int, int] | None = None
+    review_progress: tuple[str, int, int, int, str] | None = None
     customer_options: tuple[dict[str, str], ...] = ()
     #: 输出边界失败的中立产物引用/必需产物登记完整性（不依赖 Runtime 私有类型）。
     artifact_refs: tuple[FailureArtifactRef, ...] = ()
@@ -686,24 +687,24 @@ def _last_json_object(text: str) -> dict[str, Any] | None:
 
 def _failure_envelope(stderr: str) -> tuple[str | None, str, bool | None]:
     envelope = _last_json_object(stderr)
-    if envelope is None:
-        return None, "", None
-    if envelope.get("ok") is not False and "error" not in envelope and "code" not in envelope:
+    if envelope is None or envelope.get("ok") is not False:
         return None, "", None
     nested = envelope.get("error")
-    source: Mapping[str, Any] = nested if isinstance(nested, Mapping) else envelope
-    raw_code = source.get("code")
-    code = raw_code if isinstance(raw_code, str) and raw_code else None
-    message = source.get("message")
-    retryable = source.get("retryable")
+    if not isinstance(nested, Mapping):
+        return None, "", None
+    raw_code = nested.get("code")
+    if not isinstance(raw_code, str) or not raw_code.strip():
+        return None, "", None
+    message = nested.get("message")
+    retryable = nested.get("retryable")
     return (
-        code,
+        raw_code.strip(),
         message if isinstance(message, str) else "",
         retryable if isinstance(retryable, bool) else None,
     )
 
 
-def _review_progress(result: object) -> tuple[str, int, int] | None:
+def _review_progress(result: object) -> tuple[str, int, int, int, str] | None:
     if not isinstance(result, Mapping):
         return None
     draft = result.get("reviewed_draft")
@@ -711,9 +712,26 @@ def _review_progress(result: object) -> tuple[str, int, int] | None:
     if not isinstance(draft, Mapping) or not isinstance(summary, Mapping):
         return None
     draft_id, revision, errors = draft.get("draft_id"), draft.get("revision"), summary.get("errors")
-    if isinstance(draft_id, str) and type(revision) is int and type(errors) is int:
-        return draft_id, revision, errors
-    return None
+    if not (isinstance(draft_id, str) and type(revision) is int and type(errors) is int):
+        return None
+    warnings = summary.get("warnings")
+    if type(warnings) is not int:
+        warnings = 0
+    fingerprint = summary.get("fingerprint")
+    findings = result.get("findings")
+    canonical = json.dumps(
+        {
+            "errors": errors,
+            "warnings": warnings,
+            "fingerprint": fingerprint if isinstance(fingerprint, str) else "",
+            "findings": findings if isinstance(findings, list) else [],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return draft_id, revision, errors, warnings, digest
 
 
 def _customer_options(result: object) -> tuple[dict[str, str], ...]:

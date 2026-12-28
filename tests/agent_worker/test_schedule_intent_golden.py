@@ -21,6 +21,8 @@ from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
 from muad_agent_runtime.application.task_client import TaskSubmissionContext
 from muad_agent_runtime.application.task_tools import (
     DRAFT_SCHEDULE_TOOL,
+    DRAFT_SCHEDULE_UPDATE_TOOL,
+    PROMOTE_RUN_TOOL,
     BackgroundTaskToolSet,
 )
 from muad_contracts import (
@@ -165,6 +167,24 @@ def test_tool_description_carries_the_intent_tree_without_a_mode_choice() -> Non
     assert "mode" not in payload_schema["properties"]
     assert payload_schema["required"] == []
     assert "mode" not in definition.input_schema["properties"]
+
+
+def test_proposals_share_confirmation_rules_and_keep_distinct_inputs() -> None:
+    registry = _registry(RecordingDraftClient())
+    create, update, promote = (
+        registry.get(name)
+        for name in (DRAFT_SCHEDULE_TOOL, DRAFT_SCHEDULE_UPDATE_TOOL, PROMOTE_RUN_TOOL)
+    )
+    assert "latest preview in a later turn" in create.description
+    assert "missing required values" in create.description
+    assert "Never confirm it yourself" in create.description
+    assert "Omit delivery" in update.description and "existing intent and target" in update.description
+    assert "successful execute(target=skill)" in promote.description
+    assert "{{previous_day}}" in promote.description
+    delivery = create.input_schema["properties"]["delivery"]
+    for tool in (update, promote):
+        assert "Runtime supplies" not in tool.description
+        assert tool.input_schema["properties"]["delivery"] == delivery
 
 
 async def test_daily_report_golden_case_compiles_to_skill_plan() -> None:

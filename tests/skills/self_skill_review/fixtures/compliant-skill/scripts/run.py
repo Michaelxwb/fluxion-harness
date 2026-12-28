@@ -55,5 +55,18 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        print(json.dumps({"ok": False}), file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "DEMO_FAILED",
+                        "message": "business request failed",
+                        "retryable": False,
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
         sys.exit(1)

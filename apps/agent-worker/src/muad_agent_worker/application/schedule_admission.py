@@ -34,14 +34,15 @@ from muad_agent_core.memory.selection import (
 from muad_agent_core.prompt import render_time_variables
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
 from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_contracts import (
     SCHEDULE_SNAPSHOT_SCHEMA_VERSION,
     TASK_PROMPT_TEMPLATE_VERSION,
     AgentTurnPayload,
-    ReminderPayload,
     ScheduleAdmissionMaterials,
     ScheduleAdmissionRequest,
     ScheduleMode,
+    SchedulePayload,
     ScheduleSnapshotInvalid,
     ScheduleSnapshotTooLarge,
     SkillInvocationContract,
@@ -69,6 +70,7 @@ from muad_logging import get_logger
 from pydantic import ValidationError
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ..infrastructure.models.task import (
     DeliveryRoute,
@@ -76,7 +78,7 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
-from ..metrics import TASK_SNAPSHOT_BYTES_METRIC, record_gauge
+from ..metrics import TASK_SNAPSHOT_BYTES_METRIC, record_gauge, structured_log_fields
 from ..scheduler.client import ScheduleMaterialsError, ScheduleMaterialsProtocol
 from ..scheduler.templates import (
     prompt_window,
@@ -87,28 +89,6 @@ from ..scheduler.templates import (
 )
 
 logger = get_logger(__name__)
-
-#: 永久错误：同一依赖不修复就永远不会再成功。
-PERMANENT_ADMISSION_CODES = frozenset(
-    {
-        "AGENT_MISSING",
-        "AGENT_DISABLED",
-        "GRANT_REVOKED",
-        "SKILL_MISSING",
-        "SKILL_DISABLED",
-        "ARTIFACT_MISSING",
-        "MODEL_MISSING",
-        "MODEL_DISABLED",
-        "CREDENTIAL_MISSING",
-        "TOOL_MISSING",
-        "TOOL_REVOKED",
-        "SCHEMA_INCOMPATIBLE",
-        "ASYNC_OPERATION_UNAVAILABLE",
-        "SNAPSHOT_TOO_LARGE",
-        "SKILL_CONTRACT_MISSING",
-        "SKILL_ARGS_INVALID",
-    }
-)
 
 #: 临时错误：下一次 occurrence 可能自愈。
 TRANSIENT_ADMISSION_CODES = frozenset({"RESOLVE_UNAVAILABLE", "DB_TIMEOUT", "NETWORK_TIMEOUT"})
@@ -121,6 +101,8 @@ REPAIR_ACTIONS: dict[str, str] = {
     "SKILL_MISSING": "UPDATE_SCHEDULE_DEPENDENCY",
     "SKILL_DISABLED": "UPDATE_SCHEDULE_DEPENDENCY",
     "ARTIFACT_MISSING": "REIMPORT_SKILL",
+    "ARTIFACT_INVALID": "REIMPORT_SKILL",
+    "WILDCARD_NOT_SUPPORTED": "PROVIDE_TOOL_NAME",
     "MODEL_MISSING": "CONFIGURE_AGENT_MODEL",
     "MODEL_DISABLED": "CONFIGURE_AGENT_MODEL",
     "CREDENTIAL_MISSING": "RESTORE_MODEL_CREDENTIAL",
@@ -134,6 +116,14 @@ REPAIR_ACTIONS: dict[str, str] = {
     "SNAPSHOT_TOO_LARGE": "REDUCE_SCHEDULE_DEPENDENCIES",
     "SCHEDULE_DELIVERY_UNSUPPORTED": "CHANGE_DELIVERY_INTENT",
     "RESOLVE_UNAVAILABLE": "RETRY_LATER",
+}
+PERMANENT_ADMISSION_CODES = frozenset(REPAIR_ACTIONS).difference(TRANSIENT_ADMISSION_CODES)
+
+# 同一原因按 Console 解析到的依赖类型可能有不同的修复动作。
+_ALTERNATE_REPAIRS = {
+    "AGENT_MISSING": "ENABLE_AGENT",
+    "GRANT_REVOKED": "UPDATE_SCHEDULE_DEPENDENCY",
+    "SCHEMA_INCOMPATIBLE": "RESTORE_TOOL_GRANT",
 }
 
 #: 主动投递（PUSH）能力来自**共享契约**的通道词表，核心域不得写死渠道名
@@ -160,6 +150,24 @@ class RevisionDelivery:
     route_active: bool
 
 
+# Fire 和 Resume 都在查询会话外使用修订，禁止隐式补查预览及其他未选字段。
+ADMISSION_REVISION_COLUMNS = load_only(
+    TaskScheduleRevision.id,
+    TaskScheduleRevision.mode,
+    TaskScheduleRevision.recurrence_kind,
+    TaskScheduleRevision.cron_expr,
+    TaskScheduleRevision.run_at,
+    TaskScheduleRevision.timezone,
+    TaskScheduleRevision.schedule_policy,
+    TaskScheduleRevision.payload_kind,
+    TaskScheduleRevision.payload_json,
+    TaskScheduleRevision.context_json,
+    TaskScheduleRevision.session_target,
+    TaskScheduleRevision.delivery_intent,
+    raiseload=True,
+)
+
+
 async def load_revision_delivery(
     session: AsyncSession,
     *,
@@ -171,6 +179,7 @@ async def load_revision_delivery(
     row = (
         await session.execute(
             select(TaskScheduleRevision, DeliveryRoute.channel)
+            .options(ADMISSION_REVISION_COLUMNS)
             .select_from(TaskScheduleRevision)
             .outerjoin(
                 DeliveryRoute,
@@ -250,15 +259,13 @@ class AdmissionRequest:
     delivery_intent: str | None = None
     delivery_channel: str | None = None
     #: SKILL_PLAN 本次 occurrence 的渲染事实（design §10.6）：`input` 只走 stdin，`argv`
-    #: 追加到脚本，`window` 是数据窗口。只有 Fire 传入 `scheduled_at` 时才会渲染；生命周期
-    #: 的准入只校验依赖，不落快照。
+    #: 追加到脚本，`window` 是数据窗口。预检与恢复按下一次计划槽渲染，只有 Fire 落快照。
     plan_input: dict[str, Any] = field(default_factory=dict)
     argv: tuple[str, ...] = ()
     window: dict[str, Any] | None = None
     #: AGENT_TURN 在准入时一次渲染并冻结的 prompt；Fire 只读，不再二次渲染。
     prompt: str | None = None
-    #: 只在 occurrence 准入（Fire/Draft preflight）校验渲染后的契约参数；
-    #: 生命周期准入没有 occurrence，不拿模板值做值校验。
+    #: 有实际计划槽时校验渲染后的契约参数。
     validate_skill_args: bool = False
 
 
@@ -269,13 +276,16 @@ def classify_failure(code: str, data: dict[str, Any] | None = None) -> Admission
     的任务直接判死；连续临时失败由调度侧按阈值升级。
     """
     payload = data or {}
-    admission_code = payload.get("admission_code")
-    resolved = admission_code if isinstance(admission_code, str) and admission_code else code
-    permanent = resolved in PERMANENT_ADMISSION_CODES
-    repair = payload.get("repair")
-    if not isinstance(repair, str) or not repair:
-        repair = REPAIR_ACTIONS.get(resolved, "RETRY_LATER")
-    return AdmissionError(code=resolved, permanent=permanent, repair=repair)
+    resolved = payload.get("admission_code", code)
+    if not isinstance(resolved, str) or resolved not in PERMANENT_ADMISSION_CODES:
+        if not isinstance(resolved, str) or resolved not in TRANSIENT_ADMISSION_CODES:
+            resolved = "RESOLVE_UNAVAILABLE"
+        return AdmissionError(resolved, False, "RETRY_LATER")
+    repair = REPAIR_ACTIONS[resolved]
+    alternate = _ALTERNATE_REPAIRS.get(resolved)
+    if alternate and payload.get("repair") == alternate:
+        repair = alternate
+    return AdmissionError(resolved, True, repair)
 
 
 def delivery_capability_error(
@@ -303,6 +313,56 @@ class AdmissionRejected(Exception):
         self.error = error
 
 
+def _revision_error(
+    tenant_id: str, revision_id: UUID, source: str, error_type: str, path: str
+) -> AdmissionRejected:
+    error = classify_failure("SCHEMA_INCOMPATIBLE")
+    logger.warning(
+        "schedule_revision_invalid",
+        extra=structured_log_fields(
+            tenant_id=tenant_id, revision_id=str(revision_id), code=error.code,
+            source=source, error_type=error_type, reason=path,
+        ),
+    )
+    return AdmissionRejected(error)
+
+
+def render_agent_turn(
+    prompt: str, scheduled_at: datetime, timezone: str, calendar: str
+) -> tuple[str, dict[str, Any]]:
+    try:
+        rendered = render_time_variables(
+            prompt, at=scheduled_at, timezone=timezone,
+            workday_calendar=WorkdayCalendar(calendar),
+        )
+    except ValueError:
+        raise AppError(ErrorCode.SCHEDULE_PARAMETER_INCOMPLETE) from None
+    return rendered, prompt_window(prompt, scheduled_at, timezone, calendar)
+
+
+def _render_payload(
+    payload: SchedulePayload, scheduled_at: datetime | None, timezone: str, calendar: str
+) -> tuple[dict[str, Any], tuple[str, ...], str | None, dict[str, Any] | None]:
+    if isinstance(payload, SkillPlanPayload):
+        argv = list(payload.argv)
+        validate_input_template({"input": payload.input, "argv": argv})
+        window = payload.window.model_dump(mode="json")
+        if scheduled_at is None:
+            return dict(payload.input), tuple(argv), None, window
+        return (
+            render_input_template(payload.input, scheduled_at, timezone, calendar),
+            tuple(render_argv(argv, scheduled_at, timezone, calendar)),
+            None,
+            window,
+        )
+    if isinstance(payload, AgentTurnPayload):
+        if scheduled_at is not None:
+            prompt, window = render_agent_turn(payload.prompt, scheduled_at, timezone, calendar)
+            return {}, (), prompt, window
+        validate_prompt_template(payload.prompt)
+    return {}, (), None, None
+
+
 def admission_request_from_revision(
     revision: TaskScheduleRevision,
     *,
@@ -317,82 +377,35 @@ def admission_request_from_revision(
     """把不可变 Revision 的 payload 解析成准入请求；结构不合法即 `SCHEMA_INCOMPATIBLE`。
 
     `scheduled_at` 是本次 occurrence 的计划时刻：SKILL_PLAN 用它按 Revision 的 IANA 时区渲染
-    `{{fire_date}}` 等变量，然后随快照一起冻结。生命周期准入不落快照，因此不传。
+    `{{fire_date}}` 等变量，然后随快照一起冻结。恢复时使用下一个可触发槽，已到终点则只校验模板。
     """
-    incompatible = AdmissionError(
-        "SCHEMA_INCOMPATIBLE", True, REPAIR_ACTIONS["SCHEMA_INCOMPATIBLE"]
-    )
     try:
         payload = parse_schedule_payload(revision.payload_json)
-    except ValidationError as exc:
-        raise AdmissionRejected(incompatible) from exc
+    except ValidationError:
+        raise _revision_error(
+            tenant_id, revision.id, "revision", "invalid_payload", "/payload_json"
+        ) from None
     mode = derive_schedule_mode(payload)
     if payload.kind != revision.payload_kind or mode.value != revision.mode:
-        raise AdmissionRejected(incompatible)
-    base: dict[str, Any] = {
-        "tenant_id": tenant_id,
-        "agent_id": agent_id,
-        "actor_user_id": actor_user_id,
-        "mode": mode,
-        "schedule_revision_id": revision.id,
-        "deadline_at": deadline_at,
-        "delivery_intent": revision.delivery_intent,
-        "delivery_channel": delivery_channel,
-        "validate_skill_args": scheduled_at is not None,
-    }
-    if isinstance(payload, ReminderPayload):
-        return AdmissionRequest(**base)
-    if isinstance(payload, SkillPlanPayload):
-        try:
-            validate_input_template({"input": payload.input, "argv": list(payload.argv)})
-        except AppError as exc:
-            raise AdmissionRejected(incompatible) from exc
-        plan_input = dict(payload.input)
-        argv = tuple(payload.argv)
-        if scheduled_at is not None:
-            plan_input = render_input_template(
-                payload.input, scheduled_at, revision.timezone, workday_calendar
-            )
-            argv = tuple(
-                render_argv(list(payload.argv), scheduled_at, revision.timezone, workday_calendar)
-            )
-        return AdmissionRequest(
-            **base,
-            skill_id=payload.skill_id,
-            plan_input=plan_input,
-            argv=argv,
-            window=payload.window.model_dump(mode="json"),
-        )
-    assert isinstance(payload, AgentTurnPayload)
+        raise _revision_error(tenant_id, revision.id, "revision", "mode_mismatch", "/mode")
     try:
-        validate_prompt_template(payload.prompt)
-        prompt = (
-            render_time_variables(
-                payload.prompt,
-                at=scheduled_at,
-                timezone=revision.timezone,
-                workday_calendar=WorkdayCalendar(workday_calendar),
-            )
-            if scheduled_at is not None
-            else None
+        plan_input, argv, prompt, window = _render_payload(
+            payload, scheduled_at, revision.timezone, workday_calendar
         )
-        window = (
-            prompt_window(
-                payload.prompt, scheduled_at, revision.timezone, workday_calendar
-            )
-            if scheduled_at is not None
-            else None
-        )
-    except (AppError, ValueError) as exc:
-        raise AdmissionRejected(incompatible) from exc
+    except (AppError, ValueError):
+        raise _revision_error(
+            tenant_id, revision.id, "template", "invalid_template", "/payload_json"
+        ) from None
+    agentic = payload if isinstance(payload, AgentTurnPayload) else None
     return AdmissionRequest(
-        **base,
-        tool_allowlist=tuple(payload.allowlist_entries()),
-        # 具体预算在 admission 时从 PlatformSettings.agent 解析；payload 只引用来源。
-        budget={},
-        context={"prompt_hash": _canonical_hash({"prompt": payload.prompt})},
-        prompt=prompt,
-        window=window,
+        tenant_id=tenant_id, agent_id=agent_id, actor_user_id=actor_user_id, mode=mode,
+        schedule_revision_id=revision.id, deadline_at=deadline_at,
+        delivery_intent=revision.delivery_intent, delivery_channel=delivery_channel,
+        validate_skill_args=scheduled_at is not None,
+        skill_id=payload.skill_id if isinstance(payload, SkillPlanPayload) else None,
+        plan_input=plan_input, argv=argv, prompt=prompt, window=window,
+        tool_allowlist=tuple(agentic.allowlist_entries()) if agentic else (),
+        context={"prompt_hash": _canonical_hash({"prompt": agentic.prompt})} if agentic else {},
     )
 
 
@@ -552,7 +565,10 @@ def _snapshot_budget(
     `max_tokens=0` 表示执行级累计不限制；单次请求仍由模型参数约束。
     """
     agent = settings.agent
-    retry_safety = frozen_retry_safety(materials.agent.runtime_config.get("budget", {}))
+    budget = materials.agent.runtime_config.get("budget", {})
+    if not isinstance(budget, dict):
+        raise ScheduleSnapshotInvalid("invalid_schema", "/agent/runtime_config/budget")
+    retry_safety = frozen_retry_safety(budget)
     return SnapshotBudget(
         max_steps=agent.max_turns,
         max_tool_calls=agent.max_tool_calls,
@@ -636,6 +652,75 @@ def _skill_contract_error(
     return None
 
 
+def _snapshot_model(materials: ScheduleAdmissionMaterials, policy: Mapping[str, Any]) -> SnapshotModel:
+    model = materials.model
+    return SnapshotModel(
+        id=model.id,
+        revision=model.revision,
+        deployment_id=model.deployment_id,
+        policy_hash=_canonical_hash(policy),
+        model_json={
+            "model_id": model.model_id,
+            "protocol": model.protocol,
+            "params": dict(model.params),
+            **({"base_url": model.base_url} if model.base_url else {}),
+        },
+        pool_members=list(model.pool_members),
+        summary_model=model.summary_model,
+    )
+
+
+def _assemble_snapshot(
+    materials: ScheduleAdmissionMaterials, request: AdmissionRequest,
+    settings: PlatformSettings, memory: SnapshotMemory | None,
+) -> dict[str, Any]:
+    policy = dict(materials.policy)
+    policy["adjudication"] = AdjudicationConfigResolver.resolve().frozen_payload()
+    return build_schedule_snapshot(
+        mode=request.mode,
+        agent=SnapshotAgent(
+            id=materials.agent.id,
+            key=materials.agent.key,
+            revision=materials.agent.revision,
+            instructions=materials.agent.instructions,
+            runtime_config=dict(materials.agent.runtime_config),
+        ),
+        model=_snapshot_model(materials, policy),
+        max_snapshot_bytes=settings.schedule.max_snapshot_bytes,
+        policy=policy,
+        skills=_snapshot_skills(
+            materials,
+            workspace={
+                "tenant_id": request.tenant_id,
+                "user_id": str(request.actor_user_id),
+                "agent_id": str(request.agent_id),
+            },
+        ),
+        tools=_snapshot_tools(materials),
+        mcp=_snapshot_mcp(materials),
+        memory=memory,
+        budget=_snapshot_budget(materials, request, settings),
+        allowlist=(
+            _material_allowlist(materials)
+            if request.mode is ScheduleMode.AGENTIC and not request.tool_allowlist
+            else [allowlist_key(entry) for entry in request.tool_allowlist]
+        ),
+        prompt_template={"version": TASK_PROMPT_TEMPLATE_VERSION, "source": "agent.instructions"},
+        context={
+            **request.context,
+            **({"prompt": request.prompt} if request.prompt is not None else {}),
+        },
+        grants=SnapshotGrants(
+            agent_access=materials.grants.agent_access,
+            skill_grants=list(materials.grants.skill_ids),
+            mcp_grants=list(materials.grants.mcp_server_ids),
+        ),
+        plan_input=request.plan_input,
+        argv=request.argv,
+        window=request.window,
+    )
+
+
 def build_snapshot(
     materials: ScheduleAdmissionMaterials, request: AdmissionRequest, settings: PlatformSettings
 ) -> AdmissionOutcome:
@@ -646,84 +731,31 @@ def build_snapshot(
     capability_error = _mcp_capability_error(materials)
     if capability_error is not None:
         return AdmissionOutcome(error=capability_error)
-    model = materials.model
-    policy = dict(materials.policy)
-    # RULE-08：审核开关随任务快照冻结，只影响新任务；执行时由 worker 从快照读回。
-    frozen_adjudication = AdjudicationConfigResolver.resolve()
-    policy["adjudication"] = frozen_adjudication.frozen_payload()
-    memory = build_memory_snapshot(materials, settings) if request.mode is ScheduleMode.AGENTIC else None
     try:
-        snapshot = build_schedule_snapshot(
-            mode=request.mode,
-            agent=SnapshotAgent(
-                id=materials.agent.id,
-                key=materials.agent.key,
-                revision=materials.agent.revision,
-                instructions=materials.agent.instructions,
-                runtime_config=dict(materials.agent.runtime_config),
-            ),
-            model=SnapshotModel(
-                id=model.id,
-                revision=model.revision,
-                deployment_id=model.deployment_id,
-                policy_hash=_canonical_hash(policy),
-                model_json={
-                    "model_id": model.model_id,
-                    "protocol": model.protocol,
-                    "params": dict(model.params),
-                    **({"base_url": model.base_url} if model.base_url else {}),
-                },
-                pool_members=list(model.pool_members),
-                summary_model=model.summary_model,
-            ),
-            max_snapshot_bytes=settings.schedule.max_snapshot_bytes,
-            policy=policy,
-            skills=_snapshot_skills(
-                materials,
-                workspace={
-                    "tenant_id": request.tenant_id,
-                    "user_id": str(request.actor_user_id),
-                    "agent_id": str(request.agent_id),
-                },
-            ),
-            tools=_snapshot_tools(materials),
-            mcp=_snapshot_mcp(materials),
-            memory=memory,
-            budget=_snapshot_budget(materials, request, settings),
-            allowlist=(
-                _material_allowlist(materials)
-                if request.mode is ScheduleMode.AGENTIC and not request.tool_allowlist
-                else [allowlist_key(entry) for entry in request.tool_allowlist]
-            ),
-            prompt_template={
-                "version": TASK_PROMPT_TEMPLATE_VERSION,
-                "source": "agent.instructions",
-            },
-            context={
-                **request.context,
-                **({"prompt": request.prompt} if request.prompt is not None else {}),
-            },
-            grants=SnapshotGrants(
-                agent_access=materials.grants.agent_access,
-                skill_grants=list(materials.grants.skill_ids),
-                mcp_grants=list(materials.grants.mcp_server_ids),
-            ),
-            plan_input=request.plan_input,
-            argv=request.argv,
-            window=request.window,
+        memory = (
+            build_memory_snapshot(materials, settings) if request.mode is ScheduleMode.AGENTIC else None
         )
-    except ScheduleSnapshotTooLarge as exc:
-        logger.warning("schedule_snapshot_too_large", extra={"reason": str(exc)})
-        return AdmissionOutcome(
-            error=AdmissionError("SNAPSHOT_TOO_LARGE", True, REPAIR_ACTIONS["SNAPSHOT_TOO_LARGE"])
+        snapshot = _assemble_snapshot(materials, request, settings, memory)
+    except ScheduleSnapshotTooLarge:
+        logger.warning(
+            "schedule_snapshot_too_large",
+            extra=structured_log_fields(
+                tenant_id=request.tenant_id, source="snapshot_build", error_type="too_large",
+                reason="/snapshot_bytes", code="SNAPSHOT_TOO_LARGE",
+            ),
         )
-    except ScheduleSnapshotInvalid as exc:
-        logger.warning("schedule_snapshot_invalid", extra={"reason": str(exc)})
-        return AdmissionOutcome(
-            error=AdmissionError(
-                "SCHEMA_INCOMPATIBLE", True, REPAIR_ACTIONS["SCHEMA_INCOMPATIBLE"]
-            )
+        return AdmissionOutcome(error=classify_failure("SNAPSHOT_TOO_LARGE"))
+    except (ScheduleSnapshotInvalid, ValidationError) as exc:
+        invalid = ScheduleSnapshotInvalid.from_validation(exc) if isinstance(exc, ValidationError) else exc
+        logger.warning(
+            "schedule_snapshot_invalid",
+            extra=structured_log_fields(
+                tenant_id=request.tenant_id, source="snapshot_build", error_type=invalid.reason,
+                reason=invalid.path, code=invalid.code,
+                revision_id=str(request.schedule_revision_id) if request.schedule_revision_id else None,
+            ),
         )
+        return AdmissionOutcome(error=classify_failure(invalid.code))
     snapshot_bytes = int(snapshot["snapshot_bytes"])
     record_gauge(TASK_SNAPSHOT_BYTES_METRIC, snapshot_bytes)
     return AdmissionOutcome(
@@ -734,12 +766,24 @@ def build_snapshot(
     )
 
 
+def materials_failure(tenant_id: str, exc: ScheduleMaterialsError) -> AdmissionError:
+    error = classify_failure(exc.code, exc.data)
+    logger.warning(
+        "schedule_admission_materials_failed",
+        extra=structured_log_fields(
+            tenant_id=tenant_id, source="materials", error_type="resolve_failed",
+            code=error.code, permanent=error.permanent, reason=error.code,
+        ),
+    )
+    return error
+
+
 class ScheduleAdmissionService:
     """每次 Fire 的受理入口：一次网络取数（锁外）+ 纯组装。"""
 
     def __init__(self, client: ScheduleMaterialsProtocol, *, settings: PlatformSettings) -> None:
         self._client = client
-        self._settings = settings
+        self.settings = settings
 
     async def admit(
         self, request: AdmissionRequest, *, retry_transient_once: bool = False
@@ -769,18 +813,8 @@ class ScheduleAdmissionService:
         try:
             materials = await self._client.resolve_schedule_materials(request.tenant_id, payload)
         except ScheduleMaterialsError as exc:
-            error = classify_failure(exc.code, exc.data)
-            logger.warning(
-                "schedule_admission_materials_failed",
-                extra={
-                    "tenant_id": request.tenant_id,
-                    "mode": str(request.mode),
-                    "code": error.code,
-                    "permanent": error.permanent,
-                },
-            )
-            return AdmissionOutcome(error=error)
-        outcome = build_snapshot(materials, request, self._settings)
+            return AdmissionOutcome(error=materials_failure(request.tenant_id, exc))
+        outcome = build_snapshot(materials, request, self.settings)
         if outcome.memory_degraded:
             logger.warning(
                 "schedule_memory_degraded",
@@ -833,6 +867,7 @@ async def record_admission_failure(
 
 
 __all__ = [
+    "ADMISSION_REVISION_COLUMNS",
     "AdmissionError",
     "AdmissionOutcome",
     "AdmissionRejected",
@@ -849,7 +884,9 @@ __all__ = [
     "build_memory_snapshot",
     "build_snapshot",
     "classify_failure",
+    "materials_failure",
     "delivery_capability_error",
     "execution_snapshot_columns",
     "record_admission_failure",
+    "render_agent_turn",
 ]

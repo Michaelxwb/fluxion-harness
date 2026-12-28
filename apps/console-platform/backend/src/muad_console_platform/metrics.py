@@ -48,6 +48,8 @@ EXECUTION_EXPORT_COUNT_FALLBACK_METRIC: Final = "execution_export_count_fallback
 AUTH_CACHE_INVALIDATION_METRIC: Final = "auth_cache_invalidation_total"
 # 草稿路径被 symlink/越界拒绝：攻击尝试或损坏目录必须可见。
 SKILL_DRAFT_PATH_INVALID_METRIC: Final = "skill_draft_path_invalid_total"
+# 模型凭据受控编辑回显：只计事件次数，不记 Key/资源 ID。
+MODEL_CREDENTIAL_EDIT_ECHO_METRIC: Final = "model_credential_edit_echo_total"
 
 #: Console 出站池名（封闭枚举；`batch` 是既有批量测试自建客户端的池）。
 ConsolePool = Literal["control", "model", "batch"]
@@ -135,6 +137,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         (),
         "Skill draft path rejections for symlink or out-of-root targets",
     ),
+    (
+        MODEL_CREDENTIAL_EDIT_ECHO_METRIC,
+        COUNTER,
+        (),
+        "ADMIN model credential edit reads that echo the current secret (no secret labels)",
+    ),
 )
 
 
@@ -157,6 +165,11 @@ def record_pool_wait(pool: ConsolePool) -> None:
 def record_skill_review(action: SkillReviewAction) -> None:
     """记一次 Skill 审批决定；label 只有封闭动作，不含审批意见/资源 ID。"""
     inc_counter(SKILL_REVIEW_METRIC, 1, {"action": action})
+
+
+def record_model_credential_edit_echo() -> None:
+    """记一次 ADMIN 受控编辑回显；不携带任何凭据标识或内容。"""
+    inc_counter(MODEL_CREDENTIAL_EDIT_ECHO_METRIC, 1)
 
 
 @contextmanager

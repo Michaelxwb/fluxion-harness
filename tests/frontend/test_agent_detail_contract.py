@@ -33,6 +33,25 @@ def test_recent_activity_readonly_with_empty_state() -> None:
     assert "resource_id" in services  # 按资源过滤
 
 
+def test_runtime_config_readonly_section_and_new_run_copy() -> None:
+    import json
+
+    source = _source("AgentDetailSideSheet.tsx")
+    assert "RuntimeConfigSection" in source
+    assert "detail.runtime_config" in source
+    assert "agent.detail.runtimeConfig" in source
+    assert "agent.detail.runtimeConfigEmpty" in source
+    assert "JSON.stringify(value, null, 2)" in source
+
+    locales = ROOT / "apps/console-platform/frontend/src/locales"
+    zh = json.loads((locales / "zh-CN.json").read_text(encoding="utf-8"))
+    en = json.loads((locales / "en-US.json").read_text(encoding="utf-8"))
+    assert zh["agent.detail.runtimeConfigEmpty"] == "未配置运行参数"
+    assert en["agent.detail.runtimeConfigEmpty"]
+    assert zh["settings.appliesTo.new_run"] == "新运行生效"
+    assert en["settings.appliesTo.new_run"] == "Applies to new runs"
+
+
 def test_relation_tabs_single_relation_and_no_switch() -> None:
     """[S-08][S-11][RULE-rel/auth 引用] 绑定选择器 + 行内解除；无绑定级启停开关。"""
     source = _source("AgentDetailSideSheet.tsx") + _source("relation/AgentRelationTabs.tsx")

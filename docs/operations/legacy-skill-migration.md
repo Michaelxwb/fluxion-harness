@@ -135,7 +135,8 @@ if output_dir:
 
 约定：
 
-- `SKILL_DATA_DIR` 跨执行持久，按 tenant + user + Agent 隔离；`cache` / `logs` / `companies` 都放这里。
+- `SKILL_DATA_DIR` 跨执行持久，按 tenant + user + Agent 隔离；同 Agent 下所有正式 Python Skill、会话与定时任务共享 `data/`，业务数据可跨 Skill 读写；`cache` / `logs` / `companies` 都放这里。Skill 自身缓存/临时状态放独立子目录，完整写用同目录临时文件 + `os.replace` 原子替换，并发读改写按业务需要做版本检查/互斥；平台不按 Skill 限制目录、不加分布式锁。
+- 草稿目录 `skill-drafts/`、`draft-tests/` 原位保留，对 workspace shell、正式 Python Skill 与宿主 workspace 工具隐藏/拒绝（含符号链接目标）；JS/offline 入口不挂共享数据；共享 `data/` 中的业务密钥对同 Agent 正式 Skill 可见，建议独立子目录并明确范围，平台 Owner 凭据不得进入共享目录。
 - `SKILL_OUTPUT_DIR` 每次执行独立；执行器会扫描并登记为本次执行的产物。
 - 宿主目录已经是 `<WORKSPACE_ROOT>/<tenant_id>/<user_id>/<agent_id>/outputs/<execution_id>`，沙箱内只挂当前 user + Agent 的根到 `/workspace`，因此不同用户/Agent 互相看不到对方的产物。
 - 本地直接调试时 `SKILL_OUTPUT_DIR` 可能为空：脚本必须判空，不能回退写当前目录或包根目录。
