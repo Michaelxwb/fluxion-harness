@@ -4,7 +4,7 @@
 
 PRD-20261227-01 · 2026-12-28 · v0.4 · 返修后修订
 
-历史诊断基线为 **E 版 `bdbfcee1459ae5d5987cadff12e24d5cda262767`**，包含 [AgentLoop 48 项](../../2026-12-26/agent-loop-performance/agent-loop-performance.md)、[全仓精简 36 项](../../2026-12-26/codebase-simplification/codebase-simplification.md)及[联合返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.048-review.md)。该版本的原任务已完成，[旧版性能对照](../../2026-12-26/codebase-simplification/codebase-simplification.comparison.md)仍有未通过项。§2.2 沿用 Worker 调度回归数据，§2.3 记录本次四组入口采集。两处并发重放缺陷已独立修复，复测结果与成本分列，详见[修复版复测与未决项](database-sql-performance.004-control.md)。004 已冻结[本机同版对照](database-sql-performance.004-clones.md)，SQL 候选收益仍待验证。
+历史诊断基线为 **E 版 `bdbfcee1459ae5d5987cadff12e24d5cda262767`**，包含 [AgentLoop 48 项](../../2026-12-26/agent-loop-performance/agent-loop-performance.md)、[全仓精简 36 项](../../2026-12-26/codebase-simplification/codebase-simplification.md)及[联合返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.048-review.md)。该版本的原任务已完成，[旧版性能对照](../../2026-12-26/codebase-simplification/codebase-simplification.comparison.md)仍有未通过项。§2.2 沿用 Worker 调度回归数据，§2.3 记录本次四组入口采集。两处并发重放缺陷已独立修复，复测结果与成本分列，详见[修复版复测与未决项](database-sql-performance.004-control.md)。004 已冻结[本机同版对照](database-sql-performance.004-clones.md)，[合版对照](database-sql-performance.019-combined.md)的四组必降项达标，15 项防退未通过。[浏览器验收](database-sql-performance.scenarios.md#2026-12-29-浏览器验收结果)发现管理端分页遗漏与跨窗口建会话重试失败，暂停放量。
 
 ## 2. 背景与目标
 
