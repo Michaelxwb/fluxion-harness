@@ -1,6 +1,5 @@
 import {
   api,
-  apiErrorBody,
   newRequestId,
   type ApiResponse,
   type RequestOptions
@@ -272,27 +271,6 @@ export async function downloadArtifact(
     checksum: (headers['x-checksum'] as string | undefined) ?? null,
     fileName: fileNameFromDisposition(String(headers['content-disposition'] ?? ''))
   };
-}
-
-/**
- * 下载失败响应体是 Blob，`apiErrorBody` 取不到封套；这里按需读取 Blob 文本并解析
- * JSON 错误码，仍无法解析时返回 null 由调用方使用兜底文案。
- */
-export async function skillDownloadErrorCode(error: unknown): Promise<string | null> {
-  const direct = apiErrorBody(error);
-  if (direct?.code) {
-    return direct.code;
-  }
-  const data = (error as { response?: { data?: unknown } })?.response?.data;
-  if (data instanceof Blob) {
-    try {
-      const parsed = JSON.parse(await data.text()) as { code?: string };
-      return parsed.code ?? null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }
 
 export async function setUserScope(

@@ -14,6 +14,7 @@
 import { CHAT_AUTH_SCOPE, chatContextForScope } from '../../../api/authScope';
 import { taskCenterErrorCode } from '../services/taskCenterApi';
 import type {
+  AgentOption,
   ExecutionDetail,
   TaskCenterClient,
   TaskCenterTaskItem
@@ -25,6 +26,7 @@ export interface BackgroundTaskFilters {
 }
 
 export interface BackgroundTaskListState {
+  agents: readonly AgentOption[];
   phase: AsyncPhase;
   items: TaskCenterTaskItem[];
   page: number;
@@ -77,6 +79,7 @@ export interface BackgroundTaskDetailController {
 
 export function emptyBackgroundTaskListState(): BackgroundTaskListState {
   return {
+    agents: [],
     phase: 'IDLE',
     items: [],
     page: 1,
@@ -146,10 +149,13 @@ async function requestList(runtime: ListRuntime, target?: Partial<ListTarget>): 
     });
     if (current()) setListState(runtime, {
       phase: 'READY', items: result.items, page: result.page, pageSize: result.page_size,
-      total: result.total, errorCode: null
+      total: result.total, agents: result.agents ?? [], errorCode: null
     });
   } catch (error) {
-    if (current()) setListState(runtime, listFailure(error, keep));
+    if (!current()) return;
+    const code = taskCenterErrorCode(error);
+    const denied = taskAccessDenied(code);
+    setListState(runtime, { ...listFailure(code, keep && !denied), ...(denied ? { agents: [] } : {}) });
   }
 }
 
@@ -258,7 +264,7 @@ async function requestDetail(runtime: DetailRuntime, childrenPage: number): Prom
   } catch (error) {
     if (!current()) return;
     const errorCode = taskCenterErrorCode(error);
-    if (taskAccessDenied(error, errorCode)) {
+    if (taskAccessDenied(errorCode)) {
       resetDetail(runtime, { taskId, phase: 'ERROR', errorCode });
       return;
     }
@@ -282,7 +288,7 @@ async function requestChildrenPage(runtime: DetailRuntime, page: number): Promis
   } catch (error) {
     if (!current()) return;
     const errorCode = taskCenterErrorCode(error);
-    if (taskAccessDenied(error, errorCode)) {
+    if (taskAccessDenied(errorCode)) {
       resetDetail(runtime, { taskId, phase: 'ERROR', errorCode });
       return;
     }
@@ -311,7 +317,7 @@ async function requestChildExecution(runtime: DetailRuntime, childId: string): P
   } catch (error) {
     if (!current()) return;
     const childErrorCode = taskCenterErrorCode(error);
-    if (taskAccessDenied(error, childErrorCode)) runtime.onExecutionChange();
+    if (taskAccessDenied(childErrorCode)) runtime.onExecutionChange();
     setDetailState(runtime, { childPhase: 'ERROR', childErrorCode });
   }
 }

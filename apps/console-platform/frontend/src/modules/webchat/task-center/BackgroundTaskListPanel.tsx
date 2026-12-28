@@ -10,14 +10,12 @@ import { useTranslation } from 'react-i18next';
 
 import { DateTimeText } from '../../../components/common/DateTimeText';
 import { PaginationFooter } from '../../../components/common/PaginationFooter';
-import type { TaskCenterTaskItem } from '../types';
+import type { AgentOption, TaskCenterTaskItem } from '../types';
 import type { BackgroundTaskListState } from './backgroundState';
 import { PartialFailureTag, TaskTypeTag } from './backgroundTaskLabels';
 import { ExecutionStatusTag } from './labels';
-import type { AgentOption } from './ScheduleListPanel';
 import { isNotFoundCode } from './taskCenterState';
-
-const AGENT_ALL = '__ALL__';
+import { AgentFilter } from './ScheduleListPanel';
 
 export interface BackgroundTaskListPanelProps {
   state: BackgroundTaskListState;
@@ -31,34 +29,6 @@ export interface BackgroundTaskListPanelProps {
 
 function agentName(agents: readonly AgentOption[] | undefined, agentId: string): string | null {
   return agents?.find((agent) => agent.agent_id === agentId)?.display_name ?? null;
-}
-
-function AgentFilter(props: {
-  agents: readonly AgentOption[];
-  agentId: string | null;
-  onChange(agentId: string | null): void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <label className="chat-task-center-agent-filter">
-      <span>{t('chat.taskCenter.agentFilter.label')}</span>
-      <select
-        className="chat-task-center-agent-select"
-        data-testid="chat-background-agent-filter"
-        value={props.agentId ?? AGENT_ALL}
-        onChange={(event) =>
-          props.onChange(event.target.value === AGENT_ALL ? null : event.target.value)
-        }
-      >
-        <option value={AGENT_ALL}>{t('chat.taskCenter.agentFilter.all')}</option>
-        {props.agents.map((agent) => (
-          <option key={agent.agent_id} value={agent.agent_id}>
-            {agent.display_name}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
 }
 
 function TaskRow(props: {
@@ -171,11 +141,12 @@ export function BackgroundTaskListPanel(props: BackgroundTaskListPanelProps) {
     >
       <header className="chat-task-center-header">
         <Typography.Title heading={5}>{t('chat.taskCenter.background.title')}</Typography.Title>
-        {props.agents === undefined || props.agents.length === 0 ? (
-          <span className="chat-task-center-agent-scope">{t('chat.taskCenter.agentFilter.all')}</span>
-        ) : (
-          <AgentFilter agents={props.agents} agentId={state.filters.agentId} onChange={props.onAgentChange} />
-        )}
+        <AgentFilter
+          testId="chat-background-agent-filter"
+          agents={props.agents}
+          agentId={state.filters.agentId}
+          onChange={props.onAgentChange}
+        />
         <Button
           size="small"
           theme="borderless"

@@ -3810,3 +3810,121 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
   - review-recovery PASS exit=0
   - review-console PASS exit=0
   - review-typecheck PASS exit=0
+
+## TASK-049: 复核并修复三轮验收暴露的消息、任务和控制台问题
+
+- **Status**: done
+- **Depends**: TASK-048
+- **Source**: agent-loop-performance.backend.design.md#37-失败副作用与并发, agent-loop-performance.scenarios.md, ../codebase-simplification/codebase-simplification.scenarios.md
+- **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, E-01, E-02, E-03, E-06, B-04, B-06
+- **Spec-Refs**: frontend/harness-frontend, ui/harness-ui, ui-detail/harness-ui-detail, auth/harness-auth, im/harness-im, test/harness-test, i18n/harness-i18n, model/harness-model, worker/harness-worker#RULE-003, api/harness-api#RULE-004
+- **Paths**: apps/console-platform/**, apps/agent-runtime/**, apps/im-connector/**, apps/im-gateway/**, packages/im-core/**, packages/agent-core/**, config/**, tests/**, e2e/tests/webchat/attachments-notifications.spec.ts, e2e/tests/webchat/conversation-lifecycle.spec.ts, e2e/tests/webchat/identity-isolation.spec.ts, e2e/support/webchat-config.ts, e2e/support/webchat-fixtures.ts
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "loop-049",
+    "argv": [
+      "uv",
+      "run",
+      "python",
+      "scripts/run_required_pytest.py",
+      "--forbid-skips",
+      "--require-db",
+      "--require-migrations",
+      "--",
+      "-q",
+      "--tb=short",
+      "tests/frontend/test_capacity_webchat_browser_harness.py",
+      "tests/frontend/test_capacity_webchat_composer_uploads.py",
+      "tests/frontend/test_capacity_webchat_conversation_state.py",
+      "tests/frontend/test_capacity_webchat_history_sidebar.py",
+      "tests/frontend/test_scheduled_v2_task_center_ui.py",
+      "tests/frontend/test_scheduled_v2_pending_ui.py",
+      "tests/frontend/test_skill_user_scope_contract.py",
+      "tests/frontend/test_mcp_user_scope_contract.py",
+      "tests/frontend/test_task_schedule_deep_link_contract.py",
+      "tests/console_tasks/test_tasks_api.py",
+      "tests/agent_runtime/test_attachment_task_owner.py",
+      "tests/agent_runtime/test_event_tail_batching.py",
+      "tests/agent_runtime/test_context_builder_cancel_fact.py",
+      "tests/agent_runtime/test_scheduled_v2_intent_tools.py",
+      "tests/gateway/test_wecom_sdk_wiring.py",
+      "tests/im_core/test_inbound_batch.py",
+      "tests/im_core/test_inbound_batch_redis.py",
+      "tests/agent_core/test_openai_provider.py",
+      "tests/agent_runtime/test_context_builder_retention.py",
+      "tests/agent_runtime/test_context_protection.py",
+      "tests/agent_runtime/test_context_summary.py",
+      "tests/agent_runtime/test_capacity_webchat_retention.py",
+      "tests/agent_runtime/test_finalization_funnel.py",
+      "tests/agent_runtime/test_finalize_failed_append_many.py",
+      "tests/frontend/test_capacity_webchat_frontend_wiring.py",
+      "tests/frontend/test_scheduled_v2_history_artifacts_ui.py",
+      "tests/frontend/test_scheduled_v2_webchat_client.py",
+      "tests/gateway/test_scheduled_v2_task_center.py",
+      "tests/gateway/test_async_task_center.py",
+      "tests/agent_runtime/test_attachment_tools.py::test_original_receipt_fences_force_and_exports",
+      "tests/agent_runtime/test_attachment_tools.py::test_cross_run_unconfirmed_delivery_cannot_be_resent_or_redirected",
+      "tests/im_connector/test_runtime_media.py",
+      "tests/gateway/test_scheduled_v2_surface_contract.py",
+      "tests/frontend/test_scheduled_v2_console_ui.py",
+      "tests/frontend/test_list_object_actions_contract.py"
+    ],
+    "timeout": 900
+  }
+]
+```
+
+### Description
+
+按用户 2026-12-28 的复验清单处理 01–15。保留前三版事实与实测边界，修复后另记回归。涵盖 WebChat 草稿、回答、侧栏、任务范围和下载，Console 权限表、筛选和详情，企微入站分批和父子交付，草稿回执、取消与失败上下文及超时诊断。
+
+- **Invariants / Failure cases**: 授权范围不扩大，未知结果不自动重发，不改变外部 BFF 协议，不重跑业务，真实超时保留错误和诊断。
+- **Verification**: 分域控制器、真实组件、接收聚合、持久交付及模型历史测试。外部渠道与正式性能结论单独标记。
+- **Non-goals / Compatibility**: 不增加兼容层、不扩容掩盖故障、不添加全表轮询。
+
+### Checklist
+
+- [x] 删除运行中会话后收束已打开的 SSE。区分当前窗口的停止按钮与另一旧窗口发送时的忙碌拒绝。
+- [x] 切换助手及访问权变化时，清除已拒绝范围的待处理、详情入口与徽标，防止迟到请求回填，网络故障仍可重试。
+- [x] 任务发件箱已提交、Runtime 尚未登记时，核对同一目标的同版本附件只投一次，覆盖异目标及强制重发。
+- [x] 实际 Redis 接管升级前封存的企微批次，核对命令回执未知后的唯一投递及新数量提示恢复。
+- [x] 取消及失败事实不能因长对话截断而复活，本地或同账号远端删除后旧发送槽不得阻塞其他会话。
+- [x] 核实并修复 WebChat 与 Console 交互及授权范围问题。
+- [x] 复验企微入站、投递去重、草稿拒绝、模型历史和超时保护。
+- [x] 记录证据、未覆盖范围与后续 SQL 对照边界。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-28] created
+- [2026-12-27T23:18:15.511Z] started tests=c9f73166e33b
+- [2026-12-27T23:47:20.381Z] reopen: 跨窗口删除时残留失败的发送槽，长对话截断时遗漏取消事实。补充隔离回归后重新核验。
+- [2026-12-27T23:55:52.937Z] reopen: 真实 Redis 再现升级前封存批次接管失败，补入旧封存记录重试及非零数量恢复回归。
+- [2026-12-28T00:00:46.406Z] reopen: 真实 PostgreSQL 复现任务发件箱尚待交接时相同附件可由交互请求提前送出，补齐在途投递保护。
+
+### Verification
+
+- 修正任务附件交接、助手撤权和运行中删除后的追尾边界。最终隔离回归 641 项通过、0 跳过，Chromium 联跑 10 项通过。详见[复验分项和未覆盖范围](agent-loop-performance.049-review.md)。
+- 原失败、复现范围、跨窗口与分页边界及隔离验收分项见[三轮场景复核记录](agent-loop-performance.049-review.md)。
+- 2026-12-27T23:32:58.703Z FAIL commands=0/1 executed=1 deduped=0 elapsed=66566ms tests=910bf56f50be head=bdbfcee1459a dirty=1 tests-changed
+  - loop-049 FAIL exit=2
+- 2026-12-27T23:34:34.251Z PASS commands=1/1 executed=1 deduped=0 elapsed=65902ms tests=910bf56f50be head=bdbfcee1459a dirty=1 tests-changed
+  - loop-049 PASS exit=0
+- 2026-12-27T23:55:26.371Z PASS commands=1/1 executed=1 deduped=0 elapsed=87249ms tests=ed086ff71f84 head=bdbfcee1459a dirty=1 tests-changed
+  - loop-049 PASS exit=0
+- 2026-12-27T23:58:01.836Z PASS commands=1/1 executed=1 deduped=0 elapsed=86706ms tests=704f8dfa6bf8 head=bdbfcee1459a dirty=1 tests-changed
+  - loop-049 PASS exit=0
+- 2026-12-28T00:12:24.675Z PASS commands=1/1 executed=1 deduped=0 elapsed=116068ms tests=12611ed979a3 head=bdbfcee1459a dirty=1 tests-changed
+  - loop-049 PASS exit=0

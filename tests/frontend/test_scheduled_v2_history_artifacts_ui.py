@@ -171,12 +171,13 @@ const blobOk = (marker) =>
     headers: {},
     config: {}
   });
-const fail = (status, code) => {
+const fail = (status, code, data = { code, msg: code }) => {
   const error = new Error(code);
   error.isAxiosError = true;
+  error.code = 'ERR_BAD_REQUEST';
   error.config = {};
   error.request = {};
-  error.response = { status, data: { code, msg: code }, headers: {}, config: {} };
+  error.response = { status, data, headers: {}, config: {} };
   return Promise.reject(error);
 };
 const transportFailure = () => {
@@ -238,7 +239,9 @@ const observations = {};
 // 3) 版本/校验冲突：明确失败，不创建 URL、不冒充成功。
 {
   http.requests = [];
-  http.handler = () => fail(409, 'ARTIFACT_VERSION_CONFLICT');
+  http.handler = () => fail(409, 'ARTIFACT_VERSION_CONFLICT', new Blob([
+    JSON.stringify({code: 'ARTIFACT_VERSION_CONFLICT', msg: 'conflict'})
+  ], {type: 'application/json'}));
   const { state, environment } = env();
   const controller = controllerWith({ environment });
   controller.download(artifact());
@@ -250,6 +253,24 @@ const observations = {};
     needsCode: artifactErrorNeedsCode(entry.errorCode),
     env: state,
     requests: http.requests.slice()
+  };
+  controller.dispose();
+}
+
+// 浏览器收到的失败响应也是 Blob，业务码优先于 axios 的 ERR_BAD_REQUEST。
+for (const [key, payload] of [
+  ['missing', JSON.stringify({code: 'TASK_ARTIFACT_NOT_FOUND', msg: 'missing'})],
+  ['proxy', '<html>bad gateway</html>']
+]) {
+  http.requests = [];
+  http.handler = () => fail(404, 'ERR_BAD_REQUEST', new Blob([payload]));
+  const { state, environment } = env();
+  const controller = controllerWith({ environment });
+  controller.download(artifact());
+  await settle(30);
+  const entry = controller.entry(ARTIFACT_1);
+  observations[key] = {
+    entry, key: artifactErrorKey(entry.errorCode), env: state, requests: http.requests.length
   };
   controller.dispose();
 }
@@ -648,6 +669,19 @@ def test_version_conflict_is_an_explicit_failure(artifact_logic: dict[str, Any])
     assert conflict["env"]["created"] == [], "失败不得创建下载 URL"
     assert conflict["env"]["clicks"] == 0
     assert len(conflict["requests"]) == 1
+
+
+def test_blob_download_errors_never_save_or_request_latest(artifact_logic: dict[str, Any]) -> None:
+    for kind, code, suffix in (
+        ("missing", "TASK_ARTIFACT_NOT_FOUND", "notFound"),
+        ("proxy", "UNKNOWN", "failed"),
+    ):
+        result = artifact_logic[kind]
+        assert result["entry"] == {"phase": "FAILED", "errorCode": code}
+        assert result["key"] == f"chat.taskCenter.artifact.error.{suffix}"
+        assert result["requests"] == 1
+        assert result["env"]["created"] == []
+        assert result["env"]["clicks"] == 0
 
 
 def test_failure_classes_map_to_the_catalog(artifact_logic: dict[str, Any]) -> None:

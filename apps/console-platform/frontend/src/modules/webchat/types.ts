@@ -442,7 +442,14 @@ export interface ScheduleListItem {
   pending_human: boolean;
 }
 
-export interface ScheduleListPage extends WebchatPage<ScheduleListItem> {}
+export interface AgentOption {
+  agent_id: string;
+  display_name: string;
+}
+
+export interface ScheduleListPage extends WebchatPage<ScheduleListItem> {
+  agents?: AgentOption[];
+}
 
 /** `ENDED` 的结束原因：次级事实，展示为标签，不当作失败。 */
 export type ScheduleEndReason =
@@ -574,7 +581,9 @@ export interface TaskCenterTaskItem {
   finished_at: string | null;
 }
 
-export interface TaskCenterTaskPage extends WebchatPage<TaskCenterTaskItem> {}
+export interface TaskCenterTaskPage extends WebchatPage<TaskCenterTaskItem> {
+  agents?: AgentOption[];
+}
 
 /** 子任务行：失败摘要只给首行（≤200），完整原文要打开该子任务的执行详情。 */
 export interface TaskChildItem {

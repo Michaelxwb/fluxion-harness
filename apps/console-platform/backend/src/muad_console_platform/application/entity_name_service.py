@@ -1,4 +1,4 @@
-"""任务/定时任务列表出参的名称补齐（Worker 只回 id，名称权威源在 `control.*`）。
+"""任务/定时任务出参的名称补齐（Worker 只回 id，名称权威源在 `control.*`）。
 
 在**本页**收集 `agent_id/actor_user_id/skill_id` 后经 `EntityNamesRepository` 一次 IN
 批查询补齐；查不到（已删/跨租户/未登记）时字段置 null，由前端回落到短 id——不编造名称，
@@ -19,12 +19,11 @@ from ..infrastructure.repositories.entity_names_repository import (
     EntityNamesRepository,
 )
 
-#: 注入字段：`(id 字段, 名称字段, 权威源 kind, 是否附带 key)`。
-_ENRICH_FIELDS = (
-    ("agent_id", "agent_name", AGENT, False),
-    ("actor_user_id", "actor_name", ACTOR, False),
-    ("skill_id", "skill_name", SKILL, True),
+_IDENTITY_FIELDS = (
+    ("agent_id", "agent_name", AGENT),
+    ("actor_user_id", "actor_name", ACTOR),
 )
+_LIST_FIELDS = (*_IDENTITY_FIELDS, ("skill_id", "skill_name", SKILL))
 
 
 def _as_uuid(value: Any) -> uuid.UUID | None:
@@ -44,24 +43,28 @@ class EntityNameService:
 
     async def enrich(self, tenant_id: str, page: dict[str, Any]) -> dict[str, Any]:
         items = page.get("items")
-        if not isinstance(items, list) or not items:
-            return page
-        wanted: set[uuid.UUID] = set()
+        if isinstance(items, list):
+            await self._fill(tenant_id, [item for item in items if isinstance(item, dict)], _LIST_FIELDS)
+        return page
+
+    async def enrich_task(self, tenant_id: str, detail: dict[str, Any]) -> None:
+        """详情仅补齐助手和执行用户，执行时冻结的 Skill 名称归 Worker 所有。"""
+        await self._fill(tenant_id, [detail], _IDENTITY_FIELDS)
+
+    async def _fill(
+        self, tenant_id: str, items: list[dict[str, Any]], fields: tuple[tuple[str, str, str], ...]
+    ) -> None:
+        wanted: dict[str, set[uuid.UUID]] = {}
         for item in items:
-            if not isinstance(item, dict):
-                continue
-            for id_field, _, _, _ in _ENRICH_FIELDS:
+            for id_field, _, kind in fields:
                 parsed = _as_uuid(item.get(id_field))
                 if parsed is not None:
-                    wanted.add(parsed)
+                    wanted.setdefault(kind, set()).add(parsed)
         names = await self._repository.lookup(tenant_id, wanted)
         for item in items:
-            if not isinstance(item, dict):
-                continue
-            for id_field, name_field, kind, with_key in _ENRICH_FIELDS:
+            for id_field, name_field, kind in fields:
                 parsed = _as_uuid(item.get(id_field))
                 entity = names.get((kind, parsed)) if parsed is not None else None
                 item[name_field] = None if entity is None else entity.name
-                if with_key:
+                if kind == SKILL:
                     item["skill_key"] = None if entity is None else entity.key
-        return page

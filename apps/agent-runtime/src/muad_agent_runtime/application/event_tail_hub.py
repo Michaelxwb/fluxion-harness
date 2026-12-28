@@ -331,6 +331,7 @@ class _Channel:
     refresh_watermark: bool = False
     subscribers: list[_Subscriber] = field(default_factory=list)
     initialized: bool = False
+    deleted: bool = False
     inflight: asyncio.Task[None] | None = None
     backfills: dict[int, asyncio.Task[tuple[CanonicalEventView, ...]]] = field(default_factory=dict)
     gaps: set[int] = field(default_factory=set)
@@ -438,8 +439,8 @@ def _page_queries(
     page_size: int,
 ) -> tuple[
     sa.Select[tuple[CanonicalEvent]],
-    sa.Select[tuple[int, CanonicalEvent]],
-    sa.Select[tuple[int, CanonicalEvent]],
+    sa.Select[tuple[int | None, CanonicalEvent]],
+    sa.Select[tuple[int | None, CanonicalEvent]],
 ]:
     tenant = sa.bindparam("tenant_id", type_=sa.String())
     conversation = sa.bindparam("conversation_id", type_=sa.Uuid())
@@ -450,18 +451,15 @@ def _page_queries(
     )
     # 持久行可能由其他写入方直接追加，水位同时考虑会话计数器和实际事件。
     persisted_seq = events.with_only_columns(sa.func.max(CanonicalEvent.seq)).scalar_subquery()
-    scope = (
-        Conversation.tenant_id == tenant,
-        Conversation.id == conversation,
-        Conversation.is_deleted.is_(False),
-    )
+    scope = (Conversation.tenant_id == tenant, Conversation.id == conversation)
+    visible = Conversation.is_deleted.is_(False)
     after = sa.bindparam("after_seq", type_=sa.BigInteger())
     page = events.where(CanonicalEvent.seq > after).order_by(CanonicalEvent.seq).limit(page_size)
 
     def snapshot(
         statement: sa.Select[tuple[CanonicalEvent]] | sa.CompoundSelect[tuple[CanonicalEvent]],
         *, mixed: bool = False,
-    ) -> sa.Select[tuple[int, CanonicalEvent]]:
+    ) -> sa.Select[tuple[int | None, CanonicalEvent]]:
         event_page = statement.subquery("event_page")
         row = sa.orm.aliased(CanonicalEvent, event_page)
         # 短尾页已含游标后全部行。满页或游标超过计数器时，同快照核对全会话最大序号。
@@ -470,8 +468,10 @@ def _page_queries(
         need_max = sa.or_(Conversation.last_seq < after, tail_count >= page_size)
         last = sa.case((need_max, persisted_seq), else_=sa.func.max(row.seq).over())
         through = sa.func.greatest(Conversation.last_seq, sa.func.coalesce(last, 0), type_=sa.BigInteger())
+        # 同租户已软删的会话只返回空水位，不带事件。未找到会话仍返回零行。
         return (
-            sa.select(through, row).select_from(Conversation).outerjoin(event_page, sa.true())
+            sa.select(sa.Nullable(sa.case((visible, through))), row)
+            .select_from(Conversation).outerjoin(event_page, visible)
             .where(*scope).order_by(row.seq)
         )
 
@@ -681,6 +681,8 @@ class EventTailHub:
         self._ensure_scheduler()
         try:
             async for batch in self._follow(channel, subscriber):
+                if channel.deleted:  # 慢读者补页期间，另一个订阅者已观察到软删。
+                    return
                 yield batch
         finally:
             channel.subscribers.remove(subscriber)
@@ -691,7 +693,7 @@ class EventTailHub:
     async def _follow(self, channel: _Channel, subscriber: _Subscriber) -> AsyncIterator[TailBatch]:
         """唤醒或批量补查才重试无进展的位置。超时空批只报告已实际追平的订阅者。"""
         first = True
-        while True:
+        while not channel.deleted:
             subscriber.waiter.clear()
             cursor = subscriber.cursor
             if (
@@ -701,10 +703,12 @@ class EventTailHub:
                 or (cursor == channel.read_seq < channel.through_seq and cursor not in channel.gaps)
             ):
                 await self._shared_read(channel)
+            if first and not channel.deleted and cursor > channel.through_seq and channel.refresh_watermark:
+                # 加入旧快照的读取时，新游标可能来自刚提交的一页。
+                await self._shared_read(channel)
+            if channel.deleted:
+                return
             if first:
-                if cursor > channel.through_seq and channel.refresh_watermark:
-                    # 加入旧快照的读取时，新游标可能来自刚提交的一页。
-                    await self._shared_read(channel)
                 self._validate_cursor(cursor, channel.through_seq, None)
                 first = False
             async for batch in self._drain(channel, subscriber):
@@ -747,7 +751,12 @@ class EventTailHub:
         async with self._session_factory()() as session:
             if cold or channel.refresh_watermark or after >= channel.through_seq:
                 channel.refresh_watermark = False
-                through, page = await self._page_with_watermark_in(session, channel, after_seq=after)
+                snapshot = await self._page_with_watermark_in(session, channel, after_seq=after)
+                if snapshot is None:
+                    channel.deleted = True
+                    self._wake(channel, refresh_watermark=True)
+                    return
+                through, page = snapshot
                 if cold and after > through:
                     channel.through_seq = max(channel.through_seq, through)
                     if not any(s.cursor <= through for s in channel.subscribers):
@@ -1117,7 +1126,7 @@ class EventTailHub:
 
     async def _page_with_watermark_in(
         self, session: AsyncSession, channel: _Channel, *, after_seq: int
-    ) -> tuple[int, list[CanonicalEventView]]:
+    ) -> tuple[int, list[CanonicalEventView]] | None:
         """同一 PG 快照内读水位和有界事件页，空页也返回会话水位。"""
         params: dict[str, object] = {
             "tenant_id": channel.tenant_id,
@@ -1137,6 +1146,8 @@ class EventTailHub:
         if not rows:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
         through = rows[0][0]
+        if through is None:
+            return None
         page = [event_view(row) for _, row in rows if row is not None]
         if low < after_seq:
             if after_seq <= through:

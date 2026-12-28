@@ -189,6 +189,8 @@ export interface ConversationStateService {
     conversationId: string,
     options?: WebchatRequestOptions
   ): Promise<ConversationDeletionResult>;
+  forgetDeleted(conversationId: string): void;
+  noteTerminalRuns(runIds: ReadonlySet<string>): void;
   /** 向前加载更早消息：沿用冻结水位，保持滚动锚点（只作用于当前所选会话）。 */
   loadOlder(options?: WebchatRequestOptions): Promise<ConversationStateSnapshot>;
   /** 登记滚动锚点（展示层按消息身份登记，不按列表下标）。 */
@@ -262,6 +264,7 @@ interface ConversationRuntime {
   listeners: Set<ConversationStateListener>;
   cached: ConversationStateSnapshot | null;
   controller: AbortController;
+  removedDuringIndex: Set<string>;
   indexInFlight: Promise<ConversationStateSnapshot> | null;
   selectionInFlight: Promise<ConversationStateSnapshot> | null;
   creationInFlight: Promise<ConversationCreationResult> | null;
@@ -387,6 +390,7 @@ function createRuntime(deps: ConversationStateDeps): ConversationRuntime {
     listeners: new Set(),
     cached: null,
     controller: new AbortController(),
+    removedDuringIndex: new Set(),
     indexInFlight: null,
     selectionInFlight: null,
     creationInFlight: null,
@@ -450,6 +454,10 @@ function emit(runtime: ConversationRuntime): void {
 
 /** 作用域变化：中止上一视图信号并递增 generation（旧响应随即失效）。 */
 function beginScopeChange(runtime: ConversationRuntime): number {
+  runtime.core.creating = false;
+  runtime.core.indexLoading = false;
+  runtime.core.loadingMore = false;
+  runtime.removedDuringIndex.clear();
   runtime.controller.abort();
   runtime.controller = new AbortController();
   runtime.indexInFlight = null;
@@ -554,10 +562,12 @@ function applyIndexPage(
 ): ConversationStateSnapshot {
   if (!entryScopeMatches(runtime, entryId, generation)) return currentSnapshot(runtime);
   const { core } = runtime;
-  core.items = mergeConversationItems(core.items, page.items);
-  core.page = Math.max(core.page, page.page);
+  const full = page.page === 1 && page.total === page.items.length;
+  const incoming = page.items.filter(item => !runtime.removedDuringIndex.has(item.conversation_id));
+  core.items = mergeConversationItems(full ? [] : core.items, incoming);
+  core.page = full ? 1 : Math.max(core.page, page.page);
   core.pageSize = page.page_size;
-  core.total = page.total;
+  core.total = Math.max(0, page.total - (page.items.length - incoming.length));
   core.indexLoading = false;
   core.loadingMore = false;
   core.indexError = null;
@@ -614,6 +624,7 @@ function startIndexRequest(
   query: WebchatPageQuery | undefined,
   options: WebchatRequestOptions
 ): Promise<ConversationStateSnapshot> {
+  runtime.removedDuringIndex.clear();
   return trackIndex(
     runtime,
     runtime.deps.client.listConversations(entryId, query, requestOptions(runtime, options)).then(
@@ -793,6 +804,13 @@ function select(
       // 创建来源；同用户+Agent 的跨入口共享由服务端核验，客户端不按来源入口拒绝。
 
       core.conversation = detail;
+      core.items = core.items.map(item => item.conversation_id !== conversationId ? item : {
+        ...item,
+        title: detail.title,
+        status: detail.status,
+        last_run_id: detail.last_run_id,
+        active_run_status: detail.active_run?.status ?? null
+      });
       emit(runtime);
       if (!conversationScopeMatches(runtime, conversationId, generation)) return currentSnapshot(runtime);
       return loadFirstHistory(runtime, conversationId, generation, request);
@@ -933,8 +951,10 @@ function applyDeleted(
   if (runtime.resetEpoch !== epoch) return;
   const { core } = runtime;
   core.deletingIds = core.deletingIds.filter((id) => id !== conversationId);
-  core.items = core.items.filter((item) => item.conversation_id !== conversationId);
-  core.total = Math.max(0, core.total - 1);
+  if (runtime.indexInFlight) runtime.removedDuringIndex.add(conversationId);
+  const remaining = core.items.filter((item) => item.conversation_id !== conversationId);
+  if (remaining.length !== core.items.length) core.total = Math.max(0, core.total - 1);
+  core.items = remaining;
   runtime.scopes.delete(conversationId);
   if (core.conversationId === conversationId) {
     // 视图请求一并中止；已删会话不应再有迟到详情/消息写回。
@@ -1025,6 +1045,16 @@ function scopedDraft(runtime: ConversationRuntime, conversationId: string): stri
   return runtime.scopes.get(conversationId)?.draft ?? '';
 }
 
+/** 终态只校准对应索引项。保留当前详情和订阅，允许回复流排空。 */
+function noteTerminalRuns(runtime: ConversationRuntime, ids: ReadonlySet<string>): void {
+  const { core } = runtime;
+  const ended = (item: WebchatConversationItem) =>
+    item.active_run_status !== null && item.last_run_id !== null && ids.has(item.last_run_id);
+  if (!ids.size || !core.items.some(ended)) return;
+  core.items = core.items.map(item => ended(item) ? { ...item, active_run_status: null } : item);
+  emit(runtime);
+}
+
 function scopedAppliedSeq(
   runtime: ConversationRuntime,
   conversationId: string,
@@ -1052,6 +1082,8 @@ export function createConversationState(deps: ConversationStateDeps): Conversati
     refresh: (options = {}) => refresh(runtime, options),
     select: (conversationId, options = {}) => select(runtime, conversationId, options),
     create: (options = {}) => create(runtime, options),
+    forgetDeleted: (id) => applyDeleted(runtime, id, runtime.resetEpoch),
+    noteTerminalRuns: (ids) => noteTerminalRuns(runtime, ids),
     remove: (conversationId, options = {}) => remove(runtime, conversationId, options),
     loadOlder: (options = {}) => loadOlder(runtime, options),
     setScrollAnchor(conversationId, anchor) {

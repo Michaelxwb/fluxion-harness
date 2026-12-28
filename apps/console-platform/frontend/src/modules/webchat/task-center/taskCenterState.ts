@@ -15,14 +15,14 @@
  */
 
 import { CHAT_AUTH_SCOPE, chatContextForScope } from '../../../api/authScope';
-import { apiErrorBody } from '../../../api/client';
 import { taskCenterErrorCode } from '../services/taskCenterApi';
-import { isWebchatAuthError } from '../services/webchatApi';
+import { isWebchatAuthCode } from '../services/webchatApi';
 import type {
   DstEvent,
   FireItem,
   HistoryRetention,
   ScheduleDetail,
+  AgentOption,
   ExecutionDetail,
   ScheduleListItem,
   ScheduleMode,
@@ -47,6 +47,7 @@ export interface ScheduleFilters {
 }
 
 export interface ScheduleListState {
+  agents: readonly AgentOption[];
   phase: AsyncPhase;
   items: ScheduleListItem[];
   page: number;
@@ -124,6 +125,7 @@ export interface ScheduleDetailController {
 /** 空态：没有数据、没有读取，更不伪造计数。 */
 export function emptyScheduleListState(): ScheduleListState {
   return {
+    agents: [],
     phase: 'IDLE',
     items: [],
     page: 1,
@@ -200,21 +202,38 @@ function setListState(runtime: ListRuntime, patch: Partial<ScheduleListState>): 
   for (const listener of [...runtime.listeners]) listener(state);
 }
 
-export function taskAccessDenied(error: unknown, code: string): boolean {
-  return isNotFoundCode(code) || code === 'FORBIDDEN' || isWebchatAuthError(error);
+export function taskAccessDenied(code: string): boolean {
+  return isNotFoundCode(code) || code === 'FORBIDDEN' || code === 'TASK_ACCESS_DENIED' ||
+    isWebchatAuthCode(code);
 }
 
-export function listFailure(error: unknown, hasRows: boolean) {
-  // 共享拦截器也可能直接拒绝业务封套，离线异常的顶层 code 不代表业务拒绝。
-  const body = apiErrorBody(error);
-  const errorCode = typeof body?.msg === 'string' && typeof body.code === 'string' && body.code !== '0'
-    ? body.code : taskCenterErrorCode(error);
-  return hasRows && !taskAccessDenied(error, errorCode)
+export function deniedScope(errorCode: string, badge: boolean, agentId: string | null) {
+  // 未指定助手时，单独缺少徽标权限不否定列表的授权。
+  if (badge && agentId === null && errorCode === 'FORBIDDEN') return null;
+  if (!taskAccessDenied(errorCode)) return null;
+  return {
+    phase: 'ERROR' as const, errorCode, items: [], total: 0, badges: null, badgesErrorCode: errorCode
+  };
+}
+
+export function listFailure(errorCode: string, hasRows: boolean) {
+  return hasRows
     ? { phase: 'READY' as const, errorCode }
     : { phase: 'ERROR' as const, errorCode, items: [], total: 0 };
 }
 
 type ListTarget = Pick<ScheduleListState, 'filters' | 'page' | 'pageSize'>;
+
+function failListRead(runtime: ListRuntime, error: unknown, badge: boolean, keep: boolean): void {
+  const code = taskCenterErrorCode(error);
+  const denied = deniedScope(code, badge, runtime.state.filters.agentId);
+  if (denied) {
+    runtime.epoch++;
+    setListState(runtime, { ...denied, agents: [] });
+    return;
+  }
+  setListState(runtime, badge ? { badgesErrorCode: code } : listFailure(code, keep));
+}
 
 async function requestList(runtime: ListRuntime, target?: Partial<ListTarget>): Promise<void> {
   const { state, port } = runtime;
@@ -246,18 +265,14 @@ async function requestList(runtime: ListRuntime, target?: Partial<ListTarget>): 
     (result) => {
       if (current()) setListState(runtime, {
         phase: 'READY', items: result.items, page: result.page, pageSize: result.page_size,
-        total: result.total, errorCode: null
+        total: result.total, agents: result.agents ?? [], errorCode: null
       });
     },
-    (error: unknown) => {
-      if (current()) setListState(runtime, listFailure(error, keep));
-    }
+    (error: unknown) => { if (current()) failListRead(runtime, error, false, keep); }
   );
   const badges = port.getBadges(agent).then(
     (value) => { if (current()) setListState(runtime, { badges: value, badgesErrorCode: null }); },
-    (error: unknown) => {
-      if (current()) setListState(runtime, { badgesErrorCode: taskCenterErrorCode(error) });
-    }
+    (error: unknown) => { if (current()) failListRead(runtime, error, true, keep); }
   );
   await Promise.all([list, badges]);
 }
@@ -283,6 +298,9 @@ export function createScheduleListController(deps: { port: ScheduleListPort }): 
     setPageSize: (pageSize) => requestList(runtime, { pageSize: Math.max(1, Math.trunc(pageSize)) }),
     invalidate() {
       runtime.epoch++;
+      // 离开列表后可能在待处理或详情页撤权。返回时只复用查询条件。
+      const { filters, page, pageSize } = runtime.state;
+      runtime.state = { ...emptyScheduleListState(), filters, page, pageSize };
     },
     dispose() {
       runtime.epoch++;
@@ -342,8 +360,8 @@ class ScheduleDetails implements ScheduleDetailController {
     this.publish({ ...emptyScheduleDetailState(), ...patch });
   }
 
-  private denied(error: unknown, errorCode: string): boolean {
-    if (!taskAccessDenied(error, errorCode)) return false;
+  private denied(errorCode: string): boolean {
+    if (!taskAccessDenied(errorCode)) return false;
     const { scheduleId, agentId } = this.state;
     this.reset({ scheduleId, agentId, phase: 'ERROR', errorCode });
     return true;
@@ -381,7 +399,7 @@ class ScheduleDetails implements ScheduleDetailController {
       items = await this.readFires(scheduleId, 1, history);
     } catch (error) {
       const errorCode = taskCenterErrorCode(error);
-      if (!current() || this.denied(error, errorCode)) return;
+      if (!current() || this.denied(errorCode)) return;
       this.publish({ phase: detail ? 'READY' : 'ERROR', errorCode });
     }
     // 只从本轮成功返回的页选择。暂时失败或本页无可选执行，仍可独立刷新原执行。
@@ -426,7 +444,7 @@ class ScheduleDetails implements ScheduleDetailController {
       return result.items;
     } catch (error) {
       const errorCode = taskCenterErrorCode(error);
-      if (current() && !this.denied(error, errorCode)) {
+      if (current() && !this.denied(errorCode)) {
         this.publish({ fires: { ...fires, phase: fires.items.length ? 'READY' : 'ERROR', errorCode } });
       }
       return [];
@@ -446,7 +464,7 @@ class ScheduleDetails implements ScheduleDetailController {
     } catch (error) {
       if (!current()) return;
       const errorCode = taskCenterErrorCode(error);
-      if (taskAccessDenied(error, errorCode)) this.onExecutionChange?.();
+      if (taskAccessDenied(errorCode)) this.onExecutionChange?.();
       this.publish({ execution: { ...execution, phase: 'ERROR', errorCode } });
     }
   }

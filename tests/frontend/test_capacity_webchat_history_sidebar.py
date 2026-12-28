@@ -823,6 +823,7 @@ async function controllerFor(scenario) {
     ];
     await state.create();
   }
+  if (scenario.done) state.noteTerminalRuns(new Set([RUN_1]));
   return {
     snapshot: state.snapshot(),
     create: state.create,
@@ -868,6 +869,7 @@ export async function renderScenarios(scenarios) {
     };
     const shellProps = {
       entry: shellEntry,
+      completedRuns: new Set(scenario.done ? [RUN_1] : []),
       conversations,
       unreadCounts: scenario.unreadCounts ?? null,
       now: new Date(NOW_LOCAL),
@@ -910,6 +912,7 @@ console.log(JSON.stringify(markup));
 """
 
 SCENARIOS: tuple[dict[str, Any], ...] = (
+    {"id": "done-zh", "locale": "zh-CN", "selected": "conversation", "done": True},
     {
         "id": "list-zh",
         "locale": "zh-CN",
@@ -1382,6 +1385,10 @@ def test_b279_workspace_is_a_single_conversation_panel_with_render_seams(
     sidebar_render: dict[str, Any],
 ) -> None:
     """桌面单会话工作区：标题/入口/真实运行状态 + 消息与输入接缝，不混管理列表构件。"""
+    done = sidebar_render["markup"]["done-zh"]["shell"]
+    assert 'data-active-run-status="RUNNING"' not in done
+    assert 'data-testid="chat-panel-status"' not in done and "处理中" not in done
+    assert 'data-active-run-status="WAITING_INPUT"' in done
     markup = sidebar_render["markup"]["list-zh"]["shell"]
     assert 'data-testid="webchat-shell"' in markup
     assert _count(markup, 'data-testid="chat-panel"') == 1, "工作区只承载当前所选的一个会话"

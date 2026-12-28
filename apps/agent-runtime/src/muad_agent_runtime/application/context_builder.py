@@ -30,7 +30,9 @@ from .attachments.tool_results import TOOL_RESULT_ARTIFACT_TYPE, reference_paylo
 from .context_events import covered_up_to, latest_summary, protected_event_ids
 from .human_input_outcome import human_input_context_note
 from .memory_confirmation_outcome import confirmation_context_note
+from .run_events import FAILURE_RECEIPT_KEY
 
+INTERRUPTION_EVENTS = ("CANCEL", "RUN_FAILED")
 HISTORY_EVENT_TYPES = (
     "USER_MESSAGE",
     "ASSISTANT_MESSAGE",
@@ -42,6 +44,7 @@ HISTORY_EVENT_TYPES = (
     "TOOL_TASK_ACCEPTED",
     "BACKGROUND_RESULT",
     "TOOL_SUBMISSION_FAILED",
+    *INTERRUPTION_EVENTS,
 )
 _EXCHANGE_EVENT_TYPES = tuple(
     kind for kind in HISTORY_EVENT_TYPES
@@ -49,7 +52,7 @@ _EXCHANGE_EVENT_TYPES = tuple(
 )
 
 #: Confirmed terminal facts that may turn an unmatched tool call into an unknown/cancelled fact.
-TERMINAL_TOOL_FACT_EVENT_TYPES = ("CANCEL", "RUN_COMPLETED", "RUN_FAILED")
+TERMINAL_TOOL_FACT_EVENT_TYPES = (*INTERRUPTION_EVENTS, "RUN_COMPLETED")
 
 #: keyset 分页的单页事件数：只是查询分块，不是历史上限。
 READ_PAGE_SIZE = 20
@@ -65,7 +68,13 @@ _EVENT_COLUMNS = (
     CanonicalEvent.run_id,
     CanonicalEvent.seq,
     CanonicalEvent.event_type,
-    CanonicalEvent.payload_json,
+    # Failure receipts duplicate the user-visible answer and carry a potentially large
+    # diagnostic. Only the answer identifies the delivery copy to omit from model history.
+    sa.case(
+        (CanonicalEvent.event_type == "RUN_FAILED",
+         sa.func.jsonb_build_object("final_text", CanonicalEvent.payload_json["final_text"].astext)),
+        else_=CanonicalEvent.payload_json,
+    ).label("payload_json"),
     CanonicalEvent.artifact_id,
 )
 
@@ -84,6 +93,17 @@ def _events_from_mappings(rows: Sequence[Mapping[str, Any]]) -> list[CanonicalEv
 
 def _event_mappings(result: Any) -> list[Mapping[str, Any]]:
     return list(result.mappings().all())
+
+
+def _failure_receipt(event: CanonicalEvent) -> bool:
+    return (
+        event.event_type == "ASSISTANT_MESSAGE"
+        and (event.payload_json or {}).get(FAILURE_RECEIPT_KEY) is True
+    )
+
+
+def _interruption(event: CanonicalEvent) -> bool:
+    return event.event_type in INTERRUPTION_EVENTS or _failure_receipt(event)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +189,8 @@ class _HistoryBudget:
         fallback = [item for item in (previous_user, answer) if item is not None]
         if not fallback or self.estimate(fallback[:1]) > limit:
             return []
-        return fallback if self.estimate(fallback) <= limit else fallback[:1]
+        selected = fallback if self.estimate(fallback) <= limit else fallback[:1]
+        return _merge_events(selected, [event for event in events if _interruption(event)])
 
 
 class DbBackedContextBuilder:
@@ -228,7 +249,9 @@ class DbBackedContextBuilder:
             raise ValueError("history budget must be a positive integer")
         source = nullcontext(read_session) if read_session is not None else self._session_factory()()
         async with source as session:
-            allowed, summary_row = await latest_summary(session, tenant_id, conversation_id, user_id=user_id)
+            allowed, summary_row = await latest_summary(
+                session, tenant_id, conversation_id, user_id=user_id, through_seq=through_seq,
+            )
             if not allowed:
                 return LoadedHistory()
             payload = summary_row.payload_json if summary_row is not None else None
@@ -283,8 +306,7 @@ class DbBackedContextBuilder:
             consumed_event_seq=consumed_event_seq,
         )
         material_end = material[-1].seq if material else 0
-        pinned = await self._read_protected(
-            session, tenant_id, conversation_id, protected, through_seq=through_seq)
+        pinned = await self._read_protected(session, tenant_id, conversation_id, protected, through_seq)
         previous = _previous_from_tail(
             tail, current_message_id, complete, consumed_event_seq if unconsumed_run_id else None,
         )
@@ -297,15 +319,16 @@ class DbBackedContextBuilder:
         events = _merge_events(material, tail, pinned, previous)
         references = await self._artifact_references(session, tenant_id, events, restoring)
         paired = _paired_tool_results(events, references)
-        await self._attach_terminal_tool_facts(
-            session, tenant_id, conversation_id, events, paired, through_seq,
-        )
         earlier = 0 if complete else await self._earlier_records(
             session, tenant_id, conversation_id, gap_start=max(material_end, head_end or 0),
-            tail_start=min((event.seq for event in tail), default=None),
+            tail_start=tail[0].seq if tail else None,
             protected=(*protected, *exchange_ids),
             through_seq=through_seq, unconsumed_run_id=unconsumed_run_id,
             consumed_event_seq=consumed_event_seq,
+        )
+        events = await self._attach_terminal_facts(
+            session, tenant_id, conversation_id, events, paired, through_seq,
+            gap_end=tail[0].seq - 1 if tail and earlier != 0 else covered,
         )
         return events, exchange_ids, paired, LoadedHistory(
             covered_seq=covered, material_scan_end_seq=material_end, head_end_seq=head_end,
@@ -313,12 +336,12 @@ class DbBackedContextBuilder:
         )
 
     @staticmethod
-    async def _attach_terminal_tool_facts(
+    async def _attach_terminal_facts(
         session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID,
-        events: Sequence[CanonicalEvent], paired: dict[int, dict[str, ModelMessage]],
-        through_seq: int | None,
-    ) -> None:
-        """Only unmatched calls need a later cancellation or interruption fact."""
+        events: list[CanonicalEvent], paired: dict[int, dict[str, ModelMessage]],
+        through_seq: int | None, *, gap_end: int,
+    ) -> list[CanonicalEvent]:
+        """Read missing terminal facts once for incomplete tools, retained anchors and summary pins."""
         missing: dict[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]] = {}
         for event in events:
             if event.event_type != "ASSISTANT_TURN":
@@ -328,25 +351,35 @@ class DbBackedContextBuilder:
             pending = tuple(call for call in calls if call.id not in results)
             if pending:
                 missing[event.seq] = (event, pending)
-        if not missing:
-            return
+        if not missing and not gap_end:
+            return events
         terminal = [event for event in events if event.event_type in TERMINAL_TOOL_FACT_EVENT_TYPES]
-        # Protected history may already contain terminal facts.
-        first = next(
-            (seq for seq, (turn, _) in missing.items() if _terminal_tool_fact(terminal, turn) is None), None,
-        )
-        if first is not None:
+        turns = [turn for turn, _ in missing.values() if _terminal_tool_fact(terminal, turn) is None]
+        known = {event.run_id for event in events if _interruption(event)}
+        exposed = [
+            event for event in events if event.seq < gap_end and event.run_id not in known
+            and event.run_id is not None and event.event_type in ("USER_MESSAGE", "ASSISTANT_MESSAGE")
+        ]
+        if candidates := turns + exposed:
+            kinds = TERMINAL_TOOL_FACT_EVENT_TYPES if turns else INTERRUPTION_EVENTS
             statement = _select_events().where(
                 CanonicalEvent.tenant_id == tenant_id,
                 CanonicalEvent.conversation_id == conversation_id,
                 CanonicalEvent.is_deleted == sa.false(),
-                CanonicalEvent.event_type.in_(TERMINAL_TOOL_FACT_EVENT_TYPES),
-                CanonicalEvent.seq > first,
+                CanonicalEvent.run_id.in_({event.run_id for event in candidates}),
+                sa.or_(
+                    CanonicalEvent.event_type.in_(kinds),
+                    sa.and_(CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+                            CanonicalEvent.payload_json.contains({FAILURE_RECEIPT_KEY: True})),
+                ),
+                CanonicalEvent.seq > min(event.seq for event in candidates),
                 CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
             ).order_by(CanonicalEvent.seq)
             rows = _events_from_mappings(_event_mappings(await session.execute(statement)))
             terminal = _merge_events(terminal, rows)
+            events = _merge_events(events, rows)
         _fill_interrupted_calls(terminal, missing, paired)
+        return events
 
     @staticmethod
     async def _read_previous_exchange(
@@ -508,7 +541,6 @@ class DbBackedContextBuilder:
         tenant_id: str,
         conversation_id: uuid.UUID,
         protected: Sequence[str],
-        *,
         through_seq: int | None,
     ) -> list[CanonicalEvent]:
         if not protected:
@@ -645,6 +677,8 @@ def _is_current_input(event: CanonicalEvent, current_message_id: str | None) -> 
 
 
 def _event_tokens(event: CanonicalEvent) -> int:
+    if event.event_type in INTERRUPTION_EVENTS:
+        return 0  # Control facts only change projection of an existing message.
     payload = json.dumps(event.payload_json or {}, ensure_ascii=False).encode("utf-8")
     return len(payload) + MESSAGE_PROTOCOL_OVERHEAD_BYTES
 
@@ -819,6 +853,10 @@ def _fill_interrupted_calls(
 def _history_entries(
     events: list[CanonicalEvent], results: Mapping[int, dict[str, ModelMessage]]
 ) -> list[tuple[int, ModelMessage]]:
+    interrupted = {
+        event.run_id: event for event in events
+        if event.run_id is not None and _interruption(event)
+    }
     entries: list[tuple[int, ModelMessage]] = []
     round_no = 0
     for event in events:
@@ -836,7 +874,8 @@ def _history_entries(
             if note is not None:
                 _append_confirmation(entries, note)
         else:
-            message = _ordinary_message(event)
+            terminal = interrupted.get(event.run_id) if event.run_id is not None else None
+            message = _ordinary_message(event, terminal if terminal and terminal.seq > event.seq else None)
             if message is not None:
                 entries.append((0, message))
     return entries
@@ -863,22 +902,23 @@ def _tool_exchange(
     return (assistant, *(results[call.id] for call in calls))
 
 
-def _ordinary_message(event: CanonicalEvent) -> ModelMessage | None:
+def _ordinary_message(event: CanonicalEvent, terminal: CanonicalEvent | None) -> ModelMessage | None:
     payload = event.payload_json or {}
     if event.event_type == "USER_MESSAGE":
-        # 历史附件保留文本引用；模型需要正文时通过附件工具按需读取。
-        reference = render_attachment_reference(attachments_from_payload(payload.get("attachments")))
-        text = str(payload.get("text", ""))
         message_id = payload.get("message_id")
         return ModelMessage(
             role=ModelRole.USER,
-            content="\n".join(part for part in (text, reference) if part),
+            content=_history_input(payload, terminal),
             message_id=message_id if isinstance(message_id, str) and message_id else str(event.id),
             source_event_id=str(event.id),
             source_event_seq=event.seq,
             origin="USER_INPUT",
         )
     if event.event_type == "ASSISTANT_MESSAGE":
+        if _failure_receipt(event) or (terminal is not None and terminal.event_type == "RUN_FAILED"
+                and (terminal.payload_json or {}).get("final_text") == payload.get("text")):
+            # This is the delivery copy of the failure receipt, not an assistant turn.
+            return None
         return ModelMessage(
             role=ModelRole.ASSISTANT,
             content=str(payload.get("text", "")),
@@ -897,6 +937,18 @@ def _ordinary_message(event: CanonicalEvent) -> ModelMessage | None:
             origin="BACKGROUND_RESULT",
         )
     return None
+
+
+def _history_input(payload: Mapping[str, JsonValue], terminal: CanonicalEvent | None) -> str:
+    """Keep the outcome with its input so trimming cannot leave a live cancelled instruction."""
+    if terminal is not None and terminal.event_type == "CANCEL":
+        return "[Previous request cancelled by the user. Do not resume it automatically.]"
+    reference = render_attachment_reference(attachments_from_payload(payload.get("attachments")))
+    text = str(payload.get("text", ""))
+    content = "\n".join(part for part in (text, reference) if part)
+    if terminal is not None:
+        return f"{content}\n[This request failed. Do not retry it automatically or infer successful actions.]"
+    return content
 
 
 def _append_confirmation(

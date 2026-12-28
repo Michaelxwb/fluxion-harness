@@ -57,7 +57,8 @@ export function webchatConfig(): PlaywrightTestConfig {
         ...auth, AGENT_RUNTIME_URL: runtime, AGENT_WORKER_URL: loopback(ports.worker), IM_GATEWAY_URL: gateway
       }),
       uvicorn('muad_agent_runtime.main:app', ports.runtime, {
-        ...auth, CONSOLE_PLATFORM_URL: api, IM_GATEWAY_URL: gateway, SKILL_CACHE_ROOT: runtimeCache
+        ...auth, CONSOLE_PLATFORM_URL: api, IM_GATEWAY_URL: gateway, SKILL_CACHE_ROOT: runtimeCache,
+        RUN_REAPER_INTERVAL_SEC: '1'
       }),
       uvicorn('muad_agent_worker.main:app --app-dir apps/agent-worker/src', ports.worker, {
         ...auth, CONSOLE_PLATFORM_URL: api, AGENT_RUNTIME_URL: runtime,

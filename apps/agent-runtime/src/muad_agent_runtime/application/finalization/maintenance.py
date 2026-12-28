@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission, RuntimeSnapshot
 from ..channel_notifications import KIND_RUN_COMPLETED, write_run_notification
 from ..reply_locale import read_reply_locale, submission_language_request
-from ..run_events import EventAppend, EventWriter, delta_payload
+from ..run_events import FAILURE_RECEIPT_KEY, EventAppend, EventWriter, delta_payload
 from .facts import build_finalization_facts
 from .render import render_finalization
 
@@ -85,7 +85,8 @@ async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code:
     source = (run.tenant_id, run.conversation_id, run.id)
     terminal = {"status": "FAILED", "error_code": code}
     _, _, seq = await EventWriter(session, allow_deleted_conversation=True).append_many((
-        EventAppend(*source, "ASSISTANT_MESSAGE", {"text": text}, submission_id=submission_id),
+        EventAppend(*source, "ASSISTANT_MESSAGE", {"text": text, FAILURE_RECEIPT_KEY: True},
+                    submission_id=submission_id),
         EventAppend(*source, "ASSISTANT_DELTA", delta_payload(delta, reply_generation=generation),
                     submission_id=submission_id, stream_type="message.delta"),
         EventAppend(*source, "RUN_FAILED", {**terminal, "final_text": text},

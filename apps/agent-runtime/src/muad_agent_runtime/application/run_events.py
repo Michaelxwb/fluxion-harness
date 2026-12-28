@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 #: 公开阶段事件：`payload_json` 就是 `WebchatExecutionStatus` 的线格式（无内部字段）。
 RUN_STAGE_EVENT = "RUN_STAGE"
 RUN_STAGE_STREAM_TYPE = "run.stage"
+# The visible failure reply outlives the replay stream. Its role must survive with the message.
+FAILURE_RECEIPT_KEY = "failure_receipt"
 #: 首次生成的回复代号（design §3.6「reply generation」）：多代替换由 TASK-062 由此递增；
 #: 增量行因此**总是显式携带**生成代号，不靠投影侧的缺省兜底。
 FIRST_REPLY_GENERATION = 0

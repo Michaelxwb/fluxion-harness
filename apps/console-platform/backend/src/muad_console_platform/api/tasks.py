@@ -94,9 +94,14 @@ async def get_task(
     request: Request,
     tenant_id: TenantId,
     worker: WorkerClient,
+    session: Session,
+    include_names: bool = True,
 ) -> ApiResponse[Any]:
     data = await worker.get_task(tenant_id=tenant_id, task_id=task_id, trace_id=current_trace_id())
-    return ok(request.app.state.message_catalog, task_view.task_detail(data))
+    detail = task_view.task_detail(data)
+    if include_names:
+        await EntityNameService(session).enrich_task(tenant_id, detail)
+    return ok(request.app.state.message_catalog, detail)
 
 
 @router.post("/{task_id}/cancel")

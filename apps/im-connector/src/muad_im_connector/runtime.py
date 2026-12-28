@@ -591,6 +591,7 @@ class ConnectorRuntime:
             text=message.text,
             reply_ref=message.reply_id or None,
             media_count=len(message.media),
+            expected_media_count=message.expected_media_count,
             received_at=message.received_at,
         )
 

@@ -10,7 +10,7 @@
  * 点下载、点刷新）——没有定时器、没有 SSE、切走即卸载。
  */
 
-import { Typography } from '@douyinfe/semi-ui';
+import { Button, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -29,7 +29,7 @@ import { PendingPanel } from './PendingPanel';
 import { createTaskCenterClient } from '../services/taskCenterApi';
 import { createArtifactDownloadController } from './artifactDownload';
 import { ScheduleDetailPanel } from './ScheduleDetailPanel';
-import { ScheduleListPanel, type AgentOption } from './ScheduleListPanel';
+import { ScheduleListPanel, TaskCenterBadge } from './ScheduleListPanel';
 import {
   createScheduleDetailController,
   createScheduleListController,
@@ -40,8 +40,6 @@ import { parseTaskCenterQuery } from './taskCenterRoute';
 export interface WebchatTaskCenterPageProps {
   /** `/chat/tasks/:scheduleId` 的深链目标；列表态为 null。 */
   scheduleId?: string | null;
-  /** 授权 Agent 集合（来自 WebChat 入口）；缺省不渲染过滤控件，读取仍是全部授权 Agent。 */
-  agents?: readonly AgentOption[];
   /** `pending` = 待处理过滤视图（`/chat/tasks?view=pending`）；列表态为 null。 */
   view?: 'pending' | null;
   /** 回到对话：复用离开任务前的入口/会话位置，可额外合并 `draft` 等导航参数。 */
@@ -86,7 +84,7 @@ function TaskCenterGroups(props: {
 }
 
 function createViews() {
-  const port = createTaskCenterClient();
+  const port = createTaskCenterClient({ includeAgents: true });
   const downloads = createArtifactDownloadController({ port });
   return {
     list: createScheduleListController({ port }),
@@ -101,23 +99,32 @@ function createViews() {
 
 type Views = ReturnType<typeof createViews>;
 
-function PendingView({ pending, actions }: Pick<Views, 'pending' | 'actions'>) {
+function PendingView({ pending, actions, list }: Pick<Views, 'pending' | 'actions' | 'list'>) {
   const navigate = useNavigate();
+  const { t } = useTranslation();
   const state = useSyncExternalStore(pending.subscribe, pending.snapshot);
   useEffect(() => {
-    void pending.load();
+    void pending.setAgentId(list.snapshot().filters.agentId);
     return () => pending.invalidate();
-  }, [pending]);
+  }, [pending, list]);
 
   return (
-    <PendingPanel
-      state={state}
-      onRespond={(id, response, key) => void pending.respond(id, response, key)}
-      onRefresh={() => void pending.refresh()}
-      onPage={(page) => void pending.setPage(page)}
-      onResume={(id) => void actions.run(id, 'resume', { idempotencyKey: `resume-${id}` })}
-      onOpenSchedule={(id) => navigate(`/chat/tasks/${id}`)}
-    />
+    <section className="chat-task-center">
+      <header className="chat-task-center-header">
+        <Button onClick={() => navigate('/chat/tasks')} data-testid="task-center-pending-back">
+          {t('chat.taskCenter.detail.back')}
+        </Button>
+        <TaskCenterBadge badges={state.badges} errorCode={state.badgesErrorCode} />
+      </header>
+      <PendingPanel
+        state={state}
+        onRespond={(id, response, key) => void pending.respond(id, response, key)}
+        onRefresh={() => void pending.refresh()}
+        onPage={(page) => void pending.setPage(page)}
+        onResume={(id) => void actions.run(id, 'resume', { idempotencyKey: `resume-${id}` })}
+        onOpenSchedule={(id) => navigate(`/chat/tasks/${id}`)}
+      />
+    </section>
   );
 }
 
@@ -167,7 +174,6 @@ function ScheduleView(props: {
 function BackgroundView(props: {
   views: Views;
   taskId: string;
-  agents?: readonly AgentOption[];
   onOpen(taskId?: string): void;
 }) {
   const { backgroundDetail: detail, downloads } = props.views;
@@ -182,7 +188,7 @@ function BackgroundView(props: {
     <BackgroundTaskDetailPanel
       state={state.taskId === props.taskId ? state : emptyBackgroundTaskDetailState()}
       downloads={files}
-      agents={props.agents}
+      agents={props.views.backgroundList.snapshot().agents}
       onBack={() => props.onOpen()}
       onBackToParent={props.onOpen}
       onRefresh={detail.refresh}
@@ -197,7 +203,6 @@ function BackgroundView(props: {
 
 function BackgroundList(props: {
   list: Views['backgroundList'];
-  agents?: readonly AgentOption[];
   onOpen(taskId: string): void;
 }) {
   const { list } = props;
@@ -209,7 +214,7 @@ function BackgroundList(props: {
   return (
     <BackgroundTaskListPanel
       state={state}
-      agents={props.agents}
+      agents={state.agents}
       onOpen={props.onOpen}
       onPage={list.setPage}
       onPageSizeChange={list.setPageSize}
@@ -219,7 +224,7 @@ function BackgroundList(props: {
   );
 }
 
-function ScheduleList({ list, agents }: { list: Views['list']; agents?: readonly AgentOption[] }) {
+function ScheduleList({ list }: Pick<Views, 'list'>) {
   const navigate = useNavigate();
   const state = useSyncExternalStore(list.subscribe, list.snapshot);
   useEffect(() => {
@@ -229,9 +234,8 @@ function ScheduleList({ list, agents }: { list: Views['list']; agents?: readonly
   return (
     <ScheduleListPanel
       onOpenPending={() => navigate('/chat/tasks?view=pending')}
-      pendingCount={state.badges?.pending_human ?? 0}
       state={state}
-      agents={agents}
+      agents={state.agents}
       onRefresh={list.refresh}
       onOpen={(id) => navigate(`/chat/tasks/${id}`)}
       onAgentChange={(agentId) => void list.setFilter({ agentId })}
@@ -259,7 +263,7 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
     navigate(`/chat/tasks?view=background${target}`);
   };
   if (route.pending || props.view === 'pending') {
-    return <PendingView pending={views.pending} actions={views.actions} />;
+    return <PendingView pending={views.pending} actions={views.actions} list={views.list} />;
   }
   if (scheduleId !== null) {
     return (
@@ -269,7 +273,7 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
   if (route.backgroundTaskId !== null) {
     return (
       <BackgroundView
-        views={views} taskId={route.backgroundTaskId} agents={props.agents} onOpen={openBackground}
+        views={views} taskId={route.backgroundTaskId} onOpen={openBackground}
       />
     );
   }
@@ -283,9 +287,9 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
         onSelect={(group) => navigate(group === 'background' ? '/chat/tasks?view=background' : '/chat/tasks')}
       />
       {route.background ? (
-        <BackgroundList list={views.backgroundList} agents={props.agents} onOpen={openBackground} />
+        <BackgroundList list={views.backgroundList} onOpen={openBackground} />
       ) : (
-        <ScheduleList list={views.list} agents={props.agents} />
+        <ScheduleList list={views.list} />
       )}
     </div>
   );

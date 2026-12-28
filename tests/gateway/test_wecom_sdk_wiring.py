@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import ssl
 from collections.abc import Callable
@@ -7,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from muad_contracts import AttachmentFailure, AttachmentRef
 from muad_im_connector.channels.wecom.adapter import _AibotClientPort, build_wecom_sdk_client
 from muad_im_connector.channels.wecom.sdk_logging import LocalTimeSdkLogger
 from muad_im_connector.channels.wecom.sdk_port import (
@@ -14,6 +16,10 @@ from muad_im_connector.channels.wecom.sdk_port import (
     WeComInboundMessage,
     WeComSdkConnectionError,
 )
+from muad_im_connector.platform_settings import ConnectorBatchSettings
+
+from tests.im_connector.test_runtime_inbound import BOT, _runtime
+from tests.im_core.test_inbound_batch import MemoryJournal, _ref
 
 TEXT_FRAME: dict[str, object] = {
     "cmd": "aibot_msg_callback",
@@ -104,43 +110,118 @@ def test_sdk_message_frame_maps_to_inbound_message() -> None:
     )
 
 
+def _callback(raw: StubRawClient, mid: str, text: str | None = None) -> None:
+    kind = "text" if text is not None else "file"
+    payload = {"content": text} if text is not None else {"url": f"https://media.invalid/{mid}"}
+    body = {"msgid": mid, "from": {"userid": "user"}, "msgtype": kind, kind: payload}
+    raw.handlers["message"]({"headers": {"req_id": f"reply-{mid}"}, "body": body})
+
+
 @pytest.mark.unit
-def test_sdk_waits_only_for_explicit_attachment_requests() -> None:
+@pytest.mark.parametrize(("text", "wait", "count"), [
+    ("请读取本条消息附件的前 64 个字符，告诉我文件名、文件大小和第一行内容，不要读取全文", True, 0),
+    ("请确认附件文件名和大小，并只读取前 10 个字符告诉我", True, 0),
+    ("B35 请核对本次随附文件的大小是否一致", True, 0),
+    ("请读取本条消息附带的文件", True, 0),
+    ("请分别读取附件的前 64 个字符", True, 0),
+    ("请读取附件并说明内容", True, 0),
+    ("提取本次消息的附件内容", True, 0),
+    ("不要读取全文，只提取附件第一行", True, 0),
+    ("读取这次发送的全部附件", True, 0),
+    ("请从附件中提取订单号", True, 0),
+    ("请列出两份文件中的标记", True, 2),
+    ("请对比这两个文件", True, 2),
+    ("请从 3 份文件中提取订单号", True, 3),
+    ("请读取这次发送的 2 个附件", True, 2),
+    ("请列出几份文件中的标记", True, 0),
+    ("请对比附件的 2 个字段", True, 0),
+    ("请读取一份文件", True, 0),
+    ("分别汇总多个附件", True, 0),
+    ("请解析这次随附的所有文件", True, 0),
+    ("文件、附件", False, 0),
+    ("附件大小限制是多少", False, 0),
+    ("请确认附件大小限制", False, 0),
+    ("如何读取附件", False, 0),
+    ("读取附件的工具怎么用", False, 0),
+    ("工具说明：读取附件第一行", False, 0),
+    ("上次读取附件出错了", False, 0),
+    ("不要读取附件", False, 0),
+    ("请别读取附件", False, 0),
+    ("请勿核对附件文件名", False, 0),
+    ("请读取上一条消息的附件", False, 0),
+    ("请读取刚才上传的文件", False, 0),
+    ("请生成文件并发送附件", False, 0),
+    ("请读取报表，生成附件", False, 0),
+    ("不要列出两份文件中的标记", False, 0),
+    ("上次解析两份文件失败了", False, 0),
+    ("请列出两个文件夹里的内容", False, 0),
+    ("如何对比两个文件", False, 0),
+    ("请列出文件格式", False, 0),
+    ("请总结上一篇文章", False, 0),
+])
+def test_sdk_waits_only_for_explicit_attachment_requests(text: str, wait: bool, count: int) -> None:
     raw = StubRawClient()
     received: list[WeComInboundMessage] = []
     build_port(raw).on_message(received.append)
-    cases = {
-        "请读取本条消息附件的前 64 个字符，告诉我文件名、文件大小和第一行内容，不要读取全文": True,
-        "请确认附件文件名和大小，并只读取前 10 个字符告诉我": True,
-        "B35 请核对本次随附文件的大小是否一致": True,
-        "请读取本条消息附带的文件": True,
-        "请分别读取附件的前 64 个字符": True,
-        "请读取附件并说明内容": True,
-        "提取本次消息的附件内容": True,
-        "不要读取全文，只提取附件第一行": True,
-        "读取这次发送的全部附件": True,
-        "请从附件中提取订单号": True,
-        "文件、附件": False,
-        "附件大小限制是多少": False,
-        "请确认附件大小限制": False,
-        "如何读取附件": False,
-        "读取附件的工具怎么用": False,
-        "工具说明：读取附件第一行": False,
-        "上次读取附件出错了": False,
-        "不要读取附件": False,
-        "请别读取附件": False,
-        "请勿核对附件文件名": False,
-        "请读取上一条消息的附件": False,
-        "请读取刚才上传的文件": False,
-        "请生成文件并发送附件": False,
-        "请读取报表，生成附件": False,
-    }
-    for text, expected in cases.items():
-        body = {"msgid": "m-1", "from": {"userid": "ext-1"}, "msgtype": "text", "text": {"content": text}}
-        raw.handlers["message"]({"body": body})
-        message = received.pop()
-        assert message.text == text
-        assert message.wait_for_media is expected, text
+    _callback(raw, "m-1", text)
+    message, = received
+    assert message.text == text
+    assert message.wait_for_media is wait
+    assert message.expected_media_count == count
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("second_at", [0.621, 0.651 + 0.301, 0.651 + 0.372])
+async def test_sdk_text_and_delayed_files_reach_one_connector_batch(
+    monkeypatch: pytest.MonkeyPatch, second_at: float,
+) -> None:
+    """按实际回调和下载间隔复放，保留原始文字和回复目标。"""
+    now = 0.0
+    ready = {key: asyncio.Event() for key in ("a", "b")}
+    received: list[WeComInboundMessage] = []
+    journal, raw = MemoryJournal(), StubRawClient()
+    _AibotClientPort(raw, bot_id=BOT).on_message(received.append)
+    runtime, _, publisher = _runtime(batch_journal=journal)
+    coordinator = runtime._batch_coordinator
+    assert coordinator is not None
+
+    async def settings() -> ConnectorBatchSettings:
+        return ConnectorBatchSettings(
+            quiet_ms=300, max_wait_ms=5000, max_attachments=5, reply_target_ttl_sec=600,
+        )
+
+    async def fetch(
+        message: WeComInboundMessage,
+    ) -> tuple[tuple[AttachmentRef, ...], tuple[AttachmentFailure, ...]]:
+        await ready[message.message_id].wait()
+        return (_ref(f"{message.message_id}.pdf"),), ()
+
+    monkeypatch.setattr(runtime, "_platform_values", settings)
+    monkeypatch.setattr(runtime, "_materialize_attachments", fetch)
+    monkeypatch.setattr(coordinator, "_clock", lambda: now)
+    text = "请列出两份文件中的标记"
+    try:
+        callbacks = [(0.0, "t", False), (0.372, "a", False), (second_at, "b", False)]
+        downloads = [(0.651, "a", True), (second_at + 0.278, "b", True)]
+        for elapsed, mid, done in sorted(callbacks + downloads):
+            now = elapsed
+            if done:
+                ready[mid].set()
+                await asyncio.wait_for(runtime._media_tasks[BOT, mid], 1)
+                assert not publisher.events
+                continue
+            _callback(raw, mid, text if mid == "t" else None)
+            await runtime._publish_inbound(received.pop())
+        await coordinator.flush_all()
+        event, = publisher.events
+        assert event.external_message_id == "t" and event.reply_ref == "reply-t"
+        assert event.text == text and event.require_complete_attachments
+        assert event.attachments == (_ref("a.pdf"), _ref("b.pdf"))
+        assert not event.attachment_failures
+        assert len(journal.batches) == 1 and len(journal.members) == 3
+    finally:
+        await runtime._cancel_tasks(tuple(runtime._media_tasks.values()))
+        await coordinator.suspend_bot("tenant", BOT)
 
 
 @pytest.mark.unit
@@ -149,14 +230,14 @@ def test_sdk_does_not_wait_for_media_on_quotes_or_mixed_messages() -> None:
     received: list[WeComInboundMessage] = []
     build_port(raw).on_message(received.append)
     identity = {"msgid": "m-1", "from": {"userid": "ext-1"}}
-    text = {"msgtype": "text", "text": {"content": "请读取附件"}}
+    text = {"msgtype": "text", "text": {"content": "请对比两份附件"}}
     image = {"msgtype": "image", "image": {"url": "media"}}
     raw.handlers["message"]({"body": {**identity, **text, "quote": image}})
     raw.handlers["message"]({"body": {**identity, "msgtype": "mixed", "mixed": {"msg_item": [text, image]}}})
 
     quoted, mixed = received
-    assert not quoted.wait_for_media
-    assert mixed.media and not mixed.wait_for_media
+    assert not quoted.wait_for_media and not quoted.expected_media_count
+    assert mixed.media and not mixed.wait_for_media and not mixed.expected_media_count
 
 
 @pytest.mark.parametrize(

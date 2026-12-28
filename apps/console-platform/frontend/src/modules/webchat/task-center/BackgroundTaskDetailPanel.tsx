@@ -11,13 +11,12 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { DateTimeText } from '../../../components/common/DateTimeText';
-import type { ExecutionDetail, TaskArtifact } from '../types';
+import type { AgentOption, ExecutionDetail, TaskArtifact } from '../types';
 import type { ArtifactDownloadState } from './artifactDownload';
 import type { BackgroundTaskDetailState } from './backgroundState';
 import { PartialFailureTag, TaskTypeTag } from './backgroundTaskLabels';
 import { ChildTaskTable } from './ChildTaskTable';
 import { ExecutionStatusTag } from './labels';
-import type { AgentOption } from './ScheduleListPanel';
 import { isNotFoundCode } from './taskCenterState';
 import { CompactTaskArtifactGrid } from './TaskArtifactList';
 import { TaskInfoButton, TaskInfoPopover } from './TaskInfoPopover';

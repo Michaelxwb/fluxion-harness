@@ -531,6 +531,7 @@ export class ConsoleAdminClient {
       data: { key: uniquePurpose(offset, 'member'), credential_id: credential.id, weight: 1, enabled: true },
       args: [model.id]
     });
+    waitForModelControl();
     return { modelId: model.id, credentialId: credential.id, apiKey };
   }
 
@@ -998,6 +999,26 @@ export function runPythonJson<T>(source: string): T {
   const stdout = runPython(source);
   const line = stdout.trim().split('\n').pop() ?? '';
   return JSON.parse(line) as T;
+}
+
+/** Runtime 就绪早于新租户的首次模型控制恢复，等真实 Redis 状态就绪后再发消息。 */
+function waitForModelControl(): void {
+  runPython(`
+import asyncio, os
+from muad_agent_runtime.infrastructure.model_control_store import ModelControlRedisStore
+from muad_common.redis_client import create_redis_client
+from muad_common.settings import SharedSettings
+
+async def wait():
+    settings = SharedSettings()
+    async with create_redis_client(settings.require_redis_url(), mode=settings.redis_mode) as client:
+        store = ModelControlRedisStore(client)
+        async with asyncio.timeout(30):
+            while await store.control_needs_recovery(os.environ["${WEBCHAT_ENV.tenant}"]):
+                await asyncio.sleep(0.1)
+
+asyncio.run(wait())
+`);
 }
 
 /**

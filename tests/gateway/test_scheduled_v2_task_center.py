@@ -673,13 +673,17 @@ async def test_list_filters_by_authorized_agents(api: AsyncClient, worker_probe:
     response = await api.get(
         f"{BASE}/schedules",
         headers={**_chat_headers(), "X-Actor-User-Id": str(USER_B)},
-        params={"agent_ids": str(AGENT_REVOKED), "actor_user_id": str(USER_B)},
+        params={"agent_ids": str(AGENT_REVOKED), "actor_user_id": str(USER_B), "include_agents": 1},
     )
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert [item["schedule_id"] for item in data["items"]] == [str(S1), str(S2), str(S5)]
     assert data["total"] == 3, "撤销授权 Agent 的任务与别人的任务都不计入 total"
+    assert data["agents"] == [
+        {"agent_id": str(AGENT_A1), "display_name": "助手一"},
+        {"agent_id": str(AGENT_A2), "display_name": "助手二"},
+    ]
     assert data["page"] == 1 and data["page_size"] == 20
     assert set(data["items"][0]) == {
         "schedule_id",
@@ -707,6 +711,7 @@ async def test_list_mode_status_and_paging_are_exact(
 ) -> None:
     agentic = await api.get(f"{BASE}/schedules", headers=_chat_headers(), params={"mode": "AGENTIC"})
     assert agentic.status_code == 200, agentic.text
+    assert "agents" not in agentic.json()["data"]
     assert [item["schedule_id"] for item in agentic.json()["data"]["items"]] == [str(S2)]
     assert agentic.json()["data"]["total"] == 1, "mode 过滤后 total 必须是过滤后的条数"
 
@@ -720,9 +725,12 @@ async def test_list_mode_status_and_paging_are_exact(
     assert page_two.json()["data"]["total"] == 3
 
     by_agent = await api.get(
-        f"{BASE}/schedules", headers=_chat_headers(), params={"agent_id": str(AGENT_A2)}
+        f"{BASE}/schedules", headers=_chat_headers(), params={"agent_id": str(AGENT_A2), "include_agents": 1}
     )
     assert [item["schedule_id"] for item in by_agent.json()["data"]["items"]] == [str(S2), str(S5)]
+    assert [agent["agent_id"] for agent in by_agent.json()["data"]["agents"]] == [
+        str(AGENT_A1), str(AGENT_A2)
+    ]
     assert worker_probe.calls[-1].query["agent_ids"] == str(AGENT_A2)
     assert worker_probe.calls[0].query["mode"] == "AGENTIC"
     assert worker_probe.calls[1].query["status"] == "ACTIVE"
@@ -760,8 +768,8 @@ async def test_no_schedule_reads_for_empty_grants_or_explicit_denial(
     denied = await api.get(path, headers=_chat_headers(), params={"agent_id": str(AGENT_REVOKED)})
     assert denied.status_code == 404
     principal.agents.clear()
-    empty = await api.get(path, headers=_chat_headers(), params={"page": 4})
-    assert empty.json()["data"] == {"items": [], "page": 4, "page_size": 20, "total": 0}
+    empty = await api.get(path, headers=_chat_headers(), params={"page": 4, "include_agents": 1})
+    assert empty.json()["data"] == {"items": [], "page": 4, "page_size": 20, "total": 0, "agents": []}
     assert (await api.get(f"{path}/{S1}", headers=_chat_headers())).status_code == 404
     assert (await api.get(f"{path}/{S1}/fires", headers=_chat_headers())).status_code == 404
     assert not worker_probe.calls

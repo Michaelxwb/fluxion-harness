@@ -97,6 +97,7 @@ def _summary_event(row: Any) -> CanonicalEvent:
 
 async def latest_summary(
     session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID, *, user_id: uuid.UUID | None,
+    through_seq: int | None = None,
 ) -> tuple[bool, CanonicalEvent | None]:
     """核属与读取最新摘要共用一次查询，区分无权读取和有权但尚无摘要。"""
     latest = (
@@ -109,6 +110,7 @@ async def latest_summary(
             CanonicalEvent.conversation_id == conversation_id,
             CanonicalEvent.event_type == CONTEXT_SUMMARY_EVENT,
             CanonicalEvent.is_deleted == sa.false(),
+            CanonicalEvent.seq <= through_seq if through_seq is not None else sa.true(),
         )
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)

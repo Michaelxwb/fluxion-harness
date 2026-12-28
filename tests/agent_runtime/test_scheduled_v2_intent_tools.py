@@ -881,6 +881,7 @@ def _action_context(
     draft: dict[str, Any] | None = None,
     draft_hash: str | None = None,
     action: str | None = None,
+    locale: str = "zh-CN",
 ) -> TaskSubmissionContext:
     intent = action or ("CONFIRM" if text == "确认" else "REJECT")
     authorization = (
@@ -895,6 +896,7 @@ def _action_context(
         input_text=text,
         input_message_id=message_id,
         draft_action=authorization,
+        locale=locale,
     )
 
 
@@ -1124,8 +1126,16 @@ async def test_confirm_applies_the_bound_preview(
     assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "CONFIRMED"
 
 
+@pytest.mark.parametrize(
+    ("locale", "word", "expected"),
+    [
+        ("zh-CN", "确认", "这份定时任务预览已被拒绝，无法再确认。如有需要，我可以重新生成预览。"),
+        ("en-US", "confirm", "This scheduled task preview was rejected and can no longer be confirmed. "
+         "I can generate a new preview if you want."),
+    ],
+)
 async def test_reject_invalidates_the_bound_preview_immediately(
-    tenant: TenantContext, conversation: uuid.UUID
+    tenant: TenantContext, conversation: uuid.UUID, locale: str, word: str, expected: str,
 ) -> None:
     draft = await _create_draft(tenant, conversation)
 
@@ -1142,14 +1152,16 @@ async def test_reject_invalidates_the_bound_preview_immediately(
     assert await _count("task_schedule", tenant.tenant_id) == 0
 
     # 拒绝之后再说“确认”：绑定仍在，但 Draft 已拒绝，显式返回且不回退、不创建任务。
-    follow_up = await _invoke_action(
-        tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    context = _action_context(
+        tenant, conversation, text=word, message_id=f"msg-{uuid.uuid4()}", draft=draft,
+        action="CONFIRM", locale=locale,
     )
-    assert follow_up["status"] == "REJECTED"
+    provider = _DraftProvider(preview=False)
+    events = await _execute_draft(context, provider)
+    assert provider.calls == 0
+    assert events[-1].data["receipt_text"] == expected
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "REJECTED"
     assert await _count("task_schedule", tenant.tenant_id) == 0
-    # 回执必须把“仍要创建”变成动作：要求模型立即重新生成预览，而不是让用户重述。
-    assert "draft_schedule" in follow_up["message"]
-    assert "不要要求用户重复描述" in follow_up["message"]
 
 
 async def test_rejecting_an_already_rejected_preview_states_the_fact_only(

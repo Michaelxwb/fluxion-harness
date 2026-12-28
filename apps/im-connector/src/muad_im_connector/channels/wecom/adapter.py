@@ -108,12 +108,17 @@ ACCEPTED_MEDIA_TYPES = frozenset({IMAGE_MESSAGE_TYPE, FILE_MESSAGE_TYPE})
 #: 本适配器已"认得"的消息类型。未列出的类型不是格式错误，而是**本渠道不接收**，须走反馈路径。
 ACCEPTED_MESSAGE_TYPES = frozenset({TEXT_MESSAGE_TYPE, MIXED_MESSAGE_TYPE}) | ACCEPTED_MEDIA_TYPES
 _UNSUPPORTED_MESSAGE_TYPES: dict[str, UnsupportedMedia] = {"voice": "VOICE", "video": "VIDEO"}
-_ATTACHMENT_REQUEST = re.compile(
-    r"(?:读取|核对|确认|提取)(?:一下)?\s*"
+_FILE_COUNT = r"([一二两三四五六七八九十多几]|[1-9][0-9]?)\s*[份个]\s*"
+_EXPLICIT_COUNTS = {char: index for index, char in enumerate("一二三四五六七八九十", 1)} | {"两": 2}
+_ATTACHMENT_OBJECT = (
     r"(?:(?:[本这](?:[次条](?:消息)?|份|个)(?:发送|上传|随附|附带)?|随附)的?"
-    r"(?:全部|所有)?(?:附件|文件)"
-    r"|(?:全部|所有)?附件|文件(?:名|大小))"
-    r"|从附件[里中]?提取"
+    rf"\s*(?:全部|所有|{_FILE_COUNT})?(?:附件|文件)"
+    rf"|这?{_FILE_COUNT}(?:附件|文件)|(?:全部|所有)?附件)(?!夹|系统|格式|类型)"
+)
+_ATTACHMENT_REQUEST = re.compile(
+    rf"(?:读取|核对|确认|提取|列出|对比|比较|解析|总结|汇总)(?:一下)?\s*{_ATTACHMENT_OBJECT}"
+    r"|(?:读取|核对|确认|提取)(?:一下)?\s*文件(?:名|大小)"
+    rf"|从\s*{_ATTACHMENT_OBJECT}[里中]?(?:提取|列出)"
 )
 _ATTACHMENT_CLAUSE = re.compile(r"[^，,。；;！？!?\r\n]+")
 _INDIRECT_REQUEST = re.compile(
@@ -391,17 +396,20 @@ def _media_ref(payload: Mapping[str, object]) -> WeComMediaRef | None:
     return WeComMediaRef(url=url, aes_key=_as_str(payload, "aeskey") or None)
 
 
-def _requests_attachment(text: str) -> bool:
-    """同发文件的回调可能晚到。按短句识别，避免“不要读取全文”否掉前面的读取指令。"""
+def _attachment_request(text: str) -> tuple[bool, int]:
+    """只把读取指令中紧邻“文件/附件”的明确数量作为约束，其他数字不参与分批。"""
     if "附件" not in text and "文件" not in text:
-        return False
+        return False, 0
     for clause in _ATTACHMENT_CLAUSE.finditer(text):
         request = _ATTACHMENT_REQUEST.search(text, clause.start(), clause.end())
         if request is None or _INDIRECT_REQUEST.search(text, clause.start(), request.start()):
             continue
         if not _ATTACHMENT_HELP.search(text, clause.start(), clause.end()):
-            return True
-    return False
+            # 只有 _FILE_COUNT 捕获数量。单件和“多个/几份”沿用原来的首帧等待。
+            number = next((value for value in request.groups() if value), "")
+            count = int(number) if number.isdecimal() else _EXPLICIT_COUNTS.get(number, 0)
+            return True, count if count > 1 else 0
+    return False, 0
 
 
 def _payload(body: Mapping[str, object], msgtype: str) -> tuple[str, tuple[WeComMediaRef, ...]]:
@@ -667,6 +675,9 @@ class _AibotClientPort:
         unsupported = None if text or media else _unsupported_media(msgtype)
         if not text and not media and unsupported is None:
             return None
+        wait, expected = (False, 0)
+        if msgtype == TEXT_MESSAGE_TYPE and not body.get("quote"):
+            wait, expected = _attachment_request(text)
         return WeComInboundMessage(
             bot_id=self._bot_id,
             message_id=message_id,
@@ -677,9 +688,8 @@ class _AibotClientPort:
             reply_id=_as_str(headers, STREAM_REPLY_ID_KEY),
             media=media,
             unsupported_media=unsupported,
-            wait_for_media=(
-                msgtype == TEXT_MESSAGE_TYPE and not body.get("quote") and _requests_attachment(text)
-            ),
+            wait_for_media=wait,
+            expected_media_count=expected,
         )
 
     def _to_inbound_event(self, frame: object) -> WeComInboundEvent | None:

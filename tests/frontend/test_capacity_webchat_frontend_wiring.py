@@ -1511,9 +1511,12 @@ def test_b293_page_mounts_every_surface_and_cleans_up() -> None:
         "受理回执必须同时重读会话索引（新会话标题/最近活动/活跃状态随之更新）"
     )
     assert "service.setVisibleRun(visibleRunId)" in compact, "停止状态机必须绑定当前可见 Run"
-    assert "create().then((result)" in compact and "pendingSend.setText(text)" in compact, (
+    assert "pendingSend.sendDraft(create)" in compact, (
         "无会话发送必须先建会话并把当前输入交回新会话（不伪造会话号）"
     )
+    assert "useDeletionSync(session,clearRoute,pendingSend.forgetDeleted)" in compact
+    assert "clear.current(data)" in compact and "clear.current(id)" in compact
+    assert "noteTerminalRuns(completed)" in compact
 
     # 清理：身份边界清场（bootstrap + 两个页面持有的状态机）与卸载释放。
     assert compact.count("registerIdentityCleanup(") >= 3, "身份边界必须登记到每个页面持有的控制器"

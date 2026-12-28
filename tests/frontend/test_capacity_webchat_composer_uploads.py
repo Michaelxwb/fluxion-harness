@@ -428,7 +428,7 @@ const describeRequests = async (entries) => {
 const isUpload = (entry) => entry.url.endsWith('/attachments');
 const isSubmit = (entry) => entry.url.endsWith('/messages');
 
-const makeController = async () => {
+const makeController = async (viewPort) => {
   setChatContextId(CONTEXT_A);
   const client = createWebchatClient();
   const config = createClientConfigService({ client });
@@ -443,7 +443,7 @@ const makeController = async () => {
     entryId: ENTRY_A,
     client,
     limits: config,
-    view: {
+    view: viewPort ?? {
       conversationId: () => view.conversationId,
       viewSignal: () => view.controller.signal
     },
@@ -863,6 +863,86 @@ const obs = {};
 }
 
 {
+  obs.drafts = [];
+  for (const kind of ['text', 'file', 'stale', 'reset', 'rejected']) {
+    const h = await makeController();
+    const sender = h.controller;
+    sender.setText(kind === 'file' ? '' : '华东');
+    sender.addFiles([FILE_A]);
+    const first = await sender.sendDraft(async () => ({created: false, errorCode: 'NETWORK_ERROR'}));
+    const start = requests.length;
+    script = [
+      { status: 201, data: upload(UPLOAD_ID_A, FRESH_AT, '报表.pdf', 'application/pdf', 5) },
+      kind === 'rejected'
+        ? { status: 422, body: { code: 'COMMON_VALIDATION_ERROR', msg: '校验失败' } }
+        : { status: 202, data: ACCEPTED }
+    ];
+    const create = async () => {
+      if (kind === 'reset') sender.reset();
+      switchView(h, kind === 'stale' ? CONVERSATION_2 : CONVERSATION_1);
+      return {created: true, conversation: {conversation_id: CONVERSATION_1}};
+    };
+    const final = await sender.sendDraft(create);
+    const described = await describeRequests(requests.slice(start));
+    if(kind === 'rejected') sender.removeAttachment(final.attachments[0].localId);
+    obs.drafts.push({kind, kept: first.attachments.length, uploads: described.filter(isUpload).length,
+      submits: described.filter(isSubmit).map(e => e.body), error: final.inputErrorCode,
+      frozen: final.inputFrozen, files: sender.snapshot().attachments.length, text: final.text});
+    script = [];
+  }
+}
+{
+  const deletionCase = async (kind) => {
+    const state = createConversationState({
+      client: createWebchatClient(), limits: {limits: () => CONFIG_A.webchat}, maxScopedConversations: 3
+    });
+    const { controller: sender } = await makeController({
+      conversationId: () => state.snapshot().selection.conversationId, viewSignal: state.viewSignal
+    });
+    const page = (items) => ({items, page: 1, page_size: 20, total: items.length, through_seq: 1});
+    const detail = (id) => ({conversation_id: id, entry_id: ENTRY_A, agent_id: AGENT_A, active_run: null});
+    const a = detail(CONVERSATION_1), b = detail(CONVERSATION_2);
+    script = [{data: page([a,b])}, {data: a}, {data: page([])}];
+    await state.open(ENTRY_A);
+    await state.select(CONVERSATION_1);
+    sender.setText('A');
+    if (kind !== 'submit') sender.addFiles([FILE_A]);
+    script = [kind === 'failed' ? {status: 400, body: {code: 'ATTACHMENT_TYPE_NOT_ALLOWED'}} : {defer:true}];
+    const old = sender.send();
+    await flush();
+    const phase = sender.snapshot().phase;
+    if (kind === 'failed') {
+      script = [{data: b}, {data: page([])}, {data: {conversation_id: CONVERSATION_1, deleted: true}}];
+      await state.select(CONVERSATION_2);
+      sender.setText('B');
+      sender.addFiles([FILE_B]);
+      if ((await state.remove(CONVERSATION_1)).deleted) sender.forgetDeleted(CONVERSATION_1);
+    } else {
+      state.forgetDeleted(CONVERSATION_1);
+      sender.forgetDeleted(CONVERSATION_1);
+      script = [{data: b}, {data: page([])}];
+      await state.select(CONVERSATION_2);
+      sender.setText('B');
+      sender.addFiles([FILE_B]);
+    }
+    const start = requests.length;
+    script = [{data: upload(UPLOAD_ID_B, FRESH_AT, FILE_B.name, FILE_B.type, FILE_B.size)}, {defer: true}];
+    const current = sender.send();
+    await flush();
+    sender.forgetDeleted(CONVERSATION_1);
+    if (sender.snapshot().phase === 'PENDING') {
+      pending.at(-1).settle({status: 202, data: {...ACCEPTED, conversation_id: CONVERSATION_2}});
+    }
+    await old;
+    const sent = await current;
+    const entries = await describeRequests(requests.slice(start));
+    return {phase, accepted: sent.accepted?.conversation_id, files: entries.filter(isUpload).map(e=>e.file.name),
+            messages: entries.filter(isSubmit).map(e=>e.body)};
+  };
+  obs.deletions = [];
+  for (const kind of ['failed', 'upload', 'submit']) obs.deletions.push(await deletionCase(kind));
+}
+{
   const pasted = { name: 'pasted.png', size: 3, type: 'image/png' };
   obs.paste = {
     items: clipboardFiles({
@@ -1011,6 +1091,7 @@ async function shellPort() {
 
 const PROPS_KEYS = [
   'replyLocale',
+  'textOnly',
   'disabled',
   'phase',
   'text',
@@ -1180,8 +1261,11 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "attachments": [],
         "runActive": True,
     },
+    {"id": "waiting-with-file", "textOnly": True, "locale": "zh-CN",
+     "text": SEND_TEXT, "attachments": ["uploaded"]},
     {
         "id": "waiting-input-zh",
+        "textOnly": True,
         "locale": "zh-CN",
         "phase": "IDLE",
         "text": SEND_TEXT,
@@ -1652,6 +1736,35 @@ def test_b281_rejected_message_returns_to_editable_input_with_a_new_identity(
     assert len(observed["messageIds"]) == 2
 
 
+def test_first_send_moves_files_only_into_its_new_conversation(composer_logic: dict[str, Any]) -> None:
+    for case in composer_logic["drafts"]:
+        assert case["kept"] == 1
+        if case["kind"] in {"reset", "stale"}:
+            assert case["uploads"] == 0 and not case["submits"]
+            continue
+        assert case["uploads"] == 1 and len(case["submits"]) == 1
+        send = case["submits"][0]
+        assert send["conversation_id"] == CONVERSATION_1
+        assert send["upload_ids"] == [UPLOAD_ID_A]
+        assert send["text"] == ("" if case["kind"] == "file" else "华东")
+        assert not case["frozen"] and case["files"] == 0
+        if case["kind"] == "rejected":
+            assert case["error"] == "COMMON_VALIDATION_ERROR"
+            assert case["text"] == "华东"
+
+
+def test_confirmed_deletion_releases_only_its_attempt_and_preserves_other_drafts(
+    composer_logic: dict[str, Any],
+) -> None:
+    rows = composer_logic["deletions"]
+    assert [row["phase"] for row in rows] == ["FAILED", "STAGING", "PENDING"]
+    for row in rows:
+        assert row["accepted"] == CONVERSATION_2 and row["files"] == ["数据.csv"]
+        message, = row["messages"]
+        assert message["conversation_id"] == CONVERSATION_2 and message["text"] == "B"
+        assert message["upload_ids"] == [UPLOAD_ID_B]
+
+
 def test_b281_clipboard_files_are_extracted_from_items_or_files(
     composer_logic: dict[str, Any],
 ) -> None:
@@ -1896,11 +2009,16 @@ def test_stop_action_is_the_same_icon_button_as_send(composer_render: dict[str, 
 
 
 def test_waiting_input_sends_plain_text(composer_render: dict[str, Any]) -> None:
-    """等待输入就是普通对话：发送是主操作，输入/上传都可用，没有卡片提示。"""
+    """等待回答允许纯文本；已选择的附件可移除，不能意外提交。"""
+    with_file = composer_render["markup"]["waiting-with-file"]
+    assert _is_disabled(with_file, "chat-composer-send")
+    assert not _is_disabled(with_file, "chat-composer-attachment-remove")
     markup = composer_render["markup"]["waiting-input-zh"]
     assert 'data-testid="chat-composer-send"' in markup
     assert not _is_disabled(markup, "chat-composer-send")
-    assert not _is_disabled(markup, "chat-composer-attach")
+    assert _is_disabled(markup, "chat-composer-attach")
+    assert _is_disabled(markup, "chat-composer-file-input")
+    assert "请用文字回答" in markup
     assert 'data-testid="chat-composer-stop"' not in markup
     assert 'data-testid="chat-composer-input"' in markup
     assert SEND_TEXT in markup, "草稿必须保留"

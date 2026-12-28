@@ -94,7 +94,6 @@ from ...infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
     Conversation,
-    MessageDelivery,
     RunRecord,
 )
 from ...metrics import record_document_parse
@@ -111,7 +110,13 @@ from ..message_delivery_pump import (
     deliver_registered_now,
     wait_for_receipt,
 )
-from .delivery import matches_delivery, with_prior_delivery
+from .delivery import (
+    PriorDelivery,
+    delivery_ordinal,
+    stored_task_outcome,
+    task_part_outcome,
+    with_prior_delivery,
+)
 from .inbound import INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER
 from .output_service import (
     AGENT_OUTPUT_ARTIFACT_TYPE,
@@ -562,7 +567,7 @@ class AttachmentToolSet:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "导出产物版本或校验值已变化")
         return await self.deliver_registered(row, prior=prior)
 
-    async def _delivery_input(self, artifact_id: object) -> tuple[Artifact, MessageDelivery | None]:
+    async def _delivery_input(self, artifact_id: object) -> tuple[Artifact, PriorDelivery | None]:
         route = self._delivery_route
         if route is None or route.channel not in OUTBOUND_CHANNELS or self._run_id is None:
             return await self._load(artifact_id), None
@@ -574,10 +579,11 @@ class AttachmentToolSet:
             item = (await session.execute(query)).one_or_none()
         if item is None:
             raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
-        return item[0], item[1]
+        row, message, parent_id, awaiting = item
+        return row, PriorDelivery(message, parent_id) if message is not None or awaiting else None
 
     async def deliver_registered(
-        self, row: Artifact, *, prior: MessageDelivery | None = None,
+        self, row: Artifact, *, prior: PriorDelivery | None = None,
         allow_internal: bool = False, force: bool = False,
     ) -> DeliveryReceipt:
         route = self._delivery_route
@@ -593,23 +599,45 @@ class AttachmentToolSet:
         if route.channel not in OUTBOUND_CHANNELS:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前通道不支持交付产物")
         if prior is not None:
-            if not matches_delivery(prior, row, route, self._user_id, self._agent_id):
-                return self._unknown_receipt(row)
-            if prior.status in {"PENDING", "DELIVERING"}:
-                result = await wait_for_receipt(
-                    self._session_factory, tenant_id=self._tenant_id,
-                    message_key=prior.message_key, target_key=prior.target_key,
-                    wait_sec=process_settings().channel_delivery_timeout_sec,
-                )
-                return await self._gateway_receipt(row, result)
-            if prior.status == "DEGRADED":
-                result = MessageSendOutcome("DEGRADED", {"fallback_url": prior.fallback_url})
-                return await self._gateway_receipt(row, result, replay=True)
-            if prior.status != "DELIVERED" or prior.delivered_at is None:
-                return self._unknown_receipt(row)
-            if prior.owner_id == self._run_id or (row.task_id is not None and not force):
-                return self._already_delivered(row)
+            receipt = await self._prior_receipt(row, prior, route, force=force)
+            if receipt is not None:
+                return receipt
         return await self._deliver_via_gateway(row)
+
+    async def _prior_receipt(
+        self, row: Artifact, prior: PriorDelivery, route: DeliveryRouteInput, *, force: bool,
+    ) -> DeliveryReceipt | None:
+        message = prior.message
+        if message is None:
+            return self._unknown_receipt(row)
+        ordinal = delivery_ordinal(
+            message, prior.verified_parent_id, row, route, self._user_id, self._agent_id,
+        )
+        if ordinal is None:
+            return self._unknown_receipt(row)
+        waiting = message.status in {"PENDING", "DELIVERING"}
+        if waiting:
+            result = await wait_for_receipt(
+                self._session_factory, tenant_id=self._tenant_id,
+                message_key=message.message_key, target_key=message.target_key,
+                wait_sec=process_settings().channel_delivery_timeout_sec,
+            )
+            if message.owner_type == "RUN":
+                return await self._gateway_receipt(row, result)
+            result = task_part_outcome(message, ordinal, result)
+        elif message.owner_type == "TASK":
+            result = stored_task_outcome(message, row, ordinal)
+        elif message.status == "DEGRADED":
+            result = MessageSendOutcome("DEGRADED", {"fallback_url": message.fallback_url})
+        elif message.status == "DELIVERED" and message.delivered_at is not None:
+            result = MessageSendOutcome("DELIVERED")
+        else:
+            return self._unknown_receipt(row)
+        if result.outcome != "DELIVERED":
+            return await self._gateway_receipt(row, result, replay=True)
+        if waiting or message.owner_id == self._run_id or (row.task_id is not None and not force):
+            return self._already_delivered(row)
+        return None
 
     async def _published(self, row: Artifact) -> bool:
         if self._conversation_id is None:

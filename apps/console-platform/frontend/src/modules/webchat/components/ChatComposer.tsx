@@ -404,7 +404,7 @@ function composerFlags(props: ChatComposerProps): ComposerFlags {
   const empty = props.text.trim() === '' && props.attachments.length === 0;
   // A run waiting for user input is still non-terminal, but the composer is the answer
   // channel (the backend resumes the original run from the same conversation message).
-  const blockedByRun = props.runActive;
+  const blockedByRun = props.runActive || (props.textOnly && props.attachments.length > 0 && !frozenRetry);
   const canSubmit =
     !blockedByRun &&
     !props.disabled &&
@@ -430,6 +430,7 @@ function composerKeyHandler(flags: ComposerFlags): (event: KeyboardEvent<HTMLTex
 }
 
 export interface ChatComposerProps extends ChatErrorText {
+  textOnly?: boolean;
   /** 配置/身份未就绪（API-19 首次成功前）：不开放发送/上传/附件选择。 */
   disabled: boolean;
   phase: PendingSendPhase;
@@ -477,7 +478,7 @@ export function ChatComposer(props: ChatComposerProps) {
       : acceptedExtensions(props.attachmentPolicy.upload_formats).join(',');
   const flags = composerFlags(props);
   const handleKeyDown = composerKeyHandler(flags);
-  const attachmentsDisabled = flags.inputDisabled;
+  const attachmentsDisabled = flags.inputDisabled || props.textOnly === true;
   const handlePaste = (event: ClipboardEvent<HTMLElement>): void => {
     if (attachmentsDisabled) return;
     const files = clipboardFiles(event.clipboardData);
@@ -525,13 +526,18 @@ export function ChatComposer(props: ChatComposerProps) {
         />
       </div>
       {props.stopNotice}
+      {props.textOnly ? (
+        <p className="chat-composer-hints" role="status">
+          {t('chat.composer.textOnly', { lng: props.replyLocale })}
+        </p>
+      ) : null}
       <ComposerNotices
         uploadFailed={props.phase === 'FAILED' && props.attachments.some(file => file.status === 'FAILED')
           && props.errorCode !== 'SEND_ABORTED' && props.errorCode !== 'SEND_VIEW_CHANGED'}
         replyLocale={props.replyLocale}
         errorMessage={props.errorMessage}
         phase={props.phase}
-        policy={props.attachmentPolicy}
+        policy={props.textOnly ? null : props.attachmentPolicy}
         inputErrorCode={props.inputErrorCode}
         errorCode={props.errorCode}
         outcomeUnknown={props.outcomeUnknown}

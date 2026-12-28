@@ -1929,6 +1929,7 @@
   "chat.composer.label": "消息输入区",
   "chat.composer.inputLabel": "消息内容",
   "chat.composer.placeholder": "输入消息，Enter 发送，Shift+Enter 换行",
+  "chat.composer.textOnly": "请用文字回答当前问题。若已添加附件，请移除后发送。",
   "chat.composer.send": "发送",
   "chat.composer.stop": "停止生成",
   "chat.composer.pending": "待受理",

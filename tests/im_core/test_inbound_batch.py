@@ -416,20 +416,24 @@ async def test_file_first_keeps_its_deadline_when_text_joins() -> None:
     await coordinator.flush_all()
 
 
+@pytest.mark.parametrize("expected", [0, 2])
 @pytest.mark.parametrize("other_route", [{"tenant_id": "other"}, {"external_user_id": "other"},
                                          {"bot_id": "other"}, {"external_conversation_id": "other"}])
-async def test_hinted_text_only_joins_its_route(other_route: dict[str, str]) -> None:
+async def test_hinted_text_only_joins_its_route(other_route: dict[str, str], expected: int) -> None:
     publisher = Publisher()
     coordinator = InboundBatchCoordinator(lease=_lease, journal=MemoryJournal(), publish=publisher)
     settings = BatchSettings(300, 5000, 5)
-    await coordinator.register(_frame("t", text="read"), settings, wait_for_media=True)
+    text = replace(_frame("t", text="read"), expected_media_count=expected)
+    await coordinator.register(text, settings, wait_for_media=True)
     other = replace(_frame("other", media=True), **other_route)
     await coordinator.register(other, settings)
     await coordinator.complete(_event("other", attachments=(_ref("a.pdf"),)).model_copy(update=other_route))
     await coordinator.register(_frame("next", text="hello"), settings)
     assert [ids for _, ids in publisher.events] == [("t",)]
+    assert len(publisher.events[0][0].attachment_failures) == expected
     await coordinator.flush_all()
     assert sorted(ids for _, ids in publisher.events) == [("next",), ("other",), ("t",)]
+    assert all(not event.attachment_failures for event, ids in publisher.events if ids != ("t",))
 
 
 async def test_text_without_media_uses_bounded_wait_and_keeps_original_request() -> None:
@@ -443,6 +447,64 @@ async def test_text_without_media_uses_bounded_wait_and_keeps_original_request()
     event, members = publisher.events[0]
     assert members == ("t",) and event.text == text.text
     assert not event.attachment_failures and not event.require_complete_attachments
+
+
+@pytest.mark.parametrize(("expected", "has_first", "codes"), [
+    (2, True, ["ATTACHMENT_FETCH_TIMEOUT"]),
+    (2, False, ["ATTACHMENT_FETCH_TIMEOUT"] * 2),
+    (6, True, ["ATTACHMENT_COUNT_EXCEEDED"]),
+])
+async def test_expected_files_missing_at_deadline_reject_entire_batch(
+    expected: int, has_first: bool, codes: list[str],
+) -> None:
+    now = 0.0
+    journal, publisher = MemoryJournal(), Publisher()
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher, clock=lambda: now)
+    settings = BatchSettings(300, 5000, 5)
+    text = replace(_frame("t", text=f"请列出{expected}份文件中的标记"), expected_media_count=expected)
+    await coordinator.register(text, settings, wait_for_media=True)
+    if has_first:
+        now = 0.372
+        first = _frame("a", media=True)
+        await coordinator.register(first, settings)
+        now = 0.651
+        await coordinator.complete(_event("a", attachments=(_ref("a.pdf"),)))
+        assert not await coordinator.register(first, settings)
+    now = 5.372 if has_first else 5.0
+    # 期限外的文件只能另开一批，不允许补回已经封口的请求。
+    await coordinator.register(_frame("late", media=True), settings)
+    ((event, members),) = publisher.events
+    assert members == (("t", "a") if has_first else ("t",))
+    assert event.require_complete_attachments and event.external_message_id == "t"
+    assert [f.code for f in event.attachment_failures] == codes
+    assert len(set(event.attachment_keys)) == len(codes)
+    await coordinator.complete(_event("late", attachments=(_ref("b.pdf"),)))
+    await coordinator.flush_all()
+    assert publisher.events[-1][1] == ("late",)
+
+
+async def test_explicit_count_is_preserved_on_recovery_and_isolated_by_route() -> None:
+    journal, publisher = MemoryJournal(), Publisher()
+    first = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
+    settings = BatchSettings(300, 5000, 5)
+    text = replace(_frame("t", text="请列出两份文件中的标记"), expected_media_count=2)
+    await first.register(text, settings, wait_for_media=True)
+    await first.register(_frame("a", media=True), settings)
+    await first.complete(_event("a", attachments=(_ref("a.pdf"),)))
+    other = replace(_frame("b", media=True), external_user_id="other")
+    await first.register(other, settings)
+    remote = _event("b", attachments=(_ref("b.pdf"),))
+    await first.complete(remote.model_copy(update={"external_user_id": "other"}))
+    await first.suspend_bot("tenant", "bot")
+    for key, record in journal.batches.items():
+        journal.batches[key] = BatchRecord.model_validate_json(record.model_dump_json())
+    second = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
+    await second.recover("tenant", "bot")
+    await second.flush_all()
+    events = {members: event for event, members in publisher.events}
+    assert events["t", "a"].require_complete_attachments
+    assert [f.code for f in events["t", "a"].attachment_failures] == ["ATTACHMENT_FETCH_FAILED"]
+    assert events[("b",)].attachments == (_ref("b.pdf"),) and not events[("b",)].attachment_failures
 
 
 async def test_recover_text_saved_before_media_materialization() -> None:

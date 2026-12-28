@@ -68,8 +68,14 @@ class _Batch:
     def close_at(self) -> float:
         return self.deadline if self.quiet_until is None else min(self.deadline, self.quiet_until)
 
+    @property
+    def media_count(self) -> int:
+        return sum(m.frame.media_count for m in self.members.values() if m.frame.kind == FRAME_MEDIA)
+
     def update_quiet_window(self, now: float) -> None:
-        if self.wait_for_media or any(m.status == "PENDING" for m in self.members.values()):
+        expected = self.primary().frame.expected_media_count
+        if (self.wait_for_media or (expected and self.media_count < expected)
+                or any(m.status == "PENDING" for m in self.members.values())):
             self.quiet_until = None
         else:
             self.quiet_until = now + self.settings.quiet_ms / 1000
@@ -165,7 +171,7 @@ class InboundBatchCoordinator:
         self._batches[batch.route] = batch
         self._active[batch.id] = batch
         self._member_index[self._identity(frame)] = batch.id
-        if frame.kind == FRAME_MEDIA and self._media_count(batch) > batch.settings.max_attachments:
+        if frame.kind == FRAME_MEDIA and batch.media_count > batch.settings.max_attachments:
             member.failure = AttachmentFailure(key=f"{frame.message_id}#overflow",
                                                code="ATTACHMENT_COUNT_EXCEEDED")
             member.status = "FAILED"
@@ -333,10 +339,6 @@ class InboundBatchCoordinator:
     def _identity(frame: BatchFrame) -> tuple[str, str, str]:
         return frame.tenant_id, frame.bot_id, frame.message_id
 
-    @staticmethod
-    def _media_count(batch: _Batch) -> int:
-        return sum(m.frame.media_count for m in batch.members.values() if m.frame.kind == FRAME_MEDIA)
-
     def _seal_if_due(self, batch: _Batch, now: float) -> bool:
         if not batch.sealed and now >= batch.close_at:
             self._seal(batch, "max_wait" if now >= batch.deadline else "quiet")
@@ -345,25 +347,37 @@ class InboundBatchCoordinator:
     def _seal(self, batch: _Batch, reason: str) -> None:
         if batch.sealed:
             return
+        code = "ATTACHMENT_FETCH_TIMEOUT" if reason == "max_wait" else "ATTACHMENT_FETCH_FAILED"
         for member in batch.members.values():
             if member.status == "PENDING":
                 if member.frame.kind == FRAME_TEXT:
                     # 文字已随登记持久化，接管时无需取件。
                     member.status = "READY"
                     continue
-                code = "ATTACHMENT_FETCH_TIMEOUT" if reason == "max_wait" else "ATTACHMENT_FETCH_FAILED"
                 member.failure = AttachmentFailure(key=f"{member.frame.message_id}#0", code=code)
                 member.status = "FAILED"
         batch.sealed, batch.reason = True, reason
-        batch.event = self._merge(batch)
+        batch.event = self._merge(batch, code)
 
     @staticmethod
-    def _merge(batch: _Batch) -> InboundEvent:
+    def _merge(batch: _Batch, missing_code: str) -> InboundEvent:
         primary = batch.primary()
         events = [m.event for m in batch.members.values() if m.event is not None]
         failures = [f for event in events for f in event.attachment_failures]
         failures.extend(m.failure for m in batch.members.values() if m.failure is not None)
         failures = list({f.key: f for f in failures}.values())
+        attachments = tuple(ref for event in events for ref in event.attachments)
+        expected = primary.frame.expected_media_count
+        received = len(attachments) + len(failures)
+        if expected > batch.settings.max_attachments and not failures:
+            failures.append(AttachmentFailure(
+                key=f"{primary.frame.message_id}#overflow", code="ATTACHMENT_COUNT_EXCEEDED",
+            ))
+        elif received < expected <= batch.settings.max_attachments:
+            failures.extend(
+                AttachmentFailure(key=f"{primary.frame.message_id}#{i}", code=missing_code)
+                for i in range(received, expected)
+            )
         text = "\n".join(
             member.frame.text
             for member in batch.members.values()
@@ -374,11 +388,11 @@ class InboundBatchCoordinator:
             bot_id=primary.frame.bot_id, external_message_id=primary.frame.message_id,
             external_conversation_id=primary.frame.external_conversation_id,
             external_user_id=primary.frame.external_user_id, text=text,
-            attachments=tuple(ref for event in events for ref in event.attachments),
+            attachments=attachments,
             attachment_keys=tuple(f.key for f in failures), attachment_failures=tuple(failures),
             reply_ref=primary.frame.reply_ref,
             received_at=primary.event.received_at if primary.event is not None else primary.frame.received_at,
-            require_complete_attachments=len(batch.members) > 1,
+            require_complete_attachments=len(batch.members) > 1 or expected > 0,
         )
 
     async def _save(self, batch: _Batch, *, published: bool = False) -> bool:

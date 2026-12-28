@@ -48,6 +48,7 @@ from muad_contracts import (
 from muad_logging import get_logger
 from muad_skill_sdk.path_safety import UnsafePathError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import LateralFromClause
 
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.db_clock import database_now
@@ -80,17 +81,43 @@ _TASK_OWNER_COLUMNS = (
 _TASK_OWNER_SQL = sa.text(_TASK_OWNER_COLUMNS)
 _TASK_OWNER_FOR_UPDATE_SQL = sa.text(_TASK_OWNER_COLUMNS + " FOR UPDATE")
 
-#: 轻量反射表：只用于在 `runtime.artifact` 查询里做 EXISTS 核属，不引入跨 schema ORM 模型。
+#: 只在产物查询中核属，不引入跨 schema ORM 模型。
 _TASK_EXECUTION_TABLE = sa.table(
     "task_execution",
     sa.column("id", sa.Uuid()),
     sa.column("parent_id", sa.Uuid()),
+    sa.column("attempt", sa.Integer()),
     sa.column("tenant_id", sa.String()),
     sa.column("actor_user_id", sa.Uuid()),
     sa.column("agent_id", sa.Uuid()),
     sa.column("is_deleted", sa.Boolean()),
     schema="task",
 )
+
+
+def task_delivery_parent(tenant_id: str) -> LateralFromClause:
+    """保留直接父任务的候选回执。只有同主体、当前尝试的子产物可以采信该回执。"""
+    child = _TASK_EXECUTION_TABLE
+    parent = child.alias("delivery_parent")
+    authorized = sa.and_(
+        parent.c.id == child.c.parent_id,
+        parent.c.tenant_id == child.c.tenant_id,
+        parent.c.actor_user_id == child.c.actor_user_id,
+        parent.c.agent_id == child.c.agent_id,
+        parent.c.is_deleted.is_(False),
+        Artifact.artifact_type == TASK_OUTPUT_ARTIFACT_TYPE,
+        Artifact.metadata_json["source"].astext == "task",
+        Artifact.metadata_json["attempt"] == sa.func.to_jsonb(child.c.attempt),
+    )
+    return (
+        sa.select(child.c.parent_id, parent.c.id.label("verified_parent_id"))
+        .select_from(child.outerjoin(parent, authorized))
+        .where(
+            child.c.id == Artifact.task_id, child.c.tenant_id == tenant_id,
+            child.c.is_deleted.is_(False),
+        )
+        .correlate(Artifact).lateral()
+    )
 
 
 def task_scope_predicate(
@@ -801,6 +828,7 @@ __all__ = [
     "plan_task_artifact_version",
     "resolve_task_artifact_version",
     "task_artifact_storage_key",
+    "task_delivery_parent",
     "task_owner_predicate",
     "task_scope_predicate",
     "write_task_artifact",

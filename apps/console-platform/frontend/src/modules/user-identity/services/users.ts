@@ -234,11 +234,14 @@ export async function commandMemory(
  */
 export const AGENT_PICKER_PAGE_SIZE = 100;
 
-export async function listAgentsForPicker(options: RequestOptions = {}): Promise<Page<AgentSummary>> {
+export async function listAgentsForPicker(
+  options: RequestOptions = {},
+  params: PageParams & { keyword?: string } = { page: 1, page_size: AGENT_PICKER_PAGE_SIZE }
+): Promise<Page<AgentSummary>> {
   return unwrap(
     await api.get<ApiResponse<Page<AgentSummary>>>('/agents', {
       ...options,
-      params: { page: 1, page_size: AGENT_PICKER_PAGE_SIZE }
+      params
     })
   );
 }

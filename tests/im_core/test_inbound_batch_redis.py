@@ -6,6 +6,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import replace
 
 import pytest
 from muad_common import process_settings
@@ -30,6 +31,7 @@ from muad_im_core.inbound_batch_journal import (
     BATCH_JOURNAL_TTL_SEC,
     BATCH_SCAN_LIMIT,
     BatchConflict,
+    BatchMember,
     BatchRecord,
 )
 from muad_im_core.ingress import InboundLeaseLost, InboundPublisher
@@ -125,17 +127,19 @@ async def test_merge_keeps_materialization_failure(batch_redis: RedisClient) -> 
         await coordinator.flush_all()
 
 
-@pytest.mark.parametrize("phase", ["waiting", "downloading", "ready"])
+@pytest.mark.parametrize("phase", ["waiting", "downloading", "ready", "one_of_two"])
 async def test_restart_keeps_original_primary_and_failure_boundary(
     batch_redis: RedisClient, phase: str,
 ) -> None:
     first = _coordinator(batch_redis)
     settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=5)
     text = _frame("t1", text="read this")
+    if phase == "one_of_two":
+        text = replace(text, expected_media_count=2)
     await first.register(text, settings, wait_for_media=True)
     if phase != "waiting":
         await first.register(_frame("f1", media=True), settings)
-    if phase == "ready":
+    if phase in {"ready", "one_of_two"}:
         await first.complete(_event("f1", attachments=(_ref("resume.pdf"),)))
     await first.suspend_bot("tenant", "bot")
 
@@ -149,14 +153,47 @@ async def test_restart_keeps_original_primary_and_failure_boundary(
         assert event.external_message_id == "t1"
         assert event.text == "read this"
         assert event.received_at == text.received_at
-        assert bool(event.attachment_failures) == (phase == "downloading")
-        assert event.attachments == ((_ref("resume.pdf"),) if phase == "ready" else ())
+        assert bool(event.attachment_failures) == (phase in {"downloading", "one_of_two"})
+        assert event.attachments == ((_ref("resume.pdf"),) if phase in {"ready", "one_of_two"} else ())
         assert event.require_complete_attachments == (phase != "waiting")
         assert not await second.register(_frame("t1", text="read this"), settings, wait_for_media=True)
         if phase != "waiting":
             assert not await second.register(_frame("f1", media=True), settings)
     finally:
         await second.flush_all()
+
+
+@pytest.mark.parametrize("already_sent", [False, True])
+async def test_takeover_replays_sealed_snapshot_without_media_count_once(
+    batch_redis: RedisClient, already_sent: bool,
+) -> None:
+    journal = RedisBatchJournal(batch_redis)
+    frame, event = _frame("m", text="hello"), _event("m", text="hello")
+    record = BatchRecord(
+        batch_id="sealed", state="PUBLISHING", primary_message_id="m", members=("m",),
+        member_states=(BatchMember(frame=frame, status="READY"),), event=event,
+        settings=BatchSettings(1000, 2000, 5), deadline_at=frame.received_at,
+    )
+    await _save(journal, record)
+    snapshot = record.model_dump_json(
+        exclude={"member_states": {"__all__": {"frame": {"expected_media_count"}}}},
+    )
+    assert await batch_redis.get(inbound_batch_key("tenant", "bot", "sealed")) == snapshot
+    if already_sent:
+        publisher = InboundPublisher(batch_redis, shards=1, stream_maxlen=100, lost_after_sec=60)
+        await publisher.publish(event, dedupe_ids=record.members)
+
+    manager = RedisLeaseManager(batch_redis, owner_id="connector", ttl_sec=60)
+    lease = await manager.acquire("tenant", "bot")
+    assert lease and lease.epoch == 2
+    with pytest.raises(InboundLeaseLost):
+        await _save(journal, record)
+    fresh = _coordinator(batch_redis, BatchLease(lease.owner_id, lease.epoch))
+    await fresh.recover("tenant", "bot")
+    await fresh.flush_all()
+    [(_, fields)] = await batch_redis.xrange(inbound_stream_key(event, shards=1))
+    assert InboundEvent.model_validate_json(fields["event"]) == event
+    assert not await journal.unfinished(tenant_id="tenant", bot_id="bot")
 
 
 async def test_publish_confirmation_failure_replays_same_event(batch_redis: RedisClient) -> None:
@@ -351,8 +388,6 @@ async def test_offline_index_preserves_live_pre_upgrade_journals(batch_redis: Re
 
 
 async def test_settled_member_and_sealed_event_are_immutable(batch_redis: RedisClient) -> None:
-    from muad_im_core.inbound_batch_journal import BatchMember
-
     journal = RedisBatchJournal(batch_redis)
     ready = BatchMember(frame=_frame("m", text="ok"), status="READY")
     record = BatchRecord(batch_id="batch", members=("m", "other"), primary_message_id="m",

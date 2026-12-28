@@ -5,6 +5,8 @@
  * 幂等键在一次提交内保持不变：重试同一次回答必须复用同一个 key，否则服务端会把
  * 它当成第二次回答（`human-respond` 台账按 key + 指纹判定重放）。
  */
+import { taskCenterErrorCode } from '../services/taskCenterApi';
+import { deniedScope } from './taskCenterState';
 import type {
   PendingItem,
   PendingPage,
@@ -114,6 +116,23 @@ class PendingRequests implements PendingController {
     return submissions;
   }
 
+  private revoke(errorCode: string, badge: boolean): boolean {
+    const denied = deniedScope(errorCode, badge, this.state.agentId);
+    if (!denied) return false;
+    // 同一范围的另一份响应和未完成的回答都不能恢复撤权前的内容。
+    this.epoch++;
+    this.pendingRefresh = null;
+    this.changeView(denied);
+    return true;
+  }
+
+  private failRead(current: number, error: unknown, badge: boolean): void {
+    if (current !== this.epoch) return;
+    const errorCode = errorCodeOf(error);
+    if (this.revoke(errorCode, badge)) return;
+    this.publish(badge ? { badgesErrorCode: errorCode } : { phase: 'ERROR', errorCode });
+  }
+
   private async readList(current: number): Promise<void> {
     try {
       const page: PendingPage = await this.port.listPending({
@@ -133,7 +152,7 @@ class PendingRequests implements PendingController {
         errorCode: null
       });
     } catch (error) {
-      if (current === this.epoch) this.publish({ phase: 'ERROR', errorCode: errorCodeOf(error) });
+      this.failRead(current, error, false);
     }
   }
 
@@ -142,7 +161,7 @@ class PendingRequests implements PendingController {
       const badges = await this.port.getBadges({ agent_id: this.state.agentId ?? undefined });
       if (current === this.epoch) this.publish({ badges, badgesErrorCode: null });
     } catch (error) {
-      if (current === this.epoch) this.publish({ badgesErrorCode: errorCodeOf(error) });
+      this.failRead(current, error, true);
     }
   }
 
@@ -205,6 +224,7 @@ class PendingRequests implements PendingController {
       }
     } catch (error) {
       if (attempt !== this.attempts.get(interactionId)) return;
+      if (this.revoke(taskCenterErrorCode(error), false)) return;
       this.setSubmission(interactionId, { phase: 'ERROR', errorCode: errorCodeOf(error) });
       return;
     }
@@ -232,13 +252,8 @@ class PendingRequests implements PendingController {
 }
 
 function errorCodeOf(error: unknown): string {
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    typeof (error as { code: unknown }).code === 'string'
-  ) {
-    return (error as { code: string }).code;
-  }
-  return 'UNKNOWN';
+  const code = taskCenterErrorCode(error);
+  if (code !== 'UNKNOWN') return code;
+  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    ? error.code : code;
 }

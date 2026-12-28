@@ -279,7 +279,10 @@ async def test_previous_budget_counts_overlapping_pages_and_fallback_only_once(
 
 
 @pytest.mark.integration
-async def test_reuse_respects_review_interruption_and_previous_filter(tenant: TenantContext) -> None:
+@pytest.mark.parametrize("gap", [False, True])
+async def test_reuse_respects_review_interruption_and_previous_filter(
+    tenant: TenantContext, gap: bool,
+) -> None:
     conversation_id, _ = await _seed(tenant, rounds=0)
     run, other = uuid.uuid4(), uuid.uuid4()
 
@@ -296,11 +299,13 @@ async def test_reuse_respects_review_interruption_and_previous_filter(tenant: Te
             entry("TOOL_CALL_STARTED", {"tool_call_id": "a", "state": "STARTED"}),
             entry("CANCEL", {}, other),
             entry("RUN_FAILED", {"status": "FAILED"}),
+            *([entry("RUN_STAGE", {"stage": "RUNNING"}, other)] if gap else []),
             entry("USER_MESSAGE", {"text": "now", "message_id": "current"}, other),
             entry("TOOL_CALL", {"tool_call_id": "a", "preview": "late"}),
         ])
     builder = DbBackedContextBuilder(session_factory=get_session_factory)
-    for through, consumed in [(6, 0), (8, 0), (8, 7), (9, 7)]:
+    current = 9 if gap else 8
+    for through, consumed in [(6, 0), (current, 0), (current, current - 1), (current + 1, current - 1)]:
         with capture_sql(get_engine()) as sql:
             loaded = await builder.load_history(
                 tenant_id=tenant.tenant_id, conversation_id=conversation_id, user_id=tenant.platform_user_id,
@@ -313,13 +318,14 @@ async def test_reuse_respects_review_interruption_and_previous_filter(tenant: Te
             assert not tools
             continue
         assert len(tools) == 1
-        assert tools[0].source_event_seq == (7 if through == 8 else 9)
-        if through == 8:
+        assert tools[0].source_event_seq == (7 if through == current else current + 1)
+        if through == current:
             assert "执行中断" in str(tools[0].content)
         else:
             assert tools[0].content == "late"
         assert loaded.messages[1].origin == MessageOrigin.PREVIOUS_EXCHANGE
-        assert sum("max(" in query.lower() for query in sql[1:]) == int(consumed == 0)
+        # CANCEL and RUN_FAILED are now part of this page. Only a real sequence gap needs a re-read.
+        assert sum("max(" in query.lower() for query in sql[1:]) == int(gap and consumed == 0)
 
 
 @pytest.mark.integration

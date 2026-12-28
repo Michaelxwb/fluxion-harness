@@ -549,7 +549,7 @@ mount_webchat_surfaces(app, SharedSettings())
 # `api/task_center.py`。MSSWWEB 等外部平台同样需要「挂起提问 → 人工回答」的闭环
 # （`ask_user` 在该通道会置 run 为 WAITING_INPUT，但提问条目只能经任务中心取回），
 # 因此为每个能映射到合法 ConfirmationSurface 外部平台的 surface 一并挂载同形路由。
-app.include_router(build_task_center_router(WEBCHAT_SURFACE))
+app.include_router(build_task_center_router(WEBCHAT_SURFACE, include_agent_options=True))
 for _surface in _build_task_center_surfaces(SharedSettings()):
     app.include_router(build_task_center_router(_surface))
 install_gateway_metrics(app)

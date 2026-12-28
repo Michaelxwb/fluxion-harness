@@ -112,6 +112,7 @@ LOGIC_ENTRY = """export {
 } from '__STATE__';
 export { createBackgroundTaskListController } from '__BACKGROUND__';
 export { WebchatTaskCenterPage } from '__PAGE__';
+export { createPendingController } from '__PENDING__';
 export { createRoot } from 'react-dom/client';
 export { createElement } from 'react';
 export { flushSync } from 'react-dom';
@@ -428,6 +429,93 @@ const observations = {};
 const listFactories = {
   schedules: createScheduleListController, tasks: mod.createBackgroundTaskListController
 };
+// 已授权但本页没有任务的助手仍可选，用户切换范围后待处理和徽标沿用同一范围。
+observations.agentScope = {};
+for (const [kind, create] of Object.entries(listFactories)) {
+  http.requests = [];
+  const port = createTaskCenterClient({includeAgents: true});
+  const list = create({port});
+  const agents = [{agent_id: AGENT_A, display_name:'A'}, {agent_id:'other',display_name:'B'}];
+  http.handler = ({url,params}) => url.endsWith('/badges')
+    ? ok({pending_human: 1, needs_attention: 0})
+    : ok(pageOf([], {agents: params.include_agents === 1 ? agents : []}));
+  await list.setFilter({agentId: AGENT_A});
+  if (kind === 'schedules') {
+    const pending = mod.createPendingController({port});
+    await pending.setAgentId(list.snapshot().filters.agentId);
+    pending.dispose();
+  }
+  observations.agentScope[kind] = {
+    options: list.snapshot().agents,
+    requests: http.requests.map(({url,params}) => [
+      url.split('/').pop(), params.agent_id, params.include_agents
+    ])
+  };
+  list.dispose();
+}
+// 授权拒绝必须覆盖同一助手的整轮读取，另一条成功响应即使迟到也不能回填。
+{
+  const port = createTaskCenterClient({includeAgents: true});
+  const agents = [{agent_id: AGENT_A, display_name:'private'}];
+  const question = {kind:'HUMAN', interaction_id:'one', execution_id:EXECUTION_1};
+  const rows = pageOf([question], {agents, total:21});
+  const counts = {pending_human:21, needs_attention:0};
+  const good = ({url}) => ok(url.endsWith('/badges') ? counts : rows);
+  const view = ({items, total, badges, agents, submissions, errorCode}) =>
+    [items.length, total, badges?.pending_human, agents?.length, submissions?.size, errorCode];
+  const cases = observations.revocation = {};
+  for (const [kind, create] of Object.entries({...listFactories, pending:mod.createPendingController})) {
+    for (const rejectBadge of kind === 'tasks' ? [false] : [false,true]) {
+      http.handler = good;
+      const list = create({port});
+      if (kind === 'pending') await list.setAgentId(AGENT_A);
+      else await list.setFilter({agentId:AGENT_A});
+      http.handler = () => Promise.reject(Object.assign(new Error('offline'), {
+        code:'ERR_NETWORK', isAxiosError:true, config:{}
+      }));
+      await list.refresh();
+      const offline = view(list.snapshot());
+      const late = deferred();
+      http.handler = ({url}) => url.endsWith('/badges') !== rejectBadge ? late.promise :
+        rejectBadge ? Promise.resolve({status:200, config:{}, data:{
+          ...envelope(null), code:'SCHEDULE_NOT_FOUND', msg:'Gone'
+        }}) : fail(404,'SCHEDULE_NOT_FOUND');
+      const refresh = list.refresh();
+      await new Promise(setImmediate);
+      const denied = list.snapshot();
+      resolveWith(late, rejectBadge ? rows : counts);
+      await refresh;
+      cases[kind + (rejectBadge ? '-badge' : '-list')] =
+        [offline, view(denied), denied === list.snapshot()];
+      list.dispose();
+    }
+  }
+  const pending = mod.createPendingController({port});
+  http.handler = good;
+  await pending.setAgentId(AGENT_A);
+  const receipt = deferred();
+  http.requests = [];
+  http.handler = ({method}) => method === 'post' ? receipt.promise : fail(403,'FORBIDDEN');
+  const submit = () => pending.respond('one',{answer:'yes'},'key');
+  const first = submit();
+  await pending.setPage(2);
+  resolveWith(receipt, {...question, status:'RESOLVED', execution_status:'QUEUED'});
+  await first;
+  await submit();
+  observations.pendingDenied = [view(pending.snapshot()), http.requests.map(r => r.method)];
+  http.handler = good;
+  await pending.setAgentId(AGENT_A);
+  http.handler = () => fail(403,'TASK_ACCESS_DENIED');
+  await submit();
+  observations.answerDenied = view(pending.snapshot());
+  pending.dispose();
+  const list = createScheduleListController({port});
+  http.handler = good;
+  await list.setFilter({agentId:AGENT_A});
+  list.invalidate();
+  observations.leftList = [view(list.snapshot()), list.snapshot().filters.agentId];
+  list.dispose();
+}
 const listFrame = (s) => [
   s.phase, s.page, s.pageSize, s.filters.agentId, s.items.map(row => row.agent_id), s.total,
   s.errorCode, s.badges?.pending_human, s.badgesErrorCode
@@ -873,6 +961,11 @@ for (const [status, code] of [[403, 'FORBIDDEN'], [404, 'COMMON_NOT_FOUND'], [50
     flushSync(action);
     await new Promise(setImmediate);
   }
+  // 正常空列表也必须能进入待处理，返回后仅重新校准当前列表和徽标。
+  http.requests = [];
+  await act(mod.buttons.get('task-center-pending-entry'));
+  await act(mod.buttons.get('task-center-pending-back'));
+  observations.pendingNavigation = http.requests.map(r => [r.url.split('/').pop(), r.params.include_agents]);
   async function downloadThenLeave(action) {
     const old = deferred(), current = deferred();
     let denied = false, request = old;
@@ -1348,6 +1441,9 @@ SCENARIOS = (
      "state": {"items": [], "phase": "ERROR", "errorCode": "NETWORK_ERROR"}},
     {"id": "list-notfound-zh", "locale": "zh-CN",
      "state": {"items": [], "phase": "ERROR", "errorCode": "SCHEDULE_NOT_FOUND"}},
+    {"id": "list-revoked", "locale": "zh-CN",
+     "state": {"items": [], "phase": "ERROR", "filters": {"agentId": AGENT_A},
+               "errorCode": "SCHEDULE_NOT_FOUND"}},
     {"id": "list-unknown-zh", "locale": "zh-CN",
      "state": {"items": [{**LIST_ITEMS[1], "status": "MYSTERY"}]}},
     {"id": "detail-zh", "locale": "zh-CN", "kind": "detail", "state": DETAIL_OVERRIDES},
@@ -1434,6 +1530,7 @@ def task_center_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
             LOGIC_ENTRY.replace("__STATE__", str(STATE_TS))
             .replace("__BACKGROUND__", str(TASK_CENTER / "backgroundState.ts"))
             .replace("__PAGE__", str(PAGE_TSX))
+            .replace("__PENDING__", str(TASK_CENTER / "pendingState.ts"))
             .replace("__I18N__", str(SRC / "i18n"))
             .replace("__TASK_CENTER__", str(TASK_CENTER_TS))
             .replace("__CLIENT__", str(CLIENT_TS))
@@ -1620,6 +1717,37 @@ def test_only_the_active_background_task_can_save_a_download(
         "saved": [["weekly.md", "1"]],
         "revoked": ["1"],
     }
+
+
+def test_tasks_filters_use_complete_authorization_and_sync_pending(task_center_logic: dict[str, Any]) -> None:
+    assert task_center_logic["pendingNavigation"] == [
+        ["pending", None], ["badges", None], ["schedules", 1], ["badges", None]
+    ]
+    for kind, result in task_center_logic["agentScope"].items():
+        assert [option["display_name"] for option in result["options"]] == ["A", "B"]
+        expected = [[kind, AGENT_A, 1]]
+        if kind == "schedules":
+            expected += [[name, AGENT_A, None] for name in ("badges", "pending", "badges")]
+        assert result["requests"] == expected
+
+
+def test_revoked_agent_clears_visible_data_and_fences_late_results(
+    task_center_logic: dict[str, Any], task_center_render: dict[str, Any],
+) -> None:
+    cases = task_center_logic["revocation"]
+    assert set(cases) == {"pending-list", "pending-badge", "schedules-list", "schedules-badge", "tasks-list"}
+    for case, (offline, revoked, unchanged) in cases.items():
+        pending = case.startswith("pending")
+        assert offline == [1, 21, None if case == "tasks-list" else 21,
+                           None if pending else 1, 0 if pending else None, "NETWORK_ERROR"]
+        assert revoked == [0, 0, None, None if pending else 0, 0 if pending else None, "SCHEDULE_NOT_FOUND"]
+        assert unchanged
+    assert task_center_logic["pendingDenied"] == [[0, 0, None, None, 0, "FORBIDDEN"], ["POST", "GET"]]
+    assert task_center_logic["answerDenied"] == [0, 0, None, None, 0, "TASK_ACCESS_DENIED"]
+    assert task_center_logic["leftList"] == [[0, 0, None, 0, None, None], AGENT_A]
+    markup = task_center_render["markup"]["list-revoked"]
+    assert 'data-testid="chat-task-center-agent-filter"' in markup
+    assert AGENT_A not in markup and "<select" not in markup
 
 
 def test_filter_race_drops_the_stale_response(task_center_logic: dict[str, Any]) -> None:

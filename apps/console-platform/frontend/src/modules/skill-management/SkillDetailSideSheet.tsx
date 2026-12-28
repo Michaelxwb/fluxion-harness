@@ -128,7 +128,8 @@ type ActiveSkill = SkillDetailSideSheetProps & { skill: SkillListItem; canManage
 
 function useSkillDetail(props: ActiveSkill) {
   const [detail, setDetail] = useState<SkillDetail | null>(null);
-  const [loading, setLoading] = useState(false);
+  // 挂载即读取，避免 layout effect 在表格挂载期间同步翻转首帧状态。
+  const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [artifacts, setArtifacts] = useState<SkillArtifactDetail[]>([]);
   const [artifactPage, setArtifactPage] = useState(1);

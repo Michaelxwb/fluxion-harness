@@ -35,6 +35,7 @@ from muad_agent_runtime.application.public_events import project_public_fact
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale, read_reply_locale
 from muad_agent_runtime.application.run_events import EventAppend, EventWriter
 from muad_agent_runtime.application.run_service import RunService
+from muad_agent_runtime.application.sse import iter_sse_frames
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -1108,6 +1109,44 @@ async def _seed_tail_history(tenant: TenantContext, count: int) -> tuple[uuid.UU
         async with aclosing(EventTailHub()) as reader:
             assert await reader.watermark(tenant_id=tenant.tenant_id, conversation_id=cid) == 0
     return cid, rid
+
+
+@pytest.mark.parametrize("after_first_frame", [False, True])
+async def test_soft_deleted_conversation_closes_only_an_already_open_run_stream(
+    tenant: TenantContext, after_first_frame: bool,
+) -> None:
+    tid = tenant.tenant_id
+    cid, rid = await _seed_tail_history(tenant, 1)
+    hub = EventTailHub(fallback_poll_sec=30)
+    service, session = _service(hub)
+    async with asyncio.timeout(5), aclosing(hub), aclosing(session):
+        start = await service.tail_run_events(rid, tid)
+        frames = iter_sse_frames(start.events, run_id=rid, heartbeat_sec=30)
+        async with aclosing(frames), aclosing(hub.tail(tenant_id=tid, conversation_id=cid)) as slow:
+            if after_first_frame:
+                assert "event: message.delta" in await anext(frames)
+                assert (await anext(slow)).through_seq == 1
+            async with get_session_factory().begin() as writer:
+                await EventWriter(writer).append(
+                    tenant_id=tid, conversation_id=cid, run_id=rid, event_type="ASSISTANT_DELTA",
+                    payload={"delta": "hidden"}, stream_type="message.delta",
+                )
+                await writer.execute(sa.update(Conversation).where(
+                    Conversation.tenant_id == tid, Conversation.id == cid,
+                ).values(is_deleted=True))
+            with capture_sql(runtime_db.get_engine(), "SELECT") as reads:
+                await hub.publish(tenant_id=tid, conversation_id=cid)
+                assert await anext(frames, None) is None
+                if after_first_frame:
+                    assert await anext(slow, None) is None
+            assert len(reads) == 1
+            assert hub.stats().active_channels == 0 and not hub._run_watch_counts
+        with pytest.raises(AppError) as reopened:
+            await service.tail_run_events(rid, tid)
+        assert reopened.value.code == ErrorCode.COMMON_NOT_FOUND
+        with pytest.raises(AppError) as foreign:
+            await anext(hub.tail(tenant_id=f"other-{tid}", conversation_id=cid))
+        assert foreign.value.code == ErrorCode.COMMON_NOT_FOUND
 
 
 @pytest.mark.parametrize("size", [200, 2_000, 10_000])

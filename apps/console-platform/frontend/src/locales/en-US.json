@@ -1929,6 +1929,7 @@
   "chat.composer.label": "Message Composer",
   "chat.composer.inputLabel": "Message",
   "chat.composer.placeholder": "Type a message. Enter to send, Shift+Enter for a new line",
+  "chat.composer.textOnly": "Please answer this question with text only. Remove any attachments before sending.",
   "chat.composer.send": "Send",
   "chat.composer.stop": "Stop generating",
   "chat.composer.pending": "Waiting for acceptance",

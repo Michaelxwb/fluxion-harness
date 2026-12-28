@@ -818,6 +818,55 @@ const obs = {};
   };
 }
 
+{
+  const state = newState(4);
+  const page = conversationPage([ITEM_1, ITEM_2], 1, 2, 2);
+  script = [{status: 200, data: page}];
+  await state.open(ENTRY_A);
+  const statuses = [];
+  for (const active of [runningRun(), null]) {
+    script = [
+      {status: 200, data: detail(CONVERSATION_1, '甲会话', ENTRY_A, active)},
+      {status: 200, data: messagePage(historyRange(1, 3), 1, 40, 3, 3)}
+    ];
+    await state.select(CONVERSATION_1);
+    statuses.push(state.snapshot().index.items[0].active_run_status);
+  }
+  const gate = deferred();
+  const start = requests.length;
+  script = [{deferred: gate, status: 200, data: page}];
+  const late = state.refresh();
+  await waitForRequests(start + 1);
+  state.forgetDeleted(CONVERSATION_2);
+  state.forgetDeleted(CONVERSATION_2);
+  gate.resolve();
+  await late;
+  const kept = indexOf(state.snapshot());
+  state.forgetDeleted(CONVERSATION_1);
+  obs.remote = {statuses, kept, selected: state.snapshot().selection.conversationId,
+    total: state.snapshot().index.total, reads: requests.length - start};
+}
+
+{
+  const state = newState(4);
+  const item = {...ITEM_1, last_run_id: RUN_1, active_run_status: 'RUNNING'};
+  script = [{status: 200, data: conversationPage([item], 1, 2, 1)}];
+  await state.open(ENTRY_A);
+  const start = requests.length;
+  state.noteTerminalRuns(new Set(['previous-run']));
+  const earlier = state.snapshot().index.items[0].active_run_status;
+  state.noteTerminalRuns(new Set([RUN_1]));
+  const ended = state.snapshot();
+  state.noteTerminalRuns(new Set([RUN_1]));
+  const unchanged = ended === state.snapshot();
+  script = [{status: 503, body: {code: 'NETWORK_ERROR'}}];
+  await state.select(CONVERSATION_1);
+  state.noteTerminalRuns(new Set());
+  const snapshot = state.snapshot();
+  obs.terminal = {earlier, unchanged, reads: requests.length - start,
+    error: snapshot.selection.errorCode, active: snapshot.index.items[0].active_run_status};
+}
+
 // ---- 6b) 删除：单飞、条目移除、选中回退、按会话缓存清理、失败保留、身份边界 fence -------------
 {
   const state = newState(4);
@@ -1519,6 +1568,26 @@ def test_b278_create_is_single_flight_idempotent_and_never_cancels_the_old_run(
     assert after["draft1"] == "甲草稿", "旧会话草稿必须保留（新建不改投）"
     assert after["search"] == f"conversation={NEW_CONVERSATION}", "新建后 URL 查询串按新会话 ID 渲染"
     assert after["index"]["creating"] is False and after["index"]["errorCode"] is None
+
+
+def test_detail_updates_sidebar_and_remote_deletion_survives_late_refresh(
+    conversation_state: dict[str, Any],
+) -> None:
+    remote = conversation_state["remote"]
+    assert remote["statuses"] == ["RUNNING", None]
+    assert remote["kept"]["total"] == 1
+    assert [item["id"] for item in remote["kept"]["items"]] == [CONVERSATION_1]
+    assert remote["selected"] is None and remote["total"] == 0
+    assert remote["reads"] == 1
+
+
+def test_terminal_run_stays_idle_after_failed_read_and_notification_eviction(
+    conversation_state: dict[str, Any],
+) -> None:
+    observed = conversation_state["terminal"]
+    assert observed["earlier"] == "RUNNING" and observed["unchanged"]
+    assert observed["active"] is None and observed["error"]
+    assert observed["reads"] == 1
 
 
 def test_b278_delete_removes_the_item_and_falls_back_without_creating(

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -18,7 +19,7 @@ from muad_agent_core.model import (
     ModelUnavailableError,
     OpenAICompatibleProvider,
 )
-from muad_agent_core.model.errors import ProviderRateLimited, ProviderRejected
+from muad_agent_core.model.errors import ModelOutcomeUnknown, ProviderRateLimited, ProviderRejected
 from muad_agent_core.tools import ToolDefinition, ToolEffect
 
 API_KEY = "sk-secret-value"
@@ -670,12 +671,17 @@ async def test_complete_enforces_total_request_timeout() -> None:
         await provider.aclose()
 
 
-async def test_stream_enforces_total_request_timeout_with_partial_output() -> None:
-    """流式持续不结束也必须受单次总时长约束，且已收到的增量保持原样。"""
+@pytest.mark.unit
+@pytest.mark.parametrize("partial", [True, False])
+async def test_stream_enforces_total_request_timeout_with_partial_output(
+    partial: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Preserve the total budget and distinguish a slow first response from a stalled reply."""
 
     class _StalledStream(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if partial:
+                yield b'data: {"choices":[{"delta":{"content":"private-delta"}}]}\n\n'
             await asyncio.sleep(10)
 
         async def aclose(self) -> None:
@@ -694,15 +700,58 @@ async def test_stream_enforces_total_request_timeout_with_partial_output() -> No
         deltas.append(text)
 
     provider = _provider(handler)
+    request = ModelRequest(model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=0.05)
     try:
         started = time.monotonic()
-        with pytest.raises(ModelUnavailableError, match="timed out"):
-            await provider.stream(
-                ModelRequest(model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=0.05),
-                on_delta,
-            )
+        with pytest.raises(ModelOutcomeUnknown) as unknown:
+            async with request.attempt.track():
+                await provider.stream(request, on_delta)
+        assert isinstance(unknown.value.__cause__, ModelUnavailableError)
+        assert request.attempt.outcome == "UNKNOWN" and not request.attempt.settled
         assert time.monotonic() - started < 1.0
-        assert deltas == ["partial"]
+        assert deltas == (["private-delta"] if partial else [])
+        [log] = [record for record in caplog.records if record.msg == "model_stream_timeout"]
+        assert log.timeout_source == "TOTAL" and log.phase == "BODY"
+        assert (log.first_text_ms is not None) is partial
+        assert log.call_attempt_id == str(request.attempt.call_attempt_id)
+        assert "private-delta" not in repr(vars(log)) and API_KEY not in repr(vars(log))
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_done_ends_stream_while_retaining_usage_and_reusable_http_eof(stalled: bool) -> None:
+    class _CompletedStream(httpx.AsyncByteStream):
+        closed = eof = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            yield b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n'
+            yield b"data: [DONE]\n\n"
+            if stalled:
+                await asyncio.sleep(10)
+            self.eof = True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = _CompletedStream()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+    deltas: list[str] = []
+
+    async def on_delta(text: str) -> None:
+        deltas.append(text)
+
+    provider = _provider(handler, timeout_sec=0.2)
+    try:
+        result = await provider.stream(_request(), on_delta)
+        assert result.finish_reason == "stop" and deltas == [result.content] == ["ok"]
+        assert (result.input_tokens, result.output_tokens) == (5, 3)
+        assert stream.closed and stream.eof is not stalled
     finally:
         await provider.aclose()
 

@@ -311,7 +311,7 @@ from .run_cancellation import (
 )
 from .run_deadline import expire_run
 from .run_effective_risk import inherited_effective_risk
-from .run_events import RUN_STAGE_EVENT, RUN_STAGE_STREAM_TYPE, EventAppend, EventWriter
+from .run_events import FAILURE_RECEIPT_KEY, RUN_STAGE_EVENT, RUN_STAGE_STREAM_TYPE, EventAppend, EventWriter
 from .run_resume import (
     ensure_human_resume,
     lock_human_resume,
@@ -5709,7 +5709,7 @@ class RunService:
                     conversation_id=current.conversation_id,
                     run_id=current.id,
                     event_type="ASSISTANT_MESSAGE",
-                    payload={"text": final_text, "attachments": attachments},
+                    payload={"text": final_text, "attachments": attachments, FAILURE_RECEIPT_KEY: True},
                     submission_id=submission_id,
                 ),
                 EventAppend(

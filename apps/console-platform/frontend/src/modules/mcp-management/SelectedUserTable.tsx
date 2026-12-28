@@ -45,7 +45,7 @@ function reportError(error: unknown, fallback: string) {
 function useGrantPage(id: string) {
   const [items, setItems] = useState<McpGrantItem[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const requestSeq = useRef(0);
   const active = useRef(false);

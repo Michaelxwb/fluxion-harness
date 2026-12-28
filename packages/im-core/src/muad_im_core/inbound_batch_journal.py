@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Final, Literal, NamedTuple, Protocol, cast
+from typing import Annotated, Final, Literal, NamedTuple, Protocol, cast
 
 from muad_api import inc_counter
 from muad_contracts import AttachmentFailure, InboundEvent
@@ -17,7 +17,7 @@ from muad_contracts.im import (
     route_key,
 )
 from muad_logging import get_logger
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
@@ -54,6 +54,8 @@ class BatchFrame:
     reply_ref: str | None = None
     media_count: int = 1
     received_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # 未指定件数时省略字段，保证已封存的 PUBLISHING 快照重放时逐字节不变。
+    expected_media_count: Annotated[int, Field(exclude_if=lambda value: value == 0)] = 0
 
     @property
     def route(self) -> str:

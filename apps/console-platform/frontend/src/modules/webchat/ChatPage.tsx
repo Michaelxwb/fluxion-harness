@@ -928,6 +928,7 @@ function ChatComposerSurface(props: {
         onDiscard={pendingSend.discard}
         onCancel={pendingSend.cancel}
         runActive={stopPrimary}
+        textOnly={run?.status === 'WAITING_INPUT'}
         stopDisabled={stopDisabled}
         stopNotice={stopNotice}
         onStop={handleStop}
@@ -974,14 +975,7 @@ function useChatWorkspaceActions(input: ChatWorkspaceActionsInput): ChatWorkspac
       fireAndForget(pendingSend.send());
       return;
     }
-    const text = pendingSend.snapshot.text;
-    fireAndForget(
-      create().then((result) => {
-        if (!result.created) return; // 失败面由控制器 `index.errorCode` 显式展示
-        pendingSend.setText(text);
-        return pendingSend.send();
-      })
-    );
+    fireAndForget(pendingSend.sendDraft(create));
   }, [conversationId, create, pendingSend]);
   return { retryHistory, sendNow, downloadAttachment };
 }
@@ -1148,8 +1142,9 @@ function useStickToBottom(
 }
 
 function deleteConversation(props: ChatWorkspaceProps, id: string): void {
+  const identity = props.auth.identitySignal();
   props.conversations.remove(id).then(result => {
-    if (!result.deleted) return;
+    if (!result.deleted || identity.aborted) return;
     props.onConversationDeleted?.(id);
     if (typeof document !== 'undefined') {
       document.querySelector<HTMLElement>('[data-testid="chat-sidebar-new"]')?.focus();
@@ -1209,7 +1204,7 @@ function workspaceContent(props: ChatWorkspaceProps, state: ChatWorkspaceState) 
     composer: (
       <ChatComposerSurface
         replyLocale={props.entry.reply_locale}
-        disabled={!props.config.ready}
+        disabled={!props.config.ready || props.conversations.snapshot.index.creating}
         loading={loading && state.messages.history.items.length > 0}
         policy={props.config.snapshot.webchat}
         pendingSend={props.pendingSend}
@@ -1222,10 +1217,25 @@ function workspaceContent(props: ChatWorkspaceProps, state: ChatWorkspaceState) 
   };
 }
 
+function useTerminalRuns(props: ChatWorkspaceProps, run: ActiveRunState | null): ReadonlySet<string> {
+  const { items } = props.notifications.snapshot;
+  const terminalId = run && runActivityPhase(run.status, run.executionStatus) === 'terminal' ? run.runId : null;
+  const completed = useMemo(() => {
+    const ids = new Set(items.filter(item => item.kind === 'RUN_COMPLETED').map(item => item.run_id));
+    if (terminalId) ids.add(terminalId);
+    return ids;
+  }, [items, terminalId]);
+  // 详情回读失败或旧通知被淘汰后，已确认结束的执行也不能恢复为处理中。
+  const { noteTerminalRuns, snapshot } = props.conversations;
+  useLayoutEffect(() => noteTerminalRuns(completed), [noteTerminalRuns, completed, snapshot.index.items]);
+  return completed;
+}
+
 /** 控制器由页面持有。任务页仅关闭自动已读，回复流与终态刷新继续。 */
 export function ChatWorkspace(props: ChatWorkspaceProps) {
   const state = useChatWorkspaceState(props);
   const [deleteTarget, setDeleteTarget] = useState<WebchatConversationItem | null>(null);
+  const completedRuns = useTerminalRuns(props, state.run);
   useActiveConversationRead(props, state);
   useTerminalRunRefresh(state.conversationId, state.run, props.conversations);
   useStickToBottom(
@@ -1239,7 +1249,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   return (
     <>
       <WebchatShell
-        stoppedRunId={state.run?.status === 'CANCELLED' ? state.run.runId : null}
+        completedRuns={completedRuns}
         entry={props.entry}
         conversations={props.conversations}
         unreadCounts={props.notifications.snapshot.unreadByConversation}
@@ -1446,7 +1456,7 @@ function useWorkspaceSend({ client, auth, config, snapshot, conversationsRef }: 
   );
   const pendingSendView = useMemo<PendingSendViewPort>(
     () => ({
-      conversationId: () => conversationsRef.current.snapshot.selection.conversationId,
+      conversationId: () => conversationsRef.current.currentSnapshot().selection.conversationId,
       viewSignal: () => conversationsRef.current.viewSignal()
     }),
     [conversationsRef]
@@ -1570,6 +1580,38 @@ function useWorkspaceRoute(session: ChatSession, onTasks: boolean) {
   }, [searchParams, setSearchParams]);
 }
 
+// 同源窗口只广播已确认删除的会话 ID。接收方仅清理本地状态，不再次调用删除接口。
+function useDeletionSync(session: ChatSession, clearRoute: (id: string) => void, forgetSend: (id: string) => void) {
+  const principal = session.auth.snapshot.principal;
+  const tenant = principal?.tenant_id;
+  const user = principal?.user_id;
+  const forget = session.conversations.forgetDeleted;
+  const channel = useRef<BroadcastChannel | null>(null);
+  const clear = useRef(clearRoute);
+  clear.current = (id) => {
+    forgetSend(id);
+    clearRoute(id);
+  };
+  useEffect(() => {
+    if (!tenant || !user || typeof BroadcastChannel === 'undefined') return;
+    const bus = new BroadcastChannel(JSON.stringify(['webchat-delete', tenant, user]));
+    channel.current = bus;
+    bus.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (typeof data !== 'string' || !data) return;
+      forget(data);
+      clear.current(data);
+    };
+    return () => {
+      bus.close();
+      channel.current = null;
+    };
+  }, [tenant, user, forget]);
+  return (id: string) => {
+    channel.current?.postMessage(id);
+    clear.current(id);
+  };
+}
+
 export async function openWorkspaceSelection(
   bootstrap: ChatPageBootstrap,
   snapshot: ChatPageBootstrapSnapshot,
@@ -1642,9 +1684,10 @@ export default function ChatPage() {
   const { client, auth, config, conversations } = session;
   const workspaceTabs = useWorkspaceTabs();
   const { onTasks } = workspaceTabs;
-  const handleConversationDeleted = useWorkspaceRoute(session, onTasks);
+  const clearRoute = useWorkspaceRoute(session, onTasks);
   useEntrySelection(session);
   const pendingSend = useWorkspaceSend(session);
+  const handleConversationDeleted = useDeletionSync(session, clearRoute, pendingSend.forgetDeleted);
   const runEvents = useRunEvents(conversations, config, auth, MAX_SCOPED_RUNS);
   const { notifications, onActionFailure, actionFailure, setActionFailure } = useWorkspaceNotifications(session);
   const tabsVisible = chatTabsVisible({ auth: auth.snapshot, config: config.snapshot });

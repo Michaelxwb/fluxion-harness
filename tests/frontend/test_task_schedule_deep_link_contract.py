@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -105,12 +106,73 @@ def test_task_filters_are_forwarded_to_the_list_request() -> None:
 
 def test_picker_options_are_loaded_lazily_not_on_page_load() -> None:
     """下拉可选项首次展开才取：进页面就抓会多发三个请求，端点不可用时还会连弹错误。"""
-    task_page = _read(TASK_PAGE)
-    assert "usePickerOptions(" in task_page
-    assert "onDropdownVisibleChange" in task_page
-    assert "onDropdownVisibleChange={agentPicker.onDropdownVisibleChange}" in task_page
-    assert "onDropdownVisibleChange={actorPicker.onDropdownVisibleChange}" in task_page
-    assert "onDropdownVisibleChange={skillPicker.onDropdownVisibleChange}" in task_page
+    for path in (TASK_PAGE, SCHEDULE_PAGE):
+        source = _read(path)
+        assert "{...agentPicker}" in source and "{...actorPicker}" in source
+        assert "listAgentsForPicker({ errorTip: 'always' }, query)" in source
+        assert "listUsers(query," in source
+    assert "{...skillPicker}" in _read(TASK_PAGE) and "listSkills(query," in _read(TASK_PAGE)
+
+
+_PICKER_SCENARIO = """
+const assert = require('node:assert/strict');
+const {createPicker} = require('./picker.cjs');
+const requests = [];
+let state, timer;
+global.setTimeout = callback => (timer = callback);
+global.clearTimeout = () => { timer = undefined; };
+const load = q => new Promise((resolve, reject) => requests.push({...q, resolve, reject}));
+const picker = createPicker(load, s => { state = s; });
+const scroll = () => picker.onListScroll({currentTarget:{scrollTop:10,clientHeight:40,scrollHeight:50}});
+const row = i => ({id:String(i),display_name:'User '+i,user_code:'u'+i});
+const open = picker.onDropdownVisibleChange;
+const tick = () => new Promise(setImmediate);
+(async () => {
+  assert.equal(requests.length,0);
+  open(true); open(true); scroll();
+  assert.equal(requests.length,1);
+  picker.onSearch('u'); picker.onSearch(' u101 '); timer();
+  const latest = requests[1];
+  assert.equal(latest.keyword,'u101');
+  latest.resolve({...latest,items:[row(101)],total:1});
+  requests[0].resolve({...requests[0],items:[row(1)],total:1});
+  await tick();
+  assert.deepEqual(state.optionList,[{value:'101',label:'User 101 (u101)'}]);
+  scroll();
+  assert.equal(requests.length,2);
+  open(false);
+  assert.deepEqual(state.optionList,[]);
+  open(true);
+  requests[2].reject(new Error('offline'));
+  await tick();
+  assert.equal(state.loading,false);
+  assert.equal(state.failed,true);
+  open(false); open(true);
+  for (let i=3; i<requests.length; i++) {
+    const q = requests[i];
+    assert.equal(q.page,i-2);
+    const offset = (q.page-1)*q.page_size;
+    assert.ok(offset < 101);
+    const items = Array.from({length:Math.min(q.page_size,101-offset)}, (_,i) => row(offset+i+1));
+    q.resolve({...q,items,total:101});
+    await tick();
+    scroll(); scroll();
+  }
+  assert.equal(state.optionList.length,101);
+  assert.equal(state.failed,false);
+  assert.equal(state.optionList.at(-1).value,'101');
+  picker.onSearch('unused'); open(false);
+  assert.equal(timer,undefined);
+})();
+"""
+
+
+def test_remote_picker_search_pages_and_ignores_old_responses(tmp_path: Path) -> None:
+    subprocess.run([
+        str(SRC.parent / "node_modules/.bin/esbuild"), str(TASK_PAGE.parent / "usePickerOptions.ts"),
+        "--bundle", "--platform=node", f"--outfile={tmp_path / 'picker.cjs'}",
+    ], check=True)
+    subprocess.run(["node", "-e", _PICKER_SCENARIO], cwd=tmp_path, check=True)
 
 
 def test_entity_columns_prefer_names_with_short_id_fallback() -> None:
