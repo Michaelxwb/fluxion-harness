@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～007 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～008 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -493,7 +493,7 @@ FEAT-02 · API-02。仅调整 `TaskSubmissionService._find_row` 的未删谓词�
   - sql-007 PASS exit=0
 ## TASK-008: 优化 Worker 执行查重并区分已有执行无回执
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**:
@@ -534,8 +534,8 @@ FEAT-02 · API-02。仅调整 `TaskService._find_by_idempotency_key` 的未删�
 
 ### Checklist
 
-- [ ] 对比实际执行查重命中与未命中的计划、调用次数和完整请求成本，剔除根本未到达本查询的回执重放。
-- [ ] 在同一修复版上独立记录两类成本与副作用，核条件投递和回滚。小样本分列两类实际查重，009 复核组合，019 分别验降耗。
+- [x] 对比实际执行查重命中与未命中的计划、调用次数和完整请求成本，剔除根本未到达本查询的回执重放。
+- [x] 在同一修复版上独立记录两类成本与副作用，核条件投递和回滚。小样本分列两类实际查重，009 复核组合，019 分别验降耗。
 
 ### Spec Delta
 
@@ -546,11 +546,16 @@ FEAT-02 · API-02。仅调整 `TaskService._find_by_idempotency_key` 的未删�
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T12:21:43.163Z] started tests=a6f8bf9f28ae
 
 ### Verification
 
-- 尚未执行
-
+- 2026-12-28 首次声明测试中，模拟执行器的高风险技能因本机 dev-unsafe 配置被拒。仅为测试进程指定项目默认 SANDBOX_MODE=bwrap 后 92 项通过。该用例只记录执行身份，未启动沙箱子进程。
+- 2026-12-28 [Worker 执行查重对照与复算](database-sql-performance.008-worker.md)。336 次计划，512 个计时输入全部核对。大租户首次未命中和已有执行命中分别由 455.69、403.94 降至 169.13、113.84 块，重放未查执行。命中均时升至 9.18 毫秒，交 009 和 019 复核。
+- 2026-12-28T12:26:27.534Z FAIL commands=0/1 executed=1 deduped=0 elapsed=35955ms tests=a6f8bf9f28ae head=dcce91728fa1 dirty=1
+  - sql-008 FAIL exit=2
+- 2026-12-28T12:27:47.378Z PASS commands=1/1 executed=1 deduped=0 elapsed=36482ms tests=a6f8bf9f28ae head=dcce91728fa1 dirty=1
+  - sql-008 PASS exit=0
 ## TASK-009: 联验 WebChat 断流、附件、停止和跨服务提交
 
 - **Status**: draft

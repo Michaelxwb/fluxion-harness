@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from httpx import AsyncClient
 from muad_agent_worker.application.task_service import TaskService
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import (
     DeliveryRoute,
     TaskDelivery,
@@ -30,6 +31,7 @@ from agent_worker.helpers import (
     persist_task,
     sample_route,
 )
+from tests.sql_capture import capture_sql
 
 
 async def _delivery_row(tenant: TenantContext, task_id: uuid.UUID) -> TaskDelivery | None:
@@ -60,6 +62,33 @@ async def test_create_dedupes_by_idempotency_key(tenant: TenantContext) -> None:
     assert await _task_count(tenant, tenant.tenant_id) == 1
     events = await fetch_events(tenant, first.id)
     assert [event.event_type for event in events] == ["QUEUED"]
+
+
+@pytest.mark.parametrize("with_route", [False, True])
+async def test_execution_lookup_respects_committed_soft_delete(
+    tenant: TenantContext, with_route: bool,
+) -> None:
+    payload = create_task_payload(tenant, with_route=with_route)
+    async with tenant.session_factory() as writer, tenant.session_factory() as reader:
+        original = await TaskService(writer, tenant.settings).create(payload)
+        await writer.commit()
+        original_id = original.id
+        original.is_deleted = True
+        await writer.flush()
+        service = TaskService(reader, tenant.settings)
+        with capture_sql(get_engine(), "FROM task.task_execution") as reads:
+            visible = await service.create(payload)
+            assert visible.id == original_id
+            await writer.commit()
+            replacement = await service.create(payload)
+            assert replacement.id != original_id
+            assert (await service.create(payload)).id == replacement.id
+        lookups = [sql.lower() for sql in reads if "task_execution.idempotency_key =" in sql]
+        assert len(lookups) == 3
+        assert all("task_execution.is_deleted = false" in sql for sql in lookups)
+        await reader.commit()
+    assert await _task_count(tenant, tenant.tenant_id) == 2
+    assert [event.event_type for event in await fetch_events(tenant, replacement.id)] == ["QUEUED"]
 
 
 async def test_create_reuses_delivery_route(tenant: TenantContext) -> None:

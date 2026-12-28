@@ -491,7 +491,7 @@ class TaskService:
         conditions = (
             TaskExecution.tenant_id == payload.tenant_id,
             TaskExecution.idempotency_key == payload.idempotency_key,
-            TaskExecution.is_deleted.is_(False),
+            TaskExecution.is_deleted == false(),
         )
         route = payload.delivery_route
         # 操作已核对完整请求指纹。普通任务只在尚未解析路由时随命中的执行读原目标。
