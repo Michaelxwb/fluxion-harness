@@ -20,7 +20,7 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import NonCanonicalJsonError, canonical_json
 from pydantic import BaseModel, JsonValue
-from sqlalchemy import func, select
+from sqlalchemy import false, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -215,7 +215,7 @@ class TaskSubmissionService:
                     TaskSubmission.tenant_id == tenant_id,
                     TaskSubmission.idempotency_key == idempotency_key,
                     TaskSubmission.endpoint == str(endpoint),
-                    TaskSubmission.is_deleted.is_(False),
+                    TaskSubmission.is_deleted == false(),
                 )
             )
         ).scalar_one_or_none()

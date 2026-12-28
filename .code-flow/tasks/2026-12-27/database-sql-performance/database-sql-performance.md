@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～006 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线，合版须复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～007 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -431,7 +431,7 @@ FEAT-02 · API-02。仅将 `RunSubmissionService.find_replay_in` 普通分支未
   - sql-006 PASS exit=0
 ## TASK-007: 优化 Worker 按端点读取首次回执
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**:
@@ -472,8 +472,8 @@ FEAT-02 · API-02。仅调整 `TaskSubmissionService._find_row` 的未删谓词�
 
 ### Checklist
 
-- [ ] 断言重放时执行查重次数为零，首次回执逐字段一致且无新增投递、关联和提示。
-- [ ] 记录本项对首次未命中和重放的独立贡献。小样本覆盖大租户重放、小租户与预期拒绝，首次整链与 008 在 009 合验。019 正式判定必降与防退。
+- [x] 断言重放时执行查重次数为零，首次回执逐字段一致且无新增投递、关联和提示。
+- [x] 记录本项对首次未命中和重放的独立贡献。小样本覆盖大租户重放、小租户与预期拒绝，首次整链与 008 在 009 合验。019 正式判定必降与防退。
 
 ### Spec Delta
 
@@ -484,11 +484,13 @@ FEAT-02 · API-02。仅调整 `TaskSubmissionService._find_row` 的未删谓词�
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T12:09:57.973Z] started tests=6d29da8451b7
 
 ### Verification
 
-- 尚未执行
-
+- 2026-12-28 [Worker 回执对照与复算](database-sql-performance.007-worker.md)。六组结果逐列相同。两侧各 168 次计划，A 全部顺扫，B 全部使用部分唯一索引。单对 512 个计时输入核对通过，重放与拒绝均零执行查重、零提示。大租户重放 94 → 3 块，首次 455.69 → 365.09 块，首次平均时延略升。解压复验 62 份文件与 17 项自测通过。019 复核。
+- 2026-12-28T12:20:06.851Z PASS commands=1/1 executed=1 deduped=0 elapsed=47538ms tests=6d29da8451b7 head=e80d8c9907b7 dirty=1
+  - sql-007 PASS exit=0
 ## TASK-008: 优化 Worker 执行查重并区分已有执行无回执
 
 - **Status**: draft

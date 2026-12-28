@@ -19,12 +19,15 @@ from muad_agent_worker.application.submissions import (
     resolve_idempotency_key,
     submission_fingerprint,
 )
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import TaskExecution
+from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
 from muad_api import AppError
 from muad_contracts.platform_settings import default_platform_settings
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
+from tests.sql_capture import capture_sql
 
 COUNT_SUBMISSIONS = sa.text("SELECT count(*) FROM task.task_submission WHERE tenant_id = :tenant_id")
 COUNT_TASKS = sa.text("SELECT count(*) FROM task.task_execution WHERE tenant_id = :tenant_id")
@@ -216,6 +219,34 @@ async def test_endpoint_is_part_of_the_key(tenant: TenantContext) -> None:
                     response={"endpoint": str(endpoint)},
                 )
     assert await _scalar(tenant, COUNT_SUBMISSIONS) == 2
+
+
+async def test_replay_only_reads_live_receipt_in_exact_scope(tenant: TenantContext) -> None:
+    actor, key = uuid.uuid4(), uuid.uuid4().hex
+    endpoint = SubmissionEndpoint.TASKS
+    fingerprint = _fingerprint(tenant, actor=actor)
+    async with tenant.session_factory() as session, session.begin():
+        service = TaskSubmissionService(session)
+
+        async def record(generation: int) -> TaskSubmission:
+            return await service.record_in(
+                tenant_id=tenant.tenant_id, endpoint=endpoint, idempotency_key=key,
+                actor_user_id=actor, request_fingerprint=fingerprint, response={"generation": generation},
+            )
+
+        old = await record(1)
+        old.is_deleted = True
+        await session.flush()
+        with capture_sql(get_engine(), "FROM task.task_submission") as reads:
+            assert await service._find_row(tenant.tenant_id, key, endpoint) is None
+            live = await record(2)
+            assert old.id != live.id
+            assert await service._find_row(tenant.tenant_id, key, endpoint) is live
+            assert await service._find_row("other", key, endpoint) is None
+            assert await service._find_row(tenant.tenant_id, key + "-other", endpoint) is None
+            assert await service._find_row(tenant.tenant_id, key, SubmissionEndpoint.HUMAN_RESPOND) is None
+        assert len(reads) == 5
+        assert all("task_submission.is_deleted = false" in sql.lower() for sql in reads)
 
 
 async def test_failed_command_does_not_reserve_the_key(tenant: TenantContext) -> None:
