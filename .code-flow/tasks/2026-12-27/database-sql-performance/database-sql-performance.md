@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～015 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～016 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -1019,7 +1019,7 @@ FEAT-05 · API-05。仅评估 expire_runs 维护扫描的未删谓词，对照�
 
 ## TASK-016: 评估学习调度租户枚举的整轮成本
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**:
@@ -1056,8 +1056,8 @@ FEAT-05 · API-05。仅评估 LearningSupervisor._tenants 读取未删 Run 的�
 
 ### Checklist
 
-- [ ] 比较每轮租户顺序、启停判定和故障后继续范围，核已完成租户事实。
-- [ ] 记录枚举占比、完整周期与每秒成本，独立说明采纳或保留原因。
+- [x] 比较每轮租户顺序、启停判定和故障后继续范围，核已完成租户事实。
+- [x] 记录枚举占比、完整周期与每秒成本，独立说明采纳或保留原因。
 
 ### Spec Delta
 
@@ -1068,10 +1068,15 @@ FEAT-05 · API-05。仅评估 LearningSupervisor._tenants 读取未删 Run 的�
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T13:32:16.738Z] started tests=8ccc92d1fe09
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [学习周期](database-sql-performance.016-learning.md) 两组独立克隆各跑两拍。3 与 123 租户均按序核对，开关、提取、两次选主检查一致。次拍扫描均 227 块，完整周期无稳定收益，保留原查询。
+- 2026-12-28T13:39:08.217Z PASS commands=1/1 executed=1 deduped=0 elapsed=6246ms tests=8ccc92d1fe09 head=636949d67012 dirty=1
+  - sql-016 PASS exit=0
+- 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 7 项，未跳过。核实失去领导权、枚举与设置失败、逐租户故障隔离和恢复去重。
+
 
 ## TASK-017: 评估 WebChat 跨会话指定文件版本的发布核验
 
