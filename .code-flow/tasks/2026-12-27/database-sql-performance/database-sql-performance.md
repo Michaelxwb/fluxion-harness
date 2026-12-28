@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～016 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～017 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。合版须逐项复核。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -1080,7 +1080,7 @@ FEAT-05 · API-05。仅评估 LearningSupervisor._tenants 读取未删 Run 的�
 
 ## TASK-017: 评估 WebChat 跨会话指定文件版本的发布核验
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#失败与副作用, database-sql-performance.backend.design.md#并发与一致性, database-sql-performance.backend.design.md#性能设计
 - **Scenarios**: S-06, E-04
@@ -1117,8 +1117,8 @@ FEAT-06 · API-06。只评估 _assert_published。先测未删条件，通用计
 
 ### Checklist
 
-- [ ] 用有效身份对照合法与拒绝请求，核拒绝时无越权文件读取，分别记录命中、未命中及下载校验成本。
-- [ ] 按实际频率和完整操作收益记录是否纳入，列明两项条件场景的适用性。
+- [x] 用有效身份对照合法与拒绝请求，核拒绝时无越权文件读取，分别记录命中、未命中及下载校验成本。
+- [x] 按实际频率和完整操作收益记录是否纳入，列明两项条件场景的适用性。
 
 ### Spec Delta
 
@@ -1129,10 +1129,17 @@ FEAT-06 · API-06。只评估 _assert_published。先测未删条件，通用计
 ### Log
 
 - [2026-12-27] created
+- [2026-12-28T13:39:53.103Z] started tests=23ea1fb98441
 
 ### Verification
 
-- 尚未执行
+- 2026-12-28 [跨会话文件核验](database-sql-performance.017-publication.md) 两组各 7 类，合计 896 次计时。固定内部事件类型可减少长会话拒绝开销，正常命中耗时和 CPU 未稳定改善，跨会话频率未知。保留原实现，S-06、E-04 按用户要求额外验证。
+- 2026-12-28T13:43:16.487Z FAIL commands=0/1 executed=1 deduped=0 elapsed=9353ms tests=23ea1fb98441 head=e8686c5c3afd dirty=1
+  - sql-017 FAIL exit=2
+- 2026-12-28T13:44:12.651Z PASS commands=1/1 executed=1 deduped=0 elapsed=9172ms tests=23ea1fb98441 head=e8686c5c3afd dirty=1
+  - sql-017 PASS exit=0
+- 首次 13 通过、1 失败。旧断言漏列 AttachmentRef.version，补字段及行值校验后，隔离 PostgreSQL 15 和 Redis 6.2.20 下 task finish 通过 14 项，未跳过。
+
 
 ## TASK-018: 独立回归 Worker 到期调度、工作区与排空
 
