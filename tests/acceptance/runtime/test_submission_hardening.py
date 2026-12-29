@@ -179,10 +179,15 @@ def test_s02_detach_completion_and_independent_delivery(live_stack, http, routed
         assert final.message_key == f"execution:{task.id}:final"
         outbox = _db(outbox_row)
         assert outbox is not None and outbox.status == "APPLIED"
-        # 探针负载不带 delivery_key（适配器只发渠道字段），按既有口径用 DB 行断言幂等键、
-        # 用本 bot 的探针投递条数断言「恰好触达一次」。
+        # 同一会话还可能收到 Run 回复。用任务出件箱冻结的正文识别任务结果，
+        # 保留对相同任务结果重复投递的检查。
         deliveries = _probe_deliveries(live_stack, http, terminal)
-        assert len(deliveries) == 1, deliveries
+        result_text = outbox.payload_json["text"]
+        assert result_text
+        task_deliveries = [
+            item for item in deliveries if item["kind"] == "active" and item.get("text") == result_text
+        ]
+        assert len(task_deliveries) == 1, deliveries
     else:
         assert _db(delivery_row) is None, "NONE 不建投递行，结果只回原消息的回复流"
         assert _db(outbox_row) is None, "NONE 不写外部发件箱"

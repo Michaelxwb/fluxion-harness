@@ -1477,6 +1477,8 @@ class ModelInvocationAudit(StandardColumnsMixin, Base):
     retry_reason: Mapped[str | None] = mapped_column(sa.String(64))
     input_tokens: Mapped[int | None] = mapped_column(sa.Integer())
     output_tokens: Mapped[int | None] = mapped_column(sa.Integer())
+    cached_tokens: Mapped[int | None] = mapped_column(sa.Integer())
+    dispatched: Mapped[bool | None] = mapped_column(sa.Boolean())
     latency_ms: Mapped[int | None] = mapped_column(sa.Integer())
     status: Mapped[str] = mapped_column(sa.String(16), nullable=False)
     error_code: Mapped[str | None] = mapped_column(sa.String(64))

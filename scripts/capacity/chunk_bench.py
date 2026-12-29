@@ -43,6 +43,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import httpx
+from muad_agent_core.model import ModelRequest
 from muad_agent_core.model.openai_provider import (
     DEFAULT_TIMEOUT_SEC,
     OpenAICompatibleProvider,
@@ -62,6 +63,7 @@ TARGET_TURNS_PER_SEC = 1000 * 8 / 600
 TARGET_RUNTIME_PROCESSES = 2
 CHUNK_TEXT = "容量分片{index:03d}-"
 MODEL_NAME = "capacity-probe"
+_BENCH_REQUEST = ModelRequest(model_id=MODEL_NAME, messages=())
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +159,7 @@ async def _parse(
     provider: OpenAICompatibleProvider, body: bytes, callback: Callable[[str], Awaitable[None]],
 ) -> None:
     progress = _StreamProgress(DEFAULT_TIMEOUT_SEC, phase="BODY")
-    await provider._parse_stream(_response(body), callback, progress)
+    await provider._parse_stream(_response(body), callback, progress, _BENCH_REQUEST)
 
 
 async def _parse_only(provider: OpenAICompatibleProvider, body: bytes) -> int:

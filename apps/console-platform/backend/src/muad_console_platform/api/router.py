@@ -31,6 +31,7 @@ from .schedules import router as schedules_router
 from .security import require_csrf
 from .skills import router as skills_router
 from .tasks import router as tasks_router
+from .usage import router as usage_router
 from .users import router as users_router
 from .webchat_auth import public_router as webchat_auth_public_router
 
@@ -51,6 +52,7 @@ authenticated.include_router(skills_router)
 authenticated.include_router(audits_router)
 authenticated.include_router(mcp_servers_router)
 authenticated.include_router(overview_router)
+authenticated.include_router(usage_router)
 authenticated.include_router(tasks_router)
 authenticated.include_router(schedules_router)
 # Run 属 Runtime（`runtime.*`），Console 只做只读聚合投影；见 `api/runs.py` 的模块 docstring。

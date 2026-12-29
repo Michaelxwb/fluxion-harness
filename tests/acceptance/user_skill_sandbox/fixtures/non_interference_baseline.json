@@ -92,7 +92,7 @@
   },
   "schema": 1,
   "sha256": {
-    "apps/agent-runtime/src/muad_agent_runtime/application/executor.py": "d3bdfc67172addc1c83803a5aa22bda1c822be6d790ef8d71ebb586dd02d81fb",
+    "apps/agent-runtime/src/muad_agent_runtime/application/executor.py": "655812f3986da31663861afd3a42c46ce014bf5eee7b4f6720726d467d4ffa52",
     "apps/agent-runtime/src/muad_agent_runtime/application/mcp_runtime_adapter.py": "05bf61772043c7fb9d62d3a7bfb27f43a34addcdb89695e180b27efbaa8747ec",
     "apps/agent-runtime/src/muad_agent_runtime/application/memory_admin_queries.py": "44cac0cbd92b7bdc95746bcbc25ee540165bcfbd3cbf5cd25df8f9c2e5cbc438",
     "apps/agent-runtime/src/muad_agent_runtime/application/memory_cache.py": "8348195a1a734e128b76a7fc56136af4d0b64795bef9ade30605e5ae53abc548",
@@ -128,7 +128,7 @@
     "apps/agent-runtime/src/muad_agent_runtime/application/model_allocator.py": "826f23c49cd923fabd81e03a376d777586f79380b7a18b2f827c5eb924885629",
     "apps/agent-runtime/src/muad_agent_runtime/application/model_call_trace.py": "67f0a53c3f65d1d40c79cb8cd122fa13f66c5038492f06953cc6543f1e5aa4a7",
     "apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py": "c6a9ec2719df52c706e618c1b42f457c9ea626360dbc005c00b46374242d7442",
-    "apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py": "12e05bbc1c42aa659d4dcaeb1d38fce349e22fe6cdea5d27d69d9bf06137bcc7",
+    "apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py": "b1ed85cd061d465734bc2baa92676b846d969041c0ed04c196b482d09bddd781",
     "apps/console-platform/backend/src/muad_console_platform/api/mcp_servers.py": "c0903590d437be0a33133540846dc352974aaaabe31c85e8d03d26e2a7f3eac1",
     "apps/console-platform/backend/src/muad_console_platform/api/models.py": "0a7df4fc7f53d94d127b430c2989f79e39e7226cc33300fac954fd8310c76c36",
     "apps/console-platform/backend/src/muad_console_platform/application/agent_mcp_service.py": "943889529a00f406292795a89900fcd530f290213fa0fb1832e2a1a12a9c2bba",
@@ -164,12 +164,12 @@
     "packages/agent-core/src/muad_agent_core/model/attempts.py": "6d660da29968a63dc8a7648c7ad31bde3d136a46e9cdc839bb236d3ea137d3bc",
     "packages/agent-core/src/muad_agent_core/model/budget.py": "e3c93307c2dbe95fe9e7623413ca1bd6066869359bc60ffaa2e554cf7a9d6e92",
     "packages/agent-core/src/muad_agent_core/model/errors.py": "f31824c09341941f83677ec220432ea783578f65b1d11630b92ce0dce4faff9a",
-    "packages/agent-core/src/muad_agent_core/model/openai_provider.py": "e8e762edad43ac37be81f8af1a9228a530845d17749cc368030d4c46bd37ec63",
-    "packages/agent-core/src/muad_agent_core/model/provider.py": "6081c1a394d4cb31b939aba874d40fe48d23a77630467eaca2faa6e3fe73a1d6",
+    "packages/agent-core/src/muad_agent_core/model/openai_provider.py": "14046ea362ac2ad1a01c0ec36f458f474460b54b0ba51e65f2f91dbfa846a1f5",
+    "packages/agent-core/src/muad_agent_core/model/provider.py": "6ee470898cfe9d57ae7a0bb2025166ba2cbc5bbb992ceea1d23eb887ba2cf3b4",
     "packages/agent-core/src/muad_agent_core/tools/registry.py": "3ca188205978685735c52f1995b7d31db5856b83d2470a3ad1368096c27e9e36",
     "packages/contracts/src/muad_contracts/memory.py": "cccb2c21ed130df0e3458b73f36c93c8cd3d2d65b2bfe0566a397d0fdd16240f",
     "packages/contracts/src/muad_contracts/memory_admin.py": "c86c244fbb941192903c087b319ffa7240470d96f11a7d09b3b5f5882e9cbe0a",
     "packages/contracts/src/muad_contracts/model_pool.py": "6c0c43bb9351712472dc4d00f8bd6a227a876d19a970c26974a3256ebc6dfb74"
   },
-  "source": "Reviewed the execution export binding in executor.py against 1953b22b on 2026-12-29. Reviewed 81b01df6b227d9fe57e38cdd683c60cb7dd3ee97 for S-45 on 2026-12-29. See review for the 20 changed paths and their successors, including the 0073 history index correction. Previous baseline: re-baselined at b5913cb38b95eafbf49803b1e0644f6618eb08b1 on 2026-12-21 after merging github/main into this branch: the drift is upstream main changes to MCP/Memory/Model files, not this requirement; this requirement's own edits in these domains are limited to additive adjudication columns on runtime.tool_call_audit and adjudicator-discovery MCP capabilities. re-baselined at d7d462a7840e2bd44d4188bebfd022390cea159c on 2026-12-21 after this requirement's reviewed changes (MCP server capabilities for adjudicator discovery, tool_call_audit adjudication/risk columns, model credential repo); re-baselined at 098f22ca7efb062e2cfc4718fda6393d25dfb8b1 on 2026-12-16 for CI coverage (files changed by later requirements); original: re-baselined at 39e388d79eac8107471474d39485a88fcf029a04 on 2026-11-19 after reviewing later requirement changes; original: pre-requirement merge-base 4d40619839adaa241aed3a28fe69a65845b81f3a (origin/main)"
+  "source": "Reviewed the execution export binding in executor.py against 1953b22b on 2026-12-29. Reviewed 81b01df6b227d9fe57e38cdd683c60cb7dd3ee97 for S-45 on 2026-12-29. See review for the 20 changed paths and their successors, including the 0073 history index correction. Previous baseline: re-baselined at b5913cb38b95eafbf49803b1e0644f6618eb08b1 on 2026-12-21 after merging github/main into this branch: the drift is upstream main changes to MCP/Memory/Model files, not this requirement; this requirement's own edits in these domains are limited to additive adjudication columns on runtime.tool_call_audit and adjudicator-discovery MCP capabilities. re-baselined at d7d462a7840e2bd44d4188bebfd022390cea159c on 2026-12-21 after this requirement's reviewed changes (MCP server capabilities for adjudicator discovery, tool_call_audit adjudication/risk columns, model credential repo); re-baselined at 098f22ca7efb062e2cfc4718fda6393d25dfb8b1 on 2026-12-16 for CI coverage (files changed by later requirements); original: re-baselined at 39e388d79eac8107471474d39485a88fcf029a04 on 2026-11-19 after reviewing later requirement changes; original: pre-requirement merge-base 4d40619839adaa241aed3a28fe69a65845b81f3a (origin/main). Merged origin/main f22f3969 on 2026-12-30; baseline hashes re-synced to the resolved tree (including usage analytics and local fixes)."
 }

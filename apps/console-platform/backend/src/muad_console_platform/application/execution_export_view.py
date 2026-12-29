@@ -592,12 +592,20 @@ def _project_model_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
                 "error_code": row.get("error_code"),
                 "input_tokens": row.get("input_tokens"),
                 "output_tokens": row.get("output_tokens"),
+                "cached_tokens": row.get("cached_tokens"),
+                "uncached_tokens": _uncached(row.get("input_tokens"), row.get("cached_tokens")),
                 "latency_ms": row.get("latency_ms"),
                 "scope": scope,
                 "scope_basis": basis,
             }
         )
     return projected
+
+
+def _uncached(inputs: object, cached: object) -> int | None:
+    if isinstance(inputs, int) and isinstance(cached, int) and 0 <= cached <= inputs:
+        return inputs - cached
+    return None
 
 
 def _model_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:

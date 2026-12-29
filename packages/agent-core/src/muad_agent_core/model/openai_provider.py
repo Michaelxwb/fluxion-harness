@@ -23,6 +23,7 @@ from .provider import (
     ModelRequest,
     ModelResponse,
     ModelToolCall,
+    ModelUsage,
 )
 
 
@@ -162,7 +163,7 @@ class OpenAICompatibleProvider:
                 await response.aread()
                 self._check_response(response)
             if "text/event-stream" in response.headers.get("content-type", ""):
-                return await self._parse_stream(response, on_delta, progress)
+                return await self._parse_stream(response, on_delta, progress, request)
             await response.aread()
             parsed = self._parse(response)
             if parsed.content:
@@ -204,20 +205,25 @@ class OpenAICompatibleProvider:
                 yield chunk
 
     async def _parse_stream(
-        self, response: httpx.Response, on_delta: DeltaCallback, progress: _StreamProgress,
+        self,
+        response: httpx.Response,
+        on_delta: DeltaCallback,
+        progress: _StreamProgress,
+        request: ModelRequest,
     ) -> ModelResponse:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
         finish_reason = ""
-        input_tokens: int | None = None
-        output_tokens: int | None = None
+        usage_fields: dict[str, object] = {}
+        observed = ModelUsage()
         async for chunk in self._stream_chunks(response, progress):
             usage = chunk.get("usage")
             if isinstance(usage, dict):
-                parsed_in, parsed_out = self._usage(usage)
-                input_tokens = parsed_in if parsed_in is not None else input_tokens
-                output_tokens = parsed_out if parsed_out is not None else output_tokens
+                usage_fields.update(usage)
+                observed = self._usage(usage_fields)
+                if request.observe_usage:
+                    request.observe_usage(observed)
             choices = chunk.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 continue
@@ -242,8 +248,9 @@ class OpenAICompatibleProvider:
             # EOF alone must never promote a truncated stream to a successful answer.
             finish_reason=finish_reason or ("stop" if progress.phase == "DONE" else ""),
             tool_calls=self._assembled_tool_calls(tool_calls),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=observed.input_tokens,
+            output_tokens=observed.output_tokens,
+            cached_tokens=observed.cached_tokens,
             reasoning_content="".join(reasoning_parts) or None,
         )
 
@@ -441,13 +448,14 @@ class OpenAICompatibleProvider:
         content = message.get("content")
         reasoning = message.get("reasoning_content")
         finish_reason = choice.get("finish_reason")
-        input_tokens, output_tokens = self._usage(payload.get("usage"))
+        observed = self._usage(payload.get("usage"))
         return ModelResponse(
             content=content if isinstance(content, str) else "",
             finish_reason=finish_reason if isinstance(finish_reason, str) else "",
             tool_calls=self._tool_calls(message.get("tool_calls")),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=observed.input_tokens,
+            output_tokens=observed.output_tokens,
+            cached_tokens=observed.cached_tokens,
             reasoning_content=reasoning if isinstance(reasoning, str) and reasoning else None,
         )
 
@@ -492,15 +500,24 @@ class OpenAICompatibleProvider:
         return parsed
 
     @staticmethod
-    def _usage(raw: Any) -> tuple[int | None, int | None]:
+    def _usage(raw: object) -> ModelUsage:
+        def count(value: object) -> int | None:
+            if type(value) is int and 0 <= value <= 2_147_483_647:
+                return value
+            return None
+
         if not isinstance(raw, dict):
-            return None, None
-        input_tokens = raw.get("prompt_tokens")
-        output_tokens = raw.get("completion_tokens")
-        return (
-            input_tokens if isinstance(input_tokens, int) else None,
-            output_tokens if isinstance(output_tokens, int) else None,
-        )
+            return ModelUsage()
+        inputs = count(raw.get("prompt_tokens"))
+        outputs = count(raw.get("completion_tokens"))
+        details = raw.get("prompt_tokens_details")
+        nested = count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        direct = count(raw.get("prompt_cache_hit_tokens"))
+        hits = direct if direct is not None else nested
+        if hits is not None and (inputs is None or hits > inputs or nested not in (None, hits)):
+            logger.warning("invalid model cache usage")
+            hits = None
+        return ModelUsage(inputs, outputs, hits)
 
     @staticmethod
     def _retry_after(response: httpx.Response) -> float | None:

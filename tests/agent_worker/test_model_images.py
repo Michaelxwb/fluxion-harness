@@ -13,7 +13,7 @@ import pytest
 from agent_runtime.test_model_images import _part, _reply, _request
 from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest
 from muad_agent_core.model import ImagePart, ModelUnavailableError, OpenAICompatibleProvider
-from muad_agent_core.model.model_images import conservative_input_estimate
+from muad_agent_core.model.model_images import conservative_input_estimate, image_call
 from muad_agent_core.tools import ToolCall, ToolRegistry
 from muad_agent_runtime.application.executor import _image_provider
 from muad_agent_tools.shared.attachments import AttachmentReadTools, ResolvedAttachment
@@ -143,16 +143,23 @@ async def test_late_grant_returned_once_without_dispatch(cancel: bool) -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(dispatch)) as client:
         pool, target = _pool("https://example.invalid", client, capacity)
         worker = await pool.provider(target)
-        request = replace(_request(_part(32, 32)), timeout_sec=0.1)
-        task = asyncio.create_task(worker.complete(request))
-        await asyncio.wait_for(entered.wait(), 1)
-        if cancel:
-            task.cancel()
-        else:
-            await asyncio.sleep(0.13)
-        release.set()
-        with pytest.raises(asyncio.CancelledError if cancel else ModelUnavailableError):
-            await task
+        with image_call(timeout=5) as images:
+            task = asyncio.create_task(worker.complete(_request(_part(32, 32))))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=4)
+                if cancel:
+                    task.cancel()
+                else:
+                    # Expire an in-flight reservation independently of image preprocessing time.
+                    images.deadline = asyncio.get_running_loop().time()
+                release.set()
+                with pytest.raises(asyncio.CancelledError if cancel else ModelUnavailableError):
+                    await task
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
     dispatch.assert_not_awaited()
     capacity.settle.assert_awaited_once()
     assert capacity.settle.await_args.kwargs["settlement"].outcome == "NOT_SENT"

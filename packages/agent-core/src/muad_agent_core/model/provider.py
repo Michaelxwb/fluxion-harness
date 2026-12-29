@@ -112,6 +112,7 @@ class ModelMessage:
 class ModelUsage:
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +128,7 @@ class ModelRequest:
     #: 否则总 deadline 就约束不到正在飞的那次调用。
     timeout_sec: float | None = None
     attempt: ModelAttempt = field(default_factory=ModelAttempt, compare=False, repr=False)
+    observe_usage: Callable[[ModelUsage], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +140,7 @@ class ModelResponse:
     output_tokens: int | None = None
     # 思考模式的思维链，随响应一并返回（见 `ModelMessage.reasoning_content`）。
     reasoning_content: str | None = None
+    cached_tokens: int | None = None
 
 
 class ModelProvider(Protocol):

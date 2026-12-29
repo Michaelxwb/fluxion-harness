@@ -832,3 +832,15 @@ async def test_plain_message_needs_explicit_finish_before_settlement() -> None:
         assert provider._retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) is None
     finally:
         await provider.aclose()
+
+
+@pytest.mark.parametrize(("direct", "nested", "expected"), [
+    (0, 0, 0), (None, 12, 12), (7, 7, 7), (7, 8, None),
+    (None, None, None), (32, None, None), (True, None, None),
+])
+def test_cache_aliases(direct: object, nested: object, expected: int | None) -> None:
+    usage = OpenAICompatibleProvider._usage({
+        "prompt_tokens": 31, "completion_tokens": 46, "prompt_cache_hit_tokens": direct,
+        "prompt_tokens_details": {"cached_tokens": nested},
+    })
+    assert (usage.input_tokens, usage.output_tokens, usage.cached_tokens) == (31, 46, expected)
