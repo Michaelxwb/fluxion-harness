@@ -93,7 +93,7 @@ async def _read_gauges_row(factory: SessionFactory, tenant_id: str) -> sa.Row[An
         func.statement_timestamp()
         - func.coalesce(RunRecord.queued_at, RunRecord.create_time),
     )
-    columns: list[sa.ColumnElement[object]] = []
+    columns: list[sa.ColumnElement[int] | sa.ColumnElement[float] | sa.ColumnElement[dict[str, int]]] = []
     for stage in QUEUE_STAGES:
         stage_condition = RunRecord.queue_stage == stage
         columns.append(func.count().filter(stage_condition).label(f"count_{stage}"))

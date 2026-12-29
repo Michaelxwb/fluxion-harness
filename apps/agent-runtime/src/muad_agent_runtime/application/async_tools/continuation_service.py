@@ -23,7 +23,7 @@ from muad_agent_core.agent.recovery import (
     SYNTHETIC_OR_NOT_EXECUTED_CODES,
     OpenWrites,
 )
-from muad_agent_core.agent.runner import RunnerCancelled
+from muad_agent_core.runner_errors import RunnerCancelled
 from muad_contracts import CompletionMode, OperationKind, OperationStatus, RunStatus
 from muad_logging.redaction import redact_text
 from pydantic import JsonValue, TypeAdapter

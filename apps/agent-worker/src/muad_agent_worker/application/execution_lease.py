@@ -7,7 +7,7 @@ from datetime import datetime
 from uuid import UUID
 
 import sqlalchemy as sa
-from muad_agent_core.agent import RunnerCancelled
+from muad_agent_core.runner_errors import RunnerCancelled
 from muad_contracts import TaskStatus
 from sqlalchemy.ext.asyncio import AsyncSession
 

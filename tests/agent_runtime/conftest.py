@@ -1,4 +1,6 @@
+import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -14,6 +16,7 @@ from muad_agent_runtime.api.deps import (
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import (
+    CANCEL_POLL_INTERVAL_SEC,
     ExecutorEvent,
     ExecutorFactory,
     ExecutorRequest,
@@ -213,9 +216,18 @@ class FakeExecutor:
 
     async def run(self) -> AsyncIterator[ExecutorEvent]:
         for delta in FAKE_DELTAS:
-            if await self._request.is_cancel_requested():
+            if await self._cancel_requested():
                 return
             yield ExecutorEvent(type="message.delta", data={"delta": delta})
+
+    async def _cancel_requested(self) -> bool:
+        # 生产执行器在探测超时后继续轮询。测试替身只重查一次，持续超时仍须暴露。
+        try:
+            return await self._request.is_cancel_requested()
+        except TimeoutError:
+            logging.getLogger(__name__).warning("fake_executor_cancel_probe_timeout")
+            await asyncio.sleep(CANCEL_POLL_INTERVAL_SEC)
+            return await self._request.is_cancel_requested()
 
 
 async def fake_executor_factory(request: ExecutorRequest) -> RunExecutor:

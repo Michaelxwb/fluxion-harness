@@ -29,6 +29,7 @@ from tests.acceptance.task_schedule.environment import (  # 复用 09 真实验�
     TASK_CLEANUP,
     ServiceProcess,
     clear_engine_caches,
+    distinct_free_ports,
     free_port,
     require,
     run_db,
@@ -158,13 +159,11 @@ def start_gateway_stack(
     skill_cache_root = root / "skill-cache"
     skill_cache_root.mkdir(parents=True, exist_ok=True)
 
-    console_port = free_port()
-    runtime_port = free_port()
-    runtime2_port = free_port()
-    worker_port = free_port()
-    gateway_port = free_port()
-    connector_port = free_port()
-    llm_port = free_port()
+    # 多个服务都暴露 /healthz，端口重复会把另一个服务的存活误判成启动成功。
+    (
+        console_port, runtime_port, runtime2_port, worker_port,
+        gateway_port, connector_port, llm_port,
+    ) = distinct_free_ports(7)
     console_url = f"http://127.0.0.1:{console_port}"
     runtime_url = f"http://127.0.0.1:{runtime_port}"
     runtime2_url = f"http://127.0.0.1:{runtime2_port}"

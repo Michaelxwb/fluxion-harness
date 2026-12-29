@@ -386,7 +386,8 @@ async def test_pg_sampling_attributes_known_io_only_to_business_database(databas
     workload = await asyncpg.connect(dsn, database=database)
     try:
         await workload.execute("CREATE TEMPORARY TABLE capacity_calibration (n integer)")
-        async with metrics.measure() as sample:
+        # 仅在监控库施压时，目标库已无业务连接，按闭池协议核对两个边界。
+        async with metrics.measure(business_connections=None if database is None else ()) as sample:
             await workload.execute("INSERT INTO capacity_calibration SELECT generate_series(1, $1::int)", 11)
             assert await workload.fetchval("SELECT count(*) FROM capacity_calibration") == 11
             activity = await metrics.sample(sample.monitor)
@@ -407,6 +408,7 @@ async def test_pg_sampling_attributes_known_io_only_to_business_database(databas
         if delta.statement_calls is not None:
             assert delta.statement_calls >= 2
     else:
+        assert window.before.flushed_connections == window.after.flushed_connections == 0
         assert delta.counters.logical_blocks == delta.counters.xact_commit == 0
         assert delta.counters.tup_inserted == 0
         assert delta.statement_calls in (None, 0)
@@ -416,7 +418,8 @@ async def test_pg_sampling_attributes_known_io_only_to_business_database(databas
 async def test_pg_two_idle_windows_exclude_sampler_queries_and_reject_business_reads() -> None:
     metrics = PostgresMetrics(_isolated_dsn(), tenant_id="capacity-calibration")
     for _ in range(2):
-        async with metrics.measure() as sample:
+        # 空池可逐边界证明没有业务连接。诊断模式的延迟刷新会计入窗外 autovacuum 扫描。
+        async with metrics.measure(business_connections=()) as sample:
             assert (await metrics.sample(sample.monitor)).connections_total == 0
             with pytest.raises(MetricsError, match="窗内"):
                 metrics.snapshot()
@@ -424,7 +427,9 @@ async def test_pg_two_idle_windows_exclude_sampler_queries_and_reject_business_r
                 metrics.run_state("no-query")
             with pytest.raises(MetricsError, match="窗内"):
                 await metrics.replay_runs([], [])
-        delta = sample.window().delta()
+        window = sample.window()
+        assert window.before.flushed_connections == window.after.flushed_connections == 0
+        delta = window.delta()
         assert delta.counters.logical_blocks == 0
         assert delta.counters.xact_commit == delta.counters.xact_rollback == 0
         assert delta.statement_calls in (None, 0)

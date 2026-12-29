@@ -2018,7 +2018,8 @@ def test_waiting_input_sends_plain_text(composer_render: dict[str, Any]) -> None
     assert not _is_disabled(markup, "chat-composer-send")
     assert _is_disabled(markup, "chat-composer-attach")
     assert _is_disabled(markup, "chat-composer-file-input")
-    assert "请用文字回答" in markup
+    hint = re.search(r'aria-describedby="([^"]+)"', _tag(markup, "chat-composer-input"))
+    assert hint and f'id="{hint[1]}">请用文字回答' in markup
     assert 'data-testid="chat-composer-stop"' not in markup
     assert 'data-testid="chat-composer-input"' in markup
     assert SEND_TEXT in markup, "草稿必须保留"

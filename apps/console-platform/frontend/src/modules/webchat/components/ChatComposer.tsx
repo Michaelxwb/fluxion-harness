@@ -22,7 +22,7 @@
 import { Button } from '@douyinfe/semi-ui';
 import { IconPaperclip, IconSend, IconStop } from '@douyinfe/semi-icons';
 import type { ChangeEvent, ClipboardEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
-import { useRef } from 'react';
+import { useId, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { acceptedExtensions } from '../clientConfig';
@@ -330,6 +330,7 @@ function ComposerActions(props: ComposerActionsProps) {
 interface ComposerTextAreaProps {
   text: string;
   disabled: boolean;
+  hintId?: string;
   onTextChange(value: string): void;
   onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void;
 }
@@ -342,6 +343,7 @@ function ComposerTextArea(props: ComposerTextAreaProps) {
       className="chat-composer-input"
       data-testid="chat-composer-input"
       aria-label={t('chat.composer.inputLabel')}
+      aria-describedby={props.hintId}
       placeholder={t('chat.composer.placeholder')}
       rows={2}
       value={props.text}
@@ -472,6 +474,7 @@ export interface ChatComposerProps extends ChatErrorText {
 export function ChatComposer(props: ChatComposerProps) {
   const { t } = useTranslation();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textOnlyHintId = useId();
   const acceptExtensions =
     props.attachmentPolicy === null
       ? ''
@@ -506,6 +509,7 @@ export function ChatComposer(props: ChatComposerProps) {
         <ComposerTextArea
           text={props.text}
           disabled={flags.inputDisabled}
+          hintId={props.textOnly ? textOnlyHintId : undefined}
           onTextChange={props.onTextChange}
           onKeyDown={handleKeyDown}
         />
@@ -527,7 +531,7 @@ export function ChatComposer(props: ChatComposerProps) {
       </div>
       {props.stopNotice}
       {props.textOnly ? (
-        <p className="chat-composer-hints" role="status">
+        <p className="chat-composer-hints" id={textOnlyHintId}>
           {t('chat.composer.textOnly', { lng: props.replyLocale })}
         </p>
       ) : null}

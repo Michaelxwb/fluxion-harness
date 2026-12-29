@@ -1593,3 +1593,17 @@ def test_skill_targets_are_frozen_platforms_even_if_the_call_claims_other_keys(s
     assert targets({"target": "skill", "skill_key": f" {skill.key} ", "platforms": ["other"]}) == {
         f"skill:{skill.key}", "platform:one", "platform:two",
     }
+
+
+def test_execute_targets_reject_invalid_platform_lists(skill_env: SkillEnv) -> None:
+    skill = skill_env.skill.model_copy(update={"frontmatter": {"platforms": [" "]}})
+    registry = build_skill_registry(cache=skill_env.cache, skills=(skill,), policy=AgentPolicy())
+    targets = registry.get("execute").write_targets
+    assert targets is not None
+    with pytest.raises(ToolError) as invalid_skill:
+        targets({"target": "skill", "skill_key": skill.key})
+    assert invalid_skill.value.code == "SKILL_PLATFORMS_INVALID"
+    assert invalid_skill.value.retryable is False
+    with pytest.raises(ToolError) as invalid_call:
+        targets({"target": "workspace", "platforms": []})
+    assert invalid_call.value.code == "COMMON_VALIDATION_ERROR"

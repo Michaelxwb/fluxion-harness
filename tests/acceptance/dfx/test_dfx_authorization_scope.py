@@ -477,7 +477,7 @@ def _start_run(stack: LiveStack, http: httpx.Client, text_body: str) -> uuid.UUI
     assert response.status_code == 200, response.text
     events = _parse_sse(response.text)
     assert events and events[0]["type"] == "run.created", events[:1]
-    assert events[-1]["type"] == "run.completed", events[-3:]
+    assert events[-1]["type"] == "run.completed", events[-1]
     return uuid.UUID(str(events[0]["run_id"]))
 
 

@@ -43,7 +43,11 @@ from types import SimpleNamespace
 from typing import cast
 
 import httpx
-from muad_agent_core.model.openai_provider import OpenAICompatibleProvider
+from muad_agent_core.model.openai_provider import (
+    DEFAULT_TIMEOUT_SEC,
+    OpenAICompatibleProvider,
+    _StreamProgress,
+)
 from muad_agent_runtime.application.executor import ExecutorRequest, _ExecutorEventEmitter, _QueuedGroup
 from muad_agent_runtime.application.model_call_trace import ModelCallTrace
 from muad_agent_runtime.application.run_events import DeltaWindow
@@ -149,8 +153,15 @@ def _window(*, flush_bytes: int = 8192, clock: Callable[[], float] | None = None
     )
 
 
+async def _parse(
+    provider: OpenAICompatibleProvider, body: bytes, callback: Callable[[str], Awaitable[None]],
+) -> None:
+    progress = _StreamProgress(DEFAULT_TIMEOUT_SEC, phase="BODY")
+    await provider._parse_stream(_response(body), callback, progress)
+
+
 async def _parse_only(provider: OpenAICompatibleProvider, body: bytes) -> int:
-    await provider._parse_stream(_response(body), _noop_delta)
+    await _parse(provider, body, _noop_delta)
     return 0
 
 
@@ -160,7 +171,7 @@ async def _parse_window(provider: OpenAICompatibleProvider, body: bytes) -> int:
     async def callback(text: str) -> None:
         window.add(text)
 
-    await provider._parse_stream(_response(body), callback)
+    await _parse(provider, body, callback)
     return 0
 
 
@@ -198,7 +209,7 @@ async def _parse_emitter(
 
     async with asyncio.TaskGroup() as tasks:
         consumer = tasks.create_task(drain())
-        await provider._parse_stream(_response(body), callback)
+        await _parse(provider, body, callback)
         await emitter.flush_deltas()
         consumer.cancel()
     return emitted

@@ -72,6 +72,7 @@ from ..model.provider import (
     text_of,
 )
 from ..prompt.builder import DefaultPromptBuilder, PromptBuilder, PromptSkill
+from ..runner_errors import RunnerCancelled, RunnerError
 from ..tools.identity import AssistantTurn, PreparedCall, ToolCall
 from ..tools.outcome import (
     AgentDisposition,
@@ -186,14 +187,6 @@ def tool_failure_content(exc: BaseException) -> str:
     return TOOL_FAILED_TEMPLATE.format(reason=f"{type(exc).__name__}: {exc}")
 
 
-class RunnerError(RuntimeError):
-    def __init__(self, message: str) -> None:
-        self.message = message
-        #: 终止快照由 Kernel 顶层边界挂上；Runtime 用同一份事实收尾（design §4.3）。
-        self.termination: TerminationSnapshot | None = None
-        super().__init__(message)
-
-
 class RunnerPersistenceError(RunnerError):
     """The host has no durable confirmation. Never retry as a tool failure."""
 
@@ -203,10 +196,6 @@ class RunnerModelError(RunnerError):
 
 
 class RunnerDeadlineExceeded(RunnerError):
-    pass
-
-
-class RunnerCancelled(RunnerError):
     pass
 
 

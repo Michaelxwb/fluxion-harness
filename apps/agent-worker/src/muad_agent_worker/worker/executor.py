@@ -30,13 +30,11 @@ from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
 from muad_agent_core.skill.sandboxed import frozen_script
-from muad_agent_core.tools import ToolError
-from muad_agent_tools.shared.execute import platform_keys
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings, process_settings
 from muad_contracts import ArtifactPurpose, TriggerType, WaitKind
 from muad_contracts.egress_identity import egress_operation_key
-from muad_contracts.skill_invocation import validate_skill_argv
+from muad_contracts.skill_invocation import validate_platform_keys, validate_skill_argv
 from muad_contracts.skill_results import FrozenReviewDraft, SkillResultProfile, frozen_skill_result_contract
 from muad_contracts.snapshot import task_execution_timeout
 from muad_logging import get_logger
@@ -715,9 +713,11 @@ def task_platform_context(
     settings: SharedSettings | None = None,
 ) -> SkillPlatformContext:
     try:
-        keys = platform_keys(_skill_platform_keys(skill), skill=True)
-    except ToolError as exc:
-        raise TaskExecutionError(exc.code, exc.message, retryable=False) from exc
+        keys = validate_platform_keys(_skill_platform_keys(skill), allow_empty=True)
+    except ValueError as exc:
+        raise TaskExecutionError(
+            "SKILL_PLATFORMS_INVALID", "Invalid Skill platforms", retryable=False,
+        ) from exc
     settings = settings or process_settings()
     return SkillPlatformContext(
         tenant_id=task.tenant_id,

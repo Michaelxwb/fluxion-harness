@@ -1,28 +1,11 @@
-"""E-09 模型恢复验收（integration）：对准**生产恢复链**，不是未接线的 `ModelGateway`。
+"""E-09 模型恢复验收：真实 Runtime、PostgreSQL、Redis 和 HTTP 模型探针。
 
-真实边界：**真实 Runtime 服务（真实 HTTP）→ 真实 PostgreSQL**，provider 侧由**本模块自造的真实
-HTTP 探针**承载（Runtime 经真实 HTTP 调用该端点；非拦截、非响应改写、无 monkeypatch）。
-探针按用例注入 429+`Retry-After`（**响应头**）、5xx、连接重置、以及"一直限流"等形态。
+只对目标 Run 注入故障。提炼等后台请求携带原文，因此先按请求用途排除，
+再匹配业务请求的一次性标记，避免后台调用消费故障脚本或影响退避计时。
 
-**探针只对本用例目标 Run 投故障**：记忆提炼（consolidation）复用来源 Run 冻结的主模型，
-会经同一端点发起后台调用（design §3.6.1），而**提炼输入会保留来源用户文本**（可能含同一
-一次性 token）⇒ 必须先按**请求用途**（consolidation system 指令标记）判为后台调用，再在
-业务调用里匹配目标 token：非目标调用按健康模型回 200、不消费故障脚本、不计入 `calls`/`gaps()`。
-
-覆盖（E-09，逐条对齐 design §3.4.6 的"代码现状"列）：
-- 429 + `Retry-After`：按其等待后重试（`_retry_delay` 优先用响应头值）；
-- 5xx / 连接重置：指数退避重试（`RETRY_BASE_SEC * 2**attempt`）；
-- deadline 不足：**不重试**，Run 进失败终态（落库错误码 `COMMON_INTERNAL_ERROR`）；
-- cancel：每轮与退避 sleep 分片都检查取消 ⇒ **立即停止**，provider 调用数不再增长；
-- 审计：`runtime.model_invocation_audit` 逐 attempt 一行（`status`/`retry_reason`/`error_code`/`run_id`），
-  且**不含密钥明文**（该表无任何 payload 列，`api_key` 只进 `Authorization` 头）。
-
-**显式边界（不修，只登记；本任务不覆盖，另立整改）**：
-1. 退避**无 jitter** —— 生产为纯指数（`runner.py:477`），故本模块只断言指数形状，不断言 jitter；
-2. `prompt too long` 的"一次 Context rebuild/compaction 后重试"**整条能力不存在**（全仓无
-   `compaction`/`rebuild`/`context_length` 机制）⇒ 无可断言对象；
-3. `ModelGateway`（`apps/agent-runtime/.../application/model_gateway.py`）**未接入生产**，
-   仅 `tests/agent_runtime/test_model_recovery.py` 驱动它 ⇒ 本模块不拿它当验收对象。
+- 明确限流时按 Retry-After 等待，无响应头时指数退避，受 deadline 与取消约束。
+- 5xx 和响应中断时结果未知，保留占用且不得自动重发。
+- 每次尝试写独立审计，凭据只在请求头传输。
 """
 
 from __future__ import annotations
@@ -129,6 +112,15 @@ def _is_consolidation(body: dict[str, Any]) -> bool:
 # --------------------------------------------------------------------------- #
 
 
+def _truncated_response() -> Response:
+    # 先发出 200 响应头再中断响应体。直接在路由抛异常会被转换成 HTTP 500。
+    return Response(
+        content=_OK_BODY[:-1],
+        media_type="application/json",
+        headers={"Content-Length": str(len(_OK_BODY.encode()))},
+    )
+
+
 class FaultProbe:
     """按脚本依次给出响应的真实 provider 端点；并记录每次调用的时刻。
 
@@ -142,7 +134,7 @@ class FaultProbe:
 
     def __init__(self) -> None:
         self.app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-        self.plan: list[str] = []      # 队列：'ok' | '429:<seconds>' | '500' | 'reset' | 'hang'
+        self.plan: list[str] = []      # 'ok' | '429[:seconds]' | '500' | 'truncated' | 'hang'
         self.calls: list[float] = []   # 目标 Run 每次请求到达的 monotonic 时刻
         self.background_calls: list[float] = []  # 非目标调用（记忆提炼等后台维护）
         self.background_markers: list[str] = []  # 每次后台调用命中的当前 marker（便于隔离并发）
@@ -159,7 +151,6 @@ class FaultProbe:
         @self.app.post("/v1/chat/completions")
         async def completions(request: Request) -> Response:  # noqa: ANN202
             body = await request.json()
-            self.auth_headers.append(request.headers.get("authorization", ""))
             off_target = self.marker and self.marker not in json.dumps(body, ensure_ascii=False)
             if _is_consolidation(body) or off_target:
                 self.background_calls.append(time.monotonic())
@@ -168,16 +159,18 @@ class FaultProbe:
                     self.marker if self.marker and self.marker in encoded else ""
                 )
                 return Response(content=_OK_BODY, media_type="application/json")
+            self.auth_headers.append(request.headers.get("authorization", ""))
             self.calls.append(time.monotonic())
             step = self.plan.pop(0) if self.plan else "ok"
-            if step == "reset":
-                raise ConnectionResetError("probe: injected connection reset")
+            if step == "truncated":
+                return _truncated_response()
             if step.startswith("429"):
-                seconds = step.split(":", 1)[1]
+                seconds = step.partition(":")[2]
                 return Response(
                     content='{"error":{"message":"rate limited","type":"rate_limit_error"}}',
                     status_code=429,
-                    headers={"Retry-After": seconds, "Content-Type": "application/json"},
+                    headers={"Retry-After": seconds} if seconds else None,
+                    media_type="application/json",
                 )
             if step == "500":
                 return Response(
@@ -374,15 +367,15 @@ def test_e09_rate_limit_retry_after_header_is_honoured(
     assert rows[0]["retry_reason"] == "RATE_LIMITED", rows[0]
 
 
-def test_e09_unavailable_backs_off_exponentially(
+def test_e09_rate_limit_without_header_backs_off_exponentially(
     live_stack: LiveStack, fault_probe: FaultProbe
 ) -> None:
-    """5xx：指数退避重试（base * 2**attempt），且不越界为 jitter 之类未实现行为。"""
+    """429 无 Retry-After 响应头时按指数退避重试。"""
     _point_model_at_probe(live_stack, fault_probe)
     # 4 次重试：退避 0.1/0.2/0.4/0.8s。只看前两段会被每次调用的分配/网络固定开销淹没
     # （CI 实测 0.196s vs 0.255s），用尾段（0.4/0.8）判定增长才稳定。
     _set_policy(live_stack, max_model_retries=4, deadline_ms=120_000)
-    fault_probe.plan = ["500"] * 4 + ["ok"]
+    fault_probe.plan = ["429"] * 4 + ["ok"]
     fault_probe.calls.clear()
 
     events = _run(live_stack, fault_probe)
@@ -398,19 +391,37 @@ def test_e09_unavailable_backs_off_exponentially(
 
     rows = _audit_rows(live_stack, run_id)
     assert [row["status"] for row in rows] == ["RETRY"] * 4 + ["OK"], rows
-    assert {row["retry_reason"] for row in rows[:4]} == {"UNAVAILABLE"}, rows
+    assert {row["retry_reason"] for row in rows[:4]} == {"RATE_LIMITED"}, rows
 
 
-def test_e09_connection_reset_is_retried(live_stack: LiveStack, fault_probe: FaultProbe) -> None:
-    """连接重置（transport error）归 `ModelUnavailableError` ⇒ 同样重试。"""
+@pytest.mark.parametrize("fault", ["500", "truncated"])
+def test_e09_unknown_outcome_preserves_reservation_and_never_retries(
+    live_stack: LiveStack, fault_probe: FaultProbe, fault: str
+) -> None:
+    """供方可能已经处理了请求，不能因为仍有重试预算就重发。"""
     _point_model_at_probe(live_stack, fault_probe)
     _set_policy(live_stack, max_model_retries=3, deadline_ms=120_000)
-    fault_probe.plan = ["reset", "ok"]
+    fault_probe.plan = [fault, "ok"]
     fault_probe.calls.clear()
 
     events = _run(live_stack, fault_probe)
-    assert events[-1]["type"] == "run.completed", events[-1]
-    assert len(fault_probe.calls) == 2, fault_probe.calls
+    run_id = str(events[0]["run_id"])
+    assert events[-1]["type"] == "run.failed", events[-1]
+    assert events[-1]["data"]["error_code"] == "MODEL_CALL_OUTCOME_UNKNOWN", events[-1]
+    assert len(fault_probe.calls) == 1, fault_probe.calls
+    assert fault_probe.plan == ["ok"]
+    run = _run_row(live_stack, run_id)
+    assert (run["status"], run["error_code"]) == ("FAILED", "MODEL_CALL_OUTCOME_UNKNOWN")
+    rows = _audit_rows(live_stack, run_id)
+    assert [(r["attempt"], r["status"], r["retry_reason"]) for r in rows] == [
+        (0, "ERROR", "UNAVAILABLE"),
+    ], rows
+    evidence = _select(
+        "SELECT state, settled_at FROM runtime.model_call_evidence "
+        "WHERE tenant_id = :t AND owner_type = 'RUN' AND owner_id = :r",
+        {"t": live_stack.tenant_id, "r": uuid.UUID(run_id)},
+    )
+    assert evidence == [("UNKNOWN", None)]
 
 
 def test_e09_deadline_exhausted_fails_without_retrying(
@@ -501,27 +512,34 @@ def test_e09_cancel_stops_retries_immediately(live_stack: LiveStack, fault_probe
     assert len(fault_probe.calls) == calls_at_cancel, "取消后重试未立即停止"
 
 
+@pytest.mark.parametrize("final_step", ["ok", "500"])
 def test_e09_audit_rows_carry_attempts_and_no_secret_plaintext(
-    live_stack: LiveStack, fault_probe: FaultProbe
+    live_stack: LiveStack, fault_probe: FaultProbe, final_step: str
 ) -> None:
     """审计逐 attempt 一行且**不含密钥明文**（该表无 payload 列，api_key 只进 Authorization 头）。"""
     _point_model_at_probe(live_stack, fault_probe)
     _set_policy(live_stack, max_model_retries=3, deadline_ms=120_000)
-    fault_probe.plan = ["429:1", "500", "ok"]
+    fault_probe.plan = ["429:1", "429", final_step]
     fault_probe.calls.clear()
+    fault_probe.auth_headers.clear()
 
     events = _run(live_stack, fault_probe)
+    success = final_step == "ok"
+    assert events[-1]["type"] == ("run.completed" if success else "run.failed"), events[-1]
+    assert len(fault_probe.calls) == 3
     run_id = str(events[0]["run_id"])
     rows = _audit_rows(live_stack, run_id)
     # 生产 writer（`AuditedModelProvider._invoke`）的 attempt 计数器**从 0 起算**
     assert [row["attempt"] for row in rows] == [0, 1, 2], rows
-    assert [row["status"] for row in rows] == ["RETRY", "RETRY", "OK"], rows
-    assert rows[0]["retry_reason"] == "RATE_LIMITED" and rows[1]["retry_reason"] == "UNAVAILABLE", rows
+    assert [row["status"] for row in rows] == ["RETRY", "RETRY", "OK" if success else "ERROR"], rows
+    assert [row["retry_reason"] for row in rows] == [
+        "RATE_LIMITED", "RATE_LIMITED", None if success else "UNAVAILABLE",
+    ], rows
     serialized = str(rows)
     assert MODEL_API_KEY not in serialized, "审计行不得出现密钥明文"
     assert "api_key" not in serialized
     # 探针侧确实收到了带 Bearer 的调用（证明密钥只走请求头，不进审计）
-    assert any(MODEL_API_KEY in header for header in fault_probe.auth_headers), fault_probe.auth_headers[:2]
+    assert fault_probe.auth_headers.count(f"Bearer {MODEL_API_KEY}") == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -533,6 +551,19 @@ def _probe_completion(probe: FaultProbe, messages: list[dict[str, Any]]) -> http
     """直接向真实故障探针发一次 chat/completions（与 Runtime 的调用同形）。"""
     with httpx.Client(timeout=10) as client:
         return client.post(f"{probe.base_url}/v1/chat/completions", json={"messages": messages})
+
+
+def test_e09_probe_truncates_body_after_success_headers(fault_probe: FaultProbe) -> None:
+    fault_probe.marker = f"probe-{uuid.uuid4().hex[:10]}"
+    fault_probe.plan = ["truncated"]
+    with httpx.stream(
+        "POST", f"{fault_probe.base_url}/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": fault_probe.marker}]},
+    ) as response:
+        assert response.status_code == 200
+        with pytest.raises(httpx.RemoteProtocolError):
+            response.read()
+    assert fault_probe.plan == []
 
 
 def test_e09_probe_classifies_consolidation_call_as_background(fault_probe: FaultProbe) -> None:

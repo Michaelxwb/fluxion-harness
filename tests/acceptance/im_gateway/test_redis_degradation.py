@@ -15,12 +15,14 @@ import asyncio
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import httpx
 import pytest
 from muad_common import SharedSettings
+from muad_contracts.im import INBOUND_GROUP, inbound_stream_key_for_shard, route_key, shard_for
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -31,6 +33,8 @@ from tests.acceptance.im_gateway.environment import (
     GatewayStack,
     ServiceProcess,
     free_port,
+    latest_run_id,
+    wait_for_new_run_terminal,
 )
 from tests.e2e.seed_im_gateway import TENANT
 from tests.e2e.wecom_probe_app import frame_text
@@ -49,16 +53,37 @@ async def _scalar(statement: str, params: dict[str, object]) -> object:
         await engine.dispose()
 
 
-async def _wait_for(predicate) -> None:  # type: ignore[no-untyped-def]
+async def _wait_for(predicate: Callable[[], Awaitable[bool]]) -> None:
     deadline = time.monotonic() + WAIT_TIMEOUT_SEC
     while time.monotonic() < deadline:
-        result = predicate()
-        if asyncio.iscoroutine(result):
-            result = await result
-        if result:
+        if await predicate():
             return
         await asyncio.sleep(0.3)
     raise AssertionError("条件未在超时内满足")
+
+
+async def _assert_one_acked_run(
+    stack: GatewayStack, previous_run_id: str | None, marker: str
+) -> None:
+    # Run 刚入库时事件可能还在消费组待确认列表中。此时关停会让同分片下一条消息等接管。
+    await wait_for_new_run_terminal(previous_run_id=previous_run_id)
+    settings = SharedSettings()
+    route = route_key(
+        channel="WECOM", tenant_id=stack.tenant_id, bot_id=BOT_ID,
+        external_conversation_id=CHAT_ID, external_user_id=BOUND_EXTERNAL_USER_ID,
+    )
+    stream = inbound_stream_key_for_shard(shard_for(route, settings.inbound_stream_shards))
+    async with Redis.from_url(settings.require_redis_url()) as client:
+        async def acked() -> bool:
+            pending = await client.xpending(stream, INBOUND_GROUP)
+            return pending["pending"] == 0
+
+        await _wait_for(acked)
+    runs = await _scalar(
+        "SELECT count(*) FROM runtime.run_record WHERE tenant_id = :t AND input_text = :text",
+        {"t": stack.tenant_id, "text": marker},
+    )
+    assert runs == 1, f"恢复后必须恰好创建一个 Run：runs={runs}"
 
 
 def _gateway_process(
@@ -178,6 +203,7 @@ async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable
     probe = gateway_stack.ws_probe
     assert probe is not None
     marker = f"e06-durable-{uuid.uuid4().hex[:8]}"
+    previous = await latest_run_id()
     await probe.push_message(  # type: ignore[attr-defined]
         bot_id=BOT_ID,
         message_id=marker,
@@ -198,14 +224,7 @@ async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable
     try:
         await _wait_for(lambda: _http_ready(restored.url))
 
-        async def _run_exists() -> bool:
-            runs = await _scalar(
-                "SELECT count(*) FROM runtime.run_record WHERE tenant_id = :t AND input_text = :text",
-                {"t": gateway_stack.tenant_id, "text": marker},
-            )
-            return int(runs or 0) == 1
-
-        await _wait_for(_run_exists)
+        await _assert_one_acked_run(gateway_stack, previous, marker)
     finally:
         restored.stop()
 
@@ -223,6 +242,7 @@ async def test_e06_dedupe_recovers_after_redis_available(
     try:
         await _wait_for(lambda: _http_ready(process.url))
         message_id = f"e06-dup-{uuid.uuid4().hex[:8]}"
+        previous = await latest_run_id()
         for _ in range(2):
             await probe.push_message(  # type: ignore[attr-defined]
                 bot_id=BOT_ID,
@@ -232,12 +252,6 @@ async def test_e06_dedupe_recovers_after_redis_available(
                 reply_id="req-e06-dup",
                 chat_id=CHAT_ID,
             )
-        await asyncio.sleep(3.0)
-        # 恢复后：同 message_id 只产生一个 Run（入口去重 + 下游幂等键兜底）
-        runs = await _scalar(
-            "SELECT count(*) FROM runtime.run_record WHERE tenant_id = :t AND input_text = :text",
-            {"t": gateway_stack.tenant_id, "text": "恢复后的去重"},
-        )
-        assert int(runs or 0) == 1, f"恢复后去重未生效：runs={runs}"
+        await _assert_one_acked_run(gateway_stack, previous, "恢复后的去重")
     finally:
         process.stop()

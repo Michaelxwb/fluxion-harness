@@ -17,7 +17,7 @@ from muad_agent_core.tools import (
     shell_outcome,
 )
 from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
-from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
+from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS, validate_platform_keys
 
 SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
 _CAPS = {"skill": ToolCapability.SKILL_EXECUTE, "workspace": ToolCapability.WORKSPACE,
@@ -58,12 +58,12 @@ def _schema(targets: Mapping[str, set[str]], multi_tool: bool) -> dict[str, obje
 
 
 def platform_keys(raw: object, *, skill: bool) -> tuple[str, ...]:
-    if (not isinstance(raw, list) or not skill and not raw
-            or any(not isinstance(k, str) or not k.strip() for k in raw)):
+    try:
+        return validate_platform_keys(raw, allow_empty=skill)
+    except ValueError as exc:
         if skill:
-            raise ToolError("SKILL_PLATFORMS_INVALID", "Invalid Skill platforms", retryable=False)
-        raise ToolError("COMMON_VALIDATION_ERROR", "platforms must be a non-empty list of keys")
-    return tuple(dict.fromkeys(k.strip() for k in raw))
+            raise ToolError("SKILL_PLATFORMS_INVALID", "Invalid Skill platforms", retryable=False) from exc
+        raise ToolError("COMMON_VALIDATION_ERROR", "platforms must be a non-empty list of keys") from exc
 
 
 def skill_platform_keys(frontmatter: Mapping[str, object]) -> tuple[str, ...]:

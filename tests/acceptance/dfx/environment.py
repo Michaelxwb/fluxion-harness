@@ -1,7 +1,7 @@
 """TASK-003（14-dfx-acceptance）可靠性验收基座：真实 PostgreSQL + Redis + Console/Worker 子进程。
 
 复用 08/09 既有验收栈原语——`tests/acceptance/task_schedule/environment.py` 的
-`ServiceProcess`（进程管理）/`free_port`/`require`/`run_db`/`run_async`/`build_skill_zip`
+`ServiceProcess`（进程管理）/`distinct_free_ports`/`require`/`run_db`/`run_async`/`build_skill_zip`
 与租户清理语句（`TASK_CLEANUP`/`CONTROL_CLEANUP`），**不另造第二套进程管理**；本模块只补
 DFX 自己的唯一租户、控制面种子与最小真实服务链（Console + Worker）。
 
@@ -48,7 +48,7 @@ from tests.acceptance.task_schedule.environment import (
     TASK_CLEANUP,
     ServiceProcess,
     build_skill_zip,
-    free_port,
+    distinct_free_ports,
     require,
     run_async,
     run_db,
@@ -202,16 +202,6 @@ def _service_env(base: dict[str, str], **overrides: str) -> dict[str, str]:
     env["DEFAULT_TENANT_ID"] = TENANT
     env["INTERNAL_SERVICE_TOKEN"] = INTERNAL_TOKEN
     return env
-
-
-def distinct_free_ports(count: int) -> list[int]:
-    """取 `count` 个互不相同的空闲端口：避免两个服务抢到同一个 ephemeral 端口。"""
-    ports: list[int] = []
-    while len(ports) < count:
-        port = free_port()
-        if port not in ports:
-            ports.append(port)
-    return ports
 
 
 def start_service(process: ServiceProcess, *, attempts: int = START_ATTEMPTS) -> ServiceProcess:
@@ -1063,7 +1053,6 @@ __all__ = [
     "count_task_events",
     "delivery_pair",
     "delivery_rewriter",
-    "distinct_free_ports",
     "instance_id",
     "list_task_types",
     "probe_deliveries",

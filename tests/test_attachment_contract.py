@@ -71,6 +71,7 @@ ATTACHMENT_REF_FIELDS = frozenset(
         "checksum",
         "source_channel",
         "artifact_id",
+        "version",  # 仅标识产物版本，取件仍需独立鉴权。
     }
 )
 #: **取件凭据**：拿到就能取走字节的东西。附件引用在类型上不得持有其中任何一个。
@@ -203,6 +204,7 @@ async def test_s07_fake_adapter_carries_attachments_without_credentials() -> Non
         filename="截图.png",
         checksum="sha256:" + "a" * 64,
         source_channel="WECOM",
+        version=2,
     )
     await adapter.push(
         ChannelEnvelope(
@@ -227,6 +229,7 @@ async def test_s07_fake_adapter_carries_attachments_without_credentials() -> Non
     assert carried.size == 2048
     assert carried.filename == "截图.png"
     assert carried.source_channel == "WECOM"
+    assert carried.version == 2
     assert set(carried.model_dump()) & CREDENTIAL_FIELDS == set()
 
 

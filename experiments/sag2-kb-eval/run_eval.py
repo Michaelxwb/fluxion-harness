@@ -50,7 +50,10 @@ class ConstantScorer:
 
     async def score(self, query, candidates, evidence, *, context=None):
         del query, evidence, context
-        scored = [{**candidate, "jev_score": 1.0, "jev_model": "offline-constant"} for candidate in candidates]
+        scored = [
+            {**candidate, "jev_score": 1.0, "jev_model": "offline-constant"}
+            for candidate in candidates
+        ]
         usage = {
             "requests": 1,
             "judgments": len(candidates),
@@ -127,7 +130,9 @@ async def evaluate_dataset(sag2, dataset: dict, mode: str, args, jev_client=None
     for phase in phases:
         docs = apply_phase(dataset["documents"], dataset.get("updates", []), phase)
         corpus = make_corpus(docs)
-        fingerprint = hashlib.sha256(json.dumps(corpus, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        fingerprint = hashlib.sha256(
+            json.dumps(corpus, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
         with tempfile.TemporaryDirectory(prefix="sag2-eval-") as tmp:
             index = sag2.CorpusIndex(
                 Path(tmp) / "index.sqlite",
@@ -139,7 +144,9 @@ async def evaluate_dataset(sag2, dataset: dict, mode: str, args, jev_client=None
                 rows = []
                 for question in dataset["questions"]:
                     started = time.perf_counter()
-                    candidates, internal_ms = await retrieve(sag2, index, question["query"], mode, args, jev_client)
+                    candidates, internal_ms = await retrieve(
+                        sag2, index, question["query"], mode, args, jev_client
+                    )
                     elapsed_ms = (time.perf_counter() - started) * 1000
                     ranked_docs = unique_documents(candidates)
                     doc_ids = [doc["source_id"] for doc in ranked_docs]
@@ -173,7 +180,10 @@ async def evaluate_dataset(sag2, dataset: dict, mode: str, args, jev_client=None
             if not items:
                 return {}
             keys = sorted({key for row in items for key in row["metrics"]})
-            result = {"n": len(items), "mean_ms": round(sum(row["elapsed_ms"] for row in items) / len(items), 2)}
+            result = {
+                "n": len(items),
+                "mean_ms": round(sum(row["elapsed_ms"] for row in items) / len(items), 2),
+            }
             for key in keys:
                 values = [row["metrics"][key] for row in items if key in row["metrics"]]
                 result[key] = round(sum(values) / len(values), 4)
@@ -304,7 +314,9 @@ async def main_async(args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--modes", nargs="+", choices=["bm25", "expansion", "sag2"], default=["bm25", "expansion"])
+    parser.add_argument(
+        "--modes", nargs="+", choices=["bm25", "expansion", "sag2"], default=["bm25", "expansion"]
+    )
     parser.add_argument("--datasets", nargs="+", default=["platform_docs", "customer_kb"])
     parser.add_argument("--sag2-scripts", default=os.getenv("SAG2_SCRIPTS", str(DEFAULT_SAG2_SCRIPTS)))
     parser.add_argument("--candidate-k", type=int, default=100)

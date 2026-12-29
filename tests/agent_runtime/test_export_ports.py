@@ -28,6 +28,7 @@ class _FakeWriter:
             media_type=str(kwargs["media_type"]),
             metadata_json={"filename": kwargs["filename"], "source": source},
             checksum="sha256:" + "a" * 64,
+            version=2,
             size=len(data),
         )
 
@@ -53,6 +54,7 @@ async def test_artifact_write_port_maps_writer_result() -> None:
     assert record.ref.media_type == "application/zip"
     assert record.ref.filename == "run.zip"
     assert record.ref.size == 7
+    assert record.ref.version == 2
     assert record.metadata["source"] == "execution-export"
     assert writer.saved[0]["data"] == b"payload"
 
@@ -65,6 +67,7 @@ async def test_artifact_write_port_finds_artifact() -> None:
         media_type="application/zip",
         metadata_json={"filename": "run.zip", "source": "execution-export"},
         checksum="sha256:" + "a" * 64,
+        version=3,
         size=6800,
     )
     port = RuntimeArtifactWritePort(writer)  # type: ignore[arg-type]
@@ -75,6 +78,7 @@ async def test_artifact_write_port_finds_artifact() -> None:
 
     assert record is not None
     assert record.ref.artifact_id == str(uuid.UUID(int=1))
+    assert record.ref.version == 3
     assert record.ref.filename == "run.zip"
     assert record.metadata["source"] == "execution-export"
 

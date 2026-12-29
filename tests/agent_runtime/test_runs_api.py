@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_agent_core.adjudication.settings import AdjudicationSettings
 from muad_agent_runtime.application.channel_conversations import ConversationScope
+from muad_agent_runtime.application.executor import ExecutorRequest
 from muad_agent_runtime.application.run_service import RunService, snapshot_policy
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
@@ -50,7 +51,7 @@ from muad_contracts.webchat import (
 from sqlalchemy import event, select
 
 from agent_runtime import test_capacity_webchat_upload_runtime_api as uploads
-from agent_runtime.conftest import FakeResolveClient, TenantContext, parse_sse
+from agent_runtime.conftest import FakeExecutor, FakeResolveClient, TenantContext, parse_sse
 from agent_runtime.http_server import serve_bound
 from tests.internal_service import service_headers
 from tests.stop_command import stop_command, stop_request
@@ -288,6 +289,21 @@ async def test_create_run_streams_events_and_persists_records(
         assert conversation is not None
         assert conversation.last_seq == len(rows)
         assert conversation.last_run_id == run_id
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_fake_executor_rechecks_timeout_before_emitting_a_delta(
+    resolved: ResolveDefinitionResponse, caplog: pytest.LogCaptureFixture, persistent: bool,
+) -> None:
+    probe = AsyncMock(side_effect=[TimeoutError(), TimeoutError() if persistent else True])
+    request = ExecutorRequest(
+        agent=resolved.agent, model=resolved.model, input_text="hello", is_cancel_requested=probe,
+    )
+    stream = FakeExecutor(request).run()
+    with pytest.raises(TimeoutError if persistent else StopAsyncIteration):
+        await anext(stream)
+    assert probe.await_count == 2
+    assert "fake_executor_cancel_probe_timeout" in caplog.text
 
 
 async def test_minimal_admission_skips_sse_and_preserves_execution_and_replay(
