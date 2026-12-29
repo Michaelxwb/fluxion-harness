@@ -1,6 +1,6 @@
 # Fluxion 用量分析前端设计
 
-> 版本 v0.1 · 待评审\
+> 版本 v0.2 · 已归档\
 > 需求基线为 [PRD v0.6](fluxion-usage-analytics.prd.md)，接口和统计口径见[后端设计](fluxion-usage-analytics.backend.design.md)。
 
 ## 1. 入口与页面
