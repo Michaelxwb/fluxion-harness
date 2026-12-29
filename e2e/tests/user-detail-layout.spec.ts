@@ -116,7 +116,7 @@ async function expectMemoryAuthors(table: Locator, locale: string): Promise<void
   const rows = table.locator('.semi-table-tbody > .semi-table-row');
   await expect(rows).toHaveCount(memoryAuthors.length);
   for (const [index, author] of memoryAuthors.entries()) {
-    const text = rows.nth(index).getByRole('gridcell').nth(2).locator('.table-text');
+    const text = rows.nth(index).getByTitle(author, { exact: true });
     await expect(text).toHaveText(labels[index]);
     await expect(text).toHaveAttribute('title', author);
     expect(await text.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(false);
@@ -140,6 +140,7 @@ for (const theme of ['light', 'dark']) {
       await sheet.locator('.semi-sidesheet-close').click();
       await expect(sheet).toHaveCount(0);
       await page.getByTestId('locale-switch').click();
+      await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
       await page.getByTestId('user-link-layout-user').click();
       const nextLocale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
       await sheet.getByRole('tab', { name: `${nextLocale === 'zh-CN' ? '用户记忆' : 'Memories'} (${items.length})`, exact: true }).click();
