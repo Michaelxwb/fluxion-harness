@@ -155,11 +155,11 @@ async def test_list_projects_only_summaries_on_a_tied_page(async_tool_database: 
             .where(TaskExecution.tenant_id == tenant)
             .values(create_time=parent.create_time)
         )
-    # 以相同时间、排序和偏移量的原表查询为准，不为并列行补一个新的 ID 排序。
+    # 原表与页内窄投影都按时间和唯一编号倒序。
     ordered = (
         select(TaskExecution)
         .where(TaskExecution.tenant_id == tenant, TaskExecution.is_deleted.is_(False))
-        .order_by(TaskExecution.create_time.desc())
+        .order_by(TaskExecution.create_time.desc(), TaskExecution.id.desc())
         .limit(1)
     )
     async with factory() as session, factory() as reference:

@@ -1181,7 +1181,7 @@ async def test_create_conversation_replays_by_idempotency_key(
     replay = await client.post("/v1/conversations", json=body, headers=keyed)
     assert first.status_code == 200, first.text
     assert replay.status_code == 200, replay.text
-    assert first.json()["data"]["conversation_id"] == replay.json()["data"]["conversation_id"]
+    assert first.json()["data"] == replay.json()["data"]
 
     mismatch = await client.post(
         "/v1/conversations",
@@ -1270,7 +1270,7 @@ async def test_create_conversation_two_misses(
     if case == "mismatch":
         assert late.json()["code"] == "IDEMPOTENCY_MISMATCH"
     winner = replay.json()["data"]["conversation_id"]
-    assert all(r.json()["data"]["conversation_id"] == winner for r in (first, late) if r.is_success)
+    assert all(r.json()["data"] == replay.json()["data"] for r in (first, late) if r.is_success)
     await _check_creation(tenant, uuid.UUID(winner))
 
 
@@ -1334,8 +1334,41 @@ async def test_conversation_commit_reply_lost(
     await _check_creation(tenant, created[0])
 
 
+async def test_creation_replay_preserves_receipt_after_another_window_used_conversation(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    headers = {**_headers(tenant), "Idempotency-Key": str(uuid.uuid4())}
+    body = _webchat_creation(tenant, ENTRY_ID)
+    first = await client.post("/v1/conversations", headers=headers, json=body)
+    assert first.status_code == 200
+    receipt = first.json()["data"]
+    assert receipt["title"] is None and receipt["create_time"] == receipt["update_time"]
+    winner = uuid.UUID(receipt["conversation_id"])
+    current_run = uuid.uuid4()
+    async with get_session_factory()() as db, db.begin():
+        await db.execute(sa.update(Conversation).where(
+            Conversation.tenant_id == tenant.tenant_id, Conversation.id == winner,
+        ).values(
+            title="另一窗口的问题", last_seq=12, last_run_id=current_run, status="ARCHIVED",
+            update_time=Conversation.create_time + timedelta(minutes=1),
+        ))
+
+    replay = await client.post("/v1/conversations", headers=headers, json=body)
+    assert replay.status_code == 200
+    assert replay.json()["data"] == receipt
+    async with get_session_factory()() as db:
+        row = await db.scalar(select(Conversation).where(
+            Conversation.tenant_id == tenant.tenant_id, Conversation.id == winner,
+        ))
+        assert row is not None
+        assert (row.title, row.status) == ("另一窗口的问题", "ARCHIVED")
+        assert (row.last_seq, row.last_run_id) == (12, current_run)
+        assert row.update_time == row.create_time + timedelta(minutes=1)
+    await _check_creation(tenant, winner)
+
+
 @pytest.mark.parametrize("field", [
-    "agent_id", "user_id", "external_thread_id", "channel_account_id", "actor_user_id",
+    "agent_id", "user_id", "external_thread_id", "channel_account_id", "actor_user_id", "is_deleted",
 ])
 async def test_conversation_replay_rechecks_linked_row(
     client: AsyncClient, tenant: TenantContext, field: str,
@@ -1344,7 +1377,7 @@ async def test_conversation_replay_rechecks_linked_row(
     body = _webchat_creation(tenant, ENTRY_ID)
     first = await client.post("/v1/conversations", headers=headers, json=body)
     winner = uuid.UUID(first.json()["data"]["conversation_id"])
-    value = "other" if field == "external_thread_id" else uuid.uuid4()
+    value = {"external_thread_id": "other", "is_deleted": True}.get(field, uuid.uuid4())
     async with get_session_factory()() as db:
         model = RunSubmission if field == "actor_user_id" else Conversation
         identity = RunSubmission.conversation_id if field == "actor_user_id" else Conversation.id

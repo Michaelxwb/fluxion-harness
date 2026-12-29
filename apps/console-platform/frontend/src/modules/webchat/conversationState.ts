@@ -681,14 +681,15 @@ function refresh(
   return startIndexRequest(runtime, core.entryId, core.generation, undefined, options);
 }
 
-/** 选择新作用域：generation 递增、上一视图信号中止、选择事实立即落地（加载态另行标记）。 */
+/** 从创建回执补读同一会话时保留视图信号，避免中止索引刷新期间已开始的上传或发送。 */
 function beginSelectionScope(
   runtime: ConversationRuntime,
   conversationId: string | null,
   loading: boolean
 ): number {
-  const generation = beginScopeChange(runtime);
   const { core } = runtime;
+  const sameCreatedView = core.created !== null && core.conversationId === conversationId;
+  const generation = sameCreatedView ? core.generation : beginScopeChange(runtime);
   core.conversationId = conversationId;
   core.conversation = null;
   core.created = null;

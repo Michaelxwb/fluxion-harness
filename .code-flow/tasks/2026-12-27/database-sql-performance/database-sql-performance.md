@@ -5,7 +5,7 @@
 
 [PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～020 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。[018 Worker](database-sql-performance.018-worker.md) 672 条全部核账，固定放行 B 两序都慢，保留风险。[019 合版判定](database-sql-performance.019-combined.md) 已复算 114 对新样本与 54 对历史同版，15 项防退未过，停止放量。[020 回退](database-sql-performance.020-rollback.md) 七阶段核验通过。功能见证另记于 [场景清单](database-sql-performance.scenarios.md)。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～021 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。[018 Worker](database-sql-performance.018-worker.md) 672 条全部核账，固定放行 B 两序都慢，保留风险。[019 合版判定](database-sql-performance.019-combined.md) 已复算 114 对新样本与 54 对历史同版，15 项防退未过，停止放量。[020 回退](database-sql-performance.020-rollback.md) 七阶段核验通过。[021 返修复验](database-sql-performance.scenarios.md#task-021-返修复验)已核对管理端并列分页和 WebChat 跨窗口建会话重试。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -20,12 +20,14 @@
 | 后台候选 | US-01、US-02 · FEAT-05 · API-05 · I5 | 013～016 各依赖 004，逐项保留或撤回 | RISK-02、03 · TC-08、TC-10 | 仅自动化与实测 |
 | 发布核验 | US-04 · FEAT-06 · API-06 · I6 | 017 依赖 004，单独决定是否纳入 | RISK-02、03 · TC-09、TC-10 | 仅纳入时 S-06、E-04 |
 | 合版 | NFR-01～04 · I1～I6 · 设计 §4 | 018 调度回归、019 性能对照使用同一组合，020 核回退与交接 | RISK-01～03 · TC-01～TC-10 | 13 项必验，另 2 项按 017 结论 |
+| 浏览器返修 | FEAT-02、04 · API-02、04 | 021 复验 020 暴露的两个反例 | RISK-03 · TC-02、TC-06 | B-02、E-05 |
 
 ### 实施与取舍
 
 - 先做 P0。任务依赖表示开始所需的结果，单项实验均从 004 的同一纯修复提交构建。共改 `task_service.py` 的 008、012 及共用测试文件的任务在独立工作区验证或错开编辑。同一环境的采集窗口互斥。018 与 019 开始前共同锁定合版代码、镜像和依赖清单。011 另做与 010 的增量对照。
 - 每项先在原入口补能识别错误实现的回归，复用原谓词、投影和事务。每个函数单一职责且不超过 50 行，类型明确，异常显式处理。请求值绑定，存在性和关联按原租户范围判断，保留授权、空值、精确总数、顺序、错误、时钟与清理。禁止逐行网络请求、硬编码凭据、跨服务查库及新兼容路径。
-- 仅 001、002 修复写入竞争。其余生产变更限定在设计指定的读取处。无迁移、回填、索引变更、双写、缓存、强制计划、排序键变更或全仓软删替换。保留历史消息原查询、Batch、清理和调度策略。排除 PRD §6 暂缓项，不缩减返回内容、并发或采样频率。
+- 001～020 中仅 001、002 修复写入竞争。其余生产变更限定在设计指定的读取处。无迁移、回填、索引变更、双写、缓存、强制计划、排序键变更或全仓软删替换。保留历史消息原查询、Batch、清理和调度策略。排除 PRD §6 暂缓项，不缩减返回内容、并发或采样频率。
+- 021 按浏览器失败样本单独修正 Worker 列表同刻次序、Runtime 创建回执和 WebChat 历史回读，保留前 20 项原始记录和合版结论。
 - 按 004 的基准逐项检查 PRD §2.3 必降与防退负载。单项通过小样本说明哪些语句改变及完整入口的变化。正式必降与防退均在合版逐项判定。多处共同承担的目标还要在组合入口达标。任一 P0 必降项缺证或未达标须定位、修正并复测，不能靠其他场景抵扣。011 的额外改动和 013～017 分别以真实频率、等价性、完整操作净收益决定。证据不足时保留原查询，记录已测范围、缺口和理由。未调查不能记作评估完成。
 - 本需求目录保留脱敏原始窗口、版本清单、复算方法、失败与取舍。各项可用 `database-sql-performance.NNN-*` 命名或在 Verification 引用已有证据。不得覆盖 E 版、保存业务正文、存储键、真实身份、令牌或带凭据的网络记录。
 
@@ -1334,3 +1336,75 @@ NFR-03、04 · 设计 §4.2。用最终组合在隔离栈按服务演练纯修�
 - 2026-12-28T19:55:57.655Z PASS commands=1/1 executed=1 deduped=0 elapsed=39240ms tests=059df540e7d3 head=3099e6d95d91 dirty=1
   - sql-020 PASS exit=0
 - task finish 通过 173 项声明测试。仅代表声明回归与本项演练完成。保留 018、019 性能阻断，未归档、未发布。
+
+## TASK-021: 修复 B-02 同时间跨页漏项和 E-05 原会话已有消息时的创建重试
+
+- **Status**: done
+- **Depends**: TASK-020
+- **Source**: database-sql-performance.backend.design.md#36-接口设计, database-sql-performance.backend.design.md#并发与一致性
+- **Scenarios**: B-02, E-05
+- **Spec-Refs**: persistence/harness-data#RULE-data-001, persistence/harness-data#RULE-001, api/harness-api#RULE-api-001, api/harness-api#RULE-api-002, im/harness-im#RULE-im-006, auth/harness-auth#RULE-auth-001, test/harness-test#RULE-test-001, test/harness-test#RULE-002, time/harness-time#RULE-time-001, im/harness-im#RULE-006, snapshot/harness-snapshot#RULE-snapshot-001, snapshot/harness-snapshot#RULE-010, worker/harness-worker#RULE-worker-001, worker/harness-worker#RULE-003, arch/harness-arch#RULE-001, arch/harness-arch#RULE-002, im/harness-im#RULE-im-005
+- **Paths**: apps/agent-worker/src/muad_agent_worker/application/task_service.py, apps/agent-runtime/src/muad_agent_runtime/application/dto.py, apps/agent-runtime/src/muad_agent_runtime/api/runs.py, apps/console-platform/frontend/src/modules/webchat/conversationState.ts, apps/console-platform/frontend/src/modules/webchat/components/ConversationSidebar.tsx, tests/agent_worker/test_admin_tasks.py, tests/agent_worker/test_async_task_center_read.py, tests/agent_runtime/test_runs_api.py, tests/frontend/test_capacity_webchat_history_sidebar.py, tests/frontend/test_capacity_webchat_conversation_state.py, .code-flow/tasks/2026-12-27/database-sql-performance/database-sql-performance.021-*
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "sql-021",
+    "argv": [
+      "uv", "run", "python", "scripts/run_required_pytest.py", "--forbid-skips", "--require-db", "--require-migrations", "--", "--tb=short", "-rs", "-m", "not capacity_load",
+      "tests/agent_worker/test_admin_tasks.py",
+      "tests/agent_worker/test_task_service.py",
+      "tests/agent_worker/test_async_task_center_read.py",
+      "tests/console_tasks/test_tasks_api.py",
+      "tests/agent_runtime/test_runs_api.py",
+      "tests/agent_runtime/test_run_idempotency.py",
+      "tests/agent_runtime/test_capacity_webchat_conversation_scope.py",
+      "tests/agent_runtime/test_msswweb_cross_entry_conversation.py",
+      "tests/gateway/test_runtime_client.py",
+      "tests/gateway/test_msswweb_surface.py",
+      "tests/frontend/test_capacity_webchat_conversation_state.py",
+      "tests/frontend/test_capacity_webchat_history_sidebar.py"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+2026-12-29 按用户要求修复合版验收的两个反例。FEAT-04 仅对同时间任务补唯一顺序，保留时间主序和精确计数。FEAT-02 复用原身份检查，创建重试返回初次回执，实时详情仍读取当前事实。保留 018、019 旧版结论和原始失败记录。
+
+### Checklist
+
+- [x] B-02 以原 40 条同刻样本和跨页回归核对每页顺序、总数和唯一成员，检查共享列表入口小样本。
+- [x] E-05 在另一窗口先发消息后用原键重试，验证原会话、回执与既有历史，覆盖归属及软删除。
+- [x] 记录两项复验结果和证据范围，核对两项复验所用隔离服务清理。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-29] created
+- [2026-12-29T00:19:29.130Z] started tests=c7e8896f7af3
+- [2026-12-29T00:32:39.932Z] reopen: 复核 E-05 发现同会话回读可能中止新请求，补索引失败和视图信号回归。
+
+### Verification
+
+- [原场景复验](database-sql-performance.scenarios.md#task-021-返修复验)使用独立 PostgreSQL、Redis、四个真实服务、生产前端构建与受控模型端。B-02 两轮各 60 个位置均为 60 项，40 条同刻任务完整。E-05 另一窗口先发言后甲用原键重放得到相同 201，自动读回原问答。连续丢弃空会话两次响应也仅建一项。隔离浏览器栈与采集实例已清理。
+- 同一会话补读保留当前视图信号。再次构建复验，索引延迟时输入的草稿保留，索引单次 500 时仍能看到两条原消息，侧栏手动重试仅重读一次索引。两个浏览器栈均已清理。
+- 共享列表 18 组共 1,152 次计量。SQL 次数和 Worker 响应字节无变化，15 组逻辑块不变，3 组各增 1～4 块。未重跑 018、019，保留合版暂停放量结论。
+- 2026-12-29T00:30:09.514Z PASS commands=1/1 executed=1 deduped=0 elapsed=46594ms tests=c7e8896f7af3 head=2750b533db57 dirty=1
+  - sql-021 PASS exit=0
+- 2026-12-29T00:36:35.328Z PASS commands=1/1 executed=1 deduped=0 elapsed=46997ms tests=c7e8896f7af3 head=2750b533db57 dirty=1
+  - sql-021 PASS exit=0
+- 最终前端构建与类型检查通过。重开后在独立数据库和缓存上执行 `task finish`，196 项通过，未跳过。两次验证均在提交前执行，声明测试命令未变。隔离服务已回收，dev 已连同 Connector 恢复，五个服务和前端健康检查均返回 200。

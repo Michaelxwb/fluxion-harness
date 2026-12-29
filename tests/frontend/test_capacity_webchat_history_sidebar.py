@@ -661,6 +661,51 @@ const obs = {};
   };
 }
 
+// 同键重试拿到的仍是初始回执，另一个窗口已经推进了会话。
+obs.replayed = {};
+for (const mode of ['listed', 'outsidePage', 'indexFailure']) {
+  const client = createWebchatClient();
+  const config = createClientConfigService({ client });
+  script = [{ status: 200, data: CONFIG_A }];
+  await config.load();
+  const state = createConversationState({ client, limits: config, maxScopedConversations: 4 });
+  script = [{ status: 200, data: conversationPage([], 1, 20, 0) }];
+  await state.open(ENTRY_A);
+  const start = requests.length;
+  const failures = [];
+  const bindings = createConversationSidebarBindings(state, error => failures.push(error));
+  const row = item(NEW_CONVERSATION, '另一窗口', ACTIVITY_NEW, { last_run_id: RUN_1 });
+  const indexReply = {
+    listed: { status: 200, data: conversationPage([row], 1, 20, 1) },
+    outsidePage: { status: 200, data: conversationPage([ITEM_1], 1, 1, 2) },
+    indexFailure: { status: 500, body: { code: 'INTERNAL_ERROR', msg: '索引读取失败' } }
+  };
+  let createdView;
+  const unsubscribe = state.subscribe(({ selection }) => {
+    if (selection.created && !createdView) createdView = state.viewSignal();
+  });
+  script = [
+    { status: 500, body: { code: 'INTERNAL_ERROR', msg: '请求未完成' } },
+    { status: 201, data: CREATED },
+    indexReply[mode],
+    { status: 200, data: detail(NEW_CONVERSATION, row.title, ENTRY_A) },
+    { status: 200, data: messagePage([message(1, 'USER', '你好'), message(3, 'ASSISTANT', '你好呀')], 1, 20, 2, 3) }
+  ];
+  bindings.onNew();
+  const failed = await waitUntil(() => state.snapshot().index.errorCode !== null);
+  bindings.onNew();
+  const settled = await waitUntil(() => state.snapshot().history.items.length === 2);
+  unsubscribe();
+  obs.replayed[mode] = {
+    failed, settled, failures: failures.length,
+    keptView: createdView === state.viewSignal() && !createdView.aborted,
+    indexFailed: state.snapshot().index.errorCode !== null,
+    sameKey: requests[start].idempotencyKey === requests[start + 1].idempotencyKey,
+    methods: requests.slice(start).map(r => r.method),
+    title: state.snapshot().selection.conversation?.title,
+    texts: state.snapshot().history.items.map(m => m.text)
+  };
+}
 console.log(JSON.stringify(obs));
 """
 
@@ -1277,6 +1322,16 @@ def test_b279_clicking_history_only_switches_the_view(sidebar_logic: dict[str, A
         {"name": "ConversationStateError", "code": "CONVERSATION_ENTRY_REQUIRED"},
     ], "控制器尚未绑定入口时的本地失败必须显式上报（不静默、不产生未处理拒绝）"
     assert observed["unbound"]["requests"] == 0, "本地失败不得发出任何请求"
+
+
+@pytest.mark.parametrize("mode", ["listed", "outsidePage", "indexFailure"])
+def test_replayed_creation_reads_history_from_another_window(sidebar_logic: dict[str, Any], mode: str) -> None:
+    assert sidebar_logic["replayed"][mode] == {
+        "failed": True, "settled": True, "failures": 0, "sameKey": True, "keptView": True,
+        "indexFailed": mode == "indexFailure",
+        "methods": ["POST", "POST", "GET", "GET", "GET"],
+        "title": "另一窗口", "texts": ["你好", "你好呀"],
+    }
 
 
 # --------------------------------------------------------------------------- 真实组件渲染

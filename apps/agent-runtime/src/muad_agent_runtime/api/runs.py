@@ -22,7 +22,7 @@ from muad_contracts.webchat import (
 from ..application.dto import (
     CancelActiveRequest,
     CreateConversationRequest,
-    conversation_view,
+    conversation_created_view,
     run_cancel_view,
     run_view,
 )
@@ -176,4 +176,4 @@ async def create_conversation(
         idempotency_key=idempotency_key,
         channel=payload.channel,
     )
-    return ok(request.app.state.message_catalog, conversation_view(conversation))
+    return ok(request.app.state.message_catalog, conversation_created_view(conversation))

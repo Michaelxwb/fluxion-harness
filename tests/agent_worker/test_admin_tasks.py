@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
@@ -72,6 +73,25 @@ async def test_b124_admin_list_and_cancel_contract(
 
     replay = await client.post(f"/internal/admin/tasks/{first.id}/cancel", headers=headers)
     assert replay.json()["data"]["status"] == "CANCELLED"
+
+
+async def test_tied_tasks_have_one_position_across_pages(client: AsyncClient, tenant: TenantContext) -> None:
+    """与 B-02 相同的 40 条同刻任务，按不同翻页方向核对完整编号和两个时间边界。"""
+    actor = uuid4()
+    at = datetime.now(UTC)
+    times = [at - timedelta(seconds=1), *([at] * 40), at + timedelta(seconds=1)]
+    tasks = [await persist_task(tenant, actor_user_id=actor, create_time=ts) for ts in times]
+    expected = [str(t.id) for t in sorted(tasks, key=lambda t: (t.create_time, t.id), reverse=True)]
+    for path in ("/internal/admin/tasks", "/internal/tasks"):
+        headers = _admin_headers(tenant.tenant_id)
+        if path == "/internal/tasks":
+            headers["X-Actor-User-Id"] = str(actor)
+        for page in (1, 2, 3, 4, 3, 2, 1):
+            response = await client.get(path, headers=headers, params={"page": page, "page_size": 15})
+            assert response.status_code == 200
+            data = response.json()["data"]
+            assert data["total"] == len(expected)
+            assert [item["task_id"] for item in data["items"]] == expected[(page - 1) * 15:page * 15]
 
 
 async def test_b124_admin_list_filters_by_task_id_keyword(

@@ -10,6 +10,7 @@ from muad_contracts.im import StopCommand
 from pydantic import BaseModel, ConfigDict
 
 from ..infrastructure.models.runtime import Conversation, RunRecord, RuntimeSnapshot
+from .channel_conversations import CONVERSATION_ACTIVE
 from .execution_status import project_execution_status
 
 
@@ -53,7 +54,9 @@ def _isoformat(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-def conversation_view(conversation: Conversation) -> dict[str, Any]:
+def conversation_created_view(conversation: Conversation) -> dict[str, Any]:
+    """只投影创建时的事实。同键重放时会话可能已有消息，初始两个时间均来自插入事务的 now()。"""
+    created_at = _isoformat(conversation.create_time)
     return {
         "conversation_id": str(conversation.id),
         "agent_id": str(conversation.agent_id),
@@ -64,12 +67,12 @@ def conversation_view(conversation: Conversation) -> dict[str, Any]:
             if conversation.channel_account_id is not None
             else None
         ),
-        "title": conversation.title,
-        "status": conversation.status,
-        "last_seq": conversation.last_seq,
-        "last_run_id": str(conversation.last_run_id) if conversation.last_run_id else None,
-        "create_time": _isoformat(conversation.create_time),
-        "update_time": _isoformat(conversation.update_time),
+        "title": None,
+        "status": CONVERSATION_ACTIVE,
+        "last_seq": 0,
+        "last_run_id": None,
+        "create_time": created_at,
+        "update_time": created_at,
     }
 
 

@@ -78,9 +78,10 @@ _LIST_SKILL = func.jsonb_build_object("name", _FIRST_SKILL["name"], "key", _FIRS
 
 
 def _task_page() -> sa.Select[tuple[TaskExecution]]:
+    # 内层决定页成员，外层决定展示顺序。同一时刻创建的任务在两层都用唯一 ID 定序。
     page = (
         select(*_LIST_COLUMNS, TaskExecution.execution_snapshot_json)
-        .order_by(TaskExecution.create_time.desc())
+        .order_by(TaskExecution.create_time.desc(), TaskExecution.id.desc())
         .limit(sa.bindparam("page_size", type_=sa.Integer))
         .offset(sa.bindparam("page_offset", type_=sa.Integer))
         .subquery("task_page")
@@ -91,7 +92,7 @@ def _task_page() -> sa.Select[tuple[TaskExecution]]:
         select(task)
         .options(load_only(*columns, raiseload=True), with_expression(task.list_skill, _LIST_SKILL))
         .execution_options(populate_existing=True)
-        .order_by(task.create_time.desc())
+        .order_by(task.create_time.desc(), task.id.desc())
     )
 
 
