@@ -70,7 +70,7 @@ Runtime 负责容量、提交、恢复及发布核验，Worker 负责提交与�
 
 ### 2.4 范围与边界
 
-- 以 WebChat 为本地人工主验。Gateway `main.py:mount_webchat_surfaces` 与任务路由装配为 WebChat 和 MSSWWEB 复用聊天和任务处理，通道、入口解析和认证独立，通知中心仅挂 WebChat。维持[外部 BFF 契约](../../../../docs/operations/bff-agent-integration.md)，含请求头、消息身份、流事件、错误、任务与下载。外部 IM 签发、平台认证与真实客户端交付不列入本地通过条件，仓内契约测试只验证服务端约定。
+- 以 WebChat 为本地人工主验。Gateway `main.py:mount_webchat_surfaces` 与任务路由装配为 WebChat 和 MSSWWEB 复用聊天和任务处理，通道、入口解析和认证独立，通知中心仅挂 WebChat。维持[外部 BFF 契约](../../../../../docs/operations/bff-agent-integration.md)，含请求头、消息身份、流事件、错误、任务与下载。外部 IM 签发、平台认证与真实客户端交付不列入本地通过条件，仓内契约测试只验证服务端约定。
 - 沿用 [AgentLoop](../../2026-12-26/agent-loop-performance/agent-loop-performance.md) 和 [全仓精简](../../2026-12-26/codebase-simplification/codebase-simplification.md) 的 Worker 状态统计、批插、锁序、水位、回传、终态投递、附件、任务中心授权、进度批查、Bot 快照和流清理。仅回归受影响入口。无新业务工具、Prompt、交互或 Worker 人工问答。
 - 无表结构、索引、配置、依赖、缓存、双写、兼容层、定时任务回填和全仓软删替换。不调整调度策略、租约、清理、时间线权限或导出粒度。仅 API-04 为同刻任务补充次序。Batch 扇入仅缩列仍为 47 块，保留现状。
 - WebChat 历史消息整行物化在隔离库一万条、每条 1 KiB 正文时新增临时读写各 1,399 块。保持原查询。审计同样排除已复现临时文件放大的方案。

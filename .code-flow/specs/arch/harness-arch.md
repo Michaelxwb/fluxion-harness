@@ -1,7 +1,7 @@
 ---
 {
   "description": "部署单元、边界与容量",
-  "next_rule": 16
+  "next_rule": 17
 }
 ---
 
@@ -41,6 +41,8 @@
 
 - [RULE-015] 本地长执行 Sync Skill 的持久等待必须复用既有 PG 唯一权威与可恢复等待协议：在 `ToolOperation` 使用显式物理 owner/epoch/lease/result 事实列与唯一调用约束（不得把所有权隐藏在 JSON 或复用 task 身份），启动/提交结果按 owner/epoch/lease fencing 与 Run 状态 CAS 校验，Pod 崩溃由 PG 时钟过期扫描判定未知/恢复，结果按同一 `tool_call_id` 的 canonical 工具完成事实重建为 TOOL 结果而非注入 USER 外部消息；短执行 Sync Skill 保持 inline 快路径，不新增等待/DB 写入。
 
+- [RULE-016] 容量对照的部署目标由选定的资源 profile 声明。Console 按该目标固定副本，禁止自动伸缩。施压前后均须核对渲染配置与集群中的工作负载、副本、进程和执行槽，采样期间发生漂移或覆盖不完整时不得判定达标。
+
 ## Conventions
 - **限流与失败收尾**（RULE-004、RULE-005）
   - ✅ 可安全重试的短时限流在剩余预算内沿用原调用身份；仅因出站窗口限流结束时，保留已有正文并补充提示。普通不可重试的工具失败仍可交给 Agent 选择其他安全路径。
@@ -51,7 +53,9 @@
   - ✅ 组装不下的工具结果先替换为占位（工具名 + 关键参数 + 原字节数 + 续读方式），组的 `tool_calls` 与 `tool_call_id` 配对保持不变；真正丢弃的组在省略标记里列明工具与字节数。
   - ❌ 直接整组删除、省略标记只写“省略 N 条”；或替换正文时丢掉配对字段，让请求序列出现孤儿 TOOL 消息。
 
-- **容量压测的副本基线由 profile 声明**：Console 的单副本基线由目标 profile 声明；Gateway/Connector 的副本按目标 profile 的 `max_replica_counts`/`process_counts` 核算；Runtime/Worker 仍可横向扩展。✅ 每轮压测前执行 `check_agent_capacity_deployment.py --live-namespace`，核对期望/实际/就绪副本与 HPA，缩容结束再施压；❌ 清单写 1 却沿用多副本，或把非目标拓扑的完成率当目标容量。
+- **容量压测的副本基线由 profile 声明**（RULE-016）。Console 按目标 profile 固定副本数。Gateway/Connector 的副本和进程按目标 profile 的 `max_replica_counts` 和 `process_counts` 核算。Runtime/Worker 仍可横向扩展。
+  - ✅ 每轮施压前后用 `check_agent_capacity_deployment.py --live-namespace` 核对期望、实际及就绪副本和 HPA，并确认采样覆盖全部进程和执行槽。
+  - ❌ 沿用其他 profile 的 Console 副本数，或在采样期间发生部署漂移后仍判定达标。
   - **单 Pod 出站并发同样按目标并发定容**：Gateway 的 `EGRESS_HTTP_MAX_CONNECTIONS × max_replicas` ≥ `workload.users × active_runs_per_user`——每个用户建会话/提交消息各占一条 Gateway→Runtime 连接，池不够时请求排队到 `PoolTimeout`（实测池不足会批量 `PoolTimeout`）。发布预检机检 `outbound-concurrency`。
 - **受理阈值以 Console 设置为唯一来源，Runtime 只做单调投影**（2026-10-27）：`capacity` 分组在 Console 配置；`runtime.run_admission_policy` 是 Runtime 侧的 PG 阈值投影，按 `source_settings_revision` **单调 upsert**（只升不降），事务内按 USER→TENANT 顺序锁行计数，达到有效阈值即拒且不新增占位。配置快照在短事务外取；读到更低版本要退出事务后重取一次，仍低即显式失败——绝不按旧阈值放行、不回落 schema 默认值。降额只影响新受理，已有 Run 与计数行不动；新 Run 的初始排队态是 `WAITING_RUNTIME`（`application/run_admission.py`、`infrastructure/run_admission_store.py`；受理指标；材料由 Console `/internal/runtime/admission-materials` 提供）。✅ 同一 PG 行跨实例计数；❌ 每 Pod 本地缓存独立判定。
 
@@ -143,3 +147,5 @@
 - {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-016#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"8f369e8d5c83a5dedd2f2eaec4489175b154ba82c232a186f9b1b5a952619421","at":"2026-12-18T17:59:03.850Z"}
 
 - {"source":"2026-12-23/agent-run-effectiveness/agent-run-effectiveness.md#TASK-017#DELTA-001","op":"add","rule":"RULE-015","payload_sha256":"f61f1378f96e31ae05cd4953baa330984a14b752c7f2ef071eca2a5a6b261307","at":"2026-12-26T13:49:28.845Z"}
+
+- {"source":"2026-12-26/agent-loop-performance/agent-loop-performance.md#TASK-001#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"8e6f83a9655b0d25bc9911b8bd7c84ac7eb1b692e7c3692bbded1c36ebc88dda","at":"2026-12-29T02:03:16.944Z"}

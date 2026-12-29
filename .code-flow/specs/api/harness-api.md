@@ -9,7 +9,8 @@
 
 ## Rules
 
-- [RULE-api-002] 创建/上传类 POST（导入、可重试提交）支持 `Idempotency-Key` Header：DB 幂等表 partial unique `(tenant_id, idempotency_key, endpoint)` 记录首次提交；请求指纹 = 规范化 JSON（`sort_keys` + 紧凑分隔符）的 SHA256，**必须含 `endpoint` 与 `tenant_id` 两个判别键**，另含 actor/资源与关键参数（Runtime 另含 run_id/message_id）；同 key 同指纹重放首次持久化结果（SSE 按 submission 重放已落库事件、不重新执行），同 key 不同指纹返回 `IDEMPOTENCY_MISMATCH`；并发插入由 partial unique 兜底，落败者读取首次提交结果。真实并发控制是**先取 `pg_advisory_xact_lock`**（键由 `(tenant_id, idempotency_key, endpoint)` 派生）把同键请求串行化，partial unique 只作兜底（各服务的 `_lock_idempotency`）。console 侧 `agent_service`/`mcp_service`/`skill_service` 三处 `_fingerprint` 已收敛到同一口径：规范化 JSON 且含 `endpoint`/`tenant_id`/actor 与关键参数（合规参考 `channel_service.bind_fingerprint`、`auth_service.account_fingerprint`、`audit_export_service` 的指纹函数、`apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py`）。
+- [RULE-api-002] 创建/上传类 POST（导入、可重试提交）支持 `Idempotency-Key` Header。幂等表以 `(tenant_id, idempotency_key, endpoint)` 的部分唯一约束记录首次提交。指纹取规范化 JSON（`sort_keys`、紧凑分隔符）的 SHA256，必须含 `endpoint`、`tenant_id`、actor、资源与关键参数，Runtime 另含 run_id/message_id。Console 的 agent_service、mcp_service、skill_service 的 _fingerprint 遵循同一口径。同键同指纹重放首次持久化结果，SSE 按 submission 重放已落库事件，禁止重新执行。同键异指纹返回 `IDEMPOTENCY_MISMATCH`。普通 Runtime 会话、Run 和 Worker Task 创建依靠部分唯一约束，业务变更与回执在同一事务提交。目标唯一冲突覆盖回执写入刷新及提交，落败方回滚本次变更，再核实原身份、归属与指纹，只有证据一致才返回原结果。不得用当前状态替代原回执或重复唤醒。需要裁决目标或更改存量状态的命令（含停止、人工续跑及现有 Worker 变更命令）和 Console 幂等路径保留由提交身份派生的 `pg_advisory_xact_lock`、锁后复核与原锁序，部分唯一约束兜底。
+
 - [RULE-api-001] Console 与内部 API 使用统一封套：外部 `{code,msg,data,trace_id,request_id,timestamp}`；列表统一 `{items,page,page_size,total}`，`page>=1`、`1<=page_size<=100`；业务只抛 error code，`msg`/`http_status` 只来自 `config/api-messages.yaml`。
 
 - [RULE-001] 自然语言调度的创建与关键更新必须先生成完整 Draft，再由真实用户经鉴权 surface 明确确认；模型工具上下文不能确认自身提案。确认事实绑定 owner、完整载荷 hash、目标与配置版本、有效期及唯一用户动作引用，确认与配置生效、首次幂等响应同事务提交。幂等重放先于已消费或过期 Draft 检查；更新以 Draft 冻结版本 CAS，冲突不得覆盖配置或消耗确认。
@@ -27,6 +28,10 @@
 - [RULE-007] 二进制执行导出必须先完成最终裁剪，并由同一份最终报告生成 summary、CSV 与响应头；事件预算和所请求格式的成品字节预算以导出设置为准。精确总量不可得时显式标未知，已观察到的遗漏只能作为下界。执行未终结或包被截断时标记不完整。
 
 ## Conventions
+
+- **创建重试与停止重试**（RULE-api-002）
+  - ✅ 并发创建遇到目标唯一冲突时，回滚本次变更，核实归属和指纹后重放首次回执。重试停止命令时，先锁定提交身份再复查首次决定。
+  - ❌ 用任务现态重建创建回执，或在重试停止命令时重新选择当前运行。
 
 记忆命令按永久命令身份重放。✅ `UNIQUE(tenant_id, command_id)` + Scope→command advisory 锁 + 同事务 history/receipt，跨 endpoint 碰撞明确拒绝；❌ 记忆回执按 endpoint 分配新身份、允许软删重开，或事实提交后再写回执。
 
@@ -224,3 +229,5 @@ if len(password) < policy.min_password_length:
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-004#DELTA-001","op":"add","rule":"RULE-006","payload_sha256":"e3df33851fea6eed5d4f5fef3ee82fb4d1977d1014b23b1ba6777598f4affcf5","at":"2026-11-28T01:04:28.947Z"}
 
 - {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#binary-export-finalization","op":"add","rule":"RULE-007","payload_sha256":"13173b291506004a70634c1ae2eb7f32cbd4dcaf08a73e82663873d586affe65","at":"2026-12-08T13:14:28.201Z"}
+
+- {"source":"2026-12-27/database-sql-performance/database-sql-performance.md#TASK-004#DELTA-001","op":"update","rule":"RULE-api-002","payload_sha256":"112ca3f2b85844eb7920371c82f691070d89ef5ebb309120c217c285cb0b4605","at":"2026-12-29T02:03:17.409Z"}

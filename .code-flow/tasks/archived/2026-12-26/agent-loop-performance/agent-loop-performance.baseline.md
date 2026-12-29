@@ -45,7 +45,7 @@
 | 2 | 1978.8 | 6.199 | 30.97 | 146 / 0 / 46 / 0 | 12 | 1636.04 |
 | 3 | 65.3 | 4.850 | 39.59 | 192 / 0 / 0 / 0 | 8 | 1547.97 |
 
-同一组四个副本按固定顺序计数。第三批四副本 CPU 为 4,698 / 120 / 98 / 109 ms。峰值由首次开始至完成的重叠区间估算。三轮均未观察到 32 槽用满。首批可领时间、轮询与本地槽释放的相位可能影响分配，见 [WorkerLoop](../../../../apps/agent-worker/src/muad_agent_worker/worker/service.py)。需要在更长的持续积压中采集各副本领取、唤醒与空槽，才能判断根因和饱和吞吐。
+同一组四个副本按固定顺序计数。第三批四副本 CPU 为 4,698 / 120 / 98 / 109 ms。峰值由首次开始至完成的重叠区间估算。三轮均未观察到 32 槽用满。首批可领时间、轮询与本地槽释放的相位可能影响分配，见 [WorkerLoop](../../../../../apps/agent-worker/src/muad_agent_worker/worker/service.py)。需要在更长的持续积压中采集各副本领取、唤醒与空槽，才能判断根因和饱和吞吐。
 
 ## 聊天与 Skill 混跑
 
@@ -59,7 +59,7 @@
 
 **32 + 32 组两轮共计 125/128。** 复测需分别核对以下事实。
 
-1. `mix02/mixed-1.json` 的一条聊天在提交后 2.53 秒已收到首字。按数据库创建时间计，模型调用在 2.35 秒完成。按同一 Run 关联日志，成功收尾在[写入通知](../../../../apps/agent-runtime/src/muad_agent_runtime/application/channel_notifications.py#L153)时被[终态预算](../../../../apps/agent-runtime/src/muad_agent_runtime/application/run_service.py#L419)取消，随后出现未落终态的续跑异常和 `TimeoutError`。最后心跳在创建后 0.48 秒，86.37 秒时以 `RUN_ABANDONED` 失败。该窗口持续 86.87 秒。当前证据能定位超时发生的位置，无法区分锁等待、数据库执行与事件循环延迟。
+1. `mix02/mixed-1.json` 的一条聊天在提交后 2.53 秒已收到首字。按数据库创建时间计，模型调用在 2.35 秒完成。按同一 Run 关联日志，成功收尾在[写入通知](../../../../../apps/agent-runtime/src/muad_agent_runtime/application/channel_notifications.py#L153)时被[终态预算](../../../../../apps/agent-runtime/src/muad_agent_runtime/application/run_service.py#L419)取消，随后出现未落终态的续跑异常和 `TimeoutError`。最后心跳在创建后 0.48 秒，86.37 秒时以 `RUN_ABANDONED` 失败。该窗口持续 86.87 秒。当前证据能定位超时发生的位置，无法区分锁等待、数据库执行与事件循环延迟。
 2. `mix02/mixed-4.json` 有两个 Run 和工具操作外层均为 `COMPLETED`，工具审计却是 `TIMED_OUT`，耗时 41,129 和 41,277 ms，错误为 `SKILL_EXECUTION_FAILED`。业务成功必须同时校验工具结果。跨架构容器中脚本以外的开销很大，需在原生环境补测沙箱启动、执行与恢复。
 3. 同轮另一条聊天在会话退出阶段也记录了超时，客户端、持久终态和结果均成功。保留为异常日志样本，单凭日志条数无法确定失败数。脱敏时间线见 `failures.json`，工具业务结果见 `reconcile.json`。
 

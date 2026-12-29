@@ -12,7 +12,7 @@
 
 原 T6 的 `inject` 直接写入 PostgreSQL，按 `not_before` 每 125 ms 放行一条。脚本访问各 Worker 的 HTTP 接口仅为采集进度。此场景没有经过 Nginx、BFF、Service 下发或模型调用，测不到外部入口分流、唤醒提示的完整路径或用户端时延。
 
-- [WorkerLoop.run_pending](../../../../apps/agent-worker/src/muad_agent_worker/worker/service.py) 用本地可用槽位发起竞争，[claim_one](../../../../apps/agent-worker/src/muad_agent_worker/worker/claimer.py) 锁定候选、复核并写入执行租约和 CLAIMED 事件。各副本独立释放槽位、补领新工作。已领任务在租约有效期内由持有者负责。
+- [WorkerLoop.run_pending](../../../../../apps/agent-worker/src/muad_agent_worker/worker/service.py) 用本地可用槽位发起竞争，[claim_one](../../../../../apps/agent-worker/src/muad_agent_worker/worker/claimer.py) 锁定候选、复核并写入执行租约和 CLAIMED 事件。各副本独立释放槽位、补领新工作。已领任务在租约有效期内由持有者负责。
 - 这种分配会随槽位可用性变化，不保证每台分到相同的任务数，也没有按沙箱预计 CPU 时长做全局均衡。把网关改为轮询、调短唤醒周期或迁移有效租约都缺少依据。强制均分只用于诊断，否则会掩盖正常竞争的表现。
 
 ## 原测试能说明什么
@@ -50,14 +50,14 @@ C、D 各 96 条按端到端延迟排序，最慢 8 条分别全部来自 WS-1�
 
 ## 镜像内外两份 SDK
 
-核对原构建脚本和镜像发现，本地压测把源码拷到 /app 并设置 PYTHONPATH，复用了旧镜像安装目录。[沙箱命令](../../../../packages/agent-core/src/muad_agent_core/skill/selection.py) 使用 Python -E -s -B，-E 忽略 PYTHONPATH，沙箱也不挂载整个 /app。带追踪的子进程从系统安装目录执行 [egress 启动](../../../../packages/platform-sdk/src/muad_egress_site.py)。两个历史镜像、目前本地四个 Worker 的 muad_platform_sdk/__init__.py 均有以下差异。
+核对原构建脚本和镜像发现，本地压测把源码拷到 /app 并设置 PYTHONPATH，复用了旧镜像安装目录。[沙箱命令](../../../../../packages/agent-core/src/muad_agent_core/skill/selection.py) 使用 Python -E -s -B，-E 忽略 PYTHONPATH，沙箱也不挂载整个 /app。带追踪的子进程从系统安装目录执行 [egress 启动](../../../../../packages/platform-sdk/src/muad_egress_site.py)。两个历史镜像、目前本地四个 Worker 的 muad_platform_sdk/__init__.py 均有以下差异。
 
 | 文件来源 | SHA-256 前 16 位 | 行为 |
 |---|---|---|
 | /app 源码和 C、D、E 提交 | a3a669838ea4b1a9 | 按需加载 |
 | 旧镜像 site-packages | 014f0dabfc259340 | 与 c51b7bd40 父提交一致，导入时加载适配器等依赖 |
 
-[内网 Worker 构建](../../../../build/docker-build/Dockerfile.agent-worker) 会在复制完代码后安装项目包。没有证据表明正式镜像存在同样问题。以同一基础镜像离线重装 C、D、E 的项目包和 Worker，复核安装文件摘要相同。另在原镜像只读挂载同版 SDK 初始化文件做单变量对照，保留原 bwrap、IPC 和启动钩子。此挂载仅用于诊断，不用于部署。
+[内网 Worker 构建](../../../../../build/docker-build/Dockerfile.agent-worker) 会在复制完代码后安装项目包。没有证据表明正式镜像存在同样问题。以同一基础镜像离线重装 C、D、E 的项目包和 Worker，复核安装文件摘要相同。另在原镜像只读挂载同版 SDK 初始化文件做单变量对照，保留原 bwrap、IPC 和启动钩子。此挂载仅用于诊断，不用于部署。
 
 | 每台并发 | 原镜像 C / D | 仅对齐初始化文件 C / D | 重装项目包 C / D |
 |---|---:|---:|---:|

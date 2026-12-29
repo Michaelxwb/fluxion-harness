@@ -23,7 +23,7 @@ MOD-AGENT-LOOP · 2026-12-26 · v0.4 二次评审修订稿 · [需求 v1.2](agen
 ### 2.2 功能方案与边界
 
 - **先校准计量与剖析，再冻结基线。** P0 保证准备、恢复、租约和回执可信，修复误重启、到期等待与重连空查。P1 优化续跑公平性、异步分页及每轮固定开销。两级均须验收，映射见 §6。
-- 保留共享 AgentRunner、现有 PG 表与索引、Redis 提示和模型控制、HTTP 服务边界、工具授权、审计及渠道交付策略。复用 [长耗时工具的既有设计](../../archived/2026-12-23/agent-run-effectiveness/agent-run-effectiveness.backend.design.md) 与当前的冻结快照、调度上下文单次加载。沿用既有入站 Stream 与消费组，停止命令在同一体系内单独分片。无新服务、跨请求材料缓存或数据库迁移。
+- 保留共享 AgentRunner、现有 PG 表与索引、Redis 提示和模型控制、HTTP 服务边界、工具授权、审计及渠道交付策略。复用 [长耗时工具的既有设计](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.backend.design.md) 与当前的冻结快照、调度上下文单次加载。沿用既有入站 Stream 与消费组，停止命令在同一体系内单独分片。无新服务、跨请求材料缓存或数据库迁移。
 - 不靠调槽、增副本、放宽配额、改变生产池或关闭压缩、记忆、投递等功能获取收益。前端在现有页面收口通知、已读、深链选择与详情刷新。API-09 增加通知订阅就绪交接，保留业务 DTO、界面和渠道协议。数据库和 Redis 部署配置不变。保留现有人工交互，不为 Worker 开通 `ask_user`。
 
 ### 2.3 验收条件与环境
@@ -469,7 +469,7 @@ erDiagram
 
 ### 4.1 生产副本和预检
 
-[内网部署手册 §1.3、§2](../../../../build/INTRANET-K8S-DEPLOY.md) 与 [Nginx 入口](../../../../build/nginx-entry.yaml) 已离线核对。基线和候选按 [PRD §5.1](agent-loop-performance.prd.md) 同构部署，预检读取实际生效值。
+[内网部署手册 §1.3、§2](../../../../../build/INTRANET-K8S-DEPLOY.md) 与 [Nginx 入口](../../../../../build/nginx-entry.yaml) 已离线核对。基线和候选按 [PRD §5.1](agent-loop-performance.prd.md) 同构部署，预检读取实际生效值。
 
 | 单元 | 目标副本 × 服务进程 × 执行槽 | 验收约束 |
 |---|---|---|
@@ -478,12 +478,12 @@ erDiagram
 | Console | 2 × 2 | 固定两副本，采齐四个进程 |
 | Gateway、Connector、Nginx | 各 2 副本 | 渠道开启时核对 Connector，入口单独核查 |
 
-两执行服务每个 Pod 硬限 1 核、2 GiB，子进程计入同容器。手册的默认上限更高，须对照 cgroup 验证。按 [基础 ConfigMap](../../../../deploy/k8s/base/configmap.yaml) 的主池设置，连接上界为 `8×50 + 4×50 + 2×2×(10+10) = 680`，独立降级连接、管理连接及迁移余量另计。此值不代表实际并发或可用余量。
+两执行服务每个 Pod 硬限 1 核、2 GiB，子进程计入同容器。手册的默认上限更高，须对照 cgroup 验证。按 [基础 ConfigMap](../../../../../deploy/k8s/base/configmap.yaml) 的主池设置，连接上界为 `8×50 + 4×50 + 2×2×(10+10) = 680`，独立降级连接、管理连接及迁移余量另计。此值不代表实际并发或可用余量。
 
 1. 复用 `tests/capacity/profile.py` 和 `scripts/check_agent_capacity_deployment.py`。Console 固定副本由目标 profile 声明，保留无 HPA、目标和上限一致的检查。原 Kustomize 示例仍校验单副本。槽数与 profile 对比，不从实际清单反推期望，不套用 Runtime 默认 256 槽。
 2. 内网使用 Helm 渲染结果、共享 ConfigMap、Redis 补丁与显式环境覆盖合成有效配置。手册完整配置示例为可选覆盖。与 Kustomize 共用 `build_units` 和连接、文件描述符、出站、探针等检查。保留原发布 Job 校验。内网手动迁移核对实际版本与唯一 head。Nginx 单独核验，不计为逻辑业务单元。
 3. `check_live_topology/check_live_replicas` 按期望集合逐项校验控制器、代次、目标、实际、更新、就绪、非终止 Pod、HPA、进程和槽。前后采快照，期间核对 Pod UID、重启、资源和流量分布。滚动、扩缩、漏副本或预算漂移作废。正式场景锁定镜像、配置摘要、数据种子、模型配额、共享卷和客户端资源。
-4. [PG](../../../../build/PG-ENVIRONMENT.md) 和 [Redis](../../../../build/REDIS-ENVIRONMENT.md) 记录为历史证据。复核当前 PG 版本、迁移、同步复制、网络、时钟以及 Redis 分片和副本。历史 Redis 四主两从，不能假设每个主节点都有从节点。提示丢失可补查，控制面失效须停止无证据派发，不修改复制策略。
+4. [PG](../../../../../build/PG-ENVIRONMENT.md) 和 [Redis](../../../../../build/REDIS-ENVIRONMENT.md) 记录为历史证据。复核当前 PG 版本、迁移、同步复制、网络、时钟以及 Redis 分片和副本。历史 Redis 四主两从，不能假设每个主节点都有从节点。提示丢失可补查，控制面失效须停止无证据派发，不修改复制策略。
 
 ### 4.2 性能对照与判定
 

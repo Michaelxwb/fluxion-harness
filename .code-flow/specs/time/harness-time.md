@@ -13,11 +13,15 @@
 
 - [RULE-001] 新建 Schedule Draft 未指定时区时，允许在 Draft 创建边界读取当前平台设置 locale.default_timezone 作为默认值，并在 Draft/Revision 显式存储具体 IANA 时区；用户显式提供的时区优先，更新 Draft 仍要求完整配置；禁止使用服务器本地时区或硬编码 UTC 作为静默兜底。本条是 RULE-time-001 的 authoring 默认值例外。
 
-- [RULE-002] Run/Task 的租约、迟到、排队期限判断统一使用 PostgreSQL now()/statement_timestamp；取消检查在同一行锁事务内完成；宿主时钟只用于计时、退避和展示。 例外：模型调用实时容量/租约窗口、续租、清扫与重建的原子判定使用 Redis 6.2.20 服务端 Lua TIME（不依赖客户端墙钟），Run/Task 执行权、准入、业务期限与取消仍使用 PostgreSQL 时间。
+- [RULE-002] Run、Task 和调度的执行权、准入、租约、迟到及业务与排队期限由 PostgreSQL 时间裁决。需要加锁时，在同一事务内锁齐相关行后用新语句取 statement_timestamp()，或在同一原子语句中依赖已锁行用 clock_timestamp() 计算更新时刻。同一行锁事务内复核取消，禁止以锁前时间授租、续租或确认执行权。模型调用的实时容量与租约窗口、续租、清扫和重建仍由 Redis 服务端 Lua TIME 原子判定。宿主时钟只用于计时、退避和展示。
 
 - [RULE-003] Agent 回复时间默认采用执行冻结的时区并标注时区，用户明确指定时区优先；带 offset 的输入可按 IANA 时区确定性换算，来源时区未知时不得猜测。
 
 ## Conventions
+
+- **锁等待与租约复核**（RULE-002）
+  - ✅ Worker 锁齐相关行后用新语句读取 `statement_timestamp()`，复核租约、截止时间和取消状态后再续租。
+  - ❌ 等待行锁期间租约已过期，仍用事务开始时的 `now()` 判定可以续租。
 
 - **「Console 展示统一」要分两个面读，不是一个面**：内部（Worker/Runtime）API 的 `datetime` 出参走 `.isoformat()`（UTC ISO8601，如 `apps/agent-worker/src/muad_agent_worker/api/schedules.py` 的 `run_at`/`next_fire_at`/`create_time`）；Console **面向前端的**接口是 `%Y-%m-%d %H:%M:%S%z`（如 `2026-01-02 03:04:05+00:00`，见下条）。二者不是同一约束，改一侧不影响另一侧。
   - ✅ 新增 Console 面向接口 → 用 `format_console_time`；新增内部 API → 保留 `.isoformat()`。
@@ -47,3 +51,5 @@
 - {"source":"2026-12-12/workspace-session-discovery/workspace-session-discovery.md#TASK-002#DELTA-001","op":"add","rule":"RULE-003","payload_sha256":"8f33fccf93a3b899ac7846c9df5b39a4b44f3b8ed3663692280767bf536ff064","at":"2026-12-11T16:49:45.483Z"}
 
 - {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-007#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"9f88513818c6d885aefd18bf95dec6a49a3162ceed4c6342cafff261e1fb1f0f","at":"2026-12-18T17:59:03.849Z"}
+
+- {"source":"2026-12-26/agent-loop-performance/agent-loop-performance.md#TASK-014#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"f99f3b4f80e78369f53e4f35b54af35191cb03c61fd0866c85be1aa968aaed1c","at":"2026-12-29T02:03:16.945Z"}

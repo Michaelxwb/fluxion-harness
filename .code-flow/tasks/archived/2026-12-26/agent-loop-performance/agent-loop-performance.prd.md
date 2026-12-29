@@ -140,14 +140,14 @@ Runtime 的 HPA 最小和最大副本数均为 8，Worker 均为 4。每轮按�
 - **交付职责** FEAT-01 核实工具能否再次发送，FEAT-10 核实入队与回执。复用 `message-delivery` 的判定和 Runtime 投递泵，Connector 负责渠道协议。送达未知不重跑业务，不新增第二套重试或投递状态机。
 - **读取职责** FEAT-04 处理对话正文，FEAT-11 处理用户通知。FEAT-03/07 负责计划执行与异步结果，FEAT-14 负责用户查询和已有提问回答的核属。Gateway 不持库，数据所属服务按租户、用户和授权范围复核，复用已有集合查询。任务中心的定时结果和待处理不另写会话通知。
 - **按实测取舍** 多附件解析与审计、上传登记、已读合并、慢存储写入和设置解析先测单项与批量。只有权限、顺序、失败隔离和回执等价且有净收益才合并或调整执行方式。小请求不得承担额外查询。
-- **复用已有需求** [agent-run-effectiveness](../../archived/2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 已覆盖长耗时 Skill 释槽、子进程启动、产物登记与批量续租。本轮验证这些链路与排队、恢复的交互，避免重复建设。
+- **复用已有需求** [agent-run-effectiveness](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 已覆盖长耗时 Skill 释槽、子进程启动、产物登记与批量续租。本轮验证这些链路与排队、恢复的交互，避免重复建设。
 - **不包含** 改变生产副本、连接池或基础设施配置，重写执行内核，新建中间件，改变模型配额、工具授权、渠道协议或投递策略，扩展 Worker `ask_user` 或新增企微回答入口。禁止以关闭功能、跳过校验、减少审计或降低并发完成验收。
 
 ## 7. 依赖、风险与评审结论
 
-部署依据为 [内网部署手册](../../../../build/INTRANET-K8S-DEPLOY.md) 及配套 [安装说明](../../../../build/INTRANET-SETUP.md)、[构建说明](../../../../build/README.md)、[入口配置](../../../../build/nginx-entry.yaml)。[PG](../../../../build/PG-ENVIRONMENT.md) 与 [Redis](../../../../build/REDIS-ENVIRONMENT.md) 为 2026-12-16 历史实测。PG 当时迁移为 0067，本地已到 0073。Redis 实测 4 主 2 从，两个主节点无副本。不得沿用旧表统计推算当前容量或依赖所有主节点都有副本。
+部署依据为 [内网部署手册](../../../../../build/INTRANET-K8S-DEPLOY.md) 及配套 [安装说明](../../../../../build/INTRANET-SETUP.md)、[构建说明](../../../../../build/README.md)、[入口配置](../../../../../build/nginx-entry.yaml)。[PG](../../../../../build/PG-ENVIRONMENT.md) 与 [Redis](../../../../../build/REDIS-ENVIRONMENT.md) 为 2026-12-16 历史实测。PG 当时迁移为 0067，本地已到 0073。Redis 实测 4 主 2 从，两个主节点无副本。不得沿用旧表统计推算当前容量或依赖所有主节点都有副本。
 
-现有 [容量配置校验](../../../../tests/capacity/profile.py) 和 [部署预检](../../../../scripts/check_agent_capacity_deployment.py) 固定要求 Console 单副本，[默认部署清单](../../../../deploy/k8s/base/agent-runtime.yaml) 将 Runtime 设为每进程 256 槽。正式验收以 §5.1 为准。Console 单副本四进程、Runtime 每进程 256 槽，或实际就绪数与生产目标不符，均须报告差异并重新测量。按各自目标配置严格预检，保留其他环境的校验强度，不得缩减副本或跳过预检。
+现有 [容量配置校验](../../../../../tests/capacity/profile.py) 和 [部署预检](../../../../../scripts/check_agent_capacity_deployment.py) 固定要求 Console 单副本，[默认部署清单](../../../../../deploy/k8s/base/agent-runtime.yaml) 将 Runtime 设为每进程 256 槽。正式验收以 §5.1 为准。Console 单副本四进程、Runtime 每进程 256 槽，或实际就绪数与生产目标不符，均须报告差异并重新测量。按各自目标配置严格预检，保留其他环境的校验强度，不得缩减副本或跳过预检。
 
 | 事项 | 结论与影响 | 责任方 |
 |---|---|---|

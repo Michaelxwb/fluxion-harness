@@ -113,7 +113,7 @@
 
 ## MSSWWEB 和外部 BFF
 
-[接入指南](../../../../docs/operations/bff-agent-integration.md)与[基线和候选的原始摘要](agent-loop-performance.048-contract-AC.json)可交叉核对。提取两个服务构建中所有公开处理函数的语法树，包含注册方法、路径、签名、装饰器和函数体，和指南列出的 14 个接口逐一相等。四个挂载函数、十个公开契约或相关模块也一致。入口仍为 `/api/v1/msswweb`，使用 `soc-token`。创建和发送的幂等键、`message_id`、Run 事件、`Last-Event-ID` 或 `after_seq`、历史 `through_seq` 和标读 `notification_through_seq` 沿用原有含义。通知中心订阅仅挂在 WebChat。没有要求仓外 BFF 更改请求或解析逻辑。
+[接入指南](../../../../../docs/operations/bff-agent-integration.md)与[基线和候选的原始摘要](agent-loop-performance.048-contract-AC.json)可交叉核对。提取两个服务构建中所有公开处理函数的语法树，包含注册方法、路径、签名、装饰器和函数体，和指南列出的 14 个接口逐一相等。四个挂载函数、十个公开契约或相关模块也一致。入口仍为 `/api/v1/msswweb`，使用 `soc-token`。创建和发送的幂等键、`message_id`、Run 事件、`Last-Event-ID` 或 `after_seq`、历史 `through_seq` 和标读 `notification_through_seq` 沿用原有含义。通知中心订阅仅挂在 WebChat。没有要求仓外 BFF 更改请求或解析逻辑。
 
 内部变化涉及会话详情和历史的授权集合传递、Runtime 核实真实 Web 来源与资源归属、附件暂存、分池与反向代理连接复用。Gateway 和 Runtime 要按同版部署。连接异常仍可表现为 5xx，协议一致不能保证链路可用性。两版的 `active_run` 都只有 `id`、`status` 和 `execution_status`，已将指南 §4.7、§4.14 的旧表述与既有 §4.13 及真实字段对齐。没有新增恢复接口。
 
