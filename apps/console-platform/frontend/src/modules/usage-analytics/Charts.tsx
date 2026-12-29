@@ -20,7 +20,7 @@ export function Trend({ data }: { data: Summary }) {
   const series = [
     { key: 'inputs', values: data.trend.map(trendInput), color: colors.primary },
     { key: 'cached', values: data.trend.map(row => row.cached ?? null), color: colors.success },
-    { key: 'outputs', values: data.trend.map(row => row.outputs ?? null), color: '#9b76ec' }
+    { key: 'outputs', values: data.trend.map(row => row.outputs ?? null), color: colors.usageOutput }
   ].filter(item => item.values.some(value => value != null));
   return <section className="usage-trend">
     <h3>{t('usage.trend')}</h3>
@@ -35,7 +35,7 @@ export function Trend({ data }: { data: Summary }) {
       },
       yAxis: [
         { type: 'value', position: 'left', axisLabel: { color: colors.text2, formatter: (value: number) => compactNumberText(value, i18n.language) }, splitLine: { lineStyle: { color: colors.border, type: 'dashed' } } },
-        { type: 'value', position: 'right', axisLabel: { color: '#9b76ec', formatter: (value: number) => compactNumberText(value, i18n.language) }, splitLine: { show: false } }
+        { type: 'value', position: 'right', axisLabel: { color: colors.usageOutput, formatter: (value: number) => compactNumberText(value, i18n.language) }, splitLine: { show: false } }
       ],
       series: series.map(({key, values, color}) => ({
         name: t(`usage.${key}`), type: 'line', data: values, yAxisIndex: key === 'outputs' ? 1 : 0,
@@ -69,7 +69,7 @@ export function Heat({ data, query, update }: Controls & { data: Summary }) {
         return <div key={row.slot} style={{display: 'contents'}}>
           {row.slot.endsWith(' 00') && <span>{row.slot.slice(showYear ? 0 : 5, 10)}</span>}
           <button title={title} aria-label={title} aria-pressed={selected} disabled={!row.ranges.length}
-            style={{backgroundColor: 'rgba(45,113,221,' + alpha + ')'}}
+            style={{backgroundColor: `rgba(var(--usage-heat-rgb), ${alpha})`}}
             onClick={() => update({slot: selected ? undefined : row.slot, ...(query.dimension === 'run' ? {} : {dimension: 'run'})})}>
             {row.requests && !known ? '?' : ''}
           </button>

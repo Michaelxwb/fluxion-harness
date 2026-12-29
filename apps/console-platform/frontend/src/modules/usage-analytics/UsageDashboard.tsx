@@ -66,7 +66,7 @@ function Loading({ state, children }: {
     : <Spin spinning={state.loading}>{children}</Spin>;
 }
 
-export default function UsagePage({ scope, query, update, summary, active }: Controls & {
+export default function UsageDashboard({ scope, query, update, summary, active }: Controls & {
   scope: UsageScope;
   summary: UsageLoad<Summary>;
   active: boolean;

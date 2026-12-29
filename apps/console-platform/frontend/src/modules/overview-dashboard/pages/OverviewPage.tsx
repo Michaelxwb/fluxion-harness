@@ -11,7 +11,7 @@ import { OverviewToolbar } from '../components/OverviewToolbar';
 import { ResourceSummary } from '../components/ResourceSummary';
 import { useOverview } from '../hooks/useOverview';
 import type { OverviewData } from '../types';
-import UsagePage from '../../usage-analytics/UsagePage';
+import UsageDashboard from '../../usage-analytics/UsageDashboard';
 import { UsageToolbar } from '../../usage-analytics/UsageToolbar';
 import { useUsageDashboard } from '../../usage-analytics/useUsageDashboard';
 
@@ -98,7 +98,7 @@ export function OverviewPage() {
       )}
         </Tabs.TabPane>
         <Tabs.TabPane itemKey="usage" tab={t('overview.tabs.usage')}>
-          <UsagePage scope={usage.scope} summary={usage.summary} query={usage.query} update={usage.update}
+          <UsageDashboard scope={usage.scope} summary={usage.summary} query={usage.query} update={usage.update}
             active={activeTab === 'usage'} />
         </Tabs.TabPane>
       </Tabs>

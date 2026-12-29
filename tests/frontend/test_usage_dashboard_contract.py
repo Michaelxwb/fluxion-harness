@@ -9,9 +9,9 @@ def test_usage_route_and_bilingual_bands() -> None:
     module = SRC / "modules/usage-analytics"
     overview = (SRC / "modules/overview-dashboard/pages/OverviewPage.tsx").read_text()
     assert "overview.tabs.usage" in overview
-    assert "<UsagePage scope={usage.scope}" in overview
+    assert "<UsageDashboard scope={usage.scope}" in overview
     assert "useSearchParams" in overview
-    page = (module / "UsagePage.tsx").read_text()
+    page = (module / "UsageDashboard.tsx").read_text()
     assert "DateRangeFilter" in (module / "Period.tsx").read_text()
     assert "readResults(query, scope, signal)" in page
     assert "groupName:row.name" in page
@@ -29,7 +29,7 @@ def test_usage_route_and_bilingual_bands() -> None:
 def test_usage_has_one_date_filter_in_tab_bar_and_compact_cache_note() -> None:
     module = SRC / "modules/usage-analytics"
     overview = (SRC / "modules/overview-dashboard/pages/OverviewPage.tsx").read_text()
-    page = (module / "UsagePage.tsx").read_text()
+    page = (module / "UsageDashboard.tsx").read_text()
     toolbar = (module / "UsageToolbar.tsx").read_text()
     assert "tabBarExtraContent={activeTab === 'usage'" in overview
     assert '<UsageToolbar scope={usage.scope}' in overview
@@ -49,7 +49,7 @@ def test_usage_has_one_date_filter_in_tab_bar_and_compact_cache_note() -> None:
 def test_usage_filters_are_global_and_heatmap_hours_stay_visible() -> None:
     module = SRC / "modules/usage-analytics"
     toolbar = (module / "ResultToolbar.tsx").read_text()
-    page = (module / "UsagePage.tsx").read_text()
+    page = (module / "UsageDashboard.tsx").read_text()
     charts = (module / "Charts.tsx").read_text()
     styles = (module / "usage.css").read_text()
     assert "query.groupName ?? query.group_id" in toolbar

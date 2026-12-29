@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from typing import Any
 
 import httpx
+from muad_logging import get_logger
 from muad_platform_sdk.types import SecretValue
 
 from ..tools.registry import ToolDefinition
@@ -41,6 +41,8 @@ def _render_content(content: ModelContent) -> str | list[dict[str, Any]]:
             raise TypeError(f"unsupported model content part: {type(item)!r}")
     return parts
 
+
+logger = get_logger(__name__)
 
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 #: 官方 Chat Completions 端点：新式模型（o 系列等）只认 max_completion_tokens。
@@ -458,7 +460,7 @@ class OpenAICompatibleProvider:
         direct = count(raw.get("prompt_cache_hit_tokens"))
         hits = direct if direct is not None else nested
         if hits is not None and (inputs is None or hits > inputs or nested not in (None, hits)):
-            logging.getLogger(__name__).warning("invalid model cache usage")
+            logger.warning("invalid model cache usage")
             hits = None
         return ModelUsage(inputs, outputs, hits)
 

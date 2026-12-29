@@ -1,5 +1,6 @@
 .usage-page {
   --usage-accent: #356fe8;
+  --usage-heat-rgb: 45, 113, 221;
   --usage-accent-soft: rgba(53, 111, 232, .10);
   --usage-panel: var(--semi-color-bg-1);
   --usage-track: var(--semi-color-fill-0);
