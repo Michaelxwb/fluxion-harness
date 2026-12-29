@@ -42,10 +42,10 @@ from muad_agent_core.skill import (
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
-    apply_output_report,
     assess_skill_outputs,
     build_sandboxed_skill_executor,
     output_registration_report,
+    skill_tool_outcome,
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
@@ -63,7 +63,6 @@ from muad_agent_core.tools import (
     ToolRegistry,
     ToolResult,
     shell_outcome,
-    skill_result_outcome,
 )
 from muad_agent_core.tools.outcome import (
     BusinessStatus,
@@ -1808,13 +1807,6 @@ def _registration_records(
     )
 
 
-def _outcome_with_output_report(
-    outcome: ExecutionOutcome,
-    report: OutputRegistrationReport,
-) -> ExecutionOutcome:
-    return apply_output_report(outcome, report)
-
-
 def _skill_tool_result(
     result: SkillExecutionResult,
     outputs: Sequence[Mapping[str, Any]],
@@ -1823,28 +1815,10 @@ def _skill_tool_result(
 ) -> ToolResult:
     if result.platform_window_limited:
         return _window_limited_result(result, outputs)
-    outcome = skill_result_outcome(
-        status=str(result.status),
-        stdout=result.stdout,
-        stderr=result.stderr,
-        result=result.result,
-        exit_code=result.exit_code,
-        output_truncated=result.output_truncated,
-        execution_status=result.execution_status,
-        business_conclusion=result.business_conclusion,
-        result_error_code=result.result_error_code,
-        execution_started=result.execution_started,
-        output_notice=result.output_notice,
-        profile_failure_cause=(
-            result.profile_failure_cause.value
-            if result.profile_failure_cause is not None
-            else None
-        ),
-    )
     report = output_registration_report(
         result, _registration_records(outputs), tool_call_id=call_id
     )
-    outcome = _outcome_with_output_report(outcome, report)
+    outcome = skill_tool_outcome(result, report)
     return ToolResult(
         content=_execution_payload(result, outputs, outcome, report=report),
         outcome=outcome,

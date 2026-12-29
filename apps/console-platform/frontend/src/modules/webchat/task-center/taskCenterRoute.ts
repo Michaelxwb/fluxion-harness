@@ -15,6 +15,11 @@ export interface TaskCenterQuery {
   backgroundTaskId: string | null;
 }
 
+export function backgroundTaskPath(taskId?: string): string {
+  const target = taskId === undefined ? '' : `&taskId=${encodeURIComponent(taskId)}`;
+  return `/chat/tasks?view=background${target}`;
+}
+
 export function parseTaskCenterQuery(
   search: string,
   scheduleId: string | null

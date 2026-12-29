@@ -773,8 +773,9 @@ def _terminal_tool_fact(
 def _synthetic_tool_content(kind: str) -> str:
     if kind == "cancelled":
         return (
-            "[工具调用未完成：结果未知（用户已取消）；"
-            "用户已停止，未再次明确要求不得自动恢复全量执行。]"
+            "[运行状态已确认：用户已取消本次运行（CANCELLED）。"
+            "工具调用未完成，仅此工具调用的结果未知，不能推断外部操作是否生效。"
+            "查询状态时明确回答运行已取消，不得重跑。用户已停止，未再次明确要求不得自动恢复执行。]"
         )
     return (
         "[工具调用未完成：结果未知（执行中断）；"
@@ -942,7 +943,10 @@ def _ordinary_message(event: CanonicalEvent, terminal: CanonicalEvent | None) ->
 def _history_input(payload: Mapping[str, JsonValue], terminal: CanonicalEvent | None) -> str:
     """Keep the outcome with its input so trimming cannot leave a live cancelled instruction."""
     if terminal is not None and terminal.event_type == "CANCEL":
-        return "[Previous request cancelled by the user. Do not resume it automatically.]"
+        return (
+            "[Confirmed run status: CANCELLED by the user. For a status question, report that the run "
+            "was cancelled without rerunning it. Do not resume automatically.]"
+        )
     reference = render_attachment_reference(attachments_from_payload(payload.get("attachments")))
     text = str(payload.get("text", ""))
     content = "\n".join(part for part in (text, reference) if part)

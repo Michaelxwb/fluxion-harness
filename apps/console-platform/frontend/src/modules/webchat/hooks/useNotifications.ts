@@ -748,10 +748,10 @@ async function markConversationReadOnce(
       answered.add(message.run_id);
     }
   }
-  // 终态通知引用终态事件，正文另有事件 ID。提问与任务回执则必须逐条核实，不能跨次代读。
+  // 任务回执引用内部事件，只能在任务结果链接实际可见后按通知 ID 标读。
   const ids = items.filter(item => item.read_at === null && (item.kind === 'RUN_COMPLETED'
     ? answered.has(item.run_id)
-    : item.event_id !== null && events.get(item.event_id) === item.run_id
+    : item.kind === 'RUN_WAITING_INPUT' && item.event_id !== null && events.get(item.event_id) === item.run_id
   )).map(item => item.id);
   return markItems(runtime, ids, options);
 }

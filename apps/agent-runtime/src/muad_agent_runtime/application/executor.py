@@ -3055,6 +3055,11 @@ def _register_export_tools(
         lookup=RuntimeExecutionLookupPort(get_session_factory),
         writer=artifact_writer,
         delivery=delivery,
+        user_text=request.input_text,
+        restore_submission_id=(
+            context.submission_id
+            if request.execution_identity is not None and request.execution_identity.epoch > 1 else None
+        ),
         trace_id=current_trace_id() or "",
     )
 

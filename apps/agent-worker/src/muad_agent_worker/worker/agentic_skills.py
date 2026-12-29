@@ -37,11 +37,11 @@ from muad_agent_core.skill import (
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
-    apply_output_report,
     guard_skill_invocation,
     output_registration_report,
+    skill_tool_outcome,
 )
-from muad_agent_core.tools import ToolResult, skill_result_outcome
+from muad_agent_core.tools import ToolResult
 from muad_api import AppError
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings
@@ -179,7 +179,7 @@ class AgenticSkillTools:
 
     async def _execute(
         self, skill: SnapshotSkill, input: Mapping[str, Any], argv: Sequence[str], call_id: str
-    ) -> str | ToolResult:
+    ) -> ToolResult:
         source = skill.source.strip().upper()
         if source not in VALID_SKILL_SOURCES:
             raise TaskExecutionError("SKILL_SOURCE_INVALID", f"invalid frozen skill source: {source!r}")
@@ -725,35 +725,17 @@ def _result_text(
     outputs: Sequence[RegisteredSkillOutput] = (),
     registration_failures: Sequence[Mapping[str, str]] = (),
     call_id: str = "",
-) -> str | ToolResult:
-    outcome = skill_result_outcome(
-        status=result.status.value,
-        exit_code=result.exit_code,
-        stdout=result.stdout,
-        stderr=result.stderr,
-        result=result.result,
-        execution_status=result.execution_status,
-        business_conclusion=result.business_conclusion,
-        result_error_code=result.result_error_code,
-        output_truncated=result.output_truncated,
-        execution_started=result.execution_started,
-        output_notice=result.output_notice,
-        profile_failure_cause=(
-            result.profile_failure_cause.value
-            if result.profile_failure_cause is not None
-            else None
-        ),
-    )
+) -> ToolResult:
     report = output_registration_report(
         result,
         _registration_records(result, outputs, registration_failures),
         tool_call_id=call_id,
     )
-    outcome = apply_output_report(outcome, report)
+    outcome = skill_tool_outcome(result, report)
     output_payload = [item.as_payload() for item in outputs]
     if outcome.is_failure or result.status is not SkillExecutionStatus.SUCCEEDED:
         # 失败结果交给模型决定是否重试；不要在这里抛 TaskExecutionError，否则模型看不到。
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "status": result.status.value,
             **skill_result_facts(result),
             "stdout": result.stdout,
@@ -762,10 +744,7 @@ def _result_text(
             "output_notice": result.output_notice,
             "output_truncated": result.output_truncated,
             "outputs": output_payload,
-            "required_count": report.required_count,
-            "all_required_registered": report.all_required_registered,
-            "registration_failures": [dict(item) for item in report.failures],
-            "artifact_refs": [item.as_payload() for item in report.artifact_refs],
+            **report.payload(),
         }
         if outcome.evidence.diagnostic:
             payload["diagnostic"] = dict(outcome.evidence.diagnostic)
@@ -778,25 +757,16 @@ def _result_text(
             payload["error_code"] = outcome.error_code
         return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
     if result.execution_status is not None:
-        payload = {
-            **skill_result_facts(result),
-            "status": result.status.value,
-            "result": result.result,
-        }
-        if output_payload:
-            payload["outputs"] = output_payload
-        return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
-    if result.result is not None:
+        payload = {**skill_result_facts(result), "status": result.status.value, "result": result.result}
+    elif result.result is not None:
         payload = dict(result.result)
-        if output_payload:
-            payload["outputs"] = output_payload
-        return json.dumps(payload, ensure_ascii=False)
+    elif output_payload:
+        payload = {"status": result.status.value, "stdout": result.stdout}
+    else:
+        return ToolResult(result.stdout, outcome=outcome)
     if output_payload:
-        return json.dumps(
-            {"status": result.status.value, "stdout": result.stdout, "outputs": output_payload},
-            ensure_ascii=False,
-        )
-    return result.stdout
+        payload["outputs"] = output_payload
+    return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
 
 
 __all__ = ["ASYNC_RECEIPT_KEY", "AgenticSkillTools"]

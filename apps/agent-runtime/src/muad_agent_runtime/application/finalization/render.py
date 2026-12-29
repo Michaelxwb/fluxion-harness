@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from uuid import UUID
 
 from muad_agent_core.agent.termination import TerminationReason
 from muad_agent_core.failures import FailureHint, failure_hint
@@ -36,6 +37,7 @@ def render_finalization(
     locale: str | None = "zh-CN",
     run_id: str | None = None,
     include_technical: bool = True,
+    submitted_task_ids: tuple[UUID, ...] = (),
 ) -> str:
     """确定性渲染；未知 locale 回落 zh-CN，不编造语言。"""
     zh = _is_chinese(locale)
@@ -45,27 +47,27 @@ def render_finalization(
 
     primary = _primary_failure(facts)
     reason_text, next_step = _reason_and_next(facts, primary, locale=locale, zh=zh)
-    lines = [
-        _msg("finalization.run_incomplete", zh),
-        _msg("finalization.cause_label", zh) + reason_text,
-    ]
+    if submitted_task_ids:
+        ids = _msg("finalization.list_separator", zh).join(map(str, submitted_task_ids))
+        title = _msg("finalization.background_submitted", zh, task_ids=ids)
+        next_step = _msg("finalization.check_background", zh)
+    else:
+        title = _msg("finalization.run_incomplete", zh)
+    lines = [title, _msg("finalization.cause_label", zh) + reason_text]
     lines.extend(_blocker_lines(facts, primary, locale=locale, zh=zh))
     repeat_count = facts.business_failure_evidence.repeat_count
-    if repeat_count > 1:
+    if repeat_count > 1 and not submitted_task_ids:
         lines.append(
             _msg("finalization.repeated_failure", zh, count=repeat_count)
         )
-    if facts.has_unverified_write:
+    if facts.has_unverified_write and not submitted_task_ids:
         next_step = _msg("finalization.verify_previous", zh)
     impact = _impact_line(facts, primary, zh)
     if impact:
         lines.append(_msg("finalization.impact_label", zh) + impact)
-    lines.extend(
-        [
-            _msg("finalization.next_step_label", zh) + next_step,
-            _completion_line(facts, zh),
-        ]
-    )
+    lines.append(_msg("finalization.next_step_label", zh) + next_step)
+    if not submitted_task_ids:
+        lines.append(_completion_line(facts, zh))
     if include_technical:
         lines.extend(["", *render_technical_details(facts, locale=locale, run_id=run_id)])
     return "\n".join(lines)

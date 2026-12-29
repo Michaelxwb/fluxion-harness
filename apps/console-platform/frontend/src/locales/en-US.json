@@ -1917,6 +1917,7 @@
   "chat.thread.label": "Message Thread",
   "chat.thread.loadOlder": "Load earlier messages",
   "chat.thread.empty": "No messages yet",
+  "chat.thread.taskResult": "Results are available for background task {{id}}. View task details",
   "chat.thread.failed": "Failed to load messages. Retry here.",
   "chat.thread.localFailed": "The message action did not take effect. Choose the conversation again.",
   "chat.thread.role.user": "You",

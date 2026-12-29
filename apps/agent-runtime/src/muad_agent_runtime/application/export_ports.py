@@ -27,7 +27,7 @@ from muad_artifact_store import NfsArtifactStore
 from muad_contracts import ResolvedSkill, RunStatus
 
 from ..infrastructure.db import SessionFactoryProvider
-from ..infrastructure.models.runtime import Artifact, RunRecord
+from ..infrastructure.models.runtime import Artifact, CanonicalEvent, RunRecord
 from .attachments.output_service import OutputArtifactWriter, OutputKind
 from .attachments.tools import AttachmentToolSet
 
@@ -107,6 +107,23 @@ class RuntimeDeliveryPort:
 class RuntimeExecutionLookupPort:
     def __init__(self, session_factory: SessionFactoryProvider) -> None:
         self._session_factory = session_factory
+
+    async def prior_target_miss(
+        self, *, tenant_id: str, conversation_id: uuid.UUID, run_id: uuid.UUID, submission_id: uuid.UUID,
+    ) -> bool:
+        event = CanonicalEvent
+        missed = sa.exists().where(
+            event.tenant_id == tenant_id,
+            event.conversation_id == conversation_id,
+            event.run_id == run_id,
+            event.submission_id == submission_id,
+            event.is_deleted.is_(False),
+            event.event_type == "TOOL_CALL",
+            event.payload_json["tool_name"].astext == "export_execution_record",
+            event.payload_json["outcome"]["error_code"].astext == "EXPORT_TARGET_REQUIRED",
+        )
+        async with self._session_factory()() as session:
+            return bool(await session.scalar(sa.select(missed)))
 
     async def latest_terminal_run(
         self,

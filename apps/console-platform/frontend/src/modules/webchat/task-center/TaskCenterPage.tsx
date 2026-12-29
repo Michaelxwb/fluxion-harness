@@ -35,7 +35,7 @@ import {
   createScheduleListController,
   emptyScheduleDetailState
 } from './taskCenterState';
-import { parseTaskCenterQuery } from './taskCenterRoute';
+import { backgroundTaskPath, parseTaskCenterQuery } from './taskCenterRoute';
 
 export interface WebchatTaskCenterPageProps {
   /** `/chat/tasks/:scheduleId` 的深链目标；列表态为 null。 */
@@ -259,8 +259,7 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
 
   const openBackground = (taskId?: string) => {
     views.downloads.reset();
-    const target = taskId === undefined ? '' : `&taskId=${encodeURIComponent(taskId)}`;
-    navigate(`/chat/tasks?view=background${target}`);
+    navigate(backgroundTaskPath(taskId));
   };
   if (route.pending || props.view === 'pending') {
     return <PendingView pending={views.pending} actions={views.actions} list={views.list} />;
@@ -284,7 +283,7 @@ export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactN
       </header>
       <TaskCenterGroups
         active={route.background ? 'background' : 'schedule'}
-        onSelect={(group) => navigate(group === 'background' ? '/chat/tasks?view=background' : '/chat/tasks')}
+        onSelect={(group) => navigate(group === 'background' ? backgroundTaskPath() : '/chat/tasks')}
       />
       {route.background ? (
         <BackgroundList list={views.backgroundList} onOpen={openBackground} />

@@ -97,6 +97,8 @@ async def test_stop_before_first_turn_removes_the_old_instruction_only_from_mode
     previous, current = history.messages
     assert previous.origin == MessageOrigin.PREVIOUS_EXCHANGE
     assert "cancelled" in str(previous.content) and old["text"] not in str(previous.content)
+    assert "CANCELLED" in str(previous.content)
+    assert "without rerunning" in str(previous.content)
     assert current.content == "new question"
     before = await builder.load_history(
         tenant_id=tenant.tenant_id, conversation_id=conversation, user_id=tenant.platform_user_id,
@@ -199,6 +201,8 @@ async def test_terminal_fact_in_a_page_gap_stays_with_the_rendered_anchor(
     visible = render_context(fitted)
     assert ("failed" if failed else "cancelled") in str(visible[0].content)
     assert failed or "obsolete request" not in str(visible[0].content)
+    if not failed:
+        assert "CANCELLED" in str(visible[0].content) and "without rerunning" in str(visible[0].content)
     assert visible[-1].content == "new"
     assert len(statements) == 5  # owner, tail, head, gap count, shared terminal lookup
 
@@ -300,10 +304,7 @@ async def test_failed_receipt_remains_public_only_after_stream_cleanup(
     assert "failure_receipt" not in str(after.messages)
 
 
-@pytest.mark.asyncio
-async def test_cancelled_incomplete_tool_call_gets_unknown_synthetic_fact(
-    tenant: TenantContext, database_guard: None
-) -> None:
+async def _cancelled_tool_followup(tenant: TenantContext) -> tuple[uuid.UUID, str]:
     run_id = uuid.uuid4()
     conversation_id = await _conversation(tenant, run_id)
     await _append(
@@ -336,8 +337,21 @@ async def test_cancelled_incomplete_tool_call_gets_unknown_synthetic_fact(
         tenant, conversation_id, run_id, "RUN_COMPLETED",
         {"status": "CANCELLED", "final_text": "", "reason": "cancelled"},
     )
+    question = "刚才的运行是什么状态？只查状态，不要重新执行。"
+    await _append(
+        tenant, conversation_id, uuid.uuid4(), "USER_MESSAGE", {"text": question, "message_id": "m2"},
+    )
+    return conversation_id, question
 
+
+@pytest.mark.asyncio
+async def test_cancelled_incomplete_tool_call_gets_unknown_synthetic_fact(
+    tenant: TenantContext, database_guard: None
+) -> None:
+    conversation_id, question = await _cancelled_tool_followup(tenant)
     loaded = await _load(tenant, conversation_id)
+    assert loaded.messages[-1].content == question
+    assert not any("执行全量查询" in str(message.content) for message in loaded.messages)
     assistant_calls, tools = _tool_pairs(loaded.messages)
     assert assistant_calls == {"call-done", "call-review", "call-pending"}
     assert tools["call-review"] == "awaiting-review"
@@ -345,10 +359,33 @@ async def test_cancelled_incomplete_tool_call_gets_unknown_synthetic_fact(
     assert tools["call-done"] == "done-result"
     synthetic = tools["call-pending"]
     assert "工具调用未完成" in synthetic
-    assert "结果未知" in synthetic
+    assert "运行状态已确认" in synthetic and "CANCELLED" in synthetic
+    assert "仅此工具调用的结果未知" in synthetic
+    assert "查询状态时" in synthetic and "不得重跑" in synthetic
     assert "用户已取消" in synthetic
     assert "用户已停止" in synthetic
     assert "不得自动恢复" in synthetic
+
+
+@pytest.mark.integration
+async def test_trimming_interrupted_tools_preserves_cancelled_run_status(tenant: TenantContext) -> None:
+    conversation_id, question = await _cancelled_tool_followup(tenant)
+    builder = DbBackedContextBuilder(session_factory=get_session_factory)
+    history = await builder.load_history(
+        tenant_id=tenant.tenant_id, conversation_id=conversation_id, user_id=tenant.platform_user_id,
+        budget_tokens=500, current_message_id="m2",
+    )
+    plan = plan_context(
+        history.messages, run_input=RunInput("m2", question), head_end_seq=history.head_end_seq,
+        earlier_records=history.earlier_records,
+    )
+    fitted, _ = fit_history(plan, budget_tokens=500)
+    visible = render_context(fitted)
+    assert not _tool_pairs(visible)[1], "the budget must actually trim the interrupted tool exchange"
+    assert any("CANCELLED" in str(message.content) and "without rerunning" in str(message.content)
+               for message in visible)
+    assert not any("执行全量查询" in str(message.content) for message in visible)
+    assert visible[-1].content == question
 
 
 @pytest.mark.asyncio

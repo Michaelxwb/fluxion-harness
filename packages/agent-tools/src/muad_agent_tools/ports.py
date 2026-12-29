@@ -114,6 +114,10 @@ class ConsoleExportPort(Protocol):
 
 
 class ExecutionLookupPort(Protocol):
+    async def prior_target_miss(
+        self, *, tenant_id: str, conversation_id: UUID, run_id: UUID, submission_id: UUID,
+    ) -> bool: ...
+
     async def latest_terminal_run(
         self,
         *,

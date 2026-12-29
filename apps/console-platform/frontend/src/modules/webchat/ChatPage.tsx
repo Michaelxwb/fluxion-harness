@@ -66,6 +66,7 @@ import {
 } from './components/RunActions';
 import { composerPrimaryAction } from './stopCommand';
 import { TokenAccess } from './components/TokenAccess';
+import { useTaskResultLinks } from './components/TaskResultLink';
 import { ConversationPanelVisible, WebchatWorkspaceTabs } from './components/WebchatWorkspaceTabs';
 import { useWorkspaceTabs } from './hooks/useWorkspaceTabs';
 import { chatTabsVisible } from './workspaceTabs';
@@ -771,6 +772,7 @@ interface ChatMessageAreaProps {
   loading: boolean;
   messages: MessagesController;
   displayed: WebchatHistoryMessage[];
+  taskResults: ReturnType<typeof useTaskResultLinks>['byEvent'];
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
@@ -801,6 +803,7 @@ function ChatMessageArea(props: ChatMessageAreaProps) {
       {props.conversationId === null ? <ChatNewConversationNotice /> : null}
       <MessageThread
         messages={messages}
+        taskResults={props.taskResults}
         loading={props.loading && !hasMessages}
         loadingOlder={history.loadingOlder}
         hasOlder={history.hasOlder}
@@ -986,6 +989,7 @@ interface ChatWorkspaceState {
   conversationId: string | null;
   messages: MessagesController;
   displayed: WebchatHistoryMessage[];
+  taskResults: ReturnType<typeof useTaskResultLinks>;
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
@@ -1012,6 +1016,9 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
     () => mergeMessages(messages.history.items, completed ?? []),
     [messages.history.items, completed]
   );
+  const taskResults = useTaskResultLinks(
+    loadedConversation(selection, messages.history), displayed, props.notifications, conversations.viewSignal()
+  );
   const stop = useRunStopBinding(client, auth, run === null ? null : run.runId);
   const changeDraft = useScopedDraft({ conversationId, conversations, pendingSend });
   const actions = useChatWorkspaceActions({
@@ -1029,6 +1036,7 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
     conversationId,
     messages,
     displayed,
+    taskResults,
     run,
     streaming: runEvents.streaming,
     connection: runEvents.connection,
@@ -1038,17 +1046,25 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   };
 }
 
-/** ID 会先于详情和历史发布。当前 Run 的通知还可能先于可展示的完成消息到达。 */
+/** ID 会先于核属详情和历史发布。两者就绪后，才能将通知关联到当前线程。 */
+function loadedConversation(selection: ConversationSelectionSnapshot, history: ConversationHistorySnapshot) {
+  const id = selection.conversationId;
+  if (!id || selection.loading || selection.errorCode !== null ||
+      selection.conversation?.conversation_id !== id || history.conversationId !== id ||
+      history.errorCode !== null || history.historyPage < 1) return null;
+  return selection.conversation;
+}
+
+/** 当前 Run 的通知还可能先于可展示的完成消息到达。 */
 export function readableConversationId(
   visible: boolean,
   selection: ConversationSelectionSnapshot,
   history: ConversationHistorySnapshot,
   run: ActiveRunState | null
 ): string | null {
-  const id = selection.conversationId;
-  if (!visible || !id || selection.loading || selection.errorCode !== null ||
-      selection.conversation?.conversation_id !== id || history.conversationId !== id ||
-      history.errorCode !== null || history.historyPage < 1) return null;
+  const conversation = loadedConversation(selection, history);
+  if (!visible || !conversation) return null;
+  const id = conversation.conversation_id;
   if (run?.conversationId === id && run.status !== 'WAITING_INPUT' && !run.completedMessages.length &&
       !history.items.some(item => item.run_id === run.runId && item.role === 'ASSISTANT')) return null;
   return id;
@@ -1193,6 +1209,7 @@ function workspaceContent(props: ChatWorkspaceProps, state: ChatWorkspaceState) 
         loading={loading}
         messages={state.messages}
         displayed={state.displayed}
+        taskResults={state.taskResults.byEvent}
         run={state.run}
         streaming={state.streaming}
         connection={state.connection}
@@ -1241,7 +1258,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   useStickToBottom(
     state.messages.viewportRef,
     state.streaming?.text ?? '',
-    state.displayed.length,
+    state.displayed.length + state.taskResults.count,
     state.messages.history.loadingOlder
   );
   const { messageArea, composer } = workspaceContent(props, state);

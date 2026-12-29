@@ -990,12 +990,30 @@ const reply=(run_id,event_id='answer')=>({run_id,event_id,role:'ASSISTANT',text:
   const before={writes:[...e.writes],calls:[...e.calls],unread:e.snapshot().unreadCount};
   push('n2','new','RUN_WAITING_INPUT','question');
   push('n3','new','RUN_WAITING_INPUT','other-question');
-  push('n4','new','TASK_RESULT','unseen-task');
+  push('n4','new','TASK_RESULT','answer');
+  push('n5','new','TASK_RESULT','internal-receipt');
   await mark([...old,reply('new','question')],'new');
   const waiting=[...e.writes];
   await mark([...old,reply('new')]);
   await mark([...old,reply('new')]);
-  obs.displayed={before,waiting,writes:e.writes,unread:e.snapshot().unreadCount};
+  obs.displayed={before,waiting,writes:[...e.writes],unread:e.snapshot().unreadCount};
+  await e.controller.markRead('n5');
+  await e.controller.markRead('n5');
+  obs.taskResult={writes:e.writes,unread:e.snapshot().unreadCount};
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(3,{page:1});
+  e.rows=e.rows.map(row=>({...row,kind:'TASK_RESULT',task_id:'task-'+row.id}));
+  await begin(e);
+  const held=deferred();
+  e.beforeWrite=()=>held.promise;
+  const reads=['n1','n2','n1'].map(id=>e.controller.markRead(id));
+  const before=[...e.calls];
+  held.resolve();
+  await Promise.all(reads);
+  obs.taskOverlap={writes:e.writes,before,calls:e.calls,items:e.snapshot().items.map(item=>item.readAt)};
   e.controller.dispose();
 }
 
@@ -1472,7 +1490,12 @@ def test_unseen_reply_stays_unread_until_assistant_message_is_displayed(
 ) -> None:
     assert activity_logic["displayed"] == {
         "before": {"writes": [], "calls": [0], "unread": 1},
-        "waiting": ["n2"], "writes": ["n2", "n1"], "unread": 2,
+        "waiting": ["n2"], "writes": ["n2", "n1"], "unread": 3,
+    }
+    assert activity_logic["taskResult"] == {"writes": ["n2", "n1", "n5"], "unread": 2}
+    assert activity_logic["taskOverlap"] == {
+        "writes": ["n1", "n2"], "before": [0, 1, 2], "calls": [0, 1, 2, 3],
+        "items": ["confirmed-n1", "confirmed-n2", None],
     }
 
 

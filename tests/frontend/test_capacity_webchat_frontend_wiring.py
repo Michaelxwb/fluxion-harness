@@ -118,6 +118,7 @@ REQUIRED_KEYS = (
     "chat.thread.localFailed",
     "chat.workspace.emptyMessages",
     "chat.thread.empty",
+    "chat.thread.taskResult",
     "common.retry",
 )
 
@@ -716,11 +717,16 @@ console.log(JSON.stringify(obs));
 
 RENDER_ENTRY = r"""
 import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import { createInstance } from 'i18next';
 import { initReactI18next, I18nextProvider } from 'react-i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { ChatWorkspace } from '__CHAT_PAGE__';
+import { useTaskResultLinks } from '__TASK_RESULT_LINK__';
+import { ConversationPanelVisible } from '__WORKSPACE_TABS__';
 import { WebchatShell } from '__SHELL__';
 import { createConversationState } from '__CONVERSATION_STATE__';
 import { createClientConfigService } from '__CLIENT_CONFIG__';
@@ -897,7 +903,8 @@ async function i18nFor(locale) {
 }
 
 const renderTree = (i18n, element) =>
-  renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, element));
+  renderToStaticMarkup(React.createElement(I18nextProvider, { i18n },
+    React.createElement(MemoryRouter, null, element)));
 
 const conversationItem = (conversationId, title, lastMessageAt, extra) => ({
   conversation_id: conversationId,
@@ -924,6 +931,17 @@ const notificationItem = () => ({
   created_at: '2026-10-18T17:40:00Z',
   read_at: null
 });
+
+const resultItems = () => [
+  {task_id: 'result-A-123', entry_id: '__ENTRY_B__'},
+  {task_id: 'result-B-456', read_at:'2026-10-19T00:00:00Z'},
+  {task_id: 'unloaded-run', run_id:'another-run'},
+  {task_id: 'other-conversation', conversation_id:'__CONVERSATION_2__'},
+  {task_id: 'other-agent', agent_id:'another-agent'}
+].map((row, index) => ({
+  ...notificationItem(), seq:index+1, id:'result-' + index, kind:'TASK_RESULT',
+  event_id:'internal-receipt-' + index, ...row
+}));
 
 /**
  * 真实控制器（页面 `ChatWorkspace` 的 props 形状）：状态层/控制器由真实 service 驱动，
@@ -1112,18 +1130,20 @@ async function buildScenario(scenario) {
     preview: { createObjectUrl: () => 'blob:preview-293', revokeObjectUrl: () => {} },
     activity: { foreground: () => {} }
   });
-  if (scenario.notifications === true || scenario.notifications === 'empty') {
+  if (scenario.notifications) {
+    const items = scenario.notifications === 'results' ? resultItems() :
+      scenario.notifications === 'empty' ? [] : [notificationItem()];
     http.plan = [
       {
         status: 200,
         data: {
-          items: scenario.notifications === 'empty' ? [] : [notificationItem()],
+          items,
           page: 1,
           page_size: 20,
-          total: scenario.notifications === 'empty' ? 0 : 1,
+          total: items.length,
           through_seq: 9,
           next_seq: 9,
-          unread_count: scenario.notifications === 'empty' ? 0 : 1
+          unread_count: items.filter(item => !item.read_at).length
         }
       }
     ];
@@ -1207,6 +1227,29 @@ export async function renderScenarios(scenarios) {
   }
   return markup;
 }
+
+// 真实 React 挂载，观察器由宿主控制。只给已加载 Run 的一条未读结果注册观察。
+export function mountResults(container, markRead) {
+  const root = createRoot(container);
+  const items = resultItems();
+  const messages = [{run_id:RUN_1,event_id:EVENT_ASSISTANT}];
+  const detail = {conversation_id:CONVERSATION_1,agent_id:AGENT_A};
+  function Results({signal,synchronized}) {
+    const notifications = {snapshot:{items,synchronized},markRead};
+    const links = useTaskResultLinks(detail,messages,notifications,signal);
+    return <ol>{links.byEvent.get(EVENT_ASSISTANT)}</ol>;
+  }
+  return {
+    show(visible,synchronized,signal) {
+      flushSync(() => root.render(<MemoryRouter>
+        <ConversationPanelVisible.Provider value={visible}>
+          <Results signal={signal} synchronized={synchronized}/>
+        </ConversationPanelVisible.Provider>
+      </MemoryRouter>));
+    },
+    close(){root.unmount()}
+  };
+}
 """
 
 RENDER_HARNESS = r"""
@@ -1225,10 +1268,67 @@ const scenarios = JSON.parse(
   await (await import('node:fs/promises')).readFile('./scenarios.json', 'utf8')
 );
 const markup = await mod.renderScenarios(scenarios);
+class Element {
+  ownerDocument=document; nodeType=1; tagName='DIV'; nodeName='DIV'; style={setProperty(){}};
+  appendChild(child){child.parentNode=this}
+  removeChild(child){child.parentNode=null}
+  insertBefore(child){this.appendChild(child)}
+  setAttribute(){} removeAttribute(){} addEventListener(){} removeEventListener(){}
+}
+window.HTMLIFrameElement=Element;
+Object.assign(document,{
+  createElement:()=>new Element(),createElementNS:()=>new Element(),
+  createTextNode:text=>({nodeType:3,nodeValue:text})
+});
+const seen = [], observers = [];
+globalThis.IntersectionObserver = class {
+  constructor(callback) { observers.push(callback); }
+  observe() {}
+  disconnect() {}
+};
+const visible = { isIntersecting: true, intersectionRatio: 1 };
+const view = new AbortController();
+const mounted = mod.mountResults(new Element(), id=>seen.push(id));
+mounted.show(false,true,view.signal);
+mounted.show(true,false,view.signal);
+markup.observersWhileHidden = observers.length;
+mounted.show(true,true,view.signal);
+const notify = observers[0];
+notify([visible, { isIntersecting:false, intersectionRatio:0 }]);
+notify([{ isIntersecting:true, intersectionRatio:0 }]);
+notify([{ isIntersecting:true, intersectionRatio:0.1 }]);
+document.visibilityState = 'hidden';
+notify([visible]);
+mounted.show(true,false,view.signal);
+document.visibilityState = 'visible';
+notify([visible]);
+mounted.show(true,true,view.signal);
+mounted.show(false,true,view.signal);
+observers[1]([visible]);
+mounted.show(true,true,view.signal);
+view.abort();
+observers[2]([visible]);
+markup.beforeShow = [...seen];
+mounted.show(true,true,new AbortController().signal);
+observers[3]([visible]);
+observers[3]([visible]);
+mounted.close();
+markup.observers = observers.length;
+markup.seen = seen;
 console.log(JSON.stringify(markup));
 """
 
 SCENARIOS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "task-results",
+        "locale": "zh-CN",
+        "kind": "workspace",
+        "selected": CONVERSATION_1,
+        "messages": "list",
+        "draft": False,
+        "run": False,
+        "notifications": "results",
+    },
     {
         "id": "zh-CN-ready",
         "locale": "zh-CN",
@@ -1396,6 +1496,8 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     entry.write_text(
         _fill(
             RENDER_ENTRY.replace("__CHAT_PAGE__", str(CHAT_PAGE_TSX))
+            .replace("__TASK_RESULT_LINK__", str(COMPONENTS / "TaskResultLink.tsx"))
+            .replace("__WORKSPACE_TABS__", str(COMPONENTS / "WebchatWorkspaceTabs.tsx"))
             .replace("__SHELL__", str(SHELL_TSX))
             .replace("__CONVERSATION_STATE__", str(CONVERSATION_STATE_TS))
             .replace("__CLIENT_CONFIG__", str(CLIENT_CONFIG_TS))
@@ -1553,6 +1655,23 @@ def test_b293_workspace_renders_every_surface_from_real_controllers(
         assert 'data-drawer-open="true"' in markup, f"{scenario}: 抽屉状态必须落到 DOM"
     # 语言真的生效：两侧工作区标记相同、文案不同（不复制中文词条）。
     assert rendered["zh-CN-ready"]["workspace"] != rendered["en-US-ready"]["workspace"]
+
+
+def test_task_results_link_only_loaded_runs_and_read_only_visible_notices(
+    rendered: dict[str, Any],
+) -> None:
+    markup = rendered["task-results"]["workspace"]
+    assert markup.count('data-testid="chat-message-item"') == 2
+    assert markup.count('class="chat-task-result"') == 2
+    assert markup.index(ASSISTANT_MESSAGE_TEXT) < markup.index("后台任务 result-A 已有结果")
+    for task in ("result-A-123", "result-B-456"):
+        assert markup.count(f'href="/chat/tasks?view=background&amp;taskId={task}"') == 1
+    for hidden in ("unloaded-run", "other-conversation", "other-agent", "internal-receipt-"):
+        assert hidden not in markup
+    assert rendered["observersWhileHidden"] == 0
+    assert rendered["observers"] == 4
+    assert rendered["beforeShow"] == []
+    assert rendered["seen"] == ["result-0"]
 
 
 def test_b102_empty_lists_and_empty_children_render_explicit_states(

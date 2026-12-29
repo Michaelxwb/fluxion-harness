@@ -281,6 +281,41 @@ async def test_approved_dispatch_inherits_only_live_prior_writes(async_tool_data
 
 
 
+@pytest.mark.parametrize("proven", [True, False])
+async def test_prior_plain_text_skill_only_blocks_when_completion_is_unverified(
+    async_tool_database, proven: bool,
+) -> None:
+    from muad_agent_core.agent.termination import FailureState
+    from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+    from muad_agent_core.tools.outcome import tool_event_outcome
+    from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
+    from muad_agent_runtime.application.skill_tools import _skill_tool_result
+
+    factory, _, _, run, identity = await running_source(async_tool_database)
+    run.lease_owner = identity.owner
+    run.execution_epoch = 1
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.SUCCEEDED, exit_code=0, stdout="report",
+        execution_started=True, process_completed=proven,
+    )
+    outcome = _skill_tool_result(result, ()).outcome
+    targets = ["skill:report", "platform:shared"]
+    scope = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=uuid4())
+    async with factory.begin() as session:
+        session.add_all([
+            CanonicalEvent(**scope, seq=1, event_type="TOOL_CALL_STARTED", payload_json={
+                "tool_call_id": "c", "name": "execute", "effect": "EXTERNAL", "write_targets": targets,
+            }),
+            CanonicalEvent(**scope, seq=2, event_type="TOOL_CALL", payload_json={
+                "tool_call_id": "c", "state": "COMPLETED", "tool_name": "execute",
+                "handler_entered": True, "outcome": tool_event_outcome(outcome).model_dump(mode="json"),
+            }),
+        ])
+    checkpoint, _, _ = await execution_checkpoint(factory, run, policy_json={})
+    state = FailureState.from_payload(checkpoint.failure_state)
+    assert state.unknown_write_targets == (set() if proven else set(targets))
+
+
 @pytest.mark.parametrize("binding", ["valid", "wrong-task", "wrong-operation"])
 async def test_handoff_requires_both_operation_and_task_bindings(async_tool_database, binding: str) -> None:
     from muad_agent_core.agent.termination import FailureState

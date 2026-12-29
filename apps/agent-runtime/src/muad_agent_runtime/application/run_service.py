@@ -5667,7 +5667,12 @@ class RunService:
     ) -> tuple[str, str, int]:
         locale = await submission_reply_locale(session, current, submission_id)
         partial, generation = await partial_submission_reply(session, current, submission_id)
-        suffix = render_finalization(facts, locale=locale, include_technical=False)
+        submitted = await _tasks_for_failure_receipt(
+            session, current, submission_id, facts.termination.error_code,
+        )
+        suffix = render_finalization(
+            facts, locale=locale, include_technical=False, submitted_task_ids=submitted,
+        )
         delta = f"\n\n{suffix}" if partial else suffix
         return partial + delta, delta, generation
 
@@ -6028,26 +6033,47 @@ class RunService:
         return _TailStop(stop=True)
 
 
-async def _submitted_detached_task(session: AsyncSession, run: RunRecord) -> bool:
-    """本 Run 是否已受理过 DETACH 后台任务（结果由任务自己投递）。
+def _bound_detached_task_ids(run: RunRecord) -> sa.Select[tuple[uuid.UUID | None]]:
+    """只信任调度器或结果回执绑定的任务编号，不能从模型的工具参数推断。"""
+    return sa.select(ToolOperation.task_id).where(
+        ToolOperation.tenant_id == run.tenant_id,
+        ToolOperation.run_id == run.id,
+        ToolOperation.completion_mode == CompletionMode.DETACH,
+        ToolOperation.task_id.is_not(None),
+        ToolOperation.is_deleted == sa.false(),
+    )
 
-    不能再看模型工具参数：`execute` 不再暴露 `completion_mode`。以 operation 的真实受理状态
-    为准，历史 JOIN 任务不会被误判；DETACH 的终态正文只是"任务已受理"，再按 Run 终态外发
-    就是同一条结果两条消息。
-    """
-    return (
-        await session.scalar(
-            sa.select(ToolOperation.id)
-            .where(
-                ToolOperation.tenant_id == run.tenant_id,
-                ToolOperation.run_id == run.id,
-                ToolOperation.completion_mode == CompletionMode.DETACH,
-                ToolOperation.task_id.is_not(None),
-                ToolOperation.is_deleted == sa.false(),
-            )
-            .limit(1)
-        )
-    ) is not None
+
+async def _submitted_detached_task(session: AsyncSession, run: RunRecord) -> bool:
+    """DETACH 的结果由任务自己投递，成功的 Run 终态不再重复外发。"""
+    return await session.scalar(_bound_detached_task_ids(run).limit(1)) is not None
+
+
+async def _tasks_for_failure_receipt(
+    session: AsyncSession, run: RunRecord, submission_id: uuid.UUID, error_code: str | None,
+) -> tuple[uuid.UUID, ...]:
+    """续答沿用 Run。以本次提交的工具启动事件定位后台任务，排除旧轮次和迟到受理。"""
+    if error_code not in {
+        ErrorCode.MODEL_CALL_OUTCOME_UNKNOWN, ErrorCode.MODEL_UNAVAILABLE, ErrorCode.MODEL_EMPTY_REPLY,
+    }:
+        return ()
+    calls = sa.select(CanonicalEvent.payload_json["tool_call_id"].astext).where(
+        CanonicalEvent.tenant_id == run.tenant_id,
+        CanonicalEvent.conversation_id == run.conversation_id,
+        CanonicalEvent.run_id == run.id,
+        CanonicalEvent.submission_id == submission_id,
+        CanonicalEvent.event_type == "TOOL_CALL_STARTED",
+        CanonicalEvent.is_deleted.is_(False),
+    )
+    tasks = _bound_detached_task_ids(run).where(
+        ToolOperation.actor_user_id == run.user_id,
+        ToolOperation.source_tool_call_id.in_(calls),
+        ToolOperation.status.not_in((
+            OperationStatus.SUBMIT_PENDING, OperationStatus.LATE,
+            OperationStatus.CANCELLED, OperationStatus.FAILED,
+        )),
+    ).order_by(ToolOperation.create_time, ToolOperation.id)
+    return tuple(task for task in await session.scalars(tasks) if task is not None)
 
 
 def _error_code_for(exc: Exception) -> str:

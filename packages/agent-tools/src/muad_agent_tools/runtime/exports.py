@@ -8,6 +8,7 @@ link or a fallback URL.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -130,6 +131,8 @@ class ExecutionExportTool:
         lookup: ExecutionLookupPort,
         writer: ArtifactWritePort,
         delivery: DeliveryPort,
+        user_text: str = "",
+        restore_submission_id: uuid.UUID | None = None,
         trace_id: str = "",
     ) -> None:
         self._tenant_id = tenant_id
@@ -141,6 +144,10 @@ class ExecutionExportTool:
         self._writer = writer
         self._delivery = delivery
         self._trace_id = trace_id
+        self._user_text = user_text
+        self._restore_submission_id = restore_submission_id
+        self._target_lock = asyncio.Lock()
+        self._target_required = False
 
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -213,20 +220,40 @@ class ExecutionExportTool:
             raise _invalid("format must be zip or json")
         store_format = store_format.lower()
 
-        if kind == "run" and execution_id is None:
-            execution_id = await self._lookup.latest_terminal_run(
-                tenant_id=self._tenant_id,
-                conversation_id=self._conversation_id,
-                exclude_run_id=self._current_run_id,
-                outcome=outcome,
-            )
-            if execution_id is None:
-                raise ToolError(
-                    "EXPORT_TARGET_REQUIRED",
-                    "no matching terminal Run in this conversation; provide a Run ID",
-                )
-
+        if kind == "run":
+            execution_id = await self._run_target(execution_id, outcome)
         assert execution_id is not None
+        return await self._export(kind, execution_id, store_format)
+
+    async def _run_target(self, execution_id: uuid.UUID | None, outcome: TerminalRunOutcome) -> uuid.UUID:
+        # Keep the miss across model retries and takeovers until the next user submission.
+        async with self._target_lock:
+            if self._restore_submission_id is not None:
+                self._target_required = await self._lookup.prior_target_miss(
+                    tenant_id=self._tenant_id, conversation_id=self._conversation_id,
+                    run_id=self._current_run_id, submission_id=self._restore_submission_id,
+                )
+                self._restore_submission_id = None
+            if execution_id is not None:
+                if not self._target_required or re.search(
+                    rf"(?<![0-9a-f])(?:{execution_id}|{execution_id.hex})(?![0-9a-f])", self._user_text, re.I,
+                ):
+                    return execution_id
+            elif not self._target_required:
+                found = await self._lookup.latest_terminal_run(
+                    tenant_id=self._tenant_id, conversation_id=self._conversation_id,
+                    exclude_run_id=self._current_run_id, outcome=outcome,
+                )
+                if found is not None:
+                    return found
+                self._target_required = True
+            raise ToolError(
+                "EXPORT_TARGET_REQUIRED",
+                "no matching terminal Run in this conversation; ask the user for a Run ID "
+                "or confirmation to change the filter. Do not select a different record.",
+            )
+
+    async def _export(self, kind: str, execution_id: uuid.UUID, store_format: str) -> ToolResult:
         relative_path = f"exports/{kind}/{execution_id}.{store_format}"
         existing = await self._writer.find(
             relative_path=relative_path, source=ExportArtifactSource.EXECUTION
@@ -237,16 +264,14 @@ class ExecutionExportTool:
         try:
             exported = (
                 await self._console.export_run(
-                    tenant_id=self._tenant_id,
-                    run_id=execution_id,
+                    tenant_id=self._tenant_id, run_id=execution_id,
                     store_format=store_format,
                     locale=self._locale,
                     trace_id=self._trace_id,
                 )
                 if kind == "run"
                 else await self._console.export_task(
-                    tenant_id=self._tenant_id,
-                    task_id=execution_id,
+                    tenant_id=self._tenant_id, task_id=execution_id,
                     store_format=store_format,
                     locale=self._locale,
                     trace_id=self._trace_id,
@@ -526,6 +551,8 @@ def register_execution_export_tool(
     lookup: ExecutionLookupPort,
     writer: ArtifactWritePort,
     delivery: DeliveryPort,
+    user_text: str = "",
+    restore_submission_id: uuid.UUID | None = None,
     trace_id: str = "",
 ) -> bool:
     if not execution_export_enabled(skills):
@@ -539,6 +566,8 @@ def register_execution_export_tool(
         lookup=lookup,
         writer=writer,
         delivery=delivery,
+        user_text=user_text,
+        restore_submission_id=restore_submission_id,
         trace_id=trace_id,
     ).register(registry)
     return True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from muad_agent_core.agent.termination import (
@@ -46,6 +47,18 @@ def test_pending_non_query_failure_is_disclosed_after_completion() -> None:
     disclosure = render_pending_failure(facts)
     assert "补充说明" in disclosure and "登录" in disclosure
     assert "PLATFORM_AUTH_REJECTED" not in disclosure
+
+
+def test_model_failure_with_detached_task_distinguishes_submission_from_completion() -> None:
+    facts = build_finalization_facts(error_code="MODEL_CALL_OUTCOME_UNKNOWN", snapshot=None)
+    task_id = uuid4()
+    text = render_finalization(
+        facts, locale="en-US", include_technical=False, submitted_task_ids=(task_id,),
+    )
+    assert "Background task submission confirmed" in text and str(task_id) in text
+    assert "reply was interrupted" in text and "Task Center" in text
+    assert "Do not resubmit" in text and "retry" not in text.lower()
+    assert "completed" not in text.lower() and "MODEL_CALL_OUTCOME_UNKNOWN" not in text
 
 
 def _facts(*, reason_status="NO_PROGRESS", error_code="RUN_NO_PROGRESS", records=(), snapshot=None):
