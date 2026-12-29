@@ -57,6 +57,7 @@ from muad_agent_core.model.model_images import (
     input_tokens_for_reservation,
     prepared_images,
 )
+from muad_agent_core.model.provider import ModelUsage
 from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore, workspace_layout_from_settings
 from muad_agent_core.skill import DraftShellRunner
@@ -1354,6 +1355,8 @@ class _ModelAuditKwargs(TypedDict):
     retry_reason: str | None
     input_tokens: int | None
     output_tokens: int | None
+    cached_tokens: int | None
+    dispatched: bool | None
     latency_ms: int | None
     status: str
     error_code: str | None
@@ -1422,7 +1425,8 @@ class AuditedModelProvider:
         started = time.monotonic()
         emitted = _Emitted()
         try:
-            response = await self._call_inner(request, on_delta, emitted)
+            observed_request = replace(request, observe_usage=emitted.observe)
+            response = await self._call_inner(observed_request, on_delta, emitted)
         except Exception as exc:
             await self._record_failure_for(started, emitted, exc)
             raise
@@ -1436,6 +1440,7 @@ class AuditedModelProvider:
             message=None,
             input_tokens=response.input_tokens,
             output_tokens=response.output_tokens,
+            cached_tokens=response.cached_tokens,
         )
         self._attempt = 0
         return response
@@ -1506,6 +1511,9 @@ class AuditedModelProvider:
             retry_reason=retry_reason,
             error_code=error_code,
             message=message,
+            input_tokens=emitted.usage.input_tokens,
+            output_tokens=emitted.usage.output_tokens,
+            cached_tokens=emitted.usage.cached_tokens,
         )
 
     def _note_partial_output(self, emitted: _Emitted) -> None:
@@ -1523,6 +1531,7 @@ class AuditedModelProvider:
         message: str | None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        cached_tokens: int | None = None,
     ) -> None:
         attempt = self._ledger.take() if self._ledger is not None else self._attempt
         self._attempt += 1
@@ -1534,6 +1543,8 @@ class AuditedModelProvider:
             "retry_reason": retry_reason,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens,
+            "dispatched": True if status == "OK" or input_tokens is not None else None,
             "latency_ms": int((time.monotonic() - started) * 1000),
             "status": status,
             "error_code": error_code,
@@ -1580,6 +1591,10 @@ class _Emitted:
 
     value: bool = False
     closed: bool = False
+    usage: ModelUsage = field(default_factory=ModelUsage)
+
+    def observe(self, usage: ModelUsage) -> None:
+        self.usage = usage
 
 
 class _RotationRace(Exception):
@@ -2062,6 +2077,8 @@ class PooledModelProvider:
             retry_reason=retry_reason,
             input_tokens=None,
             output_tokens=None,
+            cached_tokens=None,
+            dispatched=False if retry_reason != "LEASE_LOST" else None,
             latency_ms=None,
             status=status,
             error_code=error_code,

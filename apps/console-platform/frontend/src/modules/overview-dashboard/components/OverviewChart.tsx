@@ -16,7 +16,7 @@ export function OverviewChart({ option }: { option: EChartsReactProps['option'] 
     if (!host) return;
     const resize = () => {
       const instance = chartRef.current?.getEchartsInstance();
-      instance?.resize();
+      instance?.resize({ width: 'auto', height: 'auto' });
     };
     const observer = new ResizeObserver(() => requestAnimationFrame(resize));
     observer.observe(host);

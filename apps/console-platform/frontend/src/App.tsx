@@ -138,6 +138,8 @@ export default function App() {
         }
       >
         <Route index element={<OverviewPage />} />
+        <Route path="usage" element={<Navigate to="/?tab=usage" replace />} />
+        <Route path="overview/usage" element={<Navigate to="/?tab=usage" replace />} />
         <Route path="overview/egress" element={<Navigate to="/egress" replace />} />
         <Route path="egress" element={<EgressManagementPage />} />
         <Route path="agents" element={<AgentPage />} />
