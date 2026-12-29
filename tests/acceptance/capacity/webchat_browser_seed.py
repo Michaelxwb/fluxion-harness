@@ -612,7 +612,7 @@ async def renotify(args: argparse.Namespace) -> dict[str, Any]:
 async def seed_task_result(args: argparse.Namespace) -> dict[str, Any]:
     """外部任务结果入箱（E-109）：真实 Task/操作/受理结果行 + **真实产品服务**写 TASK_RESULT 通知。
 
-    Task 结果在页面上的可见形态就是收件箱通知（kind=TASK_RESULT，`summary` 由读取层投影）；
+    会话内结果入口绑定到原始消息及后台任务终态回执，收件箱通知负责未读状态。
     「待核实」是 Task 行的终态事实（`status=FAILED` + `error_code=TASK_RESULT_UNVERIFIED` +
     `attempt=1`），本原语把两件事都写成真实行/真实服务回执：通知经
     `ChannelNotificationQueryService.register_task_result`（与 Worker 投递同一入口）核验
@@ -657,6 +657,11 @@ async def seed_task_result(args: argparse.Namespace) -> dict[str, Any]:
             )
             await session.flush()
             conversation.last_run_id = run_id
+            for role, text in (("USER", "请帮我在后台核对报表。"), ("ASSISTANT", "已提交后台核对任务。")):
+                await _append_message(
+                    session, tenant_id=args.tenant, conversation_id=conversation.id,
+                    run_id=run_id, role=role, text=text,
+                )
             receipt_event_id = uuid.uuid4()
             receipt_seq = await EventWriter(session).append(
                 tenant_id=args.tenant,
@@ -667,6 +672,7 @@ async def seed_task_result(args: argparse.Namespace) -> dict[str, Any]:
                 event_id=receipt_event_id,
             )
             operation_id = uuid.uuid4()
+            inbox_event_id = uuid.uuid4()
             session.add(
                 ToolOperation(
                     id=operation_id,
@@ -676,6 +682,7 @@ async def seed_task_result(args: argparse.Namespace) -> dict[str, Any]:
                     source_tool_call_id=f"seed-task-call-{task_id.hex[:8]}",
                     completion_mode="DETACH",
                     status="RESULT_RECEIVED",
+                    terminal_event_id=inbox_event_id,
                     task_id=task_id,
                     task_snapshot_hash=uuid.uuid4().hex,
                     submission_json={"skill_key": "seed-external-write"},
@@ -686,7 +693,7 @@ async def seed_task_result(args: argparse.Namespace) -> dict[str, Any]:
             session.add(
                 ToolResultInbox(
                     tenant_id=args.tenant,
-                    event_id=uuid.uuid4(),
+                    event_id=inbox_event_id,
                     run_id=run_id,
                     operation_id=operation_id,
                     task_id=task_id,
@@ -722,7 +729,6 @@ async def seed_task_result(args: argparse.Namespace) -> dict[str, Any]:
                     snapshot_hash=uuid.uuid4().hex,
                     idempotency_key=f"seed-task-{task_id.hex[:8]}",
                     attempt=1,
-                    delivery_key=f"task:{task_id}:final",
                     started_at=now,
                     finished_at=now,
                 )

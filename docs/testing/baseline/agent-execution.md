@@ -33,11 +33,13 @@
 
 1. 在企微或网页运行 BL-AGT-01 的请求，改为 `seconds=30`。确认技能已启动且仍在等待，发 `/stop` 或点击「停止生成」并确认。
 2. 等过原定完成时刻，重开会话，问 `刚才的运行是什么状态？只查状态，不要重新执行。`
-3. 保持同一会话，明确要求重新执行一次短样本，确认只新增一次调用。另用一个运行期限短于等待时间的测试 Agent 重做长样本，等其自然到期。
+3. 保持同一会话。确认上次操作未执行或已有可信结果后，明确要求执行一次短样本，核对只新增一次调用。
+4. 另用运行期限短于等待时间的隔离 Agent 重做长样本。让不可安全重试的写操作已启动但没有结果回执，等运行自然到期。核对提示，再问 `请把等待时间改成两秒，再做一次刚才的操作。` 核对同一写入目标的实际调用次数。
+5. 在同一会话明确请求一个不涉及该写入目标的短调用。另做一轮只有只读调用的超时对照。
 
-**应该看到**　主动停止后追问须明确回答运行已取消。若没有收到工具结果，只能说工具操作是否生效未知。期限到达说明超时。两轮都没有迟到的成功答复和新文件，只有明确的新请求才再次调用。
+**应该看到**　主动停止后追问须明确回答运行已取消。没有工具回执时，工具操作是否生效仍未知。自然到期应说明超时。若写入结果未确认，应提示先核对，改变等待时间或明确要求再做一次均不能绕过保护。独立目标的短调用只执行一次，纯只读超时可以提示重试。两轮都没有迟到的成功答复和新文件。
 
-**算失败**　取消后仍在运行、产物迟到、追问触发重跑、期限失败显示为用户取消，或后续会话一直被占用。
+**算失败**　取消后仍在运行、产物迟到、追问触发重跑、期限失败显示为用户取消、写入结果未知时提示直接重试或实际重复派发，或后续会话一直被占用。
 
 ### BL-AGT-03 同轮多个工具倒序返回
 
@@ -244,6 +246,14 @@
 
 | 日期 | 构建/镜像 | 数据库版本 | 跑了哪些场景 | 结果 | 证据 |
 |---|---|---|---|---|---|
+| 2026-12-29 | `d97d0767` + 本地修复 | 0073 隔离库 | BL-AGT-02 到期提示专项回归 | 等待中到期与执行中到期均通过。写入未确认或证据读取失败时提示先核对，后者仍能结束运行。只读和结果已知的对照通过。未重跑真实模型整场景。 | `tests/agent_runtime/test_finalization_funnel.py` 中的 deadline 用例 |
+| 2026-12-29 | 当前工作区 HEAD `d97d0767`（本地 dev 栈，非隔离） | 0073 | BL-AGT-01 另一账号等待期间聊天；BL-AGT-02 短期限 Agent 自然到期；BL-AGT-22 静态/缺契约/非法入口/SS-R016；BL-AGT-30 编辑弹窗与权限；BL-AGT-31 Console 详情/重试/中英文 | **AGT-01 通过**：Jahan 运行 WAITING_TOOL 时 Jahan02 独立会话 1.8s 完成“另一账号等待期间正常”，Jahan 随后 seconds=20 正常完成短码与 report.txt 11B 一份。**AGT-02 部分通过/待评估**：将 demo01 临时设置 deadline_ms=20000（测完恢复 `{}`）运行 seconds=30，观察到 RUN_WAITING_TOOL 后自然到期 RUN_DEADLINE_EXCEEDED，历史提示“本轮执行超过期限”且 33s 无迟到助手消息/附件；但到期后同会话明确新短调用被 `TOOL_RETRY_UNSAFE` 阻断，未实际再次调用。**AGT-22 部分通过**：静态资源包 Console 导入 200 + Review 0 error；scripts/render.mjs 缺契约导入 400/Review SS-R004；合法 JS 入口绑定 demo01 后调用被当前 dev 拒绝 `SKILL_EXECUTION_FAILED: JavaScript requires an isolated sandbox` 且未改跑备用 Python（B 执行/备用 A 对照需 Linux 隔离实例）；不存在/HTML/包外入口新版本均 400 拒绝且中英文 msg 区分，当前 artifact 保持 c44a6a09/1.0.0 未变，重新调用仍指向 JS 入口；模板改参数名 Review 报 SS-R016，修正与动态循环入口均无 SS-R016。**AGT-30 通过**：列表/默认详情/页面正文/localStorage/日志/config_audit_log 均无密钥测试串；编辑加载中字段与保存禁用，放行回显 A；仅改上限或清空密钥保存 PUT 均省略 api_key（重开仍 A）；模拟保存失败提示“保存失败”（服务端实际已提交 max_inflight=3/rev4），替换 A2 后 API 核对 A=A2/B 不变；延迟 A 编辑读取后取消改开 B，迟到响应不覆盖 B；BUILDER 403、匿名 401；临时凭据删除、builder 软删。**AGT-31 通过**：临时 Agent 根/嵌套 api_key 响应与页面均脱敏、普通 max_turns/region 可读、详情只读；空配置 Agent 显示“未配置运行参数”；丢弃详情响应显示加载失败/重试，重试恢复 B 正确详情；设置页中文“新运行生效”/英文“Applies to new runs”切换并恢复；临时 Agent 删除 | `.data/acceptance/testing-baseline-20261229/`（`blagt01-evidence.json`、`blagt02-evidence.json`、`blagt22-evidence.json`、`blagt30-evidence.json`、`blagt31-evidence.json`、`screenshots/`） |
+| 2026-12-29 | 当前工作区 HEAD `d97d0767`（本地 dev 栈，非隔离） | 0073 | BL-AGT-21（同草稿 ID 两窗口 CAS、省略/非法 expected_revision、合法编辑） | **通过**：notes.md revision 2 时 A 写入短码 A 得 rev3；B 用旧 rev2 写入得 409 DRAFT_REVISION_CONFLICT，重读仍为 A；工具按 draft_id 省略 expected_revision 返回 `write: missing expected_revision; read the draft for its current revision and pass expected_revision, or address the draft by key`，传 0 返回 `SCHEMA_INVALID: expected_revision must be >= 1; example: expected_revision = 1`，两次后仍 rev3/A；最新 rev3 合法编辑成功得 rev4，草稿写入未影响已发布 `baseline-auth-fail`（current artifact 仍 47ad3001…）；临时草稿与绘图会话已清理 | `.data/acceptance/testing-baseline-20261229/`（`blagt21-evidence.json`） |
+| 2026-12-29 | 当前工作区 HEAD `81b01df6`（本地 dev 栈，非隔离） | 0073 | BL-AGT-10（uat-self-correct 两次入参纠正；uat-fail-retryable 持续失败收尾），WebChat 浏览器 | 首轮阻塞（环境夹具过期）：dev 已导入 2026-11-27/28 的 1.0.0 包 stderr 缺 `ok:false`，平台判 `SKILL_OUTPUT_CONTRACT_VIOLATION` 且重试被 `TOOL_RETRY_UNSAFE` 阻断；经 Console API 追加仓库当前包 1.0.1 后复跑通过：ACME→`UAT_CUSTOMER_UNKNOWN`→1001 成功列出 10.0.0.1/10.0.0.2，`UAT_ALWAYS_FAIL` 可重试失败仅执行 1 次并收尾（未打开 Console 执行报告页/未做中英文收尾对照） | `.data/acceptance/testing-baseline-20261229/`（`blagt10-evidence.json`、`environment.json`、`screenshots/`） |
+| 2026-12-29 | 当前工作区 HEAD `81b01df6`（本地 dev 栈，非隔离） | 0073 | WebChat：BL-AGT-01（local-wait-skill 短/长同步调用、pad=1500/6000、等待中刷新恢复）、BL-AGT-02（seconds=30 等待中停止、过原定 30s 无迟到结果、状态追问不重跑、新短调用） | 部分通过：BL-AGT-01 短调用无等待直接完成；长调用均 `RUN_WAITING_TOOL=1/RUN_RESUMED=1`、execute 1 次、report.txt 11 B、短码 `WAIT-20261229-K7Q2` 正确，等待中刷新后自动恢复完成；另一账号等待期间发消息未测。BL-AGT-02 停止后 Run `CANCELLED`、33s 无迟到答复/附件，追问未重新执行（回答措辞“状态无法确认（用户取消）”），新短调用完成；期限短于等待的独立 Agent 未测。测试夹具 `local-wait-skill` 已导入并绑定 demo01 | `.data/acceptance/testing-baseline-20261229/`（`blagt01-evidence.json`、`blagt02-evidence.json`、`fixtures/local-wait-skill.zip`、`environment.json`、`screenshots/`） |
+| 2026-12-29 | 当前工作区 HEAD `81b01df6`（本地 dev 栈，非隔离） | 0073 | 第三批 WebChat：BL-AGT-11（baseline-auth-fail / baseline-bad-envelope 聊天执行）、BL-AGT-12（baseline-resource-reader read_skill_resource 分页/纠错/非法字段） | 部分通过：BL-AGT-11 甲返回 `PLATFORM_AUTH_REJECTED/platform login failed/retryable=false`，乙判 `SKILL_OUTPUT_CONTRACT_VIOLATION` 并提示管理员检查失败输出，二者区分清楚且各只执行 1 次；智能计划/授权导出/历史缺契约版本预检未测。BL-AGT-12 正式技能 short 281 行一次读完、large 214 行续读 1 次至 `truncated=false`；`offset_line=-1` 报 `SCHEMA_INVALID` 含合法范围与示例，改 0/3 行成功；独立读 large 第 1 行成功；`max_hits=NOT_A_FIELD_VALUE_7Q` 报错不回显非法值；草稿 `skill_draft read` 与越界合法偏移未测 | `.data/acceptance/testing-baseline-20261229/`（`blagt11-evidence.json`、`blagt12-evidence.json`、`fixtures/baseline-*.zip`、`environment.json`、`screenshots/`） |
+
+| 2026-12-29 | 当前工作区 HEAD `81b01df6`（本地 dev 栈，非隔离） | 0073 | 第五批 Console API：BL-AGT-30 物理 Key 查看/编辑、BL-AGT-31 Agent 运行配置脱敏 | 部分通过：BL-AGT-30 临时凭据列表/默认详情不含 api_key，`include_secret=true` 仅 ADMIN 可读且 `Cache-Control:no-store`，只改 max_inflight 省略 api_key 保留原 A，替换为 B 后仅 B；匿名读取 401；未做 UI 弹窗/保存失败/普通账号 403/审计日志。BL-AGT-31 临时 Agent 响应保留 budget.max_turns=3，根/嵌套 api_key 测试串均未出现，空配置 Agent 返回 `{}`；未做 Console 页面/失败重试/中英文生效范围 | `.data/acceptance/testing-baseline-20261229/`（`blagt30-evidence.json`、`blagt31-evidence.json`） |
 
 ## 六、变更记录
 

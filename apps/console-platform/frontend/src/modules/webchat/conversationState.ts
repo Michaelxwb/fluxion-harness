@@ -101,6 +101,7 @@ export interface ConversationSelectionSnapshot {
 export interface ConversationHistorySnapshot {
   conversationId: string | null;
   items: WebchatHistoryMessage[];
+  taskResults: Record<string, string[]>;
   historyPage: number;
   throughSeq: number | null;
   scrollAnchor: MessageScrollAnchor | null;
@@ -216,16 +217,7 @@ export interface ConversationStateService {
 
 type ConversationStateListener = (snapshot: ConversationStateSnapshot) => void;
 
-interface ScopedHistoryState {
-  items: WebchatHistoryMessage[];
-  historyPage: number;
-  throughSeq: number | null;
-  scrollAnchor: MessageScrollAnchor | null;
-  anchorShift: number;
-  loadingOlder: boolean;
-  hasOlder: boolean;
-  errorCode: string | null;
-}
+type ScopedHistoryState = Omit<ConversationHistorySnapshot, 'conversationId'>;
 
 interface ScopedConversationState {
   draft: string;
@@ -349,6 +341,7 @@ export function chatConversationSearch(conversationId: string | null): string {
 function emptyHistory(): ScopedHistoryState {
   return {
     items: [],
+    taskResults: {},
     historyPage: 0,
     throughSeq: null,
     scrollAnchor: null,
@@ -738,6 +731,7 @@ function applyFirstHistory(
   const scope = touchScope(runtime, conversationId);
   scope.history = {
     items: mergeHistoryMessages([], page.items),
+    taskResults: page.task_results ?? {},
     historyPage: page.page,
     throughSeq: page.through_seq,
     scrollAnchor: null,
@@ -832,6 +826,7 @@ function applyOlderPage(
   const merged = applyOlderHistoryPage(scope.history.items, page.items, scope.history.scrollAnchor);
   scope.history = {
     items: merged.items,
+    taskResults: { ...scope.history.taskResults, ...page.task_results },
     historyPage: page.page,
     throughSeq: scope.history.throughSeq,
     scrollAnchor: scope.history.scrollAnchor,

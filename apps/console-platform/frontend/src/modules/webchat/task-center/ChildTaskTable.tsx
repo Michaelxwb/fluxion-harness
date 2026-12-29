@@ -1,7 +1,7 @@
 /**
  * 子任务表（design frontend §3.3 CMP-03、§3.6；TASK-005）。
  *
- * 分页事实由服务端给；本组件只渲染当前页。失败行置红并显示首行摘要（≤200 字符），
+ * 分页事实由服务端给；本组件只渲染当前页。失败行置红并按码显示本地化摘要，
  * 完整原文要打开该子任务的执行详情——表格不伪造不存在的字段。
  */
 
@@ -13,6 +13,7 @@ import { PaginationFooter } from '../../../components/common/PaginationFooter';
 import type { TaskChildItem } from '../types';
 import { ExecutionStatusTag } from './labels';
 import type { AsyncPhase } from './taskCenterState';
+import { taskFailureReason } from './taskResult';
 
 export interface ChildTaskTableProps {
   items: readonly TaskChildItem[];
@@ -25,11 +26,6 @@ export interface ChildTaskTableProps {
   onPage(page: number): void;
   onSelectChild(taskId: string): void;
   onRetry(): void;
-}
-
-function summary(item: TaskChildItem): string {
-  const value = (item.error_message_summary ?? '').trim();
-  return value.length > 200 ? `${value.slice(0, 200)}…` : value;
 }
 
 export function ChildTaskTable(props: ChildTaskTableProps) {
@@ -86,7 +82,7 @@ export function ChildTaskTable(props: ChildTaskTableProps) {
             </thead>
             <tbody>
               {props.items.map((item) => {
-                const detail = summary(item);
+                const detail = item.status === 'FAILED' ? taskFailureReason(t, item.error_code) : '';
                 return (
                   <tr
                     key={item.task_id}

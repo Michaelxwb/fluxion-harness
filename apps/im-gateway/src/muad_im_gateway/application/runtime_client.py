@@ -525,6 +525,7 @@ class RuntimeClient:
         page: int,
         page_size: int | None,
         through_seq: int | None,
+        include_task_results: bool = False,
     ) -> dict[str, Any]:
         """API-09 固定水位分页（首屏冻结、后页沿用；游标语义由 Owner 裁决，跨入口按 user + Agent）。"""
         params = {
@@ -535,6 +536,8 @@ class RuntimeClient:
             params["page_size"] = str(page_size)
         if through_seq is not None:
             params["through_seq"] = str(through_seq)
+        if include_task_results:
+            params["include_task_results"] = "true"
         return await self._get_internal_json(
             INTERNAL_MESSAGES_PATH.format(conversation_id=conversation_id), tenant_id, params
         )

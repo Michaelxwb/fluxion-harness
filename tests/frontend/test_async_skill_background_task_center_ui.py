@@ -13,7 +13,7 @@ service、真实共享传输经仓库内 esbuild 编译并由 node 执行；展�
   「N 项中 M 项失败」。
 - **产物交付**：`deliveries[]` 按目标展示；字段缺失隐藏徽标；空数组显示未请求推送；
   超过 100 个时显示总数与截断提示。
-- **子任务**：可辨认标签、失败摘要首行 ≤200、点开进入该子任务详情并可返回父任务。
+- **子任务**：失败摘要按错误码本地化，诊断原文仅在详情展开，子项不在当前页时保留失败提示。
 """
 
 from __future__ import annotations
@@ -1120,6 +1120,30 @@ def _inline_child_error() -> dict[str, Any]:
     return state
 
 
+def _skill_failure(code: str) -> dict[str, Any]:
+    state = _inline_child_detail()
+    diagnostic = "Skill exited non-zero without a failure envelope"
+    row = state["detail"]["children"]["items"][0]
+    row.update(error_code=code, error_message_summary=diagnostic)
+    state["childDetail"].update(error_code=code, error_message=diagnostic)
+    return state
+
+
+def _other_child_page() -> dict[str, Any]:
+    state = _detail_with()
+    children = state["detail"]["children"]
+    children.update(page=3, items=children["items"][1:2])
+    return state
+
+
+def _queued_child() -> dict[str, Any]:
+    state = _skill_failure("SKILL_EXECUTION_FAILED")
+    state["detail"]["status"] = "RUNNING"
+    state["detail"]["children"]["items"][0]["status"] = "QUEUED"
+    state["childDetail"].update(status="QUEUED", result=None)
+    return state
+
+
 SCENARIOS = (
     {"id": "list-zh", "locale": "zh-CN",
      "state": {"items": LIST_ITEMS, "page": 1, "pageSize": 2, "total": 30}},
@@ -1139,11 +1163,20 @@ SCENARIOS = (
     {"id": "detail-en", "locale": "en-US", "kind": "detail", "state": DETAIL_OVERRIDES},
     {"id": "detail-failed-zh", "locale": "zh-CN", "kind": "detail", "state": _failed_detail()},
     {"id": "detail-cancelled-zh", "locale": "zh-CN", "kind": "detail", "state": _cancelled_detail()},
+    {"id": "cancelled-after-retry", "locale": "zh-CN", "kind": "detail",
+     "state": _detail_with(detail={**_failed_detail()["detail"], "status": "CANCELLED"})},
+    {"id": "queued-child", "locale": "zh-CN", "kind": "detail", "state": _queued_child()},
     {"id": "detail-running-zh", "locale": "zh-CN", "kind": "detail", "state": _running_detail()},
     {"id": "detail-child-zh", "locale": "zh-CN", "kind": "detail", "state": _child_detail()},
     {"id": "detail-no-children-zh", "locale": "zh-CN", "kind": "detail", "state": _no_children_detail()},
     {"id": "detail-no-artifacts-zh", "locale": "zh-CN", "kind": "detail", "state": _no_artifacts_detail()},
     {"id": "detail-inline-child-zh", "locale": "zh-CN", "kind": "detail", "state": _inline_child_detail()},
+    {"id": "detail-other-page", "locale": "zh-CN", "kind": "detail", "state": _other_child_page()},
+    *(
+        {"id": f"{code}-{locale}", "locale": locale, "kind": "detail", "state": _skill_failure(code)}
+        for code in ("SKILL_OUTPUT_CONTRACT_VIOLATION", "SKILL_EXECUTION_FAILED")
+        for locale in ("zh-CN", "en-US")
+    ),
     {"id": "detail-inline-error-zh", "locale": "zh-CN", "kind": "detail", "state": _inline_child_error()},
     {"id": "detail-notfound-zh", "locale": "zh-CN", "kind": "detail",
      "state": {"detail": None, "phase": "ERROR", "errorCode": "COMMON_NOT_FOUND"}},
@@ -1484,6 +1517,7 @@ def test_artifacts_show_delivery_states_without_faking_missing_data(
     assert "部分送达" in markup
     assert "未请求推送" not in markup, "未请求推送不再占据文件行"
     assert "共 130 个产物，仅展示前 3 个" in markup
+    assert "共 5 个产物" not in markup, "子任务分页数量不能当作产物数量"
     assert 'data-testid="chat-background-artifacts-truncated"' in markup
 
 
@@ -1495,8 +1529,38 @@ def test_failure_text_is_full_but_collapsed_by_default(background_render: dict[s
     details = _tag(markup, "chat-background-error-full")
     assert details.startswith("<details"), "完整错误默认折叠在 details 内"
     assert " open" not in details, "默认不展开"
-    assert 'data-testid="chat-background-error-copy"' in markup
+    assert _tag(markup, "chat-background-error-copy").startswith("<button")
     assert "凭据值以 *** 展示" in markup
+    assert "HTTP 502 Bad Gateway" not in re.sub(r"<details\b.*?</details>", "", markup, flags=re.S)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(("code", "locale", "reason"), [
+    ("SKILL_OUTPUT_CONTRACT_VIOLATION", "zh-CN", "技能未按约定报告失败原因"),
+    ("SKILL_OUTPUT_CONTRACT_VIOLATION", "en-US", "The skill did not report its failure as required"),
+    ("SKILL_EXECUTION_FAILED", "zh-CN", "技能执行失败"),
+    ("SKILL_EXECUTION_FAILED", "en-US", "The skill execution failed"),
+])
+def test_skill_failure_is_localized_in_batch_table_and_selected_child(
+    background_render: dict[str, Any], code: str, locale: str, reason: str,
+) -> None:
+    markup = background_render["markup"][f"{code}-{locale}"]
+    visible = re.sub(r"<details\b.*?</details>", "", markup, flags=re.S)
+    assert visible.count(reason) == 3
+    assert ("查看失败子任务" if locale == "zh-CN" else "View failed subtask") in visible
+    assert "Skill exited non-zero" not in visible
+    assert "Skill exited non-zero" in markup and code in visible
+    assert " open" not in _tag(markup, "chat-background-error-full")
+
+
+@pytest.mark.contract
+def test_failed_children_on_another_page_are_not_reported_as_success(
+    background_render: dict[str, Any],
+) -> None:
+    markup = background_render["markup"]["detail-other-page"]
+    assert "失败的子任务不在当前页" in markup
+    assert "所有子任务均已完成" not in markup
+    assert "查看失败子任务" not in markup
 
 
 def test_running_task_is_not_rendered_as_failure(background_render: dict[str, Any]) -> None:
@@ -1504,6 +1568,16 @@ def test_running_task_is_not_rendered_as_failure(background_render: dict[str, An
     assert "执行中，结果尚未生成" in markup
     assert "任务失败" not in markup
     assert 'data-testid="chat-background-error"' not in markup
+
+
+@pytest.mark.contract
+def test_prior_attempt_error_does_not_override_current_status(background_render: dict[str, Any]) -> None:
+    markup = background_render["markup"]
+    cancelled = markup["cancelled-after-retry"]
+    assert "任务已取消" in cancelled and "任务已成功完成" not in cancelled
+    assert 'data-testid="chat-background-error"' not in cancelled
+    assert "技能执行失败" not in markup["queued-child"]
+    assert 'data-testid="chat-background-error"' not in markup["queued-child"]
 
 
 def test_cancelled_batch_shows_cancel_counts_not_completed_all(
@@ -1527,9 +1601,10 @@ def test_child_table_has_labels_summaries_and_pagination(background_render: dict
     assert 'aria-label="选择子任务 客户 C（FAILED）"' in select_button
     failed_row = markup.split('data-testid="chat-background-child-row"')[1].split("</tr>")[0]
     assert "is-failed" in failed_row or 'data-status="FAILED"' in failed_row
-    assert "HTTP 401 Unauthorized" in failed_row
+    assert "任务失败" in failed_row and "HTTP_401" in failed_row
+    assert "HTTP 401 Unauthorized" not in markup
     summary = failed_row.split('data-testid="chat-background-child-error"')[1].split("</span>")[0]
-    assert len(summary) <= 240, "子任务摘要只保留首行且不塞完整 traceback"
+    assert len(summary) <= 240, "子任务摘要只显示简短说明"
     assert "1 个" in markup, "子任务产物数量可读化"
     assert "app-pagination" in markup, "7 项 / 每页 3 项 -> 分页"
 
@@ -1565,6 +1640,7 @@ def test_child_detail_offers_the_way_back_to_the_parent(background_render: dict[
     assert "返回父任务" in markup
     assert 'data-testid="chat-background-children"' not in markup, "子任务本身不再嵌子任务表"
     assert "check credential=***" in markup
+    assert "HTTP 401 Unauthorized" in markup.split('data-testid="chat-background-error-full"')[1]
 
 
 

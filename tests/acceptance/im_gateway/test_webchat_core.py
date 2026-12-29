@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import math
@@ -56,6 +57,7 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
+from tests.acceptance.capacity.webchat_browser_seed import seed_task_result
 from tests.acceptance.im_gateway.environment import GatewayStack
 
 pytestmark = pytest.mark.integration
@@ -444,6 +446,26 @@ async def _history(client: httpx.AsyncClient, run: WebchatMessageAccepted) -> li
     assert question.run_id == answer.run_id == run.run_id and question.seq < answer.seq
     assert question.role == "USER" and answer.role == "ASSISTANT" and answer.text
     return question.attachments
+
+
+async def test_read_task_result_still_links_to_its_execution_from_history(
+    gateway_stack: GatewayStack, chat: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = gateway_stack
+    monkeypatch.setenv("E2E_ACC_DATABASE_URL", SharedSettings().require_database_url())
+    result = await seed_task_result(argparse.Namespace(
+        tenant=stack.tenant_id, user=str(stack.platform_user_id), agent=str(stack.agent_id),
+        entry=str(stack.webchat_entry_id), title="核对报表",
+    ))
+    read = await chat.post(f"{WEB}/notifications/{result['notification_id']}/read")
+    assert read.status_code == 200
+    history = await chat.get(f"{WEB}/conversations/{result['conversation_id']}/messages")
+    page = _data(history, WebchatMessagePage)
+    assert [item.role for item in page.items] == ["USER", "ASSISTANT"]
+    assert page.task_results == {uuid.UUID(result["run_id"]): [uuid.UUID(result["task_id"])]}
+    detail = await chat.get(f"{WEB}/task-center/executions/{result['task_id']}")
+    assert detail.status_code == 200
+    assert detail.json()["data"]["execution_id"] == result["task_id"]
 
 
 @pytest.mark.parametrize("draft", [True, False], ids=["upload-before-create", "existing-conversation"])

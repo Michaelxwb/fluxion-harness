@@ -33,9 +33,10 @@ from muad_agent_runtime.application.attachments.publication import (
 )
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
+from muad_agent_runtime.infrastructure.models.async_tools import ToolOperation
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, Conversation, RunRecord
 from muad_common import SharedSettings
-from muad_contracts.enums import RunStatus
+from muad_contracts.enums import CompletionMode, OperationStatus, RunStatus
 from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_contracts.webchat import (
     WebchatConversationDetail,
@@ -720,6 +721,43 @@ async def test_b250_message_pages_freeze_the_watermark_and_reject_ahead_cursors(
     assert missing.json()["code"] == "COMMON_VALIDATION_ERROR"
 
 
+async def test_history_recovers_only_this_pages_owned_background_results_without_notifications(
+    client: AsyncClient, history_tenant: TenantContext,
+) -> None:
+    tenant = history_tenant
+    cid = await _seed_conversation(tenant)
+    run = await _seed_active_run(tenant, cid, status=RunStatus.FAILED)
+    await _append_message(tenant.tenant_id, cid, run_id=run, text="后台核对")
+    await _append_message(tenant.tenant_id, cid, text="新的问题")
+    async with get_session_factory()() as session:
+        tasks = []
+        for index in range(6):
+            op = ToolOperation(
+                tenant_id=tenant.tenant_id, run_id=run, source_tool_call_id=f"submit-{index}",
+                actor_user_id=uuid.uuid4() if index == 2 else tenant.platform_user_id,
+                completion_mode=CompletionMode.JOIN if index == 3 else CompletionMode.DETACH,
+                terminal_event_id=None if index == 4 else uuid.uuid4(), is_deleted=index == 5,
+                status=OperationStatus.TASK_ACCEPTED if index == 4 else OperationStatus.MATERIALIZED,
+                task_id=uuid.uuid4(), task_snapshot_hash="hash", submission_json={}, input_hash="hash",
+                create_time=BASE_TIME + timedelta(seconds=index),
+            )
+            session.add(op)
+            tasks.append(op.task_id)
+        await session.commit()
+
+    params = {**_read_scope(tenant), "page_size": 1, "include_task_results": True}
+    first = await _get(client, _messages_path(cid), tenant, **params)
+    assert "task_results" not in first.json()["data"]
+    older = await _get(client, _messages_path(cid), tenant, **params, page=2, through_seq=2)
+    page = _page_data(older, WebchatMessagePage)
+    assert page.task_results == {run: tasks[:2]}
+    assert page.total == 2 and len(page.items) == 1
+    default = await _get(client, _messages_path(cid), tenant, **_read_scope(tenant))
+    assert "task_results" not in default.json()["data"]
+    revoked = await _get(client, _messages_path(cid), tenant, **{**params, "agent_ids": ""})
+    assert revoked.status_code == 403 and str(tasks[0]) not in revoked.text
+
+
 async def test_b250_history_supports_more_than_two_hundred_messages(
     client: AsyncClient, history_tenant: TenantContext
 ) -> None:
@@ -1225,18 +1263,19 @@ async def test_b04_projection_only_exposes_visible_messages_and_safe_attachments
     try:
         response = await _get(
             client, _messages_path(conversation_id), tenant, **_read_scope(tenant),
-            page=1, page_size=50,
+            page=1, page_size=50, include_task_results=True,
         )
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", capture)
     page = _page_data(response, WebchatMessagePage)
 
     # 消息与发布事实是**同一页同谓词**（list/count 单语句，发布行本身就是条目，不再二次回捞）；
-    # 附件元信息按页批量取。查询数不随消息条数增长。
+    # 附件元信息和后台结果按页批量取。查询数不随消息条数增长。
     message_statements = [s for s in statements if "runtime.canonical_event" in s]
     artifact_statements = [s for s in statements if "runtime.artifact" in s]
     assert len(message_statements) == 1 and "count(*)" in message_statements[0], message_statements
     assert len(artifact_statements) == 1
+    assert sum("runtime.tool_operation" in s for s in statements) == 1
 
     assert [item.seq for item in page.items] == [user_seq, assistant_seq]
     assert [item.role for item in page.items] == ["USER", "ASSISTANT"]
@@ -1445,10 +1484,11 @@ async def test_history_authorization_precedes_content_and_uses_current_grants(
     owner = str(tenant.platform_user_id)
     grants = f"{uuid.uuid4()},{tenant.agent_id}"
     for endpoint in (_detail_path, _messages_path):
-        allowed = await _get(client, endpoint(item), tenant, user_id=owner, agent_ids=grants)
+        options = {"include_task_results": True} if endpoint is _messages_path else {}
+        allowed = await _get(client, endpoint(item), tenant, user_id=owner, agent_ids=grants, **options)
         assert allowed.status_code == 200
         for target, code in ((item, 403), (other, 404), (deleted, 404)):
-            result = await _get(client, endpoint(target), tenant, user_id=owner, agent_ids="")
+            result = await _get(client, endpoint(target), tenant, user_id=owner, agent_ids="", **options)
             assert result.status_code == code and "private" not in result.text
         for scope in (None, f"{grants},", [grants, ""]):
             params = {} if scope is None else {"agent_ids": scope}

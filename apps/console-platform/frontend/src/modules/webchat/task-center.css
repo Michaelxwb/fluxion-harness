@@ -1407,7 +1407,7 @@
   overflow-wrap: anywhere;
 }
 
-.chat-background-inline-result .chat-background-inline-failure {
+.chat-background-inline-result .chat-background-error-summary {
   color: var(--semi-color-danger);
 }
 

@@ -81,6 +81,7 @@ OTHER_ENTRY_ID = UUID("f2a3b4c5-d6e7-4f8a-9b0c-1d2e3f4a5b6c")
 DISABLED_ENTRY_ID = UUID("a3b4c5d6-e7f8-4a9b-8c0d-1e2f3a4b5c6d")
 CONVERSATION_ID = UUID("b4c5d6e7-f8a9-4b0c-9d1e-2f3a4b5c6d7e")
 RUN_ID = UUID("c5d6e7f8-a9b0-4c1d-8e2f-3a4b5c6d7e8f")
+RESULT_TASK_ID = uuid.uuid4()
 SUBMISSION_ID = UUID("d6e7f8a9-b0c1-4d2e-9f3a-4b5c6d7e8f90")
 SOURCE_EVENT_ID = UUID("e7f8a9b0-c1d2-4e3f-8a4b-5c6d7e8f9012")
 MESSAGE_ID = "webchat-b252-message-1"
@@ -451,6 +452,7 @@ class _RuntimeProbe:
                     "page_size": 50,
                     "total": 1,
                     "through_seq": 7,
+                    "task_results": {str(RUN_ID): [str(RESULT_TASK_ID)]},
                 }
             )
 
@@ -1027,6 +1029,7 @@ def _assert_conversation_projection(detail: HttpResponse, history: HttpResponse)
         "page_size": 50,
         "total": 1,
         "through_seq": 7,
+        "task_results": {str(RUN_ID): [str(RESULT_TASK_ID)]},
     }
 
 
@@ -1036,7 +1039,9 @@ def _assert_authorized_reads(runtime_probe: _RuntimeProbe) -> None:
     (detail,) = runtime_probe.calls[path]
     (history,) = runtime_probe.calls[f"{path}/messages"]
     assert detail.query == {"user_id": str(PLATFORM_USER_ID), "agent_ids": str(AGENT_ID)}
-    assert history.query == {**detail.query, "page": "1", "page_size": "50", "through_seq": "7"}
+    assert history.query == {
+        **detail.query, "page": "1", "page_size": "50", "through_seq": "7", "include_task_results": "true",
+    }
     assert history.headers["x-internal-service"] == INTERNAL_TOKEN
 
 

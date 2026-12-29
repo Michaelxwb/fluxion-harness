@@ -1476,6 +1476,18 @@ SCENARIOS = (
      })},
     {"id": "detail-notfound-zh", "locale": "zh-CN", "kind": "detail",
      "state": {"detail": None, "phase": "ERROR", "errorCode": "SCHEDULE_NOT_FOUND"}},
+    *(
+        {"id": f"detail-skill-{status}", "locale": "zh-CN", "kind": "detail",
+         "state": _detail_with(execution={
+             **DETAIL_OVERRIDES["execution"],
+             "detail": {
+                 **DETAIL_OVERRIDES["execution"]["detail"],
+                 "status": status, "wait_kind": None, "result": None,
+                 "error_code": "SKILL_OUTPUT_CONTRACT_VIOLATION", "error_message": None,
+             },
+         })}
+        for status in ("FAILED", "QUEUED")
+    ),
     {"id": "detail-empty-execution-failure", "locale": "zh-CN", "kind": "detail",
      "state": _detail_with(
          fires={**DETAIL_OVERRIDES["fires"], "items": [], "total": 0},
@@ -1979,6 +1991,16 @@ def test_panel_shows_controller_selection_and_retry_without_a_fire(
     failed = task_center_render["markup"]["detail-empty-execution-failure"]
     assert 'data-testid="chat-task-execution-retry"' in failed
     assert "COMMON_INTERNAL_ERROR" in failed
+
+
+@pytest.mark.contract
+def test_execution_failure_without_diagnostic_is_localized(task_center_render: dict[str, Any]) -> None:
+    markup = task_center_render["markup"]["detail-skill-FAILED"]
+    assert "技能未按约定报告失败原因" in markup
+    assert "SKILL_OUTPUT_CONTRACT_VIOLATION" in markup
+    assert 'data-testid="chat-background-error-copy"' not in markup
+    queued = task_center_render["markup"]["detail-skill-QUEUED"]
+    assert 'data-testid="chat-task-execution-error"' not in queued
 
 
 def test_execution_download_failure_is_visible(task_center_render: dict[str, Any]) -> None:

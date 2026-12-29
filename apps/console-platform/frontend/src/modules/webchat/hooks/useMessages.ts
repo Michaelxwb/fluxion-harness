@@ -34,6 +34,7 @@ import type { WebchatHistoryMessage, WebchatRequestOptions } from '../types';
 const EMPTY_MESSAGES_HISTORY: ConversationHistorySnapshot = {
   conversationId: null,
   items: [],
+  taskResults: {},
   historyPage: 0,
   throughSeq: null,
   scrollAnchor: null,

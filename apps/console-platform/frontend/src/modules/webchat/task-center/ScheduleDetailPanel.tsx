@@ -42,6 +42,7 @@ import {
   type ScheduleDetailState
 } from './taskCenterState';
 import { ScheduleActionsBar } from './ScheduleActionsBar';
+import { ExecutionFailure } from './ExecutionFailure';
 import { formatBytes } from './TaskArtifactList';
 import { TaskInfoButton, TaskInfoPopover } from './TaskInfoPopover';
 import { formatResult } from './taskResult';
@@ -391,12 +392,9 @@ function RunDetail(props: {
             </p>
             <ExecutionWait detail={waiting} />
           </div>
-          {waiting.error_code === null ? null : (
-            <div className="chat-task-execution-error" data-testid="chat-task-execution-error" role="alert">
-              {t('chat.taskCenter.execution.failure', {
-                code: waiting.error_code,
-                message: waiting.error_message ?? ''
-              })}
+          {waiting.status === 'FAILED' ? (
+            <div className="chat-task-execution-error" data-testid="chat-task-execution-error">
+              <ExecutionFailure detail={waiting} />
               {waiting.failure_class === null ? null : (
                 <span className="chat-task-execution-failure-class">
                   {t('chat.taskCenter.execution.failureClass', {
@@ -405,7 +403,7 @@ function RunDetail(props: {
                 </span>
               )}
             </div>
-          )}
+          ) : null}
           <h3 className="chat-task-run-section-title">{t('chat.taskCenter.detail.runFiles')}</h3>
           <RunFileList
             artifacts={waiting.result_artifacts}

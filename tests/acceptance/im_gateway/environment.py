@@ -255,6 +255,7 @@ def start_gateway_stack(
         gateway_port,
         CONSOLE_PLATFORM_URL=console_url,
         AGENT_RUNTIME_URL=runtime_url,
+        AGENT_WORKER_URL=worker_url,
         # 请求面只路由：WECOM 的入站事件经 `im.inbound` 进来、出站经 `im.outbound` 出去。
         # Gateway 不拿 WS 地址/CA（那是 Connector 的连接凭据），也不注册任何 WS 适配器。
         GATEWAY_ROUTED_CHANNELS="WECOM" if start_connector else "",

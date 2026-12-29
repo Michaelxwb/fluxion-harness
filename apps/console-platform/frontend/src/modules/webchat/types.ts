@@ -207,6 +207,7 @@ export interface WebchatHistoryMessage {
 /** API-09 消息页：`through_seq` 是冻结水位，不能当作活跃 Run 已应用游标的证明。 */
 export interface WebchatMessagePage extends WebchatPage<WebchatHistoryMessage> {
   through_seq: number;
+  task_results?: Record<string, string[]>;
 }
 
 /** API-11 用户通知（安全摘要 + 引用）。 */

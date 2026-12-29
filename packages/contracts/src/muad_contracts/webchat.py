@@ -308,9 +308,13 @@ class WebchatHistoryMessage(WebchatContract):
 
 class WebchatMessagePage(WebchatPage[WebchatHistoryMessage]):
     through_seq: ChatCount
+    #: 只关联本页可见 Run 的后台结果，不改变消息序列或 SSE 帧。
+    task_results: dict[UUID, list[UUID]] = Field(default_factory=dict, exclude_if=lambda links: not links)
 
     @model_validator(mode="after")
     def _ordered_within_watermark(self) -> Self:
+        if self.task_results and not self.task_results.keys() <= {item.run_id for item in self.items}:
+            raise ValueError("task results must belong to a visible run")
         previous = 0
         for item in self.items:
             if item.seq <= previous or item.seq > self.through_seq:

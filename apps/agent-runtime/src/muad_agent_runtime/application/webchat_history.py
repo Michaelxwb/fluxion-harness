@@ -28,7 +28,7 @@ from typing import Any
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import MAX_PAGE_SIZE, RunStatus
+from muad_contracts import MAX_PAGE_SIZE, CompletionMode, RunStatus
 from muad_contracts.webchat import (
     ActiveRunStatus,
     ConversationStatus,
@@ -46,6 +46,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
+from ..infrastructure.models.async_tools import ToolOperation
 from ..infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
@@ -398,6 +399,7 @@ class WebchatHistoryService:
         page: int,
         page_size: int,
         through_seq: int | None,
+        include_task_results: bool = False,
         policy: ConversationPolicy | None = None,
     ) -> WebchatMessagePage:
         """API-09：固定水位分页（首屏冻结、后页沿用；越界游标显式失败）。"""
@@ -414,9 +416,42 @@ class WebchatHistoryService:
         )
         artifacts = await self._artifacts_for(scope, rows)
         items = self._message_items(rows, artifacts)
-        return WebchatMessagePage(
-            items=items, page=page, page_size=page_size, total=total, through_seq=watermark
+        results = (
+            await self._task_results(scope, conversation, items) if include_task_results and items else {}
         )
+        return WebchatMessagePage(
+            items=items, page=page, page_size=page_size, total=total, through_seq=watermark,
+            task_results=results,
+        )
+
+    async def _task_results(
+        self, scope: HistoryReader, conversation: Conversation, items: Sequence[WebchatHistoryMessage],
+    ) -> dict[uuid.UUID, list[uuid.UUID]]:
+        """按页读取已核实的后台回执。通知有独立保留期，不能用它决定历史入口是否存在。"""
+        op = ToolOperation
+        rows = await self._session.execute(
+            sa.select(op.run_id, op.task_id)
+            .join(RunRecord, RunRecord.id == op.run_id)
+            .where(
+                RunRecord.tenant_id == scope.tenant_id,
+                RunRecord.user_id == scope.user_id,
+                RunRecord.agent_id == conversation.agent_id,
+                RunRecord.conversation_id == conversation.id,
+                RunRecord.is_deleted == sa.false(),
+                op.tenant_id == scope.tenant_id,
+                op.actor_user_id == scope.user_id,
+                op.run_id.in_({item.run_id for item in items}),
+                op.completion_mode == CompletionMode.DETACH,
+                op.terminal_event_id.is_not(None),
+                op.task_id.is_not(None),
+                op.is_deleted == sa.false(),
+            )
+            .order_by(op.create_time, op.id)
+        )
+        results: dict[uuid.UUID, list[uuid.UUID]] = {}
+        for run_id, task_id in rows:
+            results.setdefault(run_id, []).append(task_id)
+        return results
 
     async def _conversation_page(
         self,

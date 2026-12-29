@@ -1033,6 +1033,7 @@ async function buildScenario(scenario) {
           page: 1,
           page_size: 20,
           total: scenario.messages === 'empty' ? 0 : 2,
+          task_results: scenario.historyResults ? {[RUN_1]: scenario.historyResults} : {},
           through_seq: 2
         }
       }
@@ -1231,15 +1232,22 @@ export async function renderScenarios(scenarios) {
 // 真实 React 挂载，观察器由宿主控制。只给已加载 Run 的一条未读结果注册观察。
 export function mountResults(container, markRead) {
   const root = createRoot(container);
-  const items = resultItems();
+  let items = resultItems();
+  let count;
   const messages = [{run_id:RUN_1,event_id:EVENT_ASSISTANT}];
   const detail = {conversation_id:CONVERSATION_1,agent_id:AGENT_A};
   function Results({signal,synchronized}) {
     const notifications = {snapshot:{items,synchronized},markRead};
-    const links = useTaskResultLinks(detail,messages,notifications,signal);
+    const links = useTaskResultLinks(detail,messages,notifications,signal,{});
+    count = links.count;
     return <ol>{links.byEvent.get(EVENT_ASSISTANT)}</ol>;
   }
   return {
+    evict(signal) {
+      items = [];
+      this.show(true,true,signal);
+      return count;
+    },
     show(visible,synchronized,signal) {
       flushSync(() => root.render(<MemoryRouter>
         <ConversationPanelVisible.Provider value={visible}>
@@ -1309,9 +1317,12 @@ mounted.show(true,true,view.signal);
 view.abort();
 observers[2]([visible]);
 markup.beforeShow = [...seen];
-mounted.show(true,true,new AbortController().signal);
+const nextView = new AbortController();
+mounted.show(true,true,nextView.signal);
 observers[3]([visible]);
 observers[3]([visible]);
+markup.linksAfterEviction = mounted.evict(nextView.signal);
+markup.linksAfterSwitch = mounted.evict(new AbortController().signal);
 mounted.close();
 markup.observers = observers.length;
 markup.seen = seen;
@@ -1328,6 +1339,18 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "draft": False,
         "run": False,
         "notifications": "results",
+        "historyResults": ["result-A-123"],
+    },
+    {
+        "id": "history-results",
+        "locale": "zh-CN",
+        "kind": "workspace",
+        "selected": CONVERSATION_1,
+        "messages": "list",
+        "draft": False,
+        "run": False,
+        "notifications": "empty",
+        "historyResults": ["result-A-123", "result-B-456"],
     },
     {
         "id": "zh-CN-ready",
@@ -1672,6 +1695,17 @@ def test_task_results_link_only_loaded_runs_and_read_only_visible_notices(
     assert rendered["observers"] == 4
     assert rendered["beforeShow"] == []
     assert rendered["seen"] == ["result-0"]
+
+
+def test_task_result_links_survive_notification_eviction_and_reload(rendered: dict[str, Any]) -> None:
+    assert rendered["linksAfterEviction"] == 2
+    assert rendered["linksAfterSwitch"] == 0
+    markup = rendered["history-results"]["workspace"]
+    assert markup.count('class="chat-task-result"') == 2
+    for task in ("result-A-123", "result-B-456"):
+        url = f'href="/chat/tasks?view=background&amp;taskId={task}"'
+        assert markup.count(url) == 1
+        assert markup.index(ASSISTANT_MESSAGE_TEXT) < markup.index(url)
 
 
 def test_b102_empty_lists_and_empty_children_render_explicit_states(

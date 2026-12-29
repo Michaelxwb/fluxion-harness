@@ -282,6 +282,8 @@ def _reason_and_next(
             _msg("finalization.tool_budget.next", zh),
         )
     if reason is TerminationReason.DEADLINE:
+        if facts.has_unverified_write is None and facts.evidence_status == EvidenceStatus.UNKNOWN:
+            return _msg("finalization.deadline.title", zh), _msg("finalization.verify_previous", zh)
         return (
             _msg("finalization.deadline.title", zh),
             _msg("finalization.deadline.next", zh),

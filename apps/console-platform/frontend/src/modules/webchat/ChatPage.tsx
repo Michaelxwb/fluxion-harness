@@ -1017,7 +1017,8 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
     [messages.history.items, completed]
   );
   const taskResults = useTaskResultLinks(
-    loadedConversation(selection, messages.history), displayed, props.notifications, conversations.viewSignal()
+    loadedConversation(selection, messages.history), displayed, props.notifications,
+    conversations.viewSignal(), messages.history.taskResults
   );
   const stop = useRunStopBinding(client, auth, run === null ? null : run.runId);
   const changeDraft = useScopedDraft({ conversationId, conversations, pendingSend });

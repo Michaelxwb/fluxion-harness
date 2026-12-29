@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.termination import (
     BudgetKind,
     FailureEvidence,
@@ -15,14 +16,20 @@ from muad_agent_core.agent.termination import (
     TerminationSnapshot,
 )
 from muad_agent_runtime.application import run_service
+from muad_agent_runtime.application.async_tools.continuation_service import try_wait
+from muad_agent_runtime.application.async_tools.local_skill_wait import claim_local_skill_operation
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import ExecutorEvent
+from muad_agent_runtime.application.finalization import maintenance
 from muad_agent_runtime.application.reply_locale import freeze_reply_locale
+from muad_agent_runtime.application.run_deadline import expire_run
+from muad_agent_runtime.application.run_events import EventAppend, EventWriter
 from muad_agent_runtime.application.run_submission import (
     ENDPOINT_CREATE_RUN,
     RunSubmissionService,
 )
+from muad_agent_runtime.infrastructure.db import SessionFactory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     RunRecord,
@@ -35,7 +42,9 @@ from muad_platform_sdk.egress_source_authority import (
     SourceDeadlineReached,
     SourceLeaseEnded,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from agent_runtime.conftest import FakeResolveClient
 from tests.async_tool_continuations import running_source
 
 
@@ -152,6 +161,96 @@ async def test_source_cutoff_is_a_visible_failed_run(
         ))
     assert reason in reply.payload_json["text"]
     assert "internal egress detail" not in reply.payload_json["text"]
+
+
+async def _record_dispatch(session: AsyncSession, run: RunRecord, *, effect: str = "EXTERNAL") -> None:
+    source = run.tenant_id, run.conversation_id, run.id
+    await EventWriter(session).append_many((
+        EventAppend(*source, "ASSISTANT_TURN", {"tool_calls": [{"id": "c", "name": "execute"}]}),
+        EventAppend(*source, "TOOL_CALL_STARTED", {
+            "tool_call_id": "c", "name": "execute", "effect": effect,
+            "retry_safety": "READ_ONLY" if effect == "READ" else "NON_RETRYABLE",
+            "write_targets": [] if effect == "READ" else ["skill:wait"],
+        }),
+    ))
+
+
+@pytest.mark.parametrize(("effect", "known", "verify"), [
+    ("EXTERNAL", None, True), ("EXTERNAL", False, True),
+    ("EXTERNAL", True, False), ("READ", None, False),
+])
+async def test_deadline_advice_follows_durable_dispatch_evidence(
+    async_tool_database: AsyncEngine, effect: str, known: bool | None, verify: bool,
+) -> None:
+    factory, _, _, run, identity = await running_source(async_tool_database)
+    async with factory.begin() as session:
+        saved = await session.get(RunRecord, run.id)
+        assert saved is not None
+        await _record_submission(factory, session, saved, "zh-CN")
+        await _record_dispatch(session, saved, effect=effect)
+        if known is not None:
+            await EventWriter(session).append(
+                tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+                event_type="TOOL_CALL", payload={
+                    "state": "COMPLETED", "tool_call_id": "c", "tool_name": "execute",
+                    "handler_entered": True, "outcome": {"outcome_known": known},
+                },
+            )
+    if known is None:
+        await claim_local_skill_operation(
+            factory, identity, actor_user_id=run.user_id, source_tool_call_id="c",
+            input_hash="sha256:" + "a" * 64, submission_json={"skill": {"key": "wait"}}, lease_sec=60,
+        )
+        assert await try_wait(factory, identity, RunnerCheckpoint(turns=1)) == WaitDecision.WAIT
+    assert await expire_run(factory, tenant_id=run.tenant_id, run_id=run.id, now=run.deadline_at)
+    async with factory() as session:
+        messages = await session.scalars(sa.select(CanonicalEvent.payload_json).where(
+            CanonicalEvent.run_id == run.id,
+            CanonicalEvent.event_type.in_(("ASSISTANT_MESSAGE", "RUN_FAILED")),
+        ).order_by(CanonicalEvent.seq))
+        reply, terminal = messages.all()
+    body = terminal["final_text"]
+    assert reply["text"] == body and "超过期限" in body
+    assert ("请先核对上一次操作的结果" in body) is verify
+    assert ("重试" in body) is not verify
+
+
+async def test_live_deadline_uses_persisted_write_even_without_runner_snapshot(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch, fake_resolve: FakeResolveClient,
+) -> None:
+    async def prepare(factory: SessionFactory, run: RunRecord) -> None:
+        async with factory.begin() as session:
+            await _record_dispatch(session, run)
+
+    _, _, events = await _stream(
+        async_tool_database, monkeypatch, fake_resolve, data=None, prepare=prepare,
+        failure=SourceDeadlineReached("deadline"), locale="en-US",
+    )
+    payload = events[-1].data
+    assert payload["error_code"] == "RUN_DEADLINE_EXCEEDED"
+    assert payload["finalization"]["has_unverified_write"] is True
+    assert "Verify the previous operation first." in payload["final_text"]
+    assert "retry" not in payload["final_text"].lower()
+
+
+async def test_deadline_closes_without_retry_advice_if_dispatch_evidence_read_fails(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch, fake_resolve: FakeResolveClient,
+) -> None:
+    async def broken_query(session: AsyncSession, *scope: sa.ColumnElement[bool]) -> None:
+        # Let PostgreSQL abort the statement so the test exercises transaction recovery.
+        await session.execute(sa.select(sa.literal(1) / sa.literal(0)))
+
+    monkeypatch.setattr(maintenance, "read_writes", broken_query)
+    _, _, events = await _stream(
+        async_tool_database, monkeypatch, fake_resolve, data=None,
+        failure=SourceDeadlineReached("deadline"), locale="zh-CN",
+    )
+    payload = events[-1].data
+    assert payload["error_code"] == "RUN_DEADLINE_EXCEEDED"
+    assert payload["finalization"]["has_unverified_write"] is None
+    assert payload["finalization"]["evidence_status"] == "UNKNOWN"
+    assert "请先核对上一次操作的结果" in payload["final_text"]
+    assert "重试" not in payload["final_text"]
 
 
 async def test_prepared_event_write_failure_has_safe_explicit_closeout(

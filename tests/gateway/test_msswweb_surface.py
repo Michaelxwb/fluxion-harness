@@ -448,3 +448,28 @@ async def test_detail_and_history_forward_current_grants_even_when_empty(granted
             page=2, page_size=15, through_seq=9,
         )
     assert queries == [scope, {**scope, "page": "2", "page_size": "15", "through_seq": "9"}]
+
+
+async def test_external_history_does_not_request_or_expose_inbox_links() -> None:
+    run = str(uuid.uuid4())
+    page = {
+        "items": [{
+            "event_id": str(uuid.uuid4()), "seq": 1, "role": "USER", "run_id": run,
+            "attachments": [], "text": "hello", "created_at": "2026-12-29T00:00:00Z",
+        }],
+        "page": 1, "page_size": 15, "through_seq": 1, "total": 1,
+    }
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        assert "include_task_results" not in request.url.params
+        return httpx.Response(200, json={"data": {**page, "task_results": {run: [str(uuid.uuid4())]}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+        service = WebchatResourceService(
+            runtime=RuntimeClient("http://runtime", client=http), entries=_NoEntries(),
+            tenant_id="t1", surface=SURFACES["/api/v1/msswweb"],
+        )
+        view = await service.list_messages(
+            _identity(uuid.uuid4()), uuid.uuid4(), page=1, page_size=15, through_seq=None,
+        )
+    assert view.model_dump(mode="json") == page

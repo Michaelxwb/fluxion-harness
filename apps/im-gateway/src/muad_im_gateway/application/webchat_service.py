@@ -134,6 +134,7 @@ class WebchatOwnerPort(Protocol):
         page: int,
         page_size: int | None,
         through_seq: int | None,
+        include_task_results: bool,
     ) -> dict[str, Any]: ...
 
     async def resolve_conversation_scope(
@@ -421,6 +422,7 @@ class WebchatResourceService:
         page_size: int | None,
         through_seq: int | None,
     ) -> WebchatMessagePage:
+        include_results = self._surface.auth_kind == "USER_TOKEN"
         data = await self._runtime.list_messages(
             conversation_id,
             tenant_id=self._tenant_id,
@@ -429,7 +431,10 @@ class WebchatResourceService:
             page=page,
             page_size=page_size,
             through_seq=through_seq,
+            include_task_results=include_results,
         )
+        if not include_results:
+            data.pop("task_results", None)
         return _project(WebchatMessagePage, data)
 
     # --- API-11 ---------------------------------------------------------------------

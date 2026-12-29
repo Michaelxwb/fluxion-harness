@@ -16,6 +16,7 @@ import type { ArtifactDownloadState } from './artifactDownload';
 import type { BackgroundTaskDetailState } from './backgroundState';
 import { PartialFailureTag, TaskTypeTag } from './backgroundTaskLabels';
 import { ChildTaskTable } from './ChildTaskTable';
+import { ExecutionFailure } from './ExecutionFailure';
 import { ExecutionStatusTag } from './labels';
 import { isNotFoundCode } from './taskCenterState';
 import { CompactTaskArtifactGrid } from './TaskArtifactList';
@@ -317,14 +318,7 @@ function ChildResultPanel(props: {
             data-testid="chat-background-inline-result"
           >
             <strong>{t('chat.taskCenter.detail.runResult')}</strong>
-            {detail.error_code === null ? null : (
-              <p className="chat-background-inline-failure" role="alert">
-                {t('chat.taskCenter.execution.failure', {
-                  code: detail.error_code,
-                  message: detail.error_message ?? ''
-                })}
-              </p>
-            )}
+            {detail.status === 'FAILED' ? <ExecutionFailure detail={detail} /> : null}
             <p>
               {result === ''
                 ? t('chat.taskCenter.execution.noResult')
@@ -371,7 +365,8 @@ export function BackgroundTaskDetailPanel(props: BackgroundTaskDetailPanelProps)
     }
   };
 
-  const locateFailedChild = () => {
+  const locateFailedChild = (taskId: string) => {
+    props.onSelectChild(taskId);
     if (typeof document === 'undefined') return;
     const target =
       document.querySelector(

@@ -321,6 +321,7 @@ async def list_messages(
     page: PageNumber = 1,
     page_size: PageSize = None,
     through_seq: ThroughSeq = None,
+    include_task_results: bool = False,
 ) -> ApiResponse[dict[str, Any]]:
     """API-09：可见消息固定水位分页（首屏冻结 `through_seq`，后页沿用；跨入口按 user + Agent）。"""
     webchat = await _webchat_settings(settings_client, reader.tenant_id)
@@ -331,6 +332,7 @@ async def list_messages(
         page=page,
         page_size=size,
         through_seq=through_seq,
+        include_task_results=include_task_results,
         policy=_conversation_policy(webchat),
     )
     return ok(request.app.state.message_catalog, page_view.model_dump(mode="json"))

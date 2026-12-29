@@ -261,6 +261,7 @@ from .finalization import (
 from .finalization.maintenance import (
     partial_submission_reply,
     submission_reply_locale,
+    with_deadline_write_evidence,
     write_maintenance_failure,
 )
 from .human_input_parser import (
@@ -5627,6 +5628,7 @@ class RunService:
             error_code=code,
             snapshot=snapshot,
         )
+        facts = await with_deadline_write_evidence(session, current, facts)
         final_text, delta, generation = await self._failed_final_text(
             session, current=current, submission_id=submission_id, facts=facts
         )

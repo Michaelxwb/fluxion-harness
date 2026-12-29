@@ -10,109 +10,43 @@ import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { ExecutionDetail } from '../types';
-import { resultText } from './taskResult';
+import { ExecutionFailure } from './ExecutionFailure';
+import { resultText, taskFailureReason } from './taskResult';
 
-const ACTIVE_STATUSES: ReadonlySet<string> = new Set([
-  'QUEUED',
-  'RUNNING',
-  'WAITING_EXTERNAL',
-  'WAITING_HUMAN'
-]);
-
-/** 子任务摘要只取首行；完整正文仍在同一条详情事实里。 */
-export function errorSummaryLine(message: string | null): string {
-  const first = (message ?? '').split('\n')[0]?.trim() ?? '';
-  return first.length > 200 ? `${first.slice(0, 200)}…` : first;
-}
-
-function ErrorSection(props: { message: string; code: string | null }) {
-  const { t } = useTranslation();
-  const summary = errorSummaryLine(props.message);
-  const copy = () => {
-    if (typeof navigator === 'undefined' || navigator.clipboard === undefined) return;
-    void navigator.clipboard.writeText(props.message).catch(() => undefined);
-  };
-  return (
-    <div className="chat-background-error" data-testid="chat-background-error">
-      <p className="chat-background-error-summary" data-testid="chat-background-error-summary" role="alert">
-        {props.code === null
-          ? t('chat.taskCenter.background.result.failed')
-          : t('chat.taskCenter.background.result.failedWithCode', { code: props.code })}
-        {summary === '' ? '' : ` · ${summary}`}
-      </p>
-      <details className="chat-background-error-details" data-testid="chat-background-error-full">
-        <summary>{t('chat.taskCenter.background.result.showFullError')}</summary>
-        <pre className="chat-background-error-text" data-testid="chat-background-error-text">
-          {props.message}
-        </pre>
-      </details>
-      <div className="chat-background-error-actions">
-        <Button
-          size="small"
-          theme="borderless"
-          data-testid="chat-background-error-copy"
-          onClick={copy}
-        >
-          {t('chat.taskCenter.background.result.copyError')}
-        </Button>
-        <span className="chat-background-error-hint">
-          {t('chat.taskCenter.background.result.redactedHint')}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-export function TaskResultSection(props: {
+interface ResultProps {
   detail: ExecutionDetail;
-  onLocateFailedChild?(): void;
-}) {
-  const { t } = useTranslation();
-  const detail = props.detail;
-  const counts = detail.counts;
-  const errorMessage = (detail.error_message ?? '').trim();
-  const active = ACTIVE_STATUSES.has(detail.status);
-  const cancelledTask = detail.status === 'CANCELLED';
-  const failed =
-    detail.status === 'FAILED' || (cancelledTask && detail.error_code !== null);
-  const hasChildren = detail.children.total > 0;
-  const total = counts.total > 0 ? counts.total : detail.children.total;
-  const succeeded = Math.max(0, Math.min(counts.succeeded, total));
-  const failedCount = Math.max(0, counts.failed);
-  const cancelled = Math.max(0, counts.cancelled);
-  const progress = total === 0 ? 0 : Math.max(0, Math.min(100, (succeeded / total) * 100));
-  const failedChild = detail.children.items.find((child) => child.status === 'FAILED');
-  const result = resultText(detail.result);
+  onLocateFailedChild(taskId: string): void;
+}
 
+export function TaskResultSection(props: ResultProps) {
+  const { t } = useTranslation();
+  const { status } = props.detail;
   return (
-    <section
-      className="chat-background-summary-card"
-      data-testid="chat-background-result"
-    >
-      {active ? (
+    <section className="chat-background-summary-card" data-testid="chat-background-result">
+      {status === 'FAILED' ? (
+        <ExecutionFailure detail={props.detail} />
+      ) : status === 'COMPLETED' || status === 'CANCELLED' ? (
+        <TaskSummary {...props} />
+      ) : (
         <p className="chat-background-running" data-testid="chat-background-running">
           {t('chat.taskCenter.background.result.running')}
         </p>
-      ) : null}
+      )}
+    </section>
+  );
+}
 
-      {!active && failed ? (
-        errorMessage === '' ? (
-          <p
-            className="chat-background-error-summary"
-            data-testid="chat-background-error-summary"
-            role="alert"
-          >
-            {detail.error_code === null
-              ? t('chat.taskCenter.background.result.failed')
-              : t('chat.taskCenter.background.result.failedWithCode', { code: detail.error_code })}
-          </p>
-        ) : (
-          <ErrorSection message={errorMessage} code={detail.error_code} />
-        )
-      ) : null}
+function TaskSummary({ detail, onLocateFailedChild }: ResultProps) {
+  const { t } = useTranslation();
+  const hasChildren = detail.children.total > 0;
+  const total = detail.counts.total > 0 ? detail.counts.total : detail.children.total;
+  const succeeded = Math.max(0, Math.min(detail.counts.succeeded, total));
+  const progress = total > 0 ? (succeeded / total) * 100 : 0;
 
-      {!active && !failed ? (
-        <div className="chat-background-summary-main">
+  return (
+    <>
+      <div className="chat-background-summary-main">
+        {hasChildren || detail.status === 'COMPLETED' ? (
           <div
             className={`chat-background-ring${hasChildren ? '' : ' is-single'}`}
             style={{ '--p': hasChildren ? progress : 100 } as CSSProperties}
@@ -139,88 +73,94 @@ export function TaskResultSection(props: {
               )}
             </div>
           </div>
-          <div className="chat-background-summary-copy">
-            <h3>
-              {cancelledTask
-                ? t('chat.taskCenter.background.summary.cancelledTitle')
-                : hasChildren
-                  ? failedCount > 0
-                    ? t('chat.taskCenter.background.partialFailureTitle', {
-                        total,
-                        failed: failedCount
-                      })
-                    : t('chat.taskCenter.background.summary.completedAll', { total })
-                  : t('chat.taskCenter.background.single.completed')}
-            </h3>
-            <p>
-              {cancelledTask
-                ? t('chat.taskCenter.background.summary.cancelledHint', {
-                    count: Math.max(detail.artifact_total, detail.result_artifacts.length)
-                  })
-                : hasChildren
-                  ? failedChild === undefined
-                    ? t('chat.taskCenter.background.summary.completedAllHint')
-                    : t('chat.taskCenter.background.summary.failedChild', {
-                        label: failedChild.label,
-                        reason:
-                          failedChild.error_message_summary ??
-                          failedChild.error_code ??
-                          t('chat.taskCenter.background.fact.unknown')
-                      })
-                  : result === ''
-                    ? t('chat.taskCenter.background.single.noResult')
-                    : result.length > 220
-                      ? `${result.slice(0, 220)}…`
-                      : result}
-            </p>
-            {hasChildren && failedCount > 0 && props.onLocateFailedChild !== undefined ? (
-              <div className="chat-background-summary-actions">
-                <Button size="small" onClick={props.onLocateFailedChild}>
-                  {t('chat.taskCenter.background.summary.locateFailed')}
-                </Button>
-              </div>
-            ) : null}
-          </div>
+        ) : null}
+        <SummaryCopy detail={detail} total={total} onLocateFailedChild={onLocateFailedChild} />
+      </div>
+      {hasChildren ? (
+        <BatchProgress counts={detail.counts} total={total} succeeded={succeeded} progress={progress} />
+      ) : null}
+    </>
+  );
+}
+
+function SummaryCopy({ detail, total, onLocateFailedChild }: ResultProps & { total: number }) {
+  const { t } = useTranslation();
+  const failedChild = detail.children.items.find((child) => child.status === 'FAILED');
+  const failed = detail.counts.failed;
+  let title: string;
+  let hint: string;
+  if (detail.status === 'CANCELLED') {
+    title = t('chat.taskCenter.background.summary.cancelledTitle');
+    const count = Math.max(detail.artifact_total, detail.result_artifacts.length);
+    hint = count > 0 ? t('chat.taskCenter.background.summary.cancelledHint', { count }) : '';
+  } else if (detail.children.total === 0) {
+    const result = resultText(detail.result) || t('chat.taskCenter.background.single.noResult');
+    title = t('chat.taskCenter.background.single.completed');
+    hint = result.length > 220 ? `${result.slice(0, 220)}…` : result;
+  } else {
+    title = failed > 0
+      ? t('chat.taskCenter.background.partialFailureTitle', { total, failed })
+      : t('chat.taskCenter.background.summary.completedAll', { total });
+    hint = failedChild
+      ? t('chat.taskCenter.background.summary.failedChild', {
+          label: failedChild.label,
+          reason: taskFailureReason(t, failedChild.error_code)
+        })
+      : failed > 0
+        ? t('chat.taskCenter.background.summary.failedOnOtherPage')
+        : t('chat.taskCenter.background.summary.completedAllHint');
+  }
+  return (
+    <div className="chat-background-summary-copy">
+      <h3>{title}</h3>
+      {hint ? <p>{hint}</p> : null}
+      {failedChild ? (
+        <div className="chat-background-summary-actions">
+          <Button size="small" onClick={() => onLocateFailedChild(failedChild.task_id)}>
+            {t('chat.taskCenter.background.summary.locateFailed')}
+          </Button>
         </div>
       ) : null}
+    </div>
+  );
+}
 
-      {hasChildren && !active && !failed ? (
-        <>
-          <div
-            className="chat-background-progress"
-            role="img"
-            aria-label={`${succeeded} / ${total}`}
-          >
-            <span className="is-ok" style={{ width: `${progress}%` }} />
-            {failedCount > 0 ? (
-              <span
-                className="is-failed"
-                style={{ width: `${Math.min(100 - progress, (failedCount / total) * 100)}%` }}
-              />
-            ) : null}
-          </div>
-          <div className="chat-background-legend">
-            <span className="is-ok">
-              {t('chat.taskCenter.background.counts.succeeded')} {succeeded}
-            </span>
-            <span className="is-failed" data-testid="chat-background-count-failed">
-              {t('chat.taskCenter.background.counts.failed')} {failedCount}
-            </span>
-            <span>
-              {t('chat.taskCenter.background.counts.cancelled')} {cancelled}
-            </span>
-          </div>
-        </>
-      ) : null}
-
-      {hasChildren && !active && !failed && total > detail.children.items.length ? (
-        <p className="chat-background-muted">
-          {t('chat.taskCenter.background.artifacts.truncated', {
-            total,
-            shown: detail.children.items.length
-          })}
-        </p>
-      ) : null}
-    </section>
+function BatchProgress(props: {
+  counts: ExecutionDetail['counts'];
+  total: number;
+  succeeded: number;
+  progress: number;
+}) {
+  const { t } = useTranslation();
+  const { total, succeeded, progress, counts } = props;
+  const failedCount = Math.max(0, counts.failed);
+  const cancelled = Math.max(0, counts.cancelled);
+  return (
+    <>
+      <div
+        className="chat-background-progress"
+        role="img"
+        aria-label={`${succeeded} / ${total}`}
+      >
+        <span className="is-ok" style={{ width: `${progress}%` }} />
+        {failedCount > 0 ? (
+          <span
+            className="is-failed"
+            style={{ width: `${Math.min(100 - progress, (failedCount / total) * 100)}%` }}
+          />
+        ) : null}
+      </div>
+      <div className="chat-background-legend">
+        <span className="is-ok">
+          {t('chat.taskCenter.background.counts.succeeded')} {succeeded}
+        </span>
+        <span className="is-failed" data-testid="chat-background-count-failed">
+          {t('chat.taskCenter.background.counts.failed')} {failedCount}
+        </span>
+        <span>
+          {t('chat.taskCenter.background.counts.cancelled')} {cancelled}
+        </span>
+      </div>
+    </>
   );
 }

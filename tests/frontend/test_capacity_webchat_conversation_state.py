@@ -978,7 +978,10 @@ const obs = {};
   await state.open(ENTRY_A);
   script = [
     { status: 200, data: detail(CONVERSATION_1, '甲会话', ENTRY_A, runningRun()) },
-    { status: 200, data: messagePage(historyRange(201, 240), 1, 40, 80, 240) }
+    { status: 200, data: {
+      ...messagePage(historyRange(201, 240), 1, 40, 80, 240),
+      task_results: {[RUN_1]: ['new-task']}
+    } }
   ];
   await state.select(CONVERSATION_1);
   const first = historyOf(state.snapshot().history);
@@ -987,8 +990,12 @@ const obs = {};
   const anchorBefore = state.snapshot().history.scrollAnchor;
   const appliedBefore = state.appliedSeq(CONVERSATION_1, RUN_1);
   const older = historyRange(161, 200);
+  older[0].run_id = 'earlier-run';
   older.push(message(201, 'USER', '更新后的 201'));
-  script = [{ status: 200, data: messagePage(older, 2, 40, 80, 240) }];
+  script = [{ status: 200, data: {
+    ...messagePage(older, 2, 40, 80, 240),
+    task_results: {'earlier-run': ['earlier-task']}
+  } }];
   await state.loadOlder();
   const second = historyOf(state.snapshot().history);
   const olderRequest = requests[requests.length - 1];
@@ -1012,6 +1019,7 @@ const obs = {};
   }
   obs.history = {
     first,
+    taskResults: state.snapshot().history.taskResults,
     firstParams: firstRequest.params,
     anchorBefore,
     second,
@@ -1658,6 +1666,7 @@ def test_b103_older_pages_keep_the_anchor_and_the_frozen_watermark(
     )
     second = observed["second"]
     assert second["count"] == 80, "向前加载必须前置插入（不是替换）"
+    assert observed["taskResults"] == {RUN_1: ["new-task"], "earlier-run": ["earlier-task"]}
     assert second["seqs"] == list(range(161, 241)), "合并后必须按 seq 升序且无重复"
     assert observed["duplicate201"] == 1, "跨页重复消息必须按 event_id 去重"
     assert "更新后的 201" in second["texts"], "同一身份取新版本事实"

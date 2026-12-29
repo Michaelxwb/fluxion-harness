@@ -255,8 +255,6 @@ def _csv_cell(value: str) -> str:
 
 def _child_result(payload: dict[str, Any]) -> dict[str, Any]:
     target = str(payload.get("target") or payload.get("id") or "unknown")
-    if payload.get("simulate_failure"):
-        raise RuntimeError(f"simulated failure for target {target}")
     trace = uuid.uuid4().hex
     platform_data: dict[str, Any] = {"offline": bool(payload.get("offline"))}
     if not bool(payload.get("offline")):
@@ -285,20 +283,24 @@ def _child_result(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fail(message: str) -> int:
+    error = {"code": "SKILL_EXECUTION_FAILED", "message": message, "retryable": False}
+    print(json.dumps({"ok": False, "error": error}, ensure_ascii=False), file=sys.stderr)
+    return 1
+
+
 def main() -> int:
     try:
         payload = _read_input()
         if "target" in payload:
+            if payload.get("simulate_failure"):
+                return _fail("Report generation stopped for a simulated failure.")
             print(json.dumps(_child_result(payload), ensure_ascii=False))
         else:
             print(json.dumps(_batch_plan(payload), ensure_ascii=False))
         return 0
-    except Exception as error:  # noqa: BLE001 - fail loud: stderr + non-zero exit
-        print(
-            json.dumps({"ok": False, "error": f"{type(error).__name__}: {error}"}, ensure_ascii=False),
-            file=sys.stderr,
-        )
-        return 1
+    except Exception:  # noqa: BLE001 - session and HTTP errors may include private platform details.
+        return _fail("Batch report generation failed.")
 
 
 if __name__ == "__main__":
