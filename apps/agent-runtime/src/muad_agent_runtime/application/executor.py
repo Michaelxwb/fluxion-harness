@@ -36,6 +36,7 @@ from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.context.plan import MessageOrigin, RunInput
 from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
 from muad_agent_core.hooks import HookPipeline
+from muad_agent_core.messages import agent_message
 from muad_agent_core.model import (
     DeltaCallback,
     ModelBudget,
@@ -117,6 +118,7 @@ from muad_api.error_codes import ErrorCode
 from muad_artifact_store import SkillArtifactCache
 from muad_common import SharedSettings, process_settings
 from muad_contracts import (
+    OUTBOUND_CHANNELS,
     CapacityReason,
     DeliveryRouteInput,
     PreparedCallEvent,
@@ -395,6 +397,7 @@ class ExecutorRequest:
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
     draft_reply: DraftReply = field(default_factory=DraftReply, compare=False)
+    accepted_tasks: dict[str, uuid.UUID] = field(default_factory=dict, compare=False)
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -527,8 +530,33 @@ class _ExecutorEventEmitter:
         self._group_lock = asyncio.Lock()
         # call_id -> skill key：只在对应工具成功完成后切换任务族（与 Run 族判定同源）。
         self._skill_keys: dict[str, str] = {}
-        #: 确认/拒绝工具的用户可见回执：模型最终正文为空时由它兜底，不能落空气泡。
+        self._turn_calls: tuple[str, ...] = ()
+        self._locale = execution_defaults_for(request).locale
         self.receipt_text: str = ""
+
+    async def freeze_reply_locale(self, default: str | None) -> str | None:
+        freeze = self._request.freeze_reply_locale
+        self._locale = await freeze(default) if freeze else default
+        return self._locale
+
+    def reply_published(self) -> bool:
+        """原入口以 task.accepted 结束回复时，完整的后台提交轮无需再向模型询问。"""
+        if self._request.draft_reply.published:
+            return True
+        context = self._request.run_context
+        tasks = self._request.accepted_tasks
+        if (
+            not tasks or not self._turn_calls or self._request.unattended
+            or context is None or context.entry_channel not in OUTBOUND_CHANNELS
+            or context.delivery_route is None
+            or not all(key in tasks for key in self._turn_calls)
+        ):
+            return False
+        ids = agent_message("finalization.list_separator", self._locale).join(
+            str(tasks[key]) for key in self._turn_calls
+        )
+        self.receipt_text = agent_message("finalization.background_accepted", self._locale, task_ids=ids)
+        return True
 
     @property
     def generation(self) -> int:
@@ -680,6 +708,8 @@ class _ExecutorEventEmitter:
             window.single_call_id = turn.calls[0].call_id if len(turn.calls) == 1 else None
         if not message.tool_calls:
             return
+        self._turn_calls = tuple(call.call_id for call in turn.calls)
+        self._request.accepted_tasks.clear()
         self._request.draft_reply.standalone = len(turn.calls) == 1 and turn.calls[0].name in {
             DRAFT_SCHEDULE_TOOL, DRAFT_SCHEDULE_UPDATE_TOOL, PROMOTE_RUN_TOOL,
         }
@@ -718,12 +748,9 @@ class _ExecutorEventEmitter:
         if reference_id is not None:
             data["artifact_id"] = reference_id
         skill_key = self._skill_keys.pop(completed.tool_call_id, None)
-        if (
-            skill_key is not None
-            and completed.tool_name in SKILL_TOOLS
-            and completed.status == "OK"
-            and self._memory is not None
-        ):
+        if completed.status != "OK":
+            self._request.accepted_tasks.pop(completed.tool_call_id, None)
+        elif skill_key is not None and completed.tool_name in SKILL_TOOLS and self._memory is not None:
             self._memory.loader.set_task_family(skill_family(skill_key))
         if reference_id is None and completed.content:
             # 跨 Run 历史只读有界预览或外置引用，预览与正文相同时由存储层去重。
@@ -1161,8 +1188,12 @@ class AgentRunnerExecutor:
         if self._event_port is not None:
             self._event_port.set_flush(emitter.flush_group)
         try:
+            request = self._build_run_request()
             result = await self._runner.run(
-                self._build_run_request(),
+                replace(
+                    request, reply_published=emitter.reply_published,
+                    freeze_reply_locale=emitter.freeze_reply_locale if request.freeze_reply_locale else None,
+                ),
                 is_cancelled=cancelled.is_set,
                 cancel_event=cancelled,
                 on_delta=emitter.on_delta,
@@ -2872,6 +2903,7 @@ def _task_submission_context(request: ExecutorRequest) -> TaskSubmissionContext 
         skills=tuple(request.skills),
         mcp_servers=tuple(request.mcp_servers),
         source_run_id=context.run_id,
+        accepted_tasks=request.accepted_tasks,
         conversation_id=context.conversation_id,
         delivery_route=context.delivery_route,
         entry_channel=context.entry_channel,

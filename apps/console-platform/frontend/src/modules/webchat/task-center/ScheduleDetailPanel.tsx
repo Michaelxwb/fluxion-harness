@@ -43,7 +43,7 @@ import {
 } from './taskCenterState';
 import { ScheduleActionsBar } from './ScheduleActionsBar';
 import { ExecutionFailure } from './ExecutionFailure';
-import { formatBytes } from './TaskArtifactList';
+import { deliverySummary, formatBytes } from './TaskArtifactList';
 import { TaskInfoButton, TaskInfoPopover } from './TaskInfoPopover';
 import { formatResult } from './taskResult';
 
@@ -116,37 +116,20 @@ function fileKind(artifact: TaskArtifact): FileKind {
   return 'other';
 }
 
-type DeliveryAggregate = 'delivered' | 'failed' | 'partial' | 'pending' | null;
-
-function deliveryAggregate(artifact: TaskArtifact): DeliveryAggregate {
-  const deliveries = artifact.deliveries;
-  if (deliveries === undefined || deliveries.length === 0) return null;
-  if (deliveries.some((item) => item.status === 'FAILED')) return 'failed';
-  if (deliveries.some((item) => item.status === 'DEGRADED')) return 'partial';
-  if (deliveries.every((item) => item.status === 'DELIVERED')) return 'delivered';
-  return 'pending';
-}
-
-function deliveryAggregateLabel(t: Translate, aggregate: DeliveryAggregate): string | null {
-  if (aggregate === null) return null;
-  if (aggregate === 'delivered') return t('chat.taskCenter.artifact.delivered');
-  if (aggregate === 'failed') return t('chat.taskCenter.artifact.deliveryFailed');
-  if (aggregate === 'partial') return t('chat.taskCenter.artifact.partiallyDelivered');
-  return t('chat.taskCenter.artifact.pending');
-}
-
-function uniqueDeliveries(artifacts: readonly TaskArtifact[]): TaskArtifactDelivery[] {
-  const map = new Map<string, TaskArtifactDelivery>();
+function uniqueDeliveries(artifacts: readonly TaskArtifact[]) {
+  const targets = new Map<string, TaskArtifactDelivery[]>();
   for (const artifact of artifacts) {
     for (const delivery of artifact.deliveries ?? []) {
-      map.set(delivery.target_key, delivery);
+      const group = targets.get(delivery.target_key);
+      if (group) group.push(delivery);
+      else targets.set(delivery.target_key, [delivery]);
     }
   }
-  return [...map.values()];
-}
-
-function deliveryTargetLabel(delivery: TaskArtifactDelivery): string {
-  return delivery.target_label ?? '—';
+  return Array.from(targets, ([key, group]) => ({
+    key,
+    label: group[0].target_label,
+    summary: deliverySummary(group)
+  }));
 }
 
 function RunFileList(props: {
@@ -161,8 +144,7 @@ function RunFileList(props: {
   return (
     <ul className="chat-task-run-files" data-testid="chat-task-artifacts">
       {props.artifacts.map((artifact) => {
-        const aggregate = deliveryAggregate(artifact);
-        const aggregateLabel = deliveryAggregateLabel(t, aggregate);
+        const delivery = deliverySummary(artifact.deliveries);
         const entry = props.downloads.entries[artifact.artifact_id] ?? IDLE_ARTIFACT_DOWNLOAD;
         const kind = t(FILE_KIND_KEYS[fileKind(artifact)]);
         return (
@@ -179,12 +161,12 @@ function RunFileList(props: {
               <strong title={artifact.name}>{artifact.name}</strong>
               <span className="chat-task-run-file-meta">
                 {kind} · {formatBytes(artifact.size)}
-                {aggregateLabel === null ? null : (
+                {delivery === null ? null : (
                   <span
-                    className={`chat-task-run-file-delivery is-${aggregate ?? 'none'}`}
+                    className={`chat-task-run-file-delivery is-${delivery.tone}`}
                     data-testid="chat-task-artifact-delivery"
                   >
-                    {aggregateLabel}
+                    {t(delivery.key)}
                   </span>
                 )}
               </span>
@@ -449,26 +431,10 @@ function RunDeliveryList(props: { artifacts: readonly TaskArtifact[] }) {
     <section className="chat-task-run-delivery" data-testid="chat-task-run-delivery">
       <h3 className="chat-task-run-section-title">{t('chat.taskCenter.detail.runDelivery')}</h3>
       <ul>
-        {deliveries.slice(0, 3).map((delivery) => (
-          <li key={delivery.target_key}>
-            <span>{deliveryTargetLabel(delivery)}</span>
-            <span
-              className={
-                delivery.status === 'DELIVERED'
-                  ? 'is-delivered'
-                  : delivery.status === 'FAILED'
-                    ? 'is-failed'
-                    : 'is-pending'
-              }
-            >
-              {delivery.status === 'DELIVERED'
-                ? t('chat.taskCenter.artifact.delivered')
-                : delivery.status === 'FAILED'
-                  ? t('chat.taskCenter.artifact.deliveryFailed')
-                  : delivery.status === 'DEGRADED'
-                    ? t('chat.taskCenter.artifact.partiallyDelivered')
-                    : t('chat.taskCenter.artifact.pending')}
-            </span>
+        {deliveries.slice(0, 3).map(({ key, label, summary }) => (
+          <li key={key}>
+            <span>{label ?? '—'}</span>
+            {summary && <span className={`is-${summary.tone}`}>{t(summary.key)}</span>}
           </li>
         ))}
       </ul>
@@ -498,19 +464,19 @@ function ScheduleMetrics(props: { state: ScheduleDetailState }) {
   const last = detail.last_fire;
   const execution = props.state.execution.detail;
   const deliveries = execution === null ? [] : uniqueDeliveries(execution.result_artifacts);
-  const delivered = deliveries.filter((item) => item.status === 'DELIVERED').length;
+  const delivery = deliverySummary(execution?.result_artifacts.flatMap((file) => file.deliveries ?? []));
   const deliveryValue =
     deliveries.length > 0
-      ? `${deliveries[0].target_label ?? t('chat.taskCenter.detail.deliveryTargets')} · ${deliveries.length}`
+      ? `${deliveries[0].label ?? t('chat.taskCenter.detail.deliveryTargets')} · ${deliveries.length}`
       : detail.delivery_intent === 'PUSH'
         ? t('chat.taskCenter.detail.delivery.PUSH')
         : t('chat.taskCenter.detail.keepInTask');
   const deliveryNote =
-    deliveries.length === 0
+    delivery === null
       ? null
-      : delivered === deliveries.length
+      : delivery.tone === 'delivered'
         ? t('chat.taskCenter.detail.allDelivered')
-        : t('chat.taskCenter.detail.partialDelivered');
+        : t(delivery.key);
   const recent = props.state.fires.items;
   const abnormal = recent.filter((fire) => runDisplayStatus(fire) !== 'SUCCESS').length;
   const runNote =

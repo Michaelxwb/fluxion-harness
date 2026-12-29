@@ -17,7 +17,7 @@ from muad_agent_core.tools.result_budget import (
 from muad_api import AppError, inc_counter
 from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
-from muad_contracts import OperationStatus, canonical_json
+from muad_contracts import CompletionMode, OperationStatus, canonical_json
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import select
@@ -49,7 +49,7 @@ from ..attachments.tool_results import (
 )
 from ..context_settings import compaction_settings_of
 from ..run_events import EventWriter
-from ..tool_result_receipts import lock_run_source
+from ..tool_result_receipts import RUN_TERMINAL, lock_run_source
 from .continuation_service import (
     CONSUMABLE_TYPES,
     ExecutionIdentity,
@@ -364,6 +364,24 @@ async def _append_result(
         op.status, op.update_time = OperationStatus.MATERIALIZED, now
     return event
 
+
+def _background_ready(terminal: sa.ColumnElement[bool]) -> sa.ColumnElement[bool]:
+    # DETACH 可能在最后一次读取结果与 Run 收尾之间返回，保留回执原始的 late 标记。
+    detached = sa.exists().where(
+        ToolOperation.tenant_id == ToolResultInbox.tenant_id,
+        ToolOperation.run_id == ToolResultInbox.run_id,
+        ToolOperation.id == ToolResultInbox.operation_id,
+        ToolOperation.task_id == ToolResultInbox.task_id,
+        ToolOperation.completion_mode == CompletionMode.DETACH,
+        ToolOperation.status == OperationStatus.RESULT_RECEIVED,
+        ToolOperation.is_deleted == sa.false(),
+    )
+    return sa.or_(
+        ToolResultInbox.late == sa.true(),
+        sa.and_(ToolResultInbox.late == sa.false(), terminal, detached),
+    )
+
+
 async def _late_batch(
     factory: SessionFactory, limit: int
 ) -> tuple[tuple[RunRecord, tuple[ToolResultInbox, ...]], ...]:
@@ -387,7 +405,7 @@ async def _late_batch(
                     & (Conversation.tenant_id == RunRecord.tenant_id),
                 )
                 .where(
-                    ((ToolResultInbox.late) == sa.true()),
+                    _background_ready(RunRecord.status.in_(RUN_TERMINAL)),
                     ((ToolResultInbox.materialized) == sa.false()),
                     ((ToolResultInbox.is_deleted) == sa.false()),
                     ((RunRecord.is_deleted) == sa.false()),
@@ -410,6 +428,30 @@ async def _late_batch(
     return tuple((run, tuple(inboxes)) for run, inboxes in grouped.values())
 
 
+async def _lock_background_rows(
+    session: AsyncSession, run: RunRecord, original: tuple[ToolResultInbox, ...],
+) -> tuple[ToolResultInbox, ...]:
+    rows = await session.scalars(
+        select(ToolResultInbox)
+        .where(
+            ToolResultInbox.id.in_([row.id for row in original]),
+            ToolResultInbox.tenant_id == run.tenant_id,
+            ToolResultInbox.run_id == run.id,
+            _background_ready(sa.literal(run.status in RUN_TERMINAL)),
+            sa.exists().where(
+                Conversation.id == run.conversation_id,
+                Conversation.tenant_id == run.tenant_id,
+                Conversation.is_deleted == sa.false(),
+            ),
+            ToolResultInbox.materialized == sa.false(),
+            ToolResultInbox.is_deleted == sa.false(),
+        )
+        .order_by(ToolResultInbox.create_time, ToolResultInbox.id)
+        .with_for_update()
+    )
+    return tuple(rows)
+
+
 async def _commit_late(
     factory: SessionFactory,
     run: RunRecord,
@@ -424,30 +466,7 @@ async def _commit_late(
             if str(exc.code) == str(ErrorCode.TOOL_RESULT_BINDING_MISMATCH):
                 return set()
             raise
-        conversation = await session.scalar(
-            select(Conversation.id).where(
-                Conversation.id == run.conversation_id,
-                Conversation.tenant_id == run.tenant_id,
-                ((Conversation.is_deleted) == sa.false()),
-            )
-        )
-        if conversation is None:
-            return set()
-        rows = tuple(
-            await session.scalars(
-                select(ToolResultInbox)
-                .where(
-                    ToolResultInbox.id.in_([row.id for row in original]),
-                    ToolResultInbox.tenant_id == run.tenant_id,
-                    ToolResultInbox.run_id == run.id,
-                    ((ToolResultInbox.late) == sa.true()),
-                    ((ToolResultInbox.materialized) == sa.false()),
-                    ((ToolResultInbox.is_deleted) == sa.false()),
-                )
-                .order_by(ToolResultInbox.create_time, ToolResultInbox.id)
-                .with_for_update()
-            )
-        )
+        rows = await _lock_background_rows(session, locked_run, original)
         if not rows:
             return set()
         ops = {
@@ -477,7 +496,7 @@ async def _commit_late(
                 ops[row.operation_id],
                 prepared.references.get(str(row.id)),
                 now=now,
-                mark_operation=False,
+                mark_operation=not row.late,
             )
             committed.add(str(row.id))
     return committed
@@ -500,7 +519,7 @@ async def materialize_late_results(
     writer: ArtifactResultWriter | None = None,
     batch_limit: int = 16,
 ) -> int:
-    """物化 Run 已终态后到达的结果；不恢复执行、不续 lease。"""
+    """物化迟到回执与终态 Run 尚未消费的独立后台结果，不恢复执行或续租。"""
     if isinstance(batch_limit, bool) or not 1 <= batch_limit <= 100:
         raise ValueError("late materialization batch limit must be in 1..100")
     publisher = writer or ArtifactResultWriter(process_settings().artifact_root)

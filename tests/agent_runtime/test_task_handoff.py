@@ -22,7 +22,7 @@ from muad_agent_runtime.application.async_tools.control_dispatcher import (
     ControlDispatcher,
     ControlDispatchPolicy,
 )
-from muad_agent_runtime.application.async_tools.operations import reserve_operation
+from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter, reserve_operation
 from muad_agent_runtime.application.run_service import delivery_route_of
 from muad_agent_runtime.application.skill_tools import EXECUTE_SKILL_TOOL, EXECUTE_TOOL, SkillToolSet
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
@@ -169,6 +169,54 @@ async def _check_control_result(
         if error == "SUBMISSION_UNCONFIRMED":
             expected.append((ControlCommand.CANCEL_OPERATION, "SENT" if cancelled else "PENDING"))
         assert sorted(commands.tuples().all()) == sorted(expected)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_immediate_submission_reserves_first_attempt_before_other_runtime(
+    interrupted: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """另一实例先于同步派发扫描，只有首发进程中断且租约到期时才能接管。"""
+    factory = worker_session_factory()
+    context, skill, run = await seed_submission(factory, tenant=TENANT)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=worker_app)) as client:
+        first = ControlDispatcher(factory, client, "http://worker", service_token=TOKEN)
+        other = ControlDispatcher(factory, client, "http://worker", service_token=TOKEN)
+        dispatch = first.dispatch_operation
+
+        async def race(operation_id: uuid.UUID, *, claim: ToolControlOutbox | None = None) -> None:
+            assert await other.claim(operation_id=operation_id) == []
+            assert claim is not None and claim.attempts == 1 and claim.lease_until is not None
+            async with factory() as session:
+                stored = await session.get(ToolControlOutbox, claim.id)
+                assert stored is not None and stored.lease_until == claim.lease_until
+            if interrupted:
+                raise TimeoutError
+            await dispatch(operation_id, claim=claim)
+
+        monkeypatch.setattr(first, "dispatch_operation", race)
+        receipt = await DurableTaskSubmitter(factory, first).submit_task(
+            context, skill=skill, input_data={}, call_id="first", completion_mode=CompletionMode.DETACH,
+        )
+        operation_id = uuid.UUID(str(receipt["operation_id"]))
+        if interrupted:
+            assert receipt["status"] == "SUBMISSION_PENDING" and receipt["task_id"] is None
+            async with factory() as session:
+                expiry = await session.scalar(select(ToolControlOutbox.lease_until).where(
+                    ToolControlOutbox.operation_id == operation_id,
+                ))
+            assert expiry is not None
+            (recovered,) = await other.claim(now=expiry, operation_id=operation_id)
+            assert recovered.attempts == 2
+            await other._dispatch(recovered, expiry)
+        else:
+            assert receipt["status"] == "SUBMITTED" and receipt["task_id"]
+    async with factory() as session:
+        tasks = await session.scalars(select(TaskExecution.id).where(
+            TaskExecution.tenant_id == TENANT, TaskExecution.source_run_id == run.id,
+        ))
+        (task_id,) = tasks.all()
+        stored_operation = await session.get(ToolOperation, operation_id)
+        assert stored_operation is not None and stored_operation.task_id == task_id
 
 
 async def test_worker_committed_before_response_loss_only_cancel_is_retried() -> None:
@@ -348,8 +396,6 @@ def _tool_set(
 
 
 def _durable_client(client):
-    from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
-
     return DurableTaskSubmitter(
         worker_session_factory(),
         ControlDispatcher(worker_session_factory(), client._client, "http://worker", service_token=TOKEN),

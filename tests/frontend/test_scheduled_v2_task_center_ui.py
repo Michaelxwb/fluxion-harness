@@ -1411,10 +1411,19 @@ DETAIL_OVERRIDES: dict[str, Any] = {
 }
 
 
-def _execution_with(wait_kind: str, status: str = "WAITING_EXTERNAL") -> dict[str, Any]:
+def _execution_with(wait_kind: str | None, status: str = "WAITING_EXTERNAL") -> dict[str, Any]:
     execution = json.loads(json.dumps(DETAIL_OVERRIDES["execution"]))
     execution["detail"]["wait_kind"] = wait_kind
     execution["detail"]["status"] = status
+    return execution
+
+
+def _mixed_delivery() -> dict[str, Any]:
+    execution = _execution_with(None, "COMPLETED")
+    files = execution["detail"]["result_artifacts"]
+    target = {"target_key": "wecom:internal", "target_label": "企微", "error_code": None}
+    files[0]["deliveries"] = [{**target, "status": "UNKNOWN"}]
+    files.append({**files[0], "artifact_id": "second", "deliveries": [{**target, "status": "DELIVERED"}]})
     return execution
 
 
@@ -1448,6 +1457,8 @@ SCENARIOS = (
      "state": {"items": [{**LIST_ITEMS[1], "status": "MYSTERY"}]}},
     {"id": "detail-zh", "locale": "zh-CN", "kind": "detail", "state": DETAIL_OVERRIDES},
     {"id": "detail-en", "locale": "en-US", "kind": "detail", "state": DETAIL_OVERRIDES},
+    {"id": "mixed-delivery", "locale": "zh-CN", "kind": "detail",
+     "state": _detail_with(execution=_mixed_delivery())},
     {"id": "detail-download-failed-zh", "locale": "zh-CN", "kind": "detail",
      "state": DETAIL_OVERRIDES,
      "downloads": {"entries": {ARTIFACT_1: {"phase": "FAILED", "errorCode": "NETWORK_ERROR"}}}},
@@ -2037,6 +2048,12 @@ def test_execution_facts_artifacts_and_long_result(task_center_render: dict[str,
     assert 'data-testid="chat-task-artifact"' in markup
     assert "weekly.md" in markup and "text/markdown" in markup
     assert "2.0 KB" in markup and "v3" in markup and CHECKSUM in markup
+
+
+def test_later_success_cannot_hide_unknown_file_on_same_target(task_center_render: dict[str, Any]) -> None:
+    markup = task_center_render["markup"]["mixed-delivery"]
+    assert "状态未知" in markup.split('data-testid="chat-task-run-delivery"')[1].split("</section>")[0]
+    assert "都已送达" not in markup and "wecom:internal" not in markup
 
 
 def test_detail_states_are_real(task_center_render: dict[str, Any]) -> None:

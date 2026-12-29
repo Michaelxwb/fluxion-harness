@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -170,15 +171,14 @@ def _submission(
 
 
 async def reserve_operation(
-    factory: async_sessionmaker[AsyncSession],
-    context: TaskSubmissionContext,
-    *,
+    factory: async_sessionmaker[AsyncSession], context: TaskSubmissionContext, *,
     skill: ResolvedSkill,
     input_data: Mapping[str, object],
     call_id: str,
     completion_mode: CompletionMode,
     retry_safety: ToolRetrySafety | None = None,
     argv: tuple[str, ...] = (),
+    claim_submit: Callable[[ToolControlOutbox], None] | None = None,
 ) -> ToolOperation:
     data = JSON_OBJECT.validate_python(ensure_strict_json(dict(input_data)))
     try:
@@ -217,7 +217,7 @@ async def reserve_operation(
         policy = AsyncToolPolicy.model_validate(snapshot.policy_json.get("async_tools", {}))
         await _capacity(session, run, policy)
         body = _submission(context, skill, data, run, policy, completion_mode, call_id, retry_safety, argv)
-        operation = await _insert_operation(session, body, fingerprint, now=now)
+        operation = await _insert_operation(session, body, fingerprint, now=now, claim_submit=claim_submit)
         session.expunge(operation)
     return operation
 
@@ -241,7 +241,8 @@ def _input_hash(
 
 
 async def _insert_operation(
-    session: AsyncSession, body: CreateTaskRequest, fingerprint: str, *, now: datetime
+    session: AsyncSession, body: CreateTaskRequest, fingerprint: str, *, now: datetime,
+    claim_submit: Callable[[ToolControlOutbox], None] | None,
 ) -> ToolOperation:
     source = body.runtime_operation
     assert source is not None
@@ -259,16 +260,19 @@ async def _insert_operation(
     )
     session.add(operation)
     await session.flush()
-    session.add(
-        ToolControlOutbox(
-            tenant_id=body.tenant_id,
-            operation_id=operation.id,
-            command=ControlCommand.SUBMIT,
-            not_before=now,
-        )
+    command = ToolControlOutbox(
+        tenant_id=body.tenant_id, operation_id=operation.id,
+        command=ControlCommand.SUBMIT, not_before=now, attempts=0,
     )
+    # 即时提交先持有首发租约，避免其他实例在提交后抢走命令，使本轮误报待受理。
+    if claim_submit is not None:
+        claim_submit(command)
+    session.add(command)
     await session.flush()
-    arm_runtime_wakeup_on_commit(session, "control")
+    if claim_submit is None:
+        arm_runtime_wakeup_on_commit(session, "control")
+    else:
+        session.expunge(command)
     return operation
 
 
@@ -341,24 +345,28 @@ class DurableTaskSubmitter:
         retry_safety: ToolRetrySafety | None = None,
         argv: tuple[str, ...] = (),
     ) -> dict[str, JsonValue]:
-        import asyncio
+        first_claim: ToolControlOutbox | None = None
+
+        def claim_submit(command: ToolControlOutbox) -> None:
+            nonlocal first_claim
+            self._dispatcher.lease_command(command, command.not_before)
+            first_claim = command
 
         operation = await reserve_operation(
-            self._factory,
-            context,
-            skill=skill,
-            input_data=input_data,
-            call_id=call_id,
-            completion_mode=completion_mode,
-            retry_safety=retry_safety,
-            argv=argv,
+            self._factory, context, skill=skill, input_data=input_data, call_id=call_id,
+            completion_mode=completion_mode, retry_safety=retry_safety, argv=argv, claim_submit=claim_submit,
         )
         try:
             async with asyncio.timeout(5):
-                await self._dispatcher.dispatch_operation(operation.id)
+                await self._dispatcher.dispatch_operation(operation.id, claim=first_claim)
         except TimeoutError:
             # Attempt was committed before IO; the leased outbox remains recoverable.
             self._dispatcher.report_pending_timeout()
+        return await self._receipt(context, operation)
+
+    async def _receipt(
+        self, context: TaskSubmissionContext, operation: ToolOperation,
+    ) -> dict[str, JsonValue]:
         async with self._factory() as session:
             row = await session.get(ToolOperation, operation.id)
             assert row is not None
@@ -373,9 +381,14 @@ class DurableTaskSubmitter:
                 completion_mode=row.completion_mode,
             )
             result = JSON_OBJECT.validate_python(receipt.model_dump(mode="json"))
-            if row.task_id is None:
-                result["pending_reason"] = "DURABLE_ADMISSION_UNCONFIRMED"
-        if operation.task_id is None:
+            if (
+                row.completion_mode == CompletionMode.DETACH and row.task_id is not None
+                and row.submitted_at is not None and not row.cancel_requested
+                and row.status not in (OperationStatus.LATE, OperationStatus.CANCELLED)
+            ):
+                context.accepted_tasks[row.source_tool_call_id] = row.task_id
+        if receipt.task_id is None:
+            result["pending_reason"] = "DURABLE_ADMISSION_UNCONFIRMED"
             await _record_pending(self._factory, context, operation)
         return result
 

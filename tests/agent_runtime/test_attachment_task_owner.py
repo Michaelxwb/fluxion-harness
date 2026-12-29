@@ -66,22 +66,25 @@ def artifact_root(tmp_path: Path) -> Path:
 async def _seed_execution(
     tenant: TenantContext, *, agent_id: uuid.UUID | None = None,
     actor_user_id: uuid.UUID | None = None, deleted: bool = False,
-    parent_id: uuid.UUID | None = None,
+    parent_id: uuid.UUID | None = None, source_run_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     execution_id = uuid.uuid4()
     async with get_session_factory()() as session:
         await session.execute(
             sa.text(
                 "INSERT INTO task.task_execution"
-                " (id, parent_id, tenant_id, agent_id, actor_user_id, trigger_type, status, attempt,"
-                "  input_json, execution_snapshot_json, snapshot_hash, idempotency_key, is_deleted)"
-                " VALUES (:id, :parent_id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED',"
-                "  'COMPLETED', 1, '{}'::jsonb, '{}'::jsonb, :snapshot_hash, :idempotency_key,"
-                "  :is_deleted)"
+                " (id, parent_id, source_run_id, tenant_id, agent_id, actor_user_id, trigger_type,"
+                "  status, attempt, input_json, execution_snapshot_json, snapshot_hash,"
+                "  idempotency_key, is_deleted)"
+                " VALUES (:id, :parent_id, :source_run_id, :tenant_id, :agent_id, :actor_user_id,"
+                "  :trigger_type, 'COMPLETED', 1, '{}'::jsonb, '{}'::jsonb, :snapshot_hash,"
+                "  :idempotency_key, :is_deleted)"
             ),
             {
                 "id": execution_id,
                 "parent_id": parent_id,
+                "source_run_id": source_run_id,
+                "trigger_type": "IMMEDIATE" if source_run_id or parent_id else "SCHEDULED",
                 "tenant_id": tenant.tenant_id,
                 "agent_id": agent_id or tenant.agent_id,
                 "actor_user_id": actor_user_id or tenant.platform_user_id,
@@ -134,6 +137,7 @@ def _tool_set(
     tenant: TenantContext,
     root: Path,
     *,
+    run_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
     agent_id: uuid.UUID | None = None,
     route: DeliveryRouteInput | None = None,
@@ -143,7 +147,7 @@ def _tool_set(
         session_factory=get_session_factory,
         artifact_root=str(root),
         tenant_id=tenant.tenant_id,
-        run_id=uuid.uuid4(),
+        run_id=run_id or uuid.uuid4(),
         conversation_id=uuid.uuid4(),
         user_id=user_id or tenant.platform_user_id,
         agent_id=agent_id or tenant.agent_id,
@@ -351,7 +355,8 @@ async def _handoff_task_result(request: MessageDeliveryEnqueueRequest, client: G
 async def test_frozen_task_result_blocks_run_delivery_until_handoff(
     tenant: TenantContext, artifact_root: Path, child: bool,
 ) -> None:
-    parent = await _seed_execution(tenant)
+    run_id = uuid.uuid4()
+    parent = await _seed_execution(tenant, source_run_id=run_id)
     owner = await _seed_execution(tenant, parent_id=parent) if child else parent
     file_id = await _seed_task_artifact(tenant, artifact_root, owner)
     request = await _freeze_task_result(tenant, parent)
@@ -368,7 +373,7 @@ async def test_frozen_task_result_blocks_run_delivery_until_handoff(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(deliver)) as transport:
         client = GatewayDeliveryClient("http://gateway.test", client=transport)
-        tools = _tool_set(tenant, artifact_root, route=_ROUTE, client=client)
+        tools = _tool_set(tenant, artifact_root, route=_ROUTE, client=client, run_id=run_id)
         for force in (False, True):
             arguments = {"artifact_id": str(file_id), "force": force}
             with capture_sql(get_engine()) as sql:
@@ -376,7 +381,9 @@ async def test_frozen_task_result_blocks_run_delivery_until_handoff(
             assert "暂时未知" in result and len(sql) == 1 and "message_outbox" in sql[0]
         assert not requests
         await _handoff_task_result(request, client)
-        assert "未重复发送" in await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": str(file_id)})
+        for force in (False, True):
+            arguments = {"artifact_id": str(file_id), "force": force}
+            assert "未重复发送" in await _call(tools, DELIVER_ARTIFACT_TOOL, arguments)
         [sent] = requests
         assert sent.delivery_key == execution_final_key(parent) and sent.artifact_ids == [file_id]
 
@@ -484,7 +491,8 @@ async def _ack_batch(
 async def test_parent_body_degradation_does_not_resend_direct_child_outputs(
     tenant: TenantContext, artifact_root: Path,
 ) -> None:
-    parent = await _seed_execution(tenant)
+    run_id = uuid.uuid4()
+    parent = await _seed_execution(tenant, source_run_id=run_id)
     first, second = await _enqueue_batch(tenant, artifact_root, parent)
     requests: list[httpx.Request] = []
 
@@ -498,21 +506,24 @@ async def test_parent_body_degradation_does_not_resend_direct_child_outputs(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(deliver)) as transport:
         client = GatewayDeliveryClient("http://gateway.test", client=transport)
-        tools = _tool_set(tenant, artifact_root, route=_ROUTE, client=client)
+        tools = _tool_set(tenant, artifact_root, route=_ROUTE, client=client, run_id=run_id)
         row, pending = await tools._delivery_input(second)
         assert pending and pending.message and pending.message.status == "PENDING"
         await _ack_batch(tenant, parent)
         waited = await tools.deliver_registered(row, prior=pending, force=True)
         assert "未重复发送" in waited.text
         for artifact_id in (second, first):
+            arguments = {"artifact_id": str(artifact_id), "force": True}
             with capture_sql(get_engine()) as statements:
-                text = await _call(tools, DELIVER_ARTIFACT_TOOL, {"artifact_id": str(artifact_id)})
+                text = await _call(tools, DELIVER_ARTIFACT_TOOL, arguments)
             assert len(statements) == 1 and "message_delivery" in statements[0]
             assert "未重复发送" in text
         assert not requests
+        follow_up = _tool_set(tenant, artifact_root, route=_ROUTE, client=client)
+        assert "未重复发送" in await _call(follow_up, DELIVER_ARTIFACT_TOOL, {"artifact_id": str(first)})
         forced = {"artifact_id": str(first), "force": True}
-        await _call(tools, DELIVER_ARTIFACT_TOOL, forced)
-        assert "未重复发送" in await _call(tools, DELIVER_ARTIFACT_TOOL, forced)
+        await _call(follow_up, DELIVER_ARTIFACT_TOOL, forced)
+        assert "未重复发送" in await _call(follow_up, DELIVER_ARTIFACT_TOOL, forced)
         assert len(requests) == 1
 
 

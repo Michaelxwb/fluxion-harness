@@ -945,6 +945,16 @@ def _detail_with(**overrides: Any) -> dict[str, Any]:
     return state
 
 
+def _delivery_detail() -> dict[str, Any]:
+    state = _detail_with()
+    files = state["detail"]["result_artifacts"]
+    sent = files[0]["deliveries"][0]
+    files[0]["deliveries"] = [sent, {**sent, "target_key": "other", "status": "UNKNOWN"}]
+    files[1]["deliveries"] = [{**sent, "status": "FAILED", "error_code": "DELIVERY_ATTEMPTS_EXHAUSTED"}]
+    files[2]["deliveries"] = [{**sent, "status": "PENDING"}]
+    return state
+
+
 def _failed_detail() -> dict[str, Any]:
     state = json.loads(json.dumps(DETAIL_OVERRIDES))
     state["detail"].update(
@@ -1161,6 +1171,8 @@ SCENARIOS = (
      "state": {"items": [], "phase": "ERROR", "errorCode": "COMMON_NOT_FOUND"}},
     {"id": "detail-zh", "locale": "zh-CN", "kind": "detail", "state": DETAIL_OVERRIDES},
     {"id": "detail-en", "locale": "en-US", "kind": "detail", "state": DETAIL_OVERRIDES},
+    {"id": "delivery-zh", "locale": "zh-CN", "kind": "detail", "state": _delivery_detail()},
+    {"id": "delivery-en", "locale": "en-US", "kind": "detail", "state": _delivery_detail()},
     {"id": "detail-failed-zh", "locale": "zh-CN", "kind": "detail", "state": _failed_detail()},
     {"id": "detail-cancelled-zh", "locale": "zh-CN", "kind": "detail", "state": _cancelled_detail()},
     {"id": "cancelled-after-retry", "locale": "zh-CN", "kind": "detail",
@@ -1519,6 +1531,16 @@ def test_artifacts_show_delivery_states_without_faking_missing_data(
     assert "共 130 个产物，仅展示前 3 个" in markup
     assert "共 5 个产物" not in markup, "子任务分页数量不能当作产物数量"
     assert 'data-testid="chat-background-artifacts-truncated"' in markup
+
+
+def test_delivery_distinguishes_unknown_exhausted_and_pending(background_render: dict[str, Any]) -> None:
+    for locale, labels in [
+        ("zh", ["状态未知", "发送失败，重试次数已用尽", "待发送"]),
+        ("en", ["Unknown", "Delivery failed after all retries", "Pending"]),
+    ]:
+        markup = background_render["markup"][f"delivery-{locale}"]
+        assert re.findall(r'data-testid="chat-task-artifact-delivery"[^>]*>([^<]+)', markup) == labels
+        assert "DELIVERY_ATTEMPTS_EXHAUSTED" not in markup
 
 
 def test_failure_text_is_full_but_collapsed_by_default(background_render: dict[str, Any]) -> None:

@@ -579,8 +579,10 @@ class AttachmentToolSet:
             item = (await session.execute(query)).one_or_none()
         if item is None:
             raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
-        row, message, parent_id, awaiting = item
-        return row, PriorDelivery(message, parent_id) if message is not None or awaiting else None
+        row, message, parent_id, source_run_id, awaiting = item
+        if message is None and not awaiting:
+            return row, None
+        return row, PriorDelivery(message, parent_id, source_run_id)
 
     async def deliver_registered(
         self, row: Artifact, *, prior: PriorDelivery | None = None,
@@ -635,7 +637,9 @@ class AttachmentToolSet:
             return self._unknown_receipt(row)
         if result.outcome != "DELIVERED":
             return await self._gateway_receipt(row, result, replay=True)
-        if waiting or message.owner_id == self._run_id or (row.task_id is not None and not force):
+        # 同一轮内，任务自动交付已满足原请求，force 不能把一次交付变成两次。
+        same_run = self._run_id in (message.owner_id, prior.source_run_id)
+        if waiting or same_run or (row.task_id is not None and not force):
             return self._already_delivered(row)
         return None
 

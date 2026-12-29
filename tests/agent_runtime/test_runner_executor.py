@@ -1,10 +1,12 @@
 import asyncio
 import dataclasses
+import json
 import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from muad_agent_core.agent import AgentRunner
@@ -26,11 +28,14 @@ from muad_agent_core.prompt import (
 )
 from muad_agent_core.tools import ToolConcurrency, ToolRegistry
 from muad_agent_runtime.api.deps import get_executor_factory
+from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
+from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     ExecutorFactory,
     ExecutorRequest,
     RunExecutor,
+    build_registry,
     resolve_model_api_key,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
@@ -40,11 +45,13 @@ from muad_agent_tools.runtime.questions import ask_user_definition
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel, ResolvedSkill
-from muad_contracts.platform_settings import PlatformSettingsClient
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from muad_platform_sdk import SecretValue
 
 from agent_runtime.conftest import FakeExecutor, FakeResolveClient, TenantContext, parse_sse
-from tests.kernel_adapter_contract import MODEL_PARAM_CASES, assert_model_params
+from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
+from agent_runtime.test_execution_defaults_settings import _cache
+from tests.kernel_adapter_contract import MODEL_PARAM_CASES, ScriptedModelProvider, assert_model_params
 
 #: 稳定入口身份：同一测试的多条消息必须落在同一条会话上（入口是会话作用域的一部分）。
 ENTRY_ID = uuid.uuid4()
@@ -287,35 +294,50 @@ async def _skill_submissions(tenant: TenantContext, run_id: uuid.UUID) -> list[t
     return [(body["input"], command) for body, command in submissions]
 
 
-@pytest.mark.parametrize(("answer", "approve"), [("确认执行", True), ("拒绝执行", False)])
-async def test_async_skill_after_user_answer(
-    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
-    tmp_path: Path, answer: str, approve: bool,
-) -> None:
-    """脚本只驱动模型决策。真实挂起、回答、恢复和提交入库，阻断向 Worker 的派发。"""
-    from unittest.mock import AsyncMock
+def _worker_ack(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    operation = body["runtime_operation"]
+    return httpx.Response(200, json={"data": {
+        "task_id": str(uuid.uuid4()), "status": "QUEUED", "source_run_id": body["source_run_id"],
+        "actor_user_id": body["actor_user_id"], "source_operation_id": operation["operation_id"],
+        "source_tool_call_id": operation["source_tool_call_id"], "snapshot_hash": body["snapshot_hash"],
+    }})
 
+
+def _submission_provider(skill: ResolvedSkill, action: str) -> ScriptedModelProvider:
     from muad_agent_core.model import ModelToolCall
-    from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
-    from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
-    from muad_agent_runtime.application.executor import build_registry
-    from muad_contracts.platform_settings import NullPlatformSettingsClient
 
-    from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
-    from agent_runtime.test_execution_defaults_settings import _cache
-    from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
+    from tests.kernel_adapter_contract import text_reply, tool_call_reply
 
-    skill = _skill({"invocation_contract": CONTRACT})
-    fake_resolve.response.skills[:] = [skill]
     ask = ModelToolCall(id="ask", name="ask_user", arguments={"question": "确认 preflight(message=hi)？"})
     execute = ModelToolCall(id="run", name="execute", arguments={
         "target": "skill", "skill_key": skill.key, "input": {"message": "hi"},
     })
-    replies = [tool_call_reply(execute), text_reply("等待回执")] if approve else [text_reply("已取消")]
-    provider = ScriptedModelProvider([tool_call_reply(ask), *replies])
-    dispatcher = AsyncMock(spec=ControlDispatcher)
+    calls = (execute, ModelToolCall(id="other", name="current_time")) if action == "mixed" else (execute,)
+    replies = [] if action == "reject" else [tool_call_reply(*calls)]
+    return ScriptedModelProvider([tool_call_reply(ask), *replies, text_reply("模型后续回复")])
+
+
+@pytest.mark.parametrize(
+    "action", ["reject", "pending", "accepted", "mixed", "webchat", "english", "unrouted"],
+)
+async def test_async_skill_after_user_answer(
+    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient, tmp_path: Path, action: str,
+) -> None:
+    """受理后的独立提交以回执结束，未知提交或混合调用仍需后续处理。"""
+    skill = _skill({"invocation_contract": CONTRACT})
+    fake_resolve.response.skills[:] = [skill]
+    provider = _submission_provider(skill, action)
+    answer = {"reject": "拒绝执行", "english": "确认执行，请用英文回答。"}.get(action, "确认执行")
 
     async def factory(request: ExecutorRequest) -> RunExecutor:
+        context = request.run_context
+        assert context and context.delivery_route
+        if action == "webchat":
+            context = dataclasses.replace(context, entry_channel="WEBCHAT")
+        elif action == "unrouted" and provider.requests:
+            context = dataclasses.replace(context, delivery_route=None)
+        request = dataclasses.replace(request, run_context=context)
         registry = build_registry(
             request=request, cache=_cache(tmp_path), audit_writer=None, mcp_adapter=None,
             task_submitter=DurableTaskSubmitter(get_session_factory(), dispatcher),
@@ -326,17 +348,29 @@ async def test_async_skill_after_user_answer(
     payload = _payload(tenant)
     payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
     payload["message"]["text"] = "用 preflight 执行 message=hi"
-    run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, NullPlatformSettingsClient())
-    assert await _skill_submissions(tenant, run_id) == []
-    payload["message"].update(id=f"msg-{uuid.uuid4()}", text=answer)
-    response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
+    transport = httpx.MockTransport((lambda _: httpx.Response(503)) if action == "pending" else _worker_ack)
+    async with httpx.AsyncClient(transport=transport) as worker:
+        dispatcher = ControlDispatcher(get_session_factory(), worker, "http://worker")
+        settings = NullPlatformSettingsClient()
+        run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, settings)
+        assert await _skill_submissions(tenant, run_id) == []
+        payload["message"].update(id=f"msg-{uuid.uuid4()}", text=answer)
+        response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
     assert response.status_code == 200
     events = parse_sse(response.text)
     assert events[-1]["run_id"] == str(run_id) and events[-1]["type"] == "run.completed"
     assert any(answer in str(message.content) for message in provider.requests[1].messages)
-    expected = [({"message": "hi"}, "SUBMIT")] if approve else []
+    expected = [] if action == "reject" else [({"message": "hi"}, "SUBMIT")]
     assert await _skill_submissions(tenant, run_id) == expected
-    assert dispatcher.dispatch_operation.await_count == int(approve)
+    accepted = [e["data"]["task_id"] for e in events if e["type"] == "task.accepted"]
+    assert len(accepted) == int(action not in {"reject", "pending"})
+    if action in {"accepted", "english"}:
+        assert provider.call_count == 2
+        assert accepted[0] in events[-1]["data"]["final_text"]
+        prefix = "Background task submitted" if action == "english" else "后台任务已提交"
+        assert events[-1]["data"]["final_text"].startswith(prefix)
+    else:
+        assert events[-1]["data"]["final_text"] == "模型后续回复"
 
 
 async def test_executor_request_carries_resolved_skills(

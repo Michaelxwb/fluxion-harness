@@ -159,10 +159,10 @@ def _payload_artifact_ids(payload_json: Any) -> list[uuid.UUID]:
     return artifact_ids
 
 
-def _attachment_part_statuses(
-    delivery_result: Any, artifact_count: int
-) -> dict[int, str]:
-    """从消息级交付结果里取每个附件的真实状态；缺分项证据时回退整体状态。
+def _attachment_part_results(
+    delivery_result: object, artifact_count: int
+) -> dict[int, tuple[str, str | None]]:
+    """附件状态与错误码取自同一分项，缺分项时才回退消息级回执。
 
     `delivery_result` 可能是 JSONB 字典或文本；只接受 `ATTACHMENT` 分项，ordinal 与
     载荷附件顺序一致（正文固定为 0，附件从 1 开始）。
@@ -177,14 +177,15 @@ def _attachment_part_statuses(
     parts = result.get("parts") if isinstance(result, dict) else None
     if not isinstance(parts, list):
         return {}
-    statuses: dict[int, str] = {}
+    results: dict[int, tuple[str, str | None]] = {}
     for part in parts:
         if not isinstance(part, dict) or part.get("kind") != "ATTACHMENT":
             continue
         ordinal, status = part.get("ordinal"), part.get("status")
         if isinstance(ordinal, int) and 1 <= ordinal <= artifact_count and isinstance(status, str):
-            statuses[ordinal] = status
-    return statuses
+            reason = part.get("reason_code")
+            results[ordinal] = status, reason if status != "DELIVERED" and isinstance(reason, str) else None
+    return results
 
 
 def _delivery_ref(
@@ -1050,16 +1051,15 @@ class ScheduleReadService:
         for delivered in delivered_rows:
             label = _target_label(delivered.route_json)
             artifact_ids = _payload_artifact_ids(delivered.payload_json)
-            part_statuses = _attachment_part_statuses(
-                delivered.delivery_result, len(artifact_ids)
-            )
+            parts = _attachment_part_results(delivered.delivery_result, len(artifact_ids))
+            fallback = target_status(delivered.status), delivered.last_error_code
             for index, artifact_id in enumerate(artifact_ids, start=1):
-                status = part_statuses.get(index) or target_status(delivered.status)
+                status, error_code = parts.get(index, fallback)
                 facts[(artifact_id, delivered.target_key)] = _delivery_ref(
                     target_key=delivered.target_key,
                     target_label=label,
                     status=status,
-                    error_code=delivered.last_error_code,
+                    error_code=error_code,
                     retryable=status == "PENDING",
                     fallback_url=delivered.fallback_url,
                 )

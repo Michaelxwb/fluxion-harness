@@ -5,6 +5,9 @@ messages:
   finalization.run_incomplete:
     zh-CN: "执行未完成。"
     en-US: "The run did not complete."
+  finalization.background_accepted:
+    zh-CN: "后台任务已提交，任务编号为 {task_ids}。完成后会通知你。"
+    en-US: "Background task submitted ({task_ids}). You will be notified when it finishes."
   finalization.background_submitted:
     zh-CN: "后台任务已提交，任务编号为 {task_ids}。本轮对话回复未完成。"
     en-US: "Background task submission confirmed ({task_ids}). The chat reply was interrupted."

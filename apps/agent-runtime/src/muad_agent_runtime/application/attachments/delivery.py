@@ -41,6 +41,7 @@ class PriorDelivery:
     # Worker 已冻结此版本但 Runtime 尚未登记时，只有发送意图，没有可采信的回执。
     message: MessageDelivery | None
     verified_parent_id: UUID | None
+    source_run_id: UUID | None
 
 
 def _artifact_reference() -> sa.ColumnElement[object]:
@@ -103,7 +104,7 @@ def _prior_receipt(
 def with_prior_delivery(
     scoped: sa.Select[tuple[Artifact]], *, tenant_id: str, run_id: UUID,
     conversation_id: UUID | None, route: DeliveryRouteInput,
-) -> sa.Select[tuple[Artifact, MessageDelivery | None, UUID | None, bool]]:
+) -> sa.Select[tuple[Artifact, MessageDelivery | None, UUID | None, UUID | None, bool]]:
     """Read one snapshot. An actual receipt takes precedence over lagging Worker confirmation."""
     parent = task_delivery_parent(tenant_id)
     target_key = delivery_target_key(route)
@@ -118,7 +119,7 @@ def with_prior_delivery(
         else_=False,
     )
     return (
-        scoped.add_columns(prior, parent.c.verified_parent_id, awaiting)
+        scoped.add_columns(prior, parent.c.verified_parent_id, parent.c.source_run_id, awaiting)
         .outerjoin_from(Artifact, parent, sa.true()).outerjoin_from(Artifact, prior, sa.true())
     )
 

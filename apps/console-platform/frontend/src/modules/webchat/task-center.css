@@ -1072,10 +1072,12 @@
   white-space: nowrap;
 }
 
+.chat-task-artifact-card-meta,
 .chat-task-run-file-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   margin-top: 2px;
   color: var(--semi-color-text-2);
   font-size: 11px;
@@ -1087,14 +1089,20 @@
   margin-top: 2px;
 }
 
+.chat-task-artifact-card-delivery.is-delivered,
 .chat-task-run-file-delivery.is-delivered {
   color: var(--semi-color-success);
 }
 
+.chat-task-artifact-card-delivery.is-failed,
 .chat-task-run-file-delivery.is-failed {
   color: var(--semi-color-danger);
 }
 
+.chat-task-artifact-card-delivery.is-unknown,
+.chat-task-artifact-card-delivery.is-partial,
+.chat-task-artifact-card-delivery.is-pending,
+.chat-task-run-file-delivery.is-unknown,
 .chat-task-run-file-delivery.is-partial,
 .chat-task-run-file-delivery.is-pending {
   color: var(--semi-color-warning);
@@ -1125,6 +1133,8 @@
   color: var(--semi-color-danger);
 }
 
+.chat-task-run-delivery .is-unknown,
+.chat-task-run-delivery .is-partial,
 .chat-task-run-delivery .is-pending {
   color: var(--semi-color-warning);
 }
@@ -1460,15 +1470,11 @@
 
 .chat-task-artifact-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
   gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
-}
-
-.chat-background-body-split.is-single .chat-task-artifact-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .chat-task-artifact-card {
@@ -1512,26 +1518,9 @@
   white-space: nowrap;
 }
 
-.chat-task-artifact-card-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-  color: var(--semi-color-text-2);
-  font-size: 11px;
-}
-
-.chat-task-artifact-card-delivery {
-  color: var(--semi-color-success);
-}
-
 @media (max-width: 1080px) {
   .chat-background-body-split {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .chat-background-body-split.is-single .chat-task-artifact-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1542,11 +1531,6 @@
 
   .chat-background-detail-title-line h4 {
     font-size: 20px;
-  }
-
-  .chat-task-artifact-grid,
-  .chat-background-body-split.is-single .chat-task-artifact-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .chat-background-summary-main {

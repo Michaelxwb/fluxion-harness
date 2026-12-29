@@ -86,6 +86,7 @@ _TASK_EXECUTION_TABLE = sa.table(
     "task_execution",
     sa.column("id", sa.Uuid()),
     sa.column("parent_id", sa.Uuid()),
+    sa.column("source_run_id", sa.Uuid()),
     sa.column("attempt", sa.Integer()),
     sa.column("tenant_id", sa.String()),
     sa.column("actor_user_id", sa.Uuid()),
@@ -110,7 +111,10 @@ def task_delivery_parent(tenant_id: str) -> LateralFromClause:
         Artifact.metadata_json["attempt"] == sa.func.to_jsonb(child.c.attempt),
     )
     return (
-        sa.select(child.c.parent_id, parent.c.id.label("verified_parent_id"))
+        sa.select(
+            child.c.parent_id, parent.c.id.label("verified_parent_id"),
+            sa.func.coalesce(parent.c.source_run_id, child.c.source_run_id).label("source_run_id"),
+        )
         .select_from(child.outerjoin(parent, authorized))
         .where(
             child.c.id == Artifact.task_id, child.c.tenant_id == tenant_id,
