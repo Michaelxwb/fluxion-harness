@@ -43,6 +43,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
+from muad_agent_core.model import ModelRequest
 from muad_agent_core.model.openai_provider import OpenAICompatibleProvider
 from muad_agent_runtime.application.executor import ExecutorRequest, _ExecutorEventEmitter
 from muad_agent_runtime.application.model_call_trace import ModelCallTrace
@@ -58,6 +59,7 @@ TARGET_TURNS_PER_SEC = 1000 * 8 / 600
 TARGET_RUNTIME_PROCESSES = 2
 CHUNK_TEXT = "容量分片{index:03d}-"
 MODEL_NAME = "capacity-probe"
+_BENCH_REQUEST = ModelRequest(model_id=MODEL_NAME, messages=())
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +159,7 @@ def _window(*, flush_bytes: int = 8192, clock: Callable[[], float] | None = None
 
 
 async def _parse_only(provider: OpenAICompatibleProvider, body: bytes) -> int:
-    await provider._parse_stream(_response(body), _noop_delta)
+    await provider._parse_stream(_response(body), _noop_delta, _BENCH_REQUEST)
     return 0
 
 
@@ -167,7 +169,7 @@ async def _parse_window(provider: OpenAICompatibleProvider, body: bytes) -> int:
     async def callback(text: str) -> None:
         window.add(text)
 
-    await provider._parse_stream(_response(body), callback)
+    await provider._parse_stream(_response(body), callback, _BENCH_REQUEST)
     return 0
 
 
@@ -205,7 +207,7 @@ async def _parse_emitter(
         await emitter.on_delta(text)
 
     try:
-        await provider._parse_stream(_response(body), callback)
+        await provider._parse_stream(_response(body), callback, _BENCH_REQUEST)
         await emitter.flush_deltas()
     finally:
         consumer.cancel()

@@ -1,6 +1,7 @@
-import { Banner, Button } from '@douyinfe/semi-ui';
+import { Banner, Button, Tabs } from '@douyinfe/semi-ui';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router-dom';
 import { PageHeader, PageSection } from '../../../components/common/ConsolePage';
 import { ErrorState } from '../../../components/common/ErrorState';
 import { AttentionSummary } from '../components/AttentionSummary';
@@ -10,6 +11,9 @@ import { OverviewToolbar } from '../components/OverviewToolbar';
 import { ResourceSummary } from '../components/ResourceSummary';
 import { useOverview } from '../hooks/useOverview';
 import type { OverviewData } from '../types';
+import UsageDashboard from '../../usage-analytics/UsageDashboard';
+import { UsageToolbar } from '../../usage-analytics/UsageToolbar';
+import { useUsageDashboard } from '../../usage-analytics/useUsageDashboard';
 
 function OverviewContent({ data }: { data: OverviewData }) {
   return (
@@ -31,23 +35,37 @@ function OverviewContent({ data }: { data: OverviewData }) {
 export function OverviewPage() {
   const { t } = useTranslation();
   const [days, setDays] = useState(7);
+  const [searchParams, setSearchParams] = useSearchParams();
   const overview = useOverview(days);
+  const activeTab = searchParams.get('tab') === 'usage' ? 'usage' : 'overview';
+  const usage = useUsageDashboard(activeTab === 'usage');
+  const selectTab = (key: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (key === 'overview') next.delete('tab');
+    else next.set('tab', key);
+    setSearchParams(next, { replace: true });
+  };
   const firstLoadFailed = overview.error && overview.data === null;
   return (
     <div className="overview-dashboard" data-testid="overview-dashboard">
       <PageHeader
         title={t('overview.title')}
         description={t('overview.subtitle')}
-        extra={
-          <OverviewToolbar
-            days={days}
-            onDaysChange={setDays}
-            loading={overview.loading}
-            data={overview.data}
-            onRefresh={overview.reload}
-          />
-        }
+        extra={activeTab === 'overview' ? <OverviewToolbar
+              days={days}
+              onDaysChange={setDays}
+              loading={overview.loading}
+              data={overview.data}
+              onRefresh={overview.reload}
+            /> : null}
       />
+      <Tabs className="overview-view-tabs" type="line" activeKey={activeTab} onChange={selectTab}
+        tabBarClassName={activeTab === 'usage' ? 'overview-usage-tab-bar' : undefined}
+        tabBarExtraContent={activeTab === 'usage' ? (
+          <UsageToolbar scope={usage.scope} bands={usage.summary.data?.bands ?? []} onApply={usage.apply} />
+        ) : null}
+      >
+        <Tabs.TabPane itemKey="overview" tab={t('overview.tabs.overview')}>
       {overview.error && overview.data !== null ? (
         <Banner
           type="warning"
@@ -78,6 +96,12 @@ export function OverviewPage() {
       ) : (
         <OverviewContent data={overview.data} />
       )}
+        </Tabs.TabPane>
+        <Tabs.TabPane itemKey="usage" tab={t('overview.tabs.usage')}>
+          <UsageDashboard scope={usage.scope} summary={usage.summary} query={usage.query} update={usage.update}
+            active={activeTab === 'usage'} />
+        </Tabs.TabPane>
+      </Tabs>
     </div>
   );
 }

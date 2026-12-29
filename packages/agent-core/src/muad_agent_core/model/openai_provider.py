@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 import httpx
+from muad_logging import get_logger
 from muad_platform_sdk.types import SecretValue
 
 from ..tools.registry import ToolDefinition
@@ -18,6 +19,7 @@ from .provider import (
     ModelRequest,
     ModelResponse,
     ModelToolCall,
+    ModelUsage,
 )
 
 
@@ -39,6 +41,8 @@ def _render_content(content: ModelContent) -> str | list[dict[str, Any]]:
             raise TypeError(f"unsupported model content part: {type(item)!r}")
     return parts
 
+
+logger = get_logger(__name__)
 
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 #: 官方 Chat Completions 端点：新式模型（o 系列等）只认 max_completion_tokens。
@@ -143,14 +147,14 @@ class OpenAICompatibleProvider:
                     if parsed.content:
                         await on_delta(parsed.content)
                     return parsed
-                return await self._parse_stream(response, on_delta)
+                return await self._parse_stream(response, on_delta, request)
         except httpx.TimeoutException as exc:
             raise ModelUnavailableError("model request timed out") from exc
         except httpx.TransportError as exc:
             raise ModelUnavailableError(f"model transport error: {type(exc).__name__}") from exc
 
     async def _parse_stream(
-        self, response: httpx.Response, on_delta: DeltaCallback
+        self, response: httpx.Response, on_delta: DeltaCallback, request: ModelRequest
     ) -> ModelResponse:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -159,8 +163,8 @@ class OpenAICompatibleProvider:
         # 初值刻意不是 "stop"：那会把"流被截断"伪装成正常收尾。
         finish_reason: str | None = None
         saw_done = False
-        input_tokens: int | None = None
-        output_tokens: int | None = None
+        usage_fields: dict[str, object] = {}
+        observed = ModelUsage()
         async for line in response.aiter_lines():
             if not line.startswith("data:"):
                 continue
@@ -178,9 +182,10 @@ class OpenAICompatibleProvider:
                 continue
             usage = chunk.get("usage")
             if isinstance(usage, dict):
-                parsed_in, parsed_out = self._usage(usage)
-                input_tokens = parsed_in if parsed_in is not None else input_tokens
-                output_tokens = parsed_out if parsed_out is not None else output_tokens
+                usage_fields.update(usage)
+                observed = self._usage(usage_fields)
+                if request.observe_usage:
+                    request.observe_usage(observed)
             choices = chunk.get("choices")
             if not isinstance(choices, list) or not choices:
                 continue
@@ -209,8 +214,9 @@ class OpenAICompatibleProvider:
             # 回答伪装成正常收尾、直接落成 COMPLETED（2026-10-06 review）。
             finish_reason=finish_reason or ("stop" if saw_done else ""),
             tool_calls=self._assembled_tool_calls(tool_calls),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=observed.input_tokens,
+            output_tokens=observed.output_tokens,
+            cached_tokens=observed.cached_tokens,
             reasoning_content="".join(reasoning_parts) or None,
         )
 
@@ -387,13 +393,14 @@ class OpenAICompatibleProvider:
         content = message.get("content")
         reasoning = message.get("reasoning_content")
         finish_reason = choice.get("finish_reason")
-        input_tokens, output_tokens = self._usage(payload.get("usage"))
+        observed = self._usage(payload.get("usage"))
         return ModelResponse(
             content=content if isinstance(content, str) else "",
             finish_reason=finish_reason if isinstance(finish_reason, str) else "stop",
             tool_calls=self._tool_calls(message.get("tool_calls")),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            input_tokens=observed.input_tokens,
+            output_tokens=observed.output_tokens,
+            cached_tokens=observed.cached_tokens,
             reasoning_content=reasoning if isinstance(reasoning, str) and reasoning else None,
         )
 
@@ -438,15 +445,24 @@ class OpenAICompatibleProvider:
         return parsed
 
     @staticmethod
-    def _usage(raw: Any) -> tuple[int | None, int | None]:
+    def _usage(raw: object) -> ModelUsage:
+        def count(value: object) -> int | None:
+            if type(value) is int and 0 <= value <= 2_147_483_647:
+                return value
+            return None
+
         if not isinstance(raw, dict):
-            return None, None
-        input_tokens = raw.get("prompt_tokens")
-        output_tokens = raw.get("completion_tokens")
-        return (
-            input_tokens if isinstance(input_tokens, int) else None,
-            output_tokens if isinstance(output_tokens, int) else None,
-        )
+            return ModelUsage()
+        inputs = count(raw.get("prompt_tokens"))
+        outputs = count(raw.get("completion_tokens"))
+        details = raw.get("prompt_tokens_details")
+        nested = count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        direct = count(raw.get("prompt_cache_hit_tokens"))
+        hits = direct if direct is not None else nested
+        if hits is not None and (inputs is None or hits > inputs or nested not in (None, hits)):
+            logger.warning("invalid model cache usage")
+            hits = None
+        return ModelUsage(inputs, outputs, hits)
 
     @staticmethod
     def _retry_after(response: httpx.Response) -> float | None:
