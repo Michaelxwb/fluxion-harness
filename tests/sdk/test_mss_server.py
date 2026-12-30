@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 import httpx
+import jsonschema
 import pytest
 from muad_contracts import CredentialMode
 from muad_platform_sdk import (
@@ -216,6 +217,18 @@ async def test_validate_rejects_invalid_configuration() -> None:
     assert await adapter.validate(_platform(ticket_header=""), PlatformSession()) is False
     assert await adapter.validate(_platform(timeout_seconds=0), PlatformSession()) is False
     assert await adapter.validate(_platform(unknown="x"), PlatformSession()) is False
+
+
+def test_credential_schema_rejects_half_admin_pair_at_save_time() -> None:
+    """Console 保存时按 JSON Schema 拦截半套管理凭据，不必等到调 /api/admin/* 才报错。"""
+    schema = MSSServerAdapter().credential_schema
+    jsonschema.validate({"token": "t", "admin_username": "admin", "admin_password": "pw"}, schema)
+    for half in (
+        {"token": "t", "admin_username": "admin"},
+        {"token": "t", "admin_password": "pw"},
+    ):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(half, schema)
 
 
 async def test_credential_rejects_half_admin_password() -> None:

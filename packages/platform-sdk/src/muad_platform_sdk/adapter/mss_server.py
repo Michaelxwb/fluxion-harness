@@ -79,7 +79,12 @@ class MSSCredential(BaseModel):
             "anyOf": [
                 {"required": ["token"]},
                 {"required": ["username", "password"]},
-            ]
+            ],
+            # Console 用这份 JSON Schema 做保存校验；管理凭据必须成对，避免半套到运行期才报错。
+            "dependentRequired": {
+                "admin_username": ["admin_password"],
+                "admin_password": ["admin_username"],
+            },
         },
     )
 
