@@ -15,6 +15,8 @@ import shutil
 import sys
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -225,6 +227,71 @@ async def _no_session_mode(root: Path) -> dict[str, Any]:
     }
 
 
+def _read_inputs(root: Path) -> str:
+    return _python(f"""
+import errno, json
+from pathlib import Path
+inputs = Path("/inputs")
+assert Path.cwd() == Path("/workspace")
+assert not Path({str(root)!r}).exists()
+assert not (inputs / ".." / "unselected.csv").exists()
+assert not Path("skill-drafts/hidden").exists()
+assert not Path("draft-tests/hidden").exists()
+files = sorted(inputs.iterdir())
+assert [p.name for p in files] == ["0.csv", "1.csv"]
+first, second = files
+for change in (lambda: first.write_bytes(b"overwrite"), second.unlink,
+               lambda: first.replace(second), lambda: (inputs / "new").touch()):
+    try:
+        change()
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, exc
+    else:
+        raise AssertionError("workspace input mount was writable")
+print(json.dumps([p.read_bytes().hex() for p in files]))
+""")
+
+
+async def _inputs_mode(root: Path) -> dict[str, object]:
+    metadata = MemoryWorkspaceMetadata()
+    runner, _ = _runner(root=root, metadata=metadata)
+    ids = _ids()
+    workspace = _layout(root).workspace_dir(
+        tenant_id=ids["tenant_id"], user_id=ids["user_id"], agent_id=ids["agent_id"],
+    )
+    for name in ("skill-drafts", "draft-tests"):
+        (workspace / name).mkdir(parents=True)
+        (workspace / name / "hidden").write_bytes(b"draft")
+    (root / "unselected.csv").write_bytes(b"unselected")
+    staged: list[Path] = []
+
+    @asynccontextmanager
+    async def inputs() -> AsyncIterator[Path]:
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            directory = Path(folder)
+            staged.append(directory)
+            (directory / "0.csv").write_bytes(b"\x00\xfffirst\r\n")
+            (directory / "1.csv").write_bytes(b"second")
+            yield directory
+
+    result = await runner.run(_request(ids, "selected", _read_inputs(root), input_directory=inputs))
+    if result.exit_code != 0:
+        raise AssertionError(f"input probe failed: {result.stderr}")
+    assert len(staged) == 1 and not staged[0].exists()
+    try:
+        await runner.run(_request(ids, "slow", "sleep 10", timeout_sec=0.5, input_directory=inputs))
+    except SandboxTimeout:
+        assert len(staged) == 2 and not staged[1].exists()
+    else:
+        raise AssertionError("expected sandbox timeout")
+    again = await runner.run(_request(ids, "selected", "test ! -e /inputs"))
+    return {
+        "contents": json.loads(result.stdout),
+        "next_exit_code": again.exit_code,
+        "leases_released": metadata.released == [record.id for record in metadata.records],
+    }
+
+
 async def _async_main(mode: str) -> dict[str, Any]:
     root = Path(tempfile.mkdtemp(prefix="muad-workspace-shell-", dir="/tmp"))
     try:
@@ -236,6 +303,8 @@ async def _async_main(mode: str) -> dict[str, Any]:
             payload = await _limits_mode(root)
         elif mode == "no_session":
             payload = await _no_session_mode(root)
+        elif mode == "inputs":
+            payload = await _inputs_mode(root)
         else:
             raise ValueError(f"unknown probe mode: {mode}")
         return {"ok": True, "mode": mode, "bwrap": shutil.which("bwrap"), **payload}

@@ -79,6 +79,18 @@ def _is_external_tool_data(message: Any) -> bool:
     )
 
 
+def _is_reattached_image(message: dict[str, object], previous: object) -> bool:
+    """view_image 的工具结果后会附一条含图片的 user 消息，仍属于同一轮。"""
+    content = message.get("content")
+    return (
+        isinstance(previous, dict)
+        and previous.get("role") == "tool"
+        and isinstance(content, list)
+        and _message_text(message).startswith("[重看附件] ")
+        and any(isinstance(part, dict) and part.get("type") == "image_url" for part in content)
+    )
+
+
 def _last_user_index(messages: list[Any]) -> int:
     """最后一条**业务** user 消息的下标（没有则 0，即整份都算"本轮"）。
 
@@ -91,6 +103,7 @@ def _last_user_index(messages: list[Any]) -> int:
             isinstance(message, dict)
             and message.get("role") == "user"
             and not _is_external_tool_data(message)
+            and not (index > 0 and _is_reattached_image(message, messages[index - 1]))
         ):
             return index
     return 0

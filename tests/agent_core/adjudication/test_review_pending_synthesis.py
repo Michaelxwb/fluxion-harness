@@ -7,15 +7,37 @@ error_code=COMMAND_REVIEW_PENDING、handler_entered=False；只写 canonical 事
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from muad_agent_core.adjudication.audit import command_hash
+from muad_agent_core.adjudication.policy import _review_subject
+from muad_agent_core.agent import AgentRunner, AgentRunRequest
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.recovery import (
     COMMAND_REVIEW_PENDING_CODE,
     DENIED_BEFORE_PREPARED_CODES,
     SYNTHETIC_OR_NOT_EXECUTED_CODES,
 )
+from muad_agent_core.agent.runner import AgentRunState, RunnerCallbacks
+from muad_agent_core.hooks.pipeline import HookContext, HookEvent, HookPipeline
+from muad_agent_core.model import ModelProvider
+from muad_agent_core.tools import (
+    PreparedToolCall,
+    ReviewRequired,
+    ToolCall,
+    ToolDefinition,
+    ToolEffect,
+    ToolExecutionPipeline,
+    ToolPolicyDecision,
+    ToolRegistry,
+    ToolResult,
+)
+from muad_agent_core.tools.pipeline import compute_args_hash
+from muad_agent_core.tools.planner import PlannedToolCall
 from muad_agent_runtime.application.async_tools.continuation_service import _pending_review_events
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 
@@ -212,3 +234,127 @@ async def test_prepare_call_routes_approved_hash_to_direct_execution(monkeypatch
     pending_state = {"approved_command_hashes": {_sha256_text("other command")}}
     assert await runner._prepare_call(pending_state, call) == "REVIEW"  # type: ignore[arg-type]
     assert routed == {"exec": True, "review": True}
+
+
+def _review_runner(executed: list[ToolCall], hooks: HookPipeline | None = None) -> AgentRunner:
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        executed.append(call)
+        return ToolResult("ok")
+
+    def review(call: PreparedToolCall) -> ToolPolicyDecision:
+        raise ReviewRequired(call.call_id, str(call.arguments["command"]).strip(), "review")
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(
+        name="execute", description="test", input_schema={"type": "object"},
+        effect=ToolEffect.EXTERNAL, handler=handler,
+    ))
+    return AgentRunner(
+        provider=Mock(spec=ModelProvider),
+        registry=registry,
+        tool_pipeline=ToolExecutionPipeline(registry=registry, policy=review, hooks=hooks),
+    )
+
+
+def _state(runner: AgentRunner, checkpoint: RunnerCheckpoint) -> AgentRunState:
+    return runner._initial_state(
+        AgentRunRequest(model_id="test", instructions="test"), checkpoint, RunnerCallbacks(),
+        None, effective_locale=None,
+    )
+
+
+async def _approve_inputs(runner: AgentRunner, args: dict[str, object]) -> AgentRunState:
+    state = _state(runner, RunnerCheckpoint())
+    first = await runner._prepare_call(state, PlannedToolCall("first", "execute", args))
+    assert first.status == "PENDING_REVIEW" and first.review is not None
+    assert first.review.prepared_args_hash == compute_args_hash(args)
+    assert first.review.final_command_hash == command_hash(str(args["command"]).strip())
+    approved = replace(first.review, review_outcome="approved").as_payload()
+    resumed = _state(runner, RunnerCheckpoint(pending_reviews=(approved,)))
+    replayed = await runner._resume_reviews(resumed)
+    assert replayed["pending_reviews"] == []
+    assert first.review.final_command_hash not in replayed["approved_command_hashes"]
+    return _state(runner, runner._checkpoint(replayed))
+
+
+@pytest.mark.asyncio
+async def test_workspace_approval_follows_ordered_inputs_and_complete_arguments() -> None:
+    executed: list[ToolCall] = []
+    runner = _review_runner(executed)
+    a, b, c = (str(uuid4()) for _ in range(3))
+    plain = {"target": "workspace", "command": "python report.py\n"}
+    args = {**plain, "attachment_ids": [a, b]}
+    state = await _approve_inputs(runner, args)
+    assert [call.call_id for call in executed] == ["first"]
+    same = await runner._prepare_call(state, PlannedToolCall("same", "execute", args))
+    assert same.status == "OK"
+    changes = [
+        plain,
+        {**args, "attachment_ids": [a]},
+        {**args, "attachment_ids": [a, b, c]},
+        {**args, "attachment_ids": [a, c]},
+        {**args, "attachment_ids": [b, a]},
+        {**args, "platforms": ["platform"]},
+        {**args, "cwd": "other"},
+        {**args, "timeout_sec": 30},
+        {**args, "command": "python report.py"},
+        {**args, "command": "python other.py"},
+    ]
+    for index, changed in enumerate(changes):
+        result = await runner._prepare_call(state, PlannedToolCall(f"new{index}", "execute", changed))
+        assert result.status == "PENDING_REVIEW"
+    assert [call.arguments for call in executed] == [args, args]
+    state["approved_command_hashes"] = {command_hash(plain["command"].strip())}
+    result = await runner._prepare_call(state, PlannedToolCall("added", "execute", args))
+    assert result.status == "PENDING_REVIEW"
+    assert len(executed) == 2
+
+
+@pytest.mark.asyncio
+async def test_incomplete_dispatch_fact_cannot_replay_or_grant_inputs() -> None:
+    executed: list[ToolCall] = []
+    runner = _review_runner(executed)
+    attachment_id = str(uuid4())
+    args = {"target": "workspace", "command": "python report.py", "attachment_ids": [attachment_id]}
+    first = await runner._prepare_call(
+        _state(runner, RunnerCheckpoint()), PlannedToolCall("first", "execute", args),
+    )
+    assert first.review is not None
+    approved = replace(first.review, review_outcome="approved")
+    missing = approved.as_payload()
+    del missing["dispatched"]
+    for record in (missing, {**missing, "dispatched": None}, {**missing, "dispatched": True}):
+        state = _state(runner, RunnerCheckpoint(pending_reviews=(record,)))
+        resumed = await runner._resume_reviews(state)
+        assert not resumed["approved_command_hashes"]
+    assert not executed
+    blank = {**args, "command": "  \n"}
+    assert attachment_id not in _review_subject("  \n", "execute", blank)
+    assert replace(
+        approved, frozen_args=blank, prepared_args_hash=compute_args_hash(blank),
+        final_command_text="", final_command_hash=command_hash(""),
+    ).approval_key() is None
+
+
+@pytest.mark.asyncio
+async def test_pre_execution_hook_cannot_change_inputs_after_approval() -> None:
+    executed: list[ToolCall] = []
+    hooks = HookPipeline()
+    runner = _review_runner(executed, hooks)
+    args = {"target": "workspace", "command": "python report.py", "attachment_ids": [str(uuid4())]}
+    state = await _approve_inputs(runner, args)
+    passes = 0
+
+    async def change_on_second_pass(context: HookContext) -> HookContext | None:
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            return None
+        changed = {**args, "attachment_ids": [str(uuid4())]}
+        return replace(context, payload={**context.payload, "arguments": changed})
+
+    hooks.register(HookEvent.PRE_TOOL_USE, change_on_second_pass)
+    blocked = await runner._prepare_call(state, PlannedToolCall("changed", "execute", args))
+    assert blocked.status == "BLOCKED"
+    assert blocked.outcome.error_code == "COMMAND_BLOCKED"
+    assert [call.call_id for call in executed] == ["first"]

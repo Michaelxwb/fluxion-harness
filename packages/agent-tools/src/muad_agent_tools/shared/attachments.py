@@ -62,10 +62,16 @@ DEFAULT_OFFSET = 0
 SKIP_CHUNK_CHARS = 64 * 1024
 VIEW_PREFIX = "已重新附上图片（附件 ID "
 READ_ATTACHMENT_DESCRIPTION = (
-    "Read the content of a file the user sent (or that an earlier step produced) by its "
-    "attachment id. Long documents come back one segment at a time: pass the returned cursor "
-    "to continue without re-scanning earlier text. Returns extracted text for documents; for "
-    "images use view_image instead."
+    "Preview one text segment by attachment id. For plain text including CSV continue with the "
+    "returned cursor. For extracted documents including XLSX use the next character offset. "
+    "Use only the continuation shown for the same file and stop at the end. A segment can split "
+    "a record. Re-read omitted evidence before citing it. For images use view_image."
+)
+WORKSPACE_INPUT_HINT = (
+    " For headers or a few opening rows use read_attachment. For examples with locations use "
+    "search_attachment. Report only the visible range and never infer row counts from previews. "
+    "For exact counts, all rows, comparison or conversion of eligible uploads, even small ones, "
+    "prefer execute(target=workspace) with attachment_ids."
 )
 VIEW_IMAGE_DESCRIPTION = (
     "Attach a previously sent image to the conversation again so you can look at it. Use this "
@@ -152,14 +158,23 @@ def slice_text(text: str, offset: int, limit: int) -> str:
     return text[offset : offset + limit]
 
 
-def segment_note(offset: int, limit: int, total: int) -> str:
+def segment_note(offset: int, limit: int, total: int, *, media_type: str) -> str:
     start = min(offset, total)
     end = min(offset + limit, total)
     note = f"（片段 {start}–{end} / 共 {total} 字符"
-    if offset >= total:
+    if 0 < end - start < total:
+        note += "；按字符分段，首尾的行或单元格可能不完整"
+    if is_archive_media_type(media_type):
+        note += "；范围和总长均指整个 ZIP 预览，含清单、分隔行和可读正文。成员正文长度以清单为准"
+    elif media_type == _XLSX:
+        note += (
+            "；单个 Excel 单元格内可有换行、编号及首尾标记，"
+            "只能据此描述文本段，不能认定为完整行或统计表格行数"
+        )
+    if end < total:
+        note += f"；未完，继续读请用 offset={end}，本页请求 {limit} 字符，单次上限 {MAX_TEXT_CHARS}"
+    else:
         note += "；已到末尾，无更多内容"
-    elif end < total:
-        note += f"；未完，继续读请用 offset={end}，单次上限 {limit}"
     return note + "）"
 
 
@@ -185,9 +200,39 @@ def read_text_segment(
             start = skipped
         segment = handle.read(limit)
         end = start + len(segment)
-        if len(segment) < limit:
-            return segment.encode("utf-8"), end, None
-        return segment.encode("utf-8"), None, TextCursor(handle.tell(), end)
+        # Capture the cookie before looking ahead so the next page starts at the unread character.
+        if len(segment) == limit:
+            cookie = handle.tell()
+            if handle.read(1):
+                return segment.encode("utf-8"), None, TextCursor(cookie, end)
+        return segment.encode("utf-8"), end, None
+
+
+def text_segment_result(
+    label: str, data: bytes, offset: int, total: int | None, next_cursor: TextCursor | None,
+    *, cursor: TextCursor | None, media_type: str | None = None,
+) -> ToolResult:
+    segment = data.decode("utf-8", errors="replace")
+    start = cursor.chars if cursor else offset
+    if total is not None:
+        start = min(start, total)
+    end = start + len(segment)
+    note = f"[{label}] 字符 {start}..{end}"
+    note += f" / 共 {total} 字符" if total is not None else " / 总字符数未知"
+    if media_type == "text/csv":
+        if cursor is None and offset == 0 and next_cursor is None and total == len(segment):
+            # read_text_segment 已统一 CR、LF 和 CRLF。末尾换行不会额外产生空行。
+            lines = segment.count("\n") + int(bool(segment) and not segment.endswith("\n"))
+            note += f"；整份 CSV 共 {lines} 个物理行，包含可能的表头和引号内换行"
+        else:
+            note += "；本段无法确定整份 CSV 的物理行数"
+        note += "；业务记录数须按 CSV 解析，不能按换行统计"
+    if next_cursor is not None:
+        note += "；未完，游标仅用于续读，不可用于推算总长"
+        note += f"；继续读请用 cursor={encode_cursor(next_cursor)}"
+    elif end == total:
+        note += "；已到末尾，无更多内容"
+    return ToolResult("\n".join([note, segment]) if segment else note)
 
 
 def extract_document(data: bytes, media_type: str) -> str:
@@ -227,10 +272,14 @@ def extract_document(data: bytes, media_type: str) -> str:
                 if hasattr(shape, "text")
             )
         if media_type.startswith("text/"):
-            return data.decode("utf-8", errors="replace")
+            # Search offsets must use the same universal newlines as read_text_segment.
+            with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as text:
+                return text.read()
     except Exception as exc:  # parser exception types vary (corrupt/encrypted)
         raise AttachmentToolError(
-            ATTACHMENT_EXTRACT_FAILED, f"文档无法解析（可能已加密或损坏）: {exc}"
+            ATTACHMENT_EXTRACT_FAILED,
+            "文档无法解析（可能已加密或损坏）。本次读取无法确定原始总量和处理进度。"
+            "没有独立证据的总数、已检查数和未检查数均应报告未知，不能填零或据此判定为空表。",
         ) from exc
     raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, f"尚不支持的内容类型: {media_type}")
 
@@ -476,10 +525,10 @@ async def resolve_file_attachment(
     )
 
 
-def _read_definition(handler: Any) -> ToolDefinition:
+def _read_definition(handler: Any, *, workspace_inputs: bool) -> ToolDefinition:
     return ToolDefinition(
         name=READ_ATTACHMENT_TOOL,
-        description=READ_ATTACHMENT_DESCRIPTION,
+        description=READ_ATTACHMENT_DESCRIPTION + (WORKSPACE_INPUT_HINT if workspace_inputs else ""),
         input_schema={
             "type": "object",
             "properties": {
@@ -524,8 +573,8 @@ class AttachmentReadTools:
         self._resolve = resolve
         self.extractor = extractor or AttachmentExtractor()
 
-    def register_read(self, registry: ToolRegistry) -> None:
-        registry.register(_read_definition(self.read_attachment))
+    def register_read(self, registry: ToolRegistry, *, workspace_inputs: bool = False) -> None:
+        registry.register(_read_definition(self.read_attachment, workspace_inputs=workspace_inputs))
 
     def register_view(self, registry: ToolRegistry) -> None:
         registry.register(_view_definition(self.view_image))
@@ -551,14 +600,10 @@ class AttachmentReadTools:
                 validate_text_window(offset, limit)
             except AttachmentToolError as exc:
                 raise AttachmentToolError(exc.code, f"{filename}：{exc.message}") from exc
-            segment = row.data.decode("utf-8", errors="replace")
-            start = cursor.chars if cursor is not None else offset
-            note = f"[{filename}] 字符 {start}..{start + len(segment)}"
-            if row.total_chars is not None:
-                note += f" / 共 {row.total_chars} 字符"
-            if row.next_cursor is not None:
-                note += f"；继续读请用 cursor={encode_cursor(row.next_cursor)}"
-            return ToolResult("\n".join([note, segment]) if segment else note)
+            return text_segment_result(
+                filename, row.data, offset, row.total_chars, row.next_cursor,
+                cursor=cursor, media_type=row.media_type,
+            )
         if cursor is not None:
             raise AttachmentToolError("COMMON_VALIDATION_ERROR", "cursor is only supported for plain text")
         try:
@@ -576,7 +621,7 @@ class AttachmentReadTools:
         lines = [f"[{filename}]"]
         if segment:
             lines.append(segment)
-        lines.append(segment_note(offset, limit, len(text)))
+        lines.append(segment_note(offset, limit, len(text), media_type=row.media_type))
         return ToolResult("\n".join(lines))
 
     async def view_image(
@@ -647,6 +692,7 @@ __all__ = [
     "VIEW_IMAGE_DESCRIPTION",
     "VIEW_IMAGE_TOOL",
     "VIEW_PREFIX",
+    "WORKSPACE_INPUT_HINT",
     "decode_cursor",
     "document_parse_executor",
     "encode_cursor",
@@ -659,5 +705,6 @@ __all__ = [
     "resolve_file_attachment",
     "segment_note",
     "slice_text",
+    "text_segment_result",
     "validate_text_window",
 ]

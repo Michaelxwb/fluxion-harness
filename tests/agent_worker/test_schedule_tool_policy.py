@@ -139,8 +139,9 @@ async def test_scheduled_provider_receives_only_frozen_tools_in_order() -> None:
     assert [tool.name for tool in registry.list() if not tool.externalizable_result] == [
         "load_skill", "read_skill_resource", "read_attachment", "list_outputs",
     ]
+    assert b"attachment_ids" not in body
     assert hashlib.sha256(body).hexdigest() == (
-        "90542924d78fb76d046c843af26090fb4891323c85cb038f01b3620ba3da1df9"
+        "706c592ffc4cd2953800c7a18eef234cc21a59713106cc50452ed384c4387d0e"
     )
 
 

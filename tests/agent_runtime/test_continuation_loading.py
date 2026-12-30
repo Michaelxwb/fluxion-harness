@@ -271,10 +271,10 @@ async def test_plain_input_shares_the_snapshot_connection_and_credentials_refres
         assert not fake_resolve.calls
 
 
-async def _seed_attachments(run: RunRecord, submission: UUID) -> UUID:
+async def _seed_attachments(run: RunRecord, submission: UUID) -> list[UUID]:
     current, previous, deleted, foreign = uuid4(), uuid4(), uuid4(), uuid4()
     async with get_session_factory().begin() as session:
-        for key in (current, previous, deleted, foreign):
+        for key in (current, previous, deleted, foreign, uuid4()):
             session.add(
                 Artifact(
                     id=key,
@@ -298,13 +298,15 @@ async def _seed_attachments(run: RunRecord, submission: UUID) -> UUID:
                 4,
                 "USER_MESSAGE",
                 text="after wait",
-                attachments=[{"artifact_id": str(key)} for key in (current, deleted, foreign, uuid4())],
+                attachments=[
+                    {"artifact_id": str(key)} for key in (deleted, previous, foreign, uuid4(), current)
+                ],
             )
         )
         removed = _event(run, submission, 5, "RUN_WAITING_TOOL")
         removed.is_deleted = True
         session.add(removed)
-    return current
+    return [previous, current]
 
 
 async def test_credentials_overlap_live_attachment_check(fake_resolve: FakeResolveClient) -> None:
@@ -332,8 +334,9 @@ async def test_credentials_overlap_live_attachment_check(fake_resolve: FakeResol
         finally:
             sa.event.remove(get_engine().sync_engine, "before_cursor_execute", capture)
         assert len(reads) == 1
-        assert inputs.current_text == "after wait" and inputs.model.api_key == "test-1"
-        assert [item.artifact_id for item in inputs.current_attachments] == [current]
+        assert inputs.current_text.startswith("after wait\n") and inputs.model.api_key == "test-1"
+        assert "第 1、3、4 个附件不可用" in inputs.current_text
+        assert [item.artifact_id for item in inputs.current_attachments] == current
 
 
 @pytest.mark.parametrize("fail_primary", [False, True])

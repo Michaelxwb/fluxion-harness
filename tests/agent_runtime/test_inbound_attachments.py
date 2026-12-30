@@ -160,6 +160,8 @@ def test_current_content_inlines_only_images_from_the_current_message() -> None:
     assert images[0].media_type == "image/png"
     assert images[0].data_base64 == base64.b64encode(b"\x89PNG-bytes").decode("ascii")
     assert any("报告.pdf" in text for text in texts), "文档不内联，只留引用"
+    assert texts[0].index(str(image.artifact_id)) < texts[0].index(str(document.artifact_id))
+    assert "read_attachment" not in texts[0] and image.storage_key not in texts[0]
 
 
 def test_current_content_falls_back_to_reference_when_bytes_are_unreadable() -> None:

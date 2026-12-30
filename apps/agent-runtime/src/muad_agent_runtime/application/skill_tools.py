@@ -156,6 +156,7 @@ from .async_tools.local_skill_wait import (
     persist_local_skill_trust,
 )
 from .attachments.output_service import RegistrationExpired, RegistrationGuard
+from .attachments.workspace_inputs import WorkspaceInputs
 from .draft_tools import SkillDraftTools
 from .local_skill_supervisor import (
     LocalSkillCompletion,
@@ -278,6 +279,7 @@ def build_skill_registry(
     output_registrar: SkillOutputRegistrar | None = None,
     workspace_shell: WorkspaceShellRunner | None = None,
     workspace_shell_context: WorkspaceShellContext | None = None,
+    workspace_inputs: WorkspaceInputs | None = None,
     workspace_store: WorkspaceStore | None = None,
     workspace_context: WorkspaceShellContext | None = None,
     draft_shell: DraftShellRunner | None = None,
@@ -301,6 +303,7 @@ def build_skill_registry(
         output_registrar=output_registrar,
         workspace_shell=workspace_shell,
         workspace_shell_context=workspace_shell_context,
+        workspace_inputs=workspace_inputs,
         workspace_store=workspace_store,
         workspace_context=workspace_context,
         draft_shell=draft_shell,
@@ -330,6 +333,7 @@ class SkillToolSet:
         output_registrar: SkillOutputRegistrar | None = None,
         workspace_shell: WorkspaceShellRunner | None = None,
         workspace_shell_context: WorkspaceShellContext | None = None,
+        workspace_inputs: WorkspaceInputs | None = None,
         workspace_store: WorkspaceStore | None = None,
         workspace_context: WorkspaceShellContext | None = None,
         draft_shell: DraftShellRunner | None = None,
@@ -361,6 +365,9 @@ class SkillToolSet:
         self._output_registrar = output_registrar
         self._workspace_shell = workspace_shell
         self._workspace_shell_context = workspace_shell_context
+        self._workspace_inputs = (
+            workspace_inputs if workspace_shell_context and not workspace_shell_context.quota_exempt else None
+        )
         self._workspace_store = workspace_store
         self._workspace_context = workspace_context
         self._draft_shell = draft_shell
@@ -405,7 +412,7 @@ class SkillToolSet:
         )
         if self._workspace_shell is not None:
             assembly.require(ToolCapability.WORKSPACE)
-        if self._draft_tools is not None:
+        if self._draft_shell is not None:
             assembly.require(ToolCapability.DRAFT)
         return registry
 
@@ -421,6 +428,7 @@ class SkillToolSet:
             manifests={key: skill.frontmatter for key, skill in self._skills.items()},
             workspace_target=f"workspace:{context.user_id}:{context.agent_id}" if context else "workspace",
             workspace_platforms=self._platform_context.platform_keys if self._platform_context else (),
+            workspace_input_limit=self._workspace_inputs.policy.max_files if self._workspace_inputs else None,
             retry_safety=self._async_retry_safety,
         )
 
@@ -604,86 +612,12 @@ class SkillToolSet:
         self, arguments: Mapping[str, Any], *, call: ToolCall
     ) -> ToolResult:
         """执行一次性 Shell；身份取自 Run 上下文，模型不能选择 tenant/user/agent。"""
-        if "platforms" in arguments:
-            return await self._workspace_shell_with_platforms(arguments, call_id=call.call_id)
-        runner = self._workspace_shell
-        context = self._workspace_shell_context
+        runner, context = self._workspace_shell, self._workspace_shell_context
         if runner is None or context is None:
             raise SkillToolError("WORKSPACE_UNAVAILABLE", "workspace shell is not configured")
         try:
-            command = _require_string(arguments, "command")
-            cwd = _workspace_cwd(arguments)
-            timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
-            platform = self._platform_context
-            result = await runner.run(
-                WorkspaceShellRequest(
-                    tenant_id=context.tenant_id,
-                    user_id=context.user_id,
-                    agent_id=context.agent_id,
-                    execution_id=_workspace_execution_id(context.run_id, call.call_id),
-                    command=command,
-                    cwd=cwd,
-                    timeout_sec=timeout_sec,
-                    run_id=context.run_id,
-                    platform_context=platform,
-                    workspace_sessions=(
-                        partial(self._list_workspace_sessions, platform, call.call_id)
-                        if platform is not None and platform.service_token else None
-                    ),
-                    quota_exempt=context.quota_exempt,
-                )
-            )
-        except SandboxError as exc:
-            raise ToolError(
-                exc.code, exc.message, outcome_known=not exc.started
-            ) from exc
-        except WorkspaceQuotaExceeded as exc:
-            raise _workspace_quota_error(exc, context.locale) from exc
-        except WorkspaceError as exc:
-            raise ToolError(exc.code, exc.message) from exc
-        except ValueError as exc:
-            raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return workspace_result(result, context.locale)
-
-    async def _list_workspace_sessions(
-        self, platform: SkillPlatformContext, call_id: str,
-    ) -> PlatformSessionReport:
-        host = self._egress
-        try:
-            if host is not None:
-                invocation = await host.host_invocation(
-                    operation_key=egress_operation_key("TOOL_CALL", call_id), skill_key="workspace_shell",
-                )
-                platform = replace(
-                    platform, transport_factory=lambda verify: host.transport(invocation, verify=verify),
-                )
-            return await collect_workspace_platform_sessions(platform)
-        except MeteringUnavailable as exc:
-            raise PlatformAuthError("EGRESS_METERING_UNAVAILABLE") from exc
-
-    async def _workspace_shell_with_platforms(
-        self, arguments: Mapping[str, Any], *, call_id: str
-    ) -> ToolResult:
-        """Run a command in the same workspace with explicitly selected platform sessions."""
-        runner = self._workspace_shell
-        context = self._workspace_shell_context
-        platform = self._platform_context
-        if runner is None or context is None or platform is None:
-            raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
-        try:
-            selected = tuple(arguments["platforms"])
-            platform = replace(platform, platform_keys=selected, authorize_selection=True)
-            timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
-            platform, broker = await self._workspace_platform_scope(platform, call_id, timeout_sec)
-            cwd = _workspace_cwd(arguments)
-            result = await runner.run(WorkspaceShellRequest(
-                tenant_id=context.tenant_id, user_id=context.user_id, agent_id=context.agent_id,
-                execution_id=_workspace_execution_id(context.run_id, call_id), run_id=context.run_id,
-                command=_require_string(arguments, "command"), cwd=cwd,
-                timeout_sec=timeout_sec,
-                platform_context=platform, egress_broker=broker,
-                quota_exempt=context.quota_exempt,
-            ))
+            request = await self._workspace_request(context, arguments, call.call_id)
+            result = await runner.run(request)
         except SandboxError as exc:
             raise ToolError(
                 exc.code, exc.message, outcome_known=not exc.started,
@@ -710,6 +644,51 @@ class SkillToolSet:
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
         return workspace_result(result, context.locale)
+
+    async def _workspace_request(
+        self, context: WorkspaceShellContext, arguments: Mapping[str, Any], call_id: str,
+    ) -> WorkspaceShellRequest:
+        command = _require_string(arguments, "command")
+        cwd = _workspace_cwd(arguments)
+        timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
+        directory = None
+        if "attachment_ids" in arguments:
+            if self._workspace_inputs is None:
+                raise ToolError("COMMON_VALIDATION_ERROR", "Workspace attachments are unavailable")
+            directory = await self._workspace_inputs.prepare(arguments["attachment_ids"])
+        platform, broker, sessions = self._platform_context, None, None
+        if "platforms" in arguments:
+            if platform is None:
+                raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
+            platform = replace(
+                platform, platform_keys=tuple(arguments["platforms"]), authorize_selection=True,
+            )
+            platform, broker = await self._workspace_platform_scope(platform, call_id, timeout_sec)
+        elif platform is not None and platform.service_token:
+            sessions = partial(self._list_workspace_sessions, platform, call_id)
+        return WorkspaceShellRequest(
+            tenant_id=context.tenant_id, user_id=context.user_id, agent_id=context.agent_id,
+            execution_id=_workspace_execution_id(context.run_id, call_id), run_id=context.run_id,
+            command=command, cwd=cwd, timeout_sec=timeout_sec, input_directory=directory,
+            platform_context=platform, egress_broker=broker, workspace_sessions=sessions,
+            quota_exempt=context.quota_exempt,
+        )
+
+    async def _list_workspace_sessions(
+        self, platform: SkillPlatformContext, call_id: str,
+    ) -> PlatformSessionReport:
+        host = self._egress
+        try:
+            if host is not None:
+                invocation = await host.host_invocation(
+                    operation_key=egress_operation_key("TOOL_CALL", call_id), skill_key="workspace_shell",
+                )
+                platform = replace(
+                    platform, transport_factory=lambda verify: host.transport(invocation, verify=verify),
+                )
+            return await collect_workspace_platform_sessions(platform)
+        except MeteringUnavailable as exc:
+            raise PlatformAuthError("EGRESS_METERING_UNAVAILABLE") from exc
 
     async def _workspace_platform_scope(
         self, platform: SkillPlatformContext, call_id: str, timeout_sec: float,

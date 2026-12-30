@@ -116,6 +116,7 @@ class LoadedHistory:
     material_scan_end_seq: int = 0
     head_end_seq: int | None = None
     earlier_records: int | None = 0
+    has_inbound_attachments: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +284,11 @@ class DbBackedContextBuilder:
             if message.source_event_id in exchange_ids else message
             for _, message in _history_entries(events, paired)
         )
-        return replace(history, messages=tuple(messages))
+        has_uploads = any(
+            event.event_type == "USER_MESSAGE" and (event.payload_json or {}).get("attachments")
+            for event in events
+        )
+        return replace(history, messages=tuple(messages), has_inbound_attachments=has_uploads)
 
     async def _read_history_events(
         self, session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID, budget_tokens: int,

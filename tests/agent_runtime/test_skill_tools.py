@@ -949,7 +949,7 @@ async def test_chat_provider_receives_ordered_tools_and_unchanged_request_bytes(
     ]
     # 按原始 HTTP 请求体核对提示、示例、Schema 键序及空白，不对 JSON 排序或重编码。
     assert hashlib.sha256(body).hexdigest() == (
-        "2655fe7f6eea743b40946e7c5f6f8c4c623b14375ede174df9a923cdb6c939ac"
+        "55c086b352299c838d09ab3e1b0195f8f6cdece5dc9de35b6fdd861c7d28c57d"
     )
 
 

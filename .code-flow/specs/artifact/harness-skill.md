@@ -27,7 +27,7 @@
 
 - [RULE-008] Agent 根据用户指定的类型、数据性质和用途准备产物，按类型核验成品及其覆盖范围。仅有截断预览时不得推断缺失内容。程序产物通过既有工作区或产物入口登记，沿用其归属和不可变版本。
 
-- [RULE-009] 模型唯一执行入口是 execute(target=...)；删除 ToolRegistry 兼容命名空间与 execute_skill/run_skill_script/workspace_shell/skill_draft_shell 隐藏别名；能力声明与注册在装配期校验，提示词承诺不得无工具。
+- [RULE-009] 模型唯一执行入口是 execute(target=...)；删除 ToolRegistry 兼容命名空间与 execute_skill/run_skill_script/workspace_shell/skill_draft_shell 隐藏别名；能力声明与注册在装配期校验，提示词承诺不得无工具。仅启用安全只读输入的交互式普通工作区允许 attachment_ids。宿主逐次校验当前会话入站原件归属，按序只读挂载并回收。批准绑定完整带件参数。
 
 - [RULE-010] read_attachment/view_image 由共享工具实现；文本/图片读取按 tenant + task execution 限定；跨 Task/租户 404；非文本明确不支持；不得用租户级引用端点替代 owner scope。
 
@@ -56,6 +56,8 @@
 - [RULE-022] Skill 包导入、草稿 review/submit 的失败原因不得包含“命中密钥扫描”，也不得因 Skill 自带业务配置/密钥拒绝合法包；其余稳定失败原因（缺 SKILL.md、非法路径、不支持的文件类型、嵌套压缩包、大小或文件数、manifest 不合法等）继续显式返回并可定位。
 
 ## Conventions
+
+- **工作区附件输入**（RULE-009）　✅ 同会话历史原件复核后供本次脚本使用。❌ 将整个制品卷、其他会话文件或压缩包提供给命令。
 
 - **区分进程退出与业务结论**（RULE-006）：✅ 审查入口的非零退出按调用失败记录，草稿版本匹配的有效报告随调用结果交给 Agent；❌ 按发布包白名单把审查工具的非零退出改判为执行完成。
 
@@ -163,3 +165,5 @@
 - {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-008#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"272b53e0052374e28a48e8737ec119c8c64ec3485931b5cfca7daf1a373fdac4","at":"2026-12-23T12:56:55.550Z"}
 
 - {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-003","op":"add","rule":"RULE-022","payload_sha256":"734f2091779c385219f1ba7931318db7aa86ff8742d1b2746bdc2f01a43b15bd","at":"2026-12-23T12:56:55.551Z"}
+
+- {"source":"2026-12-30/workspace-attachment-inputs/workspace-attachment-inputs.md#TASK-005#DELTA-001","op":"update","rule":"RULE-009","payload_sha256":"19888e83fb6a066d299e4f9db8347d31a4656f3d311b6670ff69dfd41b65f4c7","at":"2026-12-30T17:41:50.588Z"}

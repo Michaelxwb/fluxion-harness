@@ -76,6 +76,15 @@ def test_s11_timeout_and_output_limits_are_enforced_with_recovery() -> None:
     assert payload["normal"]["stdout"] == "ok-after-limits"
 
 
+def test_s11_inputs_are_readonly_private_and_scoped_to_one_command() -> None:
+    """同一租户和工作区，重新使用执行 ID 也不能继承上次选件。"""
+    payload = run_probe("inputs")
+
+    assert payload["contents"] == [b"\x00\xfffirst\r\n".hex(), b"second".hex()]
+    assert payload["next_exit_code"] == 0
+    assert payload["leases_released"] is True
+
+
 async def test_s11_workspace_shell_is_registered_for_every_agent_without_skill_key(
     tmp_path,
 ) -> None:

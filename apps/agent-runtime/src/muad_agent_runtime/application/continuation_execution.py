@@ -258,6 +258,13 @@ async def _current_input(
 ) -> tuple[str, tuple[PersistedAttachment, ...]]:
     if payload is None:
         return "", ()
-    ids = {item.artifact_id for item in attachments_from_payload(payload.get("attachments"))}
-    attachments = await service._load_inbound_attachments(run, ids) if ids else ()
-    return str(payload.get("text", "")), attachments
+    ids = [item.artifact_id for item in attachments_from_payload(payload.get("attachments"))]
+    live = await service._load_inbound_attachments(run, ids) if ids else ()
+    # An IN query has no message order. Only return verified, still-live references.
+    by_id = {item.artifact_id: item for item in live}
+    attachments = tuple(by_id[key] for key in ids if key in by_id)
+    text = str(payload.get("text", ""))
+    missing = [str(i) for i, key in enumerate(ids, 1) if key not in by_id]
+    if missing:
+        text += f"\n[本条消息第 {'、'.join(missing)} 个附件不可用，请勿用其他附件替代。]"
+    return text, attachments

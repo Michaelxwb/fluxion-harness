@@ -119,8 +119,15 @@ def _common_hint(code: str, tool: str | None = None) -> _Hint | None:
         return _Hint("failure.COMMON_VALIDATION_ERROR", action_owner="USER")
     if code == "SKILL_RESOURCE_NOT_FOUND":
         return _Hint("failure.SKILL_RESOURCE_NOT_FOUND")
-    if code == "ATTACHMENT_PATH_INVALID":
-        return _Hint("failure.ATTACHMENT_PATH_INVALID", action_owner="USER")
+    if code in {
+        "ATTACHMENT_PATH_INVALID",
+        "ATTACHMENT_NOT_FOUND",
+        "ATTACHMENT_TYPE_UNSUPPORTED",
+        "ATTACHMENT_TOO_LARGE",
+    }:
+        return _Hint(f"failure.{code}", action_owner="USER")
+    if code == "ATTACHMENT_READ_UNAVAILABLE":
+        return _Hint("failure.ATTACHMENT_READ_UNAVAILABLE", action_owner="ADMIN")
     if code == "FORBIDDEN":
         return _Hint("failure.FORBIDDEN", action_owner="ADMIN")
     if code == "COMMON_NOT_FOUND":
@@ -161,6 +168,8 @@ def _execution_hint(code: str, tool: str | None) -> _Hint | None:
         return _Hint("failure.SKILL_STDOUT_LIMIT")
     if code == "SANDBOX_OUTPUT_LIMIT":
         return _Hint("failure.SANDBOX_OUTPUT_LIMIT")
+    if code == "SANDBOX_UNAVAILABLE":
+        return _Hint("failure.SANDBOX_UNAVAILABLE", action_owner="ADMIN")
     if code == "SKILL_OUTPUT_PATH_INVALID":
         return _Hint("failure.SKILL_OUTPUT_PATH_INVALID")
     if code in {"MODEL_IMAGE_INVALID", "MODEL_IMAGE_LIMIT", "MODEL_IMAGE_UNSUPPORTED"}:

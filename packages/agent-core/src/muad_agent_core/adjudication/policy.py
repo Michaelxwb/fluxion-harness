@@ -11,17 +11,20 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 from time import monotonic
 from typing import Any
 
+from muad_contracts import canonical_json
 from muad_contracts.tool_runtime import ToolRetrySafety
 from muad_logging import get_logger
 from muad_logging.redaction import redact_value
 
 from muad_agent_core.tools import PreparedToolCall, ToolDefinition, ToolEffect, ToolPolicy, ToolPolicyDecision
+from muad_agent_core.tools.pipeline import compute_args_hash
 
 from . import metrics as adjudication_metrics
-from .audit import AdjudicationDiagnostic, build_audit
+from .audit import AdjudicationDiagnostic, build_audit, command_hash
 from .backend import AdjudicationBackend
 from .contracts import AdjudicationRequest, AdjudicationVerdict
 from .heuristics import classify as _classify_script
@@ -103,6 +106,42 @@ def _command_text(call: PreparedToolCall) -> str:
     )
 
 
+def has_workspace_inputs(tool_name: object, arguments: object) -> bool:
+    return (
+        isinstance(arguments, Mapping)
+        and "attachment_ids" in arguments
+        and (tool_name == "execute" or arguments.get("target") == "workspace")
+    )
+
+
+def workspace_review_digest(tool_name: object, arguments: object) -> str | None:
+    """审批中断和复用键绑定未经裁剪或脱敏的完整参数，保留附件顺序。"""
+    if not isinstance(arguments, Mapping) or not has_workspace_inputs(tool_name, arguments):
+        return None
+    encoded = canonical_json({"tool": tool_name, "arguments": dict(arguments)})
+    return "sha256:" + sha256(encoded.encode()).hexdigest()
+
+
+def valid_workspace_review(record: Mapping[str, object]) -> bool:
+    """审核题干允许去掉两端空白，命令哈希仍对应送审文本，参数哈希仍覆盖原始命令。"""
+    args = record.get("frozen_args")
+    if not isinstance(args, Mapping) or args.get("target") != "workspace" or "attachment_ids" not in args:
+        return False
+    command = args.get("command")
+    reviewed = record.get("final_command_text")
+    return (
+        record.get("tool_name") == "execute"
+        and record.get("adjudication") == "review"
+        and record.get("dispatched") is False
+        and isinstance(command, str)
+        and bool(command.strip())
+        and isinstance(reviewed, str)
+        and reviewed in (command, command.strip())
+        and record.get("final_command_hash") == command_hash(reviewed)
+        and record.get("prepared_args_hash") == compute_args_hash(args)
+    )
+
+
 _SUBJECT_ARGS_LIMIT = 300
 
 
@@ -121,8 +160,11 @@ def _review_subject(
         return text
     if not arguments:
         return f"{tool_name}（该调用没有命令文本）"
+    preview = dict(arguments)
+    if has_workspace_inputs(tool_name, arguments):
+        preview.pop("attachment_ids", None)
     payload = json.dumps(
-        redact_value(dict(arguments)), ensure_ascii=False, sort_keys=True, default=str
+        redact_value(preview), ensure_ascii=False, sort_keys=True, default=str
     )
     if len(payload) > _SUBJECT_ARGS_LIMIT:
         payload = payload[:_SUBJECT_ARGS_LIMIT] + "…"
@@ -199,6 +241,29 @@ class AdjudicationPolicy:
     forced_high: bool = False
     #: 命令意图不可判（无法提取可审文本，B 维度，与"skill 风险缺失→high"正交）。
     intent_unknown: bool = False
+    #: 恢复时的原始检查点。调用 ID 只能定位审批记录，带件执行还必须核对冻结的操作。
+    review_records: tuple[Mapping[str, object], ...] = ()
+
+    def _matches_approval(self, call: PreparedToolCall) -> bool:
+        matches = [r for r in self.review_records if r.get("tool_call_id") == call.call_id]
+        has_inputs = has_workspace_inputs(call.tool_name, call.arguments)
+        if not matches:
+            return not self.review_records and not has_inputs
+        if len(matches) != 1:
+            return False
+        record = matches[0]
+        if (
+            record.get("adjudication") != "review"
+            or record.get("review_outcome") != "approved"
+            or record.get("dispatched")
+            or record.get("tool_name") != call.tool_name
+            or record.get("frozen_args") != call.arguments
+            or record.get("prepared_args_hash") != call.args_hash
+        ):
+            return False
+        if has_inputs:
+            return valid_workspace_review(record)
+        return call.args_hash == compute_args_hash(call.arguments)
 
     def _mode(self) -> DomainMode:
         # 全局 MODE=OFF 是总闸（压过一切域档位与 Run high 强制送审）。
@@ -236,6 +301,8 @@ class AdjudicationPolicy:
                 False, "command rejected by human reviewer", COMMAND_BLOCKED
             )
         if call.call_id in self.approved_reviews:
+            if not self._matches_approval(call):
+                return ToolPolicyDecision(False, "approved command arguments changed", COMMAND_BLOCKED)
             # 已批准重放：只跳审核，其余（原策略）照常；参数沿用冻结 prepared，不换入口。
             if self.base_policy is not None:
                 base = self.base_policy(call)

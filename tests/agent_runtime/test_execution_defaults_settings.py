@@ -39,6 +39,7 @@ from muad_agent_runtime.application import (
     run_service,
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.attachments.workspace_inputs import WorkspaceInputPolicy
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
@@ -292,9 +293,10 @@ async def test_invalid_admission_settings_preserve_error_priority(
 
 
 async def test_e20_new_run_freezes_nine_execution_leaves(
-    tenant: TenantContext, fake_resolve: FakeResolveClient
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """改叶子后新建 Run：`policy_json` 逐键冻结为新值（真实 POST 路径 + 真实 PG）。"""
+    monkeypatch.setenv("SANDBOX_MODE", "bwrap")
     await _save_settings(
         tenant.tenant_id,
         agent=AGENT_OVERRIDE,
@@ -311,7 +313,11 @@ async def test_e20_new_run_freezes_nine_execution_leaves(
     assert policy["deadline_ms"] == AGENT_OVERRIDE.deadline_ms
     assert policy["max_model_retries"] == AGENT_OVERRIDE.max_model_retries
     assert policy["memory"] == asdict(MEMORY_OVERRIDE)
-    assert policy["artifact"] == {"max_archive_files": ARTIFACT_OVERRIDE.max_archive_files}
+    assert policy["artifact"] == {
+        "max_archive_files": ARTIFACT_OVERRIDE.max_archive_files,
+        "workspace_inputs": WorkspaceInputPolicy().to_snapshot(),
+    }
+    assert execution_defaults_of(policy).workspace_inputs == WorkspaceInputPolicy()
     assert policy["locale"] == {
         "default_locale": LOCALE_OVERRIDE.default_locale,
         "default_timezone": LOCALE_OVERRIDE.default_timezone,

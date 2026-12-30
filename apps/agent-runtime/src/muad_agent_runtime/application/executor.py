@@ -200,6 +200,7 @@ from .attachments.output_service import (
 )
 from .attachments.tool_results import ArtifactResultWriter, reference_payload
 from .attachments.tools import AttachmentToolSet
+from .attachments.workspace_inputs import WorkspaceInputPolicy, WorkspaceInputs
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
 from .draft_authorization import DraftActionAuthorization
@@ -364,7 +365,7 @@ class ExecutionDefaults:
     冻结值——不在每轮模型调用、每次工具执行里重新取设置（NFR-PERF-01）。resume 从已冻结的
     `policy_json` 读回，配置变更只影响后续新 Run（`harness-snapshot#RULE-snapshot-001`）。
 
-    只装 Run 真正消费的叶：`artifact` 只带 `max_archive_files`（`retention_days`/
+    只装 Run 真正消费的叶：`artifact` 带归档上限和可选的工作区输入策略（`retention_days`/
     `cleanup_batch_size` 属 Console 清理，操作边界取，不进 Run 快照）；`locale` 带
     `default_locale`（Agent 默认回复语言）与 `default_timezone`（`current_time`/记忆展示）。
     """
@@ -374,6 +375,7 @@ class ExecutionDefaults:
     memory_policy: MemoryPolicySettings = field(default_factory=MemoryPolicySettings)
     learning: FrozenLearning = field(default_factory=FrozenLearning)
     max_archive_files: int = field(default_factory=lambda: ArtifactSettings().max_archive_files)
+    workspace_inputs: WorkspaceInputPolicy | None = None
     #: None = 旧 policy_json 没有该叶；调用方不追加语言段，收尾回落默认语言。
     locale: str | None = None
     timezone: str = field(default_factory=lambda: LocaleSettings().default_timezone)
@@ -391,6 +393,8 @@ class ExecutorRequest:
     #: 当前消息的内容。默认用 `input_text`；带图片时由调用方给出内容块（设计 AD-3-B：
     #: 只有**当前消息**的图片内联，历史轮次只留文本引用）。
     input_content: ModelContent | None = None
+    #: Only trusted upload metadata can set this flag. It never grants access to an artifact.
+    has_inbound_attachments: bool = False
     #: 本轮入站消息的稳定身份；历史 USER_MESSAGE 与 ContextPlan 的 run_input 共用它。
     input_message_id: str | None = None
     #: 交互用户消息命中工作区清理触发词：仅该 Run 跳过配额准入。
@@ -491,6 +495,48 @@ WORKSPACE_MAINTENANCE_HINT = (
     "the workspace, and do not run unrelated tasks in this run. Usage is refreshed when "
     "the run ends."
 )
+
+
+_ATTACHMENT_SELECTION = (
+    "Before opening any uploads, resolve the requested files using metadata alone. "
+    "If several files share a name and the choice is unclear, first ask which one by size or "
+    "upload order. Do not preview, search or run a script on either. Analyzing a file does not "
+    "imply comparing all versions. Honor an explicit selection or comparison in the requested order. "
+    "If the user defers or only uploads, acknowledge and wait. Never open unrelated files. "
+    "If a required file is missing, stop without probing other files. Ask only for an identified "
+    "missing file by name. Never search the host for uploads. "
+    "For headers or samples use read_attachment first. For example matches use search_attachment "
+    "first with limit equal to the number requested, even after using a script on the same file. "
+    "Report offsets and whether more matches exist. Never infer row counts from a sample. "
+    "If parsing fails, report total, checked and unchecked as unknown unless independently verified. "
+    "For batch work or a requested pause, stdout can be lost. Before the first wait the script "
+    "must also save <output>.progress.json with target, checked, unchecked and verdict counts. "
+    "For status questions reuse verified results without rerunning or resending. If needed, "
+    "use read_workspace_file on saved progress only. Report confirmed progress, requested "
+    "results and what remains unknown. Never guess why evidence is missing. Refer to uploads "
+    "by filename. Omit internal IDs (even shortened), paths and raw logs from status replies."
+)
+_PREVIEW_ONLY = (
+    "This environment cannot give scripts access to original uploads. For a full check or export, "
+    "explain this limitation in the reply language before any tool call or clarification. Offer "
+    "preview or search and wait for the user to choose. Do not attempt a partial substitute. "
+    "Do not claim full coverage or ask users to re-upload a valid file, move files, provide paths "
+    "or change the server. "
+)
+
+
+def _host_commands_blocked(request: ExecutorRequest, settings: SharedSettings) -> bool:
+    return request.has_inbound_attachments and settings.sandbox_mode == "dev-unsafe"
+
+
+def _request_hints(request: ExecutorRequest) -> tuple[ModelMessage, ...]:
+    hints = [request.resume_hint] if request.resume_hint else []
+    if request.workspace_maintenance and not _host_commands_blocked(request, process_settings()):
+        hints.append(WORKSPACE_MAINTENANCE_HINT)
+    elif request.has_inbound_attachments and not request.unattended:
+        available = _workspace_inputs(request, process_settings()) is not None
+        hints.append(("" if available else _PREVIEW_ONLY) + _ATTACHMENT_SELECTION)
+    return tuple(ModelMessage(role=ModelRole.SYSTEM, content=hint) for hint in hints)
 
 
 def is_workspace_cleanup_trigger(text: str) -> bool:
@@ -680,7 +726,9 @@ class _ExecutorEventEmitter:
             name=prepared.call.name,
             model_name=prepared.call.model_name or prepared.call.name,
             args_hash=prepared.args_hash,
-            args_preview=dict(prepared.args_preview),
+            args_preview=(
+                _input_preview(prepared.call.name, prepared.call.arguments) or dict(prepared.args_preview)
+            ),
             source=prepared.source,
             skill_id=str(prepared.skill_id) if prepared.skill_id is not None else None,
             skill_key=prepared.skill_key,
@@ -1231,11 +1279,7 @@ class AgentRunnerExecutor:
             message_id=message_id,
             origin=MessageOrigin.USER_INPUT.value,
         )
-        hints: list[ModelMessage] = []
-        if self._request.resume_hint:
-            hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
-        if self._request.workspace_maintenance:
-            hints.append(ModelMessage(role=ModelRole.SYSTEM, content=WORKSPACE_MAINTENANCE_HINT))
+        hints = _request_hints(self._request)
         messages = _with_current_turn(tuple(self._request.history), current)
         if hints:
             messages = (*hints, *messages)
@@ -2822,6 +2866,13 @@ class ToolCallRecorder:
             await self._write_audit_entries(entries)
 
 
+def _input_preview(name: str, arguments: Mapping[str, object]) -> dict[str, JsonValue] | None:
+    if name != "execute" or "attachment_ids" not in arguments:
+        return None
+    selected = arguments["attachment_ids"]
+    return {"attachment_count": len(selected) if isinstance(selected, list) else None}
+
+
 def _preview_args(
     arguments: Mapping[str, object],
     *,
@@ -2843,6 +2894,8 @@ def _preview_args(
     """
     if tool_name == "remember":
         return memory_audit_preview(arguments, args_hash=args_hash, status=status, canaries=canaries)
+    if inputs := _input_preview(tool_name, arguments):
+        return inputs
     preview: dict[str, JsonValue] = {}
     for key, value in arguments.items():
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
@@ -2966,12 +3019,31 @@ def _skill_execution_scope(
 @dataclass(frozen=True, slots=True)
 class _RegistryWorkspace:
     shell: WorkspaceShellRunner | None = None
+    inputs: WorkspaceInputs | None = None
     context: WorkspaceShellContext | None = None
     store: WorkspaceStore | None = None
     draft: DraftShellRunner | None = None
     draft_context: DraftShellContext | None = None
     draft_tools: SkillDraftTools | None = None
     catalog: RuntimeSkillCatalogPort | None = None
+
+
+def _workspace_inputs(request: ExecutorRequest, settings: SharedSettings) -> WorkspaceInputs | None:
+    context, identity = request.run_context, request.execution_identity
+    policy = execution_defaults_for(request).workspace_inputs
+    if (
+        policy is None or request.unattended or request.workspace_maintenance
+        or settings.sandbox_mode != "bwrap" or context is None or identity is None
+        or identity.tenant_id != context.tenant_id or identity.run_id != context.run_id
+        or not identity.owner.strip() or identity.epoch <= 0
+    ):
+        return None
+    return WorkspaceInputs(
+        session_factory=get_session_factory, artifact_root=settings.artifact_root, policy=policy,
+        tenant_id=context.tenant_id, run_id=context.run_id, conversation_id=context.conversation_id,
+        user_id=context.user_id, agent_id=request.agent.id,
+        lease_owner=identity.owner, execution_epoch=identity.epoch,
+    )
 
 
 def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
@@ -2997,11 +3069,13 @@ def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
         skills=request.skills,
         artifact_root=settings.artifact_root,
     )
+    blocked = _host_commands_blocked(request, settings)
     return _RegistryWorkspace(
-        shell=build_workspace_shell_runner(settings),
+        shell=None if blocked else build_workspace_shell_runner(settings),
+        inputs=_workspace_inputs(request, settings),
         context=workspace,
         store=build_workspace_store(settings),
-        draft=build_draft_shell_runner(settings),
+        draft=None if blocked else build_draft_shell_runner(settings),
         draft_context=draft,
         draft_tools=build_draft_tools(settings, context=draft, catalog=catalog),
         catalog=catalog,
@@ -3028,7 +3102,8 @@ def _skill_platform_context(request: ExecutorRequest) -> SkillPlatformContext | 
 
 
 def _register_run_artifacts(
-    registry: ToolRegistry, request: ExecutorRequest, delivery_client: GatewayDeliveryClient | None
+    registry: ToolRegistry, request: ExecutorRequest, delivery_client: GatewayDeliveryClient | None,
+    *, workspace_inputs: bool,
 ) -> tuple[AttachmentToolSet, OutputArtifactWriter] | None:
     context = request.run_context
     if context is None:
@@ -3049,7 +3124,7 @@ def _register_run_artifacts(
         workspace_dir=workspace,
         output_registrar=registrar,
     )
-    attachments.register(registry)
+    attachments.register(registry, workspace_inputs=workspace_inputs)
     writer = OutputArtifactWriter(
         artifact_root=settings.artifact_root,
         session_factory=get_session_factory,
@@ -3186,6 +3261,7 @@ def build_registry(
         platform_context=_skill_platform_context(request),
         workspace_shell=bindings.shell,
         workspace_shell_context=bindings.context,
+        workspace_inputs=bindings.inputs,
         workspace_store=bindings.store,
         workspace_context=bindings.context,
         draft_shell=bindings.draft,
@@ -3196,7 +3272,9 @@ def build_registry(
         load_platform_base_urls=run_platform_trace_loader(request),
         local_wait=local_wait,
     )
-    artifacts = _register_run_artifacts(registry, request, delivery_client)
+    artifacts = _register_run_artifacts(
+        registry, request, delivery_client, workspace_inputs=bindings.inputs is not None,
+    )
     if artifacts is not None:
         attachments, output_writer = artifacts
         _register_export_tools(
@@ -3558,7 +3636,11 @@ class _RunScopeAdjudicationPolicy:
                 self._skill_context_risk(call, decision)
             )
         forced = self.effective_risk == "high"
-        if self.backend_unavailable and not forced and decision.risk != "high":
+        if (
+            self.backend_unavailable and not forced and decision.risk != "high"
+            and call.call_id not in self.policy.approved_reviews
+            and call.call_id not in self.policy.rejected_reviews
+        ):
             return base_result
         policy = replace(
             self.policy,
@@ -3601,6 +3683,7 @@ def _adjudication_policy(
         adjudicator_ref=backend_adjudicator_ref(backend) if backend is not None else "runtime:unavailable",
         resolve_definition=registry.find,
         approved_reviews=approved_call_ids(reviews),
+        review_records=reviews,
         rejected_reviews=rejected_call_ids(reviews),
         settings=settings,
         unattended=request.unattended,

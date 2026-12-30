@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
+from muad_agent_core.adjudication.policy import valid_workspace_review, workspace_review_digest
 from muad_agent_core.agent import recovery
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.failure import FailureSignal, record_unverified_write, update_failure_state
@@ -56,6 +57,31 @@ from .task_family import first_skill_family
 _INTERRUPT_RESOLVED = "RESOLVED"
 
 
+def _review_outcome(
+    record: Mapping[str, object], interrupt: RunInterrupt | None,
+) -> str | None:
+    digest = workspace_review_digest(record.get("tool_name"), record.get("frozen_args"))
+    if interrupt is None:
+        # 未找到人工裁决时，不能直接信任检查点里残留的带件批准。
+        return REJECTED if digest and record.get("review_outcome") == APPROVED else None
+    resolution = interrupt.resolution_json or {}
+    if str(resolution.get("input", "")).strip().lower() != "approve":
+        return REJECTED
+    proposal = interrupt.proposal_json if isinstance(interrupt.proposal_json, Mapping) else {}
+    if digest is None and "workspace_inputs_hash" not in proposal:
+        return APPROVED
+    # 两端均检查，原来有附件而重放时全部被移除也必须拒绝。
+    if (
+        digest is None
+        or digest != proposal.get("workspace_inputs_hash")
+        or record.get("tool_call_id") != proposal.get("tool_call_id")
+        or record.get("final_command_text") != proposal.get("command")
+        or not valid_workspace_review(record)
+    ):
+        return REJECTED
+    return APPROVED
+
+
 async def _synthesize_review_outcomes(
     session: AsyncSession, run: RunRecord, pending_reviews: tuple[dict[str, Any], ...]
 ) -> tuple[dict[str, Any], ...]:
@@ -79,20 +105,16 @@ async def _synthesize_review_outcomes(
             )
         )
     ).all()
-    decision_by_call: dict[str, str] = {}
+    by_call: dict[str, RunInterrupt] = {}
     for row in rows:
         resolution = row.resolution_json if isinstance(row.resolution_json, Mapping) else {}
         call_id = resolution.get("tool_call_id")
-        raw = str(resolution.get("input", "")).strip().lower()
-        if not isinstance(call_id, str) or not call_id:
-            continue
-        decision_by_call[call_id] = APPROVED if raw == "approve" else REJECTED
-    if not decision_by_call:
-        return pending_reviews
+        if isinstance(call_id, str) and call_id:
+            by_call[call_id] = row
     merged: list[dict[str, Any]] = []
     for record in pending_reviews:
         call_id = record.get("tool_call_id")
-        outcome = decision_by_call.get(call_id) if isinstance(call_id, str) else None
+        outcome = _review_outcome(record, by_call.get(call_id) if isinstance(call_id, str) else None)
         if outcome is not None:
             merged.append({**record, "review_outcome": outcome})
         else:
