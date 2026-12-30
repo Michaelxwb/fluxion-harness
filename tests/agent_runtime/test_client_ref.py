@@ -3,7 +3,7 @@
 覆盖：
 
 - 模型声明：`client_ref` 可空、`(tenant_id, client_ref) WHERE is_deleted = false` 部分唯一索引；
-- 迁移 0075：up → down → up 可逆且可重复（迁移链其余 revision 是 PG 专属，本机无 PG，
+- 迁移 0076：up → down → up 可逆且可重复（迁移链其余 revision 是 PG 专属，本机无 PG，
   因此用假 `op` 记录 Alembic 调用，验证 DDL 语句而不是整链执行）；
 - 创建链路持久化：`create_entry_conversation(..., client_ref=...)` 落库后可按 client_ref 查回；
 - 按 client_ref 软删：走既有 `ConversationDeletionService`（`is_deleted` 语义），删除后不再可查，
@@ -205,7 +205,7 @@ def test_conversation_declares_client_ref_with_partial_unique_index() -> None:
     assert "is_deleted = false" in str(predicate).lower()
 
 
-# --- 2. 迁移 0075 up → down → up ------------------------------------------------------
+# --- 2. 迁移 0076 up → down → up ------------------------------------------------------
 
 
 def _load_migration():
@@ -213,9 +213,9 @@ def _load_migration():
         Path(__file__).resolve().parents[2]
         / "migrations"
         / "versions"
-        / "0075_conversation_client_ref.py"
+        / "0076_conversation_client_ref.py"
     )
-    spec = importlib.util.spec_from_file_location("migration_0075", path)
+    spec = importlib.util.spec_from_file_location("migration_0076", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -248,14 +248,14 @@ def _run_migration(monkeypatch: pytest.MonkeyPatch) -> tuple[object, list[tuple[
     return module, calls
 
 
-def test_migration_0075_revision_follows_main_0073() -> None:
+def test_migration_0076_revision_follows_main_0075() -> None:
     module = _load_migration()
-    # 主分支已占用 0074，本迁移必须顺延并指向它，否则 Alembic 双头。
-    assert module.revision == "0075"
-    assert module.down_revision == "0074"
+    # 主分支已占用 0075，本迁移必须顺延并指向它，否则 Alembic 双头。
+    assert module.revision == "0076"
+    assert module.down_revision == "0075"
 
 
-def test_migration_0075_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_migration_0076_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch) -> None:
     module, calls = _run_migration(monkeypatch)
     module.upgrade()
     module.downgrade()
@@ -273,7 +273,7 @@ def test_migration_0075_up_down_up_is_reversible(monkeypatch: pytest.MonkeyPatch
     assert _call_shape(calls[1]) == _call_shape(calls[5])
 
 
-def test_migration_0075_schema_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_migration_0076_schema_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     module, calls = _run_migration(monkeypatch)
     module.upgrade()
 
