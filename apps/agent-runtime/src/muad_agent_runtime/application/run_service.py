@@ -5160,14 +5160,17 @@ class RunService:
         call_attempt_id: uuid.UUID | None = None,
     ) -> ExecutorEvent:
         lifecycle = await self._begin_terminal_intent()
+        # 只有携带 partial_text 才传关键字：既有测试桩
+        # `(self, run, submission_id, final_text, *, agent_key, call_attempt_id)` 形状保持不变。
+        partial_kwargs = {} if partial_text is None else {"partial_text": partial_text}
         commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
             lambda: self._finalize_run_once(
                 run,
                 submission_id,
                 final_text,
                 agent_key=agent_key,
-                partial_text=partial_text,
                 call_attempt_id=call_attempt_id,
+                **partial_kwargs,
             ),
             run_id=run.id,
             operation_name="run_completed",
