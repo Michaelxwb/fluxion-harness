@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-from muad_agent_tools.ports import ConsoleExportResult
+from muad_agent_tools.ports import ConsoleExportResult, PortError
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_api.response import decode_json_or_none, nested_or_top_error_code
@@ -14,6 +14,7 @@ from muad_contracts import (
     ResolveModelRequest,
     ResolveModelResponse,
 )
+from muad_contracts.attachments import XLSX_MEDIA_TYPE
 from muad_contracts.platform_settings import PlatformSettingsError, PlatformSettingsSnapshot
 
 from ..application.ports import AdmissionMaterials
@@ -24,6 +25,7 @@ RESOLVE_MODEL_PATH = "/internal/runtime/resolve-model"
 RESOLVE_CREDENTIALS_PATH = "/internal/runtime/resolve-credentials"
 RUN_EXPORT_PATH = "/internal/runtime/runs/{run_id}/export"
 TASK_EXPORT_PATH = "/internal/runtime/tasks/{task_id}/export"
+USAGE_EXPORT_PATH = "/internal/runtime/usage/export"
 RESOLVE_TIMEOUT_SEC = 5.0
 EXPORT_TIMEOUT_SEC = 60.0
 
@@ -235,6 +237,35 @@ class ConsoleExecutionExportClient:
             locale=locale,
             trace_id=trace_id,
         )
+
+    async def export_usage(
+        self, *, tenant_id: str, start: str, end: str, timezone: str, trace_id: str,
+    ) -> bytes:
+        headers = {"X-Tenant-Id": tenant_id}
+        if self._service_token:
+            headers["X-Internal-Service"] = self._service_token
+        if trace_id:
+            headers["X-Trace-Id"] = trace_id
+        try:
+            response = await self._client.get(
+                f"{self._base_url}{USAGE_EXPORT_PATH}",
+                params={"start": start, "end": end, "timezone": timezone},
+                headers=headers,
+                timeout=EXPORT_TIMEOUT_SEC,
+            )
+        except httpx.RequestError as exc:
+            raise PortError("COMMON_INTERNAL_ERROR", "Usage export service unavailable.") from exc
+        if response.status_code >= 400:
+            code = error_code_from_payload(ConsoleResolveClient._decode(response))
+            detail = (
+                "Shorten the date range and retry."
+                if code == ErrorCode.ATTACHMENT_TOO_LARGE
+                else "Unable to export usage data for this interval."
+            )
+            raise PortError(code, detail)
+        if response.headers.get("Content-Type") != XLSX_MEDIA_TYPE:
+            raise PortError("COMMON_INTERNAL_ERROR", "Usage export returned an unexpected file type.")
+        return response.content
 
     async def export_task(
         self,

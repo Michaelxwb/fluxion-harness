@@ -1,10 +1,12 @@
+import asyncio
 import uuid
 from dataclasses import asdict
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
-from muad_api import ApiResponse, inc_counter, ok
+from muad_api import ApiResponse, AppError, inc_counter, ok
 from muad_api.context import current_locale
+from muad_api.error_codes import ErrorCode
 from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 from muad_contracts import (
     AdmissionMaterialsRequest,
@@ -15,9 +17,11 @@ from muad_contracts import (
     RuntimeExecutionRef,
     ScheduleAdmissionRequest,
 )
+from muad_contracts.attachments import XLSX_MEDIA_TYPE
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.execution_export_service import ExecutionExportService
+from ..application.overview_query_service import OverviewQueryService
 from ..application.platform_settings_service import PlatformSettingsService
 from ..application.resolve_egress_service import list_platforms, resolve_egress_access
 from ..application.resolve_service import ResolveService, ScheduleResolveService
@@ -26,7 +30,9 @@ from ..application.runtime_credentials import (
     resolve_mcp_credentials,
     resolve_runtime_credentials,
 )
+from ..application.usage_export import ROW_LIMIT, export_window, make_usage_workbook
 from ..infrastructure.db import get_session
+from ..infrastructure.repositories.usage_query import export_rows
 from ..metrics import (
     RESOLVE_DEFINITION_METRIC,
     count_outcome,
@@ -39,6 +45,31 @@ TenantId = HeaderTenantId
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 router = APIRouter(prefix="/internal/runtime", tags=["internal-runtime"])
+
+
+@router.get("/usage/export")
+async def export_usage_internal(
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    start: Annotated[str, Query(min_length=10, max_length=40)],
+    end: Annotated[str, Query(min_length=10, max_length=40)],
+    timezone: Annotated[str, Query(max_length=64)] = "",
+    x_internal_service: Annotated[str | None, Header()] = None,
+) -> Response:
+    require_service_identity(x_internal_service, service_token(request))
+    zone = timezone or await OverviewQueryService(session, tenant_id=tenant_id)._display_timezone()
+    since, until = export_window(start, end, zone)
+    rows = await export_rows(
+        session,
+        {"tenant": tenant_id, "since": since, "until": until, "zone": zone,
+         "agent": "", "status": "", "user_keyword": "", "agent_keyword": "", "q": ""},
+        ROW_LIMIT + 1,
+    )
+    if len(rows) > ROW_LIMIT:
+        raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE)
+    content = await asyncio.to_thread(make_usage_workbook, rows, since, until, zone)
+    return Response(content, media_type=XLSX_MEDIA_TYPE, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/resolve-definition")

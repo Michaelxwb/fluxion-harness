@@ -110,6 +110,7 @@ from muad_agent_tools.runtime.tasks import (
     PROMOTE_RUN_TOOL,
     REJECT_SCHEDULE_DRAFT_TOOL,
 )
+from muad_agent_tools.runtime.usage_export import UsageExportTool, register_usage_export_tool
 from muad_agent_tools.shared.execute import SESSION_MANAGER_LIST_COMMAND
 from muad_agent_tools.shared.time_tools import TimeToolSet
 from muad_api import AppError
@@ -3109,6 +3110,12 @@ def _register_export_tools(
             if request.execution_identity is not None and request.execution_identity.epoch > 1 else None
         ),
         trace_id=current_trace_id() or "",
+    )
+    register_usage_export_tool(
+        registry,
+        request.skills,
+        UsageExportTool(context.tenant_id, current_trace_id() or "", export_client,
+                        artifact_writer, delivery),
     )
 
 

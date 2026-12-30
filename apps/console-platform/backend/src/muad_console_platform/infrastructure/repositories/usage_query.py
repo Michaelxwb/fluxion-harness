@@ -129,3 +129,28 @@ async def buckets(session: AsyncSession, params: dict[str, object]) -> list[dict
         FACTS + f"SELECT slot, band, {TOTALS} FROM facts WHERE {BAND_FILTER} GROUP BY slot, band"
     )
     return [dict(row) for row in (await session.execute(statement, params)).mappings()]
+
+
+async def export_rows(
+    session: AsyncSession, params: dict[str, object], limit: int,
+) -> list[dict[str, object]]:
+    query = text(
+        FACTS + """
+        , export_runs AS (
+            SELECT * FROM facts ORDER BY create_time, run_id LIMIT :limit
+        )
+        SELECT r.*, message.user_message
+        FROM export_runs r
+        LEFT JOIN LATERAL (
+            SELECT e.payload_json->>'text' AS user_message
+            FROM runtime.canonical_event e
+            WHERE e.tenant_id=:tenant AND e.run_id=r.run_id
+                  AND e.event_type='USER_MESSAGE' AND NOT e.is_deleted
+            ORDER BY e.seq
+            LIMIT 1
+        ) message ON true
+        ORDER BY r.create_time, r.run_id
+        """
+    )
+    result = await session.execute(query, {**params, "limit": limit})
+    return [dict(row) for row in result.mappings()]

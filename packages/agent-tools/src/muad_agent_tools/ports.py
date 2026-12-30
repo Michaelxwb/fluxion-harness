@@ -72,6 +72,7 @@ class AttachmentPort(Protocol):
 
 class ExportArtifactSource(StrEnum):
     EXECUTION = "execution-export"
+    USAGE = "usage-data-export"
     SKILL = "skill-export"
     DRAFT = "draft-export"
 
