@@ -2390,7 +2390,7 @@ packages/agent-core/src/muad_agent_core/skill/invocation.py,22,CONTRACT_INVALID,
 packages/agent-core/src/muad_agent_core/skill/invocation.py,25,_ARGV_ELEMENT_HINTS,"{'POSITIONAL_NOT_SUPPORTED': 'argv 只接受 --option value 形式的元素；接收文本/命令的技能要把整段内容放进对应长选项的同一个值里，不要按空格拆成多个元素；需要 shell 语法（管道/重定向/引号）时用 sh -c ""..."" 包一层。', 'SHORT_OPTION_NOT_SUPPORTED': 'argv 只接受长选项（--option value），短选项不受支持。'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/invocation.py,320,_INTEGER_TEXT,re.compile('[+-]?[0-9]+'),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/invocation.py,321,_NUMBER_TEXT,re.compile('[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/outputs.py,35,ASSESSMENT_REASONS,"frozenset({'OK', 'OUTPUT_PATH_INVALID', 'OUTPUT_DIRECTORY_LIMIT', 'CONTRACT_FAILED', 'CONTRACT_UNVERIFIED_DUE_TO_TRUNCATION', 'STDOUT_LIMIT_COMPLETE', 'STDOUT_LIMIT_INCOMPLETE', 'NOT_SUCCEEDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/outputs.py,41,ASSESSMENT_REASONS,"frozenset({'OK', 'OUTPUT_PATH_INVALID', 'OUTPUT_DIRECTORY_LIMIT', 'CONTRACT_FAILED', 'CONTRACT_UNVERIFIED_DUE_TO_TRUNCATION', 'STDOUT_LIMIT_COMPLETE', 'STDOUT_LIMIT_INCOMPLETE', 'NOT_SUCCEEDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,27,REVIEW_ROOT,'/tmp/muad-skill-review',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,28,REVIEW_TARGET,"re.compile('skill-drafts/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,29,RESULT_INVALID,'SKILL_RESULT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2461,7 +2461,7 @@ packages/agent-core/src/muad_agent_core/tools/outcome.py,252,_AUDIT_MESSAGE_SOUR
 packages/agent-core/src/muad_agent_core/tools/outcome.py,253,_AUDIT_GATE_REASONS,"frozenset({'BLOCKED_ATTEMPT', 'UNVERIFIED_WRITE', 'RETRY_GUARDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/tools/outcome.py,254,_AUDIT_OUTPUT_NOTICES,"frozenset({'SKILL_STDOUT_LIMIT', 'SANDBOX_OUTPUT_LIMIT', 'SKILL_OUTPUT_PATH_INVALID', 'SANDBOX_START_FAILED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/tools/outcome.py,262,_AUDIT_PROFILE_CAUSES,"frozenset({'CONTRACT', 'TRUNCATION'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/tools/outcome.py,673,_SKILL_STATUSES,"frozenset(('SUCCEEDED', 'FAILED', 'TIMED_OUT', 'CANCELLED'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/tools/outcome.py,681,_SKILL_STATUSES,"frozenset(('SUCCEEDED', 'FAILED', 'TIMED_OUT', 'CANCELLED'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/tools/pipeline.py,38,JSON_OBJECT,"TypeAdapter(dict[str, JsonValue])",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/tools/pipeline.py,39,REDACTED_KEYS,"frozenset({'api_key', 'secret', 'token', 'password'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/tools/planner.py,22,DEFAULT_PARALLEL_LIMIT,4,python-constant,code,协议标识、枚举、schema、文本或实现常量
