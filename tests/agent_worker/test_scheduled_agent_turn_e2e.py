@@ -49,6 +49,8 @@ from agent_worker.helpers import (
     run_worker_once,
 )
 from agent_worker.test_scheduled_v2_agentic_adapter import (
+    CREDENTIAL_ID,
+    DEPLOYMENT_ID,
     RecordingCapacity,
     RecordingCredentials,
     RecordingOperations,
@@ -119,7 +121,6 @@ def _headers(
 
 
 def _agentic_materials() -> ScheduleAdmissionMaterials:
-    deployment_id = uuid.uuid4()
     mcp_server_id = uuid.uuid4()
     return ScheduleAdmissionMaterials(
         mode=ScheduleMode.AGENTIC,
@@ -129,13 +130,13 @@ def _agentic_materials() -> ScheduleAdmissionMaterials:
             revision=1,
             model_id="gpt-4o-mini",
             protocol="OPENAI",
-            deployment_id=deployment_id,
+            deployment_id=DEPLOYMENT_ID,
             params={"temperature": 0.0},
             pool_members=[
                 {
-                    "deployment_id": str(deployment_id),
-                    "credential_id": str(uuid.uuid4()),
-                    "revision": 1,
+                    "deployment_id": str(DEPLOYMENT_ID),
+                    "credential_id": str(CREDENTIAL_ID),
+                    "revision": 3,
                     "weight": 1,
                 }
             ],
@@ -412,6 +413,8 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
         await http.aclose()
 
     assert claimed == execution.id
+    stored = await _execution(tenant, execution.id)
+    assert stored.status == "COMPLETED", stored.error_code
     provider = factory.provider
     assert provider is not None
     assert provider.call_count == 5
@@ -449,8 +452,6 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     assert '"RECORDED"' in str(tool_results["call-4"])
     assert '"no_change"' in str(tool_results["call-4"])
 
-    stored = await _execution(tenant, execution.id)
-    assert stored.status == "COMPLETED"
     assert stored.result_json is not None
     assert stored.result_json["text"] == ""
     assert stored.result_json["result_status"] == "no_change"

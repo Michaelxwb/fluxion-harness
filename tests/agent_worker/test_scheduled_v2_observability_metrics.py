@@ -10,7 +10,6 @@ import pytest
 from fastapi import FastAPI
 from muad_agent_worker.metrics import (
     CATALOG,
-    LATENCY_BUCKETS_SECONDS,
     MAINTENANCE_LEADER_COORDINATION_METRIC,
     MAINTENANCE_SCAN_METRIC,
     SCHEDULE_ADMISSION_DURATION_SECONDS,
@@ -20,7 +19,6 @@ from muad_agent_worker.metrics import (
     SCHEDULE_INVALID_STATE_METRIC,
     SCHEDULE_LOG_FIELDS,
     SCHEDULE_PRECHECK_RACED_METRIC,
-    _bound_suffix,
     install_worker_metrics,
     record_latency,
     structured_log_fields,
@@ -32,6 +30,13 @@ pytestmark = pytest.mark.unit
 
 SAMPLE_PATTERN = re.compile(
     r"^(?P<name>[A-Za-z_:][A-Za-z0-9_:]*)(?P<labels>\{.*\})?\s+(?P<value>[0-9eE+\-.]+)$"
+)
+# 公开指标名与边界独立于生产分桶实现。
+BUCKETS = (
+    (0.0005, "500us"), (0.001, "1ms"), (0.002, "2ms"), (0.005, "5ms"),
+    (0.01, "10ms"), (0.02, "20ms"), (0.05, "50ms"), (0.1, "100ms"),
+    (0.25, "250ms"), (0.5, "500ms"), (1.0, "1s"), (2.0, "2s"),
+    (5.0, "5s"), (10.0, "10s"), (30.0, "30s"),
 )
 NEW_METRICS = {
     SCHEDULE_ADMISSION_METRIC: ("status",),
@@ -75,10 +80,8 @@ def _quantile(samples: dict[tuple[str, tuple[tuple[str, str], ...]], float], q: 
     rank = q * count
     previous_count = 0.0
     previous_bound = 0.0
-    for bound in LATENCY_BUCKETS_SECONDS:
-        cumulative = _value(
-            samples, f"{SCHEDULE_ADMISSION_DURATION_SECONDS}_le_{_bound_suffix(bound)}"
-        )
+    for bound, suffix in BUCKETS:
+        cumulative = _value(samples, f"{SCHEDULE_ADMISSION_DURATION_SECONDS}_le_{suffix}")
         if cumulative >= rank:
             if cumulative == previous_count:
                 return bound
@@ -107,13 +110,20 @@ def test_record_latency_buckets_are_cumulative_and_clamp_negative_samples() -> N
     samples = _samples(text)
     assert _value(samples, "test_latency_negative_sum") == 0.0
     assert _value(samples, "test_latency_negative_count") == 1
-    for bound in LATENCY_BUCKETS_SECONDS:
-        assert _value(
-            samples, f"test_latency_negative_le_{_bound_suffix(bound)}"
-        ) == 1
-    assert _bound_suffix(0.0005) == "500us"
-    assert _bound_suffix(0.001) == "1ms"
-    assert _bound_suffix(1.0) == "1s"
+    for _, suffix in BUCKETS:
+        assert _value(samples, f"test_latency_negative_le_{suffix}") == 1
+
+
+def test_cumulative_buckets_include_exact_bound_and_no_other_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bound, _ in BUCKETS:
+        for value in (math.nextafter(bound, 0.0), bound, math.nextafter(bound, math.inf)):
+            monkeypatch.setattr(api_metrics, "REGISTRY", api_metrics.MetricsRegistry())
+            record_latency("probe", value)
+            actual = _samples(render_metrics())
+            expected = {(f"probe_le_{s}", ()): 1.0 for limit, s in BUCKETS if value <= limit}
+            expected[("probe_count", ())] = 1.0
+            expected[("probe_sum", ())] = float(f"{value:g}")
+            assert actual == expected
 
 
 def test_record_latency_separates_labels_and_computes_p95_p99(

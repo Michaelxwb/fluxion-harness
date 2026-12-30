@@ -104,7 +104,7 @@ async def wired_auth_cache():
     """
     from muad_common import SharedSettings
     from muad_common.auth_cache import AuthCacheStore
-    from muad_common.redis_client import create_redis_client
+    from muad_common.redis_client import create_redis_client, split_cluster_seeds
     from muad_console_platform.main import app
 
     settings = SharedSettings()
@@ -112,11 +112,7 @@ async def wired_auth_cache():
         pytest.skip("需要真实 Redis")
     # 与生产同构：standalone 返回 `Redis`，cluster 返回 `RedisCluster`。裸 `Redis.from_url` 在
     # 集群模式下多 key 的 EVAL/DEL 会被 MOVED 打回（`AuthCacheUnavailable('MovedError')`）。
-    seeds = [
-        item.strip()
-        for item in (settings.redis_cluster_seeds or "").split(",")
-        if item.strip()
-    ]
+    seeds = split_cluster_seeds(settings.redis_cluster_seeds)
     client = create_redis_client(
         settings.redis_url,
         mode=settings.redis_mode,

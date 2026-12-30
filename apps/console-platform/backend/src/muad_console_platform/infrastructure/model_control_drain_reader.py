@@ -12,7 +12,13 @@ from typing import Any
 from uuid import UUID
 
 from muad_common import SharedSettings
-from muad_common.redis_client import create_redis_client
+from muad_common.redis_client import (
+    RedisCache,
+    close_redis_cache,
+    create_redis_client,
+    redis_cache_key,
+    split_cluster_seeds,
+)
 from muad_contracts.model_control import (
     live_cred_key,
     live_group_key,
@@ -87,32 +93,29 @@ class ModelControlDrainReader:
         return int(result) > 0
 
 
-_DEFAULT_READERS: dict[tuple[int, str, str, str], ModelControlDrainReader] = {}
+_DEFAULT_READERS: RedisCache[ModelControlDrainReader] = {}
+
+
+async def close_drain_readers() -> None:
+    await close_redis_cache(_DEFAULT_READERS)
 
 
 def get_default_drain_reader() -> ModelControlDrainReader:
     """进程级共享 Redis 客户端（按当前事件循环/配置区分，避免每请求新建连接池）。"""
-    import asyncio
-
     settings = SharedSettings()
     if not settings.redis_url:
         return ModelControlDrainReader(None)
-    try:
-        loop_id = id(asyncio.get_running_loop())
-    except RuntimeError:
-        loop_id = 0
-    seeds = str(settings.redis_cluster_seeds or "")
-    key = (loop_id, settings.redis_url, str(settings.redis_mode), seeds)
-    reader = _DEFAULT_READERS.get(key)
-    if reader is None:
-        client = create_redis_client(
-            settings.redis_url,
-            mode=settings.redis_mode,
-            seeds=[item.strip() for item in seeds.split(",") if item.strip()],
-            decode_responses=True,
-        )
-        reader = ModelControlDrainReader(client)
-        _DEFAULT_READERS[key] = reader
+    seeds = settings.redis_cluster_seeds or ""
+    key = redis_cache_key(settings.redis_url, settings.redis_mode, seeds)
+    cached = _DEFAULT_READERS.get(key)
+    if cached is not None:
+        return cached[0]
+    client = create_redis_client(
+        settings.redis_url, mode=settings.redis_mode, seeds=split_cluster_seeds(seeds),
+        decode_responses=True,
+    )
+    reader = ModelControlDrainReader(client)
+    _DEFAULT_READERS[key] = reader, client
     return reader
 
 
@@ -120,4 +123,5 @@ __all__ = [
     "ModelControlDrainReader",
     "ModelControlDrainUnavailable",
     "get_default_drain_reader",
+    "close_drain_readers",
 ]

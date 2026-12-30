@@ -49,7 +49,6 @@ _ESCAPED_JSON_KEY = re.compile(r'(?P<quote>\\+")(?P<key>[\w.:-]+)(?P=quote)\s*:\
 _ESCAPED_QUOTE = re.compile(r'\\+"')
 _UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
 _MAX_JSON_REDACTION_DEPTH = 32
-_NO_JSON = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,24 +160,34 @@ def _redact_json_data(value: Any, depth: int) -> Any:
     return value
 
 
+def _redact_json_text(value: str, depth: int) -> str | None:
+    if not value.lstrip().startswith(("{", "[", '"')):
+        return None
+    try:
+        parsed = json.loads(value, object_pairs_hook=_json_object_pairs)
+    except (TypeError, ValueError):
+        # JSON lines may include escaped key names that plain-text matching cannot decode.
+        if "\n" in value and value.lstrip().startswith("{"):
+            lines = value.split("\n")
+            if all(not line.strip() or line.strip().startswith("{") and line.strip().endswith("}")
+                   for line in lines):
+                return "\n".join(_redact_text_layers(line, depth + 1) for line in lines)
+        return None
+    redacted = _redact_json_data(parsed, depth)
+    if redacted == parsed:
+        return value
+    try:
+        return json.dumps(redacted, ensure_ascii=False)
+    except TypeError:
+        return _dump_json_value(redacted)
+    except ValueError:
+        return REDACTED
+
+
 def _redact_text_layers(value: str, depth: int) -> str:
     if depth <= _MAX_JSON_REDACTION_DEPTH:
-        parsed: Any = _NO_JSON
-        if value.lstrip()[:1] in {"{", "[", '"'}:
-            try:
-                parsed = json.loads(value, object_pairs_hook=_json_object_pairs)
-            except (TypeError, ValueError):
-                pass
-        if parsed is not _NO_JSON:
-            redacted = _redact_json_data(parsed, depth)
-            if redacted == parsed:
-                return value
-            try:
-                return json.dumps(redacted, ensure_ascii=False)
-            except TypeError:
-                return _dump_json_value(redacted)
-            except (ValueError, RecursionError):
-                pass
+        if (structured := _redact_json_text(value, depth)) is not None:
+            return structured
         if _ESCAPED_JSON_KEY.search(value):
             try:
                 decoded = json.loads('"' + value + '"')
@@ -371,7 +380,11 @@ def _mask_escaped_json_fields(text: str) -> str:
 
 
 def redact_text(value: str) -> str:
-    return _redact_text_layers(value, 0)
+    try:
+        return _redact_text_layers(value, 0)
+    except RecursionError:
+        # Over-deep JSON is untrusted. Keep the execution running without emitting its raw diagnostic.
+        return REDACTED
 
 
 def redact_value(value: Any) -> Any:

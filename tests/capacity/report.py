@@ -26,13 +26,19 @@ import json
 import math
 import re
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
+
+from pydantic import TypeAdapter
 
 from scripts import check_agent_capacity_deployment as preflight
+from scripts.probe_runtime_pg import PgDelta, PgSampleError, PgWindow
 from tests.capacity.driver import FailureKind, LoadReport, RunKind
+from tests.capacity.loop_comparison import Round, completed_once, verify_operations
 from tests.capacity.metrics import MetricsError, summarize_latencies
 from tests.capacity.profile import CapacityProfile, HardwareSpec, ResourceProfile
 
@@ -60,6 +66,10 @@ __all__ = [
     "SharedBudgetFacts",
     "SloEvidence",
     "SloResult",
+    "SqlInput",
+    "SqlResources",
+    "SqlResult",
+    "SqlWindow",
     "UnitDeploymentFacts",
     "Verdict",
     "WorkloadEvidence",
@@ -75,6 +85,7 @@ __all__ = [
     "parse_evidence",
     "recommend_replicas",
     "render_markdown",
+    "verify_sql_window",
     "write_evidence",
 ]
 
@@ -90,10 +101,12 @@ REQUIRED_METRICS: tuple[str, ...] = ("admission_ms",)
 SYSTEM_ERROR_KINDS: frozenset[str] = frozenset(
     {
         FailureKind.CONVERSATION_REJECTED.value,
+        FailureKind.ADMISSION_ERROR.value,
         FailureKind.TRANSPORT_ERROR.value,
         FailureKind.SSE_REJECTED.value,
         FailureKind.SSE_ERROR.value,
         FailureKind.TERMINAL_MISSING.value,
+        FailureKind.TERMINAL_MISMATCH.value,
         FailureKind.RUN_FAILED.value,
     }
 )
@@ -240,8 +253,12 @@ class PostgresEvidence:
     connections_peak: int
     connections_active_peak: int
     locks_waiting_peak: int
-    wal_growth_bytes: int
     database_bytes: int
+    window: PgWindow
+
+    @property
+    def wal_growth_bytes(self) -> int:
+        return self.window.delta().counters.wal_instance_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +267,8 @@ class ResourceEvidence:
 
     hardware: Mapping[str, HardwareSpec]
     process_counts: Mapping[str, int]
+    slots_per_process: Mapping[str, int]
+    nginx_replicas: int
     replica_counts: Mapping[str, int]
     max_replica_counts: Mapping[str, int]
     pg_connection_budget: int
@@ -521,7 +540,13 @@ def _execution_payload(execution: ExecutionEvidence) -> dict[str, object]:
 
 
 def _postgres_payload(postgres: PostgresEvidence) -> dict[str, object]:
+    delta = postgres.window.delta()
     return {
+        "window": asdict(postgres.window),
+        "delta": asdict(delta),
+        "logical_blocks": delta.counters.logical_blocks,
+        "statement_source": delta.statement_source,
+        "wal_scope": "instance",
         "connections_peak": postgres.connections_peak,
         "connections_active_peak": postgres.connections_active_peak,
         "locks_waiting_peak": postgres.locks_waiting_peak,
@@ -560,6 +585,8 @@ def _resources_payload(resources: ResourceEvidence) -> dict[str, object]:
             }
             for unit in UNITS
         },
+        "slots_per_process": dict(resources.slots_per_process),
+        "nginx_replicas": resources.nginx_replicas,
         "process_counts": {unit: resources.process_counts[unit] for unit in UNITS},
         "replica_counts": {unit: resources.replica_counts[unit] for unit in UNITS},
         "max_replica_counts": {unit: resources.max_replica_counts[unit] for unit in UNITS},
@@ -727,7 +754,7 @@ def _parse_execution(value: object) -> ExecutionEvidence:
             f"{path}.peak_active_streams", _require(mapping, "peak_active_streams", path)
         ),
         sample_count=_positive_int(f"{path}.sample_count", _require(mapping, "sample_count", path)),
-        wall_seconds=_finite_number(
+        wall_seconds=_positive_number(
             f"{path}.wall_seconds", _require(mapping, "wall_seconds", path)
         ),
     )
@@ -735,18 +762,15 @@ def _parse_execution(value: object) -> ExecutionEvidence:
 
 def _parse_postgres(value: object) -> PostgresEvidence:
     path = "evidence.postgres"
-    mapping = _strict_object(
-        path,
-        value,
-        (
-            "connections_peak",
-            "connections_active_peak",
-            "locks_waiting_peak",
-            "wal_growth_bytes",
-            "database_bytes",
-        ),
-    )
-    return PostgresEvidence(
+    mapping = _string_keyed_object(path, value)
+    try:
+        window = TypeAdapter(PgWindow).validate_json(
+            json.dumps(_require(mapping, "window", path), allow_nan=False), strict=True,
+        )
+        window.delta()
+    except (ValueError, TypeError) as exc:
+        raise EvidenceError("PG 统计边界或增量无效") from exc
+    evidence = PostgresEvidence(
         connections_peak=_non_negative_int(
             f"{path}.connections_peak", _require(mapping, "connections_peak", path)
         ),
@@ -756,13 +780,19 @@ def _parse_postgres(value: object) -> PostgresEvidence:
         locks_waiting_peak=_non_negative_int(
             f"{path}.locks_waiting_peak", _require(mapping, "locks_waiting_peak", path)
         ),
-        wal_growth_bytes=_non_negative_int(
-            f"{path}.wal_growth_bytes", _require(mapping, "wal_growth_bytes", path)
-        ),
         database_bytes=_non_negative_int(
             f"{path}.database_bytes", _require(mapping, "database_bytes", path)
         ),
+        window=window,
     )
+    # 导出值必须与两侧原始计数逐项一致，同时拒绝额外字段与 bool 冒充计数。
+    try:
+        actual = json.dumps(mapping, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise EvidenceError("PG 采样包含非法值") from exc
+    if actual != json.dumps(_postgres_payload(evidence), sort_keys=True):
+        raise EvidenceError("PG 原始采样与导出值不符")
+    return evidence
 
 
 def _parse_model(value: object) -> ModelBoundary:
@@ -865,24 +895,14 @@ def _parse_unit_deployment(path: str, value: object) -> UnitDeploymentFacts:
 
 def _parse_resources(value: object) -> ResourceEvidence:
     path = "evidence.resources"
-    mapping = _strict_object(
-        path,
-        value,
-        (
-            "hardware",
-            "process_counts",
-            "replica_counts",
-            "max_replica_counts",
-            "pg_connection_budget",
-            "fd_budget",
-            "pg_connections_per_process",
-            "storage_event_bytes_per_day",
-            "storage_retention_days",
-            "storage_artifact_bytes",
-        ),
-    )
+    mapping = _strict_object(path, value, tuple(field.name for field in fields(ResourceEvidence)))
     return ResourceEvidence(
         hardware=_parse_hardware_map(f"{path}.hardware", _require(mapping, "hardware", path)),
+        slots_per_process=_unit_counts(
+            f"{path}.slots_per_process", _require(mapping, "slots_per_process", path),
+            units=tuple(preflight.SLOT_KEYS),
+        ),
+        nginx_replicas=_non_negative_int(f"{path}.nginx_replicas", _require(mapping, "nginx_replicas", path)),
         process_counts=_unit_counts(
             f"{path}.process_counts", _require(mapping, "process_counts", path)
         ),
@@ -1094,12 +1114,28 @@ def capture_evidence(
 
 
 def _latency_evidence(load: LoadReport) -> tuple[LatencyEvidence, ...]:
+    if len(load.turns) != load.planned_attempts:
+        raise EvidenceError("实际记录与计划轮次不符")
+    if load.missing_notifications:
+        raise EvidenceError("成功 Run 缺少已核实的 SSE 通知")
+    seen: set[tuple[int, int]] = set()
     samples: dict[str, list[float]] = {}
     for turn in load.turns:
-        if turn.admission_ms is not None:
-            samples.setdefault("admission_ms", []).append(float(turn.admission_ms))
-        if turn.first_delta_ms is not None:
-            samples.setdefault("first_delta_ms", []).append(float(turn.first_delta_ms))
+        key = turn.user_index, turn.turn_index
+        if (key in seen or not 0 <= turn.user_index < load.effective_users
+                or not 0 <= turn.turn_index < load.effective_turns or turn.backpressure):
+            raise EvidenceError("计划轮次重复、越界或驱动背压")
+        seen.add(key)
+        if turn.failure is not None:
+            continue
+        start = _finite_number("started_at", turn.started_at)
+        duration = _finite_number("stream_ms", turn.stream_ms)
+        if start + duration / 1000 > load.wall_seconds():
+            raise EvidenceError("成功请求的终态超出业务墙钟")
+        for metric, value in (("admission_ms", turn.admission_ms), ("first_delta_ms", turn.first_delta_ms),
+                              ("stream_ms", turn.stream_ms)):
+            if value is not None:
+                samples.setdefault(metric, []).append(float(value))
     return tuple(
         LatencyEvidence(metric=metric, samples_ms=tuple(values))
         for metric, values in sorted(samples.items())
@@ -1130,12 +1166,16 @@ def _execution_evidence(
 
 def _postgres_evidence(load: LoadReport) -> PostgresEvidence:
     before, after = load.postgres_before, load.postgres_after
+    window = PgWindow(before.edge, load.started_at, load.finished_at, after.edge)
+    if window.delta().counters.wal_instance_bytes != load.wal_growth_bytes:
+        raise EvidenceError("WAL 增量与原始采样不一致")
+    points = (before, *load.samples, after)
     return PostgresEvidence(
-        connections_peak=max(before.connections_total, after.connections_total),
-        connections_active_peak=max(before.connections_active, after.connections_active),
-        locks_waiting_peak=max(before.locks_waiting, after.locks_waiting),
-        wal_growth_bytes=load.wal_growth_bytes,
+        connections_peak=load.max_connections_total,
+        connections_active_peak=max(point.connections_active for point in points),
+        locks_waiting_peak=max(point.locks_waiting for point in points),
         database_bytes=after.database_bytes,
+        window=window,
     )
 
 
@@ -1168,6 +1208,8 @@ def _resource_evidence(
         raise EvidenceError(f"缺每进程 PG 连接上限（{', '.join(missing)}）：无法核算总预算")
     return ResourceEvidence(
         hardware=dict(resources.hardware),
+        slots_per_process=dict(resources.slots_per_process),
+        nginx_replicas=resources.nginx_replicas,
         process_counts=dict(resources.process_counts),
         replica_counts=dict(resources.replica_counts),
         max_replica_counts=dict(resources.max_replica_counts),
@@ -1238,16 +1280,13 @@ def _unit_deployment_facts(view: preflight.DeploymentView) -> UnitDeploymentFact
 
 
 def _execution_concurrency(view: preflight.DeploymentView) -> int | None:
-    key = {
-        "agent-runtime": "RUNTIME_EXECUTION_CONCURRENCY",
-        "agent-worker": "WORKER_EXECUTION_CONCURRENCY",
-    }.get(view.name)
+    key = preflight.SLOT_KEYS.get(view.name)
     if key is None:
         return None
-    item = view.env().get(key)
-    if item is None or "value" not in item:
+    value = view.effective().get(key)
+    if value is None:
         raise ReportError(f"{view.name}: 清单缺执行槽字面量 {key}（启动固定值必须显式）")
-    return _literal_int(f"{view.name}.{key}", item["value"])
+    return _literal_int(f"{view.name}.{key}", value)
 
 
 def _outbound_connections(view: preflight.DeploymentView) -> int:
@@ -1300,6 +1339,13 @@ def build_report(
     """从证据包生成报告；所有数字来自证据，缺证据显式失败或只给诊断结论。"""
     if pg_maintenance_reserve < 0:
         raise ReportError(f"PG 维护保留量必须 ≥ 0，收到 {pg_maintenance_reserve}")
+    window = evidence.postgres.window
+    try:
+        window.delta()
+    except PgSampleError as exc:
+        raise EvidenceError(str(exc)) from exc
+    if window.finished_at - window.started_at != evidence.execution.wall_seconds:
+        raise EvidenceError("执行墙钟与 PG 对照的业务窗不一致")
     _verify_config_hash(evidence)
     latencies = _latency_facts(evidence)
     error_counts, error_ratio = _error_accounting(evidence)
@@ -1339,6 +1385,8 @@ def _verify_config_hash(evidence: CapacityEvidence) -> None:
 def _latency_facts(evidence: CapacityEvidence) -> tuple[PercentileFact, ...]:
     facts: list[PercentileFact] = []
     for item in evidence.latencies:
+        for value in item.samples_ms:
+            _finite_number(item.metric, value)
         try:
             summary = summarize_latencies(item.samples_ms)
         except MetricsError as exc:
@@ -1716,9 +1764,16 @@ def _notes(
             f"{evidence.resources.storage_retention_days} 天 + 制品 "
             f"{evidence.resources.storage_artifact_bytes} 字节（磁盘另计索引/WAL/备份）"
         )
+    window = evidence.postgres.window
+    delta = window.delta()
     notes.append(
-        f"真实观测：WAL 增长 {evidence.postgres.wal_growth_bytes} 字节、库大小 "
-        f"{evidence.postgres.database_bytes} 字节、并发采样 {evidence.execution.sample_count} 次"
+        f"目标库 OID {window.before.target_oid}，PG 统计窗 {window.before.observed_at} 至 "
+        f"{window.after.observed_at}，业务窗 {window.started_at} 至 {window.finished_at}。"
+        f"命中 {delta.counters.blks_hit} 块，读取 {delta.counters.blks_read} 块，"
+        f"逻辑访问 {delta.counters.logical_blocks} 块，锁等待峰值 {evidence.postgres.locks_waiting_peak}，"
+        f"实例级 WAL 增长 {evidence.postgres.wal_growth_bytes} 字节，库大小 "
+        f"{evidence.postgres.database_bytes} 字节，并发采样 {evidence.execution.sample_count} 次。"
+        f"{delta.statement_source}"
     )
     return tuple(notes)
 
@@ -2016,6 +2071,195 @@ def _unit_counts(
 ) -> dict[str, int]:
     mapping = _strict_object(path, value, units)
     return {unit: _positive_int(f"{path}.{unit}", mapping[unit]) for unit in units}
+
+
+@dataclass(frozen=True, slots=True)
+class SqlInput:
+    """采集前冻结脱敏操作身份和预期。摘要须包括权限、顺序、总数或原始回执全文。"""
+
+    token: str
+    kind: Literal["create", "run", "task", "task_existing", "task_complete", "replay",
+                  "reject", "page", "cycle"]
+    http: int | None
+    digest: str
+    effects: tuple[str, ...] = ()
+    code: str | None = None
+    first: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SqlResult:
+    """一个逻辑输入对应一行，effects 按新增次数逐一列出。未核实用 None。"""
+
+    token: str
+    started_at: float
+    finished_at: float
+    http: int | None
+    digest: str | None
+    effects: tuple[str, ...] | None
+    code: str | None = None
+    tenant: str | None = None
+    ref: str | None = None
+    visible: str | None = None
+    persisted: str | None = None
+    terminals: int | None = None
+    live_leases: int | None = None
+    first_ms: float | None = None
+    retries: int = 0
+    failure: Literal["failed", "timeout"] | None = None
+    published: bool = False
+
+    @property
+    def elapsed_ms(self) -> float:
+        return (self.finished_at - self.started_at) * 1000
+
+
+@dataclass(frozen=True, slots=True)
+class SqlResources:
+    app_cpu_ms: float | None
+    pg_cpu_ms: float | None
+    peak_bytes: int | None
+    connection_ms: float | None
+    lock_wait_ms: float | None
+    redis_cpu_ms: float | None
+    read_bytes: int | None
+    written_bytes: int | None
+    memory_disk: bool
+
+    def blockers(self) -> tuple[str, ...]:
+        missing = []
+        for name, value in asdict(self).items():
+            if name == "memory_disk":
+                continue
+            if value is None:
+                missing.append(name)
+            else:
+                _finite_number(name, value)
+        if self.memory_disk:
+            missing.append("physical_io")
+        return tuple(missing)
+
+
+@dataclass(frozen=True, slots=True)
+class SqlWindow:
+    pg: PgDelta
+    resources: SqlResources
+    inputs: tuple[SqlInput, ...]
+    issued: tuple[SqlResult, ...]
+    incorrect: tuple[str, ...]
+    blockers: tuple[str, ...]
+    seconds: float
+
+    @property
+    def correct(self) -> int:
+        return len(self.inputs) - len(self.incorrect)
+
+    @property
+    def accounting(self) -> dict[str, int]:
+        expected = {row.token: Counter(row.effects) for row in self.inputs}
+        timeouts = sum(r.failure == "timeout" for r in self.issued)
+        return {
+            "planned": len(self.inputs), "issued": len(self.issued), "correct": self.correct,
+            "failed": len(self.incorrect) - timeouts, "timeout": timeouts,
+            "retries": sum(r.retries for r in self.issued),
+            "excess_effects": sum((Counter(r.effects) - expected[r.token]).total()
+                                  for r in self.issued if r.effects is not None),
+            "unknown_effects": sum(r.effects is None for r in self.issued),
+        }
+
+    @property
+    def blocks_per_correct(self) -> float | None:
+        return self.pg.counters.logical_blocks / self.correct if self.correct else None
+
+    @property
+    def blocks_per_second(self) -> float:
+        return self.pg.counters.logical_blocks / self.seconds
+
+    def checked_round(self) -> Round:
+        if self.blockers:
+            raise EvidenceError(f"SQL 计量窗无法参与对照 {self.blockers}")
+        return Round(len(self.inputs), self.seconds, self.pg.counters.logical_blocks,
+                     tuple(r.elapsed_ms for r in self.issued),
+                     tuple(r.first_ms for r in self.issued if r.first_ms is not None))
+
+
+def _sql_expected(item: SqlInput) -> None:
+    _text("预期摘要", item.digest)
+    effects = Counter(item.effects)
+    if item.kind == "reject":
+        if not item.code or item.http is None or not 400 <= item.http < 600:
+            raise EvidenceError("预期拒绝缺少 HTTP 状态或业务码")
+    elif item.kind == "cycle":
+        if item.http is not None:
+            raise EvidenceError("后台周期没有 HTTP 状态")
+    elif item.http is None or not 200 <= item.http < 300:
+        raise EvidenceError("预期成功的 HTTP 状态无效")
+    if item.kind in ("page", "cycle", "reject", "replay"):
+        if effects:
+            raise EvidenceError("重放、拒绝或读取不能产生新增副作用")
+        return
+    required = {
+        "create": ("receipt",),
+        "run": ("execution",),
+        "task": ("receipt", "execution", "queued"),
+        "task_existing": ("receipt",),
+        "task_complete": ("receipt", "execution", "queued", "claim", "complete"),
+    }
+    if item.kind not in required or any(effects[k] != 1 for k in required[item.kind]):
+        raise EvidenceError("计划缺少唯一的受理或执行事实")
+    if item.kind == "task_existing" and (effects["execution"] or effects["queued"]):
+        raise EvidenceError("复用已有执行不能重复创建或排队")
+
+
+def _sql_matches(item: SqlInput, result: SqlResult, occurrences: int) -> bool:
+    if result.failure or (result.http, result.code, result.digest) != (item.http, item.code, item.digest):
+        return False
+    if result.effects is None or Counter(result.effects) != Counter(item.effects):
+        return False
+    if item.first != (result.first_ms is not None):
+        return False
+    if item.kind == "cycle":
+        return result.published
+    if item.kind in ("run", "task", "task_existing", "task_complete"):
+        if not result.tenant or not result.ref or occurrences != 1:
+            return False
+        if item.kind in ("task", "task_existing"):
+            return result.visible == "QUEUED"
+        if item.kind == "task_complete" and result.live_leases != 0:
+            return False
+        return result.terminals is not None and completed_once(
+            result.ref, occurrences, result.visible, result.persisted, result.terminals,
+        )
+    return True
+
+
+def verify_sql_window(
+    pg: PgWindow, plan: Sequence[SqlInput], issued: Sequence[SqlResult], resources: SqlResources,
+    *, expected_calls: int, explained_block_gap: int,
+) -> SqlWindow:
+    """核实整窗。保留失败输入的时延和成本，混合负载只计算一份组合成本。"""
+    delta = pg.calibrated_delta(expected_calls=expected_calls, explained_block_gap=explained_block_gap)
+    verify_operations([p.token for p in plan], [r.token for r in issued])
+    expected = {p.token: p for p in plan}
+    counts = Counter((r.tenant, r.ref) for r in issued if expected[r.token].kind != "replay")
+    incorrect = []
+    for row in issued:
+        item = expected[row.token]
+        _sql_expected(item)
+        _non_negative_int("重试次数", row.retries)
+        if not pg.started_at <= row.started_at <= row.finished_at <= pg.finished_at:
+            raise EvidenceError("发起时间或最后完成时间超出业务窗")
+        if row.first_ms is not None and not 0 <= row.first_ms <= row.elapsed_ms:
+            raise EvidenceError("首段时间越过完成边界")
+        if not _sql_matches(item, row, counts[row.tenant, row.ref]):
+            incorrect.append(row.token)
+    blockers = list(resources.blockers())
+    if incorrect:
+        blockers.append("incorrect")
+    if len({(p.kind, p.first) for p in plan}) != 1:
+        blockers.append("mixed")
+    return SqlWindow(delta, resources, tuple(plan), tuple(issued), tuple(incorrect),
+                     tuple(blockers), pg.finished_at - pg.started_at)
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI 入口

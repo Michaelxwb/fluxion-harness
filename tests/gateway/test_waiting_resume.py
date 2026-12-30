@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
 import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
 from muad_api.catalog import MessageCatalog
-from muad_contracts import DeliveryRouteInput
+from muad_contracts import DeliveryRouteInput, RunRequest
 from muad_im_gateway.application.inbound import InboundPipeline
 from muad_im_gateway.application.progress import ExecutionProgress, ProgressPhase
 from muad_im_gateway.application.sse import SseEvent, iter_sse_events
@@ -191,13 +192,16 @@ async def test_waiting_keeps_reply_open_and_resume_streams_final_answer_once(
     class WaitingRuntime(FakeRuntimeClient):
         async def create_run(
             self,
-            request,  # type: ignore[no-untyped-def]
-            *,
-            tenant_id: str,
+            request: RunRequest, *, tenant_id: str,
             trace_id: str = "",
             idempotency_key: str | None = None,
+            on_admitted: Callable[[str], Awaitable[None]] | None = None,
+            replay_only: bool = False,
+            on_sending: Callable[[], None] | None = None,
         ):
             self.run_requests.append(request)
+            if on_admitted is not None:
+                await on_admitted("run-wait")
             yield SseEvent("run.created", {"run_id": "run-wait"}, seq=1)
             yield SseEvent("model.started", {}, seq=2)
             yield SseEvent("tool.started", {"tool_call_id": "c1"}, seq=3)
@@ -238,13 +242,16 @@ async def test_broken_stream_reconnects_from_confirmed_seq_without_creating_run(
     class DroppingRuntime(FakeRuntimeClient):
         async def create_run(
             self,
-            request,  # type: ignore[no-untyped-def]
-            *,
-            tenant_id: str,
+            request: RunRequest, *, tenant_id: str,
             trace_id: str = "",
             idempotency_key: str | None = None,
+            on_admitted: Callable[[str], Awaitable[None]] | None = None,
+            replay_only: bool = False,
+            on_sending: Callable[[], None] | None = None,
         ):
             self.run_requests.append(request)
+            if on_admitted is not None:
+                await on_admitted("run-drop")
             yield SseEvent("run.created", {"run_id": "run-drop"}, seq=1)
             yield SseEvent("model.started", {}, seq=2)
             yield SseEvent("run.waiting_tool", {"status": "WAITING_TOOL"}, seq=3)

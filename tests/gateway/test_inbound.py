@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,16 +22,14 @@ from muad_contracts import (
     delivery_target_key,
 )
 from muad_contracts.im import DeliveryKind, InboundEvent, message_stream_id
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_im_gateway.application.inbound import (
     DEDUPE_TTL_SEC,
     DELTA_FLUSH_INTERVAL_SEC,
     InboundPipeline,
 )
-from muad_im_gateway.application.inbound_streams import MAX_ATTEMPTS, InboundStreamConsumer
-from muad_im_gateway.application.ports import (
-    NullPlatformSettingsClient,
-    PlatformSettingsSnapshot,
-)
+from muad_im_gateway.application.inbound_ownership import Entry, Shard
+from muad_im_gateway.application.inbound_streams import MAX_ATTEMPTS, InboundStreamConsumer, _Delivery
 from muad_im_gateway.application.runtime_client import SseEvent
 from muad_im_gateway.channels.base import ChannelAdapterUnavailable, ChannelRegistry
 from muad_im_gateway.channels.fake import FakeChannelAdapter
@@ -151,33 +149,39 @@ def _streamed_chunks(adapter: FakeChannelAdapter) -> list[tuple[str, ...]]:
     return [chunks for _route, chunks in adapter.streamed]
 
 
-async def test_unbound_message_prompts_bind(catalog: MessageCatalog) -> None:
+@pytest.mark.parametrize("text", ["消息", "/new", "/skills", "/stop"])
+@pytest.mark.parametrize("missing", ["platform_user_id", "agent_id"])
+async def test_unbound_message_prompts_bind(catalog: MessageCatalog, text: str, missing: str) -> None:
     console = FakeConsoleClient()
-    console.resolve_response = resolved_response(bound=False)
+    console.resolve_response = resolved_response().model_copy(update={missing: None, "bound": False})
     runtime = FakeRuntimeClient()
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope())
+    assert await pipeline.handle(adapter, make_envelope(text)) is True
+    assert len(console.resolve_calls) == 1
 
     assert _sent_texts(adapter) == ["请先使用 /bind <绑定码> 完成身份绑定"]
-    assert runtime.run_requests == []
+    assert not runtime.run_requests and not runtime.cancel_calls and not runtime.conversations
 
 
-async def test_unauthorized_message_replies_denied(catalog: MessageCatalog) -> None:
+@pytest.mark.parametrize("text", ["消息", "/new", "/skills", "/stop"])
+async def test_unauthorized_message_replies_denied(catalog: MessageCatalog, text: str) -> None:
     console = FakeConsoleClient()
     console.resolve_response = resolved_response(bound=True, authorized=False)
     runtime = FakeRuntimeClient()
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope())
+    assert await pipeline.handle(adapter, make_envelope(text)) is True
+    assert len(console.resolve_calls) == 1
 
     assert _sent_texts(adapter) == ["当前账号未获得该智能体使用权限"]
-    assert runtime.run_requests == []
+    assert not runtime.run_requests and not runtime.cancel_calls and not runtime.conversations
 
 
-async def test_authorized_message_dispatches_run(catalog: MessageCatalog) -> None:
+@pytest.mark.parametrize("text", ["你好", "/new arg", "/confirm"])
+async def test_authorized_message_dispatches_run(catalog: MessageCatalog, text: str) -> None:
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()
     runtime = FakeRuntimeClient(
@@ -191,7 +195,7 @@ async def test_authorized_message_dispatches_run(catalog: MessageCatalog) -> Non
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope(text="你好"))
+    await pipeline.handle(adapter, make_envelope(text=text))
 
     assert len(runtime.run_requests) == 1
     request = runtime.run_requests[0]
@@ -200,7 +204,7 @@ async def test_authorized_message_dispatches_run(catalog: MessageCatalog) -> Non
     assert request.channel.bot_id == "bot-1"
     assert request.channel.external_conversation_id == "conv-1"
     assert request.message.id == "msg-1"
-    assert request.message.text == "你好"
+    assert request.message.text == text
     assert _streamed_chunks(adapter) == [("你好",)]
     assert _sent_texts(adapter) == []
 
@@ -325,6 +329,7 @@ class _HangingWaitingRuntime(FakeRuntimeClient):
     """等待输入后流保持打开：旧实现会在 stage 后继续等“下一条非 stage 事件”。"""
 
     async def create_run(self, request, **kwargs):  # type: ignore[no-untyped-def]
+        await kwargs["on_admitted"](self._run_id())
         for event in self.events:
             yield event
         await asyncio.Event().wait()
@@ -946,8 +951,13 @@ class _MidStreamFailingRuntime(FakeRuntimeClient):
         tenant_id: str,
         trace_id: str = "",
         idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ):
         self.run_requests.append(request)
+        if on_admitted is not None:
+            await on_admitted(self._run_id())
         for event in self.events:
             yield event
         raise self._failure
@@ -1038,8 +1048,15 @@ async def test_idle_tick_flushes_the_buffered_delta(catalog: MessageCatalog) -> 
             tenant_id: str,
             trace_id: str = "",
             idempotency_key: str | None = None,
+            on_admitted: Callable[[str], Awaitable[None]] | None = None,
+            replay_only: bool = False,
+            on_sending: Callable[[], None] | None = None,
         ) -> AsyncIterator[SseEvent]:
+            if on_sending is not None:
+                on_sending()
             self.run_requests.append(request)
+            if on_admitted is not None:
+                await on_admitted("run-idle")
             yield SseEvent("run.created", {"run_id": "run-idle"})
             yield SseEvent("message.delta", {"delta": "缓冲的正文"})
             buffered.set()
@@ -1065,34 +1082,31 @@ async def test_idle_tick_flushes_the_buffered_delta(catalog: MessageCatalog) -> 
             await asyncio.wait_for(task, timeout=5.0)
 
 
-@pytest.mark.parametrize("release_unavailable", [False, True])
+class _ReceiptStore(InMemoryDedupeStore):
+    unavailable = False
+
+    async def get_value(self, key: str) -> str | None:
+        if self.unavailable:
+            raise DedupeStoreError("read unavailable")
+        return await super().get_value(key)
+
+
+@pytest.mark.parametrize("read_unavailable", [False, True])
 async def test_reclaimed_receipt_replays_original_admission_key(
-    catalog: MessageCatalog, monkeypatch: pytest.MonkeyPatch, release_unavailable: bool,
+    catalog: MessageCatalog, monkeypatch: pytest.MonkeyPatch, read_unavailable: bool,
 ) -> None:
     from muad_im_gateway.channels import routed
 
     monkeypatch.setattr(routed, "FINISH_ATTEMPTS", 1)
     now = 0.0
 
-    class UnavailableDedupe(InMemoryDedupeStore):
-        async def release(self, key: str, owner: str) -> bool:
-            if release_unavailable and now == 0:
-                raise DedupeStoreError("release unavailable")
-            return await super().release(key, owner)
-
-        async def get_value(self, key: str) -> str | None:
-            if now == 1:
-                raise DedupeStoreError("read unavailable")
-            return await super().get_value(key)
-
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()
     runtime = FakeRuntimeClient()
     runtime.run_error = AppError(ErrorCode.RUN_BUSY)
     adapter = _RoutedAdapter(sink=_BrokenReceiptSink())
-    pipeline = _pipeline(
-        console, runtime, catalog=catalog, dedupe=UnavailableDedupe(clock=lambda: now),
-    )
+    store = _ReceiptStore(clock=lambda: now)
+    pipeline = _pipeline(console, runtime, catalog=catalog, dedupe=store)
     redis = AsyncMock()
     registry = ChannelRegistry()
     registry.register(adapter)
@@ -1104,22 +1118,26 @@ async def test_reclaimed_receipt_replays_original_admission_key(
         external_message_id="receipt-reclaim", external_user_id="user-1",
         text="请处理", received_at=datetime.now(UTC),
     )
-    entry = {"event": event.model_dump_json()}
-    await consumer._process("inbound", "1-0", entry)
-    redis.xack.assert_not_awaited()
+    redis.mget.return_value = ["owner", "1"]
+    shard = Shard("inbound", "owner", "1-0", "", False)
+    entry = _Delivery(Entry(shard, "1-0", {"event": event.model_dump_json()}, True))
+    await consumer._process(entry)
+    redis.eval.assert_not_awaited()
     adapter.sink.broken = False
-    if release_unavailable:
+    if read_unavailable:
+        store.unavailable = True
         for attempt in range(MAX_ATTEMPTS + 1):
             now = float(attempt + 1)
-            await consumer._process("inbound", "1-0", entry)
+            await consumer._process(entry)
         assert runtime.run_keys == [event.external_message_id]
-        redis.xack.assert_not_awaited()
+        redis.eval.assert_not_awaited()
         redis.xadd.assert_not_awaited()
 
+    store.unavailable = False
     now = DEDUPE_TTL_SEC + 1
-    await consumer._process("inbound", "1-0", entry)
-    redis.xack.assert_awaited_once()
-    redis.incr.assert_not_awaited()
+    await consumer._process(entry)
+    redis.eval.assert_awaited_once()
+    assert redis.eval.await_args.args[-2:] == ("im-ingress", "1-0")
     assert runtime.run_keys == [event.external_message_id] * 2
     receipts = [command for command in adapter.sink.commands if command.get("receipt")]
     assert len(receipts) == 1
@@ -1268,3 +1286,77 @@ async def test_reply_once_cancelled_wait_reuses_delivery_key() -> None:
     await session.reply_once("test")
     assert len(sink.commands) == 2
     assert sink.commands[0]["delivery_key"] == sink.commands[1]["delivery_key"]
+
+
+@pytest.mark.parametrize("text", ["消息", "/stop"])
+async def test_unknown_admission_rechecks_owner_before_reply(catalog: MessageCatalog, text: str) -> None:
+    console, runtime = FakeConsoleClient(), FakeRuntimeClient()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+    adapter, envelope = FakeChannelAdapter(), make_envelope(text)
+    seen = await pipeline._reserve_seen(envelope, False)
+    assert seen is not None
+    await pipeline._defer_admission(seen)
+    console.resolve_error = AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    assert await pipeline.handle(adapter, envelope) is None
+    assert not _sent_texts(adapter)
+    console.resolve_error = None
+    console.resolve_response = resolved_response(authorized=False)
+    result = await pipeline.handle(adapter, envelope)
+    if text == "/stop":
+        assert result is True
+        assert _sent_texts(adapter) == ["当前账号未获得该智能体使用权限"]
+    else:
+        assert result is None and not _sent_texts(adapter)
+    assert len(console.resolve_calls) == 2
+    assert not runtime.run_requests and not runtime.cancel_calls
+
+
+async def test_stop_reclaim_unknown_and_reply_failure_preserve_original_command(
+    catalog: MessageCatalog, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    console, runtime = FakeConsoleClient(), FakeRuntimeClient()
+    console.resolve_response = resolved_response()
+    adapter = FakeChannelAdapter()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+    envelope = make_envelope(" /stop ")
+    runtime.cancel_error = AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    assert await pipeline.handle_stream_event(adapter, envelope) is None
+    assert not runtime.stop_commands[0].verify_only and not _sent_texts(adapter)
+    runtime.cancel_error = None
+    monkeypatch.setattr(adapter, "send", AsyncMock(side_effect=ChannelAdapterUnavailable("down")))
+    assert await pipeline.handle_stream_event(adapter, envelope) is True
+    assert runtime.stop_commands[1].verify_only
+    assert runtime.stop_commands[0].key("tenant-1") == runtime.stop_commands[1].key("tenant-1")
+    assert await pipeline.handle_stream_event(adapter, envelope, reclaimed=True) is True
+    assert len(runtime.cancel_calls) == 2
+    other = envelope.model_copy(update={"bot_id": "bot-2"})
+    assert await pipeline.handle_stream_event(adapter, other, reclaimed=True) is True
+    assert runtime.stop_commands[-1].verify_only and len(runtime.cancel_calls) == 3
+    console.resolve_response = console.resolve_response.model_copy(update={"authorized": False})
+    denied = make_envelope("/stop", message_id="denied")
+    await pipeline.handle_stream_event(adapter, denied, reclaimed=True)
+    assert len(runtime.cancel_calls) == 3
+
+
+async def test_route_lock_keeps_waiters_and_reclaims_idle_sources(catalog: MessageCatalog) -> None:
+    import gc
+
+    pipeline = _pipeline(FakeConsoleClient(), FakeRuntimeClient(), catalog=catalog)
+    envelope = make_envelope()
+    lock = pipeline._route_lock(envelope)
+    await lock.acquire()
+    waiter = asyncio.create_task(pipeline._route_lock(envelope).acquire())
+    await asyncio.sleep(0)
+    assert pipeline._route_lock(envelope) is lock
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert pipeline._route_lock(envelope) is lock
+    lock.release()
+    del lock, waiter
+    for i in range(10_000):
+        async with pipeline._route_lock(make_envelope(external_user_id=str(i))):
+            assert len(pipeline._route_locks) <= 2
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not pipeline._route_locks

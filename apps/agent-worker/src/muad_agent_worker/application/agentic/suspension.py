@@ -132,11 +132,11 @@ def pending_payload(watermarks: Sequence[OperationWatermark]) -> dict[str, objec
     }
 
 
-TERMINAL_OPERATION_VALUES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "LATE"})
+TERMINAL_OPERATION_VALUES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
 
 def settled_status(status: OperationStatus | TerminalStatus) -> bool:
-    """终态判定与 Kernel 的 checkpoint 口径一致（`LATE` 也算终态）。"""
+    """单独的迟到记录不证明未确认的写入已经结束。"""
     return status.value in TERMINAL_OPERATION_VALUES
 
 

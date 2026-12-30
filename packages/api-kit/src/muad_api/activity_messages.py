@@ -18,10 +18,12 @@ def _fixed_templates(path: str) -> Mapping[str, Mapping[str, str]]:
     return fixed if isinstance(fixed, Mapping) else {}
 
 
-class ActivityMessages:
-    def __init__(self, path: str, locale: str) -> None:
+class FixedActivityMessages:
+    """按当前语言、英文、原键的顺序查找已加载的固定文案。"""
+
+    def __init__(self, fixed: Mapping[str, Mapping[str, str]], locale: str) -> None:
         self._locale = locale
-        self._fixed = _fixed_templates(path)
+        self._fixed = fixed
 
     def fixed(self, key: str, **values: object) -> str:
         templates = self._fixed.get(key)
@@ -29,6 +31,11 @@ class ActivityMessages:
             return key
         text = str(templates.get(self._locale) or templates.get("en-US") or key)
         return text.format(**values) if values else text
+
+
+class ActivityMessages(FixedActivityMessages):
+    def __init__(self, path: str, locale: str) -> None:
+        super().__init__(_fixed_templates(path), locale)
 
 
 def activity_messages(locale: str | None = None) -> ActivityMessages:
@@ -39,4 +46,4 @@ def activity_messages(locale: str | None = None) -> ActivityMessages:
     )
 
 
-__all__ = ["ActivityMessages", "activity_messages"]
+__all__ = ["ActivityMessages", "FixedActivityMessages", "activity_messages"]

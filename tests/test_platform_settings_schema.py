@@ -102,8 +102,10 @@ def test_other_groups_keep_designed_defaults() -> None:
     assert (
         settings.im.inbound_batch_quiet_ms,
         settings.im.inbound_batch_max_wait_ms,
+        settings.im.inbound_batch_media_wait_ms,
+        settings.im.inbound_batch_multi_quiet_ms,
         settings.im.inbound_batch_max_attachments,
-    ) == (300, 5000, 5)
+    ) == (300, 5000, 30000, 1500, 5)
     assert settings.mcp.max_tools_per_server == 200
 
 
@@ -154,6 +156,9 @@ _ACCEPT: list[tuple[str, Any]] = [
     ("im.inbound_batch_quiet_ms", 2000),
     ("im.inbound_batch_max_wait_ms", 500),
     ("im.inbound_batch_max_wait_ms", 30000),
+    ("im.inbound_batch_media_wait_ms", 60000),
+    ("im.inbound_batch_multi_quiet_ms", 100),
+    ("im.inbound_batch_multi_quiet_ms", 5000),
     ("im.inbound_batch_max_attachments", 1),
     ("im.inbound_batch_max_attachments", 20),
     ("mcp.max_tools_per_server", 1),
@@ -202,6 +207,12 @@ _REJECT: list[tuple[str, Any]] = [
     ("im.inbound_batch_quiet_ms", True),
     ("im.inbound_batch_max_wait_ms", 499),
     ("im.inbound_batch_max_wait_ms", 30001),
+    ("im.inbound_batch_media_wait_ms", 499),
+    ("im.inbound_batch_media_wait_ms", 1500),
+    ("im.inbound_batch_media_wait_ms", 60001),
+    ("im.inbound_batch_media_wait_ms", True),
+    ("im.inbound_batch_multi_quiet_ms", 99),
+    ("im.inbound_batch_multi_quiet_ms", 5001),
     ("im.inbound_batch_max_attachments", 0),
     ("im.inbound_batch_max_attachments", 21),
     ("mcp.max_tools_per_server", 0),

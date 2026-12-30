@@ -13,11 +13,12 @@ import threading
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import redis.asyncio
 import uvicorn
-from fakes import FakeConsoleClient, make_envelope, resolved_response
+from fakes import FakeConsoleClient, admission_headers, make_envelope, resolved_response
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from muad_api.catalog import MessageCatalog
@@ -48,15 +49,19 @@ class RuntimeReceiver:
         async def _runs(request: Request) -> StreamingResponse:
             self.requests.append(json.loads((await request.body()).decode("utf-8")))
 
+            run_id = str(uuid4())
+
             async def _stream() -> AsyncIterator[str]:
                 for event_type, data in (
-                    ("run.created", {"run_id": "run-1", "resumed": False}),
+                    ("run.created", {"run_id": run_id, "resumed": False}),
                     ("message.delta", {"delta": "已收到"}),
                     ("run.completed", {"status": "COMPLETED", "final_text": "已收到"}),
                 ):
                     yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
-            return StreamingResponse(_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                _stream(), media_type="text/event-stream", headers=admission_headers(run_id)
+            )
 
         self._app = app
         self._server: uvicorn.Server | None = None

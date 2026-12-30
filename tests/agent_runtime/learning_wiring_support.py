@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import sqlalchemy as sa
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import build_snapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -25,6 +24,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     UserMemoryHistory,
 )
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel, RunStatus
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 BASE_URL = "http://replay.test"
 REFERENCE = '{"name":"A","amount":10}'

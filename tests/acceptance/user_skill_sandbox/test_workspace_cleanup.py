@@ -137,7 +137,7 @@ async def test_last_access_time_is_touched_by_workspace_acquire(
         )
         old = datetime.now(UTC) - timedelta(days=15)
         await session.execute(
-            update(Workspace).where(Workspace.id == lease.workspace_id).values(last_access_time=old)
+            update(Workspace).where(Workspace.id == lease.record.workspace_id).values(last_access_time=old)
         )
         await session.commit()
         await store.release(lease)
@@ -150,7 +150,7 @@ async def test_last_access_time_is_touched_by_workspace_acquire(
         )
         await store.release(second)
         await session.commit()
-        row = await fetch_workspace(session, lease.workspace_id)
+        row = await fetch_workspace(session, lease.record.workspace_id)
         assert row.last_access_time > old
     finally:
         await cleanup_tenant(session, tenant)
@@ -171,7 +171,6 @@ async def test_workspace_quota_rejects_usage_above_limits(
             layout=layout,
             metadata=SqlWorkspaceMetadataStore(lambda: session_factory),
             quota=WorkspaceQuotaPolicy.from_layout(layout),
-            usage=SqlWorkspaceMetadataStore(lambda: session_factory),
         )
         lease = await store.acquire(
             tenant_id=tenant,
@@ -183,8 +182,7 @@ async def test_workspace_quota_rejects_usage_above_limits(
         (lease.data_dir / "b").write_text("b", encoding="utf-8")
         (lease.data_dir / "c").write_text("c", encoding="utf-8")
         (lease.data_dir / "d").write_text("d", encoding="utf-8")
-        await store.refresh_usage(lease)
-        await store.release(lease)
+        await store.finish(lease)
 
         with pytest.raises(WorkspaceQuotaExceeded) as raised:
             await store.acquire(

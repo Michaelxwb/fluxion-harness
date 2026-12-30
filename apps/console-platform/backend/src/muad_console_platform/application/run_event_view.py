@@ -4,7 +4,7 @@ import json
 import re
 from typing import Literal, cast
 
-from muad_logging.redaction import redact_text, redact_value
+from muad_logging.redaction import is_sensitive_key, redact_text, redact_value
 from pydantic import BaseModel, Field, JsonValue
 
 EventFieldKey = Literal[
@@ -54,7 +54,7 @@ EventFieldKey = Literal[
 ]
 TEXT_LIMIT = 12000
 ITEM_LIMIT = 20
-_QUOTED_PAIR = re.compile(r'"(?P<key>[^"\\\r\n]{1,128})"\s*:\s*"(?P<value>(?:\\.|[^"\\])*)"')
+_QUOTED_PAIR = re.compile(r'(?P<prefix>"(?P<key>[^"\\\r\n]{1,128})"\s*:\s*)"(?:\\.|[^"\\])*"')
 
 
 class EventField(BaseModel):
@@ -124,9 +124,8 @@ class RunEventDetail(BaseModel):
 
 
 def _redact_quoted_pair(match: re.Match[str]) -> str:
-    key, value = match.group("key", "value")
-    cleaned = redact_value({key: value})[key]
-    return match.group(0) if cleaned == value else json.dumps(key) + ": " + json.dumps(cleaned)
+    # Only mask sensitive keys in prose. The shared redactor handles nested escapes.
+    return match["prefix"] + '"***"' if is_sensitive_key(match["key"]) else match[0]
 
 
 def safe_text(value: JsonValue, limit: int = 512) -> str | None:

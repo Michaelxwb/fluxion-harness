@@ -60,6 +60,8 @@ spec:
             {{- . | nindent 12 }}
             {{- end }}
           env:
+            - name: PROMETHEUS_MULTIPROC_DIR
+              value: /var/run/muad-metrics
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -123,11 +125,16 @@ spec:
               path: /healthz
               port: {{ .Values.service.port }}
           volumeMounts:
+            - name: console-metrics
+              mountPath: /var/run/muad-metrics
             - name: artifacts
               mountPath: {{ .Values.global.artifacts.mountPath }}
             - name: workspaces
               mountPath: {{ .Values.global.workspaces.mountPath }}
       volumes:
+        - name: console-metrics
+          emptyDir:
+            medium: Memory
         - name: artifacts
           persistentVolumeClaim:
             claimName: {{ .Values.global.artifacts.existingClaim }}

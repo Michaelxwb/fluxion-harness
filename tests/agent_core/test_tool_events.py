@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -20,6 +21,7 @@ from muad_agent_core.tools import (
     PreparedCall,
     ToolCall,
     ToolCompleted,
+    ToolConcurrency,
     ToolDefinition,
     ToolEffect,
     ToolError,
@@ -183,16 +185,15 @@ async def test_prepared_event_write_failure_aborts_handler_io() -> None:
     provider = _Provider(
         [_tool_call("c1", "mcp__server__lookup"), _text("recovered")]
     )
-    result = await AgentRunner(provider=provider, registry=_registry(handler)).run(
-        _request(),
-        on_tool_prepared=fail_prepared,
-        on_tool_completed=on_completed,
-    )
+    from muad_agent_core.agent import RunnerPersistenceError
 
-    assert calls == [], "no prepared fact means no external execution"
-    assert result.final_text == "recovered"
-    assert completed[0].content.startswith("tool failed:")
-    assert "event store unavailable" in completed[0].content
+    with pytest.raises(RunnerPersistenceError) as stopped:
+        await AgentRunner(provider=provider, registry=_registry(handler)).run(
+            _request(), on_tool_prepared=fail_prepared, on_tool_completed=on_completed,
+        )
+    assert isinstance(stopped.value.__cause__, RuntimeError)
+    assert calls == [] and completed == []
+    assert len(provider.requests) == 1
 
 
 async def test_deterministic_read_failure_allows_an_independent_serial_call() -> None:
@@ -368,3 +369,88 @@ async def test_nul_tool_body_matches_model_and_event_after_round(fallback: bool)
     assert completed[0].nul_count == 90
     assert completed[0].content == expected
     assert provider.requests[1].messages[-1].content == expected
+
+
+@pytest.mark.asyncio
+async def test_call_ids_survive_truncated_history_reuse_and_protocol_roundtrip() -> None:
+    from muad_agent_core.agent.continuation import RunnerCheckpoint
+    from muad_agent_core.agent.recovery import fold_events, history_messages
+    from muad_agent_core.model import ModelRequest, OpenAICompatibleProvider
+
+    turns: list[AssistantTurn] = []
+    executed: list[str] = []
+
+    async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        executed.append(call.call_id)
+        return ToolResult("ok")
+
+    async def keep(turn: AssistantTurn) -> None:
+        if turn.calls:
+            turns.append(turn)
+
+    def batch(*ids: str) -> ModelResponse:
+        return ModelResponse("", "tool_calls", tuple(
+            ModelToolCall(i, "mcp__server__lookup", {"query": str(n)}) for n, i in enumerate(ids)
+        ), reasoning_content="kept")
+
+    provider = _Provider([batch("old", "", "one", "one"), batch("one", ""), _text("done")])
+    await AgentRunner(provider=provider, registry=_registry(handler)).run(
+        _request(), checkpoint=RunnerCheckpoint(used_call_ids=frozenset({"old"})), on_assistant_turn=keep,
+    )
+    ids = [call.call_id for turn in turns for call in turn.calls]
+    assert len(set(ids)) == len(executed) == 6 and set(ids) == set(executed)
+    assert not {"old", ""}.intersection(ids) and ids[2] == "one"
+    payloads = [turn.as_event().model_dump(mode="json") for turn in turns]
+    first = payloads[0]["tool_calls"]
+    assert first[0]["provider_id"] == "old" and first[3]["provider_id"] == "one"
+    assert "provider_id" not in first[2] and "provider_id" not in first[1]
+    fold = fold_events([{"event_type": "ASSISTANT_TURN", "payload": data} for data in payloads])
+    messages = history_messages(fold)
+    request = ModelRequest("model", messages)
+    wire = OpenAICompatibleProvider.request_payload(request, "model", "https://example.invalid")
+    assert "provider_id" not in str(wire) and "mcp::" not in str(wire)
+    for pos, names in ((0, ["old", ids[1], "one", ids[3]]), (5, ["one", ids[5]])):
+        group = wire["messages"][pos:pos + len(names) + 1]
+        assert group[0]["reasoning_content"] == "kept"
+        assert [call["id"] for call in group[0]["tool_calls"]] == names
+        assert [message["tool_call_id"] for message in group[1:]] == names
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_failed_confirmation_fences_waiting_dispatches(parallel: bool) -> None:
+    from muad_agent_core.agent import RunnerPersistenceError
+
+    calls: list[str] = []
+    prepared: list[str] = []
+    registry = ToolRegistry()
+
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        calls.append(call.call_id)
+        return ToolResult("unexpected")
+
+    async def fail_first(item: PreparedCall) -> None:
+        prepared.append(item.call.call_id)
+        if len(prepared) == 1:
+            await asyncio.sleep(0)
+            raise RuntimeError("confirmation lost")
+        await asyncio.Event().wait()
+
+    names = ("one", "two", "three")
+    for name in names:
+        registry.register(ToolDefinition(
+            name=name, description=name, input_schema={"type": "object"}, effect=ToolEffect.READ,
+            handler=handler,
+            concurrency=ToolConcurrency.PARALLEL_READ if parallel else ToolConcurrency.SERIAL,
+            resource_key=lambda args, name=name: name,
+        ))
+    provider = _Provider([ModelResponse(
+        content="", finish_reason="tool_calls",
+        tool_calls=tuple(ModelToolCall(name, name, {}) for name in names),
+    )])
+    async with asyncio.timeout(2):
+        with pytest.raises(RunnerPersistenceError) as stopped:
+            await AgentRunner(provider=provider, registry=registry, parallel_limit=2).run(
+                _request(), on_tool_prepared=fail_first
+            )
+    assert isinstance(stopped.value.__cause__, RuntimeError)
+    assert not calls and prepared == (["one", "two"] if parallel else ["one"])

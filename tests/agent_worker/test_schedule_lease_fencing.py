@@ -26,7 +26,7 @@ from muad_common import SharedSettings
 from muad_contracts import SchedulePolicy, SkipReason
 from muad_contracts.platform_settings import default_platform_settings
 
-from agent_worker.conftest import TenantContext
+from agent_worker.conftest import RecordingNotifier, TenantContext
 from agent_worker.test_scheduled_v2_fire import (
     SLOT,
     MaterialsClient,
@@ -79,10 +79,11 @@ async def test_claim_batch_sets_pg_lease_and_blocks_second_claim(
 
 
 async def test_run_due_limits_each_claim_to_admission_concurrency(
-    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch, notifier: RecordingNotifier,
 ) -> None:
     seeded = [await seed(tenant, next_fire_at=SLOT) for _ in range(5)]
     loop = loop_for(tenant, MaterialsClient(materials_for()))
+    loop._notifier = notifier
     limits: list[int] = []
     original = loop._scan_due_schedules  # noqa: SLF001
 
@@ -98,6 +99,7 @@ async def test_run_due_limits_each_claim_to_admission_concurrency(
     assert await loop.run_due(now=SLOT + timedelta(seconds=1)) == 5
     assert limits and max(limits) <= 2
     assert sum(limits) == 5
+    assert notifier.calls == ["claim"] * 3
     for item in seeded:
         assert len(await executions(tenant, item.schedule_id)) == 1
         refreshed = await fetch_schedule(tenant, item.schedule_id)
@@ -344,3 +346,58 @@ def test_lease_budget_validation_rejects_too_small_configured_lease() -> None:
         )
     valid = SharedSettings(_env_file=None)
     assert SchedulerLoop(object(), object(), valid)  # type: ignore[arg-type]
+
+
+async def test_held_schedule_is_skipped_before_admission_and_wrong_tenant_cannot_lease(
+    tenant: TenantContext, notifier: RecordingNotifier,
+) -> None:
+    from dataclasses import replace
+
+    first, second = [await seed(tenant, next_fire_at=SLOT) for _ in range(2)]
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+    loop._notifier = notifier
+    candidates = await loop._scan_due_schedules(SLOT, limit=2)
+    assert not await loop._claim_due_candidates([replace(candidates[0], tenant_id="incorrect")], SLOT)
+    async with tenant.session_factory() as blocker, blocker.begin():
+        await blocker.execute(
+            sa.select(TaskSchedule).where(TaskSchedule.id == first.schedule_id).with_for_update()
+        )
+        assert await asyncio.wait_for(loop.run_due(now=SLOT), 3) == 1
+        assert await asyncio.wait_for(loop.run_due(now=SLOT), 3) == 0
+        assert not await fires(tenant, first.schedule_id)
+        assert len(await executions(tenant, second.schedule_id)) == 1
+        assert notifier.calls == ["claim"]
+    assert await loop.run_due(now=SLOT) == 1
+    assert len(await executions(tenant, first.schedule_id)) == 1
+
+
+async def test_batch_lease_starts_after_a_delayed_statement_can_lock(tenant: TenantContext) -> None:
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+    due = await loop._scan_due_schedules(SLOT, limit=2)
+    async with tenant.session_factory() as blocker, blocker.begin():
+        await blocker.execute(sa.text("LOCK TABLE task.task_schedule IN SHARE MODE"))
+        claim = asyncio.create_task(loop._claim_due_candidates(due, SLOT))
+        async with asyncio.timeout(3):
+            while not await blocker.scalar(sa.text(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                "AND relation='task.task_schedule'::regclass AND mode='RowExclusiveLock')"
+            )):
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(0.12)
+        released = await blocker.scalar(sa.select(sa.func.clock_timestamp()))
+    assert len(await asyncio.wait_for(claim, 3)) == 1
+    row = await fetch_schedule(tenant, seeded.schedule_id)
+    assert row.fire_lease_until is not None
+    assert row.fire_lease_until >= released + timedelta(seconds=tenant.settings.scheduler_fire_lease_sec)
+
+
+def test_lease_covers_control_read_settings_request_and_write_lock() -> None:
+    from muad_agent_worker.scheduler.service import _lease_budget_invalid
+    from muad_api.platform_settings import PLATFORM_SETTINGS_TIMEOUT_SEC
+
+    settings = SharedSettings(_env_file=None, control_http_read_timeout_sec=60, scheduler_fire_lease_sec=80)
+    assert PLATFORM_SETTINGS_TIMEOUT_SEC == 5
+    assert _lease_budget_invalid(settings) is None
+    insufficient = settings.model_copy(update={"scheduler_fire_lease_sec": 79})
+    assert _lease_budget_invalid(insufficient) is not None

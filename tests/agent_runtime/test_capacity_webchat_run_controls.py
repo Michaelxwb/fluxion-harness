@@ -46,7 +46,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -59,7 +58,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 from muad_api import install_api_foundation
 from muad_common import SharedSettings
 from muad_contracts import RunStatus
-from muad_contracts.platform_settings import MemoryPolicySettings
+from muad_contracts.platform_settings import MemoryPolicySettings, NullPlatformSettingsClient
 from muad_contracts.webchat import WebchatConversationDetail
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from uvicorn import Config as UvicornConfig
@@ -74,6 +73,7 @@ from tests.agent_runtime.memory_confirmation_support import (
 from tests.agent_runtime.memory_confirmation_support import (
     service as confirmation_service,
 )
+from tests.stop_command import stop_request
 
 pytestmark = pytest.mark.integration
 
@@ -136,7 +136,7 @@ class _SuiteSettings:
     """设置源：无平台设置（revision 0）；本套件不经过新 Run 受理路径。"""
 
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         return PlatformSettingsSnapshot(revision=0, settings={})
 
@@ -364,8 +364,11 @@ async def _post(
     url: str, path: str, tenant_id: str, payload: dict[str, Any], **extra: Any
 ) -> httpx.Response:
     async with httpx.AsyncClient(timeout=30.0) as client:
+        headers = {**_headers(tenant_id), **extra}
+        if path == "/v1/runs/cancel-active":
+            return await client.post(f"{url}{path}", **stop_request(headers, payload))
         return await client.post(
-            f"{url}{path}", headers={**_headers(tenant_id), **extra}, json=payload
+            f"{url}{path}", headers=headers, json=payload
         )
 
 
@@ -547,8 +550,7 @@ async def test_b256_cancelled_waiting_run_closes_the_confirmation(
                 headers=_headers(run.tenant_id),
                 params={
                     "user_id": str(run.user_id),
-                    "agent_id": str(run.agent_id),
-                    "entry_id": str(ENTRY_A),
+                    "agent_ids": str(run.agent_id),
                 },
             )
         assert detail.status_code == 200, detail.text

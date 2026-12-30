@@ -27,17 +27,17 @@ from typing import Any
 import httpx
 import pytest
 from muad_agent_worker.application.batch_fanout import BatchFanoutService, BatchPlan
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.task_service import TaskService
 from muad_agent_worker.infrastructure.models.task import TaskExecution
-from muad_agent_worker.infrastructure.platform_settings_client import (
+from muad_agent_worker.worker.service import WorkerLoop
+from muad_api import AppError, render_metrics
+from muad_api.platform_settings import (
     PLATFORM_SETTINGS_PATH,
     ConsolePlatformSettingsClient,
 )
-from muad_agent_worker.worker.service import WorkerLoop
-from muad_api import AppError, render_metrics
 from muad_common import SharedSettings
 from muad_contracts.platform_settings import (
+    PlatformSettingsSnapshot,
     default_platform_settings,
     parse_platform_settings,
 )
@@ -237,7 +237,7 @@ async def test_new_task_defaults_fail_when_settings_source_unavailable(
     before_count = await _task_count(tenant)
     before_metric = _failed_fetch_total(render_metrics())
     dead_client = ConsolePlatformSettingsClient(
-        _dead_endpoint(), service_token=INTERNAL_TOKEN, timeout_sec=0.5
+        _dead_endpoint(), caller="worker", service_token=INTERNAL_TOKEN, timeout_sec=0.5
     )
     async with tenant.session_factory() as session:
         service = TaskService(session, tenant.settings, settings_client=dead_client)
@@ -268,7 +268,7 @@ async def test_new_task_defaults_client_uses_worker_service_identity() -> None:
         )
 
     client = ConsolePlatformSettingsClient(
-        "http://console", service_token=INTERNAL_TOKEN, transport=httpx.MockTransport(handle)
+        "http://console", caller="worker", service_token=INTERNAL_TOKEN, transport=httpx.MockTransport(handle)
     )
     snapshot = await client.fetch_snapshot(tenant_id="tenant-a")
     await client.aclose()

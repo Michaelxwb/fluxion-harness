@@ -11,13 +11,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
 from httpx import AsyncClient
-from muad_console_platform.infrastructure.db import get_session_factory
+from muad_console_platform.infrastructure.db import get_engine, get_session_factory
 from muad_console_platform.infrastructure.models.control import ArtifactDeliveryAudit
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -186,3 +187,53 @@ async def test_delivery_audit_has_no_place_for_credentials(
     rejected = {error["loc"][-1] for error in response.json()["data"]["errors"]}
     assert rejected == {"fallback_url", "access_token"}, f"夹带的字段必须被指名拒绝：{rejected}"
     assert await _rows(channel, artifact_id) == [], "被拒的请求不得留下任何审计行"
+
+
+async def test_audit_returning_reads_only_on_protected_conflict(
+    client: AsyncClient, channel: ChannelContext
+) -> None:
+    target = _target()
+    engine = get_engine().sync_engine
+    statements: list[str] = []
+
+    def count_sql(_conn: object, _cursor: object, sql: str, *_: object) -> None:
+        if "artifact_delivery_audit" in sql:
+            statements.append(sql.split()[0])
+
+    sa.event.listen(engine, "before_cursor_execute", count_sql)
+    try:
+        ids = set()
+        for outcome, stored, written in [
+            ("UNKNOWN", "UNKNOWN", True), ("DEGRADED", "DEGRADED", True),
+            ("CANCELLED", "DEGRADED", False), ("FAILED", "DEGRADED", False),
+            ("UNKNOWN", "DEGRADED", False), ("DELIVERED", "DELIVERED", True),
+            ("DEGRADED", "DELIVERED", False),
+        ]:
+            statements.clear()
+            result = await _post(client, channel, _payload(*target, outcome=outcome))
+            ids.add(result["id"])
+            assert statements == (["INSERT"] if written else ["INSERT", "SELECT"])
+            [row] = await _rows(channel, target[0])
+            assert (row.route_key, row.outcome) == (target[1], stored)
+        assert len(ids) == 1
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", count_sql)
+
+
+async def test_audit_same_key_race_has_one_winner_per_tenant(
+    client: AsyncClient, channel: ChannelContext
+) -> None:
+    target = _target()
+    rejected = await client.post(
+        DELIVERY_AUDIT_URL, json=_payload(*target), headers={"X-Tenant-Id": channel.tenant_id},
+    )
+    assert rejected.status_code == 403 and not await _rows(channel, target[0])
+    results = await asyncio.gather(*(
+        _post(client, channel, _payload(*target, outcome=outcome, reason_code=outcome))
+        for outcome in ("UNKNOWN", "CANCELLED", "DELIVERED", "FAILED", "DEGRADED")
+    ))
+    other = await _post(client, channel, _payload(*target, outcome="UNKNOWN"), channel.other_tenant_id)
+    [winner] = await _rows(channel, target[0])
+    assert {result["id"] for result in results} == {str(winner.id)}
+    assert winner.outcome == winner.reason_code == "DELIVERED"
+    assert other["id"] != str(winner.id)

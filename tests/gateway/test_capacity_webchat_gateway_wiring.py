@@ -8,7 +8,7 @@
   uvicorn（真实 socket），按 API-12/API-19 的内部端点应答（chat-principal / bots /
   platform-settings）；
 - **真实 Runtime HTTP/SSE（Owner）**：`RuntimeClient` 打真实本地 uvicorn；受理裁决在
-  `text/event-stream` 响应头里一次带回（Run/会话/状态/阶段），公开 SSE 是真实持久帧流
+  空 202 响应头里一次带回（Run/会话/状态/阶段），公开 SSE 是真实持久帧流
   （含心跳与保持打开），游标按真实窗口裁决；
 - **真实企微协议探针**：官方 SDK 经真实 WSS 连接本地探针（`WeComProbe`），单机器人连接的
   建立/替换/回收都是真实 socket 事实；
@@ -297,10 +297,11 @@ class _ConsoleProbe:
 
     async def _bots(self, request: Request) -> Response:
         self.bots_calls.append(dict(request.headers))
+        assert request.query_params.get("include_secret") == "false"
         return _json(
             {
                 "revision": self.revision,
-                "items": self.items,
+                "items": [dict(item, secret=None) for item in self.items],
                 "page": 1,
                 "page_size": 20,
                 "total": len(self.items),
@@ -396,10 +397,10 @@ class _RuntimeProbe:
 
         @runtime_app.post("/v1/runs")
         async def _create_run(request: Request) -> Response:
+            assert request.headers.get("prefer") == "return=minimal"
             self.run_posts.append(json.loads((await request.body()) or b"{}"))
-            return StreamingResponse(
-                _admission_stream(),
-                media_type="text/event-stream",
+            return Response(
+                status_code=202,
                 headers={
                     ADMISSION_RUN_ID_HEADER: str(RUN_ID),
                     ADMISSION_CONVERSATION_ID_HEADER: str(CONVERSATION_ID),
@@ -509,15 +510,6 @@ class _RuntimeProbe:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=5)
-
-
-async def _admission_stream() -> AsyncIterator[str]:
-    """受理帧：真实 SSE（受理裁决已在响应头，Gateway 读到响应头即返回 202，不持长流）。"""
-    yield _canonical_frame(
-        "run.created",
-        {"run_id": str(RUN_ID), "conversation_id": str(CONVERSATION_ID), "resumed": False},
-        run_id=RUN_ID,
-    )
 
 
 # --------------------------------------------------------------------------------------
@@ -1169,6 +1161,8 @@ async def test_b296_request_plane_opens_no_channel_connections(
             console_probe.revision = "rev-b296-2"
             console_probe.items = [_bot_payload(WECOM_BOT_ID, WECOM_SECRET_2)]
             await app.state.bot_snapshot.refresh()
+            assert app.state.bot_snapshot.revision == console_probe.revision
+            assert all(item.secret is None for item in app.state.bot_snapshot.items)
             assert probe.connections == [], "快照刷新也不得开渠道连接"
             adapter = app.state.registry.get("WECOM")
             assert isinstance(adapter, WebhookChannelAdapter)
@@ -1261,3 +1255,118 @@ async def test_b296_sse_subscriber_limit_rejects_explicitly_before_opening_the_o
                 message="重订流结束后账本未归零",
             )
             await _flush_redis(redis_url)
+
+
+@pytest.mark.asyncio
+async def test_actual_pool_acquisition_separates_network_wait_and_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_api import metrics
+    from muad_im_gateway.infrastructure.http_clients import build_pool_client
+
+    from scripts.capacity.diag import histogram_summary, parse_metrics
+
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    settings = SharedSettings(stream_http_max_connections=1, stream_http_max_keepalive=1,
+                              egress_http_max_connections=1, egress_http_max_keepalive=1)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        if b"/hold" in request:
+            started.set()
+            await release.wait()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server, \
+            build_pool_client(settings, "stream") as client, build_pool_client(settings, "egress") as short:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        first = asyncio.create_task(client.get(url + "/hold"))
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await short.get(url)).status_code == 200
+        with pytest.raises(httpx.PoolTimeout):
+            await client.get(url, timeout=httpx.Timeout(2, pool=.04))
+        cancelled = asyncio.create_task(client.get(url))
+        await asyncio.sleep(.02)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        last = asyncio.create_task(client.get(url))
+        await asyncio.sleep(.05)
+        release.set()
+        assert [r.status_code for r in await asyncio.gather(first, last)] == [200, 200]
+    samples = parse_metrics(metrics.render_metrics())
+    for status in ("immediate", "waited", "timeout", "cancelled"):
+        histogram = histogram_summary(samples, "gateway_http_pool_acquire_seconds",
+                                      labels={"pool": "stream", "status": status})
+        assert histogram and histogram.count == 1
+        assert histogram.mean < .03 if status == "immediate" else histogram.mean >= .01
+    for scope, value in (("active", 0), ("peak", 1)):
+        assert sorted(s.value for s in samples if s.name == "gateway_http_pool_" + scope) == [value, value]
+
+
+@pytest.mark.parametrize(
+    ("remote", "webhook"), [("", False), ("REMOTE", False), ("", True), ("REMOTE", True)],
+)
+async def test_inbound_requires_declared_channel_even_with_empty_snapshot(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    remote: str,
+    webhook: bool,
+) -> None:
+    console_probe.items = []
+    url = _isolated_redis_url()
+    await _flush_redis(url)
+    await _seed_chat_session(url)
+    _install_gateway_env(
+        monkeypatch, console_url=stub_console.url, runtime_url=stub_console.url,
+        artifact_root=tmp_path, redis_url=url, GATEWAY_ROUTED_CHANNELS=remote,
+    )
+    if not webhook:
+        monkeypatch.setenv("GATEWAY_WEBHOOK_CHANNELS", "")
+    expected = bool(remote) or webhook
+    names = (SNAPSHOT_LOOP_NAME, "gateway.notifications", "gateway.inbound.stream")
+    async with _running_gateway() as base:
+        live = _loop_tasks(names)
+        assert names[0] in live and names[1] in live
+        assert (names[2] in live) is expected
+        assert app.state.stream_reliant is expected
+        if not expected:
+            assert not any(t.get_name().startswith("gateway.inbound.") for t in asyncio.all_tasks())
+        async with httpx.AsyncClient(base_url=base, cookies=_chat_cookies()) as client:
+            for path in ("/healthz", "/readyz", "/api/v1/webchat/client-config"):
+                result = await client.get(path, headers=_chat_headers())
+                assert result.status_code == 200
+        assert not console_probe.principal_calls
+    assert all(task.done() for task in live.values())
+
+
+async def test_registry_failure_closes_only_owned_redis_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_im_gateway import main
+    from muad_im_gateway.infrastructure.http_clients import build_gateway_http_pools
+
+    monkeypatch.setenv("CONSOLE_PLATFORM_URL", "http://console.invalid")
+    settings = SharedSettings()
+    pools = build_gateway_http_pools(settings)
+    redis, pubsub = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(main, "_build_redis", lambda settings: redis)
+    monkeypatch.setattr(main, "_build_pubsub_redis", AsyncMock(return_value=pubsub))
+    monkeypatch.setattr(main, "verify_redis_topology", AsyncMock())
+    monkeypatch.setattr(main, "build_channel_registry", Mock(side_effect=ValueError("bad registry")))
+    try:
+        with pytest.raises(ValueError, match="bad registry"):
+            await main._build_resources(settings, app.state.message_catalog, pools)
+        redis.aclose.assert_awaited_once_with()
+        pubsub.aclose.assert_awaited_once_with()
+        assert not pools.control.is_closed
+    finally:
+        await pools.aclose()

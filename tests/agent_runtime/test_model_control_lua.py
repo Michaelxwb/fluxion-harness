@@ -464,6 +464,7 @@ async def test_unknown_limit_and_internal_trusted_not_sent(redis_client) -> None
             _spec(uuid.uuid4(), candidates=(candidate,), unknown_limit=1),
         )
     assert exc.value.code == "MODEL_CAPACITY_UNAVAILABLE"
+    assert exc.value.reason == "UNKNOWN_BACKLOG"
     settled = await store.settle(
         tenant,
         call_attempt_id=first,
@@ -475,3 +476,63 @@ async def test_unknown_limit_and_internal_trusted_not_sent(redis_client) -> None
     )
     assert settled.released is True and settled.outcome == "NOT_SENT"
     await _cleanup(redis_client, tenant)
+
+
+@pytest.mark.parametrize(
+    ("concurrent", "rpm", "tokens", "reason"), [
+        (1, None, 256, "GROUP_BUSY"), (3, 1, 256, "GROUP_WINDOW"),
+        (3, None, 255, "GROUP_WINDOW"), (1, 1, 127, "REQUEST_TOO_LARGE"), (3, None, 256, "KEY_BUSY"),
+    ],
+)
+async def test_group_denial_precedes_key_and_separates_impossible_from_temporary(
+    redis_client: redis_async.Redis, concurrent: int, rpm: int | None, tokens: int, reason: str,
+) -> None:
+    tenant = _tenant()
+    store = await _ready(redis_client, tenant)
+    member = _candidate(
+        key_max_inflight=1, quota_group_id=uuid.uuid4(), group_max_inflight=concurrent,
+        group_rpm=rpm, group_tpm=tokens,
+    )
+    try:
+        if tokens >= 128:
+            await store.reserve(tenant, _spec(uuid.uuid4(), candidates=(member,)))
+        with pytest.raises(ModelControlRejected) as exc:
+            await store.reserve(tenant, _spec(uuid.uuid4(), candidates=(member,)))
+        assert exc.value.reason == reason
+        if reason == "REQUEST_TOO_LARGE":
+            await store.reserve(tenant, _spec(uuid.uuid4(), candidates=(member,), reserved_tokens=tokens))
+        elif reason == "GROUP_WINDOW":
+            fresh = replace(member, key_resource_id=uuid.uuid4())
+            from muad_contracts.model_control import cap_group_key
+            assert member.quota_group_id is not None
+            await redis_client.hset(cap_group_key(tenant, member.quota_group_id), "win_start_ms", "0")
+            await store.reserve(tenant, _spec(uuid.uuid4(), candidates=(fresh,)))
+    finally:
+        await _cleanup(redis_client, tenant)
+
+
+async def test_pool_wide_denials_preserve_share_backlog_and_mixed_capacity(
+    redis_client: redis_async.Redis,
+) -> None:
+    tenant = _tenant()
+    store = await _ready(redis_client, tenant)
+    full = _candidate(key_max_inflight=1)
+    tiny = _candidate(quota_group_id=uuid.uuid4(), group_max_inflight=2, group_tpm=1)
+    free = replace(full, key_max_inflight=2)
+    try:
+        await store.reserve(tenant, _spec(uuid.uuid4(), candidates=(full,)))
+        clock, _ = await redis_client.time()
+        cases = (
+            (_spec(uuid.uuid4(), candidates=(tiny, full)), "POOL_BUSY"),
+            (_spec(uuid.uuid4(), candidates=(full, tiny)), "POOL_BUSY"),
+            (_spec(uuid.uuid4(), candidates=(free,), max_retained_attempts=1), "CONTROL_BACKLOG"),
+            (_spec(uuid.uuid4(), candidates=(free,), workload="BACKGROUND", wait_since_ms=clock * 1000),
+             "WORKLOAD_SHARE"),
+        )
+        for spec, reason in cases:
+            with pytest.raises(ModelControlRejected) as exc:
+                await store.reserve(tenant, spec)
+            assert exc.value.reason == reason
+        await store.reserve(tenant, replace(cases[-1][0], wait_since_ms=0))
+    finally:
+        await _cleanup(redis_client, tenant)

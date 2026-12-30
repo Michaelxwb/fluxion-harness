@@ -81,6 +81,8 @@ class TaskSubmissionContext:
     draft_action: DraftActionAuthorization | None = None
     execution_timeout_sec: int = field(default_factory=lambda: TaskSettings().execution_timeout_sec)
     egress_enabled: bool = False
+    # 仅在本次交互内传递调度器已确认的后台任务，不从工具正文还原受理事实。
+    accepted_tasks: dict[str, uuid.UUID] = field(default_factory=dict, compare=False)
 
 
 def build_task_snapshot(

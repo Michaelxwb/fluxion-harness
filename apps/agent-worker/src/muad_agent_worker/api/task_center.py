@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..application.schedule_read import DeliveryRouteScope, ScheduleReadService
 from ..infrastructure.db import get_session
 from ..metrics import TASK_QUERY_ONLY_METRIC, increment
-from .deps import ActorUserId, get_tenant_id
+from .deps import ActorUserId, AgentIds, get_tenant_id, narrow_agent_ids
 
 router = APIRouter(
     prefix="/internal/task-center",
@@ -60,6 +60,7 @@ async def list_pending(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
     kind: Annotated[Literal["HUMAN", "NEEDS_ATTENTION"] | None, Query()] = None,
     channel: Annotated[str | None, Query(max_length=32)] = None,
@@ -77,7 +78,7 @@ async def list_pending(
     result = await ScheduleReadService(session).pending_page(
         tenant_id=tenant_id,
         owner_user_id=caller_actor,
-        agent_ids=[agent_id] if agent_id is not None else None,
+        agent_ids=narrow_agent_ids(agent_ids, agent_id),
         kind=kind,
         route=_route_scope(request, channel, bot_id, external_user_id, external_conversation_id),
         page=page,
@@ -93,13 +94,14 @@ async def get_badges(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
 ) -> ApiResponse[Any]:
     """API-17 的数据源：与列表/待处理同一 Agent 范围，否则徽标会与页面数字打架。"""
     badges = await ScheduleReadService(session).badges(
         tenant_id=tenant_id,
         owner_user_id=caller_actor,
-        agent_ids=[agent_id] if agent_id is not None else None,
+        agent_ids=narrow_agent_ids(agent_ids, agent_id),
     )
     increment(TASK_QUERY_ONLY_METRIC)
     return ok(request.app.state.message_catalog, badges.model_dump(mode="json"))

@@ -7,11 +7,11 @@ from typing import Any
 import pytest
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_im_connector.platform_settings import (
     ConnectorPlatformSettings,
     default_batch_settings,
 )
-from muad_im_gateway.application.ports import PlatformSettingsSnapshot
 
 
 class _FakeClient:
@@ -38,11 +38,17 @@ async def test_defaults_and_tenant_values() -> None:
     assert default_batch_settings().max_attachments == 5
     assert default_batch_settings().reply_target_ttl_sec == 86700
 
-    client = _FakeClient([_snapshot(inbound_batch_quiet_ms=500, inbound_batch_max_wait_ms=6000)])
+    client = _FakeClient([
+        _snapshot(inbound_batch_quiet_ms=500, inbound_batch_max_wait_ms=6000),
+        _snapshot(inbound_batch_media_wait_ms=18000, inbound_batch_multi_quiet_ms=1800),
+    ])
     settings = ConnectorPlatformSettings(client)
     resolved = await settings.batch("tenant-a")
     assert (resolved.quiet_ms, resolved.max_wait_ms, resolved.max_attachments) == (500, 6000, 5)
+    assert (resolved.media_wait_ms, resolved.multi_quiet_ms) == (30000, 1500)
     assert resolved.reply_target_ttl_sec == 86700
+    another = await settings.batch("tenant-b")
+    assert (another.media_wait_ms, another.multi_quiet_ms) == (18000, 1800)
 
 
 async def test_reply_target_ttl_uses_existing_execution_limits() -> None:

@@ -131,7 +131,8 @@ async def test_inbound_message_becomes_envelope() -> None:
     await adapter.start()
     try:
         events = await adapter.iter_events()
-        factory.latest().push_message(make_message())
+        message = make_message()
+        factory.latest().push_message(message)
         envelope = await anext(events)
 
         assert envelope == ChannelEnvelope(
@@ -141,6 +142,7 @@ async def test_inbound_message_becomes_envelope() -> None:
             external_conversation_id="conv-1",
             message_id="m-1",
             text="你好",
+            received_at=message.received_at,
         )
     finally:
         await adapter.stop()

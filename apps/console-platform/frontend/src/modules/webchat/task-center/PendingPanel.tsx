@@ -7,13 +7,14 @@
  */
 
 import { Banner, Button, Empty, Input, Skeleton, Typography } from '@douyinfe/semi-ui';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { newRequestId } from '../../../api/client';
 import { DateTimeText } from '../../../components/common/DateTimeText';
 import { PaginationFooter } from '../../../components/common/PaginationFooter';
-import type { AttentionPendingItem, HumanPendingItem, PendingItem } from '../types';
-import type { PendingState } from './pendingState';
+import type { AttentionPendingItem, HumanPendingItem } from '../types';
+import type { PendingState, Submission } from './pendingState';
 
 export interface PendingPanelProps {
   state: PendingState;
@@ -50,47 +51,95 @@ export function schemaFields(schema: Record<string, unknown> | null): SchemaFiel
   });
 }
 
+function AnswerField(props: {
+  field: SchemaField;
+  freeText: boolean;
+  value: string;
+  missing: boolean;
+  disabled: boolean;
+  onChange(value: string): void;
+}) {
+  const { t } = useTranslation();
+  const errorId = useId();
+  return (
+    <label className="task-center-pending-field">
+      <span>
+        {props.freeText ? t('chat.taskCenter.pending.freeText') : props.field.name}
+        {props.field.required ? ' *' : ''}
+      </span>
+      <Input
+        value={props.value}
+        disabled={props.disabled}
+        onChange={props.onChange}
+        placeholder={props.freeText ? t('chat.taskCenter.pending.freeTextPlaceholder') : undefined}
+        aria-invalid={props.missing}
+        aria-describedby={props.missing ? errorId : undefined}
+      />
+      {props.missing ? (
+        <span id={errorId} role="alert" className="task-center-pending-field-error">
+          {t('chat.taskCenter.pending.required')}
+        </span>
+      ) : null}
+    </label>
+  );
+}
+
+function AnswerActions(props: {
+  id: string;
+  submission: Submission | undefined;
+  onSubmit(): void;
+}) {
+  const { t } = useTranslation();
+  const { submission } = props;
+  return (
+    <>
+      {submission?.phase === 'ERROR' && (
+        <Banner
+          type="danger"
+          description={t(PENDING_ERROR_KEYS[submission.errorCode] ?? PENDING_ERROR_KEYS.UNKNOWN)}
+        />
+      )}
+      {submission?.phase === 'ANSWERED' && (
+        <Typography.Text type="success">{t('chat.taskCenter.pending.answered')}</Typography.Text>
+      )}
+      <Button
+        theme="solid"
+        type="primary"
+        loading={submission?.phase === 'SUBMITTING'}
+        disabled={submission?.phase === 'ANSWERED'}
+        onClick={props.onSubmit}
+        data-testid={`pending-submit-${props.id}`}
+      >
+        {t('chat.taskCenter.pending.submit')}
+      </Button>
+    </>
+  );
+}
+
 function HumanCard(props: {
   item: HumanPendingItem;
-  submitting: boolean;
-  errorCode: string | null;
-  answered: boolean;
+  submission: Submission | undefined;
   onRespond: PendingPanelProps['onRespond'];
 }) {
   const { t } = useTranslation();
   const fields = schemaFields(props.item.input_schema);
   const freeText = fields.length === 0;
+  if (freeText) fields.push({ name: 'answer', required: true, options: null });
   const [values, setValues] = useState<Record<string, string>>({});
-  const [freeValue, setFreeValue] = useState('');
   const [missing, setMissing] = useState<string[]>([]);
+  const id = props.item.interaction_id;
+  const locked = props.submission?.phase === 'SUBMITTING' || props.submission?.phase === 'ANSWERED';
 
   function submit(): void {
-    if (freeText) {
-      if (!freeValue.trim()) {
-        setMissing(['answer']);
-        return;
-      }
-      setMissing([]);
-      props.onRespond(
-        props.item.interaction_id,
-        { answer: freeValue },
-        `respond-${props.item.interaction_id}`
-      );
-      return;
-    }
-    const absent = fields.filter((field) => field.required && !values[field.name]?.trim());
-    setMissing(absent.map((field) => field.name));
-    if (absent.length > 0) return;
-    props.onRespond(
-      props.item.interaction_id,
-      // 自由文本字段按字符串提交；schema 决定的强类型校验由服务端完成。
-      Object.fromEntries(fields.map((field) => [field.name, values[field.name] ?? ''])),
-      `respond-${props.item.interaction_id}`
-    );
+    const absent = fields.filter(field => field.required && !values[field.name]?.trim());
+    setMissing(absent.map(field => field.name));
+    if (locked || absent.length > 0) return;
+    const response = Object.fromEntries(fields.map(field => [field.name, values[field.name] ?? '']));
+    props.onRespond(id, response, newRequestId());
   }
 
   return (
-    <li className="task-center-pending-item" data-testid={`pending-human-${props.item.interaction_id}`}>
+    <li className="task-center-pending-item" data-testid={`pending-human-${id}`}>
       <div className="task-center-pending-head">
         <Button theme="borderless" onClick={() => undefined} className="task-center-pending-name">
           {props.item.schedule_name}
@@ -100,61 +149,18 @@ function HumanCard(props: {
         </Typography.Text>
       </div>
       <Typography.Paragraph>{props.item.question}</Typography.Paragraph>
-      {freeText ? (
-        <label className="task-center-pending-field">
-          <span>{t('chat.taskCenter.pending.freeText')} *</span>
-          <Input
-            value={freeValue}
-            onChange={(value) => setFreeValue(value)}
-            placeholder={t('chat.taskCenter.pending.freeTextPlaceholder')}
-            aria-invalid={missing.includes('answer')}
-            aria-describedby={missing.includes('answer') ? 'answer-error' : undefined}
-          />
-          {missing.includes('answer') ? (
-            <span id="answer-error" role="alert" className="task-center-pending-field-error">
-              {t('chat.taskCenter.pending.required')}
-            </span>
-          ) : null}
-        </label>
-      ) : (
-        fields.map((field) => (
-          <label key={field.name} className="task-center-pending-field">
-            <span>
-              {field.name}
-              {field.required ? ' *' : ''}
-            </span>
-            <Input
-              value={values[field.name] ?? ''}
-              onChange={(value) => setValues((current) => ({ ...current, [field.name]: value }))}
-              aria-invalid={missing.includes(field.name)}
-              aria-describedby={missing.includes(field.name) ? `${field.name}-error` : undefined}
-            />
-            {missing.includes(field.name) ? (
-              <span id={`${field.name}-error`} role="alert" className="task-center-pending-field-error">
-                {t('chat.taskCenter.pending.required')}
-              </span>
-            ) : null}
-          </label>
-        ))
-      )}
-      {props.errorCode ? (
-        <Banner
-          type="danger"
-          description={t(PENDING_ERROR_KEYS[props.errorCode] ?? PENDING_ERROR_KEYS.UNKNOWN)}
+      {fields.map(field => (
+        <AnswerField
+          key={field.name}
+          field={field}
+          freeText={freeText}
+          value={values[field.name] ?? ''}
+          missing={missing.includes(field.name)}
+          disabled={locked}
+          onChange={value => setValues(current => ({ ...current, [field.name]: value }))}
         />
-      ) : null}
-      {props.answered ? (
-        <Typography.Text type="success">{t('chat.taskCenter.pending.answered')}</Typography.Text>
-      ) : null}
-      <Button
-        theme="solid"
-        type="primary"
-        loading={props.submitting}
-        onClick={submit}
-        data-testid={`pending-submit-${props.item.interaction_id}`}
-      >
-        {t('chat.taskCenter.pending.submit')}
-      </Button>
+      ))}
+      <AnswerActions id={id} submission={props.submission} onSubmit={submit} />
     </li>
   );
 }
@@ -184,17 +190,17 @@ function AttentionCard(props: {
   );
 }
 
-export function PendingPanel(props: PendingPanelProps) {
+function EmptyPending(props: PendingPanelProps) {
   const { t } = useTranslation();
   const { state } = props;
-  if (state.phase === 'LOADING' && state.items.length === 0) {
+  if (state.phase === 'LOADING') {
     return (
       <div className="task-center-pending">
         <Skeleton placeholder={<Skeleton.Paragraph rows={4} />} loading />
       </div>
     );
   }
-  if (state.phase === 'ERROR' && state.items.length === 0) {
+  if (state.phase === 'ERROR') {
     return (
       <div className="task-center-pending">
         <Banner
@@ -208,13 +214,16 @@ export function PendingPanel(props: PendingPanelProps) {
       </div>
     );
   }
-  if (state.items.length === 0) {
-    return (
-      <div className="task-center-pending">
-        <Empty description={t('chat.taskCenter.pending.empty')} />
-      </div>
-    );
-  }
+  return (
+    <div className="task-center-pending">
+      <Empty description={t('chat.taskCenter.pending.empty')} />
+    </div>
+  );
+}
+
+export function PendingPanel(props: PendingPanelProps) {
+  const { state } = props;
+  if (state.items.length === 0) return <EmptyPending {...props} />;
   return (
     <div className="task-center-pending">
       <ul className="task-center-pending-list">
@@ -223,9 +232,7 @@ export function PendingPanel(props: PendingPanelProps) {
             <HumanCard
               key={`human-${item.interaction_id}`}
               item={item}
-              submitting={state.submitting === item.interaction_id}
-              errorCode={state.submitting === null ? state.submitErrorCode : null}
-              answered={state.answered === item.interaction_id}
+              submission={state.submissions.get(item.interaction_id)}
               onRespond={props.onRespond}
             />
           ) : (

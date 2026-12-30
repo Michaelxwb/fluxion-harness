@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-import type { APIRequestContext, Page, Playwright } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
 import { request as playwrightRequest, test as base, expect } from '@playwright/test';
 
 /** 仓库根：`uv run` 与 PG 脚本都在这里执行（与其它域 spec 的 `execFileSync` 同口径）。 */
@@ -531,6 +531,7 @@ export class ConsoleAdminClient {
       data: { key: uniquePurpose(offset, 'member'), credential_id: credential.id, weight: 1, enabled: true },
       args: [model.id]
     });
+    waitForModelControl();
     return { modelId: model.id, credentialId: credential.id, apiKey };
   }
 
@@ -774,7 +775,7 @@ export async function seedMultiUserEntries(
  * 真实运行事实，新建入口在下一拍才可见。用真实 API 轮询（不是测试钩子），并保留显式超时失败。
  */
 export async function awaitEntryVisible(
-  playwright: Playwright,
+  playwright: PlaywrightRequester,
   stack: WebchatStack,
   token: string,
   entryId: string,
@@ -998,6 +999,26 @@ export function runPythonJson<T>(source: string): T {
   const stdout = runPython(source);
   const line = stdout.trim().split('\n').pop() ?? '';
   return JSON.parse(line) as T;
+}
+
+/** Runtime 就绪早于新租户的首次模型控制恢复，等真实 Redis 状态就绪后再发消息。 */
+function waitForModelControl(): void {
+  runPython(`
+import asyncio, os
+from muad_agent_runtime.infrastructure.model_control_store import ModelControlRedisStore
+from muad_common.redis_client import create_redis_client
+from muad_common.settings import SharedSettings
+
+async def wait():
+    settings = SharedSettings()
+    async with create_redis_client(settings.require_redis_url(), mode=settings.redis_mode) as client:
+        store = ModelControlRedisStore(client)
+        async with asyncio.timeout(30):
+            while await store.control_needs_recovery(os.environ["${WEBCHAT_ENV.tenant}"]):
+                await asyncio.sleep(0.1)
+
+asyncio.run(wait())
+`);
 }
 
 /**

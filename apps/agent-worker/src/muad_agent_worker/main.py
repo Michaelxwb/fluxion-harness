@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass
 
 import httpx
 from fastapi import FastAPI
@@ -16,11 +17,13 @@ from muad_api import (
     install_health_probes,
     validate_startup,
 )
+from muad_api.platform_settings import ConsolePlatformSettingsClient
 from muad_artifact_store import NfsArtifactStore
-from muad_common import SharedSettings, workspace_policy_from_settings
+from muad_common import SharedSettings, split_cluster_seeds, workspace_policy_from_settings
 from muad_common.db_counters import publish_db_counters
 from muad_common.leader_election import LeaderElector, build_leader_elector
 from muad_contracts import ScheduleStatus, TaskStatus
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from muad_logging import configure_logging, get_logger
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -36,10 +39,7 @@ from .api.schedules import router as schedules_router
 from .api.task_center import router as task_center_router
 from .api.tasks import router as tasks_router
 from .application.ports import (
-    ChannelTargetsClient,
     NullChannelTargetsClient,
-    NullPlatformSettingsClient,
-    PlatformSettingsClient,
 )
 from .application.schedule_retention import ScheduleRetentionLoop
 from .delivery.client import HttpWebchatInboxClient
@@ -51,10 +51,11 @@ from .infrastructure.channel_targets_client import ConsoleChannelTargetsClient
 from .infrastructure.db import dispose_engine, get_engine, get_session_factory
 from .infrastructure.http_clients import WorkerHttpPools, build_pool_client, build_worker_http_pools
 from .infrastructure.models.task import TaskExecution, TaskSchedule
-from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
+from .infrastructure.task_operation_client import DEFAULT_TIMEOUT_SEC as OPERATION_TIMEOUT_SEC
 from .infrastructure.wakeup_hint import (
     RedisWakeupNotifier,
     WakeupListener,
+    WakeupNotifier,
     create_wakeup_listener,
     create_wakeup_notifier,
 )
@@ -82,129 +83,119 @@ configure_logging(SERVICE_NAME)
 logger = get_logger("muad_agent_worker.main")
 
 
+type _Close = Callable[[], Awaitable[None]]
+type _Defer = Callable[[str, _Close], None]
+
+
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = SharedSettings()
     configure_agent_messages(settings.agent_messages_file)
-    # 启动快照：内部服务门控等热路径只读这一份，不逐请求重读 env/.env。
-    app.state.settings = settings
-    app.state.workspace_policy = workspace_policy_from_settings(settings)
-    # 启动期校验审核配置：非法域档位/取值立即失败，而不是等到第一个 Run。
-    # 校验通过后再打一条启动快照（F19/RULE-D9）：宽松档结构化日志 + 告警指标留痕。
     emit_startup_snapshot(AdjudicationConfigResolver.resolve(), source="env")
-    await validate_startup(
-        settings,
-        get_engine(),
-        None,
-        migrations_dir=settings.migrations_dir,
-    )
-    session_factory = get_session_factory()
-    _seeds = [
-        item.strip()
-        for item in (settings.redis_cluster_seeds or "").split(",")
-        if item.strip()
-    ]
-    wakeup_notifier = await create_wakeup_notifier(
-        settings.redis_url, mode=settings.redis_mode, seeds=_seeds
-    )
-    app.state.wakeup_notifier = wakeup_notifier
-    wakeup_listener = await create_wakeup_listener(
-        settings.redis_url, mode=settings.redis_mode, seeds=_seeds
-    )
-    cancel_hints = await create_cancel_hint_store(
-        settings.redis_url, mode=settings.redis_mode, seeds=_seeds
-    )
-    app.state.cancel_hints = cancel_hints
-    leader = build_leader_elector(
-        settings.redis_url, mode=settings.redis_mode, seeds=_seeds
-    )
-    app.state.leader_elector = leader
-    # 三个不变量维护循环的 PG 降级专用连接预算（独立于业务池，NullPool，每副本每 loop ≤1）。
-    fallback_engine = build_maintenance_fallback_engine(settings)
-    app.state.maintenance_fallback_engine = fallback_engine
-    # Redis 只是低延迟 hint：不可用时降级为 PG 扫描，不阻塞就绪；仅作为诊断详情上报。
-    app.state.wakeup_mode = "redis" if isinstance(wakeup_notifier, RedisWakeupNotifier) else "disabled"
-    # 出站分池：预算唯一来源是启动设置（§3.7），装配根建、装配根关，调用方只借用（TASK-095）。
-    pools = build_worker_http_pools(settings)
-    app.state.http_pools = pools
-    # Agentic 的 MCP 出站：与业务同预算、独立客户端（MCP 的 Accept/鉴权头逐会话设置，
-    # 不能与其它调用共用默认头）；装配根拥有并关闭。
-    agentic_mcp = build_pool_client(settings, "egress")
-    app.state.agentic_mcp = agentic_mcp
-    # 平台设置快照：任务创建/扇出与投递尝试两个边界各取一次（TASK-006），走控制池。
-    settings_client = ConsolePlatformSettingsClient(
-        settings.console_platform_url,
-        service_token=settings.internal_service_token,
-        client=pools.control,
-    )
-    app.state.platform_settings_client = settings_client
-    channel_targets_client: ChannelTargetsClient = ConsoleChannelTargetsClient(
-        settings.console_platform_url,
-        pools.control,
-        service_token=settings.internal_service_token,
-    )
-    app.state.channel_targets_client = channel_targets_client
-    background: list[asyncio.Task[None]] = []
-    supervisor: LoopSupervisor | None = None
-    try:
-        supervisor = _start_background(
-            app,
-            session_factory,
-            settings,
-            settings_client,
-            pools,
-            cancel_hints,
-            wakeup_listener,
-            agentic_mcp,
-            leader,
-            fallback_engine=fallback_engine,
-        )
-        supervisor.start()
-        background.append(asyncio.create_task(_db_counters_loop(), name="worker.db_counters"))
-        yield
-    finally:
-        for task in background:
-            task.cancel()
-        for task in background:
-            with suppress(asyncio.CancelledError):
-                await task
-        errors: list[Exception] = []
+    errors: list[Exception] = []
 
-        async def attempt(label: str, operation: Callable[[], Awaitable[None]]) -> None:
-            try:
-                await operation()
-            except Exception as exc:  # noqa: BLE001 - finish every shutdown resource
-                logger.warning(
-                    "worker_shutdown_resource_close_failed",
-                    extra={"resource": label, "error_type": type(exc).__name__},
-                )
-                errors.append(exc)
-
-        if supervisor is not None:
-            await attempt("supervisor", supervisor.aclose)
-        await attempt("wakeup_notifier", wakeup_notifier.aclose)
-        await attempt("wakeup_listener", wakeup_listener.aclose)
-        await attempt("leader", leader.aclose)
-        await attempt("cancel_hints", cancel_hints.aclose)
-        await attempt("settings_client", settings_client.aclose)
-        # 退出后不留真实 Setting 源：同进程再次进入（测试/多次 lifespan）回落到空对象，
-        # 否则一个已切断的 Console 会被后续请求当成"当前设置源"。
-        app.state.platform_settings_client = NullPlatformSettingsClient()
-        app.state.channel_targets_client = NullChannelTargetsClient()
-        app.state.agentic_mcp = None
-        await attempt("agentic_mcp", agentic_mcp.aclose)
-        await attempt("pools", pools.aclose)
-        app.state.http_pools = None
+    async def attempt(label: str, operation: _Close) -> None:
         try:
-            if fallback_engine is not None:
-                await attempt("fallback_engine", fallback_engine.dispose)
-            app.state.maintenance_fallback_engine = None
-        finally:
-            await dispose_engine()
-            # 测试/同进程重入不继承上一轮启动快照；生产退出后进程即结束。
-            app.state.settings = None
-        if errors:
-            raise errors[0]
+            await operation()
+        except Exception as exc:  # noqa: BLE001 - finish every shutdown resource
+            logger.warning(
+                "worker_shutdown_resource_close_failed",
+                extra={"resource": label, "error_type": type(exc).__name__},
+            )
+            errors.append(exc)
+
+    def defer(label: str, operation: _Close) -> None:
+        stack.push_async_callback(attempt, label, operation)
+
+    app.state.settings = settings
+    try:
+        async with AsyncExitStack() as stack:
+            app.state.workspace_policy = workspace_policy_from_settings(settings)
+            defer("engine", dispose_engine)
+            await validate_startup(settings, get_engine(), None, migrations_dir=settings.migrations_dir)
+            resources = await _open_resources(app, settings, defer)
+            supervisor = _start_background(app, resources, defer)
+            try:
+                supervisor.start()
+                counters = asyncio.create_task(_db_counters_loop(), name="worker.db_counters")
+                try:
+                    yield
+                finally:
+                    counters.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await counters
+            finally:
+                await attempt("supervisor", supervisor.aclose)
+    finally:
+        _clear_resources(app)
+    if errors:
+        raise errors[0]
+
+
+def _clear_resources(app: FastAPI) -> None:
+    # 同进程重入不能借到上一轮已关闭的连接。
+    app.state.platform_settings_client = NullPlatformSettingsClient()
+    app.state.channel_targets_client = NullChannelTargetsClient()
+    app.state.agentic_mcp = None
+    app.state.http_pools = None
+    app.state.maintenance_fallback_engine = None
+    app.state.wakeup_notifier = None
+    app.state.cancel_hints = None
+    app.state.leader_elector = None
+    app.state.settings = None
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerResources:
+    settings: SharedSettings
+    sessions: async_sessionmaker[AsyncSession]
+    settings_client: PlatformSettingsClient
+    pools: WorkerHttpPools
+    mcp: httpx.AsyncClient
+    cancel_hints: CancelHintStore
+    notifier: WakeupNotifier
+    listener: WakeupListener
+    leader: LeaderElector
+    fallback: AsyncEngine | None
+
+
+async def _open_resources(app: FastAPI, settings: SharedSettings, defer: _Defer) -> _WorkerResources:
+    url, mode = settings.redis_url, settings.redis_mode
+    seeds = split_cluster_seeds(settings.redis_cluster_seeds)
+    notifier = await create_wakeup_notifier(url, mode=mode, seeds=seeds)
+    defer("wakeup_notifier", notifier.aclose)
+    listener = await create_wakeup_listener(url, mode=mode, seeds=seeds)
+    defer("wakeup_listener", listener.aclose)
+    cancel_hints = await create_cancel_hint_store(url, mode=mode, seeds=seeds)
+    defer("cancel_hints", cancel_hints.aclose)
+    leader = build_leader_elector(url, mode=mode, seeds=seeds)
+    defer("leader", leader.aclose)
+    fallback = build_maintenance_fallback_engine(settings)
+    if fallback is not None:
+        defer("fallback_engine", fallback.dispose)
+    pools = build_worker_http_pools(settings)
+    defer("pools", pools.aclose)
+    # MCP 的会话鉴权与默认头不能和其它业务复用。
+    mcp = build_pool_client(settings, "egress")
+    defer("agentic_mcp", mcp.aclose)
+    target, token = settings.console_platform_url, settings.internal_service_token
+    settings_client = ConsolePlatformSettingsClient(
+        target, caller="worker", service_token=token, client=pools.control
+    )
+    defer("settings_client", settings_client.aclose)
+    app.state.channel_targets_client = ConsoleChannelTargetsClient(target, pools.control, service_token=token)
+    app.state.platform_settings_client = settings_client
+    app.state.agentic_mcp = mcp
+    app.state.http_pools = pools
+    app.state.maintenance_fallback_engine = fallback
+    app.state.leader_elector = leader
+    app.state.cancel_hints = cancel_hints
+    app.state.wakeup_notifier = notifier
+    app.state.wakeup_mode = "redis" if isinstance(notifier, RedisWakeupNotifier) else "disabled"
+    return _WorkerResources(
+        settings, get_session_factory(), settings_client, pools, mcp,
+        cancel_hints, notifier, listener, leader, fallback,
+    )
 
 
 async def _db_counters_loop() -> None:
@@ -213,138 +204,87 @@ async def _db_counters_loop() -> None:
         await asyncio.sleep(1.0)
 
 
-def _start_background(
-    app: FastAPI,
-    session_factory: async_sessionmaker[AsyncSession],
-    settings: SharedSettings,
-    settings_client: PlatformSettingsClient,
-    pools: WorkerHttpPools,
-    cancel_hints: CancelHintStore,
-    wakeup_listener: WakeupListener,
-    agentic_mcp: httpx.AsyncClient,
-    leader: LeaderElector,
-    *,
-    fallback_engine: AsyncEngine | None = None,
-) -> LoopSupervisor:
-    """装配各**独立**循环并交给监督器：领取、维护（回收）、调度、投递、结果发件互不排队尾。
-
-    所有出站客户端消费装配根注入的分池实例（控制=Console，业务=Gateway/Runtime），
-    不各自建池；每个循环是独立受监督任务，带自己的节拍（§3.2、§3.7）。
-    """
+def _worker_loop(resources: _WorkerResources, owner: str) -> WorkerLoop:
     # 延迟导入：Agentic 装配会拉入 Kernel 与 artifact cache（后者导入即建目录）。
     from .infrastructure.task_artifact_client import TaskArtifactClient
     from .worker.assembly import build_agentic_executor
 
+    settings = resources.settings
     artifacts = TaskArtifactClient(
         settings.agent_runtime_url,
         service_token=settings.internal_service_token,
-        client=pools.egress,
+        client=resources.pools.egress,
     )
     agentic = build_agentic_executor(
-        settings=settings,
-        sessions=session_factory,
-        pools=pools,
-        mcp_http=agentic_mcp,
-        settings_client=settings_client,
+        settings=settings, sessions=resources.sessions, pools=resources.pools,
+        mcp_http=resources.mcp, settings_client=resources.settings_client,
     )
-    instance_id = default_instance_id()
-    worker = WorkerLoop(
-        session_factory,
-        settings,
-        cancel_hints=cancel_hints,
-        wakeup=wakeup_listener,
-        settings_client=settings_client,
-        agentic=agentic,
-        operations=agentic.operations,
-        artifacts=artifacts,
-        instance_id=instance_id,
-        leader=leader,
-        fallback_engine=fallback_engine,
+    return WorkerLoop(
+        resources.sessions, settings,
+        cancel_hints=resources.cancel_hints,
+        wakeup=resources.listener, notifier=resources.notifier,
+        settings_client=resources.settings_client,
+        agentic=agentic, operations=agentic.operations, artifacts=artifacts,
+        instance_id=owner, leader=resources.leader, fallback_engine=resources.fallback,
     )
-    # 有界任务槽：上限来自每进程启动配置（§3.7 WORKER_EXECUTION_CONCURRENCY），装配根注入。
-    app.state.worker_loop = worker
-    scheduler = SchedulerLoop(
-        session_factory,
-        ConsoleResolveClient(
-            settings.console_platform_url,
-            pools.control,
-            service_token=settings.internal_service_token,
-        ),
-        settings,
-        settings_client=settings_client,
-        leader=leader,
-        owner=instance_id,
-        fallback_engine=fallback_engine,
-    )
-    app.state.scheduler_loop = scheduler
+
+
+def _delivery_loops(
+    resources: _WorkerResources,
+) -> tuple[DeliveryLoop, TaskMessageOutboxLoop, ResultDispatcher]:
+    settings, egress = resources.settings, resources.pools.egress
+    url, token = settings.agent_runtime_url, settings.internal_service_token
     delivery = DeliveryLoop(
-        session_factory,
-        settings,
-        settings_client=settings_client,
-        # 网页投递的受信入箱端口：网页"送达"以 Runtime 持久用户收件箱提交为准（TASK-068）。
-        webchat_inbox=HttpWebchatInboxClient(
-            settings.agent_runtime_url,
-            pools.egress,
+        resources.sessions, settings, settings_client=resources.settings_client,
+        webchat_inbox=HttpWebchatInboxClient(url, egress, service_token=token),
+        wakeup=resources.listener,
+    )
+    outbox = TaskMessageOutboxLoop(
+        resources.sessions, HttpMessageOutboxClient(url, egress, service_token=token),
+        settings, settings_client=resources.settings_client, wakeup=resources.listener,
+    )
+    results = _result_dispatcher(resources.sessions, egress, settings, wakeup=resources.listener)
+    return delivery, outbox, results
+
+
+def _start_background(app: FastAPI, resources: _WorkerResources, defer: _Defer) -> LoopSupervisor:
+    settings, sessions, leader = resources.settings, resources.sessions, resources.leader
+    owner = default_instance_id()
+    worker = _worker_loop(resources, owner)
+    defer("worker", worker.aclose)
+    scheduler = SchedulerLoop(
+        sessions,
+        ConsoleResolveClient(
+            settings.console_platform_url, resources.pools.control,
             service_token=settings.internal_service_token,
         ),
-        wakeup=wakeup_listener,
+        settings, settings_client=resources.settings_client, leader=leader, owner=owner,
+        wakeup=resources.listener, notifier=resources.notifier, fallback_engine=resources.fallback,
     )
-    app.state.delivery_loop = delivery
-    # Task 成功终态的消息发件箱：只把冻结事实交给 Runtime，发送由 message_delivery 泵完成。
-    message_outbox = TaskMessageOutboxLoop(
-        session_factory,
-        HttpMessageOutboxClient(
-            settings.agent_runtime_url,
-            pools.egress,
-            service_token=settings.internal_service_token,
-        ),
-        settings,
-        settings_client=settings_client,
-        wakeup=wakeup_listener,
-    )
-    app.state.message_outbox_loop = message_outbox
-    results = _result_dispatcher(
-        session_factory, pools.egress, settings, wakeup=wakeup_listener
-    )
-    app.state.result_dispatcher = results
-    # Human 提问超时：与 deadline sweep 并列的独立节拍，节拍沿用同一设置项（不另设同义键）。
+    delivery, outbox, results = _delivery_loops(resources)
     human_timeouts = HumanTimeoutLoop(
-        HumanTimeoutSweeper(session_factory),
-        interval_sec=settings.task_deadline_sweep_interval_sec,
-        leader=leader,
-        owner=instance_id,
-        fallback_engine=fallback_engine,
+        HumanTimeoutSweeper(sessions), interval_sec=settings.task_deadline_sweep_interval_sec,
+        leader=leader, owner=owner, fallback_engine=resources.fallback,
     )
-    app.state.human_timeout_loop = human_timeouts
-    # 调度历史保留清理：独立节拍（与 Runtime 的保留循环同一维护节拍来源），
-    # 每轮事务外取一次平台设置，再按租户有界删除（TASK-031）。
     retention = ScheduleRetentionLoop(
-        session_factory,
-        settings_client,
-        tenant_id=settings.default_tenant_id,
-        interval_sec=settings.run_reaper_interval_sec,
-        leader=leader,
-        owner=instance_id,
+        sessions, resources.settings_client, tenant_id=settings.default_tenant_id,
+        interval_sec=settings.run_reaper_interval_sec, leader=leader, owner=owner,
     )
-    app.state.schedule_retention_loop = retention
-    workspace_loop = _workspace_maintenance(
-        settings, session_factory, leader=leader, owner=instance_id
-    )
-    app.state.workspace_maintenance = workspace_loop
+    workspace = _workspace_maintenance(settings, sessions, leader=leader, owner=owner)
     supervisor = _supervisor(settings)
     _register_loops(
-        supervisor,
-        settings,
-        worker=worker,
-        scheduler=scheduler,
-        delivery=delivery,
-        message_outbox=message_outbox,
-        results=results,
-        human_timeouts=human_timeouts,
-        retention=retention,
-        workspace=workspace_loop,
-        session_factory=session_factory,
+        supervisor, settings, worker=worker, scheduler=scheduler, delivery=delivery,
+        message_outbox=outbox, results=results, human_timeouts=human_timeouts,
+        retention=retention, workspace=workspace, session_factory=sessions,
     )
+    app.state.worker_loop = worker
+    app.state.scheduler_loop = scheduler
+    app.state.delivery_loop = delivery
+    app.state.message_outbox_loop = outbox
+    app.state.result_dispatcher = results
+    app.state.human_timeout_loop = human_timeouts
+    app.state.schedule_retention_loop = retention
+    app.state.workspace_maintenance = workspace
     app.state.loop_supervisor = supervisor
     return supervisor
 
@@ -372,79 +312,40 @@ def _register_loops(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """登记独立循环；每个循环的停顿判据取它**自己的**节拍，不从别的循环借。"""
-    factor = settings.worker_loop_stale_factor
+    def add(name: str, body: LoopBody, interval: float, network: float = 0) -> None:
+        # Include normal sleep, one pool wait and the complete in-flight call budget.
+        budget = interval + settings.db_pool_timeout_sec + network
+        supervisor.add(name, body, stale_after_sec=max(interval * settings.worker_loop_stale_factor, budget))
 
-    def add(
-        name: str,
-        body: LoopBody,
-        interval_sec: float,
-        *,
-        stale_after_sec: float | None = None,
-    ) -> None:
-        supervisor.add(
-            name,
-            body,
-            stale_after_sec=stale_after_sec or interval_sec * factor,
-        )
-
-    # 一次真实投递可能跨 Gateway 有界等待 + Connector 往返 + HTTP 读写；循环在等结果，
-    # 不是停摆。判据必须覆盖单次网络调用的预算，否则监督器会把在飞尝试杀掉并留下
-    # PENDING 行（B-127 的恢复窗口因此被 lease 拖住）。
-    network_stale_sec = (
-        settings.egress_http_read_timeout_sec
-        + settings.delivery_stream_wait_sec
-        + settings.http_connect_timeout_sec
-        + 5.0
-    )
-
+    pool_connect = settings.http_connect_timeout_sec + settings.http_pool_timeout_sec
+    control = pool_connect + 2 * settings.control_http_read_timeout_sec
+    delivery_wait = control + pool_connect + 2 * settings.egress_http_read_timeout_sec
+    delivery_wait += settings.delivery_stream_wait_sec
     add("worker.claim", worker.run_forever, settings.worker_poll_interval_sec)
     add("worker.queue_depth", worker.run_queue_depth_forever, settings.worker_poll_interval_sec)
     add("worker.maintenance", worker.run_maintenance_forever, settings.run_reaper_interval_sec)
-    add("worker.async_sweep", worker.run_async_sweep_forever, settings.worker_poll_interval_sec)
-    add("worker.scheduler.fire", scheduler.run_fire_forever, settings.scheduler_poll_interval_sec)
-    add(
-        "worker.scheduler.deadline",
-        scheduler.run_sweep_forever,
-        settings.scheduler_poll_interval_sec,
-    )
-    add(
-        "worker.delivery",
-        delivery.run_forever,
-        settings.delivery_poll_interval_sec,
-        stale_after_sec=network_stale_sec,
-    )
-    add(
-        "worker.message_outbox",
-        message_outbox.run_forever,
-        settings.delivery_poll_interval_sec,
-        stale_after_sec=network_stale_sec,
-    )
-    add("worker.results", results.run_forever, settings.async_tool_dispatch_poll_sec)
-    add(
-        "worker.human_timeouts",
-        human_timeouts.run_forever,
-        settings.task_deadline_sweep_interval_sec,
-    )
-    add(
-        "worker.schedule_retention",
-        retention.run_forever,
-        settings.run_reaper_interval_sec,
-    )
+    # HTTPX scalar timeouts apply separately to pool, connect, write and read.
+    add("worker.async_sweep", worker.run_async_sweep_forever,
+        settings.worker_poll_interval_sec, 4 * OPERATION_TIMEOUT_SEC)
+    add("worker.scheduler.fire", scheduler.run_fire_forever,
+        settings.scheduler_poll_interval_sec, 2 * control)
+    add("worker.scheduler.deadline", scheduler.run_sweep_forever, settings.scheduler_poll_interval_sec)
+    add("worker.delivery", delivery.run_forever, settings.delivery_poll_interval_sec, delivery_wait)
+    add("worker.message_outbox", message_outbox.run_forever,
+        settings.delivery_poll_interval_sec, delivery_wait)
+    add("worker.results", results.run_forever,
+        settings.async_tool_dispatch_poll_sec, settings.async_tool_dispatch_timeout_sec)
+    add("worker.human_timeouts", human_timeouts.run_forever, settings.task_deadline_sweep_interval_sec)
+    add("worker.schedule_retention", retention.run_forever, settings.run_reaper_interval_sec)
     add(
         "worker.state_gauges",
         lambda: _task_state_gauges_loop(
-            session_factory,
-            settings.default_tenant_id,
-            interval_sec=settings.scheduler_poll_interval_sec,
+            session_factory, settings.default_tenant_id, interval_sec=settings.scheduler_poll_interval_sec,
         ),
         settings.scheduler_poll_interval_sec,
     )
     if workspace is not None:
-        add(
-            "worker.workspace.maintenance",
-            workspace.run_forever,
-            settings.run_reaper_interval_sec,
-        )
+        add("worker.workspace.maintenance", workspace.run_forever, settings.run_reaper_interval_sec)
 
 
 async def _task_state_gauges_loop(
@@ -480,6 +381,9 @@ async def _task_state_gauges(
                     ),
                 ).where(
                     TaskSchedule.tenant_id == tenant_id,
+                    TaskSchedule.status.in_(
+                        (ScheduleStatus.ACTIVE.value, ScheduleStatus.NEEDS_ATTENTION.value)
+                    ),
                     TaskSchedule.is_deleted.is_(False),
                 )
             )
@@ -495,6 +399,9 @@ async def _task_state_gauges(
                     ),
                 ).where(
                     TaskExecution.tenant_id == tenant_id,
+                    TaskExecution.status.in_(
+                        (TaskStatus.WAITING_HUMAN.value, TaskStatus.WAITING_EXTERNAL.value)
+                    ),
                     TaskExecution.is_deleted.is_(False),
                 )
             )
@@ -548,6 +455,11 @@ def _result_dispatcher(
     )
 
 
+def loop_readiness() -> bool:
+    supervisor: LoopSupervisor | None = getattr(app.state, "loop_supervisor", None)
+    return supervisor is None or supervisor.ready
+
+
 def artifact_storage_readiness() -> bool:
     """Worker 需要 NFS/Artifact 根目录可挂载；Skill 执行与缓存都依赖它。"""
     return NfsArtifactStore(SharedSettings().artifact_root).root.is_dir()
@@ -568,6 +480,7 @@ install_health_probes(
     {
         "database": database_readiness(get_engine),
         "artifact_storage": artifact_storage_readiness,
+        "worker_loops": loop_readiness,
     },
     detail=wakeup_detail,
 )

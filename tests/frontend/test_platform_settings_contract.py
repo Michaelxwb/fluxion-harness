@@ -99,6 +99,24 @@ def test_task_execution_timeout_is_an_editable_setting_with_schema_bounds() -> N
         assert translations[field["effect_key"]], locale
 
 
+def test_attachment_wait_explains_both_stages_and_total_limit() -> None:
+    groups = build_groups(PlatformSettings(), overrides={})
+    im = next(group for group in groups if group["key"] == "im")
+    fields = {item["path"]: item for item in im["fields"]}
+    field = fields["im.inbound_batch_media_wait_ms"]
+    for key in ("max_wait_ms", "media_wait_ms", "multi_quiet_ms"):
+        item = fields[f"im.inbound_batch_{key}"]
+        assert item["unit_key"] == "settings.unit.ms"
+        assert item["min"] < item["default"] < item["max"]
+    for locale, messages in _locales().items():
+        label, effect = messages[field["label_key"]], messages[field["effect_key"]]
+        assert isinstance(label, str) and isinstance(effect, str)
+        assert ("每阶段" if locale == "zh-CN" else "per stage") in label
+        assert ("两倍" if locale == "zh-CN" else "twice") in effect
+        assert messages[fields["im.inbound_batch_max_wait_ms"]["effect_key"]]
+        assert messages[fields["im.inbound_batch_multi_quiet_ms"]["effect_key"]]
+
+
 def test_settings_page_does_not_hardcode_field_or_group_lists() -> None:
     """分组与字段必须由 API 返回的元数据渲染，页面不得内联字段清单。
 

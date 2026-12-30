@@ -32,16 +32,6 @@ class PlatformUserRepository:
         )
         return user
 
-    async def get_status(self, tenant_id: str, user_id: uuid.UUID) -> str | None:
-        status: str | None = await self._session.scalar(
-            select(PlatformUser.status).where(
-                PlatformUser.id == user_id,
-                PlatformUser.tenant_id == tenant_id,
-                PlatformUser.is_deleted.is_(False),
-            )
-        )
-        return status
-
     async def list(
         self,
         tenant_id: str,

@@ -47,6 +47,7 @@ from ..infrastructure.models.runtime import (
     Conversation,
     RunRecord,
 )
+from ..infrastructure.notification_publisher import invalidate_notifications
 from .delivery_routes import delivery_route_of
 from .message_delivery import (
     MAX_DELIVERY_ATTACHMENTS,
@@ -56,6 +57,7 @@ from .message_delivery import (
     MessageDeliveryPayload,
     enqueue_message_delivery,
 )
+from .runtime_wakeup import arm_runtime_commit_callback
 
 logger = get_logger(__name__)
 
@@ -95,6 +97,14 @@ class RunNotificationReceipt:
     created_at: datetime
 
 
+def invalidate_after_commit(session: AsyncSession, tenant_id: str, user_id: uuid.UUID) -> None:
+    """同一主体在同一外层事务中的多处修改仅通知一次，回滚不通知。"""
+    arm_runtime_commit_callback(
+        session, key=f"notification:{tenant_id}:{user_id}",
+        callback=lambda: invalidate_notifications(tenant_id, user_id),
+    )
+
+
 async def write_run_notification(
     session: AsyncSession,
     *,
@@ -105,6 +115,7 @@ async def write_run_notification(
     task_id: uuid.UUID | None = None,
     artifact_ids: Sequence[uuid.UUID] = (),
     push_messages: bool = True,
+    publish_inline: bool = False,
 ) -> RunNotificationReceipt | None:
     """事务内写一条 Run 用户通知（调用方负责提交；失败即与终态一起整体回滚）。
 
@@ -113,8 +124,23 @@ async def write_run_notification(
     `push_messages=True` 是 Run 终态/等待的**唯一生产路径**：先在同事务写
     `message_delivery`（唯一 push 状态机），网页入箱行固定为 `NOT_REQUIRED`。
     """
-    state = DELIVERY_NOT_REQUIRED
-    _validate(kind=kind, delivery_state=state, task_id=task_id)
+    entry_id = await _prepare_delivery(session, run, kind, delivery_key, event_id, task_id, push_messages)
+    if entry_id is None:
+        return None
+    receipt = await _insert_notification(
+        session, run, entry_id, kind, delivery_key, event_id, task_id, artifact_ids,
+    )
+    if receipt.created and not publish_inline:
+        # 终态快路径会在提交后发布完整 DTO，其余路径（等待、任务结果等）唤起权威重核。
+        invalidate_after_commit(session, run.tenant_id, run.user_id)
+    return receipt
+
+
+async def _prepare_delivery(
+    session: AsyncSession, run: RunRecord, kind: str, delivery_key: str,
+    event_id: uuid.UUID | None, task_id: uuid.UUID | None, push_messages: bool,
+) -> uuid.UUID | None:
+    _validate(kind=kind, delivery_state=DELIVERY_NOT_REQUIRED, task_id=task_id)
     attribution = await _entry_id_of(session, run)
     requires_question_push = (
         push_messages and kind == KIND_RUN_WAITING_INPUT
@@ -144,6 +170,13 @@ async def write_run_notification(
         )
         if requires_question_push and not enqueued:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR, data={"reason": "human_question_not_enqueued"})
+    return entry_id
+
+
+async def _insert_notification(
+    session: AsyncSession, run: RunRecord, entry_id: uuid.UUID, kind: str, delivery_key: str,
+    event_id: uuid.UUID | None, task_id: uuid.UUID | None, artifact_ids: Sequence[uuid.UUID],
+) -> RunNotificationReceipt:
     existing = await _existing_receipt(session, run.tenant_id, delivery_key)
     if existing is not None:
         return existing
@@ -165,7 +198,7 @@ async def write_run_notification(
             event_id=event_id,
             task_id=task_id,
             artifact_ids=list(artifact_ids),
-            delivery_state=state,
+            delivery_state=DELIVERY_NOT_REQUIRED,
         )
         .on_conflict_do_nothing(index_elements=["tenant_id", "delivery_key"])
         .returning(ChannelNotification.id, ChannelNotification.create_time)
@@ -177,16 +210,8 @@ async def write_run_notification(
             return existing
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
     return RunNotificationReceipt(
-        id=row.id,
-        seq=seq,
-        created=True,
-        entry_id=entry_id,
-        conversation_id=run.conversation_id,
-        run_id=run.id,
-        user_id=run.user_id,
-        kind=kind,
-        event_id=event_id,
-        task_id=task_id,
+        id=row.id, seq=seq, created=True, entry_id=entry_id, conversation_id=run.conversation_id,
+        run_id=run.id, user_id=run.user_id, kind=kind, event_id=event_id, task_id=task_id,
         created_at=row.create_time or datetime.now(UTC),
     )
 
@@ -206,49 +231,73 @@ async def _enqueue_run_push(
     if event_id is None:
         logger.error("run_push_event_missing run_id=%s kind=%s", run.id, kind)
         return False
-    payload_json = await session.scalar(
-        sa.select(CanonicalEvent.payload_json).where(
-            CanonicalEvent.id == event_id,
-            CanonicalEvent.tenant_id == run.tenant_id,
-        )
+    scope = (
+        CanonicalEvent.tenant_id == run.tenant_id,
+        CanonicalEvent.conversation_id == run.conversation_id,
+        CanonicalEvent.run_id == run.id,
+        CanonicalEvent.is_deleted.is_(False),
     )
-    if payload_json is None:
+    # 与 Web 历史同源，只投影最新助手消息的附件。等待问题不读取助手消息。
+    attachments = (
+        sa.select(CanonicalEvent.payload_json["attachments"])
+        .where(*scope, CanonicalEvent.event_type == "ASSISTANT_MESSAGE")
+        .order_by(CanonicalEvent.seq.desc())
+        .limit(1)
+        .correlate(None)
+        .scalar_subquery()
+    ) if kind == KIND_RUN_COMPLETED else sa.null()
+    statement = sa.select(CanonicalEvent.payload_json, attachments.label("attachments")).where(
+        *scope, CanonicalEvent.id == event_id,
+    )
+    row = (await session.execute(statement)).one_or_none()
+    if row is None or row.payload_json is None:
         logger.error("run_push_event_not_found run_id=%s event_id=%s", run.id, event_id)
         return False
-    payload = payload_json or {}
+    message = _push_message(run.id, kind, delivery_key, row.payload_json, row.attachments)
+    if message is None:
+        return False
+    message_key, message_payload = message
+    await enqueue_message_delivery(
+        session, tenant_id=run.tenant_id, owner_type="RUN", owner_id=run.id, message_key=message_key,
+        kind=MESSAGE_KIND_HUMAN_QUESTION if kind == KIND_RUN_WAITING_INPUT else MESSAGE_KIND_TERMINAL,
+        route=route, payload=message_payload, message_id=run.input_message_id,
+        agent_id=run.agent_id, platform_user_id=run.user_id,
+    )
+    return True
+
+
+def _push_message(
+    run_id: uuid.UUID, kind: str, delivery_key: str, payload: dict[str, object], raw_attachments: object,
+) -> tuple[str, MessageDeliveryPayload] | None:
     interrupt_id: uuid.UUID | None = None
     if kind == KIND_RUN_WAITING_INPUT:
         try:
             interrupt_id = uuid.UUID(delivery_key.rsplit(":", 1)[-1])
         except ValueError:
-            logger.error("run_waiting_key_invalid run_id=%s key=%s", run.id, delivery_key)
-            return False
-        message_key = run_waiting_message_key(run.id, interrupt_id)
-        text = str(
-            payload.get("text_prompt")
-            or payload.get("prompt")
-            or _deliverable_text(payload)
-        )
+            logger.error("run_waiting_key_invalid run_id=%s key=%s", run_id, delivery_key)
+            return None
+        message_key = run_waiting_message_key(run_id, interrupt_id)
+        text = str(payload.get("text_prompt") or payload.get("prompt") or _deliverable_text(payload))
         status, error_code = "", None
         attachments: tuple[AttachmentRef, ...] = ()
         if not text.strip():
-            logger.error("run_waiting_question_missing run_id=%s", run.id)
-            return False
+            logger.error("run_waiting_question_missing run_id=%s", run_id)
+            return None
     else:
-        message_key = run_terminal_key(run.id)
+        message_key = run_terminal_key(run_id)
         text = _deliverable_text(payload)
-        attachments = await _terminal_attachments(session, run)
+        attachments = _terminal_attachments(raw_attachments, run_id)
         status = str(payload.get("status") or "")
         code = payload.get("error_code")
         error_code = code if isinstance(code, str) and code else None
     if len(text) > MAX_DELIVERY_TEXT_CHARS:
-        logger.warning("run_push_text_truncated run_id=%s kind=%s", run.id, kind)
+        logger.warning("run_push_text_truncated run_id=%s kind=%s", run_id, kind)
         text = text[:MAX_DELIVERY_TEXT_CHARS]
     if len(attachments) > MAX_DELIVERY_ATTACHMENTS:
-        logger.warning("run_push_attachments_truncated run_id=%s kind=%s", run.id, kind)
+        logger.warning("run_push_attachments_truncated run_id=%s kind=%s", run_id, kind)
         attachments = attachments[:MAX_DELIVERY_ATTACHMENTS]
     try:
-        message_payload = MessageDeliveryPayload(
+        return message_key, MessageDeliveryPayload(
             text=text,
             attachments=attachments,
             status=status,
@@ -256,26 +305,8 @@ async def _enqueue_run_push(
             interrupt_id=str(interrupt_id) if interrupt_id is not None else None,
         )
     except ValueError:
-        logger.error("run_push_payload_invalid run_id=%s kind=%s", run.id, kind)
-        return False
-    await enqueue_message_delivery(
-        session,
-        tenant_id=run.tenant_id,
-        owner_type="RUN",
-        owner_id=run.id,
-        message_key=message_key,
-        kind=(
-            MESSAGE_KIND_HUMAN_QUESTION
-            if kind == KIND_RUN_WAITING_INPUT
-            else MESSAGE_KIND_TERMINAL
-        ),
-        route=route,
-        payload=message_payload,
-        message_id=run.input_message_id,
-        agent_id=run.agent_id,
-        platform_user_id=run.user_id,
-    )
-    return True
+        logger.error("run_push_payload_invalid run_id=%s kind=%s", run_id, kind)
+        return None
 
 
 def _deliverable_text(payload: dict[str, object]) -> str:
@@ -286,22 +317,7 @@ def _deliverable_text(payload: dict[str, object]) -> str:
     return ""
 
 
-async def _terminal_attachments(
-    session: AsyncSession, run: RunRecord
-) -> tuple[AttachmentRef, ...]:
-    """终态消息附件与 Web 历史同源：最新 ASSISTANT_MESSAGE 的 `attachments`。"""
-    payload_json = await session.scalar(
-        sa.select(CanonicalEvent.payload_json)
-        .where(
-            CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.run_id == run.id,
-            CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
-            CanonicalEvent.is_deleted.is_(False),
-        )
-        .order_by(CanonicalEvent.seq.desc())
-        .limit(1)
-    )
-    raw = (payload_json or {}).get("attachments")
+def _terminal_attachments(raw: object, run_id: uuid.UUID) -> tuple[AttachmentRef, ...]:
     if not isinstance(raw, list):
         return ()
     attachments: list[AttachmentRef] = []
@@ -309,7 +325,7 @@ async def _terminal_attachments(
         try:
             attachments.append(AttachmentRef.model_validate(item))
         except (ValidationError, TypeError):
-            logger.warning("run_push_attachment_invalid run_id=%s", run.id)
+            logger.warning("run_push_attachment_invalid run_id=%s", run_id)
     return tuple(attachments)
 
 

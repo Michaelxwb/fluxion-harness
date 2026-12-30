@@ -24,18 +24,14 @@ DOM/React 交互留真实浏览器 E2E（S-101/E-101，TASK-112），`hooks/useC
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import SRC, bundle_with_semi_stub, run_harness, toolchain_problem
+
 API_DIR = SRC / "api"
 MODULE = SRC / "modules/webchat"
 AUTH_STATE_TS = MODULE / "authenticationState.ts"
@@ -45,9 +41,6 @@ SERVICE_TS = MODULE / "services/webchatApi.ts"
 CLIENT_TS = API_DIR / "client.ts"
 AUTH_SCOPE_TS = API_DIR / "authScope.ts"
 STREAM_TS = API_DIR / "stream.ts"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TOKEN_A = "muad-ut-canary-274-a-3f2c9d7a41b8"
 TOKEN_B = "muad-ut-canary-274-b-77e1b0c5d9aa"
@@ -674,18 +667,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_auth_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包认证状态机与模块 service，真实执行状态机与身份边界清理。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -721,28 +705,9 @@ def _run_auth_harness(tmp_path: Path) -> dict[str, Any]:
         harness = harness.replace(placeholder, value)
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'auth.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "auth.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")

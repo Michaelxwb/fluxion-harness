@@ -246,10 +246,8 @@ export function createSseFrameParser(options: SseFrameParserOptions): SseFramePa
   const accumulator: SseFrameAccumulator = { bytes: 0, cursor: null, event: null, dataLines: [] };
   let pending: Uint8Array = new Uint8Array(0);
 
-  const consumeLine = (lineBytes: Uint8Array, byteLength: number): void => {
-    accumulator.bytes += byteLength;
-    const line = decodeLine(lineBytes);
-    if (accumulator.bytes > maxFrameBytes) {
+  const checkSize = (size: number): void => {
+    if (size > maxFrameBytes) {
       pending = new Uint8Array(0);
       resetAccumulator(accumulator);
       throw new WebchatStreamError(
@@ -257,7 +255,12 @@ export function createSseFrameParser(options: SseFrameParserOptions): SseFramePa
         `SSE frame exceeds sse_event_max_bytes=${maxFrameBytes}`
       );
     }
-    applySseLine(accumulator, line, options.onFrame);
+  };
+
+  const consumeLine = (lineBytes: Uint8Array, byteLength: number): void => {
+    accumulator.bytes += byteLength;
+    checkSize(accumulator.bytes);
+    applySseLine(accumulator, decodeLine(lineBytes), options.onFrame);
   };
 
   return {
@@ -271,6 +274,7 @@ export function createSseFrameParser(options: SseFrameParserOptions): SseFramePa
         start = index + 1;
       }
       pending = pending.subarray(start);
+      checkSize(accumulator.bytes + pending.length);
     },
     end(): void {
       // EOF 时未收齐的帧丢弃：游标未推进，重连会重投；绝不把半帧当完整事件。
@@ -866,7 +870,7 @@ function readCursorWindow(value: unknown): WebchatCursorWindow | null {
   return Object.keys(window).length > 0 ? window : null;
 }
 
-async function streamErrorFromResponse(response: Response): Promise<WebchatStreamError> {
+export async function streamErrorFromResponse(response: Response): Promise<WebchatStreamError> {
   let envelope: { code?: unknown; data?: unknown } | null = null;
   try {
     envelope = (await response.json()) as { code?: unknown; data?: unknown };
@@ -890,7 +894,7 @@ function eventStreamUrl(runId: string, cursor: number): string {
   return `/api/v1/webchat/runs/${encodeURIComponent(runId)}/events${query}`;
 }
 
-function eventStreamHeaders(cursor: number): Record<string, string> {
+export function eventStreamHeaders(cursor: number): Record<string, string> {
   const scope = currentAuthScope();
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',

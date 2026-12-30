@@ -18,6 +18,7 @@ def _row(*, conversation_id: uuid.UUID) -> SimpleNamespace:
     return SimpleNamespace(
         id=uuid.uuid4(),
         version=1,
+        task_id=None,
         artifact_type="OUTPUT",
         conversation_id=conversation_id,
         media_type="application/zip",
@@ -101,7 +102,7 @@ async def test_local_stream_delivery_returns_delivered_receipt(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_local_stream_publication_failure_returns_failed_receipt(monkeypatch) -> None:
+async def test_local_stream_lost_commit_returns_unconfirmed_receipt(monkeypatch) -> None:
     async def fake_publish(*args, **kwargs):
         raise RuntimeError("db down")
 
@@ -114,8 +115,8 @@ async def test_local_stream_publication_failure_returns_failed_receipt(monkeypat
 
     receipt = await toolset.deliver_registered(_row(conversation_id=conversation_id))
 
-    assert receipt.outcome is DeliveryOutcome.FAILED
-    assert "可重试" in receipt.text
+    assert receipt.outcome is DeliveryOutcome.UNCONFIRMED
+    assert "暂时未知" in receipt.text
 
 
 @pytest.mark.asyncio
@@ -183,14 +184,14 @@ async def test_generic_export_redelivery_is_file_only(
     )
 
     async def load(_artifact_id: str):
-        return row
+        return row, None
 
     toolset = _toolset(
         conversation_id=conversation_id,
         route=DeliveryRouteInput(channel="WECOM", bot_id="bot", external_user_id="u"),
         delivery_client=SimpleNamespace(),
     )
-    monkeypatch.setattr(toolset, "_load", load)
+    monkeypatch.setattr(toolset, "_delivery_input", load)
     call = ToolCall(call_id="redelivery", name="deliver_artifact", arguments={})
     result = await toolset.deliver_artifact(
         {"artifact_id": str(row.id)}, call=call

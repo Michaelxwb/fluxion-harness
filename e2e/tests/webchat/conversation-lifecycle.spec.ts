@@ -139,7 +139,22 @@ test.describe('TASK-008 会话删除与附件格式', () => {
 
     await loginChat(page, user.entry.entryId, user.chatToken.token);
     await openConversation(page, user.entry.entryId, history.conversation_id);
+    const peer = await page.context().newPage();
+    await openConversation(peer, user.entry.entryId, history.conversation_id);
+    const peerItem = peer.locator(
+      `[data-testid="chat-sidebar-item"][data-conversation-id="${history.conversation_id}"]`
+    );
+    await expect(peerItem).toBeVisible();
+    const deletes: string[] = [];
+    peer.on('request', (req) => {
+      if (req.method() === 'DELETE') deletes.push(req.method());
+    });
     await deleteConversationViaUi(page, history.conversation_id);
+    await expect(peerItem).toHaveCount(0);
+    await expect(peer.getByTestId('chat-new-conversation')).toBeVisible();
+    await expect(peer).not.toHaveURL(/conversation=/);
+    expect(deletes).toHaveLength(0);
+    await peer.close();
 
     const item = page.locator(
       `[data-testid="chat-sidebar-item"][data-conversation-id="${history.conversation_id}"]`

@@ -71,8 +71,6 @@ def test_relation_controls_and_run_refresh_remain_in_details() -> None:
     ("learning/RunLearningPanel", "getRunLearningDiagnostics", 1),
     ("project-platform/PlatformCredentialTab", "listUsers", 1),
     ("user-identity/UserDetailTabs", "listAgentsForPicker", 1),
-    ("skill-management/SelectedUserTable", "listUsers", 1),
-    ("mcp-management/SelectedUserTable", "listUsers", 1),
     ("task-schedule/TaskPage", "listAgentsForPicker", 1),
     ("task-schedule/TaskPage", "listUsers", 1),
     ("task-schedule/TaskPage", "listSkills", 1),
@@ -86,3 +84,11 @@ def test_get_actions_without_inline_errors_request_visible_error_tips(
     assert all("errorTip: 'always'" in arguments for arguments in calls), (
         f"{path} 的 {call} 失败没有内联错误，必须显式保留全局提示"
     )
+
+
+@pytest.mark.parametrize("module", ["skill-management", "mcp-management"])
+def test_selected_user_candidate_errors_are_reported_by_the_current_view(module: str) -> None:
+    source = (SRC / "modules" / module / "SelectedUserTable.tsx").read_text()
+    calls = re.findall(r"\blistUsers\(([^;]*?)\)", source)
+    assert len(calls) == 1 and "errorTip: 'never'" in calls[0]
+    assert "Tips.error" in source

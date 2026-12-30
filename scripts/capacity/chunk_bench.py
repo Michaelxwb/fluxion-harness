@@ -3,7 +3,7 @@
 回答一个问题：模型增量从 SSE 字节到"增量事件入队"这段纯 CPU 路径，每个 chunk 到底花多少微秒？
 它**不启栈、不连数据库**：只在同一进程里喂合成 OpenAI SSE 帧，走真实的
 `OpenAICompatibleProvider._parse_stream` 与真实的 `_ExecutorEventEmitter`（含 `DeltaWindow`、
-有界队列握手），把"chunk 管线"从"每事件 DB 写"里剥出来。
+逐组提交确认），把"chunk 管线"从"每事件 DB 写"里剥出来。
 
 场景：
 
@@ -31,24 +31,27 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import statistics
 import sys
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
 
 import httpx
 from muad_agent_core.model import ModelRequest
-from muad_agent_core.model.openai_provider import OpenAICompatibleProvider
-from muad_agent_runtime.application.executor import ExecutorRequest, _ExecutorEventEmitter
+from muad_agent_core.model.openai_provider import (
+    DEFAULT_TIMEOUT_SEC,
+    OpenAICompatibleProvider,
+    _StreamProgress,
+)
+from muad_agent_runtime.application.executor import ExecutorRequest, _ExecutorEventEmitter, _QueuedGroup
 from muad_agent_runtime.application.model_call_trace import ModelCallTrace
 from muad_agent_runtime.application.run_events import DeltaWindow
 from muad_common import SharedSettings
+from muad_contracts import ResolvedAgent, ResolvedModel
 
 #: 探针同款增量：20 chunks/s × 10s，每块 12 字节。
 DEFAULT_CHUNKS = 200
@@ -60,6 +63,12 @@ TARGET_RUNTIME_PROCESSES = 2
 CHUNK_TEXT = "容量分片{index:03d}-"
 MODEL_NAME = "capacity-probe"
 _BENCH_REQUEST = ModelRequest(model_id=MODEL_NAME, messages=())
+_EMITTER_REQUEST = ExecutorRequest(
+    agent=ResolvedAgent(id=uuid.uuid4(), key=MODEL_NAME, revision=1, instructions=""),
+    model=ResolvedModel(id=uuid.uuid4(), model_id=MODEL_NAME, revision=1, base_url="http://127.0.0.1:1"),
+    input_text="",
+    is_cancel_requested=lambda: asyncio.sleep(0, result=False),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,13 +136,6 @@ async def _noop_delta(_text: str) -> None:
     return None
 
 
-async def _drain(queue: asyncio.Queue[Any]) -> None:
-    """队列消费者替身：只做握手，不写数据库——把 CPU 成本与持久化成本分开。"""
-    while True:
-        await queue.get()
-        queue.task_done()
-
-
 class _FakeClock:
     """注入 `DeltaWindow` 的单调时钟：按帧节拍推进，复现真实窗口的 flush 频率。"""
 
@@ -158,8 +160,15 @@ def _window(*, flush_bytes: int = 8192, clock: Callable[[], float] | None = None
     )
 
 
+async def _parse(
+    provider: OpenAICompatibleProvider, body: bytes, callback: Callable[[str], Awaitable[None]],
+) -> None:
+    progress = _StreamProgress(DEFAULT_TIMEOUT_SEC, phase="BODY")
+    await provider._parse_stream(_response(body), callback, progress, _BENCH_REQUEST)
+
+
 async def _parse_only(provider: OpenAICompatibleProvider, body: bytes) -> int:
-    await provider._parse_stream(_response(body), _noop_delta, _BENCH_REQUEST)
+    await _parse(provider, body, _noop_delta)
     return 0
 
 
@@ -169,7 +178,7 @@ async def _parse_window(provider: OpenAICompatibleProvider, body: bytes) -> int:
     async def callback(text: str) -> None:
         window.add(text)
 
-    await provider._parse_stream(_response(body), callback, _BENCH_REQUEST)
+    await _parse(provider, body, callback)
     return 0
 
 
@@ -180,39 +189,36 @@ async def _parse_emitter(
     flush_each: bool,
     chunk_interval_ms: int,
 ) -> int:
-    """真实 emitter 路径：窗口 → 有界队列 → 内存消费者（含 `queue.join()` 往返）。"""
-    queue: asyncio.Queue[Any] = asyncio.Queue()
+    """真实 emitter 路径包含窗口、逐组入队和内存消费者确认。"""
+    queue: asyncio.Queue[_QueuedGroup | None] = asyncio.Queue()
     clock = _FakeClock(chunk_interval_ms / 1000.0)
     window = _window(flush_bytes=1 if flush_each else 8192, clock=clock)
     emitter = _ExecutorEventEmitter(
         queue=queue,
         window=window,
-        request=cast(ExecutorRequest, SimpleNamespace(run_context=None)),
+        request=_EMITTER_REQUEST,
         model_trace=ModelCallTrace(audit_enabled=False),
     )
-    emitter._model_trace.begin()
-    consumer = asyncio.create_task(_drain(queue))
+    emitter._model_trace.begin(uuid.uuid4())
     emitted = 0
-    push = emitter.push
 
-    async def counting_push(event: Any) -> None:
+    async def drain() -> None:
         nonlocal emitted
-        emitted += 1
-        await push(event)
-
-    emitter.push = counting_push  # type: ignore[method-assign]
+        while True:
+            group = await queue.get()
+            if group is not None:  # None 只唤醒计时器。
+                emitted += len(group.events)
+                group.committed.set_result(None)
 
     async def callback(text: str) -> None:
         clock.advance()
         await emitter.on_delta(text)
 
-    try:
-        await provider._parse_stream(_response(body), callback, _BENCH_REQUEST)
+    async with asyncio.TaskGroup() as tasks:
+        consumer = tasks.create_task(drain())
+        await _parse(provider, body, callback)
         await emitter.flush_deltas()
-    finally:
         consumer.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await consumer
     return emitted
 
 

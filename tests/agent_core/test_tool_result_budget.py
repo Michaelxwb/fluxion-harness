@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
 from muad_agent_core.tools.result_budget import (
     PREVIEW_CAP_BYTES,
     RoundCandidate,
     derive_tool_result_budget,
+    preview_head_tail,
     select_round_persists,
 )
 from muad_contracts.platform_settings import CompactionSettings, ToolResultSettings
@@ -39,6 +41,17 @@ def test_preview_is_capped_and_zero_threshold_has_no_preview() -> None:
         )
     )
     assert (zero.preview_head_bytes, zero.preview_tail_bytes) == (0, 0)
+
+
+def test_preview_counts_only_complete_utf8_characters() -> None:
+    text = "🙂中🙂"
+    assert preview_head_tail("", head_bytes=0, tail_bytes=0) == ""
+    assert preview_head_tail(text, head_bytes=5, tail_bytes=6) == text
+    assert preview_head_tail(text, head_bytes=5, tail_bytes=5) == "🙂\n…（中间 3 字节已省略）…\n🙂"
+    assert preview_head_tail(text, head_bytes=4, tail_bytes=0) == "🙂\n…（中间 7 字节已省略）…\n"
+    for head, tail in ((-1, 16), (16, -1)):
+        with pytest.raises(ValueError, match="^preview head/tail bytes must be >= 0$"):
+            preview_head_tail(text, head_bytes=head, tail_bytes=tail)
 
 
 def test_largest_results_are_externalized_until_the_round_budget_is_met() -> None:

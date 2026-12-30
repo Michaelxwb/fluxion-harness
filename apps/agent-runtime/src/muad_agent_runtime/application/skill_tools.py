@@ -16,7 +16,8 @@ from typing import Any, Protocol
 from muad_agent_core.agent import AgentPolicy
 from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
 from muad_agent_core.messages import agent_message
-from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill, render_skill_entry
+from muad_agent_core.prompt import PromptSkill, prompt_skill
+from muad_agent_core.prompt.builder import catalog_lines
 from muad_agent_core.sandbox import (
     WORKSPACE_MOUNT,
     SandboxError,
@@ -41,10 +42,10 @@ from muad_agent_core.skill import (
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
-    apply_output_report,
     assess_skill_outputs,
     build_sandboxed_skill_executor,
     output_registration_report,
+    skill_tool_outcome,
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
@@ -57,14 +58,11 @@ from muad_agent_core.tools import (
     ToolAssembly,
     ToolCall,
     ToolCapability,
-    ToolConcurrency,
     ToolDefinition,
-    ToolEffect,
     ToolError,
     ToolRegistry,
     ToolResult,
     shell_outcome,
-    skill_result_outcome,
 )
 from muad_agent_core.tools.outcome import (
     BusinessStatus,
@@ -76,7 +74,11 @@ from muad_agent_core.tools.result import (
     completed_event,
     completed_from_result,
 )
-from muad_agent_tools.shared.execute import execute_definition, workspace_result
+from muad_agent_core.tools.result_budget import preview_head_tail
+from muad_agent_tools.runtime.drafts import draft_definition
+from muad_agent_tools.runtime.skills import search_skill_resource_definition
+from muad_agent_tools.shared.execute import execute_definition, skill_platform_keys, workspace_result
+from muad_agent_tools.shared.skills import skill_read_definitions
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache, SkillArtifactCacheError
@@ -97,6 +99,7 @@ from muad_contracts.skill_invocation import (
 )
 from muad_contracts.skill_results import SkillResultProfile, frozen_skill_result_contract
 from muad_logging import get_logger
+from muad_logging.redaction import redact_text
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.egress_attempt_audit import AttemptObserver
 from muad_platform_sdk.egress_ipc import InvocationEgressBroker, PlatformBaseURLLoader
@@ -106,6 +109,7 @@ from muad_platform_sdk.skill_access import (
     PlatformSessionReport,
     SkillPlatformContext,
     collect_workspace_platform_sessions,
+    failed_platform_keys,
 )
 from muad_platform_sdk.workspace_access import workspace_scope
 from muad_skill_sdk.skill_package import (
@@ -152,7 +156,6 @@ from .async_tools.local_skill_wait import (
     persist_local_skill_trust,
 )
 from .attachments.output_service import RegistrationExpired, RegistrationGuard
-from .attachments.tool_results import preview_head_tail
 from .draft_tools import SkillDraftTools
 from .local_skill_supervisor import (
     LocalSkillCompletion,
@@ -163,39 +166,12 @@ from .skill_invocation_guard import SkillContractError, guard_skill_invocation
 from .task_client import TaskSubmissionContext
 from .worker_errors import WorkerResponseError
 
-LOAD_SKILL_TOOL = "load_skill"
-READ_SKILL_RESOURCE_TOOL = "read_skill_resource"
-SEARCH_SKILL_RESOURCE_TOOL = "search_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
-SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
-LOAD_SKILL_DESCRIPTION = (
-    "Load a skill manifest, its SKILL.md instructions and a bounded resource index. "
-    "Use read_skill_resource or search_skill_resource for references."
-)
-READ_SKILL_RESOURCE_TOOL_DESCRIPTION = (
-    "Read a text file in a skill package by key and path, page by line. "
-    "Each page is also capped by bytes, so a short file with long lines still comes back "
-    "truncated. Continue with next_offset_line while truncated. "
-    "To locate a specific field or function, prefer search_skill_resource over reading the "
-    "whole file."
-)
-SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION = (
-    "Literal search inside one skill package text resource; returns line hits with optional context."
-)
-# 工具描述写清何时用；省略 query 列出全部（2026-11-21：空 query 曾把 Run 首轮判死）。
-SEARCH_SKILLS_DESCRIPTION = (
-    "Search the available skills by keyword (matches key, name and description); "
-    "omit query to list the catalog (bounded). The system prompt lists only the leading part "
-    "of the catalog; use this to find any skill that is not listed there. Returns catalog "
-    "entries, so a match can be passed straight to load_skill or execute target=skill."
-)
 
 SKILL_RESOURCE_NOT_FOUND = "SKILL_RESOURCE_NOT_FOUND"
 SKILL_EXECUTION_FAILED = "SKILL_EXECUTION_FAILED"
 BACKGROUND_SUBMIT_FAILED = "BACKGROUND_SUBMIT_FAILED"
-_STRING_SCHEMA: Mapping[str, Any] = {"type": "string"}
-_CATALOG_RESOURCE_KEY = "skills:catalog"
 logger = get_logger(__name__)
 
 
@@ -231,17 +207,6 @@ class DraftShellContext:
         for field_name in ("tenant_id", "owner_user_id", "agent_id", "run_id"):
             if not str(getattr(self, field_name)).strip():
                 raise ValueError(f"draft shell {field_name} must not be empty")
-
-
-def _catalog_resource_key(arguments: Mapping[str, Any]) -> str:
-    """技能目录是 Run 内不可变快照：所有检索读同一资源键（同键串行）。"""
-    return _CATALOG_RESOURCE_KEY
-
-
-def _skill_resource_key(arguments: Mapping[str, Any]) -> str | None:
-    """资源读取按 skill_key 锁定：同技能读取串行（共享包缓存），异技能可重叠。"""
-    key = arguments.get("skill_key")
-    return f"skill:{key}" if isinstance(key, str) and key else None
 
 
 class SkillToolError(ToolError):
@@ -416,14 +381,21 @@ class SkillToolSet:
         # 草稿 Shell 同样与已生效技能无关：用户可以在还没有任何已批准 Skill 时调试草稿。
         # 草稿工具与已生效技能无关：用户可能在还没有任何已批准 Skill 时创建第一份草稿。
         if self._draft_tools is not None:
-            for definition in self._draft_tools.definitions():
-                registry.register(definition)
+            registry.register(draft_definition(
+                self._draft_tools.dispatch, max_page_lines=MAX_RESOURCE_PAGE_LINES,
+            ))
         if not self._skills:
             # 一个生效技能都没有时，这几个工具**全都无从调用**（key 从哪来？），目录段也是空的
             # —— 模型只能猜一个 key，白跑一轮换回 `SKILL_NOT_EFFECTIVE`。能力不存在就不提供工具。
             return registry
-        for definition in self._definitions():
+        for definition in skill_read_definitions(
+            load=self.load_skill, search=self.search_skills, read=self.read_skill_resource,
+            max_page_lines=MAX_RESOURCE_PAGE_LINES, worker=False,
+        ):
             registry.register(definition)
+        registry.register(search_skill_resource_definition(
+            self.search_skill_resource, max_hits=MAX_SEARCH_HITS, max_context_lines=MAX_CONTEXT_LINES,
+        ))
         assembly = ToolAssembly(registry)
         assembly.require(
             ToolCapability.SKILL_CATALOG,
@@ -437,31 +409,8 @@ class SkillToolSet:
             assembly.require(ToolCapability.DRAFT)
         return registry
 
-    def _execute_write_targets(self, arguments: Mapping[str, Any]) -> frozenset[str]:
-        """Resolve the resource family for the unified execute entry."""
-        target = arguments.get("target")
-        if target == "skill":
-            key = arguments.get("skill_key")
-            if not isinstance(key, str) or not key:
-                return frozenset({"skill"})
-            targets = {f"skill:{key}"}
-            skill = self._skills.get(key)
-            if skill is not None:
-                targets.update(
-                    f"platform:{platform_key}"
-                    for platform_key in skill_platform_keys(skill.frontmatter)
-                )
-            return frozenset(targets)
-        if target == "draft":
-            draft_id = arguments.get("draft_id")
-            return frozenset(
-                {f"draft:{draft_id}" if isinstance(draft_id, str) and draft_id else "draft"}
-            )
-        if target == "workspace":
-            return frozenset({"workspace"})
-        return frozenset({"execute"})
-
     def _execute_definition(self) -> ToolDefinition:
+        context = self._workspace_shell_context
         return execute_definition(
             skill=self.execute_skill if self._skills else None,
             draft=self.skill_draft_shell if self._draft_shell and self._draft_shell_context else None,
@@ -469,7 +418,9 @@ class SkillToolSet:
             if self._workspace_shell and self._workspace_shell_context
             else None,
             platforms=bool(self._platform_context and self._platform_context.service_token),
-            write_targets=self._execute_write_targets,
+            manifests={key: skill.frontmatter for key, skill in self._skills.items()},
+            workspace_target=f"workspace:{context.user_id}:{context.agent_id}" if context else "workspace",
+            workspace_platforms=self._platform_context.platform_keys if self._platform_context else (),
             retry_safety=self._async_retry_safety,
         )
 
@@ -622,7 +573,7 @@ class SkillToolSet:
         看不见 key 就等于不存在。数据本来就在手上（`self._skills` 是全量），所以这里只是一次
         本地过滤——不查库、不新增端点。
 
-        省略/空 `query` 等于列出全部（空词表的 AND 命中所有技能），同样受 `bounded_catalog`
+        省略/空 `query` 等于列出全部（空词表的 AND 命中所有技能），同样受 `catalog_lines`
         收口。用户问「我有哪些技能」时模型没有任何关键词可用，拒绝空查询只会把一次正常提问变成
         一次失败；非字符串查询则按可纠正的校验错误**返回**（不抛异常，避免被当成确定性失败）。
         """
@@ -635,14 +586,15 @@ class SkillToolSet:
                 "query must be a string",
                 retryable=True,
             )
-        terms = [term for term in query.casefold().split() if term]
-        matches = tuple(skill for skill in self._catalog() if _matches(skill, terms))
-        kept, dropped = bounded_catalog(matches)
+        terms = query.casefold().split()
+        catalog = self._catalog()
+        matches = tuple(skill for skill in catalog if _matches(skill, terms)) if terms else catalog
+        lines = catalog_lines(matches)
         result: dict[str, Any] = {
             "total_matches": len(matches),
-            "skills": [render_skill_entry(skill) for skill in kept],
+            "skills": lines,
         }
-        if dropped:
+        if len(lines) < len(matches):
             # 结果同样有上限：否则技能一多，"检索"只是把上下文膨胀从提示词搬进工具结果。
             result["truncated"] = True
             result["hint"] = "only the leading matches are shown; narrow the query"
@@ -660,13 +612,9 @@ class SkillToolSet:
             raise SkillToolError("WORKSPACE_UNAVAILABLE", "workspace shell is not configured")
         try:
             command = _require_string(arguments, "command")
-            cwd = arguments.get("cwd", WORKSPACE_MOUNT)
-            if not isinstance(cwd, str) or not cwd.strip():
-                raise SkillToolError(
-                    ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string"
-                )
+            cwd = _workspace_cwd(arguments)
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
-            platform = self._workspace_session_context()
+            platform = self._platform_context
             result = await runner.run(
                 WorkspaceShellRequest(
                     tenant_id=context.tenant_id,
@@ -674,7 +622,7 @@ class SkillToolSet:
                     agent_id=context.agent_id,
                     execution_id=_workspace_execution_id(context.run_id, call.call_id),
                     command=command,
-                    cwd=cwd.strip(),
+                    cwd=cwd,
                     timeout_sec=timeout_sec,
                     run_id=context.run_id,
                     platform_context=platform,
@@ -696,11 +644,6 @@ class SkillToolSet:
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
         return workspace_result(result, context.locale)
-
-    def _workspace_session_context(self) -> SkillPlatformContext | None:
-        if self._platform_context is None:
-            return None
-        return self._platform_context
 
     async def _list_workspace_sessions(
         self, platform: SkillPlatformContext, call_id: str,
@@ -724,7 +667,7 @@ class SkillToolSet:
         """Run a command in the same workspace with explicitly selected platform sessions."""
         runner = self._workspace_shell
         context = self._workspace_shell_context
-        platform = self._workspace_session_context()
+        platform = self._platform_context
         if runner is None or context is None or platform is None:
             raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
         try:
@@ -732,15 +675,11 @@ class SkillToolSet:
             platform = replace(platform, platform_keys=selected, authorize_selection=True)
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
             platform, broker = await self._workspace_platform_scope(platform, call_id, timeout_sec)
-            cwd = arguments.get("cwd", WORKSPACE_MOUNT)
-            if not isinstance(cwd, str) or not cwd.strip():
-                raise SkillToolError(
-                    ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string"
-                )
+            cwd = _workspace_cwd(arguments)
             result = await runner.run(WorkspaceShellRequest(
                 tenant_id=context.tenant_id, user_id=context.user_id, agent_id=context.agent_id,
                 execution_id=_workspace_execution_id(context.run_id, call_id), run_id=context.run_id,
-                command=_require_string(arguments, "command"), cwd=cwd.strip(),
+                command=_require_string(arguments, "command"), cwd=cwd,
                 timeout_sec=timeout_sec,
                 platform_context=platform, egress_broker=broker,
                 quota_exempt=context.quota_exempt,
@@ -754,17 +693,11 @@ class SkillToolSet:
         except (WorkspaceError, SkillExecutionError) as exc:
             raise ToolError(exc.code, exc.message) from exc
         except PlatformAuthError as exc:
-            failed = _failed_platform_keys(exc.platform_sessions)
+            failed = failed_platform_keys(exc.platform_sessions)
             message = "platform session unavailable"
             if failed:
                 message = f"{message}: {', '.join(failed)}"
-            raise ToolError(
-                exc.code,
-                message,
-                platform_sessions=exc.platform_sessions,
-            ) from exc
-        except SkillToolError:
-            raise
+            raise ToolError(exc.code, message, platform_sessions=exc.platform_sessions) from exc
         except (RedisError, RedisClusterException) as exc:
             raise ToolError(
                 "PLATFORM_SESSION_STORE_UNAVAILABLE", "platform session store unavailable"
@@ -818,7 +751,7 @@ class SkillToolSet:
                 error_payload["error"]["retryable"] = True
             if exc.result is not None:
                 error_payload["stdout"] = exc.result.stdout
-                error_payload["stderr"] = exc.result.stderr
+                error_payload["stderr"] = redact_text(exc.result.stderr)
                 error_payload["exit_code"] = exc.result.exit_code
                 error_payload["output_truncated"] = exc.result.output_truncated
             if exc.platform_sessions:
@@ -833,7 +766,7 @@ class SkillToolSet:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
         payload: dict[str, Any] = {
             "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stderr": redact_text(result.stderr),
             "exit_code": result.exit_code,
             "duration_ms": result.duration_ms,
             "changed_files": list(result.changed_files),
@@ -855,85 +788,6 @@ class SkillToolSet:
     def _catalog(self) -> tuple[PromptSkill, ...]:
         """全部生效技能 → 目录条目，顺序与提示词目录一致（`sort_order, key`）。"""
         return tuple(prompt_skill(skill) for skill in self._skills.values())
-
-    def _definitions(self) -> tuple[ToolDefinition, ...]:
-        return (
-            ToolDefinition(
-                name=SEARCH_SKILLS_TOOL,
-                description=SEARCH_SKILLS_DESCRIPTION,
-                input_schema=_input_schema({"query": _STRING_SCHEMA}, ()),
-                effect=ToolEffect.READ,
-                handler=self.search_skills,
-                capabilities=frozenset({ToolCapability.SKILL_CATALOG}),
-                # 内容投递：返回的目录条目就是要给模型读的，不得被大结果外置换成预览
-                externalizable_result=False,
-                # 只读过滤：目录来自不可变的 Run 内技能快照，同资源键的检索之间串行（同资源锁）。
-                concurrency=ToolConcurrency.PARALLEL_READ,
-                resource_key=_catalog_resource_key,
-            ),
-            ToolDefinition(
-                name=LOAD_SKILL_TOOL,
-                description=LOAD_SKILL_DESCRIPTION,
-                input_schema=_input_schema({"skill_key": _STRING_SCHEMA}, ("skill_key",)),
-                effect=ToolEffect.READ,
-                handler=self.load_skill,
-                capabilities=frozenset({ToolCapability.SKILL_INSTRUCTIONS}),
-                # 内容投递：返回的 SKILL.md 正文**就是要给模型读的**，不得被大结果外置截成预览
-                externalizable_result=False,
-            ),
-            ToolDefinition(
-                name=READ_SKILL_RESOURCE_TOOL,
-                description=READ_SKILL_RESOURCE_TOOL_DESCRIPTION,
-                input_schema=_input_schema(
-                    {
-                        "skill_key": _STRING_SCHEMA, "path": _STRING_SCHEMA,
-                        "offset_line": {"type": "integer", "minimum": 0},
-                        "limit_lines": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": MAX_RESOURCE_PAGE_LINES,
-                        },
-                    },
-                    ("skill_key", "path"),
-                ),
-                effect=ToolEffect.READ,
-                handler=self.read_skill_resource,
-                capabilities=frozenset({ToolCapability.SKILL_RESOURCE}),
-                # 同上：references 正文同样属于内容投递
-                externalizable_result=False,
-                # 只读文件读取：按 skill_key 隔离资源锁（会写本工具的包缓存，异技能才可重叠）。
-                concurrency=ToolConcurrency.PARALLEL_READ,
-                resource_key=_skill_resource_key,
-            ),
-            ToolDefinition(
-                name=SEARCH_SKILL_RESOURCE_TOOL,
-                description=SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION,
-                input_schema=_input_schema(
-                    {
-                        "skill_key": _STRING_SCHEMA,
-                        "path": _STRING_SCHEMA,
-                        "query": _STRING_SCHEMA,
-                        "max_hits": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": MAX_SEARCH_HITS,
-                        },
-                        "context_lines": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": MAX_CONTEXT_LINES,
-                        },
-                    },
-                    ("skill_key", "path", "query"),
-                ),
-                effect=ToolEffect.READ,
-                handler=self.search_skill_resource,
-                capabilities=frozenset({ToolCapability.SKILL_RESOURCE}),
-                externalizable_result=False,
-                concurrency=ToolConcurrency.PARALLEL_READ,
-                resource_key=_skill_resource_key,
-            ),
-        )
 
     def _require_skill(self, arguments: Mapping[str, Any]) -> ResolvedSkill:
         key = arguments.get("skill_key")
@@ -1113,8 +967,8 @@ class SkillToolSet:
                 started_at = monotonic()
                 task = asyncio.create_task(execution)
                 try:
-                    done, _ = await asyncio.wait({task}, timeout=config.grace_sec)
-                    if not done:
+                    await config.wait_inline(call_id, task)
+                    if not task.done():
                         handed_off = await self._hand_off_local_wait(
                             task, cancel_event, started_at=started_at, skill=skill,
                             input_data=input_data, call_id=call_id, tool_name=tool_name, argv=argv,
@@ -1127,7 +981,7 @@ class SkillToolSet:
                     raise
                 if handed_off:
                     return ToolResult(content="", deferred=True)
-                if not done:
+                if not task.done():
                     return await self._stop_local_for_human_conflict(task, call_id=call_id)
                 result = await task
             return await self._complete_inline(
@@ -1568,7 +1422,7 @@ class SkillToolSet:
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning(
                 "skill_workspace_release_failed execution_id=%s error=%s",
-                lease.execution_id,
+                lease.record.execution_id,
                 type(exc).__name__,
             )
 
@@ -1766,13 +1620,11 @@ def _draft_shell_request(
     )
 
 
-def _input_schema(properties: Mapping[str, Any], required: Sequence[str]) -> dict[str, Any]:
-    return {
-        "type": "object",
-        "properties": dict(properties),
-        "required": list(required),
-        "additionalProperties": False,
-    }
+def _workspace_cwd(arguments: Mapping[str, object]) -> str:
+    cwd = arguments.get("cwd", WORKSPACE_MOUNT)
+    if not isinstance(cwd, str) or not cwd.strip():
+        raise SkillToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string")
+    return cwd.strip()
 
 
 def _require_string(arguments: Mapping[str, Any], key: str) -> str:
@@ -1905,7 +1757,7 @@ def _skill_exit_reason(result: SkillExecutionResult) -> str:
 
 def _local_skill_trust(
     result: SkillExecutionResult,
-    outputs: Sequence[Mapping[str, Any]],
+    outputs: Sequence[Mapping[str, object]],
     *,
     execution_id: str,
     workspace: Path | None,
@@ -1916,20 +1768,18 @@ def _local_skill_trust(
     items: list[JsonValue] = []
     for output in result.outputs:
         entry = by_path.get(output.relative_path, {})
-        items.append(
-            {
-                "relative_path": output.relative_path,
-                "workspace_relative_path": _workspace_relative_output_path(
-                    workspace, output, managed_dir=managed_dir
-                ),
-                "size": output.size,
-                "checksum": output.checksum,
-                "artifact_id": (
-                    str(entry["artifact_id"]) if entry.get("artifact_id") else None
-                ),
-                "error": str(entry["error"]) if entry.get("error") else None,
-            }
-        )
+        item: dict[str, JsonValue] = {
+            "relative_path": output.relative_path,
+            "workspace_relative_path": _workspace_relative_output_path(
+                workspace, output, managed_dir=managed_dir
+            ),
+            "size": output.size,
+            "checksum": output.checksum,
+        }
+        for key in ("artifact_id", "error"):
+            if value := entry.get(key):
+                item[key] = str(value)
+        items.append(item)
     return {
         "execution_id": execution_id,
         "workspace_relative_dir": managed_dir,
@@ -1958,13 +1808,6 @@ def _registration_records(
     )
 
 
-def _outcome_with_output_report(
-    outcome: ExecutionOutcome,
-    report: OutputRegistrationReport,
-) -> ExecutionOutcome:
-    return apply_output_report(outcome, report)
-
-
 def _skill_tool_result(
     result: SkillExecutionResult,
     outputs: Sequence[Mapping[str, Any]],
@@ -1973,28 +1816,10 @@ def _skill_tool_result(
 ) -> ToolResult:
     if result.platform_window_limited:
         return _window_limited_result(result, outputs)
-    outcome = skill_result_outcome(
-        status=str(result.status),
-        stdout=result.stdout,
-        stderr=result.stderr,
-        result=result.result,
-        exit_code=result.exit_code,
-        output_truncated=result.output_truncated,
-        execution_status=result.execution_status,
-        business_conclusion=result.business_conclusion,
-        result_error_code=result.result_error_code,
-        execution_started=result.execution_started,
-        output_notice=result.output_notice,
-        profile_failure_cause=(
-            result.profile_failure_cause.value
-            if result.profile_failure_cause is not None
-            else None
-        ),
-    )
     report = output_registration_report(
         result, _registration_records(outputs), tool_call_id=call_id
     )
-    outcome = _outcome_with_output_report(outcome, report)
+    outcome = skill_tool_outcome(result, report)
     return ToolResult(
         content=_execution_payload(result, outputs, outcome, report=report),
         outcome=outcome,
@@ -2043,7 +1868,7 @@ def _execution_payload(
     payload: dict[str, Any] = {
         "status": result.status.value,
         "stdout": result.stdout,
-        "stderr": result.stderr,
+        "stderr": redact_text(result.stderr),
         "result": result.result,
         "duration_ms": result.duration_ms,
         "exit_code": result.exit_code,
@@ -2133,27 +1958,3 @@ def _workspace_quota_error(exc: WorkspaceQuotaExceeded, locale: str) -> ToolErro
         detail=detail,
         diagnostic={"detail": detail},
     )
-
-
-def _failed_platform_keys(report: Mapping[str, object] | None) -> tuple[str, ...]:
-    """Point the model at the platform(s) that actually failed, not the first key."""
-    if not isinstance(report, Mapping):
-        return ()
-    platforms = report.get("platforms")
-    if not isinstance(platforms, list):
-        return ()
-    keys: list[str] = []
-    for item in platforms:
-        if not isinstance(item, Mapping) or item.get("available") is not False:
-            continue
-        key = item.get("key")
-        if isinstance(key, str) and key:
-            keys.append(key)
-    return tuple(dict.fromkeys(keys))
-
-
-def skill_platform_keys(frontmatter: Mapping[str, Any]) -> tuple[str, ...]:
-    value = frontmatter.get("platforms", [])
-    if not isinstance(value, list) or any(not isinstance(k, str) or not k for k in value):
-        raise SkillToolError("SKILL_PLATFORMS_INVALID", "Skill platforms must be a list of platform keys")
-    return tuple(dict.fromkeys(value))

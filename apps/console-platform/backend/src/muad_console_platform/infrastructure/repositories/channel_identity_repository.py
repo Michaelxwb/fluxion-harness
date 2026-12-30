@@ -1,17 +1,70 @@
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from muad_contracts.enums import OUTBOUND_CHANNELS
-from sqlalchemy import func, select
+from sqlalchemy import and_, false, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.channel import BotAccount, ChannelIdentity
-from ..models.control import PlatformUser
+from ..models.control import AgentAccessGrant, PlatformUser
+from .agent_access_grant_repository import active_grant_query
+
+PLATFORM_USER_STATUS_ACTIVE = "ACTIVE"
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelResolution:
+    entry_id: uuid.UUID
+    agent_id: uuid.UUID
+    platform_user_id: uuid.UUID | None
+    authorized: bool
 
 
 class ChannelIdentityRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def resolve(
+        self, tenant_id: str, channel: str, bot_id: str, external_user_id: str
+    ) -> ChannelResolution | None:
+        # 只有入口不可用时才缺行。授权失效仍返回原绑定，身份失效仍返回入口。
+        authorized = (
+            active_grant_query(tenant_id, ChannelIdentity.platform_user_id, BotAccount.agent_id)
+            .join(PlatformUser, PlatformUser.id == AgentAccessGrant.user_id)
+            .where(
+                PlatformUser.tenant_id == tenant_id,
+                PlatformUser.is_deleted.is_(False),
+                PlatformUser.status == PLATFORM_USER_STATUS_ACTIVE,
+            )
+            .exists()
+        )
+        statement = (
+            select(BotAccount.id, BotAccount.agent_id, ChannelIdentity.platform_user_id, authorized)
+            .select_from(BotAccount)
+            .outerjoin(
+                ChannelIdentity,
+                and_(
+                    ChannelIdentity.bot_account_id == BotAccount.id,
+                    ChannelIdentity.tenant_id == tenant_id,
+                    ChannelIdentity.channel == channel,
+                    ChannelIdentity.external_user_id == external_user_id,
+                    ChannelIdentity.is_deleted == false(),
+                ),
+            )
+            .where(
+                BotAccount.tenant_id == tenant_id,
+                BotAccount.bot_id == bot_id,
+                BotAccount.enabled.is_(True),
+                BotAccount.is_deleted == false(),
+            )
+            .limit(1)
+        )
+        row = (await self._session.execute(statement)).first()
+        if row is None:
+            return None
+        entry_id, agent_id, user_id, allowed = row
+        return ChannelResolution(entry_id, agent_id, user_id, allowed)
 
     async def find(
         self,

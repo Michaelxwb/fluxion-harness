@@ -291,16 +291,16 @@ class _RoutingExecutor:
         return {"status": "SUCCEEDED", "result": {"ok": True}, "stderr": "", "exit_code": 0}
 
 
-class _CountingClaimer:
+class _CountingClaimer(TaskClaimer):
     """真实 `TaskClaimer` 的计数包装：证明「没有本地槽就没有 PG 领取」。"""
 
     def __init__(self, factory: async_sessionmaker[AsyncSession], settings: SharedSettings) -> None:
-        self._inner = TaskClaimer(factory, settings)
+        super().__init__(factory, settings)
         self.calls: list[str] = []
 
     async def claim_one(self, instance_id: str, *, now: datetime | None = None) -> TaskExecution | None:
         self.calls.append(instance_id)
-        return await self._inner.claim_one(instance_id, now=now)
+        return await super().claim_one(instance_id, now=now)
 
 
 class _StaticArtifactResolver:
@@ -689,7 +689,6 @@ async def test_b233_local_slot_release_wakes_claim_wait(isolated_worker) -> None
     """没有新 Redis hint 时，本地槽位释放也能结束等待并立即补位。"""
     loop = WorkerLoop(
         isolated_worker,
-        wakeup=SimpleNamespace(wait=lambda timeout: asyncio.sleep(3600), aclose=lambda: asyncio.sleep(0)),
         instance_id="worker-local-release",
     )
     started = asyncio.Event()
@@ -697,11 +696,11 @@ async def test_b233_local_slot_release_wakes_claim_wait(isolated_worker) -> None
     async def supervise(_task: Any) -> None:
         started.set()
 
-    task = SimpleNamespace(id=uuid.uuid4())
+    task = SimpleNamespace(id=uuid.uuid4(), lease_epoch=1)
     admitted = await loop._slots.claim_and_start(lambda: asyncio.sleep(0, result=task), supervise)
     assert admitted is task
     await asyncio.wait_for(started.wait(), timeout=5)
-    await asyncio.wait_for(loop._wait_for_work(), timeout=1)
+    await asyncio.wait_for(loop._wait_for_work(asyncio.Event()), timeout=1)
 
 
 async def test_b233_pool_close_reports_slots_that_do_not_stop() -> None:
@@ -714,6 +713,7 @@ async def test_b233_pool_close_reports_slots_that_do_not_stop() -> None:
 
     class _DummyTask:
         id = uuid.uuid4()
+        lease_epoch = 1
 
     async def claim() -> _DummyTask:
         return _DummyTask()
@@ -733,3 +733,100 @@ async def test_b233_pool_close_reports_slots_that_do_not_stop() -> None:
         await pool.close()
     stop.set()
     await _wait_for(lambda: pool.execution_count == 0, timeout=5)
+
+
+async def test_one_round_only_starts_initial_vacancies(
+    isolated_worker: async_sessionmaker[AsyncSession],
+) -> None:
+    """持续积压时，让前一条短任务在下一次领取中完成，轮初额度仍然有效。"""
+    settings = _settings(worker_execution_concurrency=2)
+    executor = _RoutingExecutor()
+    rows = [await _seed_task(isolated_worker, priority=i + 1) for i in range(5)]
+    for row in rows:
+        executor.release(row.id)
+
+    class ClaimAfterRelease(TaskClaimer):
+        async def claim_one(self, instance_id: str, *, now: datetime | None = None) -> TaskExecution | None:
+            await _wait_for(lambda: worker.execution_count == 0)
+            return await super().claim_one(instance_id, now=now)
+
+    worker = WorkerLoop(
+        isolated_worker, settings, executor=executor, claimer=ClaimAfterRelease(isolated_worker, settings)
+    )
+    try:
+        assert await worker.run_pending() == 2
+        await _wait_for(lambda: worker.execution_count == 0)
+        assert (await _state(isolated_worker, rows[2].id)).status == "QUEUED"
+        assert await worker.run_pending() == 2
+        assert await worker.run_pending() == 1
+    finally:
+        await _drain(worker)
+
+
+async def test_claim_restart_keeps_full_pool_and_heartbeat(
+    isolated_worker: async_sessionmaker[AsyncSession],
+) -> None:
+    from muad_agent_worker.worker.supervision import LoopSupervisor
+
+    first = await _seed_task(isolated_worker, priority=1)
+    second = await _seed_task(isolated_worker, priority=2)
+    executor = _RoutingExecutor()
+    settings = _settings(worker_execution_concurrency=1, worker_poll_interval_sec=10)
+    claimer = _CountingClaimer(isolated_worker, settings)
+    worker = WorkerLoop(isolated_worker, settings, executor=executor, claimer=claimer)
+    supervisor = LoopSupervisor(
+        check_interval_sec=0.01, restart_backoff_sec=0.01, shutdown_timeout_sec=1
+    )
+    supervisor.add("worker.claim", worker.run_forever, stale_after_sec=0.2)
+    supervisor.start()
+    try:
+        await _wait_for(lambda: first.id in executor.gates)
+        loop = supervisor._loops[0]
+        assert loop.task is not None
+        loop.task.cancel()
+        await _wait_for(lambda: loop.restarts == 1)
+        await asyncio.sleep(0.35)
+        assert loop.restarts == 1 and worker.execution_count == 1
+        assert len(claimer.calls) == 1 and not worker._heartbeat_batcher._closed
+        executor.release(first.id)
+        await _wait_for(lambda: second.id in executor.gates, timeout=3)
+        assert (await _state(isolated_worker, first.id)).status == "COMPLETED"
+        executor.release(second.id)
+        await _wait_state(isolated_worker, second.id, lambda state: state.status == "COMPLETED")
+        await _wait_for(lambda: worker.execution_count == 0)
+        assert worker.slot_limit - worker.execution_count == 1
+    finally:
+        await supervisor.aclose()
+        await worker.aclose()
+
+
+async def test_old_epoch_cleanup_leaves_new_slot_and_heartbeat(
+    isolated_worker: async_sessionmaker[AsyncSession],
+) -> None:
+    worker = WorkerLoop(isolated_worker, _settings())
+    batcher = worker._heartbeat_batcher
+    task_id = uuid.uuid4()
+    older, newer = asyncio.Event(), asyncio.Event()
+
+    async def start(epoch: int, gate: asyncio.Event) -> asyncio.Event:
+        async def supervise(_: TaskExecution) -> None:
+            await gate.wait()
+
+        lease = TaskExecution(id=task_id, lease_epoch=epoch)
+        await worker._slots.claim_and_start(lambda: asyncio.sleep(0, result=lease), supervise)
+        return batcher.register(task_id, epoch, worker._cancel_hints)
+
+    try:
+        await start(1, older)
+        hint = await start(2, newer)
+        assert worker.execution_count == 2
+        older.set()
+        await _wait_for(lambda: worker.execution_count == 1)
+        batcher.unregister(task_id, 1)
+        assert (task_id, 2) in worker._slots._tasks
+        entry = batcher._batcher.get((task_id, 2))
+        assert entry is not None and entry.value.hint is hint
+        newer.set()
+        await _wait_for(lambda: worker.execution_count == 0)
+    finally:
+        await worker.aclose()

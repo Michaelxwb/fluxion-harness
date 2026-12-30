@@ -46,6 +46,7 @@ REFERENCE_FIELDS = {
     "filename",
     "checksum",
     "source_channel",
+    "version",
     "artifact_id",
 }
 
@@ -278,6 +279,7 @@ async def test_b255_resolve_returns_owned_scope_and_reference(
     # 只读：行事实与软删标记都不因解析而改变，也不新增任何制品行。
     row = await _artifact_row(resolve_tenant.tenant_id, seeded.artifact_id)
     assert row is not None
+    assert reference["version"] == row.version == 1
     assert row.is_deleted is False and row.storage_key == seeded.storage_key
     async with get_session_factory()() as session:
         count = await session.scalar(
@@ -494,16 +496,18 @@ async def test_b255_cross_agent_source_is_refused(
     assert response.status_code == 404
 
 
+@pytest.mark.parametrize("cross_conversation", [False, True])
 async def test_b255_download_serves_the_published_version_not_the_current_bytes(
-    resolve_tenant: TenantContext, client: AsyncClient
+    resolve_tenant: TenantContext, client: AsyncClient, cross_conversation: bool
 ) -> None:
     """发布后产物又被追加：取件只给**发布那一刻**的版本（存储键/长度/校验和三者一致）。"""
     target = await _seed_conversation(resolve_tenant)
+    source = await _seed_conversation(resolve_tenant) if cross_conversation else target
     old_checksum = "sha256:" + "a" * 64
     old_key = f"runs/{uuid.uuid4()}/attachments/old"
     new_key = f"runs/{uuid.uuid4()}/attachments/new"
     artifact_id = await _seed_artifact(
-        resolve_tenant, conversation_id=target, size=3, storage_key=new_key
+        resolve_tenant, conversation_id=source, size=3, storage_key=new_key
     )
     async with get_session_factory()() as session:
         row = await session.get(Artifact, artifact_id)
@@ -514,7 +518,7 @@ async def test_b255_download_serves_the_published_version_not_the_current_bytes(
         }
         row.checksum = "sha256:" + "b" * 64
         await session.commit()
-    await _seed_publication(
+    publication_id = await _seed_publication(
         resolve_tenant,
         conversation_id=target,
         run_id=uuid.uuid4(),
@@ -531,3 +535,16 @@ async def test_b255_download_serves_the_published_version_not_the_current_bytes(
     assert reference["storage_key"] == old_key
     assert reference["size"] == 2
     assert reference["checksum"] == old_checksum
+
+    async with get_session_factory().begin() as session:
+        publication = await session.get(CanonicalEvent, publication_id)
+        assert publication is not None
+        publication.is_deleted = True
+    retried = await _resolve(
+        client, resolve_tenant, artifact_id, conversation_id=target, checksum=old_checksum
+    )
+    assert retried.status_code == (404 if cross_conversation else 200)
+    if cross_conversation:
+        assert retried.json()["code"] == "COMMON_NOT_FOUND"
+    else:
+        assert retried.json()["data"]["reference"]["checksum"] == old_checksum

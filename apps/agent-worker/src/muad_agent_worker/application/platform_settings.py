@@ -10,10 +10,9 @@ from muad_api.error_codes import ErrorCode
 from muad_contracts.platform_settings import (
     PlatformSettings,
     PlatformSettingsError,
+    PlatformSettingsSnapshot,
     parse_platform_settings,
 )
-
-from .ports import PlatformSettingsSnapshot
 
 
 def resolve_platform_settings(

@@ -5,6 +5,13 @@ from __future__ import annotations
 from uuid import uuid4
 
 import pytest
+from muad_contracts import (
+    CapacityReason,
+    ModelAttemptFact,
+    ModelAttemptRef,
+    TaskAttemptCheck,
+    TaskCapacityOwner,
+)
 from muad_contracts.model_control import (
     FORBIDDEN_CONTROL_FIELDS,
     MAX_LUA_ARG_BYTES,
@@ -248,3 +255,18 @@ def test_secret_field_scanner_is_recursive_and_allows_control_ids() -> None:
 
 def test_model_control_state_values() -> None:
     assert {state.value for state in ModelControlState} == {"READY", "AUTO_RECOVERING"}
+
+
+def test_model_verification_accepts_only_unique_ids_with_closed_facts() -> None:
+    ref = ModelAttemptRef.model_validate({
+        "call_attempt_id": uuid4(), "model_id": uuid4(), "deadline_at": "2026-12-26T12:00:00Z",
+    })
+    owner = TaskCapacityOwner(task_execution_id=uuid4())
+    for attempts in ((), (ref, ref)):
+        with pytest.raises(ValidationError):
+            TaskAttemptCheck(owner=owner, attempts=attempts)
+    for state, outcome in (("SETTLED", None), ("ACTIVE", "NOT_SENT"), ("UNKNOWN", "FAILED")):
+        with pytest.raises(ValidationError):
+            ModelAttemptFact.model_validate({"state": state, "outcome": outcome})
+    assert CapacityReason.parse("never_trust") is CapacityReason.CONTROL_UNAVAILABLE
+    assert CapacityReason.parse(None) is CapacityReason.CONTROL_UNAVAILABLE

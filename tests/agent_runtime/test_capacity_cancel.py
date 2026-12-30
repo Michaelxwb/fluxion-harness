@@ -3,22 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from muad_agent_core.agent import RunnerCancelled
+from muad_agent_runtime.application.context_settings import PoolExecutionPolicy
 from muad_agent_runtime.application.executor import PooledModelProvider, _Emitted
 
 pytestmark = pytest.mark.unit
 
 
 async def test_cancelled_provider_stops_before_capacity_retry() -> None:
-    provider = object.__new__(PooledModelProvider)
     event = asyncio.Event()
     event.set()
-    provider._cancel_event = event  # noqa: SLF001 - focused guard for the wait loop
-
+    allocator = AsyncMock()
+    provider = PooledModelProvider(
+        scope=Mock(deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+                   policy=PoolExecutionPolicy(60, 1.0, 8, 1, 30, 1)),
+        allocator=allocator, capacity=AsyncMock(), credentials=AsyncMock(),
+        provider_factory=Mock(), model="test", cancel_event=event,
+    )
     with pytest.raises(RunnerCancelled):
-        await provider._allocate((), 0)  # noqa: SLF001 - no allocator/DB touched
+        await provider._allocate((), 0, uuid.uuid4())
+    allocator.allocate.assert_not_awaited()
 
 
 async def test_cancelled_pool_call_stops_its_inflight_provider(monkeypatch: pytest.MonkeyPatch) -> None:

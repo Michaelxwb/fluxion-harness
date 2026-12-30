@@ -3,8 +3,10 @@ from typing import Annotated, cast
 
 from fastapi import Depends, Request
 from muad_api.context import current_tenant_id
+from muad_api.platform_settings import ConsolePlatformSettingsClient
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_common import process_settings
+from muad_contracts.platform_settings import PlatformSettingsClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.async_tools.supervisor import ExecutionSupervisor
@@ -13,7 +15,6 @@ from ..application.executor import ExecutorFactory, default_executor_factory
 from ..application.ports import (
     AdmissionMaterialsClient,
     CredentialsClient,
-    PlatformSettingsClient,
     ResolveClient,
 )
 from ..application.run_service import RunService
@@ -21,7 +22,6 @@ from ..application.skill_tools import build_default_skill_cache
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.console_client import ConsoleResolveClient
 from ..infrastructure.db import get_session
-from ..infrastructure.platform_settings_client import ConsolePlatformSettingsClient
 
 
 def get_tenant_id() -> str:
@@ -55,7 +55,7 @@ def get_platform_settings_client(request: Request) -> PlatformSettingsClient:
     if client is None:
         settings = process_settings()
         client = ConsolePlatformSettingsClient(
-            settings.console_platform_url,
+            settings.console_platform_url, caller="runtime",
             service_token=settings.internal_service_token,
         )
         request.app.state.platform_settings_client = client

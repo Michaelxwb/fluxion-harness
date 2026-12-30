@@ -1,8 +1,9 @@
 from collections.abc import Collection
+from functools import lru_cache
 
-from sqlalchemy import String, cast, func, select
+from muad_contracts import BotSnapshotItem
+from sqlalchemy import Boolean, Select, String, bindparam, case, cast, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.elements import ColumnElement
 
 from ..models.channel import BotAccount
 
@@ -22,82 +23,47 @@ class BotAccountRepository:
         )
         return account
 
-    async def list_enabled(self, tenant_id: str) -> list[BotAccount]:
-        accounts = await self._session.scalars(
-            select(BotAccount)
-            .where(
-                BotAccount.tenant_id == tenant_id,
-                BotAccount.enabled.is_(True),
-                BotAccount.is_deleted.is_(False),
+    async def enabled_snapshot(
+        self, tenant_id: str, *, channels: Collection[str] | None,
+        include_secret: bool, limit: int, offset: int,
+    ) -> tuple[str, int, list[BotSnapshotItem]]:
+        params = {
+            "tenant": tenant_id, "channels": sorted(channels or ()),
+            "secrets": include_secret, "size": limit, "offset": offset,
+        }
+        rows = (await self._session.execute(_snapshot_query(channels is not None), params)).mappings().all()
+        items = [
+            BotSnapshotItem(
+                bot_account_id=row["id"], bot_id=row["bot_id"], channel=row["channel"],
+                secret=row["secret"], agent_id=row["agent_id"], enabled=True,
             )
-            .order_by(BotAccount.bot_id)
-        )
-        return list(accounts.all())
-
-    async def list_enabled_page(
-        self,
-        tenant_id: str,
-        *,
-        limit: int,
-        offset: int,
-        channels: Collection[str] | None = None,
-    ) -> list[BotAccount]:
-        """按稳定顺序取一页启用 bot（有界查询）；`channels` 限定调用方拥有的通道。"""
-        accounts = await self._session.scalars(
-            select(BotAccount)
-            .where(
-                BotAccount.tenant_id == tenant_id,
-                BotAccount.enabled.is_(True),
-                BotAccount.is_deleted.is_(False),
-                *_channel_clause(channels),
-            )
-            .order_by(BotAccount.bot_id, BotAccount.id)
-            .limit(limit)
-            .offset(offset)
-        )
-        return list(accounts.all())
-
-    async def enabled_snapshot_digest(
-        self, tenant_id: str, *, channels: Collection[str] | None = None
-    ) -> tuple[str, int]:
-        """一次聚合查询：total 与覆盖**同一通道集合**启用 bot（路由 + secret）的摘要输入。
-
-        分页之外的 total/revision 同源，保证 Gateway 跨页校验可用；摘要不暴露明文。
-        按 `channels` 过滤是安全边界：Gateway 只该看到自己拥有通道的 secret。
-        """
-        digest_input = func.concat_ws(
-            "|",
-            cast(BotAccount.id, String),
-            BotAccount.bot_id,
-            cast(BotAccount.agent_id, String),
-            func.coalesce(BotAccount.secret, ""),
-            cast(BotAccount.enabled, String),
-        )
-        # 与行序无关的聚合摘要（逐行 hashtextextended 求和后再 sha256），
-        # 单次查询即可覆盖全部启用 bot 的路由与 secret，不依赖分页顺序。
-        row_digest = func.sum(func.hashtextextended(digest_input, 0)).cast(String)
-        row = (
-            await self._session.execute(
-                select(
-                    func.count(),
-                    func.encode(
-                        func.sha256(func.convert_to(func.coalesce(row_digest, ""), "UTF8")),
-                        "hex",
-                    ),
-                ).where(
-                    BotAccount.tenant_id == tenant_id,
-                    BotAccount.enabled.is_(True),
-                    BotAccount.is_deleted.is_(False),
-                    *_channel_clause(channels),
-                )
-            )
-        ).one()
-        total, digest = int(row[0] or 0), row[1]
-        return (str(digest) if digest else "", total)
+            for row in rows if row["id"] is not None
+        ]
+        return rows[0]["digest"], rows[0]["total"], items
 
 
-def _channel_clause(channels: Collection[str] | None) -> tuple[ColumnElement[bool], ...]:
-    """通道过滤子句：`None`/空集合 = 不过滤（管理面口径）。"""
-    if not channels:
-        return ()
-    return (BotAccount.channel.in_(sorted(channels)),)
+@lru_cache(maxsize=2)
+def _snapshot_query(filtered: bool) -> Select[tuple[object, ...]]:
+    """同一语句复用启用集合。聚合行保留空页元数据，缓存只包含 SQL 结构。"""
+    bot = BotAccount
+    query = select(bot.id, bot.bot_id, bot.channel, bot.agent_id, bot.secret).where(
+        bot.tenant_id == bindparam("tenant"), bot.enabled.is_(True), bot.is_deleted.is_(False),
+    )
+    if filtered:
+        query = query.where(bot.channel.in_(bindparam("channels", expanding=True)))
+    enabled = query.cte("enabled")
+    c = enabled.c
+    fields = func.concat_ws("|", cast(c.id, String), c.bot_id, c.channel, cast(c.agent_id, String), c.secret)
+    hashes = func.sum(func.hashtextextended(fields, 0)).cast(String)
+    digest = func.sha256(func.convert_to(func.coalesce(hashes, ""), "UTF8"))
+    summary = select(func.encode(digest, "hex").label("digest"), func.count().label("total")).subquery()
+    page = (
+        select(c.id, c.bot_id, c.channel, c.agent_id,
+               case((bindparam("secrets", type_=Boolean), c.secret)).label("secret"))
+        .order_by(c.bot_id, c.id).limit(bindparam("size")).offset(bindparam("offset")).subquery()
+    )
+    return (
+        select(summary, page)
+        .select_from(summary.outerjoin(page, true()))
+        .order_by(page.c.bot_id, page.c.id)
+    )

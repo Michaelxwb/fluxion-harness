@@ -193,11 +193,20 @@ export async function listSelectedUsers(
 }
 
 export async function addSelectedUser(id: string, userId: string): Promise<void> {
-  await api.post(`/mcp-servers/${id}/users/${userId}`);
+  const { data: body } = await api.post<ApiResponse<McpGrantItem>>(
+    `/mcp-servers/${id}/users/${userId}`, undefined, { errorTip: 'never' }
+  );
+  if (body?.code !== '0' || body.data?.user_id !== userId) throw new Error('Grant not confirmed');
 }
 
 export async function removeSelectedUser(id: string, userId: string): Promise<void> {
-  await api.delete(`/mcp-servers/${id}/users/${userId}`);
+  const { data: body } = await api.delete<ApiResponse<Record<string, never>>>(
+    `/mcp-servers/${id}/users/${userId}`, { errorTip: 'never' }
+  );
+  if (body?.code !== '0' || !body.data || typeof body.data !== 'object' ||
+      Array.isArray(body.data) || Object.keys(body.data).length !== 0) {
+    throw new Error('Grant removal not confirmed');
+  }
 }
 
 export async function listMcpAgents(

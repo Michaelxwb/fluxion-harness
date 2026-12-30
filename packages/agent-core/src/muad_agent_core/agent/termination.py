@@ -7,10 +7,11 @@ Kernel 只负责记录「为什么停」与「看到过什么失败」；终止�
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from operator import attrgetter
 from typing import Any
 
 from ..tools.outcome import FailureArtifactRef
@@ -133,6 +134,7 @@ class FailureEvidence:
         tool = payload.get("tool")
         if not isinstance(tool, str) or not tool:
             return None
+        retry_after = payload.get("retry_after")
         values: dict[str, Any] = {
             "tool": tool,
             "tool_call_id": str(payload.get("tool_call_id") or ""),
@@ -148,11 +150,7 @@ class FailureEvidence:
             "sent": payload.get("sent") is True,
             "outcome_known": payload.get("outcome_known") is not False,
             "evidence_status": str(payload.get("evidence_status") or "CONFIRMED"),
-            "retry_after": (
-                str(payload.get("retry_after"))
-                if payload.get("retry_after") is not None
-                else None
-            ),
+            "retry_after": str(retry_after) if retry_after is not None else None,
             "security_disposition": str(payload.get("security_disposition") or "NORMAL"),
             "boundary_kind": str(payload.get("boundary_kind") or "NONE"),
             "stop_confirmed": payload.get("stop_confirmed") is not False,
@@ -173,10 +171,10 @@ class FailureEvidence:
         operation = payload.get("write_operation_key")
         if isinstance(operation, str):
             values["write_operation_key"] = operation
-        values["artifact_refs"] = _artifact_refs_from_payload(payload.get("artifact_refs"))
-        values["required_count"] = _nonnegative_int(payload.get("required_count"))
+        values["artifact_refs"] = artifact_refs_from_payload(payload.get("artifact_refs"))
+        values["required_count"] = required_artifact_count(payload.get("required_count"))
         values["all_required_registered"] = payload.get("all_required_registered") is True
-        values["registration_failures"] = _registration_failures_from_payload(
+        values["registration_failures"] = registration_failures_from_payload(
             payload.get("registration_failures")
         )
         return cls(**values)
@@ -227,6 +225,7 @@ class FailureState:
     unknown_write_operations: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: First unresolved failure per host-owned operation key.
     unknown_operation_sources: Mapping[str, str] = field(default_factory=dict)
+    idempotent_operations: frozenset[str] = frozenset()
     reviews: Mapping[str, ReviewState] = field(default_factory=dict)
     #: Frozen when no_progress first becomes true: the call that tripped the limit.
     no_progress_trigger_call_id: str = ""
@@ -273,6 +272,8 @@ class FailureState:
             payload["blocked_attempt_sources"] = dict(self.blocked_attempt_sources)
         if self.unknown_target_sources:
             payload["unknown_target_sources"] = dict(self.unknown_target_sources)
+        if self.idempotent_operations:
+            payload["idempotent_operations"] = sorted(self.idempotent_operations)
         if self.unknown_operation_sources:
             payload["unknown_operation_sources"] = dict(self.unknown_operation_sources)
         if self.no_progress_trigger_call_id:
@@ -284,12 +285,7 @@ class FailureState:
                 item.as_payload()
                 for item in sorted(
                     self.confirmed_deliveries,
-                    key=lambda item: (
-                        item.artifact_id,
-                        item.version,
-                        item.checksum,
-                        item.tool_call_id,
-                    ),
+                    key=attrgetter("artifact_id", "version", "checksum", "tool_call_id"),
                 )
             ]
         if self.pending_output_failures:
@@ -300,105 +296,85 @@ class FailureState:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any] | None) -> FailureState:
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or not payload:
             return cls()
-        raw_counts = payload.get("identical_failures")
-        counts: dict[str, int] = {}
-        if isinstance(raw_counts, Mapping):
-            for key, value in raw_counts.items():
-                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                    counts[str(key)] = value
-        blocked = payload.get("blocked_attempts")
-        unknown = payload.get("unknown_write_targets")
+        blocked = _string_set(payload.get("blocked_attempts"))
+        targets = _string_set(payload.get("unknown_write_targets"))
         operations = payload.get("unknown_write_operations")
-        raw_reviews = payload.get("reviews")
-        blocked_set = (
-            frozenset(v for v in blocked if isinstance(v, str))
-            if isinstance(blocked, list) else frozenset()
-        )
-        unknown_targets = (
-            frozenset(v for v in unknown if isinstance(v, str))
-            if isinstance(unknown, list) else frozenset()
-        )
         operation_targets = {
-            key: frozenset(v for v in targets if isinstance(v, str))
-            for key, targets in operations.items()
-            if isinstance(key, str) and isinstance(targets, list)
+            key: _string_set(values)
+            for key, values in operations.items()
+            if isinstance(key, str) and isinstance(values, list)
         } if isinstance(operations, Mapping) else {}
-        reviews: dict[str, ReviewState] = {}
-        if isinstance(raw_reviews, Mapping):
-            for key, values in raw_reviews.items():
-                if isinstance(values, Mapping):
-                    best = _parse_review_best(values.get("best"))
-                    if best is None:
-                        continue
-                    reviews[str(key)] = ReviewState(
-                        last=_parse_review_last(values.get("last")),
-                        best=best,
-                    )
-                    continue
-                legacy_best = _parse_review_best(values)
-                if legacy_best is not None:
-                    # Old checkpoints have no last digest; keep best only so they never false-stop.
-                    reviews[str(key)] = ReviewState(last=None, best=legacy_best)
-        blocked_sources = payload.get("blocked_attempt_sources")
-        target_sources = payload.get("unknown_target_sources")
-        operation_sources = payload.get("unknown_operation_sources")
+        safe = payload.get("idempotent_operations")
         trigger = payload.get("no_progress_trigger_call_id")
         source = payload.get("no_progress_source_call_id")
-        last_failure = FailureEvidence.from_payload(payload.get("last_failure"))
-        pending_output_failures: list[FailureEvidence] = []
-        raw_pending = payload.get("pending_output_failures")
-        if isinstance(raw_pending, list | tuple):
-            for entry in raw_pending:
-                parsed = FailureEvidence.from_payload(entry)
-                if parsed is not None:
-                    pending_output_failures.append(parsed)
-        pending_ordinary_failure = FailureEvidence.from_payload(
-            payload.get("pending_ordinary_failure")
-        )
+        raw_counts = payload.get("identical_failures")
+        counts = {
+            str(key): value for key, value in raw_counts.items()
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        } if isinstance(raw_counts, Mapping) else {}
+        pending = payload.get("pending_output_failures")
         return cls(
-            blocked_attempts=blocked_set,
-            blocked_attempt_sources=(
-                _sources_for(blocked_sources, blocked_set)
-                if isinstance(blocked_sources, Mapping) else {}
-            ),
-            unknown_write_targets=unknown_targets,
-            unknown_target_sources=(
-                _sources_for(target_sources, unknown_targets)
-                if isinstance(target_sources, Mapping) else {}
-            ),
+            blocked_attempts=blocked,
+            blocked_attempt_sources=_sources_for(payload.get("blocked_attempt_sources"), blocked),
+            unknown_write_targets=targets,
+            unknown_target_sources=_sources_for(payload.get("unknown_target_sources"), targets),
             unknown_write_operations=operation_targets,
-            unknown_operation_sources=(
-                _sources_for(operation_sources, frozenset(operation_targets))
-                if isinstance(operation_sources, Mapping) else {}
+            idempotent_operations=frozenset(
+                key for key in safe if isinstance(key, str) and key in operation_targets
+            ) if isinstance(safe, list) else frozenset(),
+            unknown_operation_sources=_sources_for(
+                payload.get("unknown_operation_sources"), operation_targets
             ),
-            reviews=reviews,
-            last_failure=last_failure,
-            pending_ordinary_failure=pending_ordinary_failure,
+            reviews=_reviews_from_payload(payload.get("reviews")),
+            last_failure=FailureEvidence.from_payload(payload.get("last_failure")),
+            pending_ordinary_failure=FailureEvidence.from_payload(payload.get("pending_ordinary_failure")),
             identical_failures=counts,
             no_progress=payload.get("no_progress") is True,
             no_progress_trigger_call_id=trigger if isinstance(trigger, str) else "",
             no_progress_source_call_id=source if isinstance(source, str) else "",
             confirmed_deliveries=frozenset(
-                _artifact_refs_from_payload(payload.get("confirmed_deliveries"))
+                artifact_refs_from_payload(payload.get("confirmed_deliveries"))
             ),
-            pending_output_failures=tuple(pending_output_failures),
+            pending_output_failures=tuple(
+                item for entry in pending if (item := FailureEvidence.from_payload(entry)) is not None
+            ) if isinstance(pending, list | tuple) else (),
         )
 
 
-def _artifact_refs_from_payload(raw: object) -> tuple[FailureArtifactRef, ...]:
+def _string_set(raw: object) -> frozenset[str]:
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset([value for value in raw if isinstance(value, str)])
+
+
+def _reviews_from_payload(raw: object) -> dict[str, ReviewState]:
+    if not isinstance(raw, Mapping):
+        return {}
+    reviews: dict[str, ReviewState] = {}
+    for key, values in raw.items():
+        # Checkpoints without a digest keep the best score but cannot trigger a false stop.
+        if isinstance(values, Mapping):
+            best = _parse_review_best(values.get("best"))
+            last = _parse_review_last(values.get("last"))
+        else:
+            best = _parse_review_best(values)
+            last = None
+        if best is not None:
+            reviews[str(key)] = ReviewState(last=last, best=best)
+    return reviews
+
+
+def artifact_refs_from_payload(raw: object) -> tuple[FailureArtifactRef, ...]:
     if not isinstance(raw, (list, tuple)):
         return ()
-    refs: list[FailureArtifactRef] = []
-    for entry in raw:
-        ref = FailureArtifactRef.from_payload(entry)
-        if ref is not None:
-            refs.append(ref)
-    return tuple(refs)
+    return tuple(
+        ref for entry in raw if (ref := FailureArtifactRef.from_payload(entry)) is not None
+    )
 
 
-def _registration_failures_from_payload(raw: object) -> tuple[dict[str, str], ...]:
+def registration_failures_from_payload(raw: object) -> tuple[dict[str, str], ...]:
     if not isinstance(raw, (list, tuple)):
         return ()
     failures: list[dict[str, str]] = []
@@ -414,13 +390,13 @@ def _registration_failures_from_payload(raw: object) -> tuple[dict[str, str], ..
     return tuple(failures)
 
 
-def _nonnegative_int(value: object) -> int:
+def required_artifact_count(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
-def _sources_for(raw: object, keys: frozenset[str]) -> dict[str, str]:
+def _sources_for(raw: object, keys: Container[str]) -> dict[str, str]:
     """Keep only sources whose referenced attempt/target/operation still exists."""
-    if not isinstance(raw, Mapping):
+    if not keys or not isinstance(raw, Mapping):
         return {}
     return {
         str(key): source

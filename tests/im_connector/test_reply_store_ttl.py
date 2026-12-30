@@ -51,7 +51,8 @@ async def test_message_ttl_is_stored_and_refreshed_on_resolve(redis: Redis) -> N
 async def test_route_ttl_is_stored_and_refreshed_on_resolve(redis: Redis) -> None:
     store = ReplyStore(redis)
     tenant, bot, user = f"t-{uuid.uuid4()}", "bot", "user"
-    await store.remember_route(
+    await store.remember_message(
+        message_id="m-2",
         tenant_id=tenant,
         bot_id=bot,
         external_user_id=user,
@@ -172,3 +173,21 @@ async def test_mark_finished_keeps_message_closed_on_late_delta(redis: Redis) ->
     assert await store.finished_kind(tenant_id=tenant, bot_id=bot, message_id=message)
     key = ReplyStore.message_key(tenant, bot, message)
     assert 0 < await redis.ttl(key) <= DEFAULT_MESSAGE_TTL_SEC
+
+
+async def test_late_reply_cannot_overwrite_new_owner_targets(redis: Redis) -> None:
+    store = ReplyStore(redis)
+    tenant = f"t-{uuid.uuid4()}"
+    for epoch, ref, message in ((2, "current", "m1"), (1, "late", "m1"), (1, "other", "m2")):
+        await store.remember_message(
+            tenant_id=tenant, bot_id="bot", message_id=message, external_user_id="user",
+            reply_ref=ref, epoch=epoch, ttl_sec=600,
+        )
+    target = await store.resolve_message(tenant_id=tenant, bot_id="bot", message_id="m1")
+    route = await store.resolve_route(
+        tenant_id=tenant, bot_id="bot", external_user_id="user", external_conversation_id=None,
+    )
+    assert target and route and target.reply_ref == route.reply_ref == "current"
+    assert await store.resolve_ref(tenant_id=tenant, bot_id="bot", reply_ref="late") is None
+    ref_target = await store.resolve_ref(tenant_id=tenant, bot_id="bot", reply_ref="current")
+    assert ref_target and ref_target.epoch == 2

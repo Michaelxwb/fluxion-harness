@@ -20,32 +20,34 @@
   已受理制品的字节在 Run 自己的键上，不因暂存清理消失。活跃引用与孤儿宽限的完整保护
   属 TASK-069 的清理任务，本模块只提供暂存侧的最小正确语义。
 
-时间一律取 PG 服务端时钟（`database_now`）：TTL 判定跨实例一致，不用进程墙钟。
+时间一律取 PG 服务端时钟：TTL 判定跨实例一致，不用进程墙钟。
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts.platform_settings import parse_platform_settings
+from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX, UploadPublication
+from muad_common import process_settings
+from muad_contracts.platform_settings import WebchatSettings
 from muad_logging import get_logger
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import ChannelUpload
+from .attachments.outbound_locks import output_artifact_lock_identity
 
 logger = get_logger(__name__)
 
@@ -69,6 +71,32 @@ _ENTRY_BINDING_SQL = sa.text(
     " WHERE id = :entry_id AND tenant_id = :tenant_id AND is_deleted = false"
 )
 
+_STAGING_KEY_LOCK_SQL = sa.text(
+    "WITH locked AS (SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))) "
+    "SELECT EXISTS (SELECT 1 FROM runtime.channel_upload WHERE tenant_id = :tenant_id "
+    "AND storage_key = :storage_key AND is_deleted = false), clock_timestamp() FROM locked"
+)
+
+# 只根据前一件决定是否继续，违规件本身必须返回。直接 IN 会在首件失败时读取所有后续项。
+_MESSAGE_UPLOADS = sa.select(
+    ChannelUpload, sa.column("checked_at", sa.DateTime(timezone=True)),
+).from_statement(
+    sa.text("""
+        WITH RECURSIVE batch(pos, upload, checked_at) AS (
+            SELECT 1, u, statement_timestamp() FROM runtime.channel_upload u
+            WHERE u.id = (:ids)[1] AND u.tenant_id = :tenant_id AND u.is_deleted IS FALSE
+            UNION ALL
+            SELECT b.pos + 1, u, b.checked_at FROM batch b
+            JOIN runtime.channel_upload u ON u.id = (:ids)[b.pos + 1]
+            WHERE u.tenant_id = :tenant_id AND u.is_deleted IS FALSE
+              AND b.pos < cardinality(:ids)
+              AND (b.upload).user_id = :user_id AND (b.upload).entry_id = :entry_id
+              AND (b.upload).expires_at > b.checked_at
+        )
+        SELECT (upload).*, checked_at FROM batch ORDER BY pos
+    """).bindparams(sa.bindparam("ids", type_=sa.ARRAY(sa.Uuid())))
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ChannelUploadLimits:
@@ -85,9 +113,8 @@ class ChannelUploadLimits:
             raise ValueError("staging TTL must be positive")
 
 
-def upload_limits_from_settings(settings: Mapping[str, Any] | None) -> ChannelUploadLimits:
-    """平台设置快照 → 暂存门控；缺省分组回落 schema 默认（唯一来源在 contracts）。"""
-    webchat = parse_platform_settings(settings).webchat
+def upload_limits_from_settings(webchat: WebchatSettings) -> ChannelUploadLimits:
+    """从已校验的网页设置提取暂存门控。"""
     return ChannelUploadLimits(
         upload_max_bytes=webchat.upload_max_bytes,
         upload_max_per_message=webchat.upload_max_per_message,
@@ -164,24 +191,39 @@ def publish_run_artifact(
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
 
 
-def assert_upload_not_expired(upload: ChannelUpload, now: datetime) -> None:
-    """过期只阻止**新受理**：已受理提交的幂等重放不经过这里（设计 §3.4）。"""
-    if upload.expires_at <= now:
-        raise AppError(ErrorCode.UPLOAD_EXPIRED)
-
-
-async def _assert_no_active_staging_key(
+async def _lock_new_staging_key(
     session: AsyncSession, *, tenant_id: str, storage_key: str
-) -> None:
-    """活跃暂存键预检：同租户同键已有活跃登记即显式冲突（唯一索引仍是并发兜底）。"""
-    existing = await session.scalar(
-        sa.select(ChannelUpload.id).where(
-            ChannelUpload.tenant_id == tenant_id,
-            ChannelUpload.storage_key == storage_key,
-            ChannelUpload.is_deleted.is_(False),
-        )
+) -> datetime:
+    """预检同时取事务锁。无登记行也必须取锁，唯一索引兜底等锁时的并发提交。"""
+    identity = output_artifact_lock_identity(tenant_id, storage_key)
+    # CTE 先产出锁行，再取锁后时钟。锁等待不占用暂存 TTL。
+    result = await session.execute(
+        _STAGING_KEY_LOCK_SQL,
+        {"identity": identity, "tenant_id": tenant_id, "storage_key": storage_key},
     )
-    if existing is not None:
+    conflict, now = result.one()
+    if conflict:
+        raise AppError(ErrorCode.COMMON_CONFLICT)
+    if not isinstance(now, datetime):
+        raise RuntimeError("database clock missing")
+    return now
+
+
+def _check_published_upload(tenant_id: str, storage_key: str, size: int) -> None:
+    """只在锁内核验系统发布键。迟到登记若输给孤儿清理，不能再插入登记行。"""
+    try:
+        store = NfsArtifactStore(process_settings().artifact_root)
+        publication = UploadPublication(store, tenant_id, storage_key)
+    except ValueError as exc:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
+    try:
+        info = publication.published_stat()
+    except FileNotFoundError as exc:
+        raise AppError(ErrorCode.UPLOAD_EXPIRED) from exc
+    except (OSError, ValueError) as exc:
+        logger.warning("staged_upload_stat_failed", extra={"error_type": type(exc).__name__})
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+    if info.st_size != size:
         raise AppError(ErrorCode.COMMON_CONFLICT)
 
 
@@ -229,10 +271,9 @@ async def register_staged_upload(
         size=size,
         limits=limits,
     )
-    await _assert_no_active_staging_key(
-        session, tenant_id=tenant_id, storage_key=storage_key
-    )
-    now = await database_now(session)
+    now = await _lock_new_staging_key(session, tenant_id=tenant_id, storage_key=storage_key)
+    if storage_key.startswith(f"{STAGING_KEY_PREFIX}/"):
+        await asyncio.to_thread(_check_published_upload, tenant_id, storage_key, size)
     row = ChannelUpload(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -254,29 +295,6 @@ async def register_staged_upload(
     return row
 
 
-async def load_owned_upload(
-    session: AsyncSession,
-    *,
-    tenant_id: str,
-    user_id: uuid.UUID,
-    entry_id: uuid.UUID,
-    upload_id: uuid.UUID,
-) -> ChannelUpload:
-    """按受验证主体取登记行：跨租户/不存在/已清理 ⇒ `COMMON_NOT_FOUND`；越权 ⇒ `FORBIDDEN`。"""
-    row = await session.scalar(
-        sa.select(ChannelUpload).where(
-            ChannelUpload.id == upload_id,
-            ChannelUpload.tenant_id == tenant_id,
-            ChannelUpload.is_deleted.is_(False),
-        )
-    )
-    if row is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    if row.user_id != user_id or row.entry_id != entry_id:
-        raise AppError(ErrorCode.FORBIDDEN)
-    return row
-
-
 async def resolve_message_uploads(
     session: AsyncSession,
     *,
@@ -292,8 +310,10 @@ async def resolve_message_uploads(
     只在**未受理的新提交**路径调用；返回的登记行是发布 Run 制品的权威输入
     （调用方不得再信客户端给过的任何元信息）。
     """
-    if not text.strip() and not upload_ids:
-        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    if not upload_ids:
+        if not text.strip():
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        return ()
     if len(set(upload_ids)) != len(upload_ids):
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     if len(upload_ids) > limits.upload_max_per_message:
@@ -302,19 +322,20 @@ async def resolve_message_uploads(
             data={"limit": limits.upload_max_per_message},
             message_args={"limit": limits.upload_max_per_message},
         )
-    now = await database_now(session)
-    uploads: list[ChannelUpload] = []
-    for upload_id in upload_ids:
-        upload = await load_owned_upload(
-            session,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            entry_id=entry_id,
-            upload_id=upload_id,
-        )
-        assert_upload_not_expired(upload, now)
-        uploads.append(upload)
-    return tuple(uploads)
+    rows = await session.execute(
+        _MESSAGE_UPLOADS,
+        {"ids": upload_ids, "tenant_id": tenant_id, "user_id": user_id, "entry_id": entry_id},
+    )
+    result: list[ChannelUpload] = []
+    for upload, checked_at in rows:
+        if upload.user_id != user_id or upload.entry_id != entry_id:
+            raise AppError(ErrorCode.FORBIDDEN)
+        if upload.expires_at <= checked_at:
+            raise AppError(ErrorCode.UPLOAD_EXPIRED)
+        result.append(upload)
+    if len(result) != len(upload_ids):
+        raise AppError(ErrorCode.COMMON_NOT_FOUND)
+    return tuple(result)
 
 
 async def cleanup_expired_staging(

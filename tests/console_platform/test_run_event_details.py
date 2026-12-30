@@ -79,7 +79,8 @@ async def test_message_text_is_event_specific_and_redacted(
     client: AsyncClient, tenant: TenantContext, run: RunSeed, kind: str
 ) -> None:
     question = (
-        '问题：查询深圳天气 Bearer canary-bearer；示例 {"api_key": "canary-json"} password=canary-password'
+        '问题：查询深圳天气 Bearer canary-bearer；示例 {"api_key": "canary-json", '
+        '"custom secret": "canary-spaced"} password=canary-password'
     )
     await seed_event(
         tenant,
@@ -102,6 +103,24 @@ async def test_message_text_is_event_specific_and_redacted(
         "has_artifact",
         "create_time",
     }
+
+
+@pytest.mark.parametrize("kind,key", [("TOOL_CALL", "preview"), ("BACKGROUND_RESULT", "content")])
+async def test_nested_diagnostic_remains_parseable_after_redaction(
+    client: AsyncClient, tenant: TenantContext, run: RunSeed, kind: str, key: str
+) -> None:
+    marker = uuid.uuid4().hex
+    diagnostic = {"api_key": marker, "region": '华南 "A"', "input_tokens": 321}
+    lines = [json.dumps({"diagnostic": json.dumps(diagnostic)}), '{"ok": false}']
+    preview = json.dumps({"stderr": "\n".join(lines), "exit_code": 1})
+    await seed_event(tenant, run, kind, {key: preview, "tool_call_id": "call-diagnostic"})
+
+    detail = await read_detail(client, run)
+    assert not detail["text_truncated"]
+    assert marker not in json.dumps(detail)
+    first, second = json.loads(detail["text"])["stderr"].splitlines()
+    assert json.loads(json.loads(first)["diagnostic"]) == {**diagnostic, "api_key": "***"}
+    assert json.loads(second) == {"ok": False}
 
 
 async def test_resume_questions_and_bounded_text(
@@ -322,9 +341,14 @@ async def test_model_event_joins_exact_attempt_not_nearest_timestamp(
             )
         await session.commit()
     for seq, kind in [(10, "MODEL_CALL_STARTED"), (11, "MODEL_CALL_COMPLETED")]:
-        await seed_event(tenant, run, kind, {"model_audit_id": str(audit_id)}, seq)
+        logical = str(uuid.uuid4())
+        await seed_event(tenant, run, kind, {
+            "model_audit_id": str(audit_id), "call_attempt_id": str(audit_id),
+            "logical_call_id": logical, "purpose": "MAIN", "attempt_no": 2,
+        }, seq)
         detail = await read_detail(client, run, seq)
         fields = {field["key"]: field["value"] for field in detail["fields"]}
+        assert logical not in str(detail) and "call_attempt_id" not in str(detail)
         assert fields["model"] == "model-1" and fields["attempt"] == 1 and fields["input_tokens"] == 21
 
 

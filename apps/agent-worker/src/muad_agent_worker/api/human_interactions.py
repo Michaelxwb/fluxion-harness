@@ -14,12 +14,13 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
-from muad_api import ApiResponse, ok
+from muad_api import ApiResponse, AppError, ok
+from muad_api.error_codes import ErrorCode
 from muad_api.security import require_internal_service
 from muad_contracts import HumanInteractionStatus, HumanRespondRequest, HumanRespondResponse, TaskStatus
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..application.human_interactions import HumanInteractionService
+from ..application.human_interactions import HumanAnswerTarget, HumanInteractionService
 from ..application.submissions import (
     IDEMPOTENCY_HEADER,
     SubmissionEndpoint,
@@ -29,7 +30,16 @@ from ..application.submissions import (
 )
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
-from .deps import AgentId, RequiredActorUserId, ensure_tenant_consistent, get_tenant_id
+from ..infrastructure.wakeup_hint import Wakeup
+from .deps import (
+    AgentId,
+    AgentIds,
+    RequiredActorUserId,
+    commit_and_wake,
+    ensure_tenant_consistent,
+    get_tenant_id,
+    narrow_agent_ids,
+)
 
 router = APIRouter(
     prefix="/internal/human-interactions",
@@ -58,51 +68,39 @@ async def respond(
     session: Session,
     actor_user_id: RequiredActorUserId,
     agent_id: AgentId,
+    agent_ids: AgentIds,
 ) -> ApiResponse[Any]:
     ensure_tenant_consistent(request, tenant_id)
-    idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), None)
+    allowed = narrow_agent_ids(agent_ids, agent_id)
+    if not allowed:
+        raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+    target = HumanAnswerTarget(interaction_id, tenant_id, actor_user_id, allowed, body.expected_task_id)
+    key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), None)
+    endpoint = SubmissionEndpoint.HUMAN_RESPOND
     fingerprint = submission_fingerprint(
-        endpoint=SubmissionEndpoint.HUMAN_RESPOND,
-        tenant_id=tenant_id,
-        actor_user_id=actor_user_id,
-        target_id=interaction_id,
-        action=respond_fingerprint_action(body),
+        endpoint=endpoint, tenant_id=tenant_id, actor_user_id=actor_user_id,
+        target_id=interaction_id, action=respond_fingerprint_action(body),
     )
     submissions = TaskSubmissionService(session)
     first = await submissions.admit(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.HUMAN_RESPOND,
-        fingerprint=fingerprint,
+        tenant_id=tenant_id, idempotency_key=key, endpoint=endpoint, fingerprint=fingerprint,
     )
     if first is not None:
+        interaction = await target.load(session)
+        if interaction.execution_id != first.task_id:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
         return ok(request.app.state.message_catalog, first.response_json)
-    closed_id, execution_id, execution_status = await HumanInteractionService(
-        session, now=await database_now(session)
-    ).respond(
-        interaction_id,
-        tenant_id=tenant_id,
-        actor_user_id=actor_user_id,
-        agent_id=agent_id,
-        response=body.response,
-        expected_task_id=body.expected_task_id,
-    )
+    service = HumanInteractionService(session, now=await database_now(session))
+    closed_id, execution_id, requeued = await service.respond(target, response=body.response)
     payload = HumanRespondResponse(
-        interaction_id=closed_id,
-        status=HumanInteractionStatus.RESOLVED,
-        execution_id=execution_id,
-        execution_status=TaskStatus(execution_status),
+        interaction_id=closed_id, status=HumanInteractionStatus.RESOLVED,
+        execution_id=execution_id, execution_status=TaskStatus.QUEUED,
     ).model_dump(mode="json")
     await submissions.record_in(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.HUMAN_RESPOND,
-        actor_user_id=actor_user_id,
-        request_fingerprint=fingerprint,
-        response=payload,
-        task_id=execution_id,
+        tenant_id=tenant_id, idempotency_key=key, endpoint=endpoint, actor_user_id=actor_user_id,
+        request_fingerprint=fingerprint, response=payload, task_id=execution_id,
     )
-    await session.commit()
+    await commit_and_wake(session, request, Wakeup.CLAIM if requeued else None)
     return ok(request.app.state.message_catalog, payload)
 
 

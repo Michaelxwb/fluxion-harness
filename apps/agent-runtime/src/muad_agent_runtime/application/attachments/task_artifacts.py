@@ -48,6 +48,7 @@ from muad_contracts import (
 from muad_logging import get_logger
 from muad_skill_sdk.path_safety import UnsafePathError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import LateralFromClause
 
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.db_clock import database_now
@@ -80,17 +81,47 @@ _TASK_OWNER_COLUMNS = (
 _TASK_OWNER_SQL = sa.text(_TASK_OWNER_COLUMNS)
 _TASK_OWNER_FOR_UPDATE_SQL = sa.text(_TASK_OWNER_COLUMNS + " FOR UPDATE")
 
-#: 轻量反射表：只用于在 `runtime.artifact` 查询里做 EXISTS 核属，不引入跨 schema ORM 模型。
+#: 只在产物查询中核属，不引入跨 schema ORM 模型。
 _TASK_EXECUTION_TABLE = sa.table(
     "task_execution",
     sa.column("id", sa.Uuid()),
     sa.column("parent_id", sa.Uuid()),
+    sa.column("source_run_id", sa.Uuid()),
+    sa.column("attempt", sa.Integer()),
     sa.column("tenant_id", sa.String()),
     sa.column("actor_user_id", sa.Uuid()),
     sa.column("agent_id", sa.Uuid()),
     sa.column("is_deleted", sa.Boolean()),
     schema="task",
 )
+
+
+def task_delivery_parent(tenant_id: str) -> LateralFromClause:
+    """保留直接父任务的候选回执。只有同主体、当前尝试的子产物可以采信该回执。"""
+    child = _TASK_EXECUTION_TABLE
+    parent = child.alias("delivery_parent")
+    authorized = sa.and_(
+        parent.c.id == child.c.parent_id,
+        parent.c.tenant_id == child.c.tenant_id,
+        parent.c.actor_user_id == child.c.actor_user_id,
+        parent.c.agent_id == child.c.agent_id,
+        parent.c.is_deleted.is_(False),
+        Artifact.artifact_type == TASK_OUTPUT_ARTIFACT_TYPE,
+        Artifact.metadata_json["source"].astext == "task",
+        Artifact.metadata_json["attempt"] == sa.func.to_jsonb(child.c.attempt),
+    )
+    return (
+        sa.select(
+            child.c.parent_id, parent.c.id.label("verified_parent_id"),
+            sa.func.coalesce(parent.c.source_run_id, child.c.source_run_id).label("source_run_id"),
+        )
+        .select_from(child.outerjoin(parent, authorized))
+        .where(
+            child.c.id == Artifact.task_id, child.c.tenant_id == tenant_id,
+            child.c.is_deleted.is_(False),
+        )
+        .correlate(Artifact).lateral()
+    )
 
 
 def task_scope_predicate(
@@ -109,28 +140,28 @@ def task_owner_predicate(
     *,
     tenant_id: str,
     user_id: uuid.UUID,
-    agent_id: uuid.UUID | None,
+    agent_ids: tuple[uuid.UUID, ...],
     artifact: type[Artifact] = Artifact,
 ) -> sa.ColumnElement[bool]:
     """任务产物的唯一归属谓词：task_id + 精确 user/agent + live task_execution。
 
-    读与列必须复用这一份，避免“列得出、读不到”。`agent_id` 为空时返回恒假，绝不放宽。
+    列表与读取共用。即使同时授权多个助手，产物和执行仍须属于同一个助手。
     """
-    if agent_id is None:
+    if not agent_ids:
         return sa.false()
     live_task = sa.exists(
         sa.select(sa.literal(1)).select_from(_TASK_EXECUTION_TABLE).where(
             _TASK_EXECUTION_TABLE.c.id == artifact.task_id,
             _TASK_EXECUTION_TABLE.c.tenant_id == tenant_id,
             _TASK_EXECUTION_TABLE.c.actor_user_id == user_id,
-            _TASK_EXECUTION_TABLE.c.agent_id == agent_id,
+            _TASK_EXECUTION_TABLE.c.agent_id == artifact.agent_id,
             _TASK_EXECUTION_TABLE.c.is_deleted.is_(False),
         )
     )
     return sa.and_(
         artifact.task_id.is_not(None),
         artifact.user_id == user_id,
-        artifact.agent_id == agent_id,
+        artifact.agent_id.in_(agent_ids),
         live_task,
     )
 
@@ -565,7 +596,7 @@ async def resolve_task_artifact_version(
     version: str,
     checksum: str,
     user_id: uuid.UUID,
-    agent_id: uuid.UUID,
+    agent_ids: tuple[uuid.UUID, ...],
     store: NfsArtifactStore,
 ) -> AttachmentRef:
     """解析**指定**不可变版本；不匹配就显式失败，绝不返回最新版冒充。"""
@@ -574,17 +605,11 @@ async def resolve_task_artifact_version(
             Artifact.id == artifact_id,
             Artifact.tenant_id == tenant_id,
             Artifact.is_deleted.is_(False),
+            Artifact.artifact_type.in_(DOWNLOADABLE_TASK_ARTIFACT_TYPES),
+            task_owner_predicate(tenant_id=tenant_id, user_id=user_id, agent_ids=agent_ids),
         )
     )
-    if (
-        row is None
-        or row.task_id is None
-        or row.artifact_type not in DOWNLOADABLE_TASK_ARTIFACT_TYPES
-    ):
-        record_outcome(TASK_ARTIFACT_DOWNLOAD_METRIC, "REJECTED")
-        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
-    owner = await _load_owner(session, tenant_id=tenant_id, execution_id=row.task_id)
-    if owner.actor_user_id != user_id or owner.agent_id != agent_id:
+    if row is None:
         record_outcome(TASK_ARTIFACT_DOWNLOAD_METRIC, "REJECTED")
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
 
@@ -807,6 +832,7 @@ __all__ = [
     "plan_task_artifact_version",
     "resolve_task_artifact_version",
     "task_artifact_storage_key",
+    "task_delivery_parent",
     "task_owner_predicate",
     "task_scope_predicate",
     "write_task_artifact",

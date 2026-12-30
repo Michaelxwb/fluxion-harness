@@ -14,13 +14,13 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request
 from muad_api import ApiResponse, inc_counter, ok
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.platform_settings_service import PlatformSettingsService
 from ..application.runtime_credentials import require_service_identity
 from ..infrastructure.db import get_session
-from ..metrics import PLATFORM_SETTINGS_FETCH_METRIC
 from .deps import HeaderTenantId, service_token
 
 logger = get_logger(__name__)

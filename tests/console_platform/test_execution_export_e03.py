@@ -5,15 +5,37 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+from uuid import uuid4
 
 from muad_console_platform.application.execution_diagnosis import build_diagnosis
 from muad_console_platform.application.execution_export_render import (
     mask_credentials,
+    render_json,
     render_zip,
 )
 from muad_console_platform.application.execution_export_view import build_report
 
 from tests.console_platform.test_execution_diagnosis import _run_bundle
+
+
+def test_history_exports_preserve_nested_diagnostic_lines_without_credentials() -> None:
+    marker = uuid4().hex
+    diagnostic = {"api_key": marker, "region": '华南 "A"', "input_tokens": 321}
+    lines = [json.dumps({"diagnostic": json.dumps(diagnostic)}), '{"ok": false}']
+    preview = json.dumps({"stderr": "\n".join(lines), "exit_code": 1})
+    bundle = _run_bundle(status="FAILED", error_code="RUN_NO_PROGRESS")
+    report = build_report(bundle, build_diagnosis(bundle))
+    report["timeline"][-1]["payload"]["preview"] = preview
+
+    raw = render_json(report)
+    with zipfile.ZipFile(io.BytesIO(render_zip(report))) as archive:
+        assert all(marker.encode() not in archive.read(name) for name in archive.namelist())
+        assert json.loads(archive.read("report.json")) == json.loads(raw)
+    assert marker.encode() not in raw
+    safe = json.loads(raw)["timeline"][-1]["payload"]["preview"]
+    first, second = json.loads(safe)["stderr"].splitlines()
+    assert json.loads(json.loads(first)["diagnostic"]) == {**diagnostic, "api_key": "***"}
+    assert json.loads(second) == {"ok": False}
 
 
 def test_e03_zip_masks_secrets_but_keeps_diagnostics() -> None:

@@ -29,7 +29,6 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import (
-    MAX_PAGE_SIZE,
     AttachmentRef,
     ConfirmationSurface,
     ExecutionDetail,
@@ -85,14 +84,15 @@ class TaskCenterOwnerPort(Protocol):
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID | None,
+        agent_ids: tuple[UUID, ...],
         status: ScheduleStatus | None,
+        mode: ScheduleMode | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]: ...
 
     async def get_schedule(
-        self, *, tenant_id: str, user_id: UUID, schedule_id: UUID
+        self, *, tenant_id: str, user_id: UUID, schedule_id: UUID, agent_ids: tuple[UUID, ...]
     ) -> dict[str, Any]: ...
 
     async def list_fires(
@@ -101,6 +101,7 @@ class TaskCenterOwnerPort(Protocol):
         tenant_id: str,
         user_id: UUID,
         schedule_id: UUID,
+        agent_ids: tuple[UUID, ...],
         page: int,
         page_size: int,
     ) -> dict[str, Any]: ...
@@ -131,14 +132,14 @@ class TaskCenterOwnerPort(Protocol):
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
+        agent_ids: tuple[UUID, ...],
         kind: str | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]: ...
 
     async def badges(
-        self, *, tenant_id: str, user_id: UUID, agent_id: UUID
+        self, *, tenant_id: str, user_id: UUID, agent_ids: tuple[UUID, ...]
     ) -> dict[str, Any]: ...
 
     async def respond_human(
@@ -146,7 +147,7 @@ class TaskCenterOwnerPort(Protocol):
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID | None,
+        agent_ids: tuple[UUID, ...],
         interaction_id: UUID,
         payload: dict[str, Any],
         idempotency_key: str,
@@ -185,7 +186,7 @@ class TaskArtifactVersionPort(Protocol):
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
+        agent_ids: tuple[UUID, ...],
         version: str,
         checksum: str,
     ) -> dict[str, Any]: ...
@@ -219,40 +220,39 @@ class TaskCenterService:
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
-        """API-12：授权 Agent 范围内的任务列表（`mode` 由本层按契约过滤）。
-
-        `agent_id` 缺省时枚举 `ChatIdentity.agents` 的全部授权 Agent。Worker 侧没有 `mode`
-        过滤，因此这里按**完整范围**读出后再过滤/分页——否则首页条数与 `total` 会与筛选
-        条件不一致（分页参数只有一种含义）。
-        """
+        """授权和筛选范围只交给 Worker 一次，页与总数来自同一快照。"""
         allowed = self._scope(identity, agent_id)
         if not allowed:
             return self._page([], page=page, page_size=page_size, total=0)
-        items: list[ScheduleListItem] = []
-        scanned = await self._collect_schedules(
-            identity,
-            agent_id=agent_id,
-            status=status,
-            allowed=allowed,
-            mode=mode,
-            sink=items,
+        actor = identity.principal.platform_user_id
+        data = await self._owner.list_schedules(
+            tenant_id=self._tenant(identity), user_id=actor, agent_ids=allowed,
+            status=status, mode=mode, page=page, page_size=page_size,
         )
-        logger.debug("task_center_list scanned=%s authorized=%s", scanned, len(items))
-        start = (page - 1) * page_size
-        window = items[start : start + page_size]
-        return self._page(window, page=page, page_size=page_size, total=len(items))
+        rows, total = _page_rows(data)
+        items = [_project(ScheduleListItem, row) for row in rows]
+        if any(item.agent_id not in allowed or item.actor_user_id != actor for item in items):
+            raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+        return self._page(items, page=page, page_size=page_size, total=total)
 
     async def get_schedule(
         self, identity: ChatIdentity, schedule_id: UUID, *, agent_id: UUID | None = None
     ) -> ScheduleDetail:
         """API-13：详情与列表同一 Agent 范围；撤销授权/他 Agent 一律 404。"""
         allowed = self._scope(identity, agent_id)
+        if not allowed:
+            raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+        actor = identity.principal.platform_user_id
         data = await self._owner.get_schedule(
-            tenant_id=self._tenant(identity), user_id=identity.principal.platform_user_id,
-            schedule_id=schedule_id,
+            tenant_id=self._tenant(identity), user_id=actor,
+            schedule_id=schedule_id, agent_ids=allowed,
         )
         detail = _project(ScheduleDetail, data)
-        if detail.agent_id not in allowed:
+        if (
+            detail.agent_id not in allowed
+            or detail.actor_user_id != actor
+            or detail.schedule_id != schedule_id
+        ):
             raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
         return detail
 
@@ -264,10 +264,13 @@ class TaskCenterService:
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
-        """API-14：Fire 历史先核属 Schedule（Agent 范围），再按页读 Owner 的台账。"""
-        await self.get_schedule(identity, schedule_id)
+        """API-14：Worker 在读取计划时核对本次授权和修订。"""
+        allowed = self._scope(identity, None)
+        if not allowed:
+            raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
         data = await self._owner.list_fires(
             tenant_id=self._tenant(identity),
+            agent_ids=allowed,
             user_id=identity.principal.platform_user_id,
             schedule_id=schedule_id,
             page=page,
@@ -298,11 +301,7 @@ class TaskCenterService:
             page=page,
             page_size=page_size,
         )
-        raw_items = data.get("items")
-        total = data.get("total")
-        if not isinstance(raw_items, list) or not isinstance(total, int):
-            logger.warning("task_center_task_page_invalid")
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+        raw_items, total = _page_rows(data)
         items = [_task_center_item(raw) for raw in raw_items]
         return TaskCenterTaskPage(
             items=items, page=page, page_size=page_size, total=total
@@ -343,38 +342,29 @@ class TaskCenterService:
     ) -> dict[str, Any]:
         """API-16：HUMAN 与 NEEDS_ATTENTION 混排；范围与列表一致。"""
         allowed = self._scope(identity, agent_id)
-        items: list[Any] = []
-        for agent in allowed:
-            collected = await self._collect_pending(identity, agent=agent, kind=kind)
-            items.extend(collected)
-        # 与 Worker 同一稳定键：先 kind 再 schedule_id（跨 Agent 合并后仍确定性）。
-        items.sort(key=lambda item: (item.kind, str(item.schedule_id)))
-        start = (page - 1) * page_size
-        window = items[start : start + page_size]
-        return {
-            "items": [item.model_dump(mode="json") for item in window],
-            "page": page,
-            "page_size": page_size,
-            "total": len(items),
-        }
+        if not allowed:
+            return self._page([], page=page, page_size=page_size, total=0)
+        data = await self._owner.list_pending(
+            tenant_id=self._tenant(identity),
+            user_id=identity.principal.platform_user_id,
+            agent_ids=allowed,
+            kind=kind,
+            page=page,
+            page_size=page_size,
+        )
+        return _project(PendingPage, data).model_dump(mode="json")
 
     async def badges(self, identity: ChatIdentity, *, agent_id: UUID | None) -> dict[str, Any]:
-        """API-17：徽标与列表同一 Agent 范围（否则页面数字与列表对不上）。"""
+        """API-17：徽标与待处理使用同一授权范围，两次请求独立完成。"""
         allowed = self._scope(identity, agent_id)
-        pending_human = 0
-        needs_attention = 0
-        for agent in allowed:
-            data = await self._owner.badges(
-                tenant_id=self._tenant(identity),
-                user_id=identity.principal.platform_user_id,
-                agent_id=agent,
-            )
-            badge = _project(TaskCenterBadges, data)
-            pending_human += badge.pending_human
-            needs_attention += badge.needs_attention
-        return TaskCenterBadges(
-            pending_human=pending_human, needs_attention=needs_attention
-        ).model_dump(mode="json")
+        if not allowed:
+            return TaskCenterBadges(pending_human=0, needs_attention=0).model_dump(mode="json")
+        data = await self._owner.badges(
+            tenant_id=self._tenant(identity),
+            user_id=identity.principal.platform_user_id,
+            agent_ids=allowed,
+        )
+        return _project(TaskCenterBadges, data).model_dump(mode="json")
 
     async def respond_human(
         self,
@@ -385,20 +375,14 @@ class TaskCenterService:
         agent_id: UUID | None,
         idempotency_key: str,
     ) -> dict[str, Any]:
-        """API-18：回答 Human 提问（写；幂等键原样交给 Owner 的台账）。
-
-        Owner 按 `tenant + actor`（+ 可选的 Agent 一致性）核属；本层声明的 Agent 必须先
-        通过当前授权集合，且只在范围恰好收敛到一个 Agent 时才把它作为一致性声明转发。
-        """
+        """API-18：首次与重放都由 Worker 按本次可信授权交集核属。"""
         allowed = self._scope(identity, agent_id)
         if not allowed:
-            # 授权全部撤销后连"回答"也不该成立（读到不存在的待处理项与写进去是两件事）。
             raise AppError(ErrorCode.TASK_ACCESS_DENIED)
-        declared = agent_id if agent_id is not None else (allowed[0] if len(allowed) == 1 else None)
         data = await self._owner.respond_human(
             tenant_id=self._tenant(identity),
             user_id=identity.principal.platform_user_id,
-            agent_id=declared,
+            agent_ids=allowed,
             interaction_id=interaction_id,
             payload=request.model_dump(mode="json", exclude_none=True),
             idempotency_key=idempotency_key,
@@ -471,31 +455,19 @@ class TaskCenterService:
         version: str,
         checksum: str,
     ) -> ArtifactDownload:
-        """API-25：按任务 owner+agent 下载**指定不可变版本**（不要求 Conversation）。
-
-        没有 `agent_id` 入参：产物 DTO 不带 Agent，Owner 解析面按
-        `artifact.task_id → task_execution` 核属。这里只在**当前授权的 Agent** 之间查找，
-        所以撤销/未授权 Agent 的产物必然 404；版本或校验值不匹配由 Owner 判冲突并原样上抛，
-        绝不退化成"给最新版"。
-        """
+        """Runtime 在同一次查询中复核当前授权、产物及执行归属，再校验指定版本。"""
         agents = self._scope(identity, None)
-        for agent in agents:
-            try:
-                data = await self._artifacts.resolve_task_artifact_version(
-                    artifact_id,
-                    tenant_id=self._tenant(identity),
-                    user_id=identity.principal.platform_user_id,
-                    agent_id=agent,
-                    version=version,
-                    checksum=checksum,
-                )
-            except AppError as exc:
-                if exc.code == str(ErrorCode.TASK_ARTIFACT_NOT_FOUND):
-                    continue
-                raise
-            reference = _project(AttachmentRef, data)
-            return open_download_reference(self._store, reference)
-        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+        if not agents:
+            raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+        data = await self._artifacts.resolve_task_artifact_version(
+            artifact_id,
+            tenant_id=self._tenant(identity),
+            user_id=identity.principal.platform_user_id,
+            agent_ids=agents,
+            version=version,
+            checksum=checksum,
+        )
+        return open_download_reference(self._store, _project(AttachmentRef, data))
 
     # -- 内部 -------------------------------------------------------------------
 
@@ -512,96 +484,6 @@ class TaskCenterService:
             raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
         return (agent_id,)
 
-    async def _collect_schedules(
-        self,
-        identity: ChatIdentity,
-        *,
-        agent_id: UUID | None,
-        status: ScheduleStatus | None,
-        allowed: tuple[UUID, ...],
-        mode: ScheduleMode | None,
-        sink: list[ScheduleListItem],
-    ) -> int:
-        """按页读 Owner 的整段范围并按 Agent/模式过滤；返回过滤前的总条数（日志用）。"""
-        first = await self._schedule_page(
-            identity, agent_id=agent_id, status=status, page=1
-        )
-        seen: set[UUID] = set()
-        total = first[1]
-        self._absorb(first[0], allowed=allowed, mode=mode, sink=sink, seen=seen)
-        for number in range(2, _page_count(total) + 1):
-            chunk, _ = await self._schedule_page(
-                identity, agent_id=agent_id, status=status, page=number
-            )
-            self._absorb(chunk, allowed=allowed, mode=mode, sink=sink, seen=seen)
-        return total
-
-    async def _schedule_page(
-        self,
-        identity: ChatIdentity,
-        *,
-        agent_id: UUID | None,
-        status: ScheduleStatus | None,
-        page: int,
-    ) -> tuple[list[ScheduleListItem], int]:
-        data = await self._owner.list_schedules(
-            tenant_id=self._tenant(identity),
-            user_id=identity.principal.platform_user_id,
-            agent_id=agent_id,
-            status=status,
-            page=page,
-            page_size=MAX_PAGE_SIZE,
-        )
-        raw_items = data.get("items")
-        total = data.get("total")
-        if not isinstance(raw_items, list) or not isinstance(total, int):
-            logger.warning("task_center_schedule_page_invalid")
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        return [_project(ScheduleListItem, raw) for raw in raw_items], total
-
-    @staticmethod
-    def _absorb(
-        chunk: list[ScheduleListItem],
-        *,
-        allowed: tuple[UUID, ...],
-        mode: ScheduleMode | None,
-        sink: list[ScheduleListItem],
-        seen: set[UUID],
-    ) -> None:
-        for item in chunk:
-            if item.agent_id not in allowed:
-                continue
-            if mode is not None and item.mode is not mode:
-                continue
-            if item.schedule_id in seen:
-                continue
-            seen.add(item.schedule_id)
-            sink.append(item)
-
-    async def _collect_pending(
-        self, identity: ChatIdentity, *, agent: UUID, kind: str | None
-    ) -> list[Any]:
-        """单个 Agent 的完整待处理集合（Owner 侧本身就是内存分页，这里合并后统一分页）。"""
-        first = await self._pending_page(identity, agent=agent, kind=kind, page=1)
-        items: list[Any] = list(first.items)
-        for number in range(2, _page_count(first.total) + 1):
-            chunk = await self._pending_page(identity, agent=agent, kind=kind, page=number)
-            items.extend(chunk.items)
-        return items
-
-    async def _pending_page(
-        self, identity: ChatIdentity, *, agent: UUID, kind: str | None, page: int
-    ) -> PendingPage:
-        data = await self._owner.list_pending(
-            tenant_id=self._tenant(identity),
-            user_id=identity.principal.platform_user_id,
-            agent_id=agent,
-            kind=kind,
-            page=page,
-            page_size=MAX_PAGE_SIZE,
-        )
-        return _project(PendingPage, data)
-
     @staticmethod
     def _page(
         items: list[Any], *, page: int, page_size: int, total: int
@@ -614,9 +496,12 @@ class TaskCenterService:
         }
 
 
-def _page_count(total: int) -> int:
-    """整段范围需要读多少页（`MAX_PAGE_SIZE` 是 Owner 的单页上限）。"""
-    return max(1, -(-total // MAX_PAGE_SIZE))
+def _page_rows(data: dict[str, object]) -> tuple[list[object], int]:
+    rows, total = data.get("items"), data.get("total")
+    if not isinstance(rows, list) or type(total) is not int or total < 0:
+        logger.warning("task_center_owner_page_invalid")
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    return rows, total
 
 
 def _task_center_item(raw: object) -> TaskCenterTaskItem:

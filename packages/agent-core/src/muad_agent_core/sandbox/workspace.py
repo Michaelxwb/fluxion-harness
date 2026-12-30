@@ -265,18 +265,6 @@ def scan_workspace_usage(
     return WorkspaceUsage(size_bytes=size_bytes, file_count=file_count)
 
 
-class WorkspaceUsageStore(Protocol):
-    """配额判定/用量回写的最小读写协议（实现方负责 PG 事务）。"""
-
-    async def workspace_usage(self, workspace_id: uuid.UUID) -> WorkspaceUsage: ...
-
-    async def user_usage(self, tenant_id: str, user_id: str) -> WorkspaceUsage: ...
-
-    async def record_usage(
-        self, workspace_id: uuid.UUID, usage: WorkspaceUsage
-    ) -> None: ...
-
-
 def _safe_component(value: str, label: str) -> str:
     text = str(value)
     if not text or text in {".", ".."} or "/" in text or "\\" in text or "\x00" in text:
@@ -343,6 +331,8 @@ class WorkspaceLeaseRecord:
     workspace_id: uuid.UUID
     execution_id: str
     lease_until: datetime
+    lease_version: datetime
+    workspace_version: datetime
 
 
 class WorkspaceMetadataStore(Protocol):
@@ -356,7 +346,7 @@ class WorkspaceMetadataStore(Protocol):
       ``WorkspaceDeleting``，绝不自动恢复。
     """
 
-    async def acquire(
+    async def acquire_with_quota(
         self,
         *,
         tenant_id: str,
@@ -366,19 +356,22 @@ class WorkspaceMetadataStore(Protocol):
         run_id: str,
         task_id: str,
         lease_sec: float,
-    ) -> WorkspaceLeaseRecord: ...
+        quota: WorkspaceQuotaPolicy | None,
+        quota_exempt: bool,
+    ) -> tuple[WorkspaceLeaseRecord, WorkspaceQuotaWarning | None]: ...
 
-    async def release(self, lease_id: uuid.UUID) -> None: ...
+    async def finish_lease(
+        self, record: WorkspaceLeaseRecord, usage: WorkspaceUsage, *, allow_rescan: bool
+    ) -> WorkspaceUsage | WorkspaceLeaseRecord | None: ...
+
+    async def release(self, record: WorkspaceLeaseRecord) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceLease:
     """一次执行的 workspace 句柄：目录、租约和沙箱内可见路径。"""
 
-    id: uuid.UUID
-    workspace_id: uuid.UUID
-    execution_id: str
-    lease_until: datetime
+    record: WorkspaceLeaseRecord
     workspace_dir: Path
     data_dir: Path
     output_dir: Path
@@ -398,16 +391,12 @@ class WorkspaceStore:
         metadata: WorkspaceMetadataStore,
         sandbox_mount: str | None = WORKSPACE_MOUNT,
         quota: WorkspaceQuotaPolicy | None = None,
-        usage: WorkspaceUsageStore | None = None,
         on_quota_rejected: Callable[[], None] | None = None,
     ) -> None:
-        if (quota is None) != (usage is None):
-            raise ValueError("workspace quota and usage store must be configured together")
         self._layout = layout
         self._metadata = metadata
         self._mount = sandbox_mount
         self._quota = quota
-        self._usage = usage
         self._on_quota_rejected = on_quota_rejected
 
     async def acquire(
@@ -428,67 +417,43 @@ class WorkspaceStore:
         workspace_dir, data_dir, output_dir = self._directory_paths(
             tenant_id, user_id, agent_id, execution_id
         )
-        combined = getattr(self._metadata, "acquire_with_quota", None)
-        warning: WorkspaceQuotaWarning | None = None
-        combined_used = False
-        if callable(combined):
-            try:
-                record, warning = await combined(
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    execution_id=execution_id,
-                    run_id=run_id,
-                    task_id=task_id,
-                    lease_sec=lease_sec,
-                    quota=None if quota_exempt else self._quota,
-                    quota_exempt=quota_exempt,
-                )
-            except WorkspaceQuotaExceeded as exc:
-                self._log_quota_rejected(exc, tenant_id, user_id, agent_id)
-                raise
-            combined_used = True
-        else:
-            record = await self._metadata.acquire(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                agent_id=agent_id,
-                execution_id=execution_id,
-                run_id=run_id,
-                task_id=task_id,
-                lease_sec=lease_sec,
+        try:
+            record, warning = await self._metadata.acquire_with_quota(
+                tenant_id=tenant_id, user_id=user_id, agent_id=agent_id,
+                execution_id=execution_id, run_id=run_id, task_id=task_id,
+                lease_sec=lease_sec, quota=self._quota, quota_exempt=quota_exempt,
             )
+        except WorkspaceQuotaExceeded as exc:
+            self._log_quota_rejected(exc, tenant_id, user_id, agent_id)
+            raise
         try:
             if prepare is not None:
-                await self._prepare_workspace(record.workspace_id, workspace_dir, prepare)
-            if not combined_used:
-                warning = await self._ensure_quota(
-                    record, tenant_id, user_id, agent_id, quota_exempt=quota_exempt
-                )
+                await self._prepare_workspace(workspace_dir, prepare)
             data_dir.mkdir(parents=True, exist_ok=True)
             output_dir.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError) as exc:
-            await self._release_quietly(record.id)
+            await self._release_quietly(record)
             raise WorkspaceUnavailable(f"workspace directory is unavailable: {exc}") from exc
         except BaseException:
-            await self._release_quietly(record.id)
+            await self._release_quietly(record)
             raise
         return self._lease(record, workspace_dir, data_dir, output_dir, quota_warning=warning)
 
-    async def _prepare_workspace(
-        self, workspace_id: uuid.UUID, directory: Path, prepare: Callable[[Path], None]
-    ) -> None:
+    @staticmethod
+    async def _prepare_workspace(directory: Path, prepare: Callable[[Path], None]) -> None:
         task = asyncio.create_task(asyncio.to_thread(prepare, directory))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            # 线程中的清理不可取消；结束前必须继续持有租约与调用方的草稿锁。
-            try:
-                await task
-            except Exception as exc:  # noqa: BLE001 - 保留原取消，清理失败可见
-                logger.warning("workspace_prepare_failed_during_cancel error=%s", type(exc).__name__)
+            # 重复取消也必须等线程退出，草稿锁和租约才能随调用栈释放。
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.warning("workspace_prepare_failed_during_cancel error=%s", type(error).__name__)
             raise
-        return None
 
     def _directory_paths(
         self, tenant_id: str, user_id: str, agent_id: str, execution_id: str
@@ -519,10 +484,7 @@ class WorkspaceStore:
             data_mount = f"{base}/data"
             output_mount = f"{base}/outputs/{record.execution_id}"
         return WorkspaceLease(
-            id=record.id,
-            workspace_id=record.workspace_id,
-            execution_id=record.execution_id,
-            lease_until=record.lease_until,
+            record=record,
             workspace_dir=workspace_dir,
             data_dir=data_dir,
             output_dir=output_dir,
@@ -532,85 +494,38 @@ class WorkspaceStore:
             quota_warning=quota_warning,
         )
 
-    async def refresh_usage(self, lease: WorkspaceLease) -> WorkspaceUsage | None:
-        """执行后统计：扫描当前目录并回写元数据；未配置 usage store 时为空操作。"""
-        return await self._refresh_usage(lease.workspace_id, lease.workspace_dir)
-
-    async def _refresh_usage(self, workspace_id: uuid.UUID, workspace_dir: Path) -> WorkspaceUsage | None:
-        if self._usage is None:
-            return None
-        usage = await asyncio.to_thread(
-            scan_workspace_usage,
-            workspace_dir,
-            file_limit=self._layout.file_limit,
-        )
-        await self._usage.record_usage(workspace_id, usage)
-        return usage
-
     async def release(self, lease: WorkspaceLease) -> None:
-        await self._metadata.release(lease.id)
+        await self._metadata.release(lease.record)
 
     async def finish(self, lease: WorkspaceLease) -> WorkspaceUsage | None:
-        """执行收尾：扫描 usage 与释放租约合并（支持的事务适配器内一次短事务）。"""
-        usage: WorkspaceUsage | None = None
-        if self._usage is not None:
+        """锁外扫描。版本冲突后只用存储为本次扫描独占取得的新版本重试一次。"""
+        record = lease.record
+        if self._quota is None:
+            await self.release(lease)
+            return None
+        for allow_rescan in (True, False):
             try:
                 usage = await asyncio.to_thread(
-                    scan_workspace_usage,
-                    lease.workspace_dir,
-                    file_limit=self._layout.file_limit,
+                    scan_workspace_usage, lease.workspace_dir, file_limit=self._layout.file_limit,
                 )
-            except Exception as exc:  # noqa: BLE001 - 统计失败保留旧 usage，租约仍须释放
+            except asyncio.CancelledError:
+                await self._release_quietly(record)
+                raise
+            except Exception as exc:  # noqa: BLE001 - 扫描失败保留旧用量并释放本次租约
                 logger.warning(
                     "workspace_usage_scan_failed execution_id=%s error=%s",
-                    lease.execution_id,
-                    type(exc).__name__,
+                    record.execution_id, type(exc).__name__,
                 )
-        combined = getattr(self._metadata, "finish_lease", None)
-        if callable(combined):
-            await combined(lease.id, lease.workspace_id, usage)
-            return usage
-        if usage is not None and self._usage is not None:
-            await self._usage.record_usage(lease.workspace_id, usage)
-        await self._metadata.release(lease.id)
-        return usage
-
-    async def _ensure_quota(
-        self,
-        record: WorkspaceLeaseRecord,
-        tenant_id: str,
-        user_id: str,
-        agent_id: str,
-        *,
-        quota_exempt: bool = False,
-    ) -> WorkspaceQuotaWarning | None:
-        if quota_exempt or self._quota is None or self._usage is None:
-            return None
-        try:
-            workspace_usage = await self._usage.workspace_usage(record.workspace_id)
-            user_usage = await self._usage.user_usage(tenant_id, str(user_id))
-        except WorkspaceError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 配额检查失败必须 fail closed
-            raise WorkspaceUnavailable("workspace quota check is unavailable") from exc
-        try:
-            self._quota.ensure_allowed(workspace_usage, user_usage)
-        except WorkspaceQuotaExceeded as exc:
-            self._log_quota_rejected(exc, tenant_id, user_id, agent_id)
-            raise
-        warning = self._quota.warning(workspace_usage, user_usage)
-        if warning is not None:
-            logger.info(
-                "workspace_quota_warning",
-                extra={
-                    "tenant_id": tenant_id,
-                    "user_id": str(user_id),
-                    "agent_id": str(agent_id),
-                    "reason": warning.reason,
-                    "ratio": warning.ratio,
-                },
-            )
-        return warning
+                await self._release_quietly(record)
+                return None
+            result = await self._metadata.finish_lease(record, usage, allow_rescan=allow_rescan)
+            if isinstance(result, WorkspaceUsage):
+                return result
+            if result is None:
+                break
+            record = result
+        logger.warning("workspace_usage_not_applied execution_id=%s", record.execution_id)
+        return None
 
     def _log_quota_rejected(
         self, exc: WorkspaceQuotaExceeded, tenant_id: str, user_id: str, agent_id: str
@@ -631,12 +546,12 @@ class WorkspaceStore:
         if self._on_quota_rejected is not None:
             self._on_quota_rejected()
 
-    async def _release_quietly(self, lease_id: uuid.UUID) -> None:
+    async def _release_quietly(self, record: WorkspaceLeaseRecord) -> None:
         try:
-            await self._metadata.release(lease_id)
+            await self._metadata.release(record)
         except Exception as exc:  # noqa: BLE001 - 目录失败优先，租约残留需可见
             logger.warning(
-                "workspace_lease_release_failed lease_id=%s error=%s", lease_id, type(exc).__name__
+                "workspace_lease_release_failed lease_id=%s error=%s", record.id, type(exc).__name__
             )
 
 
@@ -660,7 +575,6 @@ __all__ = [
     "WorkspaceStore",
     "WorkspaceUnavailable",
     "WorkspaceUsage",
-    "WorkspaceUsageStore",
     "scan_workspace_usage",
     "task_attempt_directory",
     "workspace_layout_from_settings",

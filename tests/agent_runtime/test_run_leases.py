@@ -11,9 +11,9 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     renew_execution,
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, RunRecord
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy import select
 
 from tests.async_tool_continuations import running_source

@@ -18,12 +18,19 @@ import asyncio
 import contextlib
 import time
 import uuid
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from muad_contracts import AttachmentFailure, AttachmentRef, BotSnapshotItem, ChannelEnvelope
-from muad_contracts.im import InboundEvent
+from muad_contracts.im import (
+    InboundEvent,
+    inbound_stream_key,
+    inbound_stream_key_for_shard,
+    is_stop_command,
+    shard_for,
+)
 from muad_im_core import (
     BatchFrame,
     BatchJournal,
@@ -33,7 +40,8 @@ from muad_im_core import (
     InboundPublisher,
     PublishOutcome,
 )
-from muad_im_core.inbound_batch import FRAME_MEDIA, FRAME_TEXT
+from muad_im_core.inbound_batch import FRAME_MEDIA, FRAME_TEXT, BatchLease
+from muad_im_core.ingress import InboundLeaseLost
 from muad_im_gateway.application.attachment_gate import (
     ATTACHMENT_COUNT_EXCEEDED,
     MAX_ATTACHMENT_BYTES,
@@ -49,9 +57,9 @@ from muad_im_gateway.channels.base import (
     ATTACHMENT_FETCH_FAILED,
     AttachmentFetchError,
     AttachmentSource,
-    FetchedAttachment,
 )
 from muad_logging import get_logger
+from redis.exceptions import ResponseError
 
 from .channels.wecom.sdk_port import (
     WeComInboundMessage,
@@ -68,7 +76,7 @@ from .reply_store import ReplyStore
 
 logger = get_logger(__name__)
 
-#: 命令不参与批次聚合；与 Gateway 的命令前缀保持一致。前缀不完整时退化为普通文本，不影响业务。
+#: 这些前缀单独成批。Gateway 仍把 /confirm 和带参数的 /new 作为普通文本处理。
 COMMAND_PREFIXES = ("/bind", "/new", "/stop", "/skills", "/memory", "/confirm")
 
 
@@ -108,6 +116,7 @@ class OwnedBot:
     tenant_id: str
     item: BotSnapshotItem
     lease: BotLease
+    valid_until: float
 
 
 class ConnectorRuntime:
@@ -158,6 +167,7 @@ class ConnectorRuntime:
         self._desired_items: tuple[BotSnapshotItem, ...] = ()
         #: 抢不到 lease 的 bot 退避到下一窗口再试：稳态下 loser 不应该每秒对每个 bot 打 Redis。
         self._retry_after: dict[tuple[str, str], float] = {}
+        self._retiring: set[tuple[str, str]] = set()
 
     def _configure_inbound(
         self, journal: BatchJournal | None, store: InboundAttachmentStore | None,
@@ -165,7 +175,7 @@ class ConnectorRuntime:
     ) -> None:
         self._batch_coordinator = (
             InboundBatchCoordinator(journal=journal, publish=self._publish_once,
-                                    capacity=capacity)
+                                    capacity=capacity, lease=self._inbound_lease)
             if journal is not None
             else None
         )
@@ -173,11 +183,14 @@ class ConnectorRuntime:
         #: 上行只给 `AttachmentRef`（上层不接触 URL/aes_key）。
         self._attachment_store = store
         self._max_attachment_bytes = max_bytes
-        self._queue: asyncio.Queue[WeComInboundMessage] = asyncio.Queue(
-            maxsize=capacity
-        )
+        self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=capacity)
+        self._streams: dict[str, deque[tuple[WeComInboundMessage, int]]] = {}
+        self._queued = 0
+        self._preparing: dict[str, asyncio.Event] = {}
+        self._stream_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._stream_retry: dict[str, float] = {}
         self._media_slots = asyncio.Semaphore(concurrency)
-        self._media_tasks: dict[asyncio.Task[None], str] = {}
+        self._media_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._recovered: dict[tuple[str, str], int] = {}
 
     # ---- lifecycle ------------------------------------------------------------
@@ -209,17 +222,14 @@ class ConnectorRuntime:
     async def stop(self) -> None:
         self._stopped.set()
         await self._cancel_tasks(tuple(self._tasks))
-        await self._cancel_tasks(tuple(self._media_tasks))
+        await self._cancel_tasks(tuple(self._media_tasks.values()))
         if self._batch_coordinator is not None:
             try:
                 await asyncio.wait_for(self._batch_coordinator.flush_all(), timeout=5.0)
             except TimeoutError:
                 record_inbound("failed")
                 logger.warning("connector_batch_shutdown_timeout")
-        for owned in tuple(self._owned.values()):
-            with contextlib.suppress(Exception):
-                await self._leases.release(owned.lease)
-        self._owned.clear()
+        await self._release(tuple(self._owned))
         self._outbound.stop()
         set_owned_bots(0)
         await self._adapter.stop()
@@ -262,10 +272,34 @@ class ConnectorRuntime:
             previous = set(self._owned)
             await self._reconcile_locked()
             removed = previous - self._owned.keys()
-        for tenant_id, bot_id in removed:
-            await self._drop_inbound_bot(tenant_id, bot_id)
+        await self._retire(removed, disconnect=False)
         # 连接建立放到独立 worker：续租循环绝不能被 SDK 握手阻塞。
         self._apply_event.set()
+
+    async def _retire(self, keys: set[tuple[str, str]], *, disconnect: bool) -> None:
+        # 清理可能等待取件任务和连接退出，期间仅阻止同一 bot 重新取租。
+        self._retiring.update(keys)
+        try:
+            for tenant_id, bot_id in keys:
+                await self._drop_inbound_bot(tenant_id, bot_id)
+                if disconnect:
+                    await self._adapter.drop_bot(bot_id)
+        finally:
+            self._retiring.difference_update(keys)
+
+    async def _release(self, keys: Sequence[tuple[str, str]]) -> None:
+        # Revoke the entire snapshot before waiting for the first Redis release.
+        leases = [self._owned.pop(key).lease for key in keys]
+        for lease in leases:
+            try:
+                released = await self._leases.release(lease)
+            except Exception as exc:  # noqa: BLE001 - local ownership is gone, Redis TTL is the fallback
+                logger.warning("connector_lease_release_failed tenant=%s bot=%s epoch=%s error=%s",
+                               lease.tenant_id, lease.bot_id, lease.epoch, type(exc).__name__)
+                continue
+            logger.info("connector_lease_released tenant=%s bot=%s owner=%s epoch=%s released=%s",
+                        lease.tenant_id, lease.bot_id, lease.owner_id, lease.epoch, released)
+            record_lease("released")
 
     async def _reconcile_locked(self) -> None:
         desired = {
@@ -273,16 +307,14 @@ class ConnectorRuntime:
             for item in self._items
             if item.channel in self._channels and item.enabled
         }
-        kept: dict[tuple[str, str], OwnedBot] = {}
+        await self._release(tuple(self._owned.keys() - desired.keys()))
         for key, item in desired.items():
             current = self._owned.get(key)
             if current is not None:
-                kept[key] = OwnedBot(
-                    tenant_id=current.tenant_id, item=item, lease=current.lease
-                )
+                self._owned[key] = replace(current, item=item)
                 continue
             now = time.monotonic()
-            if now < self._retry_after.get(key, 0.0):
+            if key in self._retiring or now < self._retry_after.get(key, 0.0):
                 continue
             lease = await self._leases.acquire(*key)
             if lease is None:
@@ -303,26 +335,10 @@ class ConnectorRuntime:
                 self._leases.owner_id,
                 lease.epoch,
             )
-            kept[key] = OwnedBot(tenant_id=self._tenant_id, item=item, lease=lease)
-        for key, owned in self._owned.items():
-            if key in kept:
-                continue
-            released = False
-            with contextlib.suppress(Exception):
-                released = await self._leases.release(owned.lease)
-            logger.info(
-                "connector_lease_released tenant=%s bot=%s owner=%s epoch=%s released=%s",
-                key[0],
-                key[1],
-                self._leases.owner_id,
-                owned.lease.epoch,
-                released,
-            )
-            record_lease("released")
-        self._owned = kept
-        self._desired_items = tuple(item.item for item in kept.values())
-        self._outbound.set_bots(tuple(kept))
-        set_owned_bots(len(kept))
+            self._owned[key] = OwnedBot(self._tenant_id, item, lease, now + self._leases.ttl_sec)
+        self._desired_items = tuple(self._owned[key].item for key in desired if key in self._owned)
+        self._outbound.set_bots(tuple(self._owned))
+        set_owned_bots(len(self._owned))
 
     async def _lease_loop(self) -> None:
         while not self._stopped.is_set():
@@ -332,8 +348,12 @@ class ConnectorRuntime:
             lost: list[tuple[str, str]] = []
             async with self._state_lock:
                 for key, owned in tuple(self._owned.items()):
+                    # Start the local TTL before the request. Redis TIME remains authoritative.
+                    valid_until = time.monotonic() + self._leases.ttl_sec
                     renewed = await self._leases.renew(owned.lease)
                     if renewed is None:
+                        del self._owned[key]
+                        self._retry_after.pop(key, None)
                         lost.append(key)
                         record_lease("lost")
                         logger.error(
@@ -343,17 +363,12 @@ class ConnectorRuntime:
                             owned.lease.epoch,
                         )
                         continue
-                    self._owned[key] = OwnedBot(
-                        tenant_id=owned.tenant_id, item=owned.item, lease=renewed
-                    )
+                    if time.monotonic() >= owned.valid_until:
+                        self._recovered.pop(key, None)
+                    self._owned[key] = replace(owned, lease=renewed, valid_until=valid_until)
                     record_lease("renewed")
-                for key in lost:
-                    self._owned.pop(key, None)
-                    self._retry_after.pop(key, None)
             # 失权立即断开，不能等下一次 apply（旧连接多活一秒就可能重复入站）。
-            for _tenant_id, bot_id in lost:
-                await self._drop_inbound_bot(_tenant_id, bot_id)
-                await self._adapter.drop_bot(bot_id)
+            await self._retire(set(lost), disconnect=True)
             # 重试获取已过期但未归属的 bot（另一个 Connector 崩溃后的接管路径）。
             await self._reconcile()
             if lost:
@@ -365,28 +380,23 @@ class ConnectorRuntime:
             if self._stopped.is_set():
                 return
             self._apply_event.clear()
-            items = tuple(
-                item for item in self._desired_items
-                if (self._tenant_id, item.bot_id) in self._owned
-            )
-            keys = tuple((self._tenant_id, item.bot_id) for item in items)
             expected_epochs = {
-                (self._tenant_id, item.bot_id): owned.lease.epoch
-                for item in items
-                if (owned := self._owned.get((self._tenant_id, item.bot_id))) is not None
+                (self._tenant_id, item.bot_id): epoch
+                for item in self._desired_items
+                if (epoch := self._inbound_epoch(self._tenant_id, item.bot_id)) is not None
             }
             try:
                 # 恢复先于建连：旧连接已随失权断开，此时不会有新入站；
                 # 恢复发布后的回执由 outbound 在连接未就绪时保持 RETRY。
-                await self._recover_batches(keys)
+                await self._recover_batches(tuple(expected_epochs))
                 if self._stopped.is_set():
                     return
                 # 恢复期间可能失权或换 epoch：只提交仍是当前租约的 bot，避免旧快照重新建连。
                 live_items = tuple(
                     item
                     for item in self._desired_items
-                    if (owned := self._owned.get((self._tenant_id, item.bot_id))) is not None
-                    and expected_epochs.get((self._tenant_id, item.bot_id)) == owned.lease.epoch
+                    if (epoch := self._inbound_epoch(self._tenant_id, item.bot_id)) is not None
+                    and expected_epochs.get((self._tenant_id, item.bot_id)) == epoch
                 )
                 await self._adapter.apply_snapshot(live_items)
             except Exception as exc:  # noqa: BLE001 - 连接失败由适配器退避，下一拍重试
@@ -398,100 +408,137 @@ class ConnectorRuntime:
 
     # ---- inbound --------------------------------------------------------------
     async def _inbound_loop(self) -> None:
-        while not self._stopped.is_set():
-            message = await self._queue.get()
-            try:
+        async with asyncio.TaskGroup() as workers:
+            while not self._stopped.is_set():
+                stream = await self._queue.get()
+                workers.create_task(self._drain_stream(stream))
+
+    async def _drain_stream(self, stream: str) -> None:
+        pending = self._streams[stream]
+        try:
+            while pending and not self._stopped.is_set():
+                message, epoch = pending[0]
+                try:
+                    if self._has_inbound_lease(message.bot_id, epoch):
+                        await self._ordered_inbound(message, epoch)
+                except Exception as exc:  # noqa: BLE001 - 单条坏消息不能停掉整个入站循环
+                    record_inbound("failed")
+                    logger.exception("connector_inbound_failed bot_id=%s message_id=%s error=%s",
+                                     message.bot_id, message.message_id, type(exc).__name__)
+                pending.popleft()
+                self._queued -= 1
+        finally:
+            self._queued -= len(self._streams.pop(stream))
+            self._queue.task_done()
+
+    async def _ordered_inbound(self, message: WeComInboundMessage, epoch: int) -> None:
+        route = self._batch_frame(message).route
+        if is_stop_command(message.text):
+            # Do not overtake an earlier frame while its reply target or batch is still being registered.
+            if earlier := self._preparing.get(route):
+                await earlier.wait()
+            if self._has_inbound_lease(message.bot_id, epoch):
                 await self._publish_inbound(message)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 单条坏消息不能停掉整个入站循环
-                record_inbound("failed")
-                logger.error(
-                    "connector_inbound_failed bot_id=%s message_id=%s error=%s: %s",
-                    message.bot_id,
-                    message.message_id,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
-                )
-            finally:
-                self._queue.task_done()
+            return
+        self._preparing[route] = ready = asyncio.Event()
+        try:
+            await self._publish_inbound(message)
+        finally:
+            ready.set()
+            del self._preparing[route]
 
     async def _publish_inbound(self, message: WeComInboundMessage) -> None:
-        owned = self._owned.get((self._tenant_id, message.bot_id))
-        if owned is None:
+        epoch = self._inbound_epoch(self._tenant_id, message.bot_id)
+        if epoch is None:
             record_inbound("failed")
             logger.warning("connector_inbound_without_lease bot_id=%s message_id=%s",
                            message.bot_id, message.message_id)
             return
-        epoch = owned.lease.epoch
         values = await self._platform_values()
+        if not self._has_inbound_lease(message.bot_id, epoch):
+            return
         await self._replies.remember_message(
             tenant_id=self._tenant_id,
             bot_id=message.bot_id,
             message_id=message.message_id,
-            reply_ref=message.reply_id or None,
-            epoch=epoch,
-            ttl_sec=values.reply_target_ttl_sec,
-        )
-        await self._replies.remember_route(
-            tenant_id=self._tenant_id,
-            bot_id=message.bot_id,
             external_user_id=message.external_user_id,
             external_conversation_id=message.external_conversation_id,
             reply_ref=message.reply_id or None,
             epoch=epoch,
             ttl_sec=values.reply_target_ttl_sec,
         )
-        coordinator = self._batch_coordinator
-        if coordinator is None:
-            await self._publish_event(await self._event_for(message))
+        if not self._has_inbound_lease(message.bot_id, epoch):
             return
+        coordinator = self._batch_coordinator
         frame = self._batch_frame(message)
-        text = message.text.strip()
-        if _is_command(text) or message.unsupported_media is not None:
-            # 命令/不支持媒体不参与聚合；先把当前批次按已收内容处理，再单独发布。
-            await coordinator.flush_route(frame, "command")
-            await self._publish_event(await self._event_for(message))
+        on_retry = self._preparing.get(frame.publication_route)
+        if coordinator is None or _is_command(message.text.strip()) or message.unsupported_media is not None:
+            if coordinator is not None:
+                await coordinator.flush_route(frame, "command", on_retry=on_retry)
+            await self._publish_event(message, epoch)
             return
         settings = BatchSettings(
-            quiet_ms=values.quiet_ms,
-            max_wait_ms=values.max_wait_ms,
-            max_attachments=values.max_attachments,
+            values.quiet_ms, values.media_wait_ms, values.max_attachments, values.multi_quiet_ms,
         )
-        if not await coordinator.register(frame, settings):
+        media_wait = message.media or message.current_media or message.expected_media_count
+        registered = await coordinator.register(
+            frame, settings, wait_for_media=message.wait_for_media, on_retry=on_retry,
+            initial_wait_ms=None if media_wait else values.max_wait_ms,
+        )
+        if not self._has_inbound_lease(message.bot_id, epoch):
+            return
+        if not registered:
             record_inbound("duplicate")
             return
         if message.media:
-            await self._schedule_media(message)
-        else:
-            await coordinator.complete(await self._event_for(message))
+            await self._schedule_media(message, frame)
 
-    async def _schedule_media(self, message: WeComInboundMessage) -> None:
+    def _inbound_lease(self, tenant_id: str, bot_id: str) -> BatchLease | None:
+        owned = self._owned.get((tenant_id, bot_id))
+        if owned is None or time.monotonic() >= owned.valid_until:
+            return None
+        return BatchLease(owned.lease.owner_id, owned.lease.epoch)
+
+    def _inbound_epoch(self, tenant_id: str, bot_id: str) -> int | None:
+        lease = self._inbound_lease(tenant_id, bot_id)
+        return lease.epoch if lease is not None else None
+
+    def _has_inbound_lease(self, bot_id: str, epoch: int) -> bool:
+        if self._inbound_epoch(self._tenant_id, bot_id) == epoch:
+            return True
+        record_inbound("failed")
+        logger.warning("connector_inbound_lease_changed bot_id=%s epoch=%s", bot_id, epoch)
+        return False
+
+    async def _schedule_media(self, message: WeComInboundMessage, frame: BatchFrame) -> None:
         coordinator = self._batch_coordinator
         assert coordinator is not None
         if len(self._media_tasks) >= self._queue.maxsize:
             logger.error("connector_attachment_capacity_exceeded message_id=%s", message.message_id)
             record_inbound("failed")
-            await coordinator.fail(self._batch_frame(message), ATTACHMENT_FETCH_FAILED)
+            await coordinator.fail(frame, ATTACHMENT_FETCH_FAILED)
             return
-        task = asyncio.create_task(self._complete_media(message),
+        task = asyncio.create_task(self._complete_media(message, frame),
                                    name=f"connector.media:{message.message_id}")
-        self._media_tasks[task] = message.bot_id
-        task.add_done_callback(self._media_done)
+        key = (frame.bot_id, frame.message_id)
+        self._media_tasks[key] = task
+        task.add_done_callback(lambda done: self._media_done(key, done))
 
-    async def _complete_media(self, message: WeComInboundMessage) -> None:
+    async def _complete_media(self, message: WeComInboundMessage, frame: BatchFrame) -> None:
         coordinator = self._batch_coordinator
         assert coordinator is not None
-        frame = self._batch_frame(message)
         remaining = coordinator.remaining(frame)
-        if remaining is None:
+        if not remaining:
             return
         try:
             async with asyncio.timeout(remaining):
                 async with self._media_slots:
-                    if coordinator.remaining(frame) is not None:
-                        await coordinator.complete(await self._event_for(message))
+                    limit = coordinator.attachment_limit(frame)
+                    if limit is None or not coordinator.remaining(frame):
+                        return
+                    event = await self._event_for(message, max_attachments=limit)
+            # 物化完成后释放取件名额。批次锁内裁决迟到，避免超时打断 journal 写入。
+            await coordinator.complete(event)
         except TimeoutError:
             await coordinator.fail(frame, "ATTACHMENT_FETCH_TIMEOUT")
         except Exception as exc:  # noqa: BLE001 - translate unexpected per-member failures
@@ -500,8 +547,9 @@ class ConnectorRuntime:
                          message.message_id, type(exc).__name__)
             await coordinator.fail(frame, ATTACHMENT_FETCH_FAILED)
 
-    def _media_done(self, task: asyncio.Task[None]) -> None:
-        self._media_tasks.pop(task, None)
+    def _media_done(self, key: tuple[str, str], task: asyncio.Task[None]) -> None:
+        if self._media_tasks.get(key) is task:
+            del self._media_tasks[key]
         if not task.cancelled() and (error := task.exception()) is not None:
             record_inbound("failed")
             logger.error("connector_attachment_task_failed error=%s", type(error).__name__)
@@ -514,7 +562,7 @@ class ConnectorRuntime:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _drop_inbound_bot(self, tenant_id: str, bot_id: str) -> None:
-        await self._cancel_tasks(tuple(t for t, bot in self._media_tasks.items() if bot == bot_id))
+        await self._cancel_tasks(tuple(t for (bot, _), t in self._media_tasks.items() if bot == bot_id))
         if self._batch_coordinator is not None:
             await self._batch_coordinator.suspend_bot(tenant_id, bot_id)
         self._recovered.pop((tenant_id, bot_id), None)
@@ -526,13 +574,12 @@ class ConnectorRuntime:
             return
         candidates = tuple(self._owned) if keys is None else tuple(keys)
         for key in candidates:
-            owned = self._owned.get(key)
-            if owned is None or self._recovered.get(key) == owned.lease.epoch:
+            epoch = self._inbound_epoch(*key)
+            if epoch is None or self._recovered.get(key) == epoch:
                 continue
             await self._batch_coordinator.recover(*key)
-            current = self._owned.get(key)
-            if current is not None and current.lease.epoch == owned.lease.epoch:
-                self._recovered[key] = owned.lease.epoch
+            if self._inbound_epoch(*key) == epoch:
+                self._recovered[key] = epoch
             else:
                 await self._batch_coordinator.suspend_bot(*key)
 
@@ -548,6 +595,9 @@ class ConnectorRuntime:
             text=message.text,
             reply_ref=message.reply_id or None,
             media_count=len(message.media),
+            expected_media_count=message.expected_media_count,
+            multiple_media=message.multiple_media,
+            received_at=message.received_at,
         )
 
     async def _platform_values(self) -> ConnectorBatchSettings:
@@ -555,8 +605,10 @@ class ConnectorRuntime:
             return default_batch_settings()
         return await self._platform_settings.batch(self._tenant_id)
 
-    async def _event_for(self, message: WeComInboundMessage) -> InboundEvent:
-        attachments, failures = await self._materialize_attachments(message)
+    async def _event_for(
+        self, message: WeComInboundMessage, *, max_attachments: int = MAX_ATTACHMENTS_PER_MESSAGE,
+    ) -> InboundEvent:
+        attachments, failures = await self._materialize_attachments(message, max_attachments=max_attachments)
         return InboundEvent(
             event_id=uuid.uuid4(),
             channel=self._adapter.name,
@@ -574,12 +626,19 @@ class ConnectorRuntime:
             received_at=message.received_at,
         )
 
-    async def _publish_event(
-        self, event: InboundEvent, member_ids: Sequence[str] | None = None
-    ) -> None:
-        while not self._stopped.is_set():
+    async def _publish_event(self, message: WeComInboundMessage, epoch: int) -> None:
+        event = await self._event_for(message)
+        for attempt in range(3):
+            if self._stopped.is_set():
+                raise asyncio.CancelledError
+            if not self._has_inbound_lease(event.bot_id, epoch):
+                return
             try:
-                await self._publish_once(event, member_ids)
+                await self._publish_once(event)
+            except InboundLeaseLost:
+                record_inbound("failed")
+                logger.warning("connector_inbound_lease_changed bot_id=%s epoch=%s", event.bot_id, epoch)
+                return
             except Exception as exc:  # noqa: BLE001 - Redis 抖动不能吞消息
                 record_inbound("failed")
                 logger.error(
@@ -587,92 +646,107 @@ class ConnectorRuntime:
                     event.external_message_id,
                     type(exc).__name__,
                 )
-                await self._sleep(1.0)
+                if not self._has_inbound_lease(event.bot_id, epoch):
+                    return
+                frame = self._batch_frame(message)
+                if not is_stop_command(message.text) and (ready := self._preparing.get(frame.route)):
+                    ready.set()
+                if self._batch_coordinator is not None:
+                    await self._batch_coordinator.defer(frame, event)
+                    return
+                if attempt == 2:
+                    raise
+                await self._sleep(2.0**attempt)
                 continue
             return
-        raise asyncio.CancelledError
 
     async def _publish_once(self, event: InboundEvent, member_ids: Sequence[str] | None = None) -> None:
-        outcome = await self._publisher.publish(event, dedupe_ids=member_ids)
+        epoch = self._inbound_epoch(event.tenant_id, event.bot_id)
+        if epoch is None:
+            raise InboundLeaseLost
+        stream = inbound_stream_key(event, shards=self._publisher.shards)
+        async with self._stream_locks[stream]:
+            # A full stream permits one probe per retry interval, including background batch timers.
+            if (delay := self._stream_retry.get(stream, 0.0) - time.monotonic()) > 0:
+                await self._sleep(delay)
+            if self._inbound_epoch(event.tenant_id, event.bot_id) != epoch:
+                raise InboundLeaseLost
+            try:
+                await self._append_event(event, member_ids, epoch, stream in self._stream_retry)
+            except ResponseError as exc:
+                if str(exc) == "INBOUND_FULL":
+                    self._stream_retry[stream] = time.monotonic() + 1.0
+                raise
+            self._stream_retry.pop(stream, None)
+
+    async def _append_event(
+        self, event: InboundEvent, member_ids: Sequence[str] | None, epoch: int, retry: bool,
+    ) -> None:
+        # Commands bypass the PUBLISHING journal write. Delayed probes must renew the ownership check.
+        if not member_ids or retry:
+            current = await self._leases.read(event.tenant_id, event.bot_id)
+            if current is None or current.epoch != epoch or current.owner_id != self._leases.owner_id:
+                raise InboundLeaseLost
+        if event.attachment_failures and member_ids:
+            # 命令、第二段文字或超限可能提前封批，已无归属的取件不能继续占用名额。
+            for message_id in member_ids:
+                task = self._media_tasks.get((event.bot_id, message_id))
+                if task is not None:
+                    task.cancel()
+        outcome = await self._publisher.publish(
+            event, dedupe_ids=member_ids,
+            lease_valid=lambda: self._inbound_epoch(event.tenant_id, event.bot_id) == epoch,
+        )
         record_inbound("published" if outcome is PublishOutcome.PUBLISHED else "duplicate")
 
     async def _materialize_attachments(
-        self, message: WeComInboundMessage
+        self, message: WeComInboundMessage, *, max_attachments: int,
     ) -> tuple[tuple[AttachmentRef, ...], tuple[AttachmentFailure, ...]]:
-        """取件 + 门控 + 落共享存储；失败逐项翻译成渠道中立原因码（不静默丢）。
-
-        与 Gateway 原先的本地取件完全同序：数量上限先行（超出的不下载）→ 下载/解密 →
-        类型/体积门控 → 原子落盘。区别只是执行者换成了持有长连接的 Connector。
-        """
-        store = self._attachment_store
+        store, adapter = self._attachment_store, self._adapter
         if store is None or not message.media:
             return (), ()
-        adapter = self._adapter
-        if not isinstance(adapter, AttachmentSource):
-            return (), tuple(
-                AttachmentFailure(key=f"{message.message_id}#{index}",
-                                  code=ATTACHMENT_FETCH_FAILED)
-                for index in range(len(message.media))
-            )
         envelope = _media_envelope(adapter.name, message)
         refs: list[AttachmentRef] = []
         failures: list[AttachmentFailure] = []
-        fetched: list[tuple[int, FetchedAttachment]] = []
-        limit = min(len(message.media), MAX_ATTACHMENTS_PER_MESSAGE)
         for index in range(len(message.media)):
             key = f"{message.message_id}#{index}"
-            if index >= limit:
-                failures.append(AttachmentFailure(key=key, code=ATTACHMENT_COUNT_EXCEEDED))
-                continue
-            try:
-                content = await adapter.fetch_attachment(
-                    envelope, index, max_bytes=self._max_attachment_bytes
-                )
-            except AttachmentFetchError as exc:
-                logger.warning(
-                    "connector_attachment_fetch_failed message_id=%s index=%s code=%s",
-                    message.message_id,
-                    index,
-                    exc.code,
-                )
-                failures.append(AttachmentFailure(key=key, code=exc.code))
-                continue
-            fetched.append((index, content))
-        decision = evaluate_gate(
-            [
-                AttachmentCandidate(
-                    media_type=content.media_type,
-                    size=len(content.data),
-                    filename=content.filename,
-                )
-                for _index, content in fetched
-            ]
-        )
-        rejected = {rejection.index: rejection.code for rejection in decision.rejected}
-        for position, (index, content) in enumerate(fetched):
-            key = f"{message.message_id}#{index}"
-            code = rejected.get(position)
-            if code is not None:
-                failures.append(AttachmentFailure(key=key, code=code, media_type=content.media_type))
-                continue
-            try:
-                refs.append(
-                    store.persist(
-                        token=message.message_id,
-                        index=index,
-                        content=content,
-                        source_channel=adapter.name,
-                    )
-                )
-            except (AttachmentConflictError, OSError) as exc:
-                logger.error(
-                    "connector_attachment_persist_failed message_id=%s index=%s error=%s",
-                    message.message_id,
-                    index,
-                    type(exc).__name__,
-                )
+            if index >= max_attachments:
+                failures.append(AttachmentFailure(
+                    key=key, code=ATTACHMENT_COUNT_EXCEEDED, count_limit=max_attachments,
+                ))
+            elif not isinstance(adapter, AttachmentSource):
                 failures.append(AttachmentFailure(key=key, code=ATTACHMENT_FETCH_FAILED))
+            else:
+                result = await self._materialize_one(store, adapter, envelope, index)
+                if isinstance(result, AttachmentFailure):
+                    failures.append(result)
+                else:
+                    refs.append(result)
         return tuple(refs), tuple(failures)
+
+    async def _materialize_one(
+        self, store: InboundAttachmentStore, adapter: AttachmentSource, envelope: ChannelEnvelope, index: int,
+    ) -> AttachmentRef | AttachmentFailure:
+        """数量已按冻结的批次设置预检。逐件校验类型、大小并落盘，不积攒整批明文字节。"""
+        key = f"{envelope.message_id}#{index}"
+        try:
+            content = await adapter.fetch_attachment(envelope, index, max_bytes=self._max_attachment_bytes)
+        except AttachmentFetchError as exc:
+            logger.warning("connector_attachment_fetch_failed message_id=%s index=%s code=%s",
+                           envelope.message_id, index, exc.code)
+            return AttachmentFailure(key=key, code=exc.code)
+        candidate = AttachmentCandidate(content.media_type, len(content.data), content.filename)
+        decision = evaluate_gate([candidate])
+        if decision.rejected:
+            return AttachmentFailure(key=key, code=decision.rejected[0].code, media_type=content.media_type)
+        try:
+            ref: AttachmentRef = store.persist(token=envelope.message_id, index=index, content=content,
+                                                source_channel=envelope.channel)
+            return ref
+        except (AttachmentConflictError, OSError) as exc:
+            logger.error("connector_attachment_persist_failed message_id=%s index=%s error=%s",
+                         envelope.message_id, index, type(exc).__name__)
+            return AttachmentFailure(key=key, code=ATTACHMENT_FETCH_FAILED)
 
     # ---- helpers --------------------------------------------------------------
     def raw_sink(self, message: WeComInboundMessage) -> None:
@@ -681,15 +755,29 @@ class ConnectorRuntime:
             record_inbound("failed")
             logger.warning("connector_inbound_after_stop message_id=%s", message.message_id)
             return
-        try:
-            self._queue.put_nowait(message)
-        except asyncio.QueueFull:
+        epoch = self._inbound_epoch(self._tenant_id, message.bot_id)
+        if epoch is None:
+            record_inbound("failed")
+            logger.warning("connector_inbound_without_lease bot_id=%s", message.bot_id)
+            return
+        shard = shard_for(self._batch_frame(message).route, self._publisher.shards)
+        stream = inbound_stream_key_for_shard(shard, stop=is_stop_command(message.text))
+        pending = self._streams.get(stream)
+        # Count queued and active frames together. A single stream cannot consume the last other slot.
+        per_stream = max(1, self._queue.maxsize - 1)
+        if self._queued >= self._queue.maxsize or (pending and len(pending) >= per_stream):
             logger.critical(
                 "connector_inbound_queue_full bot_id=%s message_id=%s",
                 message.bot_id,
                 message.message_id,
             )
             record_inbound("failed")
+            return
+        if pending is None:
+            self._queue.put_nowait(stream)
+            pending = self._streams[stream] = deque()
+        pending.append((message, epoch))
+        self._queued += 1
 
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
@@ -697,7 +785,7 @@ class ConnectorRuntime:
 
 
 def _media_envelope(channel: str, message: WeComInboundMessage) -> ChannelEnvelope:
-    """取件只需要渠道身份与消息 id（媒体引用按 message_id 存在适配器里）。"""
+    """适配器按 (bot_id, message_id) 查找取件引用。"""
     return ChannelEnvelope(
         channel=channel,
         bot_id=message.bot_id,

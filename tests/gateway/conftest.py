@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
+from fakes import ConsoleProcess
 from httpx import ASGITransport, AsyncClient
 from muad_api.catalog import MessageCatalog
 from muad_im_gateway.main import app
@@ -28,6 +30,16 @@ def _isolate_gateway_channel_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("GATEWAY_ROUTED_CHANNELS", "")
     monkeypatch.setenv("GATEWAY_WEBHOOK_CHANNELS", "")
+
+
+@pytest.fixture
+async def console_server(tmp_path: Path) -> AsyncIterator[ConsoleProcess]:
+    server = ConsoleProcess()
+    try:
+        server.start(tmp_path)
+        yield server
+    finally:
+        server.stop()
 
 
 @pytest.fixture(scope="session")

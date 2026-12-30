@@ -34,6 +34,7 @@ from tests.acceptance.im_gateway.environment import (
     BOUND_EXTERNAL_USER_ID,
     GatewayStack,
     clear_engine_caches,
+    count_tenant_rows,
     latest_run_id,
     purge_tenant,
     require,
@@ -112,7 +113,9 @@ async def _redis() -> redis.asyncio.Redis:
 async def _inbound_entries(redis: redis.asyncio.Redis, *, event_id: str) -> list[tuple[str, dict[str, str]]]:
     """按 event_id 回读所有入站 Stream 条目（真实 Redis，不做进程内断言）。"""
     found: list[tuple[str, dict[str, str]]] = []
-    for key in sorted(await redis.keys("muad:im.inbound:*")):
+    # 同前缀还包含分片所有权等非 Stream 键，SCAN 也可能重复返回键。
+    streams = {key async for key in redis.scan_iter(match="muad:im.inbound:*", _type="stream")}
+    for key in streams:
         for entry_id, fields in await redis.xrange(key):
             raw = fields.get("event", "")
             try:
@@ -126,19 +129,7 @@ async def _inbound_entries(redis: redis.asyncio.Redis, *, event_id: str) -> list
 
 async def _run_count() -> int:
     """本租户 Run 总数（真实 PG）。"""
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    engine = create_async_engine(SharedSettings().require_database_url())
-    try:
-        async with engine.connect() as connection:
-            value = await connection.scalar(
-                text("SELECT count(*) FROM runtime.run_record WHERE tenant_id = :t"),
-                {"t": SharedSettings().default_tenant_id},
-            )
-            return int(value or 0)
-    finally:
-        await engine.dispose()
+    return await count_tenant_rows("runtime.run_record")
 
 
 async def _post(

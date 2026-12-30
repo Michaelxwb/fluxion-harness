@@ -72,7 +72,9 @@ invocation_contract:
 
 ## 输出
 
-每个子任务写：
+命中 `fail_targets` 的子任务不生成文件，非零退出，最后一条 stderr JSON 返回 `ok: false` 及结构化错误（`SKILL_EXECUTION_FAILED`，`retryable: false`）。
+
+每个成功的子任务生成以下文件。
 
 - `report-<target>.json`：平台响应、Traceid、目标与校验值。
 - `report-<target>.csv`：一行摘要，便于验证文件产物。

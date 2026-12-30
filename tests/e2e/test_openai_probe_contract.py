@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from uuid import uuid4
 
 import httpx
 import pytest
+from muad_agent_runtime.application.memory_consolidation_output import ConsolidationRejected, parse_output
 
-from tests.e2e.openai_probe_app import app
+from tests.e2e.openai_probe_app import CONSOLIDATION_MARKER, app
 
 
 @pytest.fixture()
@@ -83,6 +85,39 @@ async def test_tool_once_skips_the_repeated_tool_call_after_a_resumed_round(
         },
     )
     assert again.json()["choices"][0]["finish_reason"] == "tool_calls"
+
+
+async def test_skill_probe_separates_tool_steps_from_empty_consolidation(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_PROBE_CONSOLIDATION_TEXT", raising=False)
+    script = {"tools": [{"name": "execute", "arguments": "{}"}], "final_text": "ok"}
+    messages = [{"role": "system", "content": CONSOLIDATION_MARKER}]
+    conversation = uuid4()
+
+    async def consolidate() -> None:
+        response = await client.post("/v1/chat/completions", json={"messages": messages})
+        response.raise_for_status()
+        choice = response.json()["choices"][0]
+        batch, dropped = parse_output(
+            choice["message"].get("content") or "", finish_reason=choice["finish_reason"],
+            conversation_id=conversation, root_conversation_id=conversation,
+            max_candidates=1, credential_canaries=(),
+        )
+        assert not batch.candidates and not batch.task_completed and dropped == 0
+
+    for invalid in (script, {**script, "consolidation_text": "malformed"}):
+        await client.post("/script", json=invalid)
+        with pytest.raises(ConsolidationRejected):
+            await consolidate()
+    await client.post("/script", json={
+        **script, "consolidation_text": '{"candidates":[],"task_completed":false}',
+    })
+    await consolidate()
+    business = await client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "run"}]}
+    )
+    assert business.json()["choices"][0]["finish_reason"] == "tool_calls"
 
 
 async def test_consolidation_text_applies_only_to_the_consolidation_call_and_resolves_placeholders(

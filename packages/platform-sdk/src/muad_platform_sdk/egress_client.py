@@ -8,16 +8,9 @@ from typing import Any, Protocol
 import httpx
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.response import top_level_error_code
 
 RESOLVE_EGRESS_PATH = "/internal/runtime/resolve-egress-access"
-
-
-def error_code_from_payload(payload: Any) -> str:
-    if isinstance(payload, dict):
-        code = payload.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return str(ErrorCode.COMMON_INTERNAL_ERROR)
 
 
 class TransportClient(Protocol):
@@ -77,7 +70,7 @@ class RuntimeEgressClient:
         response = await self._client.post(RESOLVE_EGRESS_PATH, json=payload, headers=headers)
         body = response.json()
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(body))
+            raise AppError(top_level_error_code(body))
         data = body.get("data") if isinstance(body, dict) else None
         if not isinstance(data, dict):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))

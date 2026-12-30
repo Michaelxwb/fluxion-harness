@@ -77,10 +77,14 @@ async def _new_run(before: set[str]) -> str | None:
 
 
 async def _run_status(run_id: str) -> str:
-    value = await _scalar(
-        "SELECT status FROM runtime.run_record WHERE id = :r", {"r": uuid.UUID(run_id)}
+    rows = await _rows(
+        "SELECT status, error_code FROM runtime.run_record WHERE tenant_id = :t AND id = :r",
+        {"t": TENANT, "r": uuid.UUID(run_id)},
     )
-    return str(value or "")
+    assert len(rows) == 1, run_id
+    status, error_code = rows[0]
+    assert status not in {"FAILED", "CANCELLED"}, (run_id, status, error_code)
+    return str(status)
 
 
 async def _status_is(run_id: str, status: str) -> bool:

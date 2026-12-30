@@ -1,9 +1,4 @@
-"""每用户通知 SSE 的进程级 hub：一个 gateway Pod 一条 Redis pubsub，按 tenant/user 路由。
-
-通知事实仍在 Runtime 的 PG；Redis 只承载**提交后的轻量信号**（tenant/user/notification_id/seq）。
-信号丢失不影响正确性：客户端重连时按持久 seq 回填。队列满表示慢订阅，流会显式结束让客户端
-带 `Last-Event-ID` 重连，绝不静默丢一条后继续假装在线。
-"""
+"""每个 Gateway 进程共享一条 Redis 订阅，按租户、用户分发提交后的通知和失效提示。"""
 
 from __future__ import annotations
 
@@ -19,13 +14,13 @@ import redis.asyncio
 from muad_common.notification_keys import notification_watermark_key
 from muad_logging import get_logger
 from redis.asyncio.cluster import RedisCluster
-from redis.exceptions import RedisError
+from redis.exceptions import RedisClusterException, RedisError
 
 logger = get_logger(__name__)
 
 NOTIFICATION_CHANNEL: Final = "muad:webchat.notifications"
-#: 单一订阅者缓冲：正常通知量远小于此；到界即结束流，由持久游标恢复。
 DEFAULT_QUEUE_SIZE: Final = 256
+_SUBSCRIBE_TIMEOUT_SEC: Final = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,8 +32,38 @@ class NotificationSignal:
     notification: dict[str, object] | None = None
 
 
+class NotificationSubscription(asyncio.Queue[NotificationSignal | None]):
+    """关闭同时撤销在途查询和未交付帧，结束哨兵唤醒正在等待的消费者。"""
+
+    def __init__(self, maxsize: int) -> None:
+        super().__init__(maxsize)
+        self.closed = False
+        self.first_seq: int | None = None
+        self.restart = False
+
+    def put_nowait(self, item: NotificationSignal | None) -> None:
+        if self.closed:
+            return
+        if item is not None and (self.first_seq is None or item.seq < self.first_seq):
+            self.first_seq = item.seq
+        if self.full():
+            logger.warning("notification_stream_slow_subscriber")
+            self.close()
+        else:
+            super().put_nowait(item)
+
+    def close(self, *, restart: bool = False) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.restart = restart
+        while not self.empty():
+            self.get_nowait()
+        super().put_nowait(None)
+
+
 class NotificationStreamHub:
-    """订阅 Redis 通知频道并路由到本 Pod 的活跃用户流。"""
+    """确认上游订阅后开放注册。上游中断或隐式重订都会结束上一代。"""
 
     def __init__(
         self,
@@ -50,117 +75,119 @@ class NotificationStreamHub:
     ) -> None:
         if queue_size < 1:
             raise ValueError("queue_size must be positive")
-        #: 订阅走普通连接（RedisCluster 无 pub/sub）；水位读取走 keyed 客户端。
         self._pubsub = client
         self._keyed = key_client or client
         self._channel = channel
         self._queue_size = queue_size
-        self._subscribers: dict[
-            tuple[str, uuid.UUID], set[asyncio.Queue[NotificationSignal | None]]
-        ] = {}
+        self._ready = asyncio.Event()
+        self._subscribers: dict[tuple[str, uuid.UUID], set[NotificationSubscription]] = {}
 
     @asynccontextmanager
     async def subscribe(
         self, tenant_id: str, user_id: uuid.UUID
-    ) -> AsyncIterator[asyncio.Queue[NotificationSignal | None]]:
-        queue: asyncio.Queue[NotificationSignal | None] = asyncio.Queue(
-            maxsize=self._queue_size
-        )
+    ) -> AsyncIterator[NotificationSubscription]:
+        queue = NotificationSubscription(self._queue_size)
+        try:
+            async with asyncio.timeout(_SUBSCRIBE_TIMEOUT_SEC):
+                await self._ready.wait()
+        except TimeoutError:
+            logger.warning("notification_stream_redis_not_ready")
+        if not self._ready.is_set():
+            queue.close()
+            yield queue
+            return
         key = (tenant_id, user_id)
-        self._subscribers.setdefault(key, set()).add(queue)
+        queues = self._subscribers.setdefault(key, set())
+        queues.add(queue)
         try:
             yield queue
         finally:
-            queues = self._subscribers.get(key)
-            if queues is not None:
-                queues.discard(queue)
-                if not queues:
-                    self._subscribers.pop(key, None)
+            queues.discard(queue)
+            if not queues:
+                self._subscribers.pop(key, None)
+            if queue.restart:
+                # 同一批进程重启只让旧订阅结束一次，按用户错峰放行重连。
+                await asyncio.sleep(0.25 + (hash(key) % 500) / 1000)
 
     async def run_forever(self) -> None:
-        """订阅循环：Redis 断开时退避重连；取消即退出（不吞真实错误）。"""
+        """subscribe() 只写命令，收到 listen() 返回的确认帧才完成交接。"""
         while True:
             pubsub = self._pubsub.pubsub()
             try:
                 await pubsub.subscribe(self._channel)
                 async for message in pubsub.listen():
-                    if message.get("type") != "message":
-                        continue
-                    self._dispatch(message.get("data"))
-            except asyncio.CancelledError:
-                raise
+                    if message.get("type") == "subscribe":
+                        if self._ready.is_set():
+                            self._disconnect()
+                        self._ready.set()
+                    elif message.get("type") == "message":
+                        self._dispatch(message.get("data"))
             except (RedisError, OSError) as exc:
-                logger.warning(
-                    "notification_stream_redis_failed",
-                    extra={"error_type": type(exc).__name__},
-                )
+                logger.warning("notification_stream_redis_failed", extra={"error_type": type(exc).__name__})
             finally:
-                # redis-py 的 PubSub.aclose 未提供类型标注。
+                self._disconnect()
                 await pubsub.aclose()  # type: ignore[no-untyped-call]
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(_SUBSCRIBE_TIMEOUT_SEC)
+
+    def _disconnect(self) -> None:
+        self._ready.clear()
+        for queues in self._subscribers.values():
+            for queue in queues:
+                queue.close()
 
     async def watermark(self, tenant_id: str, user_id: uuid.UUID) -> int | None:
-        """该用户已发布的最新通知 seq；读失败/键缺失返回 `None`（调用方退回一页回填）。"""
+        """Redis 水位仅用于避免重复回填，不能充当未读数或授权。"""
         try:
-            raw = await self._keyed.get(notification_watermark_key(tenant_id, user_id))
-        except Exception as exc:  # noqa: BLE001 - 水位只是 backfill 优化
-            logger.warning(
-                "notification_stream_watermark_failed",
-                extra={"error_type": type(exc).__name__},
-            )
-            return None
-        try:
-            return int(raw) if raw is not None else None
-        except (TypeError, ValueError):
-            return None
+            async with asyncio.timeout(_SUBSCRIBE_TIMEOUT_SEC):
+                raw = await self._keyed.get(notification_watermark_key(tenant_id, user_id))
+            if raw is not None:
+                value = int(raw)
+                if value >= 0:
+                    return value
+                logger.warning("notification_stream_watermark_invalid")
+        except (RedisError, RedisClusterException, OSError, TypeError, ValueError) as exc:
+            logger.warning("notification_stream_watermark_failed", extra={"error_type": type(exc).__name__})
+        return None
 
     def _dispatch(self, raw: object) -> None:
-        if not isinstance(raw, str):
-            logger.warning("notification_stream_bad_payload")
-            return
         try:
+            if not isinstance(raw, str):
+                raise TypeError
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise TypeError
+            if data == {"restart": True}:
+                for queues in self._subscribers.values():
+                    for queue in queues:
+                        queue.close(restart=True)
+                return
+            if "invalidate" in data:
+                for tenant, user in data["invalidate"]:
+                    self._invalidate(tenant, uuid.UUID(user) if user is not None else None)
+                return
             signal = NotificationSignal(
                 tenant_id=str(data["tenant_id"]),
                 user_id=uuid.UUID(str(data["user_id"])),
                 notification_id=uuid.UUID(str(data["notification_id"])),
                 seq=int(data["seq"]),
-                notification=(
-                    data.get("notification")
-                    if isinstance(data.get("notification"), dict)
-                    else None
-                ),
+                notification=data.get("notification") if isinstance(data.get("notification"), dict) else None,
             )
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        except (KeyError, TypeError, ValueError, AttributeError):
             logger.warning("notification_stream_bad_payload")
             return
-        queues = self._subscribers.get((signal.tenant_id, signal.user_id))
-        if not queues:
+        for queue in self._subscribers.get((signal.tenant_id, signal.user_id), ()):
+            queue.put_nowait(signal)
+
+    def _invalidate(self, tenant: str, user: uuid.UUID | None) -> None:
+        if user is not None:
+            for queue in self._subscribers.get((tenant, user), ()):
+                queue.close()
             return
-        for queue in list(queues):
-            try:
-                queue.put_nowait(signal)
-            except asyncio.QueueFull:
-                # 慢订阅：清一格放结束哨兵，流层结束后客户端带 Last-Event-ID 重连回填。
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    queue.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
-                logger.warning(
-                    "notification_stream_slow_subscriber",
-                    extra={"tenant_id": signal.tenant_id},
-                )
+        for (owner, _), queues in self._subscribers.items():
+            if tenant == owner:
+                for queue in queues:
+                    queue.close(restart=True)
 
     async def aclose(self) -> None:
-        """清空本进程订阅者；pubsub 任务由 lifespan 取消。"""
-        for queues in self._subscribers.values():
-            for queue in queues:
-                try:
-                    queue.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+        self._disconnect()
         self._subscribers.clear()

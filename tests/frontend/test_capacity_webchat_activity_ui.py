@@ -34,18 +34,14 @@ API-10 授权下载）、真实 typed DTO（`modules/webchat/types.ts`）、真�
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import SRC, bundle, run_harness, toolchain_problem
+
 API_DIR = SRC / "api"
 MODULE = SRC / "modules/webchat"
 HOOK_TS = MODULE / "hooks/useNotifications.ts"
@@ -57,9 +53,6 @@ TYPES_TS = MODULE / "types.ts"
 CLIENT_TS = API_DIR / "client.ts"
 AUTH_SCOPE_TS = API_DIR / "authScope.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TENANT_A = "1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a"
 USER_A = "1b1b1b1b-1b1b-4b1b-8b1b-1b1b1b1b1b1b"
@@ -437,6 +430,7 @@ const controllerOf = (client, config, auth, overrides = {}) =>
     preview,
     activity: overrides.activity ?? { foreground: () => foregroundCalls.push('foreground') },
     onFailure: (error) => failures.push(error),
+    stream: overrides.stream,
     maxItems: overrides.maxItems ?? 5,
     random: overrides.random ?? (() => 0)
   });
@@ -803,6 +797,302 @@ const obs = {};
   };
 }
 
+// 真实状态机，受控页、提交回执、流代次和投影时钟。
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(r => {resolve=r});
+  return {resolve,promise};
+};
+const rows = (end) => Array.from({length:end}, (_,i) =>
+  notification('n'+(i+1),i+1,CONVERSATION_1));
+const fixture = (end, options = {}) => {
+  resetClock();
+  resetVisibility();
+  resetObservers();
+  const env = {
+    calls:[], streams:[], writes:[], rows:rows(end), through:end, timed:[],
+    current(){return this.streams.at(-1)},
+    active(){return this.streams.filter(s=>!s.closed).length},
+    snapshot(){return compactOf(this.controller.snapshot())}
+  };
+  const client = {
+    async notifications({after_seq:after,page_size:size}, {signal}) {
+      env.calls.push(after);
+      const items=env.rows.filter(x=>x.seq>after).slice(0,size);
+      const unread=env.rows.filter(x=>x.read_at===null).length;
+      const next=items.length===size ? items.at(-1).seq : env.through;
+      const page=pageOf(items,env.through,next,unread);
+      return env.page?.(page,after,signal) ?? page;
+    },
+    async read(id) {
+      env.writes.push(id);
+      await env.beforeWrite?.(id);
+      const receipt={id, read_at:'confirmed-'+id};
+      env.rows=env.rows.map(row=>row.id===id?{...row,...receipt}:row);
+      return receipt;
+    }
+  };
+  const stream = {open(cursor,h) {
+    const s={cursor,...h,closed:false,close(){this.closed=true}};
+    env.streams.push(s);
+    if (env.failOpen) h.onError(new Error('failed synchronously'));
+    return s;
+  }};
+  env.controller=controllerOf(client,{
+    ready:()=>true,limits:()=>({...CONFIG_A.webchat,history_page_size:options.page??50})
+  },{identitySignal:()=>new AbortController().signal},{stream:options.noStream?undefined:stream,maxItems:options.max??50});
+  return env;
+};
+const begin = async env => {
+  env.controller.start();
+  env.current().onReady();
+  await flush();
+};
+
+{
+  const e=fixture(151);
+  const last=deferred();
+  const received=[];
+  e.page=(page,after)=>{
+    received.push(...page.items.map(x=>x.seq));
+    return after===150?last.promise.then(()=>page):page;
+  };
+  e.controller.start();
+  const before=e.calls.length;
+  e.current().onReady();
+  await flush();
+  const item=rows(152).at(-1);
+  e.current().onNotification(item,152);
+  e.current().onNotification(item,152);
+  e.current().onNotification(rows(151).at(-1),1);
+  const beforeCommit=e.snapshot();
+  last.resolve();
+  await flush();
+  e.current().onNotification(rows(149).at(-1),0);
+  const s=e.snapshot();
+  obs.handoff={before,calls:e.calls,received,beforeCommit,s,active:e.active(),timers:clock.handles.size};
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(3,{page:2});
+  await begin(e);
+  const old=e.current();
+  const held=deferred();
+  e.page=(page,after)=>after===2?held.promise.then(()=>page):page;
+  old.onError();
+  const rebuilding=e.current();
+  rebuilding.onReady();
+  await flush();
+  const interrupted=e.snapshot();
+  e.rows=[{...e.rows[0],read_at:'elsewhere'},e.rows[2]];
+  e.page=undefined;
+  rebuilding.onError();
+  await flush();
+  const beforeRetry={polling:e.snapshot().polling,timers:clock.handles.size,active:e.active()};
+  await runTimer();
+  e.current().onReady();
+  await flush();
+  held.resolve();
+  old.onError();
+  old.onNotification(rows(8).at(-1),8);
+  await flush();
+  const after=e.snapshot();
+  visibility.set('hidden');
+  const hidden=[e.active(),clock.handles.size];
+  e.rows=[];
+  visibility.set('visible');
+  const beforeReady=e.calls.length;
+  e.current().onReady();
+  await flush();
+  obs.race={interrupted,beforeRetry,after,hidden,beforeReady,calls:e.calls,
+            empty:e.snapshot(),active:e.active(),timers:clock.handles.size,foreground:foregroundCalls.length};
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(0);
+  e.failOpen=true;
+  e.controller.start();
+  await flush();
+  const syncFailure=[e.active(),e.calls.length,clock.handles.size,clock.log.at(-1).delayMs];
+  e.failOpen=false;
+  await runTimer();
+  const retrying=[e.active(),e.snapshot().polling,e.calls.length];
+  await runTimer(); // 没有 ready
+  const timeout=[e.active(),e.calls.length,clock.handles.size,clock.log.at(-1).delayMs];
+  await runTimer();
+  e.current().onReady();
+  await flush();
+  const settled=[e.active(),clock.handles.size,e.calls.length];
+  e.controller.dispose();
+  obs.early={syncFailure,retrying,timeout,settled};
+}
+
+{
+  const e=fixture(3,{page:2,max:2});
+  const held=deferred();
+  e.page=(page)=>held.promise.then(()=>page);
+  await begin(e);
+  const old=e.current();
+  for (const n of [4,5,6]) old.onNotification(rows(n).at(-1),n);
+  const overflow=[old.closed,e.snapshot().cursor,e.active()];
+  e.controller.reset();
+  e.rows=rows(1);
+  e.through=1;
+  e.page=undefined;
+  await begin(e);
+  held.resolve();
+  old.onReady();
+  old.onError();
+  await flush();
+  obs.overflow={overflow,current:e.snapshot(),active:e.active(),timers:clock.handles.size};
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(3,{page:2});
+  e.page=async ()=>{throw new Error('initial')};
+  await begin(e);
+  const failed=[e.active(),clock.handles.size,e.snapshot().loadState];
+  e.page=undefined;
+  await runTimer();
+  e.current().onReady();
+  await flush();
+  const restored=e.snapshot();
+  e.page=async (page,after)=>after===0
+    ? {...page,items:page.items.slice(0,1),next_seq:2}
+    : {...page,items:[],next_seq:after};
+  visibility.set('hidden');
+  e.rows=e.rows.slice(1);
+  visibility.set('visible');
+  e.current().onReady();
+  await flush();
+  obs.stall={failed,restored,stalled:e.snapshot(),active:e.active(),timers:clock.handles.size,calls:e.calls};
+  e.controller.dispose();
+}
+
+const displayed=(messages,activeRunId=null)=>({messages,activeRunId,canRead:()=>true});
+const reply=(run_id,event_id='answer')=>({run_id,event_id,role:'ASSISTANT',text:'reply',attachments:[]});
+{
+  const e=fixture(0);
+  await begin(e);
+  const push=(id,run_id,kind,event_id)=>{
+    const row={...notification(id,++e.through,CONVERSATION_1),run_id,kind,event_id};
+    e.rows.push(row);
+    e.current().onNotification(row,row.seq);
+  };
+  push('n1','new','RUN_COMPLETED','terminal');
+  const mark=(items,active)=>e.controller.markConversationRead(CONVERSATION_1,displayed(items,active));
+  const old=[reply('old'),{...reply('new'),role:'USER'}];
+  await mark(old);
+  const before={writes:[...e.writes],calls:[...e.calls],unread:e.snapshot().unreadCount};
+  push('n2','new','RUN_WAITING_INPUT','question');
+  push('n3','new','RUN_WAITING_INPUT','other-question');
+  push('n4','new','TASK_RESULT','answer');
+  push('n5','new','TASK_RESULT','internal-receipt');
+  await mark([...old,reply('new','question')],'new');
+  const waiting=[...e.writes];
+  await mark([...old,reply('new')]);
+  await mark([...old,reply('new')]);
+  obs.displayed={before,waiting,writes:[...e.writes],unread:e.snapshot().unreadCount};
+  await e.controller.markRead('n5');
+  await e.controller.markRead('n5');
+  obs.taskResult={writes:e.writes,unread:e.snapshot().unreadCount};
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(3,{page:1});
+  e.rows=e.rows.map(row=>({...row,kind:'TASK_RESULT',task_id:'task-'+row.id}));
+  await begin(e);
+  const held=deferred();
+  e.beforeWrite=()=>held.promise;
+  const reads=['n1','n2','n1'].map(id=>e.controller.markRead(id));
+  const before=[...e.calls];
+  held.resolve();
+  await Promise.all(reads);
+  obs.taskOverlap={writes:e.writes,before,calls:e.calls,items:e.snapshot().items.map(item=>item.readAt)};
+  e.controller.dispose();
+}
+
+obs.overlap=[];
+for (const n of [1,2,10]) {
+  const e=fixture(n+2,{max:n+1});
+  e.rows.at(-1).conversation_id=CONVERSATION_2;
+  await begin(e);
+  const first=e.current();
+  const held=deferred();
+  e.beforeWrite=()=>held.promise;
+  const marking=e.controller.markConversationRead(CONVERSATION_1,displayed([reply(RUN_1)]));
+  await flush();
+  await e.controller.markConversationRead(CONVERSATION_1,displayed([reply(RUN_1)]));
+  await e.controller.markRead('n2');
+  const before=e.calls.length;
+  first.onError();
+  await flush();
+  const overlap=e.active();
+  if(overlap) e.current().onReady();
+  await flush();
+  const atReady=e.calls.length;
+  held.resolve();
+  await flush();
+  if(!overlap) e.current().onReady();
+  await flush();
+  await marking;
+  obs.overlap.push({n,before,overlap,atReady,writes:e.writes,calls:e.calls,
+                    active:e.active(),opens:e.streams.length,s:e.snapshot()});
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(3,{noStream:true});
+  await e.controller.sync();
+  const page=deferred();
+  e.page=p=>page.promise.then(()=>p);
+  const syncing=e.controller.sync();
+  const held=deferred();
+  e.beforeWrite=async id=>{
+    if(id==='n1') await held.promise;
+    if(id==='n3') throw new Error('partial');
+  };
+  const first=e.controller.markRead('n1');
+  const rest=e.controller.markConversationRead(CONVERSATION_1,displayed([reply(RUN_1)]));
+  await flush();
+  const pending=e.snapshot();
+  held.resolve();
+  await flush();
+  const before=e.calls.length;
+  e.page=undefined;
+  page.resolve();
+  await Promise.all([syncing,first,rest]);
+  obs.partial={before,calls:e.calls,writes:e.writes,failures:failures.length,pending,s:e.snapshot()};
+  e.controller.dispose();
+}
+
+{
+  const e=fixture(2,{noStream:true});
+  await e.controller.sync();
+  const held=deferred();
+  let visible=true;
+  e.beforeWrite=()=>held.promise;
+  const first=e.controller.markConversationRead(CONVERSATION_1,{...displayed([reply(RUN_1)]),canRead:()=>visible});
+  visible=false;
+  held.resolve();
+  await first;
+  const cut=e.writes.slice();
+  const other=deferred();
+  e.beforeWrite=()=>other.promise;
+  const late=e.controller.markRead('n2');
+  e.controller.reset();
+  await e.controller.sync();
+  other.resolve();
+  await late;
+  obs.cut={cut,calls:e.calls,after:e.snapshot()};
+  e.controller.dispose();
+}
+
 console.log(JSON.stringify(obs));
 """
 
@@ -817,14 +1107,6 @@ def _strip_comments(source: str) -> str:
 
 def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
-
-
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
 
 
 def _fill(source: str, values: dict[str, str]) -> str:
@@ -854,32 +1136,10 @@ IDS = {
 }
 
 
-def _bundle(tmp_path: Path, entry: Path, outfile: str, *, aliases: tuple[str, ...] = ()) -> Path:
-    """真实 esbuild 打包（node_modules 软链进 tmp，保证真实依赖解析）。"""
-    node_modules = tmp_path / "node_modules"
-    if not node_modules.exists():
-        node_modules.symlink_to(FRONTEND / "node_modules", target_is_directory=True)
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    command.extend(aliases)
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-    return tmp_path / outfile
-
-
 @pytest.fixture(scope="module")
 def activity_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实通知控制器 + 真实 service/传输/配置/认证状态机，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("activity-logic")
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -898,7 +1158,7 @@ def activity_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    _bundle(
+    bundle(
         tmp_path,
         entry,
         "activity.mjs",
@@ -908,14 +1168,7 @@ def activity_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
     )
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS, IDS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 # --------------------------------------------------------------------------- 轮询与可见性
@@ -1183,3 +1436,85 @@ def test_b284_hook_keeps_the_transport_identity_and_timer_boundaries() -> None:
     for loose in (": any", "as any", "<any", "any[]", "any |", "any>"):
         assert loose not in source, f"hook 不得出现松散类型：{loose}"
     assert not re.search(r"[\u4e00-\u9fff]", stripped), "hook 不得承载文案（词条由展示层持有）"
+
+
+def test_notification_handoff_receives_151_plus_live_without_replayed_counts(
+    activity_logic: dict[str, Any],
+) -> None:
+    r = activity_logic["handoff"]
+    assert r["before"] == 0 and r["calls"] == [0, 50, 100, 150]
+    assert r["received"] == list(range(1, 152))
+    assert r["beforeCommit"]["cursor"] == 0 and r["beforeCommit"]["items"] == []
+    assert [x["seq"] for x in r["s"]["items"]] == list(range(103, 153))
+    assert r["s"]["cursor"] == r["s"]["unreadCount"] == 152
+    assert r["active"] == 1 and not r["s"]["polling"] and r["timers"] == 0
+
+
+def test_notification_rebuild_revalidates_retained_window_and_ignores_late_generation(
+    activity_logic: dict[str, Any],
+) -> None:
+    r = activity_logic["race"]
+    assert r["interrupted"]["unreadCount"] == 3
+    assert r["beforeRetry"] == {"polling": True, "timers": 1, "active": 0}
+    assert [x["seq"] for x in r["after"]["items"]] == [1, 3]
+    assert r["after"]["items"][0]["readAt"] == "elsewhere"
+    assert r["after"]["unreadByConversation"] == {CONVERSATION_1: 1}
+    assert r["after"]["unreadCount"] == 1 and r["after"]["cursor"] == 3
+    assert r["hidden"] == [0, 0] and r["foreground"] == 1
+    assert r["calls"][r["beforeReady"]:] == [0]
+    assert r["empty"]["items"] == [] and r["empty"]["unreadCount"] == 0
+    assert r["active"] == 1 and r["timers"] == 0
+
+
+def test_notification_retry_is_bounded_and_no_partial_window_is_published(
+    activity_logic: dict[str, Any],
+) -> None:
+    r = activity_logic["early"]
+    assert r["syncFailure"] == [0, 1, 1, 2000]
+    assert r["retrying"] == [1, False, 1]
+    assert r["timeout"] == [0, 2, 1, 2000]
+    assert r["settled"] == [1, 0, 3]
+    o = activity_logic["overflow"]
+    assert o["overflow"][:2] == [True, 0]
+    assert o["current"]["cursor"] == 1 and o["current"]["unreadCount"] == 1
+    assert o["active"] == 1 and o["timers"] == 0
+    failed = activity_logic["stall"]
+    assert failed["failed"] == [0, 1, "failed"]
+    assert failed["restored"]["cursor"] == 3 and failed["calls"][-2:] == [0, 2]
+    assert failed["stalled"]["items"] == failed["restored"]["items"]
+    assert failed["active"] == 0 and failed["timers"] == 1
+
+
+def test_unseen_reply_stays_unread_until_assistant_message_is_displayed(
+    activity_logic: dict[str, Any],
+) -> None:
+    assert activity_logic["displayed"] == {
+        "before": {"writes": [], "calls": [0], "unread": 1},
+        "waiting": ["n2"], "writes": ["n2", "n1"], "unread": 3,
+    }
+    assert activity_logic["taskResult"] == {"writes": ["n2", "n1", "n5"], "unread": 2}
+    assert activity_logic["taskOverlap"] == {
+        "writes": ["n1", "n2"], "before": [0, 1, 2], "calls": [0, 1, 2, 3],
+        "items": ["confirmed-n1", "confirmed-n2", None],
+    }
+
+
+def test_notification_claims_and_write_ack_share_one_refresh(
+    activity_logic: dict[str, Any],
+) -> None:
+    for r in activity_logic["overlap"]:
+        n = r["n"]
+        assert r["writes"] == [f"n{i}" for i in range(2, n + 2)]
+        assert r["before"] == r["atReady"] == 1
+        assert r["overlap"] == int(n == 1) and r["active"] == 1 and r["opens"] == 2
+        assert r["calls"] == [0, 1] and r["s"]["unreadCount"] == 2
+        assert r["s"]["unreadByConversation"] == {CONVERSATION_2: 1}
+    p = activity_logic["partial"]
+    assert p["before"] == 2 and p["calls"] == [0, 3, 3]
+    assert p["writes"] == ["n1", "n2", "n3"] and p["failures"] == 1
+    assert p["pending"]["items"][1]["readAt"] == "confirmed-n2"
+    assert [i["readAt"] for i in p["s"]["items"]] == ["confirmed-n1", "confirmed-n2", None]
+    assert p["s"]["unreadCount"] == 1
+    cut = activity_logic["cut"]
+    assert cut["cut"] == ["n1"] and cut["calls"] == [0, 2, 0]
+    assert cut["after"]["items"][1]["readAt"] is None

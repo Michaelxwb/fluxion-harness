@@ -25,12 +25,18 @@ from ..infrastructure.models.runtime import RunSubmission
 SUBMISSION_OPEN = "OPEN"
 SUBMISSION_CLOSED = "CLOSED"
 SUBMISSION_REJECTED = "REJECTED"
+ENDPOINT_CANCEL_ACTIVE = "cancel-active"
 ENDPOINT_CREATE_RUN = "create-run"
 ENDPOINT_CREATE_CONVERSATION = "create-conversation"
 
 
 class ReplayedRunRejection(AppError):
     """The admission decision was already committed for this submission."""
+
+
+def stop_submission_id(key: str) -> uuid.UUID:
+    # Use the PK so even deleted decisions can be checked without scanning the table.
+    return uuid.uuid5(uuid.NAMESPACE_URL, key)
 
 
 def submission_fingerprint(
@@ -82,15 +88,10 @@ class RunSubmissionService:
         endpoint: str,
         fingerprint: str,
     ) -> RunSubmission | None:
-        """同键受理的串行化入口：先取事务 advisory 锁，再复查首次提交（RULE-api-002）。
+        """普通创建先读回执，竞争时由部分唯一索引裁决，落败者回滚并重放。
 
-        返回既有提交 ⇒ 调用方按重放返回首次持久化结果（不重新占位、不重新执行）；返回 None
-        ⇒ 本事务是首次提交。同键异指纹在复查时抛 `IDEMPOTENCY_MISMATCH`。advisory 锁必须在
-        策略行锁**之前**取：同键事务只在 advisory 锁上排队，不在 policy/计数行上互相等待；
-        partial unique 仍是并发插入的兜底。
+        此处不获取 advisory 锁。需要固定首次停止决定的命令单独调用 lock_identity。
         """
-        # 同键并发由 partial unique + 冲突重放兜底（`_create_run` 的 IntegrityError 分支）：
-        # advisory 锁只是把每条提交串行化一次额外往返，800 用户下是纯成本。
         return await self.find_replay_in(
             session,
             tenant_id=tenant_id,
@@ -249,18 +250,18 @@ class RunSubmissionService:
         fingerprint: str,
     ) -> RunSubmission | None:
         """事务内查询提交记录；同键异指纹抛 IDEMPOTENCY_MISMATCH。"""
-        row = (
-            await session.execute(
-                select(RunSubmission).where(
-                    RunSubmission.tenant_id == tenant_id,
-                    RunSubmission.idempotency_key == idempotency_key,
-                    RunSubmission.endpoint == endpoint,
-                    RunSubmission.is_deleted.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            return None
+        lookup = select(RunSubmission).where(
+            RunSubmission.tenant_id == tenant_id, RunSubmission.idempotency_key == idempotency_key,
+            RunSubmission.endpoint == endpoint,
+        )
+        if endpoint == ENDPOINT_CANCEL_ACTIVE:
+            # A removed decision is evidence of a prior stop. Never select a new target.
+            lookup = lookup.where(RunSubmission.id == stop_submission_id(idempotency_key))
+        else:
+            lookup = lookup.where(RunSubmission.is_deleted == sa.false())
+        row = (await session.execute(lookup)).scalar_one_or_none()
+        if row is None or row.is_deleted:
+            return row
         if row.request_fingerprint != fingerprint:
             raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
         return row

@@ -13,6 +13,7 @@ PREVIEW_CAP_BYTES = 8 * 1024
 ROUND_RESULT_SHARE = 0.5
 #: 预览头/尾各占阈值的比例。
 PREVIEW_SHARE = 4
+PREVIEW_OMISSION_PREFIX = "\n…（中间 "
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,19 @@ def derive_tool_result_budget(compaction: CompactionSettings | None = None) -> T
     )
 
 
+def preview_head_tail(text: str, *, head_bytes: int, tail_bytes: int) -> str:
+    """按 UTF-8 字节截取头尾，截断处不完整的字符全部计入省略字节。"""
+    data = text.encode("utf-8")
+    if head_bytes < 0 or tail_bytes < 0:
+        raise ValueError("preview head/tail bytes must be >= 0")
+    if len(data) <= head_bytes + tail_bytes:
+        return text
+    head = data[:head_bytes].decode("utf-8", errors="ignore")
+    tail = data[len(data) - tail_bytes :].decode("utf-8", errors="ignore") if tail_bytes else ""
+    omitted = len(data) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
+    return f"{head}{PREVIEW_OMISSION_PREFIX}{omitted} 字节已省略）…\n{tail}"
+
+
 def select_round_persists(
     candidates: Sequence[RoundCandidate],
     *,
@@ -64,10 +78,12 @@ def select_round_persists(
 
 __all__ = [
     "PREVIEW_CAP_BYTES",
+    "PREVIEW_OMISSION_PREFIX",
     "PREVIEW_SHARE",
     "ROUND_RESULT_SHARE",
     "RoundCandidate",
     "ToolResultBudget",
     "derive_tool_result_budget",
+    "preview_head_tail",
     "select_round_persists",
 ]

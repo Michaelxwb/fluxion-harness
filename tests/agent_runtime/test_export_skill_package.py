@@ -116,6 +116,8 @@ class FakeWriter:
 
 
 class FakeDelivery:
+    resource = "delivery:test"
+
     def __init__(self, outcome: DeliveryOutcome = DeliveryOutcome.DELIVERED) -> None:
         self.outcome = outcome
         self.artifacts: list[ArtifactRef] = []

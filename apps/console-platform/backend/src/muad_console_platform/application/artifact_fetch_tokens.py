@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 import redis.asyncio as redis_async
+from muad_common.redis_client import RedisClient
 from muad_logging import get_logger
 
 logger = get_logger(__name__)
@@ -104,7 +105,7 @@ class InMemoryFetchGrantStore:
 class RedisFetchGrantStore:
     """共享存储（多 worker 唯一正确的形态）：键带 TTL，撤销就是 DEL。"""
 
-    def __init__(self, client: redis_async.Redis, *, prefix: str = REDIS_KEY_PREFIX) -> None:
+    def __init__(self, client: RedisClient, *, prefix: str = REDIS_KEY_PREFIX) -> None:
         self._client = client
         self._prefix = prefix
 

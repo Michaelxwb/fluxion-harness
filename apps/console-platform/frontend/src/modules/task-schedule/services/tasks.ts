@@ -154,8 +154,16 @@ export async function listTasks(params: TaskListParams = {}): Promise<Page<TaskL
   );
 }
 
-export async function getTask(id: string): Promise<TaskDetail> {
-  return unwrap(await api.get<ApiResponse<TaskDetail>>(`/tasks/${id}`));
+/** 已展示的同一任务复用名称，深链和跨任务跳转才需要 Console 补齐。 */
+export async function getTask(id: string, source?: TaskListItem): Promise<TaskDetail> {
+  const known = source?.task_id === id ? source : undefined;
+  const detail = await unwrap(await api.get<ApiResponse<TaskDetail>>(`/tasks/${id}`, {
+    params: known ? { include_names: false } : undefined
+  }));
+  if (!known || known.task_id !== detail.task_id || known.tenant_id !== detail.tenant_id) return detail;
+  if (known.agent_id === detail.agent_id) detail.agent_name = known.agent_name;
+  if (known.actor_user_id === detail.actor_user_id) detail.actor_name = known.actor_name;
+  return detail;
 }
 
 export async function cancelTask(id: string): Promise<CancelTaskResult> {

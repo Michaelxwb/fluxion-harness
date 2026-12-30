@@ -326,10 +326,11 @@ export function AuditPage() {
         <RemoteTable<AuditListItem> {...auditTable} />
         <AuditDetailPanel detail={detail} handleCloseDetail={handleCloseDetail} />
         {traceId !== null && (
-          <AuditTraceSideSheet traceId={traceId} onClose={() => setTraceId(null)} />
+          <AuditTraceSideSheet key={traceId} traceId={traceId} onClose={() => setTraceId(null)} />
         )}
         {egressQuery && (
           <AuditTraceSideSheet
+            key={egressQuery.taskId ? `task-${egressQuery.taskId}` : `run-${egressQuery.runId}`}
             traceId={null}
             egressQuery={egressQuery}
             onClose={() => setEgressQuery(null)}

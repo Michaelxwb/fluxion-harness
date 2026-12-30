@@ -14,7 +14,6 @@ config_audit_log 清理与 Redis meta/live 索引种子（tenant_id 每用例唯
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -38,7 +37,9 @@ from muad_console_platform.infrastructure.models.control import (
 )
 from muad_console_platform.main import app
 from muad_contracts.model_pool import ModelCredentialCreate
+from pydantic import SecretStr
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from console_platform.conftest import ADMIN_PASSWORD, TenantContext
 from console_platform.model_control_drain_support import (
@@ -46,6 +47,7 @@ from console_platform.model_control_drain_support import (
     seed_ready_meta,
     set_credential_live,
 )
+from console_platform.model_create_support import assert_creation, concurrent_create, model_data
 
 URL = "/api/v1/model-credentials"
 PROVIDER = "openai"
@@ -198,14 +200,12 @@ def _put_body(item: dict[str, Any], *, expected_revision: int, **overrides: Any)
 
 async def _create(client: AsyncClient, ctx: ApiContext, **overrides: Any) -> dict[str, Any]:
     response = await client.post(URL, json=_payload(ctx, **overrides), headers=_h(ctx))
-    assert response.status_code == 200, response.text
-    return response.json()["data"]
+    return model_data(response)
 
 
 async def _get_item(client: AsyncClient, ctx: ApiContext, credential_id: str) -> dict[str, Any]:
     response = await client.get(f"{URL}/{credential_id}", headers=_h(ctx))
-    assert response.status_code == 200, response.text
-    return response.json()["data"]
+    return model_data(response)
 
 
 async def _db_credential(tenant_id: str, credential_id: str | uuid.UUID) -> dict[str, Any] | None:
@@ -552,69 +552,25 @@ async def test_b216_create_replays_first_result_by_persisted_canonical_fingerpri
     replay = await client.post(URL, json=body, headers=headers)
     assert replay.status_code == 200 and replay.json()["data"]["id"] == first.json()["data"]["id"]
 
-    factory = get_session_factory()
-    async with factory() as session:
-        admin_id = await session.scalar(
-            text(
-                "SELECT id FROM control.console_account "
-                "WHERE tenant_id = :tenant_id AND role = 'ADMIN' ORDER BY create_time LIMIT 1"
-            ),
-            {"tenant_id": ctx.tenant_id},
-        )
-        record = (
-            (
-                await session.execute(
-                    text(
-                        "SELECT endpoint, request_fingerprint, response_json "
-                        "FROM control.skill_import_idempotency "
-                        "WHERE tenant_id = :tenant_id AND idempotency_key = 'b216-create-key'"
-                    ),
-                    {"tenant_id": ctx.tenant_id},
-                )
-            )
-            .mappings()
-            .one()
-        )
-        credential_count = await session.scalar(
-            text("SELECT count(*) FROM control.model_credential WHERE tenant_id = :tenant_id"),
-            {"tenant_id": ctx.tenant_id},
-        )
-        audit_actions = list(
-            await session.scalars(
-                text(
-                    "SELECT action FROM control.config_audit_log "
-                    "WHERE tenant_id = :tenant_id AND resource_type = 'MODEL_CREDENTIAL' "
-                    "ORDER BY create_time"
-                ),
-                {"tenant_id": ctx.tenant_id},
-            )
-        )
-    assert record["endpoint"] == "model-credential-create"
-    assert credential_count == 1 and audit_actions == ["CREATE"], "重放不得建第二行/写第二次审计"
-    canonical = json.dumps(
-        {
-            "endpoint": "model-credential-create",
-            "tenant_id": ctx.tenant_id,
-            "actor": str(admin_id),
-            "key": body["key"],
-            "provider_key": body["provider_key"],
-            "base_url": body["base_url"],
-            "quota_group_id": body["quota_group_id"],
-            "max_inflight": body["max_inflight"],
-            "enabled": body["enabled"],
-            "api_key_checksum": _digest(body["api_key"]),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
+    fields = dict(body)
+    fields["api_key_checksum"] = _digest(fields.pop("api_key"))
+    await assert_creation(
+        ctx.tenant_id, headers["Idempotency-Key"], "model-credential-create",
+        ModelCredential, "MODEL_CREDENTIAL", first.json()["data"]["id"], fields,
     )
-    assert record["request_fingerprint"] == "sha256:" + _digest(canonical), (
-        "指纹 = 规范化 JSON（键序无关、紧凑分隔符）+ endpoint/tenant/actor 判别键，密钥只入摘要"
-    )
-    assert SECRET_ONE not in json.dumps(record["response_json"]), "回执不得带密钥明文"
-
     mismatch = await client.post(URL, json=_payload(ctx, key="cred-idem", max_inflight=4), headers=headers)
     assert mismatch.status_code == 409 and mismatch.json()["code"] == "IDEMPOTENCY_MISMATCH"
+
+    item = first.json()["data"]
+    url = f"{URL}/{item['id']}"
+    changes = _put_body(item, expected_revision=1, max_inflight=12)
+    updated = await client.put(url, json=changes, headers=_h(ctx))
+    assert updated.status_code == 200
+    current = await client.post(URL, json=body, headers=headers)
+    assert current.status_code == 200 and current.json()["data"] == updated.json()["data"]
+    assert (await client.delete(url, headers=_h(ctx))).status_code == 200
+    absent = await client.post(URL, json=body, headers=headers)
+    assert absent.status_code == 404 and absent.json()["code"] == "COMMON_NOT_FOUND"
 
 
 async def test_b216_same_idempotency_key_serializes_concurrent_creation(
@@ -629,54 +585,18 @@ async def test_b216_same_idempotency_key_serializes_concurrent_creation(
         base_url="https://model.example/v1",
         quota_group_id=ctx.quota_group_id,
         max_inflight=8,
-        api_key=SECRET_ONE,
+        api_key=SecretStr(SECRET_ONE),
     )
     actor = AuditActor(account_id=uuid.uuid4())
-    started, release = asyncio.Event(), asyncio.Event()
-    holder: dict[str, Any] = {}
 
-    async def _first() -> None:
-        async with factory() as session:
-            created = await ModelCredentialService(session).create_credential(
-                ctx.tenant_id, payload, actor, idempotency_key="b216-race-key"
-            )
-            holder["id"] = created.id
-            started.set()
-            await release.wait()
-            await session.commit()
+    async def create(session: AsyncSession) -> uuid.UUID:
+        row = await ModelCredentialService(session).create_credential(
+            ctx.tenant_id, payload, actor, idempotency_key="b216-race-key"
+        )
+        return row.id
 
-    async def _second() -> ModelCredential:
-        async with factory() as session:
-            replayed = await ModelCredentialService(session).create_credential(
-                ctx.tenant_id, payload, actor, idempotency_key="b216-race-key"
-            )
-            await session.commit()
-            return replayed
-
-    # 首个写者留在未提交事务里；同键第二个写者必须等它提交后才推进。
-    # 不用 `await started.wait()` 裸等：缺实现时首个写者会立即失败，裸等会挂死。
-    first = asyncio.create_task(_first())
-    entered = asyncio.create_task(started.wait())
-    try:
-        done, _ = await asyncio.wait({first, entered}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
-        if first in done:
-            await first  # 首个写者的真实失败（RED：缺 idempotency 参数）立即冒泡
-            raise AssertionError("首个写者未进入等待窗口就结束")
-        assert entered in done, "首个写者 10s 内未持有未提交事务"
-        second = asyncio.create_task(_second())
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(second), 0.5)
-        release.set()
-        await first
-        replayed = await second
-    finally:
-        for task in (entered, first):
-            if not task.done():
-                task.cancel()
-        release.set()
-
-    assert replayed.id == holder["id"], "未提交期间同键写者被串行；提交后重放首次结果，而不是撞唯一索引报冲突"
-    assert await _db_credential(ctx.tenant_id, holder["id"]) is not None
+    resource_id = await concurrent_create(create)
+    assert await _db_credential(ctx.tenant_id, resource_id) is not None
     async with factory() as session:
         total = await session.scalar(
             text("SELECT count(*) FROM control.model_credential WHERE tenant_id = :tenant_id"),

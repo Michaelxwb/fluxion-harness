@@ -21,8 +21,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, NoReturn
 
 from muad_agent_core.skill.draft_shell import DraftShellArchive, DraftShellChange, DraftShellError
-from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
+from muad_agent_core.tools import ToolCall, ToolError, ToolResult
 from muad_agent_tools.ports import DraftArchive, PortError, SkillCatalogPort
+from muad_agent_tools.runtime.drafts import (
+    DRAFT_ACTIONS,
+    import_source,
+    optional_string,
+    require_string,
+    resolve_expected_revision,
+)
 from muad_skill_sdk.skill_resources import (
     MAX_RESOURCE_PAGE_LINES,
     RESOURCE_PAGE_BYTES,
@@ -32,122 +39,8 @@ from muad_skill_sdk.skill_resources import (
 from .draft_import import ArtifactPackageReader, PackageImportError, extract_package_members
 from .skill_draft_client import ConsoleSkillDraftClient
 
-DRAFT_TOOL_NAME = "skill_draft"
-DRAFT_ACTIONS = frozenset(
-    {"create", "get", "read", "write", "delete", "review", "status", "submit", "import"}
-)
 #: `import` 是 Python 关键字，不能直接做方法名；其余动作保持「action 即方法名」。
 _ACTION_METHODS = {"import": "import_package"}
-DRAFT_TOOL_NAMES = frozenset({DRAFT_TOOL_NAME})
-
-
-def _draft_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
-    draft_id = arguments.get("draft_id")
-    key = arguments.get("key")
-    identity = draft_id if isinstance(draft_id, str) and draft_id else key
-    return frozenset({f"draft:{identity}" if isinstance(identity, str) and identity else "draft"})
-
-
-DRAFT_TOOL_DESCRIPTION = (
-    "Manage the current user's skill draft (tenant + user + agent scoped). "
-    "Address a draft by draft_id (UUID) or by key (the skill name); create(key) is "
-    "idempotent and returns draft_id/revision, and key works on every other action too. "
-    "Actions: create(key), get(draft_id|key), read(draft_id|key, path[, offset_line, limit_lines]), "
-    "write(draft_id|key, path, content, expected_revision), "
-    "delete(draft_id|key, expected_revision[, path]), "
-    "review(draft_id|key), status(draft_id|key), "
-    "import(draft_id|key, artifact_id|skill_key, expected_revision), "
-    "submit(draft_id|key, expected_revision[, version, default_script]). "
-    "write/delete/import/submit use revision CAS: expected_revision is required when "
-    "addressing a draft by draft_id (get/status/read return the current revision); when "
-    "addressing by key it may be omitted and resolves to the current revision. "
-    "All paths are relative to the draft root (the directory that holds SKILL.md); "
-    'read with path="" (or no path) lists the draft root. UTF-8 text files are returned '
-    "in line pages; continue with the returned next_offset_line until truncated=false. "
-    "get/status report "
-    "has_unsubmitted_changes and the effective artifact id/version. "
-    "import copies an uploaded archive (zip) or the current Run's effective Skill package "
-    "into the draft, byte for byte: use artifact_id for an uploaded/exported archive, or "
-    "skill_key to base a draft on an effective platform Skill (binary files included). "
-    "Do not use read_skill_resource to reconstruct a package; it is text-only and misses "
-    "binary or non-text members. "
-    "Never import a plain upload (image, PDF, data "
-    "file) — those are read with read_attachment and do not belong in a draft; non-archive "
-    "attachments are rejected. import adds or overwrites the package's files and leaves other "
-    "draft files untouched. "
-    "expected_revision is required for draft_id addressing and defaults to the resolved "
-    "current revision only when the draft is addressed by key. "
-    "Self-test the draft only with execute target=draft (`python -m py_compile {entry}`, then "
-    "`python {entry}`); never run draft code or write files under skill-drafts/ with "
-    "execute target=workspace — that is the live draft, writes bypass revision CAS and junk such as "
-    "__pycache__ ends up in the draft. "
-    "Before you deliver the draft to the user or submit it, review it with the "
-    "self-skill-review skill (execute target=skill with skill_key=self-skill-review, input={}, "
-    "argv=[\"--target\", \"skill-drafts/<key>\", \"--format\", \"json\"]): "
-    "show the error/warning summary to the user and fix errors "
-    "first. If the draft changed since that review (its revision moved), review again "
-    "before submitting. The review is advisory and never blocks submit. "
-    "submit publishes the draft for approval but does not release or delete it: the draft "
-    "and its files remain available for further edits and another submit. Identity comes "
-    "from the run; never pass tenant/user/agent."
-)
-
-_STRING = {"type": "string"}
-_INT = {"type": "integer", "minimum": 1}
-
-
-def _schema(properties: Mapping[str, Any], required: tuple[str, ...]) -> dict[str, Any]:
-    return {
-        "type": "object",
-        "properties": dict(properties),
-        "required": list(required),
-        "additionalProperties": False,
-    }
-
-
-def _require_string(arguments: Mapping[str, Any], key: str) -> str:
-    value = arguments.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise DraftShellError("COMMON_VALIDATION_ERROR", f"{key} must be a non-empty string")
-    return value.strip()
-
-
-def _optional_string(arguments: Mapping[str, Any], key: str) -> str | None:
-    value = arguments.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise DraftShellError("COMMON_VALIDATION_ERROR", f"{key} must be a string")
-    return value
-
-
-def _optional_int(arguments: Mapping[str, Any], key: str) -> int | None:
-    value: object = arguments.get(key)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise DraftShellError("COMMON_VALIDATION_ERROR", f"{key} must be a positive integer")
-    return int(value)
-
-
-def _resolve_expected_revision(
-    arguments: Mapping[str, Any], resolved: int | None, *, action: str
-) -> int:
-    """区分缺失与非法，保留 CAS：key 可解析当前 revision，draft_id 必须显式携带。"""
-    if arguments.get("expected_revision") is None:
-        if resolved is not None:
-            return resolved
-        raise DraftShellError(
-            "COMMON_VALIDATION_ERROR",
-            f"{action}: missing expected_revision; read the draft for its current revision "
-            "and pass expected_revision, or address the draft by key",
-        )
-    revision = _optional_int(arguments, "expected_revision")
-    if revision is None:
-        raise DraftShellError(
-            "COMMON_VALIDATION_ERROR", f"{action}: expected_revision must be a positive integer"
-        )
-    return revision
 
 
 def _error_result(
@@ -203,45 +96,6 @@ class SkillDraftTools:
             agent_id=str(self._context.agent_id),
         )
 
-    def definitions(self) -> tuple[ToolDefinition, ...]:
-        """单一入口：模型用 action 选择操作，不再暴露 8 个独立工具。"""
-        return (
-            ToolDefinition(
-                name=DRAFT_TOOL_NAME,
-                description=DRAFT_TOOL_DESCRIPTION,
-                input_schema=_schema(
-                    {
-                        "action": {"type": "string", "enum": sorted(DRAFT_ACTIONS)},
-                        "key": _STRING,
-                        "draft_id": _STRING,
-                        "path": _STRING,
-                        "offset_line": {"type": "integer", "minimum": 0},
-                        "limit_lines": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": MAX_RESOURCE_PAGE_LINES,
-                        },
-                        "content": _STRING,
-                        "artifact_id": _STRING,
-                        "skill_key": _STRING,
-                        "expected_revision": {
-                            **_INT,
-                            "description": (
-                                "Required for write/delete/import/submit with draft_id; "
-                                "optional with key (resolved current revision)."
-                            ),
-                        },
-                        "version": _STRING,
-                        "default_script": _STRING,
-                    },
-                    ("action",),
-                ),
-                effect=ToolEffect.EXTERNAL,
-                write_targets=_draft_write_targets,
-                handler=self.dispatch,
-            ),
-        )
-
     async def dispatch(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         action = arguments.get("action")
         if action not in DRAFT_ACTIONS:
@@ -260,9 +114,9 @@ class SkillDraftTools:
         等于给流程加一道无意义的路障。同时给出 draft_id 与 key 时必须指向同一份草稿，
         不一致要显式报错，不能静默用其中一个。
         """
-        explicit_raw = _optional_string(arguments, "draft_id")
+        explicit_raw = optional_string(arguments, "draft_id")
         explicit = explicit_raw.strip() if explicit_raw else ""
-        key_raw = _optional_string(arguments, "key")
+        key_raw = optional_string(arguments, "key")
         key = key_raw.strip() if key_raw else ""
         if not explicit and not key:
             raise DraftShellError(
@@ -311,7 +165,7 @@ class SkillDraftTools:
                 tenant_id=tenant_id,
                 owner_user_id=owner_user_id,
                 agent_id=str(self._context.agent_id),
-                key=_require_string(arguments, "key"),
+                key=require_string(arguments, "key"),
             )
         except DraftShellError as exc:
             return _error_result(exc.code, exc.message, getattr(exc, "data", None))
@@ -355,7 +209,7 @@ class SkillDraftTools:
                 tenant_id=tenant_id,
                 owner_user_id=owner_user_id,
                 agent_id=str(self._context.agent_id),
-                path=_optional_string(arguments, "path") or "",
+                path=optional_string(arguments, "path") or "",
             )
         except DraftShellError as exc:
             return _error_result(exc.code, exc.message, getattr(exc, "data", None))
@@ -384,14 +238,14 @@ class SkillDraftTools:
         try:
             tenant_id, owner_user_id = self._identity
             draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _resolve_expected_revision(arguments, resolved, action="write")
+            revision = resolve_expected_revision(arguments, resolved, action="write")
             data = await self._client.write(
                 draft_id,
                 tenant_id=tenant_id,
                 owner_user_id=owner_user_id,
                 agent_id=str(self._context.agent_id),
-                path=_require_string(arguments, "path"),
-                content=_optional_string(arguments, "content") or "",
+                path=require_string(arguments, "path"),
+                content=optional_string(arguments, "content") or "",
                 expected_revision=revision,
             )
         except DraftShellError as exc:
@@ -402,14 +256,14 @@ class SkillDraftTools:
         try:
             tenant_id, owner_user_id = self._identity
             draft_id, resolved = await self._resolve_draft(arguments)
-            path = _optional_string(arguments, "path")
+            path = optional_string(arguments, "path")
             if path is None:
                 data = await self._client.delete(
                     draft_id,
                     tenant_id=tenant_id,
                     owner_user_id=owner_user_id,
                     agent_id=str(self._context.agent_id),
-                    expected_revision=_resolve_expected_revision(
+                    expected_revision=resolve_expected_revision(
                         arguments, resolved, action="delete"
                     ),
                 )
@@ -420,7 +274,7 @@ class SkillDraftTools:
                     owner_user_id=owner_user_id,
                     agent_id=str(self._context.agent_id),
                     path=path,
-                    expected_revision=_resolve_expected_revision(
+                    expected_revision=resolve_expected_revision(
                         arguments, resolved, action="delete"
                     ),
                 )
@@ -460,15 +314,15 @@ class SkillDraftTools:
         try:
             tenant_id, owner_user_id = self._identity
             draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _resolve_expected_revision(arguments, resolved, action="submit")
+            revision = resolve_expected_revision(arguments, resolved, action="submit")
             data = await self._client.submit(
                 draft_id,
                 tenant_id=tenant_id,
                 owner_user_id=owner_user_id,
                 agent_id=str(self._context.agent_id),
                 expected_revision=revision,
-                version=_optional_string(arguments, "version"),
-                default_script=_optional_string(arguments, "default_script"),
+                version=optional_string(arguments, "version"),
+                default_script=optional_string(arguments, "default_script"),
                 submitted_agent_id=str(self._context.agent_id),
                 submitted_channel=None,
             )
@@ -476,55 +330,35 @@ class SkillDraftTools:
             return _error_result(exc.code, exc.message, getattr(exc, "data", None))
         return json.dumps(data, ensure_ascii=False)
 
+    async def _read_import_package(
+        self, arguments: Mapping[str, object], *, tenant_id: str, owner_user_id: str
+    ) -> tuple[bytes, dict[str, str]]:
+        artifact_id, skill_key = import_source(arguments)
+        if skill_key:
+            if self._catalog is None:
+                raise DraftShellError("COMMON_INTERNAL_ERROR", "skill package import is unavailable")
+            try:
+                package = await self._catalog.raw_package(skill_key)
+            except PortError as exc:
+                raise DraftShellError(exc.code, exc.message) from exc
+            if package is None:
+                raise DraftShellError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
+            return package.content, {"skill_key": skill_key, "version": package.version}
+        if self._packages is None:
+            raise DraftShellError("COMMON_INTERNAL_ERROR", "package import is unavailable")
+        raw = await self._packages.read(artifact_id, tenant_id=tenant_id, owner_user_id=owner_user_id)
+        return raw, {"artifact_id": artifact_id}
+
     async def import_package(self, arguments: Mapping[str, Any], *, call_id: str) -> str:
         """把一个上传的包或当前 Run 生效 Skill 的原始包按成员写进草稿。"""
         try:
             tenant_id, owner_user_id = self._identity
-            artifact_id = _optional_string(arguments, "artifact_id")
-            artifact_id = artifact_id.strip() if artifact_id is not None else None
-            skill_key = _optional_string(arguments, "skill_key")
-            skill_key = skill_key.strip() if skill_key is not None else None
-            if not artifact_id and not skill_key:
-                raise DraftShellError(
-                    "COMMON_VALIDATION_ERROR", "one of artifact_id or skill_key is required"
-                )
-            if artifact_id and skill_key:
-                raise DraftShellError(
-                    "COMMON_VALIDATION_ERROR", "artifact_id and skill_key are mutually exclusive"
-                )
-            package_version = ""
-            if skill_key:
-                if self._catalog is None:
-                    raise DraftShellError(
-                        "COMMON_INTERNAL_ERROR", "skill package import is unavailable"
-                    )
-                try:
-                    package = await self._catalog.raw_package(skill_key)
-                except PortError as exc:
-                    raise DraftShellError(exc.code, exc.message) from exc
-                if package is None:
-                    raise DraftShellError(
-                        "SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}"
-                    )
-                raw = package.content
-                package_version = package.version
-            else:
-                if self._packages is None:
-                    raise DraftShellError(
-                        "COMMON_INTERNAL_ERROR", "package import is unavailable"
-                    )
-                assert artifact_id is not None
-                raw = await self._packages.read(
-                    artifact_id, tenant_id=tenant_id, owner_user_id=owner_user_id
-                )
+            raw, source = await self._read_import_package(
+                arguments, tenant_id=tenant_id, owner_user_id=owner_user_id
+            )
             members = extract_package_members(raw)
             draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _resolve_expected_revision(arguments, resolved, action="import")
-            source = (
-                {"skill_key": skill_key, "version": package_version}
-                if skill_key
-                else {"artifact_id": artifact_id}
-            )
+            revision = resolve_expected_revision(arguments, resolved, action="import")
             if not members:
                 return json.dumps(
                     {
@@ -559,6 +393,7 @@ class SkillDraftTools:
             ensure_ascii=False,
         )
 
+
 def _with_draft_id(data: dict[str, Any]) -> dict[str, Any]:
     """Console 的 draft_view 用 `id`；工具返回同时给 `draft_id`，模型不必猜键名。"""
     if "draft_id" not in data and isinstance(data.get("id"), str):
@@ -566,4 +401,4 @@ def _with_draft_id(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-__all__ = ["DRAFT_TOOL_NAMES", "SkillDraftTools"]
+__all__ = ["SkillDraftTools"]

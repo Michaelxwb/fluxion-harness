@@ -13,7 +13,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import AwareDatetime, Field, field_validator
 
 from .canonical import ensure_strict_json
 from .channel import AttachmentFailure, AttachmentRef
@@ -25,7 +25,15 @@ __all__ = [
     "DeliveryCommand",
     "DeliveryKind",
     "InboundEvent",
+    "StopCommand",
+    "is_stop_command",
+    "STOP_RETENTION_SEC",
+    "INBOUND_GROUP",
     "command_result_key",
+    "delivery_receipt_key",
+    "inbound_batch_key",
+    "inbound_batch_member_key",
+    "inbound_batch_pending_key",
     "inbound_dedupe_key",
     "inbound_stream_key",
     "inbound_stream_key_for_shard",
@@ -60,6 +68,28 @@ def message_stream_id(bot_id: str, message_id: str) -> str:
     """
     digest = hashlib.sha256(f"{bot_id}:{message_id}".encode()).hexdigest()
     return digest[:32]
+
+
+INBOUND_GROUP = "im-ingress"
+STOP_RETENTION_SEC = 86_400
+
+
+def is_stop_command(text: str) -> bool:
+    return text.strip() == "/stop"
+
+
+class StopCommand(ContractModel):
+    """Only the original channel message identifies a stop across retries and rebinding."""
+
+    channel: str = Field(min_length=1)
+    bot_id: str = Field(min_length=1)
+    message_id: str = Field(min_length=1)
+    received_at: AwareDatetime | None
+    verify_only: bool
+
+    def key(self, tenant_id: str) -> str:
+        identity = json.dumps([tenant_id, self.channel, self.bot_id, self.message_id], separators=(",", ":"))
+        return "stop:" + hashlib.sha256(identity.encode()).hexdigest()
 
 
 class InboundEvent(ContractModel):
@@ -194,14 +224,15 @@ def shard_for(key: str, shards: int) -> int:
     return int.from_bytes(digest[:8], "big") % shards
 
 
-def inbound_stream_key_for_shard(shard: int) -> str:
+def inbound_stream_key_for_shard(shard: int, *, stop: bool = False) -> str:
     """入站 Stream key：`{inbound}` 是字面 hash tag，32 个 shard 同 slot。
 
     生产者与消费者都必须调用这一处，禁止在任何一侧手写前缀。
     """
     if shard < 0:
         raise ValueError("shard must be non-negative")
-    return f"muad:im.inbound:{{inbound}}:{shard}"
+    lane = "stop:" if stop else ""
+    return f"muad:im.inbound:{{inbound}}:{lane}{shard}"
 
 
 def inbound_stream_key(event: InboundEvent, *, shards: int = 32) -> str:
@@ -212,7 +243,7 @@ def inbound_stream_key(event: InboundEvent, *, shards: int = 32) -> str:
         external_conversation_id=event.external_conversation_id,
         external_user_id=event.external_user_id,
     )
-    return inbound_stream_key_for_shard(shard_for(key, shards))
+    return inbound_stream_key_for_shard(shard_for(key, shards), stop=is_stop_command(event.text))
 
 
 def outbound_stream_key_for(tenant_id: str, bot_id: str) -> str:
@@ -247,6 +278,14 @@ def command_result_key(command_id: UUID | str) -> str:
     return f"muad:im:outbound:result:{command_id}"
 
 
+def delivery_receipt_key(tenant_id: str, delivery_key: str, target_key: str | None = None) -> str:
+    """Connector 仲裁和 Gateway 核实必须指向同一租户、同一目标的回执。"""
+    identity = f"{tenant_id}:{delivery_key}"
+    if target_key is not None:
+        identity = f"{identity}:{target_key}"
+    return f"muad:im:delivery:{{{identity}}}"
+
+
 def outbound_cursor_key(tenant_id: str, bot_id: str) -> str:
     return f"muad:connector:outbound-cursor:{tenant_id}:{bot_id}"
 
@@ -262,6 +301,10 @@ def inbound_batch_key(tenant_id: str, bot_id: str, batch_id: str) -> str:
 
 def inbound_batch_member_key(tenant_id: str, bot_id: str, message_id: str) -> str:
     return f"muad:connector:inbound-batch-member:{{{tenant_id}:{bot_id}}}:{message_id}"
+
+
+def inbound_batch_pending_key(tenant_id: str, bot_id: str) -> str:
+    return f"muad:connector:bot:{{{tenant_id}:{bot_id}}}:inbound-pending"
 
 
 def lease_key(tenant_id: str, bot_id: str) -> str:

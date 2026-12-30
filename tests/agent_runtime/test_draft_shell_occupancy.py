@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from muad_agent_core.sandbox import SandboxLimits, SandboxResult, SandboxSpec, WorkspaceLease
+from muad_agent_core.sandbox import (
+    SandboxLimits,
+    SandboxResult,
+    SandboxSpec,
+    WorkspaceLease,
+    WorkspaceLeaseRecord,
+)
 from muad_agent_core.skill.draft_shell import (
     DraftShellApplyResult,
     DraftShellArchive,
@@ -117,11 +123,12 @@ class _FakeWorkspaces:
         workspace.mkdir(parents=True, exist_ok=True)
         if prepare is not None:
             prepare(workspace)
+        now = datetime.now(UTC)
         lease = WorkspaceLease(
-            id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
-            execution_id=execution_id,
-            lease_until=datetime.now(UTC) + timedelta(seconds=lease_sec),
+            record=WorkspaceLeaseRecord(
+                id=uuid.uuid4(), workspace_id=uuid.uuid4(), execution_id=execution_id,
+                lease_until=now + timedelta(seconds=lease_sec), lease_version=now, workspace_version=now,
+            ),
             workspace_dir=workspace,
             data_dir=workspace / "data",
             output_dir=workspace / "outputs" / execution_id,

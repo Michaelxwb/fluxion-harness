@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -28,6 +29,7 @@ from muad_contracts import (
     TaskToolOperationSubmitRequest,
     TaskToolOperationView,
 )
+from pydantic import ValidationError
 
 from ..metrics import TASK_ASYNC_OPERATION_METRIC, record_outcome
 
@@ -137,10 +139,14 @@ class TaskOperationClient:
         }
         if ready is not None:
             params["ready"] = "true" if ready else "false"
-        data = await self._request(
-            "GET", tenant_id, actor_user_id, TOOL_OPERATIONS_PATH, params=params
-        )
-        return TaskToolOperationList.model_validate(data)
+        try:
+            async with asyncio.timeout(self._timeout_sec):
+                data = await self._request(
+                    "GET", tenant_id, actor_user_id, TOOL_OPERATIONS_PATH, params=params
+                )
+                return TaskToolOperationList.model_validate(data)
+        except (TimeoutError, ValidationError) as exc:
+            raise TaskOperationError(type(exc).__name__) from exc
 
     async def cancel(
         self,

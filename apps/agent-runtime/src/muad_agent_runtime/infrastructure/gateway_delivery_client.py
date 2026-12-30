@@ -83,12 +83,19 @@ class GatewayDeliveryClient:
 
     async def deliver(self, request: DeliveryRequest, *, trace_id: str = "") -> DeliveryResponse:
         """同步投递并拿回**真实结论**。任何没拿到结论的情形都抛 `DeliveryUnavailableError`。"""
+        return await self._post(DELIVERIES_PATH, request, trace_id)
+
+    async def receipt(self, request: DeliveryRequest) -> DeliveryResponse:
+        """只核实原尝试。查询失败不能作为原请求未发送的证据。"""
+        return await self._post(f"{DELIVERIES_PATH}/receipt", request, "")
+
+    async def _post(self, path: str, request: DeliveryRequest, trace_id: str) -> DeliveryResponse:
         headers = {"X-Trace-Id": trace_id} if trace_id else {}
         if self._service_token:
             headers[INTERNAL_SERVICE_HEADER] = self._service_token
         try:
             response = await self._client.post(
-                f"{self._base_url}{DELIVERIES_PATH}",
+                f"{self._base_url}{path}",
                 json=request.model_dump(mode="json"),
                 headers=headers,
             )

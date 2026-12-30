@@ -45,12 +45,12 @@ from uuid import UUID
 
 import pytest
 import uvicorn
-from fakes import StubConsole
+from fakes import StubConsole, enabled_snapshot
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from httpx import ASGITransport, AsyncClient
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import BotSnapshotItem, BotSnapshotResponse
+from muad_contracts import BotSnapshotItem
 from muad_im_core import BotSnapshotCache
 from muad_im_gateway.api.webchat import router as webchat_router
 from muad_im_gateway.application.chat_principal import CHAT_SESSION_COOKIE
@@ -195,11 +195,7 @@ class _ConsoleProbe:
 
     async def _bots(self, request: Request) -> Response:
         self.calls.append(("/internal/channel/bots", dict(request.headers), {}))
-        return _json(
-            BotSnapshotResponse(
-                revision="rev-b255", items=self.items, page=1, page_size=20, total=len(self.items)
-            ).model_dump(mode="json")
-        )
+        return _json(enabled_snapshot(self.items, "rev-b255").model_dump(mode="json"))
 
 
 # --- 真实 Runtime Owner 接口桩（真实 socket + 真实契约形状） --------------------------------

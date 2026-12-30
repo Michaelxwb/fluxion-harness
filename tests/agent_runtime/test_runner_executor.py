@@ -1,10 +1,12 @@
 import asyncio
 import dataclasses
+import json
 import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from muad_agent_core.agent import AgentRunner
@@ -19,28 +21,37 @@ from muad_agent_core.prompt import (
     CATALOG_TRUNCATED_NOTE,
     MAX_CATALOG_ENTRIES,
     DefaultPromptBuilder,
+    PromptSkill,
+    builder,
     prompt_skill,
     render_skill_entry,
 )
 from muad_agent_core.tools import ToolConcurrency, ToolRegistry
 from muad_agent_runtime.api.deps import get_executor_factory
+from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
+from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     ExecutorFactory,
     ExecutorRequest,
     RunExecutor,
+    build_registry,
     resolve_model_api_key,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord
 from muad_agent_runtime.main import app
+from muad_agent_tools.runtime.questions import ask_user_definition
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel, ResolvedSkill
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from muad_platform_sdk import SecretValue
 
 from agent_runtime.conftest import FakeExecutor, FakeResolveClient, TenantContext, parse_sse
+from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
+from agent_runtime.test_execution_defaults_settings import _cache
+from tests.kernel_adapter_contract import MODEL_PARAM_CASES, ScriptedModelProvider, assert_model_params
 
 #: 稳定入口身份：同一测试的多条消息必须落在同一条会话上（入口是会话作用域的一部分）。
 ENTRY_ID = uuid.uuid4()
@@ -190,7 +201,7 @@ def _question_executor(
         get_session_factory(), request.execution_identity, ctx.submission_id, None,
         flush_pending=flushable_event_port(request.runtime_events).flush_pending,
     )
-    registry.register(question.definition())
+    registry.register(ask_user_definition(question.ask))
     runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
     return AgentRunnerExecutor(runner=runner, request=request)
 
@@ -227,11 +238,13 @@ async def _wait_for_question(
             pytest.fail("the first submission did not reach the question")
 
 
+@pytest.mark.parametrize(("params", "temperature", "limit"), MODEL_PARAM_CASES)
 async def test_answering_three_uses_original_default_after_console_change(
     client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
+    params: dict[str, object], temperature: float | None, limit: int | None,
 ) -> None:
     from muad_agent_runtime.api.deps import get_platform_settings_client
-    from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
     class Settings:
         locale = "en-US"
@@ -240,6 +253,9 @@ async def test_answering_three_uses_original_default_after_console_change(
             return PlatformSettingsSnapshot(revision=1, settings={"locale": {"default_locale": self.locale}})
 
     settings = Settings()
+    model = fake_resolve.response.model
+    model.params.clear()
+    model.params.update(params)
     provider = _QuestionProvider(content="Building MSSP first.")
     factory = _question_factory(provider)
     app.dependency_overrides[get_platform_settings_client] = lambda: settings
@@ -249,6 +265,7 @@ async def test_answering_three_uses_original_default_after_console_change(
     payload["message"]["text"] = "请用中文回答。"
     run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, settings)
     settings.locale = "zh-CN"
+    model.params.update(temperature=0.8, max_tokens=45)
     payload["message"].update(id=f"msg-{uuid.uuid4()}", text="3")
     response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
     assert response.status_code == 200
@@ -256,6 +273,8 @@ async def test_answering_three_uses_original_default_after_console_change(
     assert events[0]["run_id"] == str(run_id)
     assert [e["data"]["reply_locale"] for e in events if e["type"] == "run.reply_locale"] == ["en-US"]
     first, second = provider.requests
+    for request in (first, second):
+        assert_model_params(request, params, temperature, limit)
     assert "Use Chinese (zh-CN)" in str(first.messages[0].content)
     assert "Use English (en-US)" in str(second.messages[0].content)
     selection = 'selected=3: "Build MSSP first, keep MSSW as a placeholder"'
@@ -275,35 +294,50 @@ async def _skill_submissions(tenant: TenantContext, run_id: uuid.UUID) -> list[t
     return [(body["input"], command) for body, command in submissions]
 
 
-@pytest.mark.parametrize(("answer", "approve"), [("确认执行", True), ("拒绝执行", False)])
-async def test_async_skill_after_user_answer(
-    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
-    tmp_path: Path, answer: str, approve: bool,
-) -> None:
-    """脚本只驱动模型决策。真实挂起、回答、恢复和提交入库，阻断向 Worker 的派发。"""
-    from unittest.mock import AsyncMock
+def _worker_ack(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    operation = body["runtime_operation"]
+    return httpx.Response(200, json={"data": {
+        "task_id": str(uuid.uuid4()), "status": "QUEUED", "source_run_id": body["source_run_id"],
+        "actor_user_id": body["actor_user_id"], "source_operation_id": operation["operation_id"],
+        "source_tool_call_id": operation["source_tool_call_id"], "snapshot_hash": body["snapshot_hash"],
+    }})
 
+
+def _submission_provider(skill: ResolvedSkill, action: str) -> ScriptedModelProvider:
     from muad_agent_core.model import ModelToolCall
-    from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
-    from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
-    from muad_agent_runtime.application.executor import build_registry
-    from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 
-    from agent_runtime.test_async_skill_preflight import CONTRACT, _skill
-    from agent_runtime.test_execution_defaults_settings import _cache
-    from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
+    from tests.kernel_adapter_contract import text_reply, tool_call_reply
 
-    skill = _skill({"invocation_contract": CONTRACT})
-    fake_resolve.response.skills[:] = [skill]
     ask = ModelToolCall(id="ask", name="ask_user", arguments={"question": "确认 preflight(message=hi)？"})
     execute = ModelToolCall(id="run", name="execute", arguments={
         "target": "skill", "skill_key": skill.key, "input": {"message": "hi"},
     })
-    replies = [tool_call_reply(execute), text_reply("等待回执")] if approve else [text_reply("已取消")]
-    provider = ScriptedModelProvider([tool_call_reply(ask), *replies])
-    dispatcher = AsyncMock(spec=ControlDispatcher)
+    calls = (execute, ModelToolCall(id="other", name="current_time")) if action == "mixed" else (execute,)
+    replies = [] if action == "reject" else [tool_call_reply(*calls)]
+    return ScriptedModelProvider([tool_call_reply(ask), *replies, text_reply("模型后续回复")])
+
+
+@pytest.mark.parametrize(
+    "action", ["reject", "pending", "accepted", "mixed", "webchat", "english", "unrouted"],
+)
+async def test_async_skill_after_user_answer(
+    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient, tmp_path: Path, action: str,
+) -> None:
+    """受理后的独立提交以回执结束，未知提交或混合调用仍需后续处理。"""
+    skill = _skill({"invocation_contract": CONTRACT})
+    fake_resolve.response.skills[:] = [skill]
+    provider = _submission_provider(skill, action)
+    answer = {"reject": "拒绝执行", "english": "确认执行，请用英文回答。"}.get(action, "确认执行")
 
     async def factory(request: ExecutorRequest) -> RunExecutor:
+        context = request.run_context
+        assert context and context.delivery_route
+        if action == "webchat":
+            context = dataclasses.replace(context, entry_channel="WEBCHAT")
+        elif action == "unrouted" and provider.requests:
+            context = dataclasses.replace(context, delivery_route=None)
+        request = dataclasses.replace(request, run_context=context)
         registry = build_registry(
             request=request, cache=_cache(tmp_path), audit_writer=None, mcp_adapter=None,
             task_submitter=DurableTaskSubmitter(get_session_factory(), dispatcher),
@@ -314,17 +348,29 @@ async def test_async_skill_after_user_answer(
     payload = _payload(tenant)
     payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
     payload["message"]["text"] = "用 preflight 执行 message=hi"
-    run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, NullPlatformSettingsClient())
-    assert await _skill_submissions(tenant, run_id) == []
-    payload["message"].update(id=f"msg-{uuid.uuid4()}", text=answer)
-    response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
+    transport = httpx.MockTransport((lambda _: httpx.Response(503)) if action == "pending" else _worker_ack)
+    async with httpx.AsyncClient(transport=transport) as worker:
+        dispatcher = ControlDispatcher(get_session_factory(), worker, "http://worker")
+        settings = NullPlatformSettingsClient()
+        run_id = await _wait_for_question(tenant, fake_resolve, payload, factory, settings)
+        assert await _skill_submissions(tenant, run_id) == []
+        payload["message"].update(id=f"msg-{uuid.uuid4()}", text=answer)
+        response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
     assert response.status_code == 200
     events = parse_sse(response.text)
     assert events[-1]["run_id"] == str(run_id) and events[-1]["type"] == "run.completed"
     assert any(answer in str(message.content) for message in provider.requests[1].messages)
-    expected = [({"message": "hi"}, "SUBMIT")] if approve else []
+    expected = [] if action == "reject" else [({"message": "hi"}, "SUBMIT")]
     assert await _skill_submissions(tenant, run_id) == expected
-    assert dispatcher.dispatch_operation.await_count == int(approve)
+    accepted = [e["data"]["task_id"] for e in events if e["type"] == "task.accepted"]
+    assert len(accepted) == int(action not in {"reject", "pending"})
+    if action in {"accepted", "english"}:
+        assert provider.call_count == 2
+        assert accepted[0] in events[-1]["data"]["final_text"]
+        prefix = "Background task submitted" if action == "english" else "后台任务已提交"
+        assert events[-1]["data"]["final_text"].startswith(prefix)
+    else:
+        assert events[-1]["data"]["final_text"] == "模型后续回复"
 
 
 async def test_executor_request_carries_resolved_skills(
@@ -358,16 +404,16 @@ async def test_provider_failure_yields_run_failed_with_mapped_code(
     events = parse_sse(response.text)
     assert events[-1]["type"] == "run.failed"
     assert events[-1]["data"]["status"] == "FAILED"
-    assert events[-1]["data"]["error_code"] == "MODEL_UNAVAILABLE"
+    assert events[-1]["data"]["error_code"] == "MODEL_CALL_OUTCOME_UNKNOWN"
 
     run_id = uuid.UUID(events[0]["run_id"])
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, run_id)
         assert run is not None
         assert run.status == "FAILED"
-        assert run.error_code == "MODEL_UNAVAILABLE"
+        assert run.error_code == "MODEL_CALL_OUTCOME_UNKNOWN"
         assert run.error_message is not None
-        assert run.error_message == "MODEL_UNAVAILABLE"
+        assert run.error_message == "MODEL_CALL_OUTCOME_UNKNOWN"
 
 
 async def test_executor_factory_failure_yields_run_failed_with_mapped_code(
@@ -487,13 +533,7 @@ def test_effective_skills_enter_the_model_prompt() -> None:
     assert "demo-skill" in system and "做演示用" in system
 
 
-def test_skill_catalog_is_bounded_and_the_drop_is_reported(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """生效技能再多，系统提示里的目录也**有界**——它是上下文里唯一只增不减的部分。
-
-    被丢掉的必须留痕：模型看不见 key 就等于那个技能不存在（仍可 `search_skills` 找到）。
-    """
+def _oversized_catalog_executor() -> tuple[AgentRunnerExecutor, tuple[ResolvedSkill, ...]]:
     skills = tuple(
         ResolvedSkill(
             skill_id=uuid.uuid4(),
@@ -529,8 +569,33 @@ def test_skill_catalog_is_bounded_and_the_drop_is_reported(
         request=request,
     )
 
+    return executor, skills
+
+
+def test_skill_catalog_is_bounded_and_the_drop_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """生效技能再多，系统提示里的目录也**有界**——它是上下文里唯一只增不减的部分。
+
+    被丢掉的必须留痕：模型看不见 key 就等于那个技能不存在（仍可 `search_skills` 找到）。
+    """
+    executor, skills = _oversized_catalog_executor()
+    rendered: list[str] = []
+
+    def track(skill: PromptSkill) -> str:
+        rendered.append(skill.key)
+        return render_skill_entry(skill)
+
+    monkeypatch.setattr(builder, "render_skill_entry", track)
     with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
         run_request = executor._build_run_request()
+
+    [warning] = [r for r in caplog.records if r.getMessage() == "skill_catalog_truncated"]
+    visible = len(skills) - vars(warning)["dropped_count"]
+    assert vars(warning)["first_dropped_skill"] == skills[visible].key
+    expected = [skill.key for skill in skills[: visible + 1]]
+    assert rendered == expected
 
     # 装配点仍拿到**全量**（`load_skill` / `search_skills` 靠它才对所有技能有效）
     assert len(run_request.skills) == MAX_CATALOG_ENTRIES + 5
@@ -543,7 +608,8 @@ def test_skill_catalog_is_bounded_and_the_drop_is_reported(
     assert CATALOG_TRUNCATED_NOTE in system
     # 全量渲染约 20 KiB，收口后必须落在目录预算内
     assert len(system.encode("utf-8")) < 9000
-    assert "skill_catalog_truncated" in caplog.text
+    assert rendered == expected
+    assert run_request.skills == tuple(map(prompt_skill, skills))
 
 
 class WindowLimitProvider:
@@ -627,7 +693,8 @@ async def _inspect_limited_run(run_id: uuid.UUID) -> RunRecord:
         }
         assert stored["TOOL_CALL"]["outcome"]["business_status"] == "RATE_LIMITED"
         assert stored["TOOL_CALL"]["outcome"]["error_code"] == "LOCAL_RATE_LIMITED"
-        assert [item["filename"] for item in stored["ASSISTANT_MESSAGE"]["attachments"]] == ["partial.txt"]
+        refs = stored["ASSISTANT_MESSAGE"]["attachments"]
+        assert [(item["filename"], item["version"]) for item in refs] == [("partial.txt", 1)]
         audit = await session.scalar(select(ToolCallAudit).where(
             ToolCallAudit.run_id == run_id, ToolCallAudit.tool_call_id == "window-query",
         ))
@@ -699,9 +766,27 @@ async def test_window_limited_chat_completes_and_recovers_with_registered_output
     assert not any(event["type"] == "message.snapshot" for event in events)
     run = await _inspect_limited_run(uuid.UUID(events[0]["run_id"]))
 
+    from muad_agent_core.model.errors import ModelOutcomeUnknown
+    from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
+    from sqlalchemy import func, select, update
+
     run.execution_epoch = 2
     run.lease_owner = "recovery-test"
-    restored, _, _ = await execution_checkpoint(get_session_factory(), run)
+    # A completed Run has already spent its one window answer. Reopening cannot send it again.
+    with pytest.raises(ModelOutcomeUnknown):
+        await execution_checkpoint(get_session_factory(), run)
+    assert provider.model_calls == 2
+    # Replay the earlier crash boundary in a rolled-back transaction, before that request started.
+    async with get_session_factory()() as session:
+        scope = (CanonicalEvent.tenant_id == run.tenant_id, CanonicalEvent.run_id == run.id)
+        start = await session.scalar(select(func.max(CanonicalEvent.seq)).where(
+            *scope, CanonicalEvent.event_type == "MODEL_CALL_STARTED",
+        ))
+        assert start is not None
+        await session.execute(update(CanonicalEvent).where(
+            *scope, CanonicalEvent.seq >= start,
+        ).values(is_deleted=True))
+        restored, _, _ = await execution_checkpoint(get_session_factory(), run, read_session=session)
     assert restored.recovered_window_limit
     recovered = await AgentRunner(
         provider=provider, registry=ToolRegistry(), window_limit_reply=_window_limit_reply,

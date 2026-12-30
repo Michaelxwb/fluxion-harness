@@ -101,6 +101,7 @@ uv run python scripts/capacity/loadgen.py --config /tmp/load.json --require-slo 
 - `users`（给 Token，工具自己换取会话）与 `sessions`（直接给 cookie+context）二选一；
   每个虚拟用户必须一份主体，数量不得少于 `scale.users`。
 - `--require-slo` 时按 `--profile` 的 SLO 判定，任一失败退出码 3。
+- 驱动背压、连接池超时或 SSE 通知样本缺失时保留诊断数据，计量无效，退出码 4。
 - 可选 `unit_targets` 给每个单元的 `/metrics` 地址；多副本写成数组，驱动逐副本抓取后汇总，
   不能只填一个副本（否则计数器增量会少算）。
 - 本工具会写真实负载（真实 Run），只对测试栈使用。
@@ -127,8 +128,9 @@ uv run pytest -q -s -p smoke_report -p p1_1000_steady \
   正式 E-09 不加载该插件、保持 seed 16。
 - `MUAD_PGBOUNCER=1` 走 6432；`MUAD_PROD_CADENCE=1` 用生产 lease/heartbeat/reaper 节拍；
   `MUAD_MODEL_KEYS=4` 是本机甜点；`MUAD_PGSS_RESET=1` 依赖本机 `local_postgres` 容器。
-- SSE 驱动会在建流前做一次 REST 快照并发送 `snapshot=1`，与浏览器前端同形；不要用
-  `after_seq=0` 直接建流去测“空回填”成本。
+- SSE 通知以 `live=1` 建流，收到本代 `ready` 后再用 REST 校准。部署压测脚本 `loadgen.py`
+  默认使用 SSE。测轮询时显式指定 `target.notification_transport=poll`，单列轮询结果。
+  分项统计、核账与计时范围见 [REPORTING.md](REPORTING.md#通知与聊天核账)。
 
 ## long_io_skill_measurements.py — 长 IO/输出复制/共享树基线（I03/I04/I07）
 
@@ -151,6 +153,8 @@ uv run python scripts/capacity/long_io_skill_profile.py \
   --profile tests/capacity/profiles/long-io-skill-mixed.example.yml \
   --ladder 1,2 --json-out /tmp/longio-profile.json --report-out /tmp/longio-profile.md
 ```
+
+每个阶梯的 `runtime.db_pool` 按结果统计取连接次数，并记录归还次数和持有时长。连接可能跨越采样窗口，单次取还差值不能证明泄漏。`runtime.event_batch` 分别统计事件组排队、整批写入和提交后通知。不同计数单位的均值不可直接相加。详见 `PLAYBOOK.md`。
 
 ## diag.py — 诊断子命令
 

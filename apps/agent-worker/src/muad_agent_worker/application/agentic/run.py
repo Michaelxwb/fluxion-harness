@@ -11,8 +11,9 @@ WorkerLoop 落等待状态。
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -21,6 +22,7 @@ import httpx
 from muad_agent_core.adjudication import (
     COMMAND_ADJUDICATOR,
     READ_EFFECTIVE_RISK_SQL,
+    AdjudicationBackend,
     AdjudicationBackendKind,
     AdjudicationConfigResolver,
     AdjudicationMode,
@@ -34,14 +36,30 @@ from muad_agent_core.agent import (
     Verifier,
 )
 from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.agent.recovery import (
+    CallFacts,
+    RecoveryFold,
+    fold_events,
+    history_messages,
+    replay_failure_state,
+)
 from muad_agent_core.agent.recovery import active_skills as folded_active_skills
-from muad_agent_core.agent.recovery import fold_events, history_messages, replay_failure_state
 from muad_agent_core.agent.termination import FailureState
 from muad_agent_core.calendar import CalendarUnavailable, WorkdayCalendar
 from muad_agent_core.context.compactor import split_groups
 from muad_agent_core.context.plan import RunInput
-from muad_agent_core.hooks import HookPipeline
-from muad_agent_core.model import ModelMessage, ModelRole, ModelUsage
+from muad_agent_core.hooks import HookContext, HookPipeline
+from muad_agent_core.model import (
+    ModelMessage,
+    ModelProvider,
+    ModelRequest,
+    ModelResponse,
+    ModelRole,
+    ModelUsage,
+)
+from muad_agent_core.model.attempt_recovery import AttemptEvent, ModelRecovery, recover_attempts
+from muad_agent_core.model.errors import ModelOutcomeUnknown
+from muad_agent_core.model.provider import float_param, int_param
 from muad_agent_core.prompt import PromptSkill, resolve_zone
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore
 from muad_agent_core.skill import SkillArtifactResolver, SkillExecutor
@@ -58,11 +76,20 @@ from muad_agent_tools.shared.attachments import (
 )
 from muad_api import AppError
 from muad_common import SharedSettings
-from muad_contracts import OperationWatermark
+from muad_contracts import (
+    ModelAttemptFact,
+    ModelAttemptRef,
+    OperationStatus,
+    OperationWatermark,
+    TaskAttemptCheck,
+    TaskCapacityOwner,
+    TaskToolOperationView,
+)
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_logging import get_logger
 from muad_platform_sdk.egress_audit_store import EgressAuditIdentity
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
-from sqlalchemy import select, text
+from sqlalchemy import literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.console_credentials import ConsoleCredentialClient
@@ -70,28 +97,29 @@ from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
 from ...infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
-from ...infrastructure.task_capacity_client import TaskCapacityClient
+from ...infrastructure.task_capacity_client import TaskCapacityClient, TaskCapacityError
 from ...infrastructure.task_operation_client import (
     TaskOperationClient,
     TaskOperationError,
-    operation_result_content,
 )
 from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ...metrics import CONTEXT_COMPACTION_METRIC, record_document_parse, record_outcome
+from ..execution_lease import ExecutionIdentity
 from ..platform_settings import resolve_platform_settings
-from ..ports import PlatformSettingsClient
 from ..skill_command_adjudication import raise_run_effective_risk
 from ..task_events import EntityType, TaskEventType
 from ..task_outputs import load_task_outputs
 from .artifacts import TaskArtifactRoundWriter
+from .async_dispatch import AsyncCallDispatcher, EnsureChild
 from .async_results import (
-    DeclaredCall,
     OperationReader,
+    merge_watermark,
     read_operations,
-    watermark_of,
+    verify_bindings,
+    watermarks_from_payload,
 )
 from .cancellation import CancellationProbe
-from .checkpoints import ExecutionIdentity, TaskCheckpointStore, checkpoint_from_state
+from .checkpoints import TaskCheckpointStore, checkpoint_from_state
 from .compaction import SummaryGenerator, TaskContextCompactor, compaction_settings
 from .errors import AgenticError
 from .events import TaskEventSink
@@ -101,7 +129,7 @@ from .mcp import (
     build_mcp_adjudicator,
     declares_role,
 )
-from .model import CapacityModelPool, ModelTarget
+from .model import CapacityModelPool, ModelTarget, ProviderFactory
 from .output_tools import ListOutputsTool
 from .scheduled_turn import ScheduledTurn, base_messages, task_run_input
 from .session_context import SessionContextReader
@@ -124,7 +152,6 @@ logger = get_logger("muad_agent_worker.application.agentic.run")
 #: 确定性失败码：直接落终态，不消耗重试预算。
 TASK_BUDGET_EXCEEDED = "TASK_BUDGET_EXCEEDED"
 TASK_NO_PROGRESS = "TASK_NO_PROGRESS"
-TOKEN_BUDGET_EXCEEDED = "TASK_BUDGET_EXCEEDED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,9 +176,9 @@ class AgenticDependencies:
     #: `current_time` 的时钟注入点（生产走系统时钟）。
     clock: Callable[[], datetime] | None = None
     #: 模型传输缝（生产留空 = OpenAI 兼容 provider）；契约/单测注入脚本化 provider。
-    provider_factory: Any = None
+    provider_factory: ProviderFactory | None = None
     #: 中断事件观察者（`ON_INTERRUPT` Hook）：挂起事实的可观测出口，不改变 Kernel 行为。
-    on_interrupt: Any = None
+    on_interrupt: Callable[[dict[str, object]], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,8 +291,9 @@ def _attachment_tools(deps: AgenticDependencies, frozen: FrozenAgenticExecution)
 async def _mcp_servers(
     frozen: FrozenAgenticExecution,
     deps: AgenticDependencies,
+    target: ModelTarget,
     *,
-    include: Sequence[UUID] = (),
+    include: set[UUID],
 ) -> dict[UUID, McpServerRuntime]:
     """冻结 server 的定义 + 按 API-09 解析的认证值（每次执行解析一次，不缓存）。
 
@@ -275,16 +303,14 @@ async def _mcp_servers(
     allowlisted = {
         key.split(":", 2)[1] for key in frozen.allowlist if key.startswith("MCP:")
     }
-    include_ids = set(include)
     # 只为 allowlist 或显式 include 里真的出现的 server 解析认证值。
     servers = {
         server.server_id: server
         for server in frozen.snapshot.mcp
-        if server.key in allowlisted or server.server_id in include_ids
+        if server.key in allowlisted or server.server_id in include
     }
     if not servers or deps.credentials is None:
         return {}
-    target = ModelTarget.from_snapshot(frozen.snapshot.model)
     member = target.members[0]
     resolved = await deps.credentials.resolve(
         tenant_id=frozen.tenant_id,
@@ -390,6 +416,150 @@ async def _effective_risk_bridge(
     return await _read(), _persist
 
 
+@dataclass(frozen=True, slots=True)
+class _AgenticTurn:
+    """一次执行共用冻结目标、平台默认值、挂起端口和结果记录，恢复时重新装配。"""
+
+    deps: AgenticDependencies
+    frozen: FrozenAgenticExecution
+    target: ModelTarget
+    scheduled: ScheduledTurn | None
+    defaults: _PlatformDefaults
+    suspension: AgenticSuspension
+    recorder: ResultRecorder = field(default_factory=ResultRecorder)
+
+    def _platform_tools(self) -> ScheduledPlatformTools | None:
+        if self.scheduled is None:
+            return None
+        task = self.frozen.task
+        return ScheduledPlatformTools(
+            zone=resolve_zone(self.scheduled.timezone),
+            result_recorder=self.recorder,
+            clock=self.deps.clock or _utc_now,
+            workday_calendar=self.defaults.workday_calendar,
+            task_query=DbTaskQuery(
+                self.deps.sessions, tenant_id=task.tenant_id,
+                actor_user_id=task.actor_user_id, agent_id=task.agent_id,
+            ),
+        )
+
+    async def _mcp_tools(self) -> tuple[McpToolBox | None, AdjudicationBackend | None]:
+        frozen, deps = self.frozen, self.deps
+        settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
+        adjudicators = []
+        if settings.mode is not AdjudicationMode.OFF and settings.backend is AdjudicationBackendKind.MCP:
+            adjudicators = [
+                server for server in frozen.snapshot.mcp if declares_role(server, COMMAND_ADJUDICATOR)
+            ]
+        servers = await _mcp_servers(
+            frozen, deps, self.target, include={server.server_id for server in adjudicators},
+        )
+        if not servers or deps.mcp_http is None:
+            return None, None
+        audit = EgressAuditIdentity(frozen.tenant_id, frozen.actor_user_id, None, frozen.execution_id)
+        writer = None
+        if deps.artifacts is not None:
+            writer = TaskMcpArtifactWriter(
+                deps.artifacts, tenant_id=frozen.tenant_id, execution_id=frozen.execution_id,
+            )
+        box = McpToolBox(
+            servers, deps.mcp_http, audit=DatabaseMcpAudit(deps.sessions, audit), artifact_writer=writer,
+        )
+        if not adjudicators:
+            return box, None
+        secrets = {sid: runtime.auth_secret for sid, runtime in servers.items()}
+        return box, build_mcp_adjudicator(adjudicators, secrets, box)
+
+    async def tools(
+        self, skill_runner_factory: Callable[[AgenticSuspension], SkillToolRunner] | None,
+        workspace_egress: HostEgressExecution | None,
+    ) -> AgenticToolRegistry:
+        frozen, deps = self.frozen, self.deps
+        platform = self._platform_tools()
+        box, adjudicator = await self._mcp_tools()
+        # 工具和内核共用挂起端口，防止异步提交后又跑一轮模型。
+        skills = skill_runner_factory(self.suspension) if skill_runner_factory is not None else None
+        attachments = _attachment_tools(deps, frozen) if deps.artifacts is not None else None
+        outputs = ListOutputsTool(deps.sessions, frozen.task)
+        workspace = None
+        if deps.workspace_shell is not None:
+            workspace = WorkspaceShellTool(
+                runner=deps.workspace_shell,
+                access=WorkspaceAccess(deps.settings, deps.sessions, workspace_egress),
+                artifacts=deps.artifacts, task=frozen.task, locale=self.defaults.reply_locale,
+            )
+        risk, persist = await _effective_risk_bridge(deps, frozen)
+        return build_registry(
+            frozen, mcp=box, skills=skills, platform=platform, attachments=attachments,
+            human=None if frozen.scheduled else self.suspension,  # 定时任务无人回答，不注册提问工具。
+            mcp_adjudicator=adjudicator, resumed_effective_risk=risk, persist_effective_risk=persist,
+            audit_writer=DatabaseToolCallAudit(
+                deps.sessions, tenant_id=frozen.tenant_id, task_id=frozen.execution_id,
+            ),
+            outputs=outputs, workspace=workspace,
+        )
+
+    async def runner(
+        self, tools: AgenticToolRegistry, pool: CapacityModelPool,
+        summary: ModelTarget | None, checkpoints: TaskCheckpointStore,
+    ) -> AgentRunner:
+        hooks = HookPipeline()
+        _observe_interrupts(hooks, self.deps)
+        provider = _BudgetedProvider(await pool.provider(self.target), self.frozen.snapshot.budget.max_tokens)
+        compactor, writer = _compaction_ports(self.frozen, self.deps, pool, summary)
+        return AgentRunner(
+            provider=provider, registry=tools.registry, hooks=hooks,
+            tool_pipeline=ToolExecutionPipeline(registry=tools.registry, policy=tools.policy),
+            tool_round_results=writer, context_compactor=compactor,
+            runtime_events=checkpoints, tool_suspension=self.suspension,
+            answer_verifier=build_verifier(self.frozen.output_contract), verification_max_attempts=1,
+        )
+
+    def request(self, resume: ResumeState | None) -> AgentRunRequest:
+        frozen, scheduled, target = self.frozen, self.scheduled, self.target
+        messages = base_messages(frozen, scheduled)
+        if resume is not None:
+            messages += resume.messages
+        run_input = task_run_input(frozen, scheduled)
+        material_end, head_end = _worker_history_meta(messages, run_input)
+        return AgentRunRequest(
+            model_id=target.model_name, instructions=frozen.instructions,
+            messages=messages, run_input=run_input,
+            material_scan_end_seq=material_end, head_end_seq=head_end,
+            skills=prompt_skills(frozen), active_skills=resume.active_skills if resume is not None else (),
+            policy=agent_policy(frozen), reply_locale=self.defaults.reply_locale,
+            reply_timezone=scheduled.timezone if scheduled is not None else None,
+            memory_language=frozen.memory_language,
+            temperature=float_param(target.params, "temperature"),
+            max_tokens=int_param(target.params, "max_tokens"),
+            params=dict(target.params), deadline_at=frozen.deadline_at,
+        )
+
+    async def outcome(self, result: AgentRunResult, denied: Sequence[str]) -> AgenticOutcome:
+        status = self.recorder.status
+        if denied:
+            # 审核拒绝时保留已生成的正文与拒绝摘要，不能让后续文字把任务改判为成功。
+            raise AgenticError(
+                "COMMAND_BLOCKED", "adjudication denied tool call(s): " + ", ".join(denied[:5]),
+                retryable=False, result=_denied_partial_result(result, denied, result_status=status),
+            )
+        text = result.final_text
+        if result.status is AgentRunStatus.COMPLETED:
+            text = user_visible_text(text, status=status)
+            if not text.strip() and status != NO_CHANGE:
+                # 仅产出文件也是成功，终态只投递附件。
+                if not await _has_output_artifacts(self.deps, self.frozen.task):
+                    raise AgenticError("AGENTIC_EMPTY_RESULT", "agentic execution produced no answer")
+                text = ""
+            if status is None and self.scheduled is not None:
+                status = "done"
+        return AgenticOutcome(
+            status=result.status, final_text=text, turns=result.turns, tool_calls=result.tool_calls,
+            usage=result.usage, boundary=self.suspension.take(), last_failure=result.last_failure,
+            result_status=status if result.status is AgentRunStatus.COMPLETED else None,
+        )
+
+
 async def execute_agentic(
     deps: AgenticDependencies,
     frozen: FrozenAgenticExecution,
@@ -404,224 +574,38 @@ async def execute_agentic(
     if deps.capacity is None or deps.credentials is None:
         raise AgenticError("MODEL_UNAVAILABLE", "agentic model pool is not configured")
     target = ModelTarget.from_snapshot(frozen.snapshot.model)
+    if deps.mcp_http is None:
+        raise AgenticError("MODEL_UNAVAILABLE", "agentic model transport is not configured")
     pool = CapacityModelPool(
-        capacity=deps.capacity,
-        credentials=deps.credentials,
-        tenant_id=frozen.tenant_id,
-        actor_user_id=frozen.actor_user_id,
-        execution_id=frozen.execution_id,
-        deadline_at=frozen.deadline_at,
-        http_client=_http_client(deps),
-        provider_factory=deps.provider_factory,
+        capacity=deps.capacity, credentials=deps.credentials, tenant_id=frozen.tenant_id,
+        actor_user_id=frozen.actor_user_id, execution_id=frozen.execution_id,
+        deadline_at=frozen.deadline_at, http_client=deps.mcp_http, provider_factory=deps.provider_factory,
     )
-    suspension = AgenticSuspension(execution_id=frozen.execution_id)
+    summary = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
     events = TaskEventSink(
-        deps.sessions,
-        tenant_id=frozen.tenant_id,
-        execution_id=frozen.execution_id,
-        model_id=target.model_name,
-        identity=identity,
+        deps.sessions, identity=identity, model=target, deadline_at=frozen.deadline_at, summary=summary,
     )
-    checkpoints = TaskCheckpointStore(
-        deps.sessions, identity, before_persist=events.flush
+    checkpoints = TaskCheckpointStore(deps.sessions, identity, events=events)
+    turn = _AgenticTurn(
+        deps, frozen, target, scheduled, defaults=await _platform_defaults(deps, frozen.tenant_id),
+        suspension=AgenticSuspension(execution_id=frozen.execution_id),
     )
-    platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
-    recorder = ResultRecorder()
-    platform = (
-        ScheduledPlatformTools(
-            zone=resolve_zone(scheduled.timezone),
-            result_recorder=recorder,
-            clock=deps.clock or _utc_now,
-            workday_calendar=platform_defaults.workday_calendar,
-            task_query=DbTaskQuery(
-                deps.sessions,
-                tenant_id=frozen.tenant_id,
-                actor_user_id=frozen.task.actor_user_id,
-                agent_id=frozen.task.agent_id,
-            ),
-        )
-        if scheduled is not None
-        else None
-    )
-    settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
-    adjudicator_servers: tuple[Any, ...] = ()
-    if (
-        settings.mode is not AdjudicationMode.OFF
-        and settings.backend is AdjudicationBackendKind.MCP
-    ):
-        # 声明了 COMMAND_ADJUDICATOR 角色的 server 即使不在工具 allowlist，也要解析凭据进池。
-        adjudicator_servers = tuple(
-            server
-            for server in frozen.snapshot.mcp
-            if declares_role(server, COMMAND_ADJUDICATOR)
-        )
-    mcp_servers = await _mcp_servers(
-        frozen, deps, include=tuple(server.server_id for server in adjudicator_servers)
-    )
-    mcp_box = (
-        McpToolBox(
-            mcp_servers,
-            deps.mcp_http,
-            audit=DatabaseMcpAudit(
-                deps.sessions,
-                EgressAuditIdentity(
-                    frozen.tenant_id,
-                    frozen.actor_user_id,
-                    None,
-                    frozen.execution_id,
-                ),
-            ),
-            artifact_writer=(
-                TaskMcpArtifactWriter(
-                    deps.artifacts,
-                    tenant_id=frozen.tenant_id,
-                    execution_id=frozen.execution_id,
-                )
-                if deps.artifacts is not None
-                else None
-            ),
-        )
-        if mcp_servers and deps.mcp_http is not None
-        else None
-    )
-    # 从冻结 catalog 里按角色装出 MCP 审核官；装失败/缺失时留 None，任务侧按不可用收敛为拒。
-    mcp_adjudicator = None
-    if adjudicator_servers and mcp_box is not None:
-        secret_by_id = {sid: runtime.auth_secret for sid, runtime in mcp_servers.items()}
-        mcp_adjudicator = build_mcp_adjudicator(adjudicator_servers, secret_by_id, mcp_box)
-    # 执行器与工具执行者必须拿到**同一个**挂起端口：否则工具已经暂存了异步提交，
-    # Kernel 在回合收口时看不到它，会继续跑下一个模型回合（实测会把一次提交跑成 N 轮）。
-    skill_runner = skill_runner_factory(suspension) if skill_runner_factory is not None else None
-    # 定时任务没有人可回答：不注册 ask_user，避免模型挂起等待到 deadline。
-    human = None if frozen.scheduled else suspension
-    attachments = _attachment_tools(deps, frozen) if deps.artifacts is not None else None
-    outputs_tool = ListOutputsTool(deps.sessions, frozen.task)
-    workspace_tool = (
-        WorkspaceShellTool(
-            runner=deps.workspace_shell,
-            access=WorkspaceAccess(deps.settings, deps.sessions, workspace_egress),
-            artifacts=deps.artifacts,
-            task=frozen.task,
-            locale=platform_defaults.reply_locale,
-        )
-        if deps.workspace_shell is not None
-        else None
-    )
-    resumed_effective_risk, persist_effective_risk = await _effective_risk_bridge(deps, frozen)
-    agentic_tools: AgenticToolRegistry = build_registry(
-        frozen,
-        mcp=mcp_box,
-        skills=skill_runner,
-        human=human,
-        platform=platform,
-        attachments=attachments,
-        mcp_adjudicator=mcp_adjudicator,
-        resumed_effective_risk=resumed_effective_risk,
-        persist_effective_risk=persist_effective_risk,
-        audit_writer=DatabaseToolCallAudit(
-            deps.sessions,
-            tenant_id=frozen.tenant_id,
-            task_id=frozen.execution_id,
-        ),
-        outputs=outputs_tool,
-        workspace=workspace_tool,
-    )
-    hooks = HookPipeline()
-    _observe_interrupts(hooks, deps)
-    runner = AgentRunner(
-        provider=_budget_provider(await pool.provider(target), frozen),
-        registry=agentic_tools.registry,
-        hooks=hooks,
-        tool_pipeline=ToolExecutionPipeline(
-            registry=agentic_tools.registry, policy=agentic_tools.policy
-        ),
-        tool_round_results=_round_writer(frozen, deps),
-        context_compactor=_compactor(frozen, deps, pool),
-        runtime_events=checkpoints,
-        tool_suspension=suspension,
-        answer_verifier=build_verifier(frozen.output_contract),
-        verification_max_attempts=1,
-    )
-    history_messages = base_messages(frozen, scheduled)
-    if resume is not None:
-        history_messages += resume.messages
-    run_input = task_run_input(frozen, scheduled)
-    material_scan_end, head_end = _worker_history_meta(history_messages, run_input)
-    request = AgentRunRequest(
-        model_id=target.model_name,
-        instructions=frozen.instructions,
-        messages=history_messages,
-        run_input=run_input,
-        covered_seq=0,
-        material_scan_end_seq=material_scan_end,
-        head_end_seq=head_end,
-        earlier_records=0,
-        skills=prompt_skills(frozen),
-        active_skills=resume.active_skills if resume is not None else (),
-        policy=agent_policy(frozen),
-        reply_locale=platform_defaults.reply_locale,
-        reply_timezone=scheduled.timezone if scheduled is not None else None,
-        memory_language=frozen.memory_language,
-        temperature=_float_param(target.params, "temperature"),
-        max_tokens=_int_param(target.params, "max_tokens"),
-        params=dict(target.params),
-        deadline_at=frozen.deadline_at,
-    )
-    probe = CancellationProbe(
-        deps.sessions,
-        tenant_id=frozen.tenant_id,
-        execution_id=frozen.execution_id,
-        owner=identity.owner,
-        epoch=identity.epoch,
-        deadline_at=frozen.deadline_at,
-    )
-    async with probe:
+    tools = await turn.tools(skill_runner_factory, workspace_egress)
+    runner = await turn.runner(tools, pool, summary, checkpoints)
+    request = turn.request(resume)
+    async with CancellationProbe(deps.sessions, identity=identity) as probe:
         try:
-            result = await _run_kernel(
-                runner, request, events, probe, resume.checkpoint if resume is not None else None
-            )
+            result = await _run_kernel(runner, request, events, probe, resume.checkpoint if resume else None)
         except BaseException:
             try:
                 await events.flush()
             except Exception as exc:  # noqa: BLE001 —— 保留原异常并留痕未提交事件失败
                 logger.warning(
-                    "task_event_flush_failed_after_kernel_error",
-                    extra={"error_type": type(exc).__name__},
+                    "task_event_flush_failed_after_kernel_error", extra={"error_type": type(exc).__name__},
                 )
             raise
-        else:
-            await events.flush()
-    if agentic_tools.denied:
-        # 任务通道：工具被审核拒绝（review/block → deny）即判任务失败，不允许 agent 用文字“收尾”成 COMPLETED。
-        # 但拒绝前的产出不能丢：把已生成的正文与拒绝摘要放进失败结果，终态仍按 COMMAND_BLOCKED 落库。
-        denied = list(agentic_tools.denied)
-        raise AgenticError(
-            "COMMAND_BLOCKED",
-            "adjudication denied tool call(s): " + ", ".join(denied[:5]),
-            retryable=False,
-            result=_denied_partial_result(result, denied, result_status=recorder.status),
-        )
-    final_text = result.final_text
-    final_status = recorder.status
-    if result.status is AgentRunStatus.COMPLETED:
-        final_text = user_visible_text(result.final_text, status=final_status)
-        if not final_text.strip() and final_status != NO_CHANGE:
-            # 只产出文件、没有正文也是成功：终态 outbox 只投附件，不依赖正文。
-            if not await _has_output_artifacts(deps, frozen.task):
-                raise AgenticError("AGENTIC_EMPTY_RESULT", "agentic execution produced no answer")
-            final_text = ""
-        if final_status is None and scheduled is not None:
-            final_status = "done"
-    return AgenticOutcome(
-        status=result.status,
-        final_text=final_text,
-        turns=result.turns,
-        tool_calls=result.tool_calls,
-        usage=result.usage,
-        boundary=suspension.take(),
-        last_failure=result.last_failure,
-        result_status=final_status if result.status is AgentRunStatus.COMPLETED else None,
-    )
+        await events.flush()
+    return await turn.outcome(result, tools.denied)
 
 
 def _denied_partial_result(
@@ -648,7 +632,7 @@ def _denied_partial_result(
     }
 
 
-async def _has_output_artifacts(deps: AgenticDependencies, task: Any) -> bool:
+async def _has_output_artifacts(deps: AgenticDependencies, task: TaskExecution) -> bool:
     """文件-only 成功：本执行或直接子任务已登记 OUTPUT。"""
     try:
         async with deps.sessions() as session:
@@ -676,19 +660,10 @@ def _observe_interrupts(hooks: HookPipeline, deps: AgenticDependencies) -> None:
     if observer is None:
         return
 
-    async def record(context: Any) -> None:
+    async def record(context: HookContext) -> None:
         await observer(dict(context.payload))
 
     hooks.register("on_interrupt", record)
-
-
-def _http_client(deps: AgenticDependencies) -> httpx.AsyncClient:
-    if deps.capacity is None or deps.credentials is None:
-        raise AgenticError("MODEL_UNAVAILABLE", "agentic model pool is not configured")
-    client = deps.mcp_http
-    if client is None:
-        raise AgenticError("MODEL_UNAVAILABLE", "agentic model transport is not configured")
-    return client
 
 
 async def _run_kernel(
@@ -698,7 +673,7 @@ async def _run_kernel(
     probe: CancellationProbe,
     checkpoint: RunnerCheckpoint | None,
 ) -> AgentRunResult:
-    result = await runner.run(
+    return await runner.run(
         request,
         is_cancelled=probe.is_cancelled,
         cancel_event=probe.cancel_event,
@@ -708,21 +683,6 @@ async def _run_kernel(
         on_tool_prepared=events.on_tool_prepared,
         on_tool_completed=events.on_tool_completed,
         checkpoint=checkpoint,
-    )
-    return result
-
-
-def _round_writer(
-    frozen: FrozenAgenticExecution, deps: AgenticDependencies
-) -> TaskArtifactRoundWriter | None:
-    if deps.artifacts is None:
-        return None
-    settings = derive_tool_result_budget(compaction_settings(frozen.snapshot.policy))
-    return TaskArtifactRoundWriter(
-        deps.artifacts,
-        settings,
-        tenant_id=frozen.tenant_id,
-        execution_id=frozen.execution_id,
     )
 
 
@@ -749,18 +709,24 @@ def _worker_history_meta(
     return material_end, head_end
 
 
-def _compactor(
-    frozen: FrozenAgenticExecution, deps: AgenticDependencies, pool: CapacityModelPool
-) -> TaskContextCompactor:
+def _compaction_ports(
+    frozen: FrozenAgenticExecution, deps: AgenticDependencies, pool: CapacityModelPool,
+    summary_target: ModelTarget | None,
+) -> tuple[TaskContextCompactor, TaskArtifactRoundWriter | None]:
     settings = compaction_settings(frozen.snapshot.policy)
+    writer = None
+    if deps.artifacts is not None:
+        writer = TaskArtifactRoundWriter(
+            deps.artifacts, derive_tool_result_budget(settings),
+            tenant_id=frozen.tenant_id, execution_id=frozen.execution_id,
+        )
     summary: SummaryGenerator | None = None
     if settings.summary.enabled:
-        summary_target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
         if summary_target is not None:
             summary = SummaryGenerator(
                 _LazyProvider(pool, summary_target),
                 model_name=summary_target.model_name,
-                max_tokens=_int_param(summary_target.params, "max_tokens"),
+                max_tokens=int_param(summary_target.params, "max_tokens"),
             )
         elif frozen.snapshot.model.summary_model is not None:
             logger.warning(
@@ -768,13 +734,11 @@ def _compactor(
                 extra={"execution_id": str(frozen.execution_id)},
             )
             record_outcome(CONTEXT_COMPACTION_METRIC, "SKIPPED", {"layer": "summary"})
-    return TaskContextCompactor(
-        settings,
-        tenant_id=frozen.tenant_id,
-        execution_id=frozen.execution_id,
-        summary=summary,
-        artifacts=deps.artifacts,
+    compactor = TaskContextCompactor(
+        settings, tenant_id=frozen.tenant_id, execution_id=frozen.execution_id,
+        summary=summary, artifacts=deps.artifacts,
     )
+    return compactor, writer
 
 
 class _LazyProvider:
@@ -782,9 +746,9 @@ class _LazyProvider:
 
     def __init__(self, pool: CapacityModelPool, target: ModelTarget) -> None:
         self._pool, self._target = pool, target
-        self._inner: Any | None = None
+        self._inner: ModelProvider | None = None
 
-    async def complete(self, request: Any) -> Any:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         if self._inner is None:
             self._inner = await self._pool.provider(self._target)
         return await self._inner.complete(request)
@@ -793,39 +757,21 @@ class _LazyProvider:
 class _BudgetedProvider:
     """冻结 `max_tokens` 的执行级硬预算：累计超限即停，不发起下一回合。"""
 
-    def __init__(self, inner: Any, limit: int | None) -> None:
+    def __init__(self, inner: ModelProvider, limit: int | None) -> None:
         self._inner = inner
         self._limit = limit if limit and limit > 0 else None
         self._used = 0
 
-    async def complete(self, request: Any) -> Any:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         response = await self._inner.complete(request)
         self._used += (response.input_tokens or 0) + (response.output_tokens or 0)
         if self._limit is not None and self._used > self._limit:
             raise AgenticError(
-                TOKEN_BUDGET_EXCEEDED,
+                TASK_BUDGET_EXCEEDED,
                 f"token budget exhausted: {self._used}/{self._limit}",
                 retryable=False,
             )
         return response
-
-
-def _budget_provider(provider: Any, frozen: FrozenAgenticExecution) -> Any:
-    return _BudgetedProvider(provider, frozen.snapshot.budget.max_tokens)
-
-
-def _float_param(params: Mapping[str, Any], key: str) -> float | None:
-    value = params.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
-
-
-def _int_param(params: Mapping[str, Any], key: str) -> int | None:
-    value = params.get(key)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -843,12 +789,34 @@ class FoldedHistory:
     """事件重建出来的历史、声明与恢复所需的预算/止损事实。"""
 
     messages: tuple[ModelMessage, ...]
-    declared: tuple[DeclaredCall, ...]
+    facts: RecoveryFold
     active_skills: tuple[str, ...] = ()
-    turns: int = 0
-    tool_calls: int = 0
-    failure_state: dict[str, Any] | None = None
     consumed_event_seq: int = 0
+    model_events: tuple[AttemptEvent, ...] = ()
+
+
+async def _check_attempts(
+    frozen: FrozenAgenticExecution, capacity: TaskCapacityClient | None,
+    events: tuple[AttemptEvent, ...], checkpoint: RunnerCheckpoint,
+) -> ModelRecovery:
+    async def verify(refs: tuple[ModelAttemptRef, ...]) -> dict[UUID, ModelAttemptFact]:
+        if capacity is None:
+            raise ModelOutcomeUnknown()
+        try:
+            return await capacity.verify(
+                tenant_id=frozen.tenant_id, actor_user_id=frozen.actor_user_id,
+                request=TaskAttemptCheck(
+                    owner=TaskCapacityOwner(task_execution_id=frozen.execution_id), attempts=refs,
+                ),
+            )
+        except TaskCapacityError as exc:
+            raise ModelOutcomeUnknown() from exc
+
+    result = await recover_attempts(events, verify, checkpoint=checkpoint.call_attempt_id)
+    if result.skip_summary:
+        logger.warning("task_summary_outcome_unknown", extra={"execution_id": str(frozen.execution_id)})
+        record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "summary"})
+    return result
 
 
 async def load_resume_state(
@@ -856,134 +824,137 @@ async def load_resume_state(
     frozen: FrozenAgenticExecution,
     *,
     operations: OperationReader | None,
-    ensure_child: Callable[[str, Any, str, Mapping[str, Any]], Any] | None = None,
+    capacity: TaskCapacityClient | None = None,
+    ensure_child: EnsureChild | None = None,
 ) -> ResumeState | None:
-    """按事件事实恢复同一执行；checkpoint 只是可选的水位，不是恢复入口。
-
-    先 fold 出每个 assistant 回合与其声明/ prepared / completed 事实，再按 `call_id` 对账：
-    没有 checkpoint 也要恢复；声明窗口补显式 `NOT_EXECUTED`，不重跑模型、不重放原始参数。
-    """
+    """从事件历史恢复。检查点提供预算和等待集合，补扫可能已在执行行推进各自水位。"""
     task = frozen.task
-    checkpoint = RunnerCheckpoint()
-    has_checkpoint = False
-    async with sessions() as session:
-        row = await session.scalar(
-            select(TaskExecutionCheckpoint)
-            .where(
-                TaskExecutionCheckpoint.execution_id == task.id,
-                TaskExecutionCheckpoint.tenant_id == task.tenant_id,
-            )
-            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
-            .limit(1)
-        )
-    if row is not None:
-        checkpoint = checkpoint_from_state(row.state_json)
-        has_checkpoint = True
     async_tools = _async_skill_tools(frozen)
-    folded = await _history_from_events(
-        sessions,
-        task,
-        async_tools=async_tools,
-        max_identical_failures=agent_policy(frozen).max_identical_failures,
-    )
-    if has_checkpoint:
-        checkpoint = replace(
-            checkpoint,
-            turns=max(checkpoint.turns, folded.turns),
-            tool_calls=max(checkpoint.tool_calls, folded.tool_calls),
-            consumed_event_seq=max(checkpoint.consumed_event_seq, folded.consumed_event_seq),
-            # 事件 fold 从 seq 0 重放，是失败事实的唯一权威；checkpoint 只在没有任何事件时
-            # 才有意义。用"空状态字典"做兜底会让 checkpoint 的旧状态遮住后续失败。
-            failure_state=(
-                folded.failure_state
-                if folded.consumed_event_seq
-                else checkpoint.failure_state
-            ),
-        )
-    else:
-        checkpoint = RunnerCheckpoint(
-            turns=folded.turns,
-            tool_calls=folded.tool_calls,
-            consumed_event_seq=folded.consumed_event_seq,
-            failure_state=folded.failure_state,
-        )
-    messages = list(folded.messages)
-    pending = list(checkpoint.pending_tool_calls)
-    has_history = has_checkpoint or bool(folded.messages)
-    if operations is not None and (has_history or pending):
-        try:
-            views = await read_operations(
-                operations,
-                tenant_id=task.tenant_id,
-                actor_user_id=task.actor_user_id,
-                execution_id=task.id,
-            )
-        except TaskOperationError as exc:
-            # 读失败与"调用冲突"必须分开：读失败可以等下一次，冲突不能。
-            if not pending:
-                raise AgenticError(
-                    "TOOL_OPERATION_UNAVAILABLE", f"operation read failed: {exc.code}", retryable=True
-                ) from exc
-            logger.warning(
-                "agentic_resume_operation_read_failed",
-                extra={"execution_id": str(task.id), "code": exc.code},
-            )
-            return ResumeState(checkpoint=checkpoint, messages=tuple(messages), pending=tuple(pending))
-        if views:
-            has_history = True
-        by_call = {item.call_id: item for item in pending}
-        declared_by_id = {call.call_id: call for call in folded.declared}
-        for call_id, view in list(views.items()):
-            if view.result is None and view.task_id is None and ensure_child is not None:
-                recovery = await operations.get_recovery(
-                    tenant_id=task.tenant_id,
-                    actor_user_id=task.actor_user_id,
-                    execution_id=task.id,
-                    call_id=call_id,
-                )
-                declared_call = declared_by_id.get(call_id)
-                if (
-                    declared_call is None
-                    or declared_call.prepared_args_hash is None
-                    or declared_call.prepared_args_hash != recovery.input_hash
-                ):
-                    raise AgenticError(
-                        "TOOL_OPERATION_INPUT_MISMATCH",
-                        "operation arguments do not match the prepared call",
-                        retryable=False,
-                    )
-                await ensure_child(
-                    call_id,
-                    view.operation_id,
-                    recovery.tool_name or "",
-                    recovery.arguments,
-                )
-                view = await operations.get(
-                    tenant_id=task.tenant_id,
-                    actor_user_id=task.actor_user_id,
-                    operation_id=view.operation_id,
-                )
-                views[call_id] = view
-            if view.result is not None:
-                _replace_tool_message(messages, call_id, operation_result_content(view.result))
-                by_call.pop(call_id, None)
-            else:
-                by_call[call_id] = watermark_of(view)
-        pending = [by_call[call_id] for call_id in sorted(by_call)]
-    if not has_history and not pending:
+    checkpoint, folded = await _history_from_events(sessions, task, async_tools=async_tools)
+    if checkpoint is None and not folded.messages and not folded.model_events:
         return None
+    checkpoint = checkpoint or RunnerCheckpoint()
+    recovery = await _check_attempts(frozen, capacity, folded.model_events, checkpoint)
+    pending = checkpoint.pending_tool_calls
+    messages = folded.messages
+    handoffs: set[str] = set()
+    if operations is not None and (folded.facts.calls or pending):
+        views = await _read_resume_operations(operations, task, pending)
+        if views is not None:
+            messages, pending, handoffs = await _resolve_calls(
+                task, folded, pending, views, async_tools,
+                AsyncCallDispatcher(operations, ensure_child=ensure_child),
+            )
+    failure = checkpoint.failure_state
+    if folded.consumed_event_seq:
+        state = replay_failure_state(
+            folded.facts, max_identical_failures=agent_policy(frozen).max_identical_failures,
+            verified_handoffs=handoffs,
+        )
+        failure = None if state == FailureState() else state.as_payload()
     return ResumeState(
-        checkpoint=checkpoint,
-        messages=tuple(messages),
-        pending=tuple(pending),
-        active_skills=folded.active_skills,
+        checkpoint=replace(
+            checkpoint, pending_tool_calls=pending, model_retry=recovery.retry,
+            skip_summary=recovery.skip_summary, failure_state=failure,
+            turns=max(checkpoint.turns, len(folded.facts.turns)),
+            tool_calls=max(checkpoint.tool_calls, folded.facts.attempts),
+            consumed_event_seq=max(checkpoint.consumed_event_seq, folded.consumed_event_seq),
+            used_call_ids=frozenset(call.declaration.call_id for call in folded.facts.calls),
+        ),
+        messages=messages, pending=pending, active_skills=folded.active_skills,
     )
 
 
-def _async_skill_tools(frozen: FrozenAgenticExecution) -> frozenset[str]:
+async def _read_resume_operations(
+    operations: OperationReader, task: TaskExecution, pending: Sequence[OperationWatermark],
+) -> dict[str, TaskToolOperationView] | None:
+    try:
+        return await read_operations(
+            operations, tenant_id=task.tenant_id,
+            actor_user_id=task.actor_user_id, execution_id=task.id,
+        )
+    except TaskOperationError as exc:
+        if not pending:
+            raise AgenticError(
+                "TOOL_OPERATION_UNAVAILABLE", f"operation read failed: {exc.code}", retryable=True,
+            ) from exc
+        logger.warning(
+            "agentic_resume_operation_read_failed",
+            extra={"execution_id": str(task.id), "code": exc.code},
+        )
+        return None
+
+
+def _bound_skill(
+    call: CallFacts, name: str | None, async_tools: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Only the frozen Skill and prepared identity can release an unresolved write."""
+    prepared = call.prepared
+    if not name or name not in async_tools or not prepared or prepared.source != "SKILL":
+        return False
+    if not prepared.args_hash or prepared.tool_name != call.declaration.tool_name:
+        return False
+    if prepared.tool_name != "execute":
+        return name == prepared.tool_name
+    key, tool = async_tools[name]
+    return (prepared.skill_key or "").strip() == key and prepared.skill_tool in (None, "", tool)
+
+
+async def _resolve_calls(
+    task: TaskExecution, folded: FoldedHistory, pending: Sequence[OperationWatermark],
+    views: Mapping[str, TaskToolOperationView], async_tools: Mapping[str, tuple[str, str]],
+    dispatcher: AsyncCallDispatcher,
+) -> tuple[tuple[ModelMessage, ...], tuple[OperationWatermark, ...], set[str]]:
+    declared = {c.declaration.call_id: c for c in folded.facts.calls}
+    if len(declared) != len(folded.facts.calls):
+        counts = Counter(c.declaration.call_id for c in folded.facts.calls)
+        duplicates = {key for key, n in counts.items() if n > 1}
+        if duplicates.intersection(views):
+            raise AgenticError("TOOL_OPERATION_INPUT_MISMATCH", "ambiguous declaration", retryable=False)
+    verify_bindings(pending, views)
+    waiting = {mark.call_id: mark for mark in pending}
+    for mark in watermarks_from_payload(task.wait_payload_json):
+        previous = waiting.get(mark.call_id)
+        if previous is not None:
+            waiting[mark.call_id] = merge_watermark(previous, mark)
+    replacements: dict[str, str] = {}
+    handoffs: set[str] = set()
+    for call_id, view in views.items():
+        call = declared.get(call_id)
+        if call is None:
+            continue
+        bound = _bound_skill(call, view.tool_name, async_tools)
+        if call.prepared and view.tool_name and not bound:
+            raise AgenticError("TOOL_OPERATION_INPUT_MISMATCH", "operation tool changed", retryable=False)
+        state = await dispatcher.ensure(
+            view, tenant_id=task.tenant_id, actor_user_id=task.actor_user_id, execution_id=task.id,
+            call_id=call_id, previous=waiting.get(call_id),
+            prepared_hash=call.prepared.args_hash if call.prepared else None,
+            tool_name=view.tool_name if bound else None,
+        )
+        if state.content is None:
+            waiting[call_id] = state.mark
+        else:
+            waiting.pop(call_id, None)
+            replacements[call_id] = state.content
+            if (
+                bound and state.mark.consumed_event_id is not None
+                and state.mark.status is not OperationStatus.CANCELLED
+            ):
+                handoffs.add(call_id)
+    # fold 已为每条声明保留唯一工具消息。仅在原位置替换，孤立回执不追加到历史中。
+    messages = tuple(
+        replace(message, content=replacements[message.tool_call_id])
+        if message.role is ModelRole.TOOL and message.tool_call_id in replacements else message
+        for message in folded.messages
+    )
+    return messages, tuple(waiting[key] for key in sorted(waiting)), handoffs
+
+
+def _async_skill_tools(frozen: FrozenAgenticExecution) -> dict[str, tuple[str, str]]:
     """冻结快照里所有 ASYNC Skill 的注册工具名：崩后重建只对它们按调用身份重提交。"""
     skills = {entry.skill_id: entry for entry in frozen.snapshot.skills}
-    names: set[str] = set()
+    names: dict[str, tuple[str, str]] = {}
     for tool in frozen.snapshot.tools:
         skill = skills.get(tool.skill_id) if tool.skill_id is not None else None
         if (
@@ -992,8 +963,8 @@ def _async_skill_tools(frozen: FrozenAgenticExecution) -> frozenset[str]:
             and skill is not None
             and skill.execution_mode == "ASYNC"
         ):
-            names.add(skill_tool_name(tool.skill_id, tool.tool_name))
-    return frozenset(names)
+            names[skill_tool_name(tool.skill_id, tool.tool_name)] = (skill.key, tool.tool_name)
+    return names
 
 
 async def _history_from_events(
@@ -1001,86 +972,50 @@ async def _history_from_events(
     task: TaskExecution,
     *,
     async_tools: Collection[str] = (),
-    max_identical_failures: int,
-) -> FoldedHistory:
-    async with sessions() as session:
-        rows = list(
-            await session.scalars(
-                select(TaskEvent)
-                .where(
-                    TaskEvent.tenant_id == task.tenant_id,
-                    TaskEvent.entity_type == EntityType.EXECUTION.value,
-                    TaskEvent.entity_id == task.id,
-                    TaskEvent.event_type.in_(
-                        (TaskEventType.ASSISTANT_TURN.value, TaskEventType.TOOL_CALL.value)
-                    ),
-                    TaskEvent.is_deleted.is_(False),
-                )
-                .order_by(TaskEvent.seq)
-            )
-        )
-    return _fold_events(
-        rows,
-        async_tools=async_tools,
-        consumed_event_seq=max((row.seq for row in rows), default=0),
-        max_identical_failures=max_identical_failures,
+) -> tuple[RunnerCheckpoint | None, FoldedHistory]:
+    """用同一条语句读取回合事实与最新检查点，避免两次读取跨越提交。"""
+    events = select(TaskEvent.event_type, TaskEvent.payload_json, TaskEvent.seq).where(
+        TaskEvent.tenant_id == task.tenant_id,
+        TaskEvent.entity_type == EntityType.EXECUTION.value,
+        TaskEvent.entity_id == task.id,
+        TaskEvent.event_type.in_((
+            TaskEventType.ASSISTANT_TURN.value, TaskEventType.TOOL_CALL.value, TaskEventType.MODEL_CALL.value,
+        )),
+        TaskEvent.is_deleted.is_(False),
     )
+    # 事件序号和类型均非空。检查点独占末行，避免每条事件重复携带整份检查点。
+    latest = (
+        select(literal(None), TaskExecutionCheckpoint.state_json, literal(None))
+        .where(
+            TaskExecutionCheckpoint.tenant_id == task.tenant_id,
+            TaskExecutionCheckpoint.execution_id == task.id,
+        )
+        .order_by(TaskExecutionCheckpoint.checkpoint_no.desc()).limit(1)
+    )
+    async with sessions() as session:
+        rows = list((await session.execute(events.union_all(latest).order_by("seq"))).tuples())
+    checkpoint = checkpoint_from_state(rows.pop()[1]) if rows and rows[-1][0] is None else None
+    return checkpoint, _fold_events(rows, async_tools=async_tools)
 
 
 def _fold_events(
-    rows: Sequence[TaskEvent],
+    rows: Sequence[tuple[str, Mapping[str, object], int]],
     *,
     async_tools: Collection[str] = (),
-    consumed_event_seq: int = 0,
-    max_identical_failures: int = 2,
 ) -> FoldedHistory:
     """事件 → 合法历史：保留**所有** assistant 声明，每个声明都有显式结果。"""
-    events = [
-        {"event_type": row.event_type, "payload": row.payload_json or {}}
-        for row in rows
-    ]
-    fold = fold_events(events)
+    fold = fold_events([{"event_type": kind, "payload": payload or {}} for kind, payload, _ in rows])
     messages = history_messages(fold, async_tools=async_tools)
-    declared = tuple(
-        DeclaredCall(
-            call.declaration.call_id,
-            call.declaration.tool_name,
-            dict(call.declaration.arguments),
-            completed=call.completed is not None,
-            prepared=call.prepared is not None,
-            prepared_args_hash=call.prepared.args_hash if call.prepared is not None else None,
-        )
-        for call in fold.calls
-    )
-    failure_state = replay_failure_state(fold, max_identical_failures=max_identical_failures)
     return FoldedHistory(
         messages,
-        declared,
-        active_skills=folded_active_skills(fold),
-        turns=len(fold.turns),
-        tool_calls=sum(1 for call in fold.calls if call.prepared or call.completed),
-        failure_state=(
-            None if failure_state == FailureState() else failure_state.as_payload()
+        fold,
+        model_events=tuple(
+            (kind, payload or {}) for kind, payload, _ in rows
+            if kind in (TaskEventType.MODEL_CALL.value, TaskEventType.ASSISTANT_TURN.value)
         ),
-        consumed_event_seq=consumed_event_seq,
+        active_skills=folded_active_skills(fold),
+        consumed_event_seq=rows[-1][2] if rows else 0,
     )
-
-
-def _completed_content(payload: Mapping[str, Any]) -> str:
-    artifact_id = payload.get("artifact_id")
-    if isinstance(artifact_id, str) and artifact_id:
-        return json.dumps({"artifact": {"artifact_id": artifact_id}}, ensure_ascii=False)
-    result = payload.get("result")
-    return result if isinstance(result, str) else ""
-
-
-def _replace_tool_message(messages: list[ModelMessage], call_id: str, content: str) -> None:
-    """把某个 `call_id` 的 tool 消息换成真实结果（缺则补一条）；重复恢复是幂等的。"""
-    for index, message in enumerate(messages):
-        if message.role is ModelRole.TOOL and message.tool_call_id == call_id:
-            messages[index] = ModelMessage(role=ModelRole.TOOL, content=content, tool_call_id=call_id)
-            return
-    messages.append(ModelMessage(role=ModelRole.TOOL, content=content, tool_call_id=call_id))
 
 
 __all__ = [

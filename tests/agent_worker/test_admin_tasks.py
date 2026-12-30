@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
@@ -72,6 +73,25 @@ async def test_b124_admin_list_and_cancel_contract(
 
     replay = await client.post(f"/internal/admin/tasks/{first.id}/cancel", headers=headers)
     assert replay.json()["data"]["status"] == "CANCELLED"
+
+
+async def test_tied_tasks_have_one_position_across_pages(client: AsyncClient, tenant: TenantContext) -> None:
+    """与 B-02 相同的 40 条同刻任务，按不同翻页方向核对完整编号和两个时间边界。"""
+    actor = uuid4()
+    at = datetime.now(UTC)
+    times = [at - timedelta(seconds=1), *([at] * 40), at + timedelta(seconds=1)]
+    tasks = [await persist_task(tenant, actor_user_id=actor, create_time=ts) for ts in times]
+    expected = [str(t.id) for t in sorted(tasks, key=lambda t: (t.create_time, t.id), reverse=True)]
+    for path in ("/internal/admin/tasks", "/internal/tasks"):
+        headers = _admin_headers(tenant.tenant_id)
+        if path == "/internal/tasks":
+            headers["X-Actor-User-Id"] = str(actor)
+        for page in (1, 2, 3, 4, 3, 2, 1):
+            response = await client.get(path, headers=headers, params={"page": page, "page_size": 15})
+            assert response.status_code == 200
+            data = response.json()["data"]
+            assert data["total"] == len(expected)
+            assert [item["task_id"] for item in data["items"]] == expected[(page - 1) * 15:page * 15]
 
 
 async def test_b124_admin_list_filters_by_task_id_keyword(
@@ -142,22 +162,25 @@ async def test_cancelled_batch_detail_counts_actual_children(
     assert data["partial_failure"] is False
 
 
-async def test_admin_list_reports_child_progress_without_n_plus_one(
-    client: AsyncClient, tenant: TenantContext
+@pytest.mark.parametrize("path", ["/internal/admin/tasks", "/internal/tasks"])
+async def test_list_reports_child_progress_without_n_plus_one(
+    client: AsyncClient, tenant: TenantContext, path: str
 ) -> None:
-    """列表页「子任务进度」：整页一次 `GROUP BY` 取回，查询数不随行数增长。
-
-    N+1 守卫按语句形状无关的方式判：整请求触及 `task_execution` 的语句数有上界
-    （分页 SELECT + COUNT + 子任务 GROUP BY + 产物存在性查子任务 + 产物按当前 attempt
-    过滤的 JOIN = 5）。逐行统计会退化成 5 + N 行。
-    """
+    """本人和管理端共用分页、总数、关联读取。空页跳过最后一条。"""
     parent = await persist_task(tenant, task_type="BATCH", status="RUNNING")
     for item_key, status in (("a", "COMPLETED"), ("b", "FAILED"), ("c", "RUNNING")):
         await persist_task(
-            tenant, parent_id=parent.id, root_id=parent.id, item_key=item_key, status=status
+            tenant,
+            parent_id=parent.id,
+            root_id=parent.id,
+            item_key=item_key,
+            status=status,
+            actor_user_id=parent.actor_user_id,
         )
-    solo = await persist_task(tenant, status="QUEUED")
+    solo = await persist_task(tenant, status="QUEUED", actor_user_id=parent.actor_user_id)
     headers = _admin_headers(tenant.tenant_id)
+    if path == "/internal/tasks":
+        headers["X-Actor-User-Id"] = str(parent.actor_user_id)
 
     statements: list[str] = []
 
@@ -167,17 +190,19 @@ async def test_admin_list_reports_child_progress_without_n_plus_one(
     engine = get_engine().sync_engine
     event.listen(engine, "before_cursor_execute", _record)
     try:
-        listed = await client.get("/internal/admin/tasks", headers=headers)
+        listed = await client.get(path, headers=headers)
+        assert len(statements) == 3, statements
+        statements.clear()
+        empty = await client.get(path, headers=headers, params={"page": 2})
+        assert len(statements) == 2, statements
     finally:
         event.remove(engine, "before_cursor_execute", _record)
 
     assert listed.status_code == 200, listed.text
+    assert empty.json()["data"] == {"items": [], "page": 2, "page_size": 20, "total": 5}
     items = {item["task_id"]: item for item in listed.json()["data"]["items"]}
     assert items[str(parent.id)]["child_total"] == 3
     assert items[str(parent.id)]["child_finished"] == 2
     # 无子任务的行必须回 0/0，而不是缺键（前端 `undefined/total` 会渲染成 NaN）。
     assert items[str(solo.id)]["child_total"] == 0
     assert items[str(solo.id)]["child_finished"] == 0
-
-    touching = [statement for statement in statements if "task_execution" in statement]
-    assert len(touching) <= 5, statements

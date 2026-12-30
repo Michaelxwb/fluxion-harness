@@ -14,7 +14,6 @@ model_credential/model_quota_group/skill_import_idempotency/config_audit_log 的
 from __future__ import annotations
 
 import hashlib
-import json
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -22,12 +21,16 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 from muad_console_platform.api.security import CSRF_COOKIE, CSRF_HEADER
+from muad_console_platform.application.audit_service import AuditActor
 from muad_console_platform.application.auth_service import hash_password
+from muad_console_platform.application.model_quota_service import ModelQuotaGroupService
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.auth import ROLE_BUILDER, ConsoleAccount
-from muad_console_platform.infrastructure.models.control import ModelCredential
+from muad_console_platform.infrastructure.models.control import ModelCredential, ModelQuotaGroup
 from muad_console_platform.main import app
+from muad_contracts.model_pool import ModelQuotaGroupInput
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from console_platform.conftest import ADMIN_PASSWORD, TenantContext
 from console_platform.model_control_drain_support import (
@@ -35,6 +38,7 @@ from console_platform.model_control_drain_support import (
     seed_ready_meta,
     set_group_live,
 )
+from console_platform.model_create_support import assert_creation, concurrent_create, model_data
 
 URL = "/api/v1/model-quota-groups"
 READ_FIELDS = {"id", "key", "max_inflight", "rpm", "tpm", "revision"}
@@ -128,14 +132,12 @@ def _put_body(item: dict[str, Any], *, expected_revision: int, **overrides: Any)
 
 async def _create(client: AsyncClient, ctx: TenantContext, **overrides: Any) -> dict[str, Any]:
     response = await client.post(URL, json=_payload(**overrides), headers=_h(ctx))
-    assert response.status_code == 200, response.text
-    return response.json()["data"]
+    return model_data(response)
 
 
 async def _get_item(client: AsyncClient, ctx: TenantContext, group_id: str) -> dict[str, Any]:
     response = await client.get(f"{URL}/{group_id}", headers=_h(ctx))
-    assert response.status_code == 200, response.text
-    return response.json()["data"]
+    return model_data(response)
 
 
 async def _db_group(tenant_id: str, group_id: str | uuid.UUID) -> dict[str, Any] | None:
@@ -394,66 +396,37 @@ async def test_b218_create_replays_first_result_by_persisted_canonical_fingerpri
     replay = await client.post(URL, json=body, headers=headers)
     assert replay.status_code == 200 and replay.json()["data"]["id"] == first.json()["data"]["id"]
 
-    factory = get_session_factory()
-    async with factory() as session:
-        admin_id = await session.scalar(
-            text(
-                "SELECT id FROM control.console_account "
-                "WHERE tenant_id = :tenant_id AND role = 'ADMIN' ORDER BY create_time LIMIT 1"
-            ),
-            {"tenant_id": ctx.tenant_id},
-        )
-        record = (
-            (
-                await session.execute(
-                    text(
-                        "SELECT endpoint, request_fingerprint, response_json "
-                        "FROM control.skill_import_idempotency "
-                        "WHERE tenant_id = :tenant_id AND idempotency_key = 'b218-create-key'"
-                    ),
-                    {"tenant_id": ctx.tenant_id},
-                )
-            )
-            .mappings()
-            .one()
-        )
-        group_count = await session.scalar(
-            text("SELECT count(*) FROM control.model_quota_group WHERE tenant_id = :tenant_id"),
-            {"tenant_id": ctx.tenant_id},
-        )
-        audit_actions = list(
-            await session.scalars(
-                text(
-                    "SELECT action FROM control.config_audit_log "
-                    "WHERE tenant_id = :tenant_id AND resource_type = 'MODEL_QUOTA_GROUP' "
-                    "ORDER BY create_time"
-                ),
-                {"tenant_id": ctx.tenant_id},
-            )
-        )
-    assert record["endpoint"] == "model-quota-group-create"
-    assert group_count == 1 and audit_actions == ["CREATE"], "重放不得建第二行/写第二次审计"
-    canonical = json.dumps(
-        {
-            "endpoint": "model-quota-group-create",
-            "tenant_id": ctx.tenant_id,
-            "actor": str(admin_id),
-            "key": body["key"],
-            "max_inflight": body["max_inflight"],
-            "rpm": body["rpm"],
-            "tpm": body["tpm"],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
+    await assert_creation(
+        ctx.tenant_id, headers["Idempotency-Key"], "model-quota-group-create",
+        ModelQuotaGroup, "MODEL_QUOTA_GROUP", first.json()["data"]["id"], body,
     )
-    expected = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    assert record["request_fingerprint"] == expected, (
-        "指纹 = 规范化 JSON（键序无关、紧凑分隔符）+ endpoint/tenant/actor 判别键"
-    )
-
     mismatch = await client.post(URL, json=_payload(key="group-idem", max_inflight=4), headers=headers)
     assert mismatch.status_code == 409 and mismatch.json()["code"] == "IDEMPOTENCY_MISMATCH"
+
+    item = first.json()["data"]
+    url = f"{URL}/{item['id']}"
+    changes = _put_body(item, expected_revision=1, max_inflight=12)
+    updated = await client.put(url, json=changes, headers=_h(ctx))
+    assert updated.status_code == 200
+    current = await client.post(URL, json=body, headers=headers)
+    assert current.status_code == 200 and current.json()["data"] == updated.json()["data"]
+    assert (await client.delete(url, headers=_h(ctx))).status_code == 200
+    absent = await client.post(URL, json=body, headers=headers)
+    assert absent.status_code == 404 and absent.json()["code"] == "COMMON_NOT_FOUND"
+
+
+async def test_b218_same_key_serializes_concurrent_creation(quota_tenant: TenantContext) -> None:
+    payload = ModelQuotaGroupInput(key="group-race", max_inflight=8)
+    actor = AuditActor(account_id=uuid.uuid4())
+
+    async def create(session: AsyncSession) -> uuid.UUID:
+        row = await ModelQuotaGroupService(session).create_group(
+            quota_tenant.tenant_id, payload, actor, idempotency_key="b218-race-key"
+        )
+        return row.id
+
+    resource_id = await concurrent_create(create)
+    assert await _db_group(quota_tenant.tenant_id, resource_id) is not None
 
 
 async def test_b218_cross_tenant_groups_are_invisible(

@@ -2,8 +2,9 @@ import { Button } from '@douyinfe/semi-ui';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { apiErrorBody } from '../../api/client';
 import { Tips } from '../../components/common/Tips';
-import { downloadArtifact, skillDownloadErrorCode } from './services/skills';
+import { downloadArtifact } from './services/skills';
 
 export interface SkillArtifactDownloadButtonProps {
   skillId: string;
@@ -55,8 +56,7 @@ export function SkillArtifactDownloadButton(props: SkillArtifactDownloadButtonPr
       Tips.success(t('skill.artifact.downloadSuccess'));
       props.onDownloaded?.(result.checksum);
     } catch (failure) {
-      const code = await skillDownloadErrorCode(failure);
-      setError(downloadError(code ?? undefined, t));
+      setError(downloadError(apiErrorBody(failure)?.code, t));
     } finally {
       setLoading(false);
     }

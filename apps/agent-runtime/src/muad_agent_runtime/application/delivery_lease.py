@@ -29,7 +29,7 @@ DELIVERY_LEASE_DEFAULT_SEC = 60
 #: ack 结果 JSON 的字节上限：回执会被重放，不能成为无界载荷。
 DELIVERY_RESULT_MAX_BYTES = 4096
 #: 只有实际送达是成功；NOT_SENT 可重试，UNKNOWN 保留核实。
-DeliveryAckOutcome = Literal["DELIVERED", "NOT_SENT", "UNKNOWN"]
+DeliveryAckOutcome = Literal["DELIVERED", "DEGRADED", "NOT_SENT", "FAILED", "UNKNOWN"]
 
 
 def validate_delivery_result(
@@ -82,7 +82,7 @@ def delivery_policy_from_settings(
 
 @dataclass(frozen=True, slots=True)
 class DeliveryReceipt:
-    """一次 ack 冻结的首次投递结果（重放与 UNKNOWN 核实读取同一份，不重写）。"""
+    """一次确认的不可变结果。核实 UNKNOWN 时保留原回执，另记核实结果。"""
 
     outcome: DeliveryAckOutcome
     attempt: int

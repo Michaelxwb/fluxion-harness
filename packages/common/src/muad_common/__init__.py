@@ -10,6 +10,7 @@ from .redis_client import (
     create_redis_client,
     parse_cluster_seeds,
     parse_seed,
+    split_cluster_seeds,
     verify_redis_topology,
 )
 from .settings import SharedSettings, process_settings, reset_settings_cache
@@ -34,6 +35,7 @@ __all__ = [
     "parse_seed",
     "process_settings",
     "reset_settings_cache",
+    "split_cluster_seeds",
     "verify_redis_topology",
     "workspace_policy_from_settings",
 ]

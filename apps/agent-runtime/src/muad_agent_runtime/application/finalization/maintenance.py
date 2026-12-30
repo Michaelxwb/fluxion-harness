@@ -1,17 +1,23 @@
 """User-visible failure when maintenance, not a live execution owner, closes a Run."""
 
 import uuid
+from dataclasses import replace
 
 import sqlalchemy as sa
+from muad_agent_core.agent.termination import TerminationReason
+from muad_logging import get_logger
 from muad_message_delivery import run_terminal_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission, RuntimeSnapshot
 from ..channel_notifications import KIND_RUN_COMPLETED, write_run_notification
+from ..dispatch_history import read_writes
 from ..reply_locale import read_reply_locale, submission_language_request
-from ..run_events import EventAppend, EventWriter, delta_payload
-from .facts import build_finalization_facts
+from ..run_events import FAILURE_RECEIPT_KEY, EventAppend, EventWriter, delta_payload
+from .facts import EvidenceStatus, FinalizationFacts, build_finalization_facts
 from .render import render_finalization
+
+logger = get_logger(__name__)
 
 
 async def frozen_run_locale(session: AsyncSession, run: RunRecord) -> str | None:
@@ -68,6 +74,33 @@ async def partial_submission_reply(
     return "".join(chunks), generation
 
 
+async def with_deadline_write_evidence(
+    session: AsyncSession, run: RunRecord, facts: FinalizationFacts,
+) -> FinalizationFacts:
+    """A deadline can interrupt a dispatch before the runner records its outcome."""
+    if facts.termination.reason is not TerminationReason.DEADLINE or facts.has_unverified_write:
+        return facts
+    try:
+        async with session.begin_nested():
+            owners, _ = await read_writes(
+                session, CanonicalEvent.tenant_id == run.tenant_id,
+                CanonicalEvent.conversation_id == run.conversation_id, CanonicalEvent.run_id == run.id,
+            )
+    except sa.exc.SQLAlchemyError:
+        logger.exception(
+            "deadline_write_evidence_read_failed",
+            extra={"tenant_id": run.tenant_id, "run_id": str(run.id)},
+        )
+        return replace(
+            facts, evidence_status=EvidenceStatus.UNKNOWN,
+            evidence_incomplete=True, has_unverified_write=None,
+        )
+    writes = owners.get((run.tenant_id, run.id))
+    if writes is not None and any(writes.unresolved()):
+        return replace(facts, has_unverified_write=True)
+    return facts
+
+
 async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code: str) -> int:
     submission_id = await session.scalar(sa.select(RunSubmission.id).where(
         RunSubmission.tenant_id == run.tenant_id, RunSubmission.run_id == run.id,
@@ -78,6 +111,7 @@ async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code:
     )
     locale = await submission_reply_locale(session, run, submission_id)
     facts = build_finalization_facts(error_code=code, snapshot=None)
+    facts = await with_deadline_write_evidence(session, run, facts)
     suffix = render_finalization(facts, locale=locale, include_technical=False)
     delta = f"\n\n{suffix}" if partial else suffix
     text = partial + delta
@@ -85,7 +119,8 @@ async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code:
     source = (run.tenant_id, run.conversation_id, run.id)
     terminal = {"status": "FAILED", "error_code": code}
     _, _, seq = await EventWriter(session, allow_deleted_conversation=True).append_many((
-        EventAppend(*source, "ASSISTANT_MESSAGE", {"text": text}, submission_id=submission_id),
+        EventAppend(*source, "ASSISTANT_MESSAGE", {"text": text, FAILURE_RECEIPT_KEY: True},
+                    submission_id=submission_id),
         EventAppend(*source, "ASSISTANT_DELTA", delta_payload(delta, reply_generation=generation),
                     submission_id=submission_id, stream_type="message.delta"),
         EventAppend(*source, "RUN_FAILED", {**terminal, "final_text": text},

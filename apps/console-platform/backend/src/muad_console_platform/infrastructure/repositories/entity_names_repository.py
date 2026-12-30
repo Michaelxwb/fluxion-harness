@@ -9,38 +9,41 @@ IN 批查询取回全部名称——UUID 跨表不互通，各 UNION 分支只�
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
 from dataclasses import dataclass
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import UUID, bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 AGENT = "AGENT"
 ACTOR = "ACTOR"
 SKILL = "SKILL"
 
-#: 一个 IN 列表服务三个分支：id 不在某分支的表里时该分支自然不命中。
+#: 每个实体只查自身 ID。任务详情不带 Skill，空集合交给 expanding 参数处理。
 _LOOKUP_SQL = text(
     """
     SELECT 'AGENT' AS kind, a.id AS id, a.name AS entity_name, a.key AS entity_key
       FROM control.agent_definition a
      WHERE a.tenant_id = :tenant_id
        AND a.is_deleted = false
-       AND a.id IN :ids
+       AND a.id IN :agent_ids
     UNION ALL
     SELECT 'ACTOR', u.id, u.display_name, NULL
       FROM control.platform_user u
      WHERE u.tenant_id = :tenant_id
        AND u.is_deleted = false
-       AND u.id IN :ids
+       AND u.id IN :actor_ids
     UNION ALL
     SELECT 'SKILL', s.id, s.name, s.key
       FROM control.skill s
      WHERE s.tenant_id = :tenant_id
        AND s.is_deleted = false
-       AND s.id IN :ids
+       AND s.id IN :skill_ids
     """
-).bindparams(bindparam("ids", expanding=True))
+).bindparams(
+    bindparam("agent_ids", expanding=True, type_=UUID),
+    bindparam("actor_ids", expanding=True, type_=UUID),
+    bindparam("skill_ids", expanding=True, type_=UUID),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,13 +59,19 @@ class EntityNamesRepository:
         self._session = session
 
     async def lookup(
-        self, tenant_id: str, ids: Collection[uuid.UUID]
+        self, tenant_id: str, ids: dict[str, set[uuid.UUID]]
     ) -> dict[tuple[str, uuid.UUID], EntityName]:
         """按 `(kind, id)` 返回名称；空 id 集合不发查询。"""
         if not ids:
             return {}
         rows = await self._session.execute(
-            _LOOKUP_SQL, {"tenant_id": tenant_id, "ids": list(ids)}
+            _LOOKUP_SQL,
+            {
+                "tenant_id": tenant_id,
+                "agent_ids": list(ids.get(AGENT, ())),
+                "actor_ids": list(ids.get(ACTOR, ())),
+                "skill_ids": list(ids.get(SKILL, ())),
+            },
         )
         return {
             (str(row.kind), row.id): EntityName(name=str(row.entity_name), key=row.entity_key)

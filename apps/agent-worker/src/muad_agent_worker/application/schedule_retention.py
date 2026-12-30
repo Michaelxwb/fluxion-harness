@@ -48,6 +48,7 @@ from typing import Any, cast
 import sqlalchemy as sa
 from muad_common.leader_election import LeaderElector
 from muad_contracts import TaskStatus
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_logging import get_logger
 from sqlalchemy import Row
 from sqlalchemy.engine import CursorResult
@@ -69,7 +70,7 @@ from ..infrastructure.models.task import (
 from ..infrastructure.models.task_submission import TaskSubmission
 from ..metrics import record_loop_tick, record_schedule_retention
 from .platform_settings import resolve_platform_settings
-from .ports import PlatformSettingsClient
+from .result_repair import missing_result
 from .task_events import EntityType
 from .task_message_outbox import OUTBOX_PENDING
 
@@ -173,6 +174,7 @@ def _pending_outbox() -> sa.ColumnElement[bool]:
         .select_from(RuntimeResultOutbox)
         .where(
             RuntimeResultOutbox.task_id == TaskExecution.id,
+            RuntimeResultOutbox.tenant_id == TaskExecution.tenant_id,
             RuntimeResultOutbox.is_deleted.is_(False),
             RuntimeResultOutbox.status == PENDING_OUTBOX_STATUS,
         )
@@ -214,6 +216,7 @@ def _execution_candidate_query(
             sa.not_(has_child),
             sa.not_(_pending_delivery()),
             sa.not_(_pending_outbox()),
+            sa.not_(missing_result()),
             sa.not_(_pending_message_outbox()),
         )
         .order_by(TaskExecution.create_time, TaskExecution.id)

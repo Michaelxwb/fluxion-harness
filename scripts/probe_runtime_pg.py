@@ -11,7 +11,7 @@
 5) 表大小、行统计、HOT 更新比例（n_tup_hot_upd）、reloptions；
 6) 关键表索引清单、索引扫描次数、无效索引；
 7) 迁移版本与关键表/列存在性（模型 live 表、run_lease/task_execution_lease、last_checkpoint_id 等）；
-8) pg_stat_statements Top SQL（按总耗时与 calls，自动兼容不同 PG 版本列）。
+8) pg_stat_statements Top SQL（按总耗时与 calls，仅导出指纹）。
 
 用法（Pod 内，无需仓库路径）：
     python3 probe_runtime_pg.py
@@ -23,12 +23,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
-from urllib.parse import urlsplit
+import time
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from urllib.parse import unquote, urlsplit
 
 try:
-    import asyncpg
+    import asyncpg  # type: ignore[import-untyped]
 except ImportError:
     print(
         "缺少依赖 asyncpg：Pod 镜像中应由 agent-runtime/worker 提供，请确认 python3 -c 'import asyncpg'",
@@ -71,13 +76,13 @@ SETTINGS = [
     "log_min_duration_statement",
     "shared_preload_libraries",
     "pg_stat_statements.track",
+    "pg_stat_statements.track_planning",
     "pg_stat_statements.max",
     "listen_addresses",
     "port",
     "max_replication_slots",
     "max_wal_senders",
     "archive_mode",
-    "archive_command",
 ]
 
 KEY_TABLES = [
@@ -160,19 +165,9 @@ def _norm_url(raw: str) -> str:
     return url
 
 
-def _safe_error(exc: BaseException, password: str | None) -> str:
-    message = f"{type(exc).__name__}: {exc}"
-    if password:
-        message = message.replace(password, "***")
-    return message[:600]
-
-
-def _password_of(dsn: str) -> str | None:
-    try:
-        parts = urlsplit(dsn)
-        return parts.password
-    except ValueError:
-        return None
+def _safe_error(exc: BaseException) -> str:
+    # 驱动异常可包含 DSN、凭据和 SQL 原文，只暴露错误类型或本地固定的采样原因。
+    return str(exc) if isinstance(exc, PgSampleError) else type(exc).__name__
 
 
 def _print_section(title: str) -> None:
@@ -189,7 +184,7 @@ async def _show_identity(conn: asyncpg.Connection) -> None:
     row = await conn.fetchrow(
         """
         SELECT version() AS version,
-               current_database() AS database,
+               (SELECT datname FROM pg_stat_activity WHERE pid = pg_backend_pid()) AS database,
                current_user AS db_user,
                COALESCE(inet_server_addr()::text, 'local') AS server_addr,
                inet_server_port() AS server_port,
@@ -248,8 +243,9 @@ async def _show_extensions(conn: asyncpg.Connection) -> None:
     )
 
 
-async def _show_activity(conn: asyncpg.Connection) -> None:
-    _print_section("连接与活动会话（当前库）")
+async def _show_activity(monitor: PgMonitor) -> None:
+    _print_section("连接与活动会话（目标库）")
+    conn, target = monitor.connection, monitor.target
     row = await conn.fetchrow(
         """
         SELECT
@@ -259,8 +255,9 @@ async def _show_activity(conn: asyncpg.Connection) -> None:
             max(EXTRACT(EPOCH FROM (now() - xact_start)))
                 FILTER (WHERE xact_start IS NOT NULL AND state <> 'idle') AS max_xact_age_s
           FROM pg_stat_activity
-         WHERE datname = current_database() AND pid <> pg_backend_pid()
-        """
+         WHERE datname = $1 AND datid = $2
+        """,
+        target.name, target.oid,
     )
     print(
         f"active={row['active']} idle_in_tx={row['idle_in_tx']} "
@@ -272,14 +269,20 @@ async def _show_activity(conn: asyncpg.Connection) -> None:
         SELECT min(backend_start)::text AS min_backend_start,
                max(backend_start)::text AS max_backend_start
           FROM pg_stat_activity
-         WHERE datname = current_database() AND pid <> pg_backend_pid()
-        """
+         WHERE datname = $1 AND datid = $2
+        """,
+        target.name, target.oid,
     )
     if backend is not None:
         print(
             f"backend_start: min={backend['min_backend_start']} "
             f"max={backend['max_backend_start']}"
         )
+    await _show_backend_states(conn, target)
+    await _show_long_transactions(conn, target)
+
+
+async def _show_backend_states(conn: asyncpg.Connection, target: PgTarget) -> None:
     rows = await conn.fetch(
         """
         SELECT COALESCE(state, '<null>') AS state,
@@ -287,14 +290,18 @@ async def _show_activity(conn: asyncpg.Connection) -> None:
                COALESCE(wait_event, '') AS wait_event,
                count(*)::int AS n
           FROM pg_stat_activity
-         WHERE datname = current_database() AND pid <> pg_backend_pid()
+         WHERE datname = $1 AND datid = $2
          GROUP BY 1,2,3
          ORDER BY n DESC
          LIMIT 20
-        """
+        """,
+        target.name, target.oid,
     )
     for r in rows:
         print(f"  state={r['state']} wait={r['wait_type']}/{r['wait_event']} count={r['n']}")
+
+
+async def _show_long_transactions(conn: asyncpg.Connection, target: PgTarget) -> None:
     long_rows = await conn.fetch(
         """
         SELECT pid,
@@ -305,11 +312,12 @@ async def _show_activity(conn: asyncpg.Connection) -> None:
                COALESCE(wait_event_type, '') AS wait_type,
                COALESCE(wait_event, '') AS wait_event
           FROM pg_stat_activity
-         WHERE datname = current_database() AND pid <> pg_backend_pid()
+         WHERE datname = $1 AND datid = $2
            AND (xact_start IS NOT NULL OR state = 'active')
          ORDER BY xact_start NULLS LAST, query_start NULLS LAST
          LIMIT 10
-        """
+        """,
+        target.name, target.oid,
     )
     if long_rows:
         print("  最长活跃/事务（不打印 query 文本）：")
@@ -342,7 +350,7 @@ async def _show_replication(conn: asyncpg.Connection) -> None:
         else:
             print("  pg_stat_replication: (empty / 非主库)")
     except Exception as exc:  # noqa: BLE001
-        print(f"  pg_stat_replication unavailable: {_safe_error(exc, None)}")
+        print(f"  pg_stat_replication unavailable: {_safe_error(exc)}")
     try:
         row = await conn.fetchrow(
             "SELECT wal_records, wal_fpi, wal_bytes, wal_buffers_full, wal_write, wal_sync FROM pg_stat_wal"
@@ -354,7 +362,7 @@ async def _show_replication(conn: asyncpg.Connection) -> None:
                 f"write={row['wal_write']} sync={row['wal_sync']}"
             )
     except Exception as exc:  # noqa: BLE001
-        print(f"  pg_stat_wal unavailable: {_safe_error(exc, None)}")
+        print(f"  pg_stat_wal unavailable: {_safe_error(exc)}")
     try:
         table = await conn.fetchval("SELECT to_regclass('pg_catalog.pg_stat_io')::text")
         if table:
@@ -378,95 +386,371 @@ async def _show_replication(conn: asyncpg.Connection) -> None:
                         f"reads={r['read_ops']} writes={r['writes']} fsyncs={r['fsyncs']}"
                     )
     except Exception as exc:  # noqa: BLE001
-        print(f"  pg_stat_io unavailable: {_safe_error(exc, None)}")
+        print(f"  pg_stat_io unavailable: {_safe_error(exc)}")
 
 
-async def _stat_db_row(conn: asyncpg.Connection) -> dict[str, object]:
+class PgSampleError(ValueError):
+    """采样不完整或不可比，错误仅包含固定原因。"""
+
+
+@dataclass(frozen=True, slots=True)
+class PgTarget:
+    name: str
+    oid: int
+    server_started_us: int
+
+
+@asynccontextmanager
+async def pg_connection(dsn: str, *, database: str | None = None) -> AsyncIterator[asyncpg.Connection]:
+    conn = await asyncpg.connect(
+        dsn=_norm_url(dsn), database=database, timeout=10, command_timeout=15,
+        server_settings={
+            "default_transaction_read_only": "on", "statement_timeout": "5000",
+            "application_name": "muad_pg_probe",
+        },
+    )
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+async def _bind_target(
+    monitor: asyncpg.Connection, business: asyncpg.Connection, name: str, monitor_database: str,
+) -> PgTarget:
+    # 同名库或相同 OID 不能证明同实例。监控端必须同时看见业务后端的 PID 和启动时刻。
+    backend = await business.fetchrow(
+        "SELECT pid, datid, backend_start, pg_postmaster_start_time() AS server_start "
+        "FROM pg_stat_activity WHERE pid = pg_backend_pid() AND datname = $1", name,
+    )
+    if backend is None:
+        raise PgSampleError("业务库名与实际连接不符")
+    verified = await monitor.fetchval(
+        "SELECT (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint "
+        "FROM pg_stat_activity a JOIN pg_database d ON a.datid = d.oid "
+        "WHERE d.datname = $1 AND d.oid = $2 AND a.pid = $3 AND a.backend_start = $4 "
+        "AND pg_postmaster_start_time() = $5 "
+        "AND EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = pg_backend_pid() AND datname = $6)",
+        name, backend["datid"], backend["pid"], backend["backend_start"], backend["server_start"],
+        monitor_database,
+    )
+    if verified is None:
+        raise PgSampleError("监控连接与目标数据库不在同一实例或 OID 错绑")
+    return PgTarget(name, int(backend["datid"]), int(verified))
+
+
+@asynccontextmanager
+async def pg_monitor(dsn: str, monitor_database: str = "postgres") -> AsyncIterator[PgMonitor]:
+    name = unquote(urlsplit(_norm_url(dsn)).path.removeprefix("/"))
+    if not name or not monitor_database or name == monitor_database:
+        raise PgSampleError("须明确指定不同的业务库和监控库")
+    async with pg_connection(dsn, database=monitor_database) as conn:
+        async with pg_connection(dsn) as business:
+            target = await _bind_target(conn, business, name, monitor_database)
+        yield PgMonitor(conn, target)
+
+
+@dataclass(frozen=True, slots=True)
+class PgCounters:
+    xact_commit: int
+    xact_rollback: int
+    blks_read: int
+    blks_hit: int
+    tup_returned: int
+    tup_fetched: int
+    tup_inserted: int
+    tup_updated: int
+    tup_deleted: int
+    temp_bytes: int
+    deadlocks: int
+    wal_instance_bytes: int
+
+    @property
+    def logical_blocks(self) -> int:
+        return self.blks_hit + self.blks_read
+
+
+@dataclass(frozen=True, slots=True)
+class StatementTotals:
+    calls: int
+    total_exec_ms: float
+    stats_reset_us: int
+    dealloc: int
+    plans: int
+    total_plan_ms: float
+    shared_blks_hit: int
+    shared_blks_read: int
+    temp_blks_read: int
+    temp_blks_written: int
+    wal_bytes: int
+    tracking_plans: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PgEdge:
+    target_oid: int
+    server_started_us: int
+    stats_reset_us: int | None
+    flush_started_at: float
+    flushed_at: float
+    observed_at: float
+    counters: PgCounters
+    statements: StatementTotals | None
+    # None 只供诊断。0 表示已核对目标库无业务连接，其余为本边界逐条刷新的连接数。
+    flushed_connections: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PgDelta:
+    counters: PgCounters
+    statement_calls: int | None
+    server_exec_ms: float | None
+    statement_blocks: int | None = None
+    statement_plans: int | None = None
+    server_plan_ms: float | None = None
+    statement_temp_read: int | None = None
+    statement_temp_written: int | None = None
+    statement_wal_bytes: int | None = None
+
+    @property
+    def statement_source(self) -> str:
+        if self.statement_calls is None:
+            return "pg_stat_statements 不可用，需另采全进程 SQL 计数与客户端耗时"
+        return "pg_stat_statements"
+
+
+def _validate_edge(edge: PgEdge) -> None:
+    times = (edge.flush_started_at, edge.flushed_at, edge.observed_at)
+    if not all(map(math.isfinite, times)) or not 0 <= times[0] < times[1] <= times[2]:
+        raise PgSampleError("PG 统计刷新边界无效")
+    if edge.target_oid <= 0 or edge.server_started_us <= 0:
+        raise PgSampleError("缺少目标 OID 或实例启动代次")
+    if any(not math.isfinite(value) or value < 0 for value in asdict(edge.counters).values()):
+        raise PgSampleError("PG 统计计数为负")
+    if edge.flushed_connections is not None and edge.flushed_connections < 0:
+        raise PgSampleError("PG 刷新连接数无效")
+    stmt = edge.statements
+    if stmt is not None and (
+        stmt.stats_reset_us <= 0 or any(
+            not math.isfinite(value) or value < 0 for value in asdict(stmt).values()
+        )
+    ):
+        raise PgSampleError("语句统计无效")
+
+
+def pg_delta(before: PgEdge, after: PgEdge) -> PgDelta:
+    _validate_edge(before)
+    _validate_edge(after)
+    if before.observed_at >= after.flush_started_at:
+        raise PgSampleError("PG 统计窗重叠或逆序")
+    if (before.target_oid, before.server_started_us, before.stats_reset_us) != (
+        after.target_oid, after.server_started_us, after.stats_reset_us,
+    ):
+        raise PgSampleError("PG 目标变化、实例重启或统计重置")
+    deltas = {
+        name: value - getattr(before.counters, name)
+        for name, value in asdict(after.counters).items()
+    }
+    if any(value < 0 for value in deltas.values()):
+        raise PgSampleError("PG 计数倒退")
+    left, right = before.statements, after.statements
+    if left is None and right is None:
+        return PgDelta(PgCounters(**deltas), None, None)
+    if left is None or right is None or (
+        left.stats_reset_us != right.stats_reset_us or left.dealloc != right.dealloc
+        or left.tracking_plans != right.tracking_plans
+    ):
+        raise PgSampleError("语句统计缺侧、重置、淘汰或规划统计配置变化")
+    if any(value < getattr(left, name) for name, value in asdict(right).items()):
+        raise PgSampleError("语句统计倒退")
+    return PgDelta(
+        PgCounters(**deltas), right.calls - left.calls, right.total_exec_ms - left.total_exec_ms,
+        statement_blocks=(right.shared_blks_hit - left.shared_blks_hit
+                          + right.shared_blks_read - left.shared_blks_read),
+        statement_plans=right.plans - left.plans if right.tracking_plans else None,
+        server_plan_ms=right.total_plan_ms - left.total_plan_ms if right.tracking_plans else None,
+        statement_temp_read=right.temp_blks_read - left.temp_blks_read,
+        statement_temp_written=right.temp_blks_written - left.temp_blks_written,
+        statement_wal_bytes=right.wal_bytes - left.wal_bytes,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PgWindow:
+    before: PgEdge
+    started_at: float
+    finished_at: float
+    after: PgEdge
+
+    def delta(self) -> PgDelta:
+        if not self.before.observed_at <= self.started_at < self.finished_at <= self.after.flush_started_at:
+            raise PgSampleError("PG 统计窗未包围业务窗")
+        return pg_delta(self.before, self.after)
+
+    def calibrated_delta(self, *, expected_calls: int, explained_block_gap: int) -> PgDelta:
+        """专项窗口只接受已核对的顶层调用（含刷新）和有独立证据的库级额外开销。"""
+        delta = self.delta()
+        if self.before.flushed_connections is None or self.after.flushed_connections is None:
+            raise PgSampleError("缺少业务连接刷新或全部关池证据")
+        if delta.statement_blocks is None or delta.server_plan_ms is None:
+            raise PgSampleError("缺少顶层语句或规划统计")
+        if expected_calls < self.after.flushed_connections or delta.statement_calls != expected_calls:
+            raise PgSampleError("顶层语句调用与实发数量不符")
+        gap = delta.counters.logical_blocks - delta.statement_blocks
+        if explained_block_gap < 0 or gap != explained_block_gap:
+            raise PgSampleError("库级与顶层语句逻辑块差额无法解释")
+        return delta
+
+
+async def _stat_db_row(conn: asyncpg.Connection, target: PgTarget) -> asyncpg.Record:
     row = await conn.fetchrow(
         """
         SELECT xact_commit, xact_rollback, blks_read, blks_hit,
                tup_returned, tup_fetched, tup_inserted, tup_updated, tup_deleted,
-               temp_bytes, deadlocks, stats_reset
+               temp_bytes, deadlocks, (extract(epoch FROM stats_reset) * 1000000)::bigint AS reset_us,
+               pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
+                                    ELSE pg_current_wal_lsn() END, '0/0')::bigint AS wal_instance_bytes
           FROM pg_stat_database
-         WHERE datname = current_database()
-        """
+         WHERE datname = $1 AND datid = $2 AND current_setting('track_counts') = 'on'
+           AND (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint = $3
+        """,
+        target.name, target.oid, target.server_started_us,
     )
-    if row is None:
-        raise RuntimeError("pg_stat_database row missing")
-    return dict(row)
+    if row is None or row["wal_instance_bytes"] is None:
+        raise PgSampleError("目标库统计缺失或实例已变更")
+    return row
 
 
-async def _stat_statements_calls(conn: asyncpg.Connection) -> tuple[int, float] | None:
+_STATEMENTS_UNAVAILABLE = (
+    asyncpg.UndefinedTableError, asyncpg.UndefinedFunctionError, asyncpg.InsufficientPrivilegeError,
+    asyncpg.ObjectNotInPrerequisiteStateError,
+)
+
+
+async def _stat_statements_calls(
+    conn: asyncpg.Connection, target_oid: int,
+) -> StatementTotals | None:
+    if not await conn.fetchval("SELECT to_regclass('pg_stat_statements_info') IS NOT NULL"):
+        return None
     try:
         row = await conn.fetchrow(
             """
-            SELECT COALESCE(SUM(calls), 0)::bigint AS calls,
-                   COALESCE(SUM(total_exec_time), 0)::float AS total_ms
-              FROM pg_stat_statements
-             WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-            """
+            SELECT COALESCE(sum(s.calls), 0)::bigint AS calls,
+                   COALESCE(sum(s.total_exec_time::numeric), 0)::float AS total_exec_ms,
+                   COALESCE(sum(s.plans), 0)::bigint AS plans,
+                   COALESCE(sum(s.total_plan_time::numeric), 0)::float AS total_plan_ms,
+                   COALESCE(sum(s.shared_blks_hit), 0)::bigint AS shared_blks_hit,
+                   COALESCE(sum(s.shared_blks_read), 0)::bigint AS shared_blks_read,
+                   COALESCE(sum(s.temp_blks_read), 0)::bigint AS temp_blks_read,
+                   COALESCE(sum(s.temp_blks_written), 0)::bigint AS temp_blks_written,
+                   COALESCE(sum(s.wal_bytes), 0)::bigint AS wal_bytes,
+                   current_setting('pg_stat_statements.track_planning') = 'on' AS tracking_plans,
+                   (extract(epoch FROM i.stats_reset) * 1000000)::bigint AS stats_reset_us, i.dealloc
+              FROM pg_stat_statements_info i
+              LEFT JOIN pg_stat_statements(false) s ON s.dbid = $1 AND s.toplevel
+             GROUP BY i.stats_reset, i.dealloc
+            """,
+            target_oid,
         )
-    except Exception:  # noqa: BLE001
-        try:
-            row = await conn.fetchrow(
-                """
-                SELECT COALESCE(SUM(calls), 0)::bigint AS calls,
-                       COALESCE(SUM(total_time), 0)::float AS total_ms
-                  FROM pg_stat_statements
-                 WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                """
-            )
-        except Exception:  # noqa: BLE001
-            return None
-    if row is None:
+    except _STATEMENTS_UNAVAILABLE:
         return None
-    return int(row["calls"] or 0), float(row["total_ms"] or 0.0)
+    if row is None:
+        raise PgSampleError("语句统计缺少代次")
+    return StatementTotals(**dict(row))
 
 
-async def _show_database_stats(conn: asyncpg.Connection, sample_sec: float) -> None:
-    _print_section("数据库累计统计与实时增量")
-    first = await _stat_db_row(conn)
-    print(
-        f"累计: xact_commit={first['xact_commit']} xact_rollback={first['xact_rollback']} "
-        f"blks_read={first['blks_read']} blks_hit={first['blks_hit']} "
-        f"tup_returned={first['tup_returned']} tup_fetched={first['tup_fetched']} "
-        f"tup_inserted={first['tup_inserted']} tup_updated={first['tup_updated']} "
-        f"tup_deleted={first['tup_deleted']} temp_bytes={first['temp_bytes']} "
-        f"deadlocks={first['deadlocks']} stats_reset={first['stats_reset']}"
-    )
+# 无法控制业务连接时只作诊断，延迟读取不能证明业务后端已刷新。
+STATS_FLUSH_SEC = 1.1
+
+
+@dataclass(frozen=True, slots=True)
+class PgMonitor:
+    connection: asyncpg.Connection
+    target: PgTarget
+
+    async def counters(self) -> asyncpg.Record:
+        return await _stat_db_row(self.connection, self.target)
+
+    async def _idle_clients(self, expected: set[int]) -> dict[int, int]:
+        rows = await self.connection.fetch(
+            "SELECT pid, state, backend_type, "
+            "(extract(epoch FROM state_change) * 1000000)::bigint AS changed_us "
+            "FROM pg_stat_activity WHERE datid = $1 AND datname = $2",
+            self.target.oid, self.target.name,
+        )
+        if {r["pid"] for r in rows} != expected:
+            raise PgSampleError("目标库有未覆盖的业务连接或后台进程")
+        if any(r["state"] != "idle" or r["backend_type"] != "client backend" for r in rows):
+            raise PgSampleError("统计边界仍有活跃业务或未提交事务")
+        return {int(r["pid"]): int(r["changed_us"]) for r in rows}
+
+    async def _flush_clients(self, clients: Sequence[asyncpg.Connection]) -> dict[int, int]:
+        if any(c.is_closed() or c.is_in_transaction() for c in clients):
+            raise PgSampleError("刷新要求已归还的空闲业务连接")
+        pids = {c.get_server_pid() for c in clients}
+        if len(pids) != len(clients):
+            raise PgSampleError("同一业务连接重复登记")
+        await self._idle_clients(pids)
+        # 强制刷新只对发起它的后端有效。此条顶层语句本身也计入校准调用数。
+        for client in clients:
+            row = await client.fetchrow(
+                "SELECT pg_stat_force_next_flush(), pg_backend_pid() AS pid, current_database() AS db, "
+                "(extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint AS started_us"
+            )
+            if row is None or (
+                row["db"], row["pid"], row["started_us"]
+            ) != (self.target.name, client.get_server_pid(), self.target.server_started_us):
+                raise PgSampleError("刷新连接与目标数据库或实例不符")
+        return await self._idle_clients(pids)
+
+    async def edge(self, *, business_connections: Sequence[asyncpg.Connection] | None = None) -> PgEdge:
+        """专项采集传全部业务连接；全部关池传空序列。省略只作诊断。"""
+        start = time.monotonic()
+        clients = None
+        if business_connections is None:
+            await asyncio.sleep(STATS_FLUSH_SEC)
+        else:
+            clients = await self._flush_clients(business_connections)
+        flushed_at = time.monotonic()
+        values = dict(await self.counters())
+        reset_us = values.pop("reset_us")
+        statements = await _stat_statements_calls(self.connection, self.target.oid)
+        if clients is not None and await self._idle_clients(set(clients)) != clients:
+            raise PgSampleError("采样期间业务连接活动导致错窗")
+        return PgEdge(
+            self.target.oid, self.target.server_started_us, reset_us, start, flushed_at,
+            time.monotonic(), PgCounters(**values), statements,
+            flushed_connections=None if clients is None else len(clients),
+        )
+
+    async def idle_transactions(self, limit: int | None) -> tuple[tuple[str, float], ...]:
+        rows = await self.connection.fetch(
+            "SELECT query_id, extract(epoch FROM (clock_timestamp() - xact_start)) AS age "
+            "FROM pg_stat_activity WHERE datname = $1 AND datid = $2 "
+            "AND state LIKE 'idle in transaction%' ORDER BY xact_start LIMIT $3",
+            self.target.name, self.target.oid, limit,
+        )
+        return tuple((str(row["query_id"]), float(row["age"])) for row in rows)
+
+
+async def _show_database_stats(monitor: PgMonitor, sample_sec: float) -> None:
+    _print_section("目标库累计统计与实时增量，WAL 为实例级")
+    first = await monitor.edge()
+    print(f"before={first}")
     if sample_sec <= 0:
         return
-    calls_first = await _stat_statements_calls(conn)
+    started = time.monotonic()
     await asyncio.sleep(sample_sec)
-    second = await _stat_db_row(conn)
-    calls_second = await _stat_statements_calls(conn)
-    seconds = sample_sec
-    deltas = {
-        key: int(second[key] or 0) - int(first[key] or 0)
-        for key in (
-            "xact_commit",
-            "xact_rollback",
-            "blks_read",
-            "blks_hit",
-            "tup_returned",
-            "tup_fetched",
-            "tup_inserted",
-            "tup_updated",
-            "tup_deleted",
-            "temp_bytes",
-        )
-    }
+    finished = time.monotonic()
+    second = await monitor.edge()
+    print(f"after={second} business_start={started} business_end={finished}")
+    delta = PgWindow(first, started, finished, second).delta()
+    seconds = second.observed_at - first.observed_at
     print(
-        f"采样 {seconds:.1f}s/速率: "
-        + " ".join(f"{key}/s={deltas[key] / seconds:.2f}" for key in deltas)
+        f"采样 {seconds:.3f}s/速率: "
+        + " ".join(f"{key}/s={value / seconds:.2f}" for key, value in asdict(delta.counters).items())
     )
-    if calls_first is not None and calls_second is not None:
-        calls = calls_second[0] - calls_first[0]
-        ms = calls_second[1] - calls_first[1]
-        print(
-            f"pg_stat_statements 增量: calls={calls} calls/s={calls / seconds:.2f} "
-            f"exec_ms/s={ms / seconds:.2f}"
-        )
+    print(f"{delta.statement_source} calls={delta.statement_calls} exec_ms={delta.server_exec_ms}")
 
 
 async def _show_tables(conn: asyncpg.Connection) -> None:
@@ -609,15 +893,14 @@ async def _show_snapshot_duplicates(conn: asyncpg.Connection) -> None:
         else:
             print("没有重复的 content_hash（同配置多 Run 未共享快照内容）")
     except Exception as exc:  # noqa: BLE001
-        print(f"snapshot 重复率查询不可用：{_safe_error(exc, None)}")
+        print(f"snapshot 重复率查询不可用：{_safe_error(exc)}")
 
 
 async def _show_indexes(conn: asyncpg.Connection) -> None:
     _print_section("关键表索引与扫描次数")
-    schema_tables = ", ".join(f"('{schema}', '{table}')" for schema, table in KEY_TABLES)
     rows = await conn.fetch(
-        f"""
-        SELECT i.schemaname, i.tablename, i.indexname, i.indexdef,
+        """
+        SELECT i.schemaname, i.tablename, i.indexname,
                COALESCE(s.idx_scan, 0)::bigint AS idx_scan,
                CASE WHEN s.indexrelid IS NULL THEN 'n/a'
                     ELSE pg_size_pretty(pg_relation_size(s.indexrelid)) END AS size
@@ -625,14 +908,15 @@ async def _show_indexes(conn: asyncpg.Connection) -> None:
           LEFT JOIN pg_stat_user_indexes s
             ON s.schemaname = i.schemaname AND s.relname = i.tablename
            AND s.indexrelname = i.indexname
-         WHERE (i.schemaname, i.tablename) IN ({schema_tables})
+         WHERE (i.schemaname, i.tablename) IN (SELECT * FROM unnest($1::text[], $2::text[]))
          ORDER BY i.schemaname, i.tablename, i.indexname
-        """
+        """,
+        [schema for schema, _ in KEY_TABLES], [table for _, table in KEY_TABLES],
     )
     for r in rows:
         print(
             f"  {r['schemaname']}.{r['tablename']}.{r['indexname']} "
-            f"scan={r['idx_scan']} size={r['size']} :: {r['indexdef']}"
+            f"scan={r['idx_scan']} size={r['size']}"
         )
     invalid = await conn.fetch(
         """
@@ -654,7 +938,7 @@ async def _show_schema_markers(conn: asyncpg.Connection) -> None:
         versions = await conn.fetch("SELECT version_num FROM alembic_version ORDER BY version_num")
         print("alembic_version: " + (", ".join(str(r["version_num"]) for r in versions) or "(empty)"))
     except Exception as exc:  # noqa: BLE001
-        print(f"alembic_version unavailable: {_safe_error(exc, None)}")
+        print(f"alembic_version unavailable: {_safe_error(exc)}")
     present = {}
     for qualified in PRESENCE_CHECKS:
         present[qualified] = await conn.fetchval("SELECT to_regclass($1)::text", qualified)
@@ -677,123 +961,81 @@ async def _show_schema_markers(conn: asyncpg.Connection) -> None:
         print(f"  {schema}.{table}.{column}={'present' if exists else 'absent'}")
 
 
-async def _top_statements(
-    conn: asyncpg.Connection, *, limit: int, order_by: str
+async def top_statements(
+    monitor: PgMonitor, *, limit: int, order_by: str,
 ) -> list[asyncpg.Record] | None:
-    order = "total_exec_time" if order_by == "total" else "calls"
-    queries = [
-        f"""
-        SELECT queryid, left(regexp_replace(query, E'[\\n\\r\\t]+', ' ', 'g'), 180) AS query,
-               calls, round(total_exec_time::numeric, 1) AS total_ms,
-               round(mean_exec_time::numeric, 2) AS mean_ms, rows,
-               shared_blks_read, shared_blks_hit, wal_bytes
-          FROM pg_stat_statements
-         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-         ORDER BY {order} DESC
-         LIMIT $1
-        """,
-        f"""
-        SELECT queryid, left(regexp_replace(query, E'[\\n\\r\\t]+', ' ', 'g'), 180) AS query,
-               calls, round(total_exec_time::numeric, 1) AS total_ms,
-               round(mean_exec_time::numeric, 2) AS mean_ms, rows,
-               shared_blks_read, shared_blks_hit
-          FROM pg_stat_statements
-         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-         ORDER BY {order} DESC
-         LIMIT $1
-        """,
-        f"""
-        SELECT queryid, left(regexp_replace(query, E'[\\n\\r\\t]+', ' ', 'g'), 180) AS query,
-               calls, round(total_time::numeric, 1) AS total_ms,
-               round(mean_time::numeric, 2) AS mean_ms, rows,
-               shared_blks_read, shared_blks_hit
-          FROM pg_stat_statements
-         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-         ORDER BY {order} DESC
-         LIMIT $1
-        """,
-    ]
-    for sql in queries:
-        try:
-            return list(await conn.fetch(sql, limit))
-        except Exception:  # noqa: BLE001
-            continue
-    return None
-
-
-async def _show_statements(conn: asyncpg.Connection) -> None:
-    _print_section("pg_stat_statements Top SQL")
     try:
-        info = await conn.fetchrow("SELECT stats_reset FROM pg_stat_statements_info")
-        if info is not None:
-            print(f"stats_reset={info['stats_reset']}")
-    except Exception:  # noqa: BLE001
-        pass
+        rows = await monitor.connection.fetch(
+            """
+            SELECT queryid, calls, plans, total_plan_time, total_exec_time, mean_exec_time, rows,
+                   shared_blks_read, shared_blks_hit, temp_blks_read, temp_blks_written, wal_bytes
+              FROM pg_stat_statements(false)
+             WHERE dbid = $1 AND toplevel
+             ORDER BY CASE WHEN $2::text = 'total' THEN total_exec_time ELSE calls END DESC
+             LIMIT $3
+            """,
+            monitor.target.oid, order_by, limit,
+        )
+    except _STATEMENTS_UNAVAILABLE:
+        return None
+    return list(rows)
+
+
+async def _show_statements(monitor: PgMonitor) -> None:
+    _print_section("pg_stat_statements Top SQL（仅指纹）")
     for order_by, title in (("total", "按 total_exec_time"), ("calls", "按 calls")):
-        rows = await _top_statements(conn, limit=25, order_by=order_by)
+        rows = await top_statements(monitor, limit=25, order_by=order_by)
         if rows is None:
-            print(f"{title}: pg_stat_statements 不可用或无权限")
+            print(f"{title}: pg_stat_statements 不可用或无权限，需另采全进程计数与客户端耗时")
             return
         print(f"--- {title} ---")
         for r in rows:
-            wal = f" wal_bytes={r['wal_bytes']}" if "wal_bytes" in r.keys() else ""
             print(
-                f"  calls={r['calls']} total_ms={r['total_ms']} mean_ms={r['mean_ms']} "
-                f"rows={r['rows']} blks_read={r['shared_blks_read']} "
-                f"blks_hit={r['shared_blks_hit']}{wal} :: {r['query']}"
+                f"  queryid={r['queryid']} calls={r['calls']} total_ms={r['total_exec_time']:.1f} "
+                f"mean_ms={r['mean_exec_time']:.2f} rows={r['rows']} "
+                f"blks_read={r['shared_blks_read']} blks_hit={r['shared_blks_hit']} "
+                f"statement_wal_bytes={r['wal_bytes']}"
             )
 
 
-async def _run(database_url: str, sample_sec: float) -> int:
-    dsn = _norm_url(database_url)
-    password = _password_of(dsn)
-    conn: asyncpg.Connection | None = None
+async def _run(database_url: str, sample_sec: float, monitor_database: str = "postgres") -> int:
     try:
-        conn = await asyncpg.connect(
-            dsn=dsn,
-            timeout=5,
-            command_timeout=15,
-            server_settings={
-                "default_transaction_read_only": "on",
-                "statement_timeout": "5000",
-                "application_name": "muad_pg_probe",
-            },
-        )
         print("PostgreSQL 只读探针（default_transaction_read_only=on，statement_timeout=5s）")
-        await _show_identity(conn)
-        await _show_settings(conn)
-        await _show_extensions(conn)
-        await _show_activity(conn)
-        await _show_replication(conn)
-        await _show_database_stats(conn, sample_sec)
-        await _show_tables(conn)
-        await _show_snapshot_duplicates(conn)
-        await _show_indexes(conn)
-        await _show_schema_markers(conn)
-        await _show_statements(conn)
+        async with pg_monitor(database_url, monitor_database) as monitor:
+            await _show_activity(monitor)
+            await _show_database_stats(monitor, sample_sec)
+            await _show_statements(monitor)
+        # 业务表、索引及迁移检查独立于计量窗。
+        async with pg_connection(database_url) as conn:
+            await _show_identity(conn)
+            await _show_settings(conn)
+            await _show_extensions(conn)
+            await _show_replication(conn)
+            await _show_tables(conn)
+            await _show_snapshot_duplicates(conn)
+            await _show_indexes(conn)
+            await _show_schema_markers(conn)
         return 0
-    except Exception as exc:  # noqa: BLE001
-        print(f"[FAIL] 探针执行异常：{_safe_error(exc, password)}")
+    except Exception as exc:
+        print(f"[FAIL] 探针执行异常：{_safe_error(exc)}")
         return 1
-    finally:
-        if conn is not None:
-            await conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="只读探测 Pod 内 PostgreSQL 环境")
     parser.add_argument("--database-url", default=None, help="覆盖 DATABASE_URL")
+    parser.add_argument("--monitor-database", default="postgres", help="同实例的独立监控库")
     parser.add_argument("--sample-sec", type=float, default=5.0, help="空闲/统计采样秒数（0 关闭）")
     args = parser.parse_args(argv)
     database_url = args.database_url or os.environ.get("DATABASE_URL", "")
     if not database_url:
         print("缺少 DATABASE_URL（也可用 --database-url 指定）", file=sys.stderr)
         return 2
-    return asyncio.run(_run(database_url, arg_sample(args.sample_sec)))
+    return asyncio.run(_run(database_url, arg_sample(args.sample_sec), args.monitor_database))
 
 
 def arg_sample(value: float) -> float:
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         raise SystemExit("--sample-sec 不能为负")
     return value
 

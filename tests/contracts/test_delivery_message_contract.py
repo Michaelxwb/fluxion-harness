@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from typing import get_args
 
 import pytest
-from muad_contracts import DeliveryMessage
+from muad_contracts import DeliveryAuditOutcome, DeliveryMessage, DeliveryPartStatus
 from muad_contracts.channel import AttachmentRef
 from pydantic import ValidationError
 
@@ -139,3 +140,9 @@ def test_batch_request_rejects_duplicate_triplets() -> None:
     )
     with pytest.raises(ValidationError):
         MessageDeliveryEnqueueBatchRequest(tenant_id="tenant-1", items=[item, item])
+
+
+def test_audit_records_each_delivery_part_status() -> None:
+    assert set(get_args(DeliveryAuditOutcome)) == set(get_args(DeliveryPartStatus)) == {
+        "DELIVERED", "DEGRADED", "FAILED", "UNKNOWN", "CANCELLED",
+    }

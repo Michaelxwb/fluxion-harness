@@ -1,6 +1,6 @@
 """Scheduled-run task-query tools: bounded, owner-scoped read-only facts.
 
-The scheduled agent may need to inspect earlier runs ("汇总昨天的定时任务执行"). The
+When an authorized scheduled agent inspects earlier runs, the
 query surface is deliberately small and safe: tenant + creator + agent scope, no raw
 prompt/tool arguments, only the task's public summary fields.
 """
@@ -10,12 +10,38 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import bindparam, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import load_only
 
 from ...infrastructure.models.task import TaskExecution
 
-MAX_LIST_TASKS = 20
+_SUMMARY_COLUMNS = load_only(
+    TaskExecution.id,
+    TaskExecution.task_type,
+    TaskExecution.trigger_type,
+    TaskExecution.status,
+    TaskExecution.schedule_id,
+    TaskExecution.scheduled_at,
+    TaskExecution.create_time,
+    TaskExecution.finished_at,
+    TaskExecution.error_code,
+    TaskExecution.error_message,
+    TaskExecution.result_json,
+    raiseload=True,
+)
+_SUMMARIES = (
+    select(TaskExecution)
+    .options(_SUMMARY_COLUMNS)
+    .where(
+        TaskExecution.tenant_id == bindparam("tenant"),
+        TaskExecution.actor_user_id == bindparam("actor"),
+        TaskExecution.agent_id == bindparam("agent"),
+        TaskExecution.is_deleted.is_(False),
+    )
+)
+_LIST = _SUMMARIES.order_by(TaskExecution.create_time.desc(), TaskExecution.id).limit(bindparam("size"))
+_DETAIL = _SUMMARIES.where(TaskExecution.id == bindparam("task"))
 SUMMARY_KEYS = ("summary", "text", "message", "answer")
 
 
@@ -57,37 +83,17 @@ class DbTaskQuery:
         agent_id: uuid.UUID,
     ) -> None:
         self._sessions = sessions
-        self._tenant_id = tenant_id
-        self._actor_user_id = actor_user_id
-        self._agent_id = agent_id
+        self._scope = {"tenant": tenant_id, "actor": actor_user_id, "agent": agent_id}
 
     async def list_tasks(self, *, limit: int) -> list[dict[str, Any]]:
         async with self._sessions() as session:
-            rows = await session.scalars(
-                select(TaskExecution)
-                .where(
-                    TaskExecution.tenant_id == self._tenant_id,
-                    TaskExecution.actor_user_id == self._actor_user_id,
-                    TaskExecution.agent_id == self._agent_id,
-                    TaskExecution.is_deleted.is_(False),
-                )
-                .order_by(TaskExecution.create_time.desc(), TaskExecution.id)
-                .limit(limit)
-            )
+            rows = await session.scalars(_LIST, {**self._scope, "size": limit})
             return [task_summary(row) for row in rows]
 
     async def get_task(self, task_id: uuid.UUID) -> dict[str, Any] | None:
         async with self._sessions() as session:
-            row = await session.scalar(
-                select(TaskExecution).where(
-                    TaskExecution.id == task_id,
-                    TaskExecution.tenant_id == self._tenant_id,
-                    TaskExecution.actor_user_id == self._actor_user_id,
-                    TaskExecution.agent_id == self._agent_id,
-                    TaskExecution.is_deleted.is_(False),
-                )
-            )
+            row = await session.scalar(_DETAIL, {**self._scope, "task": task_id})
             return task_summary(row) if row is not None else None
 
 
-__all__ = ["DbTaskQuery", "MAX_LIST_TASKS", "task_summary"]
+__all__ = ["DbTaskQuery", "task_summary"]

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -18,6 +19,7 @@ from muad_agent_core.model import (
     ModelUnavailableError,
     OpenAICompatibleProvider,
 )
+from muad_agent_core.model.errors import ModelOutcomeUnknown, ProviderRateLimited, ProviderRejected
 from muad_agent_core.tools import ToolDefinition, ToolEffect
 
 API_KEY = "sk-secret-value"
@@ -669,12 +671,17 @@ async def test_complete_enforces_total_request_timeout() -> None:
         await provider.aclose()
 
 
-async def test_stream_enforces_total_request_timeout_with_partial_output() -> None:
-    """流式持续不结束也必须受单次总时长约束，且已收到的增量保持原样。"""
+@pytest.mark.unit
+@pytest.mark.parametrize("partial", [True, False])
+async def test_stream_enforces_total_request_timeout_with_partial_output(
+    partial: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Preserve the total budget and distinguish a slow first response from a stalled reply."""
 
     class _StalledStream(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if partial:
+                yield b'data: {"choices":[{"delta":{"content":"private-delta"}}]}\n\n'
             await asyncio.sleep(10)
 
         async def aclose(self) -> None:
@@ -693,15 +700,58 @@ async def test_stream_enforces_total_request_timeout_with_partial_output() -> No
         deltas.append(text)
 
     provider = _provider(handler)
+    request = ModelRequest(model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=0.05)
     try:
         started = time.monotonic()
-        with pytest.raises(ModelUnavailableError, match="timed out"):
-            await provider.stream(
-                ModelRequest(model_id="gpt-4o-mini", messages=_request().messages, timeout_sec=0.05),
-                on_delta,
-            )
+        with pytest.raises(ModelOutcomeUnknown) as unknown:
+            async with request.attempt.track():
+                await provider.stream(request, on_delta)
+        assert isinstance(unknown.value.__cause__, ModelUnavailableError)
+        assert request.attempt.outcome == "UNKNOWN" and not request.attempt.settled
         assert time.monotonic() - started < 1.0
-        assert deltas == ["partial"]
+        assert deltas == (["private-delta"] if partial else [])
+        [log] = [record for record in caplog.records if record.msg == "model_stream_timeout"]
+        assert log.timeout_source == "TOTAL" and log.phase == "BODY"
+        assert (log.first_text_ms is not None) is partial
+        assert log.call_attempt_id == str(request.attempt.call_attempt_id)
+        assert "private-delta" not in repr(vars(log)) and API_KEY not in repr(vars(log))
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_done_ends_stream_while_retaining_usage_and_reusable_http_eof(stalled: bool) -> None:
+    class _CompletedStream(httpx.AsyncByteStream):
+        closed = eof = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            yield b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n'
+            yield b"data: [DONE]\n\n"
+            if stalled:
+                await asyncio.sleep(10)
+            self.eof = True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = _CompletedStream()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+    deltas: list[str] = []
+
+    async def on_delta(text: str) -> None:
+        deltas.append(text)
+
+    provider = _provider(handler, timeout_sec=0.2)
+    try:
+        result = await provider.stream(_request(), on_delta)
+        assert result.finish_reason == "stop" and deltas == [result.content] == ["ok"]
+        assert (result.input_tokens, result.output_tokens) == (5, 3)
+        assert stream.closed and stream.eof is not stalled
     finally:
         await provider.aclose()
 
@@ -734,6 +784,54 @@ async def test_stream_without_a_completion_signal_is_not_reported_as_stopped() -
 
     finished = await provider.stream(_request(), on_delta)
     assert finished.finish_reason == "stop", "[DONE] 就是收尾信号"
+
+
+async def test_streaming_and_plain_missing_ids_are_assigned_only_by_runner() -> None:
+    provider = _provider(lambda request: httpx.Response(500))
+    try:
+        raw = [{"index": 0, "function": {"name": "echo", "arguments": "{}"}}]
+        accumulator: dict[int, dict[str, Any]] = {}
+        provider._accumulate_tool_calls(accumulator, raw)
+        assert provider._assembled_tool_calls(accumulator)[0].id == provider._tool_calls(raw)[0].id == ""
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [200, 400, 408, 429, 500])
+async def test_transport_separates_rejection_from_unknown_and_omits_identity(
+    status: int, stream: bool,
+) -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert b"call_attempt_id" not in request.content and b"logical_call_id" not in request.content
+        return httpx.Response(status, content=b"invalid")
+
+    async def delta(_: str) -> None:
+        raise AssertionError("malformed body emitted text")
+
+    provider = _provider(respond)
+    try:
+        with pytest.raises((ModelUnavailableError, ModelRateLimitedError, ModelRequestError)) as exc:
+            if stream:
+                await provider.stream(_request(), delta)
+            else:
+                await provider.complete(_request())
+        assert isinstance(exc.value, ProviderRateLimited) == (status == 429)
+        assert isinstance(exc.value, ProviderRejected) == (status == 400)
+    finally:
+        await provider.aclose()
+
+
+async def test_plain_message_needs_explicit_finish_before_settlement() -> None:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "incomplete"}}]})
+
+    provider = _provider(respond)
+    try:
+        assert not (await provider.complete(_request())).finish_reason
+        assert provider._retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) is None
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.parametrize(("direct", "nested", "expected"), [

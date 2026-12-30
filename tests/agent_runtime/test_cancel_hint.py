@@ -2,7 +2,6 @@ import uuid
 
 import pytest
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.cancel_hint import (
     CANCEL_HINT_TTL_SEC,
@@ -14,9 +13,11 @@ from muad_agent_runtime.infrastructure.cancel_hint import (
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
 from muad_contracts import CancelSource
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
+from tests.stop_command import stop_command
 
 ENTRY_ID = uuid.uuid4()
 THREAD_ID = "thread-cancel"
@@ -215,11 +216,15 @@ async def test_cancel_active_writes_hint(
             cancel_hints=hints,
             supervisor=ExecutionSupervisor(),
         )
+        from muad_agent_runtime.application.dto import CancelActiveRequest
+
+        command = stop_command()
         await service.cancel_active(
-            tenant.agent_id,
-            tenant.platform_user_id,
-            tenant.tenant_id,
-            source=CancelSource(entry_id=ENTRY_ID, external_thread_id=THREAD_ID),
+            CancelActiveRequest(
+                agent_id=tenant.agent_id, platform_user_id=tenant.platform_user_id, command=command,
+                source=CancelSource(entry_id=ENTRY_ID, external_thread_id=THREAD_ID),
+            ),
+            tenant.tenant_id, command.key(tenant.tenant_id),
         )
 
     assert hints.run_ids == [run_id]

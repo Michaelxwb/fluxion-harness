@@ -12,7 +12,7 @@
  */
 
 import { Button } from '@douyinfe/semi-ui';
-import type { ReactNode } from 'react';
+import { createContext, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 export type WebchatWorkspaceTab = 'conversation' | 'tasks';
@@ -26,8 +26,43 @@ export interface WebchatWorkspaceTabsProps {
   tasks: ReactNode | null;
 }
 
-export function WebchatWorkspaceTabs(props: WebchatWorkspaceTabsProps) {
+/** 可见性与面板的 hidden 共用同一个判定，切 Tab 不改变对话子树的身份。 */
+export const ConversationPanelVisible = createContext(false);
+
+function TabButtons(props: Pick<WebchatWorkspaceTabsProps, 'active' | 'onSelect'>) {
   const { t } = useTranslation();
+  const onTasks = props.active === 'tasks';
+  return (
+    <div className="chat-workspace-tabbar" role="tablist" aria-label={t('chat.tabs.label')}>
+      <Button
+        role="tab"
+        aria-selected={!onTasks}
+        aria-controls="chat-tab-panel-conversation"
+        id="chat-tab-conversation"
+        theme={onTasks ? 'borderless' : 'light'}
+        className="chat-workspace-tab"
+        data-testid="chat-tab-conversation"
+        onClick={() => props.onSelect('conversation')}
+      >
+        {t('chat.tabs.conversation')}
+      </Button>
+      <Button
+        role="tab"
+        aria-selected={onTasks}
+        aria-controls="chat-tab-panel-tasks"
+        id="chat-tab-tasks"
+        theme={onTasks ? 'light' : 'borderless'}
+        className="chat-workspace-tab"
+        data-testid="chat-tab-tasks"
+        onClick={() => props.onSelect('tasks')}
+      >
+        {t('chat.tabs.tasks')}
+      </Button>
+    </div>
+  );
+}
+
+export function WebchatWorkspaceTabs(props: WebchatWorkspaceTabsProps) {
   const onTasks = props.active === 'tasks';
   return (
     <div
@@ -35,32 +70,7 @@ export function WebchatWorkspaceTabs(props: WebchatWorkspaceTabsProps) {
       data-testid="chat-workspace-tabs"
       data-active-tab={props.active}
     >
-      <div className="chat-workspace-tabbar" role="tablist" aria-label={t('chat.tabs.label')}>
-        <Button
-          role="tab"
-          aria-selected={!onTasks}
-          aria-controls="chat-tab-panel-conversation"
-          id="chat-tab-conversation"
-          theme={onTasks ? 'borderless' : 'light'}
-          className="chat-workspace-tab"
-          data-testid="chat-tab-conversation"
-          onClick={() => props.onSelect('conversation')}
-        >
-          {t('chat.tabs.conversation')}
-        </Button>
-        <Button
-          role="tab"
-          aria-selected={onTasks}
-          aria-controls="chat-tab-panel-tasks"
-          id="chat-tab-tasks"
-          theme={onTasks ? 'light' : 'borderless'}
-          className="chat-workspace-tab"
-          data-testid="chat-tab-tasks"
-          onClick={() => props.onSelect('tasks')}
-        >
-          {t('chat.tabs.tasks')}
-        </Button>
-      </div>
+      <TabButtons active={props.active} onSelect={props.onSelect} />
       <div
         id="chat-tab-panel-conversation"
         role="tabpanel"
@@ -69,7 +79,9 @@ export function WebchatWorkspaceTabs(props: WebchatWorkspaceTabsProps) {
         data-testid="chat-tab-panel-conversation"
         hidden={onTasks}
       >
-        {props.conversation}
+        <ConversationPanelVisible.Provider value={!onTasks}>
+          {props.conversation}
+        </ConversationPanelVisible.Provider>
       </div>
       {props.tasks === null ? null : (
         <div

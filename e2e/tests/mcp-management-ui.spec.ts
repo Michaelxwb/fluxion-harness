@@ -37,6 +37,14 @@ const SERVER = {
   auth_secret_configured: false
 };
 
+const GRANT = {
+  user_id: 'user-1',
+  user_code: 'e2e-mcp-user',
+  display_name: 'MCP User',
+  granted_by: ADMIN.id,
+  create_time: '2026-10-11 10:00:00'
+};
+
 const TOOLS = [
   {
     name: 'probe_tool_0',
@@ -101,7 +109,8 @@ async function mockApi(page: Page, state: MockState): Promise<void> {
       });
       return;
     }
-    if (path === '/api/v1/mcp-servers/mcp-1' && request.method() === 'PUT') {
+    if (path === '/api/v1/mcp-servers/mcp-1/user-scope' && request.method() === 'PUT') {
+      expect(request.postDataJSON()).toEqual({ user_scope: 'ALL' });
       await route.fulfill({ json: envelope({ ...SERVER, user_scope: 'ALL' }) });
       return;
     }
@@ -120,29 +129,23 @@ async function mockApi(page: Page, state: MockState): Promise<void> {
       await route.fulfill({ json: envelope(pageData(TOOLS)) });
       return;
     }
-    if (path.startsWith('/api/v1/mcp-servers/mcp-1/users/') && request.method() === 'POST') {
+    if (path === `/api/v1/mcp-servers/mcp-1/users/${GRANT.user_id}` && request.method() === 'POST') {
       state.granted = true;
-      await route.fulfill({ json: envelope({}) });
+      await route.fulfill({ json: envelope(GRANT) });
       return;
     }
     if (path === '/api/v1/mcp-servers/mcp-1/users') {
       await route.fulfill({
-        json: envelope(pageData(state.granted ? [{
-          user_id: 'user-1',
-          user_code: 'e2e-mcp-user',
-          display_name: 'MCP User',
-          granted_by: ADMIN.id,
-          create_time: '2026-10-11 10:00:00'
-        }] : []))
+        json: envelope(pageData(state.granted ? [GRANT] : []))
       });
       return;
     }
     if (path === '/api/v1/users') {
       await route.fulfill({
         json: envelope(pageData([{
-          id: 'user-1',
-          user_code: 'e2e-mcp-user',
-          display_name: 'MCP User',
+          id: GRANT.user_id,
+          user_code: GRANT.user_code,
+          display_name: GRANT.display_name,
           status: 'ACTIVE',
           agent_grant_count: 0,
           credential_count: 0,

@@ -32,24 +32,27 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.agent import AgentRunner
 from muad_agent_core.model import ModelRequest, ModelResponse, ModelToolCall
-from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_core.tools import ToolCall, ToolConcurrency, ToolEffect, ToolError, ToolRegistry
 from muad_agent_runtime.application.draft_authorization import DraftActionAuthorization
 from muad_agent_runtime.application.executor import AgentRunnerExecutor, ExecutorEvent, ExecutorRequest
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
-from muad_agent_runtime.application.task_tools import (
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
+from muad_agent_runtime.infrastructure.db import get_session_factory as runtime_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation
+from muad_agent_tools.runtime.tasks import (
+    ANSWER_TASK_TOOL,
+    CANCEL_TASK_TOOL,
     CONFIRM_SCHEDULE_DRAFT_TOOL,
     DELETE_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_UPDATE_TOOL,
+    GET_SCHEDULE_TOOL,
     LIST_DELIVERY_TARGETS_TOOL,
+    LIST_SCHEDULES_TOOL,
     PAUSE_SCHEDULE_TOOL,
     REJECT_SCHEDULE_DRAFT_TOOL,
     RESUME_SCHEDULE_TOOL,
-    BackgroundTaskToolSet,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory as runtime_session_factory
-from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.main import app as worker_app
 from muad_api import AppError
@@ -68,6 +71,7 @@ from muad_contracts import (
     SkillExecutionMode,
     delivery_target_key,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import text
 
 from agent_runtime.conftest import TenantContext
@@ -877,6 +881,7 @@ def _action_context(
     draft: dict[str, Any] | None = None,
     draft_hash: str | None = None,
     action: str | None = None,
+    locale: str = "zh-CN",
 ) -> TaskSubmissionContext:
     intent = action or ("CONFIRM" if text == "确认" else "REJECT")
     authorization = (
@@ -891,6 +896,7 @@ def _action_context(
         input_text=text,
         input_message_id=message_id,
         draft_action=authorization,
+        locale=locale,
     )
 
 
@@ -932,6 +938,32 @@ async def _invoke_action(
 
 def _dummy_draft() -> dict[str, Any]:
     return {"draft_id": str(uuid.uuid4()), "draft_hash": "sha256:" + "d" * 64}
+
+
+async def test_schedule_tools_preserve_read_keys_and_serial_actions(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation), client)
+    finally:
+        await client.aclose()
+
+    listing = registry.get(LIST_SCHEDULES_TOOL)
+    detail = registry.get(GET_SCHEDULE_TOOL)
+    assert listing.concurrency == detail.concurrency == ToolConcurrency.PARALLEL_READ
+    assert listing.resource_key and listing.resource_key({"page": 2}) == "schedules:list"
+    assert detail.resource_key and detail.resource_key({"schedule_id": "abc"}) == "schedule:abc"
+    assert detail.resource_key({"query": "周报"}) is None
+    targets = registry.get(LIST_DELIVERY_TARGETS_TOOL)
+    assert targets.effect == ToolEffect.READ
+    assert targets.concurrency == ToolConcurrency.SERIAL
+    for name in (DRAFT_SCHEDULE_UPDATE_TOOL, CANCEL_TASK_TOOL, ANSWER_TASK_TOOL):
+        action = registry.get(name)
+        assert action.effect == ToolEffect.WRITE
+        assert action.concurrency == ToolConcurrency.SERIAL
+        assert action.resource_key is None
+        assert action.write_targets and action.write_targets({}) == {"task"}
 
 
 async def test_confirm_and_reject_tools_exist_only_for_the_matching_intent(
@@ -1094,8 +1126,16 @@ async def test_confirm_applies_the_bound_preview(
     assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "CONFIRMED"
 
 
+@pytest.mark.parametrize(
+    ("locale", "word", "expected"),
+    [
+        ("zh-CN", "确认", "这份定时任务预览已被拒绝，无法再确认。如有需要，我可以重新生成预览。"),
+        ("en-US", "confirm", "This scheduled task preview was rejected and can no longer be confirmed. "
+         "I can generate a new preview if you want."),
+    ],
+)
 async def test_reject_invalidates_the_bound_preview_immediately(
-    tenant: TenantContext, conversation: uuid.UUID
+    tenant: TenantContext, conversation: uuid.UUID, locale: str, word: str, expected: str,
 ) -> None:
     draft = await _create_draft(tenant, conversation)
 
@@ -1112,14 +1152,16 @@ async def test_reject_invalidates_the_bound_preview_immediately(
     assert await _count("task_schedule", tenant.tenant_id) == 0
 
     # 拒绝之后再说“确认”：绑定仍在，但 Draft 已拒绝，显式返回且不回退、不创建任务。
-    follow_up = await _invoke_action(
-        tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    context = _action_context(
+        tenant, conversation, text=word, message_id=f"msg-{uuid.uuid4()}", draft=draft,
+        action="CONFIRM", locale=locale,
     )
-    assert follow_up["status"] == "REJECTED"
+    provider = _DraftProvider(preview=False)
+    events = await _execute_draft(context, provider)
+    assert provider.calls == 0
+    assert events[-1].data["receipt_text"] == expected
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "REJECTED"
     assert await _count("task_schedule", tenant.tenant_id) == 0
-    # 回执必须把“仍要创建”变成动作：要求模型立即重新生成预览，而不是让用户重述。
-    assert "draft_schedule" in follow_up["message"]
-    assert "不要要求用户重复描述" in follow_up["message"]
 
 
 async def test_rejecting_an_already_rejected_preview_states_the_fact_only(

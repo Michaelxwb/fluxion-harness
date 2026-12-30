@@ -257,3 +257,45 @@ def test_missing_outcome_attachment_degraded_with_fallback_is_degraded() -> None
         fallback_url="https://example.invalid/file",
     )
     assert judge_response(payload, expected_attachments=1).outcome == "DEGRADED"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ([], ("UNKNOWN", "UNKNOWN")),
+        ([part("ATTACHMENT", 2, "FAILED")], ("UNKNOWN", "FAILED")),
+        ([part("ATTACHMENT", 2, "FAILED"), part("ATTACHMENT", 1, "DELIVERED")],
+         ("DELIVERED", "FAILED")),
+        ([part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 1, "FAILED"),
+          part("ATTACHMENT", 2, "CANCELLED")], ("UNKNOWN", "CANCELLED")),
+        ([part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 2, "DELIVERED"),
+          part("ATTACHMENT", 3, "DELIVERED")], ("DELIVERED", "DELIVERED")),
+        ([part("ATTACHMENT", 1, "DELIVERED"), {"ordinal": 2, "status": "DELIVERED"}],
+         ("DELIVERED", "UNKNOWN")),
+        ([part("ATTACHMENT", 1, "DELIVERED"), part("TEXT", 2, "DELIVERED")],
+         ("DELIVERED", "UNKNOWN")),
+        ([part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 2, "FAILED")],
+         ("DELIVERED", "FAILED")),
+        ([part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 2, "DEGRADED")],
+         ("DELIVERED", "UNKNOWN")),
+        ([part("ATTACHMENT", 1, "DELIVERED"),
+          {"kind": "ATTACHMENT", "ordinal": "2", "status": "DELIVERED"}],
+         ("DELIVERED", "UNKNOWN")),
+    ],
+)
+def test_bad_receipt_keeps_only_trusted_ordinals(
+    raw: list[object], expected: tuple[str, str]
+) -> None:
+    from muad_contracts import DeliveryRequest
+    from muad_message_delivery.receipts import judge_receipt
+
+    ref = {"storage_key": "test", "kind": "DOCUMENT", "media_type": "text/plain",
+           "size": 1, "filename": "file", "checksum": "sha256:" + "a" * 64}
+    message = DeliveryRequest.model_validate({
+        "tenant_id": "test", "delivery_key": "run:00000000-0000-0000-0000-000000000001:terminal",
+        "route": {"channel": "WECOM", "bot_id": "bot", "external_user_id": "test"},
+        "message": {"type": "message", "attachments": [ref, ref]},
+    })
+    result = judge_receipt(message, status="DELIVERED", parts=raw)
+    assert not result.accepted and not result.delivered and result.outcome == "UNKNOWN"
+    assert [(p.ordinal, p.status) for p in result.parts] == list(enumerate(expected, start=1))

@@ -18,17 +18,27 @@ from typing import Any, cast
 import httpx
 import pytest
 from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_runtime.application.async_tools.control_dispatcher import (
+    ControlDispatcher,
+    ControlDispatchPolicy,
+)
+from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter, reserve_operation
 from muad_agent_runtime.application.run_service import delivery_route_of
 from muad_agent_runtime.application.skill_tools import EXECUTE_SKILL_TOOL, EXECUTE_TOOL, SkillToolSet
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
-from muad_agent_runtime.application.task_tools import (
+from muad_agent_runtime.application.task_tools import BackgroundTaskToolSet
+from muad_agent_runtime.infrastructure.models.async_tools import (
+    RunContinuation,
+    ToolControlOutbox,
+    ToolOperation,
+)
+from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
+from muad_agent_tools.runtime.tasks import (
     DRAFT_SCHEDULE_TOOL,
     GET_TASK_TOOL,
     LIST_SCHEDULES_TOOL,
     PAUSE_SCHEDULE_TOOL,
-    BackgroundTaskToolSet,
 )
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.infrastructure.models.task import (
     DeliveryRoute,
@@ -37,10 +47,12 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleDraft,
 )
+from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
 from muad_agent_worker.main import app as worker_app
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import (
     CompletionMode,
+    ControlCommand,
     DeliveryRouteInput,
     ResolvedAgent,
     ResolvedModel,
@@ -52,7 +64,12 @@ from muad_contracts import (
     ScheduleModelMaterials,
     SkillExecutionMode,
 )
-from sqlalchemy import func, select, text
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
+from sqlalchemy import Connection, event, func, select, text
+from sqlalchemy.orm import Mapper
+
+from tests.agent_runtime.http_server import serve_bound
+from tests.async_tool_submissions import seed_submission
 
 TOKEN = "runtime-worker-token"
 TENANT = "test-runtime-handoff"
@@ -92,6 +109,206 @@ async def clean_task_schema(database_guard: None) -> AsyncGenerator[None, None]:
     await _purge_task_tenant()
     yield
     await _purge_task_tenant()
+
+
+async def _pending_control(scope: str = "own") -> ToolOperation:
+    factory = worker_session_factory()
+    context, skill, run = await seed_submission(factory, tenant=TENANT)
+    op = await reserve_operation(
+        factory,
+        context,
+        skill=skill,
+        input_data={},
+        call_id="handoff",
+        completion_mode=CompletionMode.JOIN,
+    )
+    if scope != "missing":
+        async with factory.begin() as session:
+            session.add(
+                RunContinuation(
+                    tenant_id=TENANT if scope != "foreign" else str(uuid.uuid4()),
+                    run_id=run.id,
+                    snapshot_id=run.snapshot_id,
+                    is_deleted=scope == "deleted",
+                    context_upto_seq=0,
+                    runner_state_json={},
+                )
+            )
+    return op
+
+
+async def _check_control_result(
+    op: ToolOperation,
+    error: str | None,
+    *,
+    ready: bool | None,
+    cancelled: bool = False,
+) -> None:
+    async with worker_session_factory()() as session:
+        stored = await session.get(ToolOperation, op.id)
+        assert stored is not None and stored.error_code == error
+        assert stored.status == ("FAILED" if error else "SUBMIT_PENDING")
+        events = await session.scalars(
+            select(CanonicalEvent.payload_json).where(
+                CanonicalEvent.tenant_id == TENANT,
+                CanonicalEvent.run_id == op.run_id,
+                CanonicalEvent.event_type == "TOOL_SUBMISSION_FAILED",
+            )
+        )
+        assert [event["operation_id"] for event in events] == ([str(op.id)] if error else [])
+        resumes = await session.scalars(
+            select(RunContinuation.ready).where(RunContinuation.run_id == op.run_id)
+        )
+        assert resumes.all() == ([] if ready is None else [ready])
+        commands = await session.execute(
+            select(ToolControlOutbox.command, ToolControlOutbox.status).where(
+                ToolControlOutbox.operation_id == op.id,
+            )
+        )
+        expected = [(ControlCommand.SUBMIT, "FAILED" if error else "PENDING")]
+        if error == "SUBMISSION_UNCONFIRMED":
+            expected.append((ControlCommand.CANCEL_OPERATION, "SENT" if cancelled else "PENDING"))
+        assert sorted(commands.tuples().all()) == sorted(expected)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_immediate_submission_reserves_first_attempt_before_other_runtime(
+    interrupted: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """另一实例先于同步派发扫描，只有首发进程中断且租约到期时才能接管。"""
+    factory = worker_session_factory()
+    context, skill, run = await seed_submission(factory, tenant=TENANT)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=worker_app)) as client:
+        first = ControlDispatcher(factory, client, "http://worker", service_token=TOKEN)
+        other = ControlDispatcher(factory, client, "http://worker", service_token=TOKEN)
+        dispatch = first.dispatch_operation
+
+        async def race(operation_id: uuid.UUID, *, claim: ToolControlOutbox | None = None) -> None:
+            assert await other.claim(operation_id=operation_id) == []
+            assert claim is not None and claim.attempts == 1 and claim.lease_until is not None
+            async with factory() as session:
+                stored = await session.get(ToolControlOutbox, claim.id)
+                assert stored is not None and stored.lease_until == claim.lease_until
+            if interrupted:
+                raise TimeoutError
+            await dispatch(operation_id, claim=claim)
+
+        monkeypatch.setattr(first, "dispatch_operation", race)
+        receipt = await DurableTaskSubmitter(factory, first).submit_task(
+            context, skill=skill, input_data={}, call_id="first", completion_mode=CompletionMode.DETACH,
+        )
+        operation_id = uuid.UUID(str(receipt["operation_id"]))
+        if interrupted:
+            assert receipt["status"] == "SUBMISSION_PENDING" and receipt["task_id"] is None
+            async with factory() as session:
+                expiry = await session.scalar(select(ToolControlOutbox.lease_until).where(
+                    ToolControlOutbox.operation_id == operation_id,
+                ))
+            assert expiry is not None
+            (recovered,) = await other.claim(now=expiry, operation_id=operation_id)
+            assert recovered.attempts == 2
+            await other._dispatch(recovered, expiry)
+        else:
+            assert receipt["status"] == "SUBMITTED" and receipt["task_id"]
+    async with factory() as session:
+        tasks = await session.scalars(select(TaskExecution.id).where(
+            TaskExecution.tenant_id == TENANT, TaskExecution.source_run_id == run.id,
+        ))
+        (task_id,) = tasks.all()
+        stored_operation = await session.get(ToolOperation, operation_id)
+        assert stored_operation is not None and stored_operation.task_id == task_id
+
+
+async def test_worker_committed_before_response_loss_only_cancel_is_retried() -> None:
+    op = await _pending_control()
+    seen: list[str] = []
+
+    async def drop_response(response: httpx.Response) -> None:
+        response.raise_for_status()
+        seen.append(response.request.headers["Idempotency-Key"])
+        if response.request.url.path == "/internal/tasks":
+            # Worker 已提交，丢弃响应而不让 dispatcher 取到任务编号。
+            await response.aclose()
+            raise httpx.ReadError("reply lost", request=response.request)
+
+    factory = worker_session_factory()
+    async with (
+        serve_bound(worker_app) as url,
+        httpx.AsyncClient(
+            event_hooks={"response": [drop_response]},
+            trust_env=False,
+        ) as client,
+    ):
+        dispatcher = ControlDispatcher(
+            factory,
+            client,
+            url,
+            service_token=TOKEN,
+            policy=ControlDispatchPolicy(max_attempts=1),
+        )
+        await dispatcher.dispatch_operation(op.id)
+        await _check_control_result(op, "SUBMISSION_UNCONFIRMED", ready=True)
+        restarted = ControlDispatcher(factory, client, url, service_token=TOKEN)
+        await restarted.dispatch_operation(op.id)
+        await restarted.dispatch_operation(op.id)
+    assert seen == [f"runtime-op:{op.id}:{action}" for action in ("submit", "cancel")]
+    await _check_control_result(op, "SUBMISSION_UNCONFIRMED", ready=True, cancelled=True)
+    async with factory() as session:
+        tasks = await session.scalars(
+            select(TaskExecution.id).where(
+                TaskExecution.tenant_id == TENANT,
+                TaskExecution.source_operation_id == op.id,
+            )
+        )
+        (task_id,) = tasks.all()
+        receipts = await session.scalars(
+            select(TaskSubmission.task_id).where(
+                TaskSubmission.tenant_id == TENANT,
+                TaskSubmission.idempotency_key == seen[0],
+            )
+        )
+        assert receipts.all() == [task_id]
+
+
+@pytest.mark.parametrize("scope", ["own", "missing", "foreign", "deleted"])
+async def test_control_failure_only_wakes_existing_live_continuation(scope: str) -> None:
+    op = await _pending_control(scope)
+    async with httpx.AsyncClient() as client:
+        dispatcher = ControlDispatcher(worker_session_factory(), client, "http://worker")
+        (claim,) = await dispatcher.claim(operation_id=op.id)
+        await dispatcher._complete(claim, None, "FORBIDDEN", "rejected", None)
+        await dispatcher._complete(claim, None, "FORBIDDEN", "rejected", None)
+    await _check_control_result(op, "FORBIDDEN", ready=None if scope == "missing" else scope == "own")
+
+
+async def test_control_failure_rolls_back_before_reclaim_and_fences_stale_lease() -> None:
+    op = await _pending_control()
+    factory = worker_session_factory()
+
+    def interrupt(_mapper: Mapper[RunContinuation], _connection: Connection, row: RunContinuation) -> None:
+        if row.run_id == op.run_id and row.ready:
+            raise RuntimeError("injected continuation failure")
+
+    async with httpx.AsyncClient() as client:
+        first = ControlDispatcher(factory, client, "http://worker")
+        (old,) = await first.claim(operation_id=op.id)
+        event.listen(RunContinuation, "after_update", interrupt)
+        try:
+            with pytest.raises(RuntimeError, match="injected continuation failure"):
+                await first._complete(old, None, "CONTROL_HTTP_400", "stop", None)
+        finally:
+            event.remove(RunContinuation, "after_update", interrupt)
+        await _check_control_result(op, None, ready=False)
+        assert old.lease_until is not None
+        await first._complete(old, None, "FORBIDDEN", "rejected", old.lease_until)
+        await _check_control_result(op, None, ready=False)
+        second = ControlDispatcher(factory, client, "http://worker")
+        (new,) = await second.claim(now=old.lease_until, operation_id=op.id)
+        assert new.id == old.id and new.lease_owner != old.lease_owner
+        await first._complete(old, None, "FORBIDDEN", "rejected", None)
+        await _check_control_result(op, None, ready=False)
+        await second._complete(new, None, "CONTROL_HTTP_400", "stop", old.lease_until)
+    await _check_control_result(op, "SUBMISSION_UNCONFIRMED", ready=True)
 
 
 def _client() -> WorkerTaskClient:
@@ -179,9 +396,6 @@ def _tool_set(
 
 
 def _durable_client(client):
-    from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
-    from muad_agent_runtime.application.async_tools.operations import DurableTaskSubmitter
-
     return DurableTaskSubmitter(
         worker_session_factory(),
         ControlDispatcher(worker_session_factory(), client._client, "http://worker", service_token=TOKEN),
@@ -193,8 +407,6 @@ async def _call_tool(
 ) -> dict[str, Any]:
     from muad_agent_runtime.infrastructure.models.runtime import RunRecord
     from muad_contracts import ResolveDefinitionResponse
-
-    from tests.async_tool_submissions import seed_submission
 
     context = tool_set._task_context
     async with worker_session_factory()() as session:

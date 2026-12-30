@@ -11,8 +11,8 @@ from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
 from muad_contracts import DeliveryMessage
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_im_gateway.api.delivery import _render_message
-from muad_im_gateway.application.ports import PlatformSettingsSnapshot
 from muad_im_gateway.application.reply_locale import ReplyLocaleSettings
 from redis.asyncio import Redis
 

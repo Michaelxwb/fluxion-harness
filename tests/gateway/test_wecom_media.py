@@ -323,6 +323,37 @@ async def test_adapter_emits_envelope_for_unsupported_media() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.no_datastore
+async def test_media_with_same_message_id_is_scoped_to_each_bot(media_server: MediaServer) -> None:
+    clients = {BOT_ID: StubRawClient(), "bot-2": StubRawClient()}
+    bots = [
+        BotSnapshotItem(bot_account_id=uuid4(), bot_id=bot_id, secret="s", agent_id=uuid4())
+        for bot_id in clients
+    ]
+    adapter = WeComAdapter(
+        sdk_factory=lambda bot_id, _: _AibotClientPort(clients[bot_id], bot_id=bot_id), bots=bots
+    )
+    await adapter.start()
+    try:
+        for bot_id, client in clients.items():
+            client.handlers["authenticated"]()
+            url = media_server.serve(f"/{bot_id}", wecom_ciphertext(PNG_BYTES + bot_id.encode()))
+            client.handlers["message"](image_frame(url, aeskey=AES_KEY, message_id="shared"))
+        first = await next_envelope(adapter)
+        second = await next_envelope(adapter)
+        for envelope in (first, second):
+            assert adapter.attachment_count(envelope) == 1
+            attachment = await adapter.fetch_attachment(envelope, 0, max_bytes=1024)
+            assert attachment.data == PNG_BYTES + envelope.bot_id.encode()
+        await adapter.drop_bot(first.bot_id)
+        assert adapter.attachment_count(first) == 0
+        assert adapter.attachment_count(second) == 1
+    finally:
+        await adapter.stop()
+    assert adapter.attachment_count(second) == 0
+
+
+@pytest.mark.integration
 async def test_port_downloads_decrypts_and_reports_real_metadata(media_server: MediaServer) -> None:
     """取件走真实 HTTP + 真实解密：字节、类型、文件名、校验和都要对得上。"""
     url = media_server.serve(

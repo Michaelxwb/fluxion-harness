@@ -1,13 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Protocol
+from uuid import uuid4
 
 from ..tools.registry import ToolDefinition
+from .attempts import ModelAttempt
 
 DeltaCallback = Callable[[str], Awaitable[None]]
+_NUMBERS = (int, float)
+
+
+def float_param(params: Mapping[str, object], key: str) -> float | None:
+    value = params.get(key)
+    return float(value) if isinstance(value, _NUMBERS) and not isinstance(value, bool) else None
+
+
+def int_param(params: Mapping[str, object], key: str) -> int | None:
+    value = params.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class ModelRole(StrEnum):
@@ -22,6 +35,27 @@ class ModelToolCall:
     id: str
     name: str
     arguments: Mapping[str, Any] = field(default_factory=dict)
+    provider_id: str | None = None
+
+
+def assign_call_ids(calls: tuple[ModelToolCall, ...], used: set[str]) -> tuple[ModelToolCall, ...]:
+    """Reserve every supplied ID first so replacements cannot take a later declaration's ID."""
+    if not calls:
+        return ()
+    reserved = {call.id for call in calls}
+    declared = []
+    for call in calls:
+        valid = 0 < len(call.id) <= 64 and call.id.isascii() and all(
+            ch.isalnum() or ch in "_-" for ch in call.id
+        )
+        if not valid or call.id in used:
+            key = f"call_{uuid4().hex}"
+            while key in used or key in reserved:
+                key = f"call_{uuid4().hex}"
+            call = replace(call, id=key, provider_id=call.id if valid else None)
+        used.add(call.id)
+        declared.append(call)
+    return tuple(declared)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +127,7 @@ class ModelRequest:
     #: min(上限, 剩余总预算)）；None = 用 provider 建立时的默认值。provider 必须**逐请求**生效，
     #: 否则总 deadline 就约束不到正在飞的那次调用。
     timeout_sec: float | None = None
+    attempt: ModelAttempt = field(default_factory=ModelAttempt, compare=False, repr=False)
     observe_usage: Callable[[ModelUsage], None] | None = None
 
 

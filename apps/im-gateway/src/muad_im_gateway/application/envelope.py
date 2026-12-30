@@ -5,23 +5,11 @@ from typing import Any
 import httpx
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none
 from muad_logging import get_logger
 from pydantic import BaseModel, ValidationError
 
 logger = get_logger(__name__)
-
-
-def error_code_from_payload(payload: Any) -> str:
-    if isinstance(payload, dict):
-        error = payload.get("error")
-        if isinstance(error, dict):
-            code = error.get("code")
-            if isinstance(code, str) and code:
-                return code
-        code = payload.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return str(ErrorCode.COMMON_INTERNAL_ERROR)
 
 
 def error_data_from_payload(payload: Any) -> Any:
@@ -52,19 +40,9 @@ def rendered_message_from_payload(payload: Any) -> str | None:
     return None
 
 
-async def decode_error_payload(response: httpx.Response) -> Any:
+async def decode_error_payload(response: httpx.Response) -> object:
     await response.aread()
-    try:
-        return response.json()
-    except ValueError:
-        return None
-
-
-def decode_json(response: httpx.Response) -> Any:
-    try:
-        return response.json()
-    except ValueError:
-        return None
+    return decode_json_or_none(response)
 
 
 def require_data_model[ContractT: BaseModel](
@@ -75,7 +53,7 @@ def require_data_model[ContractT: BaseModel](
     坏 JSON、缺 data、字段不符都显式失败为 `COMMON_INTERNAL_ERROR`；
     异常只携带稳定 code，不回显内部 URL 或响应体。
     """
-    body = decode_json(response)
+    body = decode_json_or_none(response)
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, dict):
         logger.warning("gateway_contract_violation", extra={"contract": model.__name__, "reason": "data"})

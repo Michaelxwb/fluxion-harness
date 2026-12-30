@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -10,6 +11,7 @@ from muad_api import AppError
 from muad_api.audit import SENSITIVE_KEY_MARKERS
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
+from muad_common.task_delivery import CURRENT_TASK_OUTPUT
 from muad_contracts import (
     OUTBOUND_CHANNELS,
     REQUIRED_SNAPSHOT_KEYS,
@@ -19,24 +21,32 @@ from muad_contracts import (
     TaskStatus,
     TerminalStatus,
     TriggerType,
+    canonical_json,
     web_surface_channels_from_settings,
 )
-from muad_contracts.platform_settings import PlatformSettings, TaskSettings, validate_task_execution_timeout
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettings,
+    PlatformSettingsClient,
+    TaskSettings,
+    validate_task_execution_timeout,
+)
 from muad_contracts.snapshot import freeze_task_execution_timeout, snapshot_hash, task_execution_timeout
 from muad_message_delivery import execution_final_key
 from pydantic import JsonValue
 from sqlalchemy import String, false, func, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, load_only, with_expression, with_loader_criteria
 
 from ..delivery.records import DeliveryKind, DeliveryState
-from ..infrastructure.models.task import TaskDelivery, TaskEvent, TaskExecution
-from .delivery_routes import upsert_delivery_route
+from ..infrastructure.models.runtime_operations import RuntimeOperation
+from ..infrastructure.models.task import DeliveryRoute, TaskDelivery, TaskEvent, TaskExecution
+from .delivery_routes import compute_route_hash, upsert_delivery_route
 from .platform_settings import resolve_platform_settings
-from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .runtime_operations import prepare_submission
 from .task_events import EntityType, TaskEventType, append_event
-from .task_outputs import CURRENT_TASK_OUTPUT
 from .terminal_tasks import TerminalChange, lock_task_tree, write_terminal
 
 INITIAL_PRIORITY = 100
@@ -46,6 +56,109 @@ CANCELABLE_STATUSES = (
     str(TaskStatus.WAITING_EXTERNAL),
     str(TaskStatus.WAITING_HUMAN),
 )
+
+
+# 本人和管理列表共用摘要字段。租约、幂等键等内部字段不参与投影。
+_LIST_COLUMNS = (
+    TaskExecution.id, TaskExecution.tenant_id, TaskExecution.agent_id, TaskExecution.actor_user_id,
+    TaskExecution.schedule_id, TaskExecution.source_run_id, TaskExecution.source_operation_id,
+    TaskExecution.source_tool_call_id, TaskExecution.snapshot_hash, TaskExecution.task_type,
+    TaskExecution.skill_id, TaskExecution.skill_artifact_id,
+    TaskExecution.skill_execution_mode, TaskExecution.status, TaskExecution.trigger_type,
+    TaskExecution.schedule_fire_id, TaskExecution.scheduled_at, TaskExecution.wait_kind,
+    TaskExecution.wait_payload_json, TaskExecution.input_json, TaskExecution.result_json,
+    TaskExecution.result_artifact_id, TaskExecution.error_code, TaskExecution.error_message,
+    TaskExecution.failure_class, TaskExecution.attempt, TaskExecution.max_attempts,
+    TaskExecution.cancel_requested, TaskExecution.deadline_at, TaskExecution.not_before,
+    TaskExecution.create_time, TaskExecution.update_time, TaskExecution.started_at, TaskExecution.finished_at,
+)
+# 保留 JSON 原始类型，避免把非字符串的 name/key 转成可见文本。
+_FIRST_SKILL = func.jsonb_array_element(TaskExecution.execution_snapshot_json["skills"], 0, type_=JSONB)
+_LIST_SKILL = func.jsonb_build_object("name", _FIRST_SKILL["name"], "key", _FIRST_SKILL["key"], type_=JSONB)
+
+
+def _task_page() -> sa.Select[tuple[TaskExecution]]:
+    # 内层决定页成员，外层决定展示顺序。同一时刻创建的任务在两层都用唯一 ID 定序。
+    page = (
+        select(*_LIST_COLUMNS, TaskExecution.execution_snapshot_json)
+        .order_by(TaskExecution.create_time.desc(), TaskExecution.id.desc())
+        .limit(sa.bindparam("page_size", type_=sa.Integer))
+        .offset(sa.bindparam("page_offset", type_=sa.Integer))
+        .subquery("task_page")
+    )
+    task = aliased(TaskExecution, page)
+    columns = (getattr(task, column.key) for column in _LIST_COLUMNS)
+    return (
+        select(task)
+        .options(load_only(*columns, raiseload=True), with_expression(task.list_skill, _LIST_SKILL))
+        .execution_options(populate_existing=True)
+        .order_by(task.create_time.desc(), task.id.desc())
+    )
+
+
+_TASK_PAGE = _task_page()
+_TASK_COUNT = select(func.count()).select_from(TaskExecution)
+_IMMEDIATE_ROUTE_HASH = (
+    select(DeliveryRoute.route_hash)
+    .where(
+        DeliveryRoute.id == TaskExecution.immediate_route_id,
+        DeliveryRoute.tenant_id == TaskExecution.tenant_id,
+        DeliveryRoute.platform_user_id == TaskExecution.actor_user_id,
+        DeliveryRoute.is_deleted.is_(False),
+    )
+    .scalar_subquery()
+)
+_BACKGROUND_ONLY = (
+    TaskExecution.trigger_type == str(TriggerType.IMMEDIATE),
+    TaskExecution.schedule_id.is_(None),
+    TaskExecution.parent_id.is_(None),
+    TaskExecution.source_run_id.is_not(None),
+)
+_CHILD_COLUMNS = load_only(
+    TaskExecution.id, TaskExecution.status, TaskExecution.item_key, TaskExecution.create_time, raiseload=True,
+)
+_PAGE_FACTS = sa.text(f"""
+    SELECT e.id, e.parent_id, e.status,
+           EXISTS (
+               SELECT 1 FROM runtime.artifact a
+               WHERE a.task_id = e.id AND a.logical_file_id IS NOT NULL AND {CURRENT_TASK_OUTPUT}
+           ) AS has_artifacts
+    FROM task.task_execution e
+    WHERE e.tenant_id = :tenant_id AND NOT e.is_deleted
+      AND (e.id = ANY(CAST(:task_ids AS uuid[])) OR e.parent_id = ANY(CAST(:task_ids AS uuid[])))
+""")
+
+
+@dataclass(slots=True)
+class TaskProgress:
+    child_total: int = 0
+    child_finished: int = 0
+    has_artifacts: bool = False
+
+
+def _task_scope(
+    tenant_id: str,
+    status: TaskStatus | None,
+    trigger_type: TriggerType | None,
+    agent_id: uuid.UUID | None,
+    agent_ids: Sequence[uuid.UUID] | None,
+    background_only: bool,
+) -> list[sa.ColumnElement[bool]]:
+    conditions: list[sa.ColumnElement[bool]] = [
+        TaskExecution.tenant_id == tenant_id,
+        TaskExecution.is_deleted.is_(False),
+    ]
+    if status is not None:
+        conditions.append(TaskExecution.status == str(status))
+    if trigger_type is not None:
+        conditions.append(TaskExecution.trigger_type == str(trigger_type))
+    if agent_id is not None:
+        conditions.append(TaskExecution.agent_id == agent_id)
+    if agent_ids is not None:
+        conditions.append(TaskExecution.agent_id.in_(tuple(agent_ids)))
+    if background_only:
+        conditions.extend(_BACKGROUND_ONLY)
+    return conditions
 
 
 def _has_sensitive_key(value: Any) -> bool:
@@ -73,13 +186,41 @@ def validate_execution_snapshot(snapshot: dict[str, Any]) -> None:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
 
 
-def _source_identity(payload: CreateTaskRequest) -> dict[str, object]:
+def _creation_identity(payload: CreateTaskRequest) -> dict[str, object]:
     source = payload.runtime_operation
     return {
+        "tenant_id": payload.tenant_id,
+        "idempotency_key": payload.idempotency_key,
+        "agent_id": payload.agent_id,
+        "actor_user_id": payload.actor_user_id,
+        "task_type": str(payload.task_type),
+        "skill_id": payload.skill_id,
+        "skill_artifact_id": payload.skill_artifact_id,
+        "skill_execution_mode": str(payload.skill_execution_mode or SkillExecutionMode.ASYNC),
+        "trigger_type": str(TriggerType.IMMEDIATE),
+        "source_run_id": payload.source_run_id,
         "source_operation_id": source.operation_id if source else None,
         "source_tool_call_id": source.source_tool_call_id if source else None,
         "completion_mode": source.completion_mode if source else None,
     }
+
+
+def _verified_execution(
+    task: TaskExecution | None, payload: CreateTaskRequest, operation: RuntimeOperation | None,
+) -> TaskExecution:
+    """已有执行也可能从未登记过回执。只复用已核实的原任务和原操作。"""
+    if task is None:
+        raise AppError(ErrorCode.COMMON_CONFLICT)
+    if (
+        task.parent_id is not None
+        or any(getattr(task, name) != value for name, value in _creation_identity(payload).items())
+        or (task.immediate_route_id is None) != (payload.delivery_route is None)
+        or (operation is not None and operation.task_id != task.id)
+        or canonical_json(task.input_json) != canonical_json(payload.input)
+        or (operation is None and not _matches_creation_snapshot(task, payload))
+    ):
+        raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+    return task
 
 
 class TaskService:
@@ -96,20 +237,17 @@ class TaskService:
     async def create(self, payload: CreateTaskRequest) -> TaskExecution:
         validate_execution_snapshot(payload.execution_snapshot)
         operation = await prepare_submission(self._session, payload)
-        existing = await self._find_by_idempotency_key(payload.tenant_id, payload.idempotency_key)
+        existing = await self._find_by_idempotency_key(payload)
         if existing is not None:
-            return existing
+            return _verified_execution(existing, payload, operation)
         # 任务创建边界取一次平台设置快照：新 Task 用它冻结默认，存量行一律不动。
-        operation_settings = await self._task_settings(payload.tenant_id)
-        task_settings = operation_settings.task
+        settings = await self._task_settings(payload.tenant_id)
         route_id = await self._resolve_route(payload)
         local_channels = web_surface_channels_from_settings(self._settings)
         channel = payload.delivery_route.channel if payload.delivery_route else None
         if channel is not None and channel not in local_channels and channel not in OUTBOUND_CHANNELS:
             raise AppError(ErrorCode.COMMON_VALIDATION_ERROR, data={"reason": "UNKNOWN_CHANNEL"})
-        values = self._creation_values(
-            payload, task_settings, egress_enabled=operation_settings.egress.enabled
-        )
+        values = self._creation_values(payload, settings.task, egress_enabled=settings.egress.enabled)
         values["immediate_route_id"] = route_id
         statement = (
             pg_insert(TaskExecution)
@@ -122,10 +260,8 @@ class TaskService:
         )
         inserted_id = (await self._session.execute(statement)).scalar_one_or_none()
         if inserted_id is None:
-            deduped = await self._find_by_idempotency_key(payload.tenant_id, payload.idempotency_key)
-            if deduped is None:
-                raise AppError(ErrorCode.COMMON_CONFLICT)
-            return deduped
+            deduped = await self._find_by_idempotency_key(payload, resolved_route_id=route_id)
+            return _verified_execution(deduped, payload, operation)
         await append_event(
             self._session,
             tenant_id=payload.tenant_id,
@@ -156,26 +292,12 @@ class TaskService:
     ) -> dict[str, object]:
         task_id = uuid.uuid4()
         now = datetime.now(UTC)
-        snapshot, frozen_hash = _creation_snapshot(payload, task_settings)
-        if payload.runtime_operation is not None:
-            frozen_egress = snapshot.get("egress_enabled")
-            if type(frozen_egress) is not bool and (egress_enabled or "egress_enabled" in snapshot):
-                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-        elif egress_enabled or "egress_enabled" in snapshot:
-            snapshot = {**snapshot, "egress_enabled": egress_enabled}
-            frozen_hash = snapshot_hash(snapshot)
+        snapshot, frozen_hash = _creation_snapshot(
+            payload, task_settings.execution_timeout_sec, egress_enabled,
+        )
         return {
             "id": task_id,
-            "tenant_id": payload.tenant_id,
-            "source_run_id": payload.source_run_id,
-            **_source_identity(payload),
-            "agent_id": payload.agent_id,
-            "actor_user_id": payload.actor_user_id,
-            "task_type": str(payload.task_type),
-            "skill_id": payload.skill_id,
-            "skill_artifact_id": payload.skill_artifact_id,
-            "skill_execution_mode": str(payload.skill_execution_mode or SkillExecutionMode.ASYNC),
-            "trigger_type": str(TriggerType.IMMEDIATE),
+            **_creation_identity(payload),
             "status": str(TaskStatus.QUEUED),
             "input_json": payload.input,
             "execution_snapshot_schema_version": (
@@ -185,7 +307,6 @@ class TaskService:
             ),
             "execution_snapshot_json": snapshot,
             "snapshot_hash": frozen_hash,
-            "idempotency_key": payload.idempotency_key,
             "priority": INITIAL_PRIORITY,
             "attempt": 0,
             "max_attempts": 1 if payload.runtime_operation else task_settings.max_attempts,
@@ -236,6 +357,7 @@ class TaskService:
             (
                 await self._session.execute(
                     select(TaskExecution)
+                    .options(_CHILD_COLUMNS)
                     .where(
                         TaskExecution.parent_id == task.id,
                         TaskExecution.tenant_id == tenant_id,
@@ -269,27 +391,7 @@ class TaskService:
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[TaskExecution], int]:
-        conditions: list[Any] = [
-            TaskExecution.tenant_id == tenant_id,
-            TaskExecution.is_deleted.is_(False),
-        ]
-        if status is not None:
-            conditions.append(TaskExecution.status == str(status))
-        if trigger_type is not None:
-            conditions.append(TaskExecution.trigger_type == str(trigger_type))
-        if agent_id is not None:
-            conditions.append(TaskExecution.agent_id == agent_id)
-        if agent_ids is not None:
-            conditions.append(TaskExecution.agent_id.in_(tuple(agent_ids)))
-        if background_only:
-            conditions.extend(
-                (
-                    TaskExecution.trigger_type == str(TriggerType.IMMEDIATE),
-                    TaskExecution.schedule_id.is_(None),
-                    TaskExecution.parent_id.is_(None),
-                    TaskExecution.source_run_id.is_not(None),
-                )
-            )
+        conditions = _task_scope(tenant_id, status, trigger_type, agent_id, agent_ids, background_only)
         if actor_user_id is not None:
             conditions.append(TaskExecution.actor_user_id == actor_user_id)
         if skill_id is not None:
@@ -298,9 +400,7 @@ class TaskService:
             conditions.append(TaskExecution.schedule_id == schedule_id)
         if keyword is not None and keyword.strip():
             # 任务没有名称；用户手里通常只有短 id，按 UUID 文本做包含匹配。
-            conditions.append(
-                TaskExecution.id.cast(String).ilike(f"%{keyword.strip()}%")
-            )
+            conditions.append(TaskExecution.id.cast(String).ilike(f"%{keyword.strip()}%"))
         if start_time is not None:
             conditions.append(TaskExecution.create_time >= start_time)
         if end_time is not None:
@@ -309,82 +409,33 @@ class TaskService:
             conditions.append(TaskExecution.deadline_at >= deadline_from)
         if deadline_to is not None:
             conditions.append(TaskExecution.deadline_at <= deadline_to)
-        items = (
-            (
-                await self._session.execute(
-                    select(TaskExecution)
-                    .where(*conditions)
-                    .order_by(TaskExecution.create_time.desc())
-                    .limit(page_size)
-                    .offset((page - 1) * page_size)
-                )
-            )
-            .scalars()
-            .all()
+        # 筛选只作用于分页前的实体。外层别名仅负责页内投影。
+        stmt = _TASK_PAGE.options(
+            with_loader_criteria(TaskExecution, sa.and_(*conditions), propagate_to_loaders=False)
         )
-        total = (
-            await self._session.execute(select(func.count()).select_from(TaskExecution).where(*conditions))
-        ).scalar_one()
+        params = {"page_size": page_size, "page_offset": (page - 1) * page_size}
+        items = (await self._session.scalars(stmt, params)).all()
+        count = _TASK_COUNT.where(*conditions)
+        total = (await self._session.execute(count)).scalar_one()
         return list(items), int(total)
 
-    async def child_progress(
-        self, tenant_id: str, parent_ids: Sequence[uuid.UUID]
-    ) -> dict[uuid.UUID, tuple[int, int]]:
-        """本页父任务的子任务进度 `{parent_id: (总数, 已终态数)}`。
-
-        列表页要展示「子任务进度」，逐行查询即 N+1；这里用一次 `GROUP BY parent_id`
-        取回整页（`parent_ids` 最多一页 100 个）。没有子任务的行不出现在结果里。
-        """
-        if not parent_ids:
+    async def page_progress(
+        self, tenant_id: str, task_ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, TaskProgress]:
+        """进度和文件标记共用一次读取。父子同页时仅向上报告本行文件，避免计入孙任务。"""
+        if not task_ids:
             return {}
-        finished = func.count().filter(TaskExecution.status.in_(TERMINAL_STATUSES))
-        rows = (
-            await self._session.execute(
-                select(TaskExecution.parent_id, func.count(), finished)
-                .where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.parent_id.in_(parent_ids),
-                    TaskExecution.is_deleted.is_(False),
-                )
-                .group_by(TaskExecution.parent_id)
-            )
-        ).all()
-        return {row[0]: (int(row[1]), int(row[2])) for row in rows}
-
-    async def artifact_presence(
-        self, tenant_id: str, parent_ids: Sequence[uuid.UUID]
-    ) -> dict[uuid.UUID, bool]:
-        """一页一次批量判断父/直接子任务是否有用户可见 OUTPUT。"""
-        if not parent_ids:
-            return {}
-        children = (
-            await self._session.execute(
-                select(TaskExecution.id, TaskExecution.parent_id).where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.parent_id.in_(tuple(parent_ids)),
-                    TaskExecution.is_deleted.is_(False),
-                )
-            )
-        ).all()
-        task_ids = set(parent_ids) | {row.id for row in children}
-        rows = (
-            await self._session.execute(
-                sa.text(
-                    "SELECT a.task_id, count(DISTINCT a.logical_file_id) AS n "
-                    "FROM runtime.artifact a JOIN task.task_execution e ON e.id = a.task_id "
-                    "WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
-                    f"AND {CURRENT_TASK_OUTPUT} AND a.task_id IN :task_ids "
-                    "GROUP BY a.task_id"
-                ).bindparams(sa.bindparam("task_ids", expanding=True)),
-                {"tenant_id": tenant_id, "task_ids": tuple(task_ids)},
-            )
-        ).all()
-        counts = {row.task_id: int(row.n) for row in rows}
-        result = {task_id: counts.get(task_id, 0) > 0 for task_id in parent_ids}
-        for child in children:
-            if counts.get(child.id, 0) > 0:
-                result[child.parent_id] = True
-        return result
+        progress = {task_id: TaskProgress() for task_id in task_ids}
+        rows = await self._session.execute(_PAGE_FACTS, {"tenant_id": tenant_id, "task_ids": task_ids})
+        for task_id, parent_id, status, has_artifacts in rows:
+            if has_artifacts and task_id in progress:
+                progress[task_id].has_artifacts = True
+            if parent_id in progress:
+                parent = progress[parent_id]
+                parent.child_total += 1
+                parent.child_finished += status in TERMINAL_STATUSES
+                parent.has_artifacts |= has_artifacts
+        return progress
 
     async def cancel(
         self, tenant_id: str, task_id: uuid.UUID, *, actor_user_id: uuid.UUID | None = None
@@ -453,16 +504,34 @@ class TaskService:
             # 取消掉的是一个 Parent：它自己终态了，扇入要看一眼 Child 是否都已终态。
             await settle_child(self._session, task, now)
 
-    async def _find_by_idempotency_key(self, tenant_id: str, key: str) -> TaskExecution | None:
-        return (
-            await self._session.execute(
-                select(TaskExecution).where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.idempotency_key == key,
-                    TaskExecution.is_deleted.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
+    async def _find_by_idempotency_key(
+        self, payload: CreateTaskRequest, *, resolved_route_id: uuid.UUID | None = None,
+    ) -> TaskExecution | None:
+        conditions = (
+            TaskExecution.tenant_id == payload.tenant_id,
+            TaskExecution.idempotency_key == payload.idempotency_key,
+            TaskExecution.is_deleted == false(),
+        )
+        route = payload.delivery_route
+        # 操作已核对完整请求指纹。普通任务只在尚未解析路由时随命中的执行读原目标。
+        if route is not None and payload.runtime_operation is None and resolved_route_id is None:
+            stmt: sa.Select[tuple[TaskExecution, str | None]] = select(
+                TaskExecution, _IMMEDIATE_ROUTE_HASH,
+            ).where(*conditions)
+            row = (await self._session.execute(stmt)).tuples().one_or_none()
+            if row is None:
+                return None
+            task, digest = row
+            if digest != compute_route_hash(payload.tenant_id, payload.actor_user_id, route):
+                raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+            return task
+        existing = (await self._session.scalars(select(TaskExecution).where(*conditions))).one_or_none()
+        if (
+            existing is not None and resolved_route_id is not None
+            and existing.immediate_route_id != resolved_route_id
+        ):
+            raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+        return existing
 
     async def _task_settings(self, tenant_id: str) -> PlatformSettings:
         """任务默认的唯一来源：该租户当前平台设置（源不可读即明确失败，RULE-06）。"""
@@ -528,21 +597,40 @@ async def enqueue_execution_delivery(
     )
 
 
+def _matches_creation_snapshot(task: TaskExecution, payload: CreateTaskRequest) -> bool:
+    """普通任务的超时和出站能力由首次创建冻结。重试不得复查当前平台设置。"""
+    stored = task.execution_snapshot_json
+    egress_enabled = stored.get("egress_enabled", False)
+    if type(egress_enabled) is not bool:
+        return False
+    try:
+        timeout_sec = task_execution_timeout(stored)
+    except ValueError as exc:
+        raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH) from exc
+    _, digest = _creation_snapshot(payload, timeout_sec, egress_enabled)
+    return digest == task.snapshot_hash
+
+
 def _creation_snapshot(
-    payload: CreateTaskRequest,
-    settings: TaskSettings,
+    payload: CreateTaskRequest, timeout_sec: int, egress_enabled: bool,
 ) -> tuple[dict[str, JsonValue], str]:
+    snapshot = payload.execution_snapshot
     try:
         if payload.runtime_operation is not None:
-            task_execution_timeout(payload.execution_snapshot)
-            return payload.execution_snapshot, payload.snapshot_hash
+            task_execution_timeout(snapshot)
+            frozen_egress = snapshot.get("egress_enabled")
+            if type(frozen_egress) is not bool and (egress_enabled or "egress_enabled" in snapshot):
+                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+            return snapshot, payload.snapshot_hash
         # 入站快照若已带冻结超时，先校验其 schema 范围；越界不得被创建期策略静默覆盖。
-        budget = payload.execution_snapshot.get("budget")
+        budget = snapshot.get("budget")
         if isinstance(budget, dict) and "execution_timeout_sec" in budget:
             validate_task_execution_timeout(budget["execution_timeout_sec"])
-        frozen = freeze_task_execution_timeout(payload.execution_snapshot, settings.execution_timeout_sec)
+        frozen = freeze_task_execution_timeout(snapshot, timeout_sec)
     except ValueError as exc:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
+    if egress_enabled or "egress_enabled" in frozen:
+        frozen["egress_enabled"] = egress_enabled
     return frozen, snapshot_hash(frozen)
 
 

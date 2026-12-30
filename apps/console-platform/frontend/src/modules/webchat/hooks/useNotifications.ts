@@ -1,39 +1,11 @@
-/**
- * 后台会话活动、未读与安全附件预览（design frontend §3.3 `NotificationPanel`、§3.5 `files/notifications`；
- * TASK-084）。
- *
- * **有界增量轮询**：只按 API-11 的用户 feed 做增量读取——`after_seq` 取上一次响应的 `next_seq`，
- * 未追平 `through_seq` 时立即续拉、追平后按 API-19 投影的 `webchat.notification_poll_sec` 排下一轮；
- * 轮询间隔加固定比例抖动（`NOTIFICATION_POLL_JITTER_RATIO`）；页大小只取投影的
- * `webchat.history_page_size`（≤ 后端分页上限），随每次增量请求发送；非法投影值显式失败，
- * 不回落猜测默认值、也不复制任何后端默认值。
- *
- * **隐藏页暂停/前台同步**：页面隐藏时清掉待执行定时器并停在暂停态（零请求）；回到前台立即增量同步，
- * 并经 `activity.foreground()` 让页面同步会话索引（会话状态属 TASK-078 控制器，这里只发信号）。
- *
- * **未读以服务端为准**：未读总数只取服务端 `unread_count`（缺省/非法 → 0），绝不按重放帧累加、
- * 绝不本地自减；按会话未读只由服务端通知行的 `read_at === null` 聚合，可直接喂 TASK-079 的侧栏接缝；
- * `read` 只由显式 `markRead()` 触发（同步/前台同步/定位都零写请求），已读回执落 `read_at` 后立即以
- * 服务端权威结果重读未读总数。
- *
- * **安全附件预览**：预览只经带认证上下文的 `WebchatClient.download` 取字节（`responseType: 'blob'`），
- * 只对白名单栅格图片（`kind=IMAGE` ∧ `available` ∧ `image/png|jpeg|gif|webp`，与 TASK-055 的服务端
- * `inline` 白名单同口径）创建 Blob URL；失效附件与其它类型零请求且显式失败。Blob URL 在关闭/替换
- * 预览时立即撤销，并登记到身份作用域（`trackObjectUrl`），身份边界统一撤销；本模块不落任何持久缓存、
- * 不拼装制品路径、不为附件生成 href。
- *
- * 身份边界（退出/到期/撤销/冲突/切主体）经认证状态机的 `registerIdentityCleanup` 触发 `reset()`：
- * 停轮询、清条目/游标/未读/预览并撤销 Blob URL，不把上一个主体的通知留给下一个主体。认证失效
- * （CHAT 401）只留稳定码并停止轮询，绝不自动重试/自动补拉。
- *
- * 本文件不发 HTTP、不拼装传输头、不读 Cookie、不打日志、不持有文案键。
- */
-
+/** 当前身份与连接代次共同约束通知。live 先等 ready，再用 REST 校准保留窗口。
+ * 仅有界暂存增量，未读总数、逐条回执和附件访问均以服务端事实为准。 */
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 
-import type {
-  NotificationStreamHandle,
-  NotificationStreamPort
+import {
+  isWebchatStreamAuthError,
+  type NotificationStreamHandle,
+  type NotificationStreamPort
 } from '../services/notificationStream';
 import { isWebchatAuthError, webchatErrorCode } from '../services/webchatApi';
 import type {
@@ -41,6 +13,7 @@ import type {
   WebchatAttachmentQuery,
   WebchatClient,
   WebchatClientLimits,
+  WebchatHistoryMessage,
   WebchatNotification,
   WebchatNotificationPage,
   WebchatNotificationQuery,
@@ -73,6 +46,7 @@ export type NotificationErrorCode =
   | 'POLL_INTERVAL_INVALID'
   | 'PAGE_SIZE_INVALID'
   | 'NOTIFICATION_REQUIRED'
+  | 'NOTIFICATION_PAGE_INVALID'
   | 'NOTIFICATION_UNKNOWN'
   | 'ATTACHMENT_NOT_PREVIEWABLE';
 
@@ -112,7 +86,8 @@ export function notificationPageSize(limits: WebchatClientLimits): number {
   return value;
 }
 
-/** 未读徽标：只吃服务端权威计数；缺省/非法/非正数一律 0（不显示徽标，不伪造未读）。 */export function unreadBadgeCount(value: unknown): number {
+/** 未读徽标：只吃服务端权威计数；缺省/非法/非正数一律 0（不显示徽标，不伪造未读）。 */
+export function unreadBadgeCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
@@ -128,7 +103,7 @@ export function mergeNotificationItems(
   const byId = new Map<string, WebchatNotification>();
   for (const item of [...existing, ...incoming]) {
     const previous = byId.get(item.id);
-    byId.set(item.id, previous === undefined ? item : { ...previous, ...item });
+    byId.set(item.id, previous === undefined ? item : { ...item, read_at: item.read_at ?? previous.read_at });
   }
   const merged = [...byId.values()].sort((left, right) => left.seq - right.seq);
   if (maxItems <= 0 || merged.length <= maxItems) return merged;
@@ -234,7 +209,19 @@ export interface NotificationPreviewState {
   url: string;
 }
 
+interface NotificationReadOptions extends WebchatRequestOptions {
+  canRead?: () => boolean;
+}
+
+interface ConversationReadOptions extends WebchatRequestOptions {
+  messages: readonly WebchatHistoryMessage[];
+  activeRunId: string | null;
+  canRead: () => boolean;
+}
+
 export interface NotificationSnapshot {
+  /** 仅已核对本代保留窗口、可安全自动标读时为真。 */
+  synchronized: boolean;
   loadState: NotificationLoadState;
   items: readonly WebchatNotification[];
   /** 服务端权威未读总数（API-11 `unread_count`）。 */
@@ -263,10 +250,10 @@ export interface NotificationController {
     notificationId: string,
     options?: WebchatRequestOptions
   ): Promise<NotificationSnapshot>;
-  /** 标记会话内全部未读：打开/停留在活跃会话时调用，避免逐条弹通知。 */
+  /** 只标读本次消息线程已展示的回复。 */
   markConversationRead(
     conversationId: string,
-    options?: WebchatRequestOptions
+    options: ConversationReadOptions
   ): Promise<NotificationSnapshot>;
   /** 经授权下载面预览白名单图片；本地拒绝显式抛出，请求失败返回 null 并留稳定码。 */
   openPreview(
@@ -302,8 +289,22 @@ interface NotificationCore {
   unreadCount: number;
   cursor: number;
   errorCode: string | null;
-  polling: boolean;
   preview: NotificationPreviewState | null;
+}
+
+type NotificationPhase = 'stopped' | 'opening' | 'calibrating' | 'live' | 'draining' | 'polling';
+
+interface NotificationFrame {
+  item: WebchatNotification;
+  unread: number;
+}
+
+interface NotificationRound {
+  phase: NotificationPhase;
+  abort: AbortController;
+  handle: NotificationStreamHandle | null;
+  inFlight: Promise<void> | null;
+  buffer: Map<number, NotificationFrame>;
 }
 
 interface NotificationRuntime {
@@ -315,7 +316,8 @@ interface NotificationRuntime {
   core: NotificationCore;
   listeners: Set<() => void>;
   cached: NotificationSnapshot | null;
-  inFlight: Promise<void> | null;
+  refresh: boolean;
+  retryAt: number;
   timer: number | null;
   started: boolean;
   caughtUp: boolean;
@@ -323,7 +325,7 @@ interface NotificationRuntime {
   urls: Set<string>;
   reading: Set<string>;
   visibilityOff: (() => void) | null;
-  streamHandle: NotificationStreamHandle | null;
+  round: NotificationRound;
 }
 
 /** 默认定时器端口（惰性取值：模块加载不触碰浏览器全局）。 */
@@ -365,13 +367,14 @@ function currentSnapshot(runtime: NotificationRuntime): NotificationSnapshot {
   if (runtime.cached !== null) return runtime.cached;
   const { core } = runtime;
   runtime.cached = {
+    synchronized: runtime.caughtUp && (runtime.round.phase === 'live' || runtime.round.phase === 'polling'),
     loadState: core.loadState,
     items: [...core.items],
     unreadCount: core.unreadCount,
     unreadByConversation: unreadByConversation(core.items),
     cursor: core.cursor,
     errorCode: core.errorCode,
-    polling: core.polling,
+    polling: runtime.round.phase === 'polling',
     preview: core.preview
   };
   return runtime.cached;
@@ -385,12 +388,6 @@ function emit(runtime: NotificationRuntime): void {
 
 function reportFailure(runtime: NotificationRuntime, error: unknown): void {
   runtime.deps.onFailure?.(error);
-}
-
-function setPolling(runtime: NotificationRuntime, value: boolean): void {
-  if (runtime.core.polling === value) return;
-  runtime.core.polling = value;
-  emit(runtime);
 }
 
 /** 清掉待执行定时器（暂停/停轮询/立即同步前调用）。 */
@@ -408,62 +405,142 @@ function releaseUrls(runtime: NotificationRuntime): void {
   for (const url of urls) runtime.preview.revokeObjectUrl(url);
 }
 
-/** 应用增量页：条目按 id 合并、游标推进到 `next_seq`、未读只取服务端权威计数。 */
-function applyPage(runtime: NotificationRuntime, page: WebchatNotificationPage): void {
-  const { core } = runtime;
-  core.items = mergeNotificationItems(core.items, page.items, runtime.deps.maxItems);
-  core.cursor = page.next_seq;
-  core.unreadCount = unreadBadgeCount(page.unread_count);
-  core.loadState = 'ready';
-  core.errorCode = null;
-  runtime.caughtUp = page.next_seq >= page.through_seq;
-  emit(runtime);
+function newRound(phase: NotificationPhase): NotificationRound {
+  return { phase, abort: new AbortController(), handle: null, inFlight: null, buffer: new Map() };
 }
 
-/** 失败：留稳定码；首次加载失败进 failed，已有结果保留（面板内就地重试）。 */
-function applyFailure(runtime: NotificationRuntime, error: unknown): void {
-  const { core } = runtime;
-  core.errorCode =
-    error instanceof NotificationStateError ? error.code : webchatErrorCode(error);
-  if (core.loadState !== 'ready') core.loadState = 'failed';
-  if (isWebchatAuthError(error)) stopLoop(runtime);
+/** 先换代，再关旧流。即使 close 同步回调、旧页迟到，也不能改写新一代。 */
+function replaceRound(runtime: NotificationRuntime, phase: NotificationPhase): NotificationRound {
+  const old = runtime.round;
+  const round = newRound(phase);
+  runtime.round = round;
+  clearTimer(runtime);
+  old.abort.abort();
+  old.handle?.close();
+  runtime.caughtUp = false;
   emit(runtime);
+  return round;
 }
 
 function stopLoop(runtime: NotificationRuntime): void {
   runtime.started = false;
-  clearTimer(runtime);
-  if (runtime.streamHandle !== null) {
-    runtime.streamHandle.close();
-    runtime.streamHandle = null;
-  }
-  if (runtime.visibilityOff !== null) {
-    runtime.visibilityOff();
-    runtime.visibilityOff = null;
-  }
-  setPolling(runtime, false);
+  runtime.visibilityOff?.();
+  runtime.visibilityOff = null;
+  runtime.retryAt = 0;
+  runtime.reading = new Set();
+  runtime.refresh = false;
+  replaceRound(runtime, 'stopped');
 }
 
-async function fetchPage(
-  runtime: NotificationRuntime,
-  options?: WebchatRequestOptions
+function applyFailure(runtime: NotificationRuntime, error: unknown): void {
+  const { core } = runtime;
+  core.errorCode = error instanceof NotificationStateError ? error.code : webchatErrorCode(error);
+  if (core.loadState !== 'ready') core.loadState = 'failed';
+  if (isWebchatAuthError(error)) stopLoop(runtime);
+  else emit(runtime);
+}
+
+function active(runtime: NotificationRuntime, round: NotificationRound): boolean {
+  return runtime.round === round && !runtime.visibility.hidden();
+}
+
+function pollDelay(runtime: NotificationRuntime): number {
+  return notificationPollDelayMs(runtime.deps.config.limits().notification_poll_sec, runtime.random());
+}
+
+/** 就绪超时、降级轮询、流重试共用唯一的定时器。 */
+function schedule(runtime: NotificationRuntime, action: () => void, immediate = false): void {
+  const round = runtime.round;
+  if (!runtime.started || !active(runtime, round)) return;
+  clearTimer(runtime);
+  runtime.timer = runtime.timers.setTimeout(() => {
+    if (round !== runtime.round) return;
+    runtime.timer = null;
+    if (runtime.visibility.hidden()) replaceRound(runtime, 'stopped');
+    else action();
+  }, immediate ? 0 : pollDelay(runtime));
+}
+
+function applyLive(runtime: NotificationRuntime, frame: NotificationFrame): void {
+  const { core } = runtime;
+  if (frame.item.seq <= core.cursor) return;
+  core.items = mergeNotificationItems(core.items, [frame.item], runtime.deps.maxItems);
+  core.cursor = frame.item.seq;
+  core.unreadCount = unreadBadgeCount(frame.unread);
+}
+
+/** 软删允许跳号。扫描进展、页边界和总数必须由 Owner 证明。 */
+function validatePage(page: WebchatNotificationPage, from: number, minimum: number): void {
+  const { through_seq: through, next_seq: next, unread_count: unread } = page;
+  if (
+    ![through, next, unread].every(Number.isSafeInteger) || unread < 0 ||
+    through < minimum || next > through || next < from || (next === from && next < through) ||
+    page.items.some(item => !Number.isSafeInteger(item.seq) || item.seq <= from || item.seq > next)
+  ) throw new NotificationStateError('NOTIFICATION_PAGE_INVALID');
+}
+
+/** 本轮先构造完整的有界窗口，覆盖首个水位后才可据缺席删除旧行。 */
+async function fetchWindow(
+  runtime: NotificationRuntime, round: NotificationRound, options?: WebchatRequestOptions
+): Promise<void> {
+  const { core, deps } = runtime;
+  const replace = round.phase === 'calibrating' || (round.phase === 'polling' && !!deps.stream);
+  let cursor = replace && core.items.length ? core.items[0].seq - 1 : core.cursor;
+  const signal = AbortSignal.any([
+    round.abort.signal, deps.identity.identitySignal(), ...(options?.signal ? [options.signal] : [])
+  ]);
+  let target: number | null = null;
+  let items: WebchatNotification[] = [];
+  let page: WebchatNotificationPage;
+  do {
+    page = await runtime.deps.client.notifications({
+      page: 1, page_size: notificationPageSize(deps.config.limits()), after_seq: cursor
+    }, { signal });
+    if (!active(runtime, round) || signal.aborted) return;
+    if (runtime.reading.size || runtime.refresh) {
+      runtime.refresh = true;
+      return;
+    }
+    validatePage(page, cursor, target ?? core.cursor);
+    target ??= page.through_seq;
+    items = mergeNotificationItems(items, page.items, deps.maxItems);
+    cursor = page.next_seq;
+  } while (replace && cursor < target);
+  if (cursor < core.cursor) return;
+  if (replace) {
+    const present = new Set(items.map(item => item.id));
+    core.items = core.items.filter(item => present.has(item.id));
+  }
+  core.items = mergeNotificationItems(core.items, items, deps.maxItems);
+  core.cursor = cursor;
+  core.unreadCount = unreadBadgeCount(page.unread_count);
+  core.loadState = 'ready';
+  core.errorCode = null;
+  runtime.caughtUp = replace || cursor >= page.through_seq;
+  if (round.phase === 'calibrating') round.phase = 'live';
+  for (const frame of [...round.buffer.values()].sort((a,b) => a.item.seq - b.item.seq)) {
+    applyLive(runtime, frame);
+  }
+  round.buffer.clear();
+  emit(runtime);
+}
+
+async function runSync(
+  runtime: NotificationRuntime, round: NotificationRound, options?: WebchatRequestOptions
 ): Promise<void> {
   try {
-    const page = await runtime.deps.client.notifications(
-      {
-        page: 1,
-        page_size: notificationPageSize(runtime.deps.config.limits()),
-        after_seq: runtime.core.cursor
-      },
-      { signal: options?.signal ?? runtime.deps.identity.identitySignal() }
-    );
-    applyPage(runtime, page);
+    await fetchWindow(runtime, round, options);
   } catch (error) {
+    if (!active(runtime, round)) return;
     applyFailure(runtime, error);
+    if (active(runtime, round) && round.phase === 'calibrating') fallback(runtime, false);
+  } finally {
+    round.inFlight = null;
   }
+  // 先发的页不能覆盖后到的写回执。所有写完成后至多补一轮。
+  if (runtime.refresh && !runtime.reading.size && active(runtime, round)) await syncOnce(runtime);
 }
 
-/** 一次增量同步（single-flight）：投影未就绪零请求并留稳定码。 */
 async function syncOnce(
   runtime: NotificationRuntime,
   options?: WebchatRequestOptions
@@ -473,83 +550,119 @@ async function syncOnce(
     emit(runtime);
     return currentSnapshot(runtime);
   }
-  if (runtime.inFlight !== null) {
-    await runtime.inFlight;
+  const round = runtime.round;
+  if (!active(runtime, round) || round.phase === 'opening' || round.phase === 'draining') {
     return currentSnapshot(runtime);
   }
-  if (runtime.core.loadState === 'idle') {
-    runtime.core.loadState = 'loading';
-    emit(runtime);
+  if (!round.inFlight && !runtime.reading.size) {
+    runtime.refresh = false;
+    round.inFlight = runSync(runtime, round, options);
+    if (runtime.core.loadState === 'idle') {
+      runtime.core.loadState = 'loading';
+      emit(runtime);
+    }
   }
-  runtime.inFlight = fetchPage(runtime, options);
-  try {
-    await runtime.inFlight;
-  } finally {
-    runtime.inFlight = null;
-  }
+  await round.inFlight;
   return currentSnapshot(runtime);
 }
 
-/** 排下一轮：未追平水位立即续拉；追平后按投影的抖动间隔。 */
-function scheduleNext(runtime: NotificationRuntime): void {
-  if (!runtime.started || !runtime.deps.config.ready()) return;
-  // 失败后按投影间隔重试，不能因为「未追平」立即空转；成功且未追平时才立即续拉。
-  const delay =
-    runtime.core.errorCode === null && !runtime.caughtUp
-      ? 0
-      : notificationPollDelayMs(runtime.deps.config.limits().notification_poll_sec, runtime.random());
-  runtime.timer = runtime.timers.setTimeout(() => {
-    runtime.timer = null;
-    void tick(runtime);
-  }, delay);
+/** 无流端口按原增量游标轮询。流暂不可用时重核保留窗口，然后仅重试订阅。 */
+async function poll(runtime: NotificationRuntime): Promise<void> {
+  const round = runtime.round;
+  await syncOnce(runtime);
+  if (!active(runtime, round)) return;
+  if (runtime.deps.stream) schedule(runtime, () => openStream(runtime));
+  else schedule(runtime, () => void poll(runtime), !runtime.core.errorCode && !runtime.caughtUp);
 }
 
-async function tick(runtime: NotificationRuntime): Promise<void> {
-  if (!runtime.started) return;
-  if (runtime.visibility.hidden()) {
-    setPolling(runtime, false);
+function fallback(runtime: NotificationRuntime, readNow: boolean): void {
+  replaceRound(runtime, 'polling');
+  if (readNow) void poll(runtime);
+  else schedule(runtime, () => openStream(runtime));
+}
+
+function streamFailed(runtime: NotificationRuntime, round: NotificationRound, error?: unknown): void {
+  if (!active(runtime, round)) return;
+  if (isWebchatStreamAuthError(error) || isWebchatAuthError(error)) {
+    resetRuntime(runtime);
     return;
   }
-  setPolling(runtime, true);
-  await syncOnce(runtime);
-  scheduleNext(runtime);
+  const invalidatedWrite = round.phase === 'live' && runtime.reading.size > 0;
+  if (round.phase === 'opening' || (Date.now() < runtime.retryAt && !invalidatedWrite)) {
+    fallback(runtime, true);
+    return;
+  }
+  runtime.retryAt = Date.now() + pollDelay(runtime);
+  // 单笔写回执仍在路上时即可重建。多笔等最后一笔落定，避免一次写一次重连。
+  if (runtime.reading.size > 1) replaceRound(runtime, 'draining');
+  else openStream(runtime);
 }
 
-/** 立即同步一次并重排定时器（前台同步/显式重试/启动共用）。 */
-function kick(runtime: NotificationRuntime): void {
-  clearTimer(runtime);
-  void tick(runtime);
+function receive(runtime: NotificationRuntime, round: NotificationRound, frame: NotificationFrame): void {
+  if (!active(runtime, round)) return;
+  if (round.phase === 'opening') return streamFailed(runtime, round);
+  if (frame.item.seq <= runtime.core.cursor) return;
+  if (round.phase === 'live') {
+    applyLive(runtime, frame);
+    emit(runtime);
+    return;
+  }
+  const prior = round.buffer.get(frame.item.seq);
+  if (round.phase !== 'calibrating' || (prior && prior.item.id !== frame.item.id) ||
+      (!prior && round.buffer.size >= runtime.deps.maxItems)) {
+    streamFailed(runtime, round, new NotificationStateError('NOTIFICATION_PAGE_INVALID'));
+    return;
+  }
+  if (!prior) round.buffer.set(frame.item.seq, frame);
 }
 
-/** 回前台同步会话状态：页面端口失败只上报，不影响通知同步本身。 */
-function notifyForeground(runtime: NotificationRuntime): void {
+function openStream(runtime: NotificationRuntime): void {
+  const stream = runtime.deps.stream;
+  if (!runtime.started || runtime.visibility.hidden() || !stream) return;
+  const round = replaceRound(runtime, 'opening');
+  schedule(runtime, () => streamFailed(runtime, round));
+  try {
+    const handle = stream.open(runtime.core.cursor, {
+      onReady: () => {
+        if (!active(runtime, round)) return;
+        if (round.phase !== 'opening') return streamFailed(runtime, round);
+        clearTimer(runtime);
+        round.phase = 'calibrating';
+        void syncOnce(runtime);
+      },
+      onNotification: (item, unread) => receive(runtime, round, { item, unread }),
+      onError: (error) => streamFailed(runtime, round, error)
+    });
+    if (active(runtime, round)) round.handle = handle;
+    else handle.close();
+  } catch (error) {
+    streamFailed(runtime, round, error);
+  }
+}
+
+function resume(runtime: NotificationRuntime): void {
+  if (runtime.visibility.hidden()) return;
+  if (runtime.deps.stream) openStream(runtime);
+  else fallback(runtime, true);
+}
+
+function onVisibilityChange(runtime: NotificationRuntime): void {
+  if (!runtime.started) return;
+  if (runtime.visibility.hidden()) {
+    replaceRound(runtime, 'stopped');
+    return;
+  }
   try {
     runtime.deps.activity?.foreground();
   } catch (error) {
     reportFailure(runtime, error);
   }
-}
-
-/** 可见性变化：隐藏即清定时器停在暂停态；回前台立即同步通知与会话状态。 */
-function onVisibilityChange(runtime: NotificationRuntime): void {
-  if (!runtime.started) return;
-  if (runtime.visibility.hidden()) {
-    clearTimer(runtime);
-    if (runtime.streamHandle !== null) {
-      runtime.streamHandle.close();
-      runtime.streamHandle = null;
-    }
-    setPolling(runtime, false);
-    return;
-  }
-  notifyForeground(runtime);
-  if (runtime.deps.stream !== undefined) void startWithStream(runtime);
-  else kick(runtime);
+  resume(runtime);
 }
 
 function requireNotificationId(notificationId: string): string {
-  const trimmed = notificationId?.trim() ?? '';
-  if (trimmed === '') throw new NotificationStateError('NOTIFICATION_REQUIRED');
+  const trimmed = notificationId.trim();
+  if (!trimmed) throw new NotificationStateError('NOTIFICATION_REQUIRED');
   return trimmed;
 }
 
@@ -569,60 +682,78 @@ function applyReadReceipt(
   );
 }
 
-async function markReadOnce(
-  runtime: NotificationRuntime,
-  notificationId: string,
-  options?: WebchatRequestOptions
+/** 点击与自动标读按精确 ID 认领。身份重置替换整份集合，迟到回执不能释放新主体的认领。 */
+async function markItems(
+  runtime: NotificationRuntime, ids: string[], options?: NotificationReadOptions
 ): Promise<NotificationSnapshot> {
-  const id = requireNotificationId(notificationId);
-  const item = runtime.core.items.find((entry) => entry.id === id);
-  if (item === undefined) throwLocal(runtime, 'NOTIFICATION_UNKNOWN');
-  if (item.read_at !== null || runtime.reading.has(id)) return currentSnapshot(runtime);
-  runtime.reading.add(id);
+  const { reading, deps } = runtime;
+  const claimed = ids.filter(id => !reading.has(id));
+  if (!claimed.length) return currentSnapshot(runtime);
+  for (const id of claimed) reading.add(id);
+  const signal = deps.identity.identitySignal();
   try {
-    const receipt = await runtime.deps.client.read(id, {
-      signal: options?.signal ?? runtime.deps.identity.identitySignal()
-    });
-    applyReadReceipt(runtime, receipt);
-    await syncOnce(runtime, options);
-  } catch (error) {
-    applyFailure(runtime, error);
-    reportFailure(runtime, error);
+    for (const id of claimed) {
+      if (runtime.reading !== reading || signal.aborted || options?.signal?.aborted) break;
+      if (options?.canRead && (!options.canRead() || runtime.visibility.hidden())) break;
+      if (!runtime.core.items.some(item => item.id === id && item.read_at === null)) continue;
+      try {
+        const receipt = await deps.client.read(id, { signal: options?.signal ?? signal });
+        if (runtime.reading !== reading || signal.aborted) break;
+        if (receipt.id !== id || typeof receipt.read_at !== 'string' || !receipt.read_at) {
+          throw new NotificationStateError('NOTIFICATION_UNKNOWN');
+        }
+        applyReadReceipt(runtime, receipt);
+        runtime.refresh = true;
+        emit(runtime);
+      } catch (error) {
+        if (runtime.reading !== reading || signal.aborted) break;
+        applyFailure(runtime, error);
+        reportFailure(runtime, error);
+        if (isWebchatAuthError(error)) break;
+      }
+    }
   } finally {
-    runtime.reading.delete(id);
+    for (const id of claimed) reading.delete(id);
+  }
+  if (runtime.reading === reading && !reading.size && !signal.aborted && !runtime.visibility.hidden()) {
+    if (runtime.round.phase === 'draining') openStream(runtime);
+    else if (runtime.refresh || runtime.round.phase === 'calibrating') await syncOnce(runtime);
   }
   return currentSnapshot(runtime);
 }
 
-/** 会话级已读：逐条写已读回执，最后只同步一次；失败保留未读并按稳定码上报。 */
+async function markReadOnce(
+  runtime: NotificationRuntime, notificationId: string, options?: WebchatRequestOptions
+): Promise<NotificationSnapshot> {
+  const id = requireNotificationId(notificationId);
+  const item = runtime.core.items.find(entry => entry.id === id);
+  if (!item) throwLocal(runtime, 'NOTIFICATION_UNKNOWN');
+  if (item.read_at !== null) return currentSnapshot(runtime);
+  return markItems(runtime, [id], options);
+}
+
 async function markConversationReadOnce(
-  runtime: NotificationRuntime,
-  conversationId: string,
-  options?: WebchatRequestOptions
+  runtime: NotificationRuntime, conversationId: string, options: ConversationReadOptions
 ): Promise<NotificationSnapshot> {
   const target = conversationId.trim();
-  if (target === '') throwLocal(runtime, 'NOTIFICATION_REQUIRED');
-  const ids = runtime.core.items
-    .filter((item) => item.conversation_id === target && item.read_at === null)
-    .map((item) => item.id);
-  if (ids.length === 0) return currentSnapshot(runtime);
-  const claimed = ids.filter((id) => !runtime.reading.has(id));
-  for (const id of claimed) runtime.reading.add(id);
-  try {
-    for (const id of claimed) {
-      const receipt = await runtime.deps.client.read(id, {
-        signal: options?.signal ?? runtime.deps.identity.identitySignal()
-      });
-      applyReadReceipt(runtime, receipt);
+  if (!target) throwLocal(runtime, 'NOTIFICATION_REQUIRED');
+  const items = runtime.core.items.filter(item => item.conversation_id === target);
+  const prompts = new Set(items.filter(item => item.kind === 'RUN_WAITING_INPUT').map(item => item.event_id));
+  const events = new Map<string, string>();
+  const answered = new Set<string>();
+  for (const message of options.messages) {
+    if (message.role !== 'ASSISTANT' || (!message.text && !message.attachments.length)) continue;
+    events.set(message.event_id, message.run_id);
+    if (message.run_id !== options.activeRunId && !prompts.has(message.event_id)) {
+      answered.add(message.run_id);
     }
-    await syncOnce(runtime, options);
-  } catch (error) {
-    applyFailure(runtime, error);
-    reportFailure(runtime, error);
-  } finally {
-    for (const id of claimed) runtime.reading.delete(id);
   }
-  return currentSnapshot(runtime);
+  // 任务回执引用内部事件，只能在任务结果链接实际可见后按通知 ID 标读。
+  const ids = items.filter(item => item.read_at === null && (item.kind === 'RUN_COMPLETED'
+    ? answered.has(item.run_id)
+    : item.kind === 'RUN_WAITING_INPUT' && item.event_id !== null && events.get(item.event_id) === item.run_id
+  )).map(item => item.id);
+  return markItems(runtime, ids, options);
 }
 
 async function openPreviewOnce(
@@ -651,6 +782,7 @@ async function openPreviewOnce(
     emit(runtime);
     return runtime.core.preview;
   } catch (error) {
+    if (epoch !== runtime.previewEpoch) return null;
     applyFailure(runtime, error);
     reportFailure(runtime, error);
     return null;
@@ -661,13 +793,11 @@ function resetRuntime(runtime: NotificationRuntime): void {
   stopLoop(runtime);
   runtime.previewEpoch += 1;
   releaseUrls(runtime);
-  runtime.reading.clear();
   runtime.core.items = [];
   runtime.core.cursor = 0;
   runtime.core.unreadCount = 0;
   runtime.core.loadState = 'idle';
   runtime.core.errorCode = null;
-  runtime.caughtUp = false;
   emit(runtime);
 }
 
@@ -685,12 +815,12 @@ function createRuntime(deps: NotificationControllerDeps): NotificationRuntime {
       unreadCount: 0,
       cursor: 0,
       errorCode: null,
-      polling: false,
       preview: null
     },
     listeners: new Set(),
     cached: null,
-    inFlight: null,
+    refresh: false,
+    retryAt: 0,
     timer: null,
     started: false,
     caughtUp: false,
@@ -698,75 +828,10 @@ function createRuntime(deps: NotificationControllerDeps): NotificationRuntime {
     urls: new Set(),
     reading: new Set(),
     visibilityOff: null,
-    streamHandle: null
+    round: newRound('stopped')
   };
 }
 
-/** 打开 SSE 通知流：完整 DTO + 服务端 unread_count 直接并入；出错回退到有界轮询。 */
-function openStream(runtime: NotificationRuntime): void {
-  const stream = runtime.deps.stream;
-  if (stream === undefined) return;
-  if (runtime.streamHandle !== null) runtime.streamHandle.close();
-  clearTimer(runtime);
-  // SSE 建流后常规轮询停跑；断流时 onError 才恢复有界轮询。
-  setPolling(runtime, false);
-  runtime.streamHandle = stream.open(
-    runtime.core.cursor,
-    {
-      onOpen: () => {
-        runtime.core.loadState = 'ready';
-        runtime.core.errorCode = null;
-        runtime.caughtUp = true;
-        setPolling(runtime, false);
-        emit(runtime);
-      },
-      onNotification: (notification, unreadCount) => {
-        runtime.core.items = mergeNotificationItems(
-          runtime.core.items,
-          [notification],
-          runtime.deps.maxItems
-        );
-        runtime.core.cursor = Math.max(runtime.core.cursor, notification.seq);
-        runtime.core.unreadCount = unreadBadgeCount(unreadCount);
-        runtime.core.loadState = 'ready';
-        runtime.core.errorCode = null;
-        runtime.caughtUp = true;
-        setPolling(runtime, false);
-        emit(runtime);
-      },
-      onError: () => {
-        if (runtime.streamHandle !== null) {
-          runtime.streamHandle.close();
-          runtime.streamHandle = null;
-        }
-        setPolling(runtime, false);
-        // 流断开：退回有界轮询，保证不静默丢通知；下次 start/回前台再尝试 SSE。
-        kick(runtime);
-      }
-    },
-    { snapshotReady: runtime.caughtUp }
-  );
-}
-
-
-/**
- * SSE 启动：先取一次 REST 权威快照（条目/未读/游标），再开 live 流。
- *
- * 这样 gateway 才能在 `after_seq >= watermark` 时跳过回填；初始快照失败时留在有界轮询，
- * 不把「未知水位」当成「已追平」。
- */
-async function startWithStream(runtime: NotificationRuntime): Promise<void> {
-  setPolling(runtime, true);
-  const snapshot = await syncOnce(runtime);
-  if (!runtime.started || runtime.visibility.hidden()) return;
-  if (snapshot.errorCode !== null) {
-    scheduleNext(runtime);
-    return;
-  }
-  openStream(runtime);
-}
-
-/** 启动通知：有流端口时先 REST 快照再 SSE；否则走有界轮询。 */
 function startPolling(runtime: NotificationRuntime): void {
   if (runtime.started) return;
   if (!runtime.deps.config.ready()) {
@@ -776,14 +841,7 @@ function startPolling(runtime: NotificationRuntime): void {
   }
   runtime.started = true;
   runtime.visibilityOff = runtime.visibility.subscribe(() => onVisibilityChange(runtime));
-  if (runtime.deps.stream !== undefined) {
-    void startWithStream(runtime).catch((error: unknown) => {
-      reportFailure(runtime, error);
-      kick(runtime);
-    });
-  } else {
-    kick(runtime);
-  }
+  resume(runtime);
 }
 
 function closePreviewRuntime(runtime: NotificationRuntime): void {
@@ -812,10 +870,7 @@ export function createNotificationController(
       };
     },
     start: () => startPolling(runtime),
-    stop: () => {
-      stopLoop(runtime);
-      emit(runtime);
-    },
+    stop: () => stopLoop(runtime),
     sync: (options) => syncOnce(runtime, options),
     retry: (options) => syncOnce(runtime, options),
     markRead: (notificationId, options) => markReadOnce(runtime, notificationId, options),
@@ -859,8 +914,7 @@ export interface NotificationsController {
   sync(): void;
   retry(): void;
   markRead(notificationId: string): void;
-  /** 活跃会话的未读整体标读：页面在“选中且可见”时调用。 */
-  markConversationRead(conversationId: string): void;
+  markConversationRead(conversationId: string, options: ConversationReadOptions): void;
   openPreview(attachment: WebchatAttachment, conversationId: string): void;
   closePreview(): void;
 }
@@ -992,8 +1046,8 @@ export function useNotifications(
     [service]
   );
   const markConversationRead = useCallback(
-    (conversationId: string) => {
-      fireAndForget(service.markConversationRead(conversationId));
+    (conversationId: string, options: ConversationReadOptions) => {
+      fireAndForget(service.markConversationRead(conversationId, options));
     },
     [service]
   );

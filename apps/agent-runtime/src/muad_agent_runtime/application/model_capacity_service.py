@@ -13,7 +13,7 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -22,9 +22,21 @@ import sqlalchemy as sa
 from muad_agent_core.model.reservation import reserve_or_release
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_common import process_settings
-from muad_common.redis_client import RedisConfigError, create_redis_client
+from muad_common import SharedSettings, process_settings
+from muad_common.redis_client import (
+    RedisCache,
+    RedisClient,
+    RedisConfigError,
+    close_redis_cache,
+    create_redis_client,
+    redis_cache_key,
+    split_cluster_seeds,
+)
+from muad_contracts import TaskCapacityReservationRequest
 from muad_contracts.model_control import (
+    CapacityReason,
+    ModelAttemptFact,
+    ModelAttemptRef,
     ModelControlRetention,
     ReservationRouting,
     reservation_id_for,
@@ -72,7 +84,8 @@ from ..metrics import (
     record_latency,
     record_outcome,
 )
-from .model_completion_evidence import AuditCallback, CompletionEvidenceWriter
+from .async_tools.task_facts import require_task_execution
+from .model_completion_evidence import AuditCallback, CompletionEvidenceWriter, CompletionWriteResult
 
 if TYPE_CHECKING:
     from .model_allocator import ModelDispatchPolicy
@@ -134,6 +147,10 @@ class CapacityRenewal:
     state: str
 
 
+class SuccessReplayPending(AppError):
+    """PG 已确认本次成功，Redis 槽位仍须按原尝试对账。"""
+
+
 @dataclass(slots=True)
 class _ReserveAttempt:
     """一次 reserve 的中间状态：异常路径据此决定是否释放未提交预占。"""
@@ -191,11 +208,15 @@ def process_pool_lock_gate(limit: int = 64) -> PoolLockGate:
     return gate
 
 
-_DEFAULT_STORES: dict[tuple[int, str, str, str], ModelControlRedisStore] = {}
+_DEFAULT_STORES: RedisCache[ModelControlRedisStore] = {}
 
 
-def _create_model_control_client(settings: Any, seeds: str) -> Any:
-    seed_list = [item.strip() for item in seeds.split(",") if item.strip()]
+async def close_model_control_stores() -> None:
+    await close_redis_cache(_DEFAULT_STORES)
+
+
+def _create_model_control_client(settings: SharedSettings, seeds: str) -> RedisClient:
+    seed_list = split_cluster_seeds(seeds)
     if settings.redis_mode != "standalone":
         return create_redis_client(
             settings.redis_url,
@@ -205,11 +226,11 @@ def _create_model_control_client(settings: Any, seeds: str) -> Any:
             max_connections=settings.redis_max_connections,
         )
     pool = BlockingConnectionPool.from_url(
-        settings.redis_url,
+        settings.require_redis_url(),
         decode_responses=True,
         max_connections=settings.redis_max_connections,
     )
-    return Redis(connection_pool=pool)
+    return Redis.from_pool(pool)
 
 
 def default_model_control_store() -> ModelControlRedisStore:
@@ -217,20 +238,17 @@ def default_model_control_store() -> ModelControlRedisStore:
     settings = process_settings()
     if not settings.redis_url:
         raise ModelControlUnavailable("redis_not_configured")
+    seeds = settings.redis_cluster_seeds or ""
+    key = redis_cache_key(settings.redis_url, settings.redis_mode, seeds)
+    cached = _DEFAULT_STORES.get(key)
+    if cached is not None:
+        return cached[0]
     try:
-        loop_id = id(asyncio.get_running_loop())
-    except RuntimeError:
-        loop_id = 0
-    seeds = str(settings.redis_cluster_seeds or "")
-    key = (loop_id, settings.redis_url, str(settings.redis_mode), seeds)
-    store = _DEFAULT_STORES.get(key)
-    if store is None:
-        try:
-            client = _create_model_control_client(settings, seeds)
-        except (RedisConfigError, ValueError) as exc:
-            raise ModelControlUnavailable(type(exc).__name__) from exc
-        store = ModelControlRedisStore(cast(Any, client))
-        _DEFAULT_STORES[key] = store
+        client = _create_model_control_client(settings, seeds)
+    except (RedisConfigError, ValueError) as exc:
+        raise ModelControlUnavailable(type(exc).__name__) from exc
+    store = ModelControlRedisStore(client)
+    _DEFAULT_STORES[key] = store, client
     return store
 
 
@@ -274,15 +292,19 @@ def _map_control_error(exc: BaseException) -> AppError:
     except ValueError:
         code = ErrorCode.COMMON_INTERNAL_ERROR
     if code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE:
-        reason = getattr(exc, "reason", None) or "NO_CAPACITY"
-        return AppError(code, data={"reason": reason})
+        reason = CapacityReason.CONTROL_UNAVAILABLE
+        if isinstance(exc, ModelControlRejected):
+            reason = CapacityReason.parse(exc.reason if exc.code == code else exc.code)
+        return AppError(code, data={"reason": reason.value})
     return AppError(code)
 
 
 def _map_evidence_error(exc: EvidenceRejected) -> AppError:
     reason = exc.reason
     if reason == "EVIDENCE_REPLAY_PENDING":
-        return AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE, data={"reason": "EVIDENCE_PENDING"})
+        return AppError(
+            ErrorCode.MODEL_CAPACITY_UNAVAILABLE, data={"reason": CapacityReason.EVIDENCE_PENDING.value},
+        )
     if reason == "EVIDENCE_NOT_FOUND":
         return AppError(ErrorCode.COMMON_NOT_FOUND)
     if reason == "EVIDENCE_DEADLINE_EXPIRED":
@@ -315,9 +337,18 @@ def _task_actor(owner: ModelCallOwner, actor: uuid.UUID | None) -> uuid.UUID | N
     return None
 
 
-def _verify_request_target(
-    request: ModelCapacityReservationRequest, candidate: Candidate
-) -> None:
+async def _read_explicit_candidate(
+    reader: ModelConfigReader, tenant_id: str, request: ModelCapacityReservationRequest
+) -> Candidate:
+    try:
+        candidate = await reader.read_task_candidate(
+            tenant_id=tenant_id,
+            model_id=request.model_id,
+            deployment_id=request.deployment_id,
+            credential_id=request.credential_id,
+        )
+    except ModelConfigMissing as exc:
+        raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
     if (
         candidate.deployment_id != request.deployment_id
         or candidate.credential_id != request.credential_id
@@ -329,6 +360,7 @@ def _verify_request_target(
         or candidate.quota_group_id != request.quota_group_id
     ):
         raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED)
+    return candidate
 
 
 def _require_grant_identity(
@@ -336,7 +368,7 @@ def _require_grant_identity(
     routing: ReservationRouting,
     request: ModelCapacityReservationRequest,
     actor_user_id: uuid.UUID | None,
-    explicit: bool,
+    configured: tuple[Candidate, ...],
 ) -> None:
     if (
         routing.call_attempt_id != request.call_attempt_id
@@ -347,12 +379,12 @@ def _require_grant_identity(
         or routing.task_actor_user_id != actor_user_id
     ):
         raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
-    if explicit and (
-        routing.deployment_id != request.deployment_id
-        or routing.credential_id != request.credential_id
-        or routing.credential_revision != request.credential_revision
-        or routing.key_resource_id != request.key_resource_id
-        or routing.quota_group_id != request.quota_group_id
+    if not any(
+        item.enabled and item.deployment_id == routing.deployment_id
+        and item.credential_id == routing.credential_id
+        and item.credential_revision == routing.credential_revision
+        and item.key_resource_id == routing.key_resource_id
+        and item.quota_group_id == routing.quota_group_id for item in configured
     ):
         raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
 
@@ -463,6 +495,38 @@ class ModelControlService:
             return self._redis_store
         return default_model_control_store()
 
+    async def verify_attempts(
+        self, *, tenant_id: str, owner: TaskCallOwner | RunCallOwner, attempts: tuple[ModelAttemptRef, ...],
+        actor_user_id: uuid.UUID | None = None, read_session: AsyncSession | None = None,
+    ) -> dict[uuid.UUID, ModelAttemptFact]:
+        """Exceptional recovery only. No routing lookup, capacity mutation or per-attempt query."""
+        async with (nullcontext(read_session) if read_session is not None else self._sessions()()) as session:
+            if isinstance(owner, TaskCallOwner):
+                if actor_user_id is None:
+                    raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+                await require_task_execution(
+                    session, tenant_id=tenant_id, task_execution_id=owner.task_execution_id,
+                    actor_user_id=actor_user_id,
+                )
+            records = await ModelCallEvidenceStore(retention=self._retention).get_batch(
+                session, tenant_id=tenant_id, call_attempt_ids=[ref.call_attempt_id for ref in attempts],
+            )
+        facts: dict[uuid.UUID, ModelAttemptFact] = {}
+        for ref in attempts:
+            record = records.get(ref.call_attempt_id)
+            if (
+                record is None or record.owner_type != owner.kind or record.owner_id != _owner_id(owner)
+                or record.task_actor_user_id != actor_user_id or record.model_id != ref.model_id
+                or record.deadline_at != _dt(_ms(ref.deadline_at))
+                or (isinstance(owner, TaskCallOwner) and record.workload != "BACKGROUND")
+            ):
+                facts[ref.call_attempt_id] = ModelAttemptFact(state="UNVERIFIED")
+            else:
+                facts[ref.call_attempt_id] = ModelAttemptFact.model_validate({
+                    "state": record.state, "outcome": record.outcome,
+                })
+        return facts
+
     async def reserve(
         self,
         *,
@@ -477,7 +541,6 @@ class ModelControlService:
         """reserve：配置 FOR SHARE → Redis RESERVE → 同事务 evidence 提交。"""
         selected_policy = policy or _default_policy()
         actor = _task_actor(request.owner, task_actor_user_id)
-        explicit = candidates is None
 
         async def resolver(
             session: AsyncSession,
@@ -492,31 +555,11 @@ class ModelControlService:
                 )
                 if request.workload != "BACKGROUND":
                     raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-            if explicit:
-                try:
-                    candidate = await reader.read_task_candidate(
-                        tenant_id=tenant_id,
-                        model_id=request.model_id,
-                        deployment_id=request.deployment_id,
-                        credential_id=request.credential_id,
-                    )
-                except ModelConfigMissing as exc:
-                    raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
-                _verify_request_target(request, candidate)
+            if candidates is None:
+                candidate = await _read_explicit_candidate(reader, tenant_id, request)
                 return request, (candidate,)
-            assert candidates is not None
-            refs = [
-                item
-                if isinstance(item, MemberRef)
-                else MemberRef(
-                    deployment_id=item.deployment_id,
-                    credential_id=item.credential_id,
-                    weight=item.weight,
-                )
-                for item in candidates
-            ]
             configured = await reader.read_candidates_for_reserve(
-                tenant_id=tenant_id, model_id=request.model_id, members=refs
+                tenant_id=tenant_id, model_id=request.model_id, members=tuple(candidates)
             )
             if not configured or not any(candidate.enabled for candidate in configured):
                 raise AppError(ErrorCode.CREDENTIAL_MISSING)
@@ -528,9 +571,51 @@ class ModelControlService:
             resolver=resolver,
             policy=selected_policy,
             actor_user_id=actor,
-            explicit=explicit,
             request_owner_hint=request,
             wait_since=wait_since,
+        )
+
+    async def reserve_task(
+        self, *, tenant_id: str, actor_user_id: uuid.UUID, request: TaskCapacityReservationRequest,
+    ) -> CapacityReservation:
+        execution_id = request.owner.task_execution_id
+
+        async def resolver(
+            session: AsyncSession,
+        ) -> tuple[ModelCapacityReservationRequest, tuple[Candidate, ...]]:
+            await _authorize_task(
+                session, tenant_id=tenant_id, task_execution_id=execution_id, actor_user_id=actor_user_id,
+            )
+            members = [MemberRef(m.deployment_id, m.credential_id, m.weight) for m in request.members]
+            configured = await ModelConfigReader(session).read_candidates_for_reserve(
+                tenant_id=tenant_id, model_id=request.model_id, members=members,
+            )
+            if len(configured) != len(members):
+                raise AppError(ErrorCode.COMMON_NOT_FOUND)
+            versions = {m.deployment_id: m.revision for m in request.members}
+            if any(c.credential_revision != versions[c.deployment_id] for c in configured):
+                raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED)
+            if not any(c.enabled for c in configured):
+                raise AppError(ErrorCode.CREDENTIAL_MISSING)
+            first = configured[0]
+            return ModelCapacityReservationRequest(
+                call_attempt_id=request.call_attempt_id,
+                model_id=request.model_id,
+                deployment_id=first.deployment_id,
+                credential_id=first.credential_id,
+                credential_revision=first.credential_revision,
+                key_resource_id=first.key_resource_id,
+                quota_group_id=first.quota_group_id,
+                owner=TaskCallOwner(task_execution_id=execution_id),
+                workload="BACKGROUND",
+                deadline_at=request.deadline_at,
+                reserved_tokens=request.reserved_tokens,
+            ), configured
+
+        return await self._reserve_flow(
+            tenant_id=tenant_id, lease_owner=f"{TASK_LEASE_OWNER_PREFIX}{execution_id}",
+            resolver=resolver, policy=_default_policy(), actor_user_id=actor_user_id,
+            request_owner_hint=None, wait_since=None,
         )
 
     async def reserve_probe(
@@ -578,7 +663,6 @@ class ModelControlService:
             resolver=resolver,
             policy=_default_policy(),
             actor_user_id=None,
-            explicit=True,
             request_owner_hint=None,
             wait_since=None,
         )
@@ -591,7 +675,6 @@ class ModelControlService:
         resolver: SessionResolver,
         policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
-        explicit: bool,
         request_owner_hint: ModelCapacityReservationRequest | None,
         wait_since: datetime | None,
     ) -> CapacityReservation:
@@ -605,7 +688,6 @@ class ModelControlService:
                 resolver=resolver,
                 policy=policy,
                 actor_user_id=actor_user_id,
-                explicit=explicit,
                 wait_since=wait_since,
             )
             grant = attempt.grant
@@ -640,7 +722,6 @@ class ModelControlService:
         resolver: SessionResolver,
         policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
-        explicit: bool,
         wait_since: datetime | None,
     ) -> None:
         async with self._gate.hold():
@@ -653,7 +734,6 @@ class ModelControlService:
                     resolver=resolver,
                     policy=policy,
                     actor_user_id=actor_user_id,
-                    explicit=explicit,
                     wait_since=wait_since,
                 )
 
@@ -667,7 +747,6 @@ class ModelControlService:
         resolver: SessionResolver,
         policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
-        explicit: bool,
         wait_since: datetime | None,
     ) -> None:
         try:
@@ -680,7 +759,6 @@ class ModelControlService:
                     resolver=resolver,
                     policy=policy,
                     actor_user_id=actor_user_id,
-                    explicit=explicit,
                     wait_since=wait_since,
                 )
                 # 从 COMMIT 开始，取消或丢失回执都不能再按回滚直接归还 Redis 容量。
@@ -700,7 +778,6 @@ class ModelControlService:
         resolver: SessionResolver,
         policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
-        explicit: bool,
         wait_since: datetime | None,
     ) -> None:
         request, configured = await resolver(session)
@@ -719,7 +796,7 @@ class ModelControlService:
             routing=grant.routing,
             request=request,
             actor_user_id=actor_user_id,
-            explicit=explicit,
+            configured=configured,
         )
         record = _evidence_record(
             tenant_id=tenant_id,
@@ -1040,22 +1117,38 @@ class ModelControlService:
             ModelCallEvidenceStore(retention=self._retention), self._sessions
         )
         result = await writer.finalize(request, audit=audit)
-        settled = await store.settle(
-            tenant_id,
-            call_attempt_id=call_attempt_id,
-            epoch=settlement.epoch,
-            lease_owner=settlement.lease_owner,
-            outcome=result.outcome,
-            usage=result.usage,
-            trusted_evidence=result.outcome in {"NOT_SENT", "ADMIN_SETTLED"},
-            retention_until_ms=_ms(result.retention_until),
-            routing=routing,
-        )
+        return await self._publish_settlement(store, routing, request, result)
+
+    @staticmethod
+    async def _publish_settlement(
+        store: ModelControlRedisStore,
+        routing: ReservationRouting,
+        request: EvidenceFinalization,
+        result: CompletionWriteResult,
+    ) -> CapacityRelease:
+        try:
+            settled = await store.settle(
+                request.tenant_id,
+                call_attempt_id=request.call_attempt_id,
+                epoch=request.epoch,
+                lease_owner=request.lease_owner,
+                outcome=result.outcome,
+                usage=result.usage,
+                trusted_evidence=result.outcome in {"NOT_SENT", "ADMIN_SETTLED"},
+                retention_until_ms=_ms(result.retention_until),
+                routing=routing,
+            )
+        except ModelControlUnavailable as exc:
+            if not (result.committed and result.outcome == request.outcome == "SUCCEEDED"):
+                raise
+            error = _map_control_error(exc)
+            record_outcome(MODEL_SETTLEMENT_METRIC, error.code)
+            raise SuccessReplayPending(error.code, data=error.data) from exc
         record_outcome(MODEL_SETTLEMENT_METRIC, settled.state)
         return CapacityRelease(
             reservation_id=routing.reservation_id,
-            call_attempt_id=call_attempt_id,
-            epoch=settlement.epoch,
+            call_attempt_id=request.call_attempt_id,
+            epoch=request.epoch,
             state=settled.state,
             released=settled.released,
         )
@@ -1277,6 +1370,7 @@ __all__ = [
     "PROBE_LEASE_OWNER",
     "PoolLockGate",
     "QUOTA_WINDOW_SECONDS",
+    "SuccessReplayPending",
     "TASK_LEASE_OWNER_PREFIX",
     "default_model_control_store",
     "process_pool_lock_gate",

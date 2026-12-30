@@ -2,11 +2,13 @@
 
 import hashlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
+from muad_agent_core.tools.result import redact_tool_diagnostics
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
@@ -16,7 +18,7 @@ from muad_agent_core.tools.result_budget import (
 from muad_api import AppError, inc_counter
 from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
-from muad_contracts import OperationStatus, canonical_json
+from muad_contracts import CompletionMode, OperationStatus, canonical_json
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import select
@@ -48,8 +50,14 @@ from ..attachments.tool_results import (
 )
 from ..context_settings import compaction_settings_of
 from ..run_events import EventWriter
-from ..tool_result_receipts import lock_run_source
-from .continuation_service import ExecutionIdentity, ExecutionLeaseLost, ensure_execution, lock_execution
+from ..tool_result_receipts import RUN_TERMINAL, lock_run_source
+from .continuation_service import (
+    CONSUMABLE_TYPES,
+    ExecutionIdentity,
+    ExecutionLeaseLost,
+    ensure_execution,
+    lock_execution,
+)
 
 logger = get_logger(__name__)
 
@@ -68,17 +76,27 @@ def external_data(event_type: str, payload: Mapping[str, object]) -> str:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _InboxBatch:
+    run: RunRecord
+    rows: tuple[ToolResultInbox, ...]
+    budget: ToolResultBudget
+
+
 async def _read_batch(
-    factory: SessionFactory, identity: ExecutionIdentity, limit: int
-) -> tuple[RunRecord, tuple[ToolResultInbox, ...], ToolResultBudget] | None:
-    # Empty drains still validate the lease and frozen snapshot, without fetching policy JSON.
+    factory: SessionFactory, identity: ExecutionIdentity, limit: int, ready: sa.ColumnElement[bool],
+) -> tuple[_InboxBatch | None, bool]:
+    if isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise ValueError("batch limit must be in 1..100")
+    # Probe the cursor only on the empty side of the join. A publish always requires a fresh read.
+    needs_read = sa.case((ToolResultInbox.id.is_(None), ready), else_=sa.true())
     statement = (
-        select(RunRecord, ToolResultInbox, sa.func.statement_timestamp())
+        select(RunRecord, ToolResultInbox, sa.func.statement_timestamp(), needs_read)
         .options(load_only(
             RunRecord.tenant_id, RunRecord.conversation_id, RunRecord.snapshot_id,
             RunRecord.status, RunRecord.lease_owner, RunRecord.execution_epoch,
             RunRecord.lease_until, RunRecord.deadline_at,
-        ))
+        ), load_only(ToolResultInbox.operation_id, ToolResultInbox.payload_json))
         .join(RuntimeSnapshot, sa.and_(
             RuntimeSnapshot.id == RunRecord.snapshot_id,
             RuntimeSnapshot.tenant_id == RunRecord.tenant_id,
@@ -87,9 +105,9 @@ async def _read_batch(
         .outerjoin(ToolResultInbox, sa.and_(
             ToolResultInbox.tenant_id == RunRecord.tenant_id,
             ToolResultInbox.run_id == RunRecord.id,
-            ToolResultInbox.materialized.is_(False),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
+            ToolResultInbox.materialized == sa.false(),
+            ToolResultInbox.late == sa.false(),
+            ToolResultInbox.is_deleted == sa.false(),
         ))
         .where(
             RunRecord.id == identity.run_id,
@@ -103,22 +121,26 @@ async def _read_batch(
         batch = (await session.execute(statement)).all()
         if not batch:
             raise ExecutionLeaseLost("materialization source or snapshot missing")
-        run, first, instant = batch[0]
+        run, first, instant, has_events = batch[0]
         ensure_execution(run, identity, instant)
         if first is None:
-            return None
+            return None, bool(has_events)
         rows = tuple(row[1] for row in batch)
-        try:
-            policy_row = await RuntimeSnapshotStore(session).load_columns(
-                run.snapshot_id, identity.tenant_id, ("policy_json",)
-            )
-        except RuntimeSnapshotUnavailable as exc:
-            raise ExecutionLeaseLost("materialization snapshot missing") from exc
-        if policy_row is None:
-            raise ExecutionLeaseLost("materialization snapshot missing")
-        policy_json = policy_row["policy_json"]
-        frozen = compaction_settings_of(policy_json)
-    return run, rows, derive_tool_result_budget(frozen)
+        return _InboxBatch(run, rows, await _frozen_budget(session, run)), True
+
+
+async def _frozen_budget(session: AsyncSession, run: RunRecord) -> ToolResultBudget:
+    if run.snapshot_id is None:
+        raise ExecutionLeaseLost("materialization snapshot missing")
+    try:
+        policy_row = await RuntimeSnapshotStore(session).load_columns(
+            run.snapshot_id, run.tenant_id, ("policy_json",)
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise ExecutionLeaseLost("materialization snapshot missing") from exc
+    if policy_row is None:
+        raise ExecutionLeaseLost("materialization snapshot missing")
+    return derive_tool_result_budget(compaction_settings_of(policy_row["policy_json"]))
 
 
 async def materialize_results(
@@ -129,13 +151,49 @@ async def materialize_results(
     settings: ToolResultBudget | None = None,
     batch_limit: int = 16,
 ) -> tuple[CanonicalEvent, ...]:
-    if isinstance(batch_limit, bool) or not 1 <= batch_limit <= 100:
-        raise ValueError("batch limit must be in 1..100")
-    batch = await _read_batch(factory, identity, batch_limit)
+    batch, _ = await _read_batch(factory, identity, batch_limit, sa.false())
     if batch is None:
         return ()
-    run, rows, frozen = batch
-    budget, publisher = settings or frozen, writer or ArtifactResultWriter(process_settings().artifact_root)
+    return await _materialize_batch(factory, identity, batch, writer, settings)
+
+
+async def drain_results(
+    factory: SessionFactory, identity: ExecutionIdentity, cursor: int,
+    *, writer: ArtifactResultWriter | None, limit: int,
+) -> tuple[tuple[CanonicalEvent, ...], bool]:
+    events = select(CanonicalEvent).where(
+        CanonicalEvent.tenant_id == identity.tenant_id,
+        CanonicalEvent.run_id == identity.run_id,
+        CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
+        CanonicalEvent.seq > cursor,
+        CanonicalEvent.is_deleted.is_(False),
+    )
+    ready = events.with_only_columns(CanonicalEvent.id).exists()
+    batch, needs_read = await _read_batch(factory, identity, limit, ready)
+    if not needs_read:
+        return (), False
+    full = False
+    if batch is not None:
+        full = len(await _materialize_batch(factory, identity, batch, writer)) == limit
+    async with factory() as session:
+        statement = (
+            events.options(load_only(
+                CanonicalEvent.seq, CanonicalEvent.event_type, CanonicalEvent.payload_json,
+            ))
+            .order_by(CanonicalEvent.seq)
+            .limit(limit + 1)
+        )
+        rows = tuple(await session.scalars(statement))
+    return rows[:limit], full or len(rows) > limit
+
+
+async def _materialize_batch(
+    factory: SessionFactory, identity: ExecutionIdentity, batch: _InboxBatch,
+    writer: ArtifactResultWriter | None, settings: ToolResultBudget | None = None,
+) -> tuple[CanonicalEvent, ...]:
+    run, rows = batch.run, batch.rows
+    budget = settings or batch.budget
+    publisher = writer or ArtifactResultWriter(process_settings().artifact_root)
     prepared = PreparedToolResults()
     try:
         prepared = await _prepare(publisher, run, rows, budget)
@@ -307,6 +365,24 @@ async def _append_result(
         op.status, op.update_time = OperationStatus.MATERIALIZED, now
     return event
 
+
+def _background_ready(terminal: sa.ColumnElement[bool]) -> sa.ColumnElement[bool]:
+    # DETACH 可能在最后一次读取结果与 Run 收尾之间返回，保留回执原始的 late 标记。
+    detached = sa.exists().where(
+        ToolOperation.tenant_id == ToolResultInbox.tenant_id,
+        ToolOperation.run_id == ToolResultInbox.run_id,
+        ToolOperation.id == ToolResultInbox.operation_id,
+        ToolOperation.task_id == ToolResultInbox.task_id,
+        ToolOperation.completion_mode == CompletionMode.DETACH,
+        ToolOperation.status == OperationStatus.RESULT_RECEIVED,
+        ToolOperation.is_deleted == sa.false(),
+    )
+    return sa.or_(
+        ToolResultInbox.late == sa.true(),
+        sa.and_(ToolResultInbox.late == sa.false(), terminal, detached),
+    )
+
+
 async def _late_batch(
     factory: SessionFactory, limit: int
 ) -> tuple[tuple[RunRecord, tuple[ToolResultInbox, ...]], ...]:
@@ -330,7 +406,7 @@ async def _late_batch(
                     & (Conversation.tenant_id == RunRecord.tenant_id),
                 )
                 .where(
-                    ((ToolResultInbox.late) == sa.true()),
+                    _background_ready(RunRecord.status.in_(RUN_TERMINAL)),
                     ((ToolResultInbox.materialized) == sa.false()),
                     ((ToolResultInbox.is_deleted) == sa.false()),
                     ((RunRecord.is_deleted) == sa.false()),
@@ -353,6 +429,30 @@ async def _late_batch(
     return tuple((run, tuple(inboxes)) for run, inboxes in grouped.values())
 
 
+async def _lock_background_rows(
+    session: AsyncSession, run: RunRecord, original: tuple[ToolResultInbox, ...],
+) -> tuple[ToolResultInbox, ...]:
+    rows = await session.scalars(
+        select(ToolResultInbox)
+        .where(
+            ToolResultInbox.id.in_([row.id for row in original]),
+            ToolResultInbox.tenant_id == run.tenant_id,
+            ToolResultInbox.run_id == run.id,
+            _background_ready(sa.literal(run.status in RUN_TERMINAL)),
+            sa.exists().where(
+                Conversation.id == run.conversation_id,
+                Conversation.tenant_id == run.tenant_id,
+                Conversation.is_deleted == sa.false(),
+            ),
+            ToolResultInbox.materialized == sa.false(),
+            ToolResultInbox.is_deleted == sa.false(),
+        )
+        .order_by(ToolResultInbox.create_time, ToolResultInbox.id)
+        .with_for_update()
+    )
+    return tuple(rows)
+
+
 async def _commit_late(
     factory: SessionFactory,
     run: RunRecord,
@@ -367,30 +467,7 @@ async def _commit_late(
             if str(exc.code) == str(ErrorCode.TOOL_RESULT_BINDING_MISMATCH):
                 return set()
             raise
-        conversation = await session.scalar(
-            select(Conversation.id).where(
-                Conversation.id == run.conversation_id,
-                Conversation.tenant_id == run.tenant_id,
-                ((Conversation.is_deleted) == sa.false()),
-            )
-        )
-        if conversation is None:
-            return set()
-        rows = tuple(
-            await session.scalars(
-                select(ToolResultInbox)
-                .where(
-                    ToolResultInbox.id.in_([row.id for row in original]),
-                    ToolResultInbox.tenant_id == run.tenant_id,
-                    ToolResultInbox.run_id == run.id,
-                    ((ToolResultInbox.late) == sa.true()),
-                    ((ToolResultInbox.materialized) == sa.false()),
-                    ((ToolResultInbox.is_deleted) == sa.false()),
-                )
-                .order_by(ToolResultInbox.create_time, ToolResultInbox.id)
-                .with_for_update()
-            )
-        )
+        rows = await _lock_background_rows(session, locked_run, original)
         if not rows:
             return set()
         ops = {
@@ -420,7 +497,7 @@ async def _commit_late(
                 ops[row.operation_id],
                 prepared.references.get(str(row.id)),
                 now=now,
-                mark_operation=False,
+                mark_operation=not row.late,
             )
             committed.add(str(row.id))
     return committed
@@ -443,7 +520,7 @@ async def materialize_late_results(
     writer: ArtifactResultWriter | None = None,
     batch_limit: int = 16,
 ) -> int:
-    """物化 Run 已终态后到达的结果；不恢复执行、不续 lease。"""
+    """物化迟到回执与终态 Run 尚未消费的独立后台结果，不恢复执行或续租。"""
     if isinstance(batch_limit, bool) or not 1 <= batch_limit <= 100:
         raise ValueError("late materialization batch limit must be in 1..100")
     publisher = writer or ArtifactResultWriter(process_settings().artifact_root)
@@ -499,7 +576,8 @@ async def _existing_results(
         if checksum != "sha256:" + hashlib.sha256(data).hexdigest() or size != len(data):
             raise ValueError("local result checksum mismatch")
         refs[key] = reference_payload(dict(
-            artifact_id=str(artifact_id), checksum=checksum, size=size, preview=preview or "",
+            artifact_id=str(artifact_id), checksum=checksum, size=size,
+            preview=redact_tool_diagnostics(preview or ""),
         ))
     return refs
 
@@ -537,9 +615,9 @@ async def materialize_local_round(
     factory: SessionFactory, run: RunRecord, events: dict[UUID, dict[str, Any]],
     writer: ArtifactResultWriter, budget: ToolResultBudget, inline_limit: int,
 ) -> dict[str, str]:
-    contents = {str(key): item["content"] for key, item in events.items()}
+    contents = {str(key): redact_tool_diagnostics(item["content"]) for key, item in events.items()}
     candidates = [
-        RoundCandidate(str(key), len(item["content"].encode()))
+        RoundCandidate(str(key), len(contents[str(key)].encode()))
         for key, item in events.items() if not item.get("inline_only")
     ]
     chosen = set(select_round_persists(
@@ -547,8 +625,8 @@ async def materialize_local_round(
         round_budget_bytes=budget.round_budget_bytes,
     ))
     selected = {
-        str(key): (item["tool_name"], item["content"]) for key, item in events.items()
-        if str(key) in chosen or len(item["content"].encode()) > inline_limit
+        str(key): (item["tool_name"], contents[str(key)]) for key, item in events.items()
+        if str(key) in chosen or len(contents[str(key)].encode()) > inline_limit
     }
     if not selected:
         return contents

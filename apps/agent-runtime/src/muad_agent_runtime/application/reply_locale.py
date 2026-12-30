@@ -35,7 +35,7 @@ def _locale_query(run: RunRecord, submission_id: uuid.UUID) -> sa.Select[tuple[s
         CanonicalEvent.submission_id == submission_id,
         CanonicalEvent.event_type == REPLY_LOCALE_RESOLVED,
         CanonicalEvent.stream_type == REPLY_LOCALE_STREAM_TYPE,
-        CanonicalEvent.is_deleted.is_(False),
+        CanonicalEvent.is_deleted == sa.false(),
     )
 
 

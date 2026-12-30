@@ -52,6 +52,7 @@ from .outputs import (
     apply_output_report,
     assess_skill_outputs,
     output_registration_report,
+    skill_tool_outcome,
 )
 from .package import SkillManifest, SkillPackage, SkillPackageError
 from .sandboxed import SandboxedSkillExecutor, build_sandboxed_skill_executor
@@ -93,6 +94,7 @@ __all__ = [
     "apply_output_report",
     "assess_skill_outputs",
     "output_registration_report",
+    "skill_tool_outcome",
     "CONTRACT_INVALID",
     "CONTRACT_MISSING",
     "SkillContractError",

@@ -16,7 +16,7 @@ from muad_skill_sdk.skill_package import SkillPackage
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ROOT / "skills"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "self_skill_release"
-RELEASES = {"self-skill-creator": "0.1.13", "self-skill-review": "0.1.14"}
+RELEASES = {"self-skill-creator": "0.1.13", "self-skill-review": "0.1.15"}
 ROLLBACK_FIXTURES = {
     "self-skill-creator": FIXTURES / "self-skill-creator-0.1.7.zip",
     "self-skill-review": FIXTURES / "self-skill-review-0.1.7.zip",

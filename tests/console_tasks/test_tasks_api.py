@@ -47,7 +47,7 @@ async def _seed_task(
                     snapshot_hash="sha256:" + "d" * 64,
                     idempotency_key=f"console-api-{task_id}",
                     execution_snapshot_schema_version=3,
-                    execution_snapshot_json={"schema_version": 3},
+                    execution_snapshot_json={"schema_version": 3, "skills": [{"name": "Frozen Skill"}]},
                     priority=100,
                     attempt=0,
                     max_attempts=3,
@@ -247,10 +247,7 @@ async def test_b127_forged_tenant_header_cannot_reach_other_tenant(
     assert [item["task_id"] for item in listing.json()["data"]["items"]] == [str(own)]
 
 
-async def test_b127_list_enriches_names_from_control_tables(
-    client: AsyncClient, task_tenant: TenantContext
-) -> None:
-    """名称权威源在 Console `control.*`：列表按本页 id 批查询补齐；未登记的 id 保持 null。"""
+async def _seed_named_task(task_tenant: TenantContext) -> uuid.UUID:
     from muad_console_platform.infrastructure.db import get_session_factory
     from muad_console_platform.infrastructure.models.control import (
         AgentDefinition,
@@ -290,9 +287,16 @@ async def test_b127_list_enriches_names_from_control_tables(
         )
         await session.commit()
 
-    named = await _seed_task(
+    return await _seed_task(
         task_tenant.tenant_id, agent_id=agent_id, actor_user_id=actor_id, skill_id=skill_id
     )
+
+
+async def test_b127_list_enriches_names_from_control_tables(
+    client: AsyncClient, task_tenant: TenantContext
+) -> None:
+    """名称权威源在 Console `control.*`：列表按本页 id 批查询补齐；未登记的 id 保持 null。"""
+    named = await _seed_named_task(task_tenant)
     unnamed = await _seed_task(task_tenant.tenant_id)
 
     listed = await client.get("/api/v1/tasks", headers={"X-Tenant-Id": task_tenant.tenant_id})
@@ -310,3 +314,12 @@ async def test_b127_list_enriches_names_from_control_tables(
     assert missing["actor_name"] is None
     assert missing["skill_name"] is None
     assert missing["skill_key"] is None
+
+    detail = (await client.get(f"/api/v1/tasks/{named}")).json()["data"]
+    assert detail["agent_name"] == "Policy Agent" and detail["actor_name"] == "Alice"
+    assert detail["skill_name"] == "Frozen Skill"
+    absent = (await client.get(f"/api/v1/tasks/{unnamed}")).json()["data"]
+    assert absent["agent_name"] is None and absent["actor_name"] is None
+    polling = (await client.get(f"/api/v1/tasks/{named}?include_names=false")).json()["data"]
+    assert "agent_name" not in polling and "actor_name" not in polling
+    assert polling["skill_name"] == "Frozen Skill"

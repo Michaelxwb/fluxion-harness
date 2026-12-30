@@ -11,7 +11,7 @@ import secrets
 import threading
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,13 +24,25 @@ from muad_platform_sdk.session.redis_manager import RedisPlatformSessionManager
 from muad_platform_sdk.skill_access import SkillPlatformContext
 from redis.asyncio import Redis
 
+from tests.sdk.platform_server import AuthPlatformServer
+
 ROOT = Path(__file__).resolve().parents[3]
 SESSION_CLI = ROOT / "packages/platform-sdk/src/muad_platform_sdk/session_cli.py"
-DEFAULT_SERVICE_TOKEN = "session-manager-internal-token"
+
+
+class ConsoleServer(ThreadingHTTPServer):
+    service_token: str
+    tenant_id: str
+    actor_user_id: str
+    platform: PlatformConfig
+    platform_id: str
+    credential: SecretValue
 
 
 class ConsoleStub(BaseHTTPRequestHandler):
     """执行期 Console 平台查询的记录桩。"""
+
+    server: ConsoleServer
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -104,8 +116,8 @@ class SessionChain:
     context: SkillPlatformContext
     redis: Redis
     manager: RedisPlatformSessionManager
-    console: ThreadingHTTPServer
-    platform_server: Any
+    console: ConsoleServer
+    platform_server: AuthPlatformServer
     tenant_id: str
     platform_id: str
     actor_user_id: str
@@ -125,12 +137,9 @@ class SessionChain:
     async def cleanup(self) -> None:
         manager = self.manager
         keys = await self.redis.smembers(manager.index)
-        if keys:
-            await self.redis.delete(*keys)
-        await self.redis.delete(manager.index, manager.epoch)
-        await self.redis.aclose()
-        _shutdown(self.console)
-        _shutdown(self.platform_server)
+        tracked = [manager.index, manager.epoch, *keys]
+        await self.redis.delete(*tracked)
+        assert await self.redis.exists(*tracked) == 0
 
 
 def _shutdown(server: ThreadingHTTPServer) -> None:
@@ -145,22 +154,9 @@ def _container_url(url: str) -> str:
     return urlunsplit((parts.scheme, f"{host}:{parts.port}" if parts.port else host, parts.path, "", ""))
 
 
-@asynccontextmanager
-async def open_session_chain(*, platform_key: str = "mssp") -> AsyncIterator[SessionChain]:
-    settings = SharedSettings()
-    if not settings.redis_url:
-        raise RuntimeError("REDIS_URL is required for session-manager integration tests")
-    redis = Redis.from_url(settings.redis_url)
-    await redis.ping()
-    registry = PlatformAdapterRegistry()
-    for adapter in (MSSAdapter(),):
-        registry.register(adapter)
-
-    from tests.sdk.platform_server import AuthPlatformServer
-
+def _platform(platform_key: str) -> tuple[AuthPlatformServer, PlatformConfig, SecretValue]:
     ak, sk = secrets.token_hex(12), secrets.token_hex(24)
     platform_server = AuthPlatformServer(("0.0.0.0", 0), ak, sk)
-    threading.Thread(target=platform_server.serve_forever, daemon=True).start()
     platform = PlatformConfig(
         key=platform_key,
         name="MSSP test platform",
@@ -171,46 +167,51 @@ async def open_session_chain(*, platform_key: str = "mssp") -> AsyncIterator[Ses
         credential_mode="USER_ONLY",
     )
     credential = SecretValue(value=json.dumps({"ak": ak, "sk": sk}), version="1")
+    return platform_server, platform, credential
 
-    tenant_id = "acc-session-" + uuid.uuid4().hex
-    platform_id = str(uuid.uuid4())
-    manager = RedisPlatformSessionManager(redis, registry, tenant_id=tenant_id, platform_id=platform_id)
-    console = ThreadingHTTPServer(("0.0.0.0", 0), ConsoleStub)
-    console.service_token = DEFAULT_SERVICE_TOKEN
-    console.tenant_id = tenant_id
-    console.actor_user_id = str(uuid.uuid4())
-    console.platform = platform
-    console.platform_id = platform_id
-    console.credential = credential
-    threading.Thread(target=console.serve_forever, daemon=True).start()
 
-    context = SkillPlatformContext(
-        tenant_id=tenant_id,
-        actor_user_id=console.actor_user_id,
-        execution_id=str(uuid.uuid4()),
-        execution_type="RUN",
-        platform_keys=(platform_key,),
-        console_url=f"http://127.0.0.1:{console.server_port}",
-        redis_url=settings.redis_url,
-        service_token=DEFAULT_SERVICE_TOKEN,
-    )
-    chain = SessionChain(
-        context=context,
-        redis=redis,
-        manager=manager,
-        console=console,
-        platform_server=platform_server,
-        tenant_id=tenant_id,
-        platform_id=platform_id,
-        actor_user_id=console.actor_user_id,
-        platform_key=platform_key,
-        console_url=f"http://127.0.0.1:{console.server_port}",
-        service_token=DEFAULT_SERVICE_TOKEN,
-    )
-    try:
+@asynccontextmanager
+async def open_session_chain(
+    *, platform_key: str = "mssp", tenant_id: str | None = None,
+) -> AsyncIterator[SessionChain]:
+    settings = SharedSettings()
+    if not settings.redis_url:
+        raise RuntimeError("REDIS_URL is required for session-manager integration tests")
+    if tenant_id is None:
+        tenant_id = "acc-session-" + uuid.uuid4().hex
+    registry = PlatformAdapterRegistry()
+    registry.register(MSSAdapter())
+    async with AsyncExitStack() as stack:
+        redis = Redis.from_url(settings.redis_url)
+        stack.push_async_callback(redis.aclose)
+        await redis.ping()
+        platform_server, platform, credential = _platform(platform_key)
+        threading.Thread(target=platform_server.serve_forever, daemon=True).start()
+        stack.callback(_shutdown, platform_server)
+        console = ConsoleServer(("0.0.0.0", 0), ConsoleStub)
+        console.tenant_id = tenant_id
+        console.actor_user_id = str(uuid.uuid4())
+        console.platform = platform
+        console.platform_id = str(uuid.uuid4())
+        console.credential = credential
+        console.service_token = secrets.token_hex(24)
+        threading.Thread(target=console.serve_forever, daemon=True).start()
+        stack.callback(_shutdown, console)
+        context = SkillPlatformContext(
+            tenant_id=tenant_id, actor_user_id=console.actor_user_id, execution_id=str(uuid.uuid4()),
+            execution_type="RUN", platform_keys=(platform_key,), redis_url=settings.redis_url,
+            console_url=f"http://127.0.0.1:{console.server_port}", service_token=console.service_token,
+        )
+        chain = SessionChain(
+            context=context, redis=redis, console=console, platform_server=platform_server,
+            manager=RedisPlatformSessionManager(
+                redis, registry, tenant_id=tenant_id, platform_id=console.platform_id,
+            ),
+            tenant_id=tenant_id, platform_id=console.platform_id, actor_user_id=console.actor_user_id,
+            platform_key=platform_key, service_token=console.service_token, console_url=context.console_url,
+        )
+        stack.push_async_callback(chain.cleanup)
         yield chain
-    finally:
-        await chain.cleanup()
 
 
 def write_skill_package(root: Path, *, name: str, platform: str, main: str) -> Path:

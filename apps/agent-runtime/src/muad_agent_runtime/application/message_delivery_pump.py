@@ -19,7 +19,7 @@ import asyncio
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from time import monotonic as _monotonic
 from typing import Any, Literal, Protocol, cast
@@ -36,7 +36,7 @@ from muad_contracts import (
     DeliveryRouteInput,
 )
 from muad_logging import get_logger
-from muad_message_delivery import judge_response
+from muad_message_delivery import delivery_evidence, judge_response
 from pydantic import JsonValue
 
 from ..infrastructure.db import SessionFactoryProvider
@@ -46,7 +46,6 @@ from ..infrastructure.gateway_delivery_client import (
 )
 from ..infrastructure.models.runtime import (
     MessageDelivery,
-    MessageDeliveryAttempt,
     RunInterrupt,
     RunRecord,
 )
@@ -58,6 +57,7 @@ from ..metrics import (
     record_outcome,
     record_reason,
 )
+from .delivery_lease import DeliveryReceipt
 from .message_delivery import (
     MESSAGE_CANCELLED,
     MESSAGE_DEGRADED,
@@ -72,6 +72,7 @@ from .message_delivery import (
     MessageDeliveryLease,
     MessageDeliveryPayload,
     MessageDeliveryService,
+    confirm_unknown_delivery,
     delivery_payload_of,
     delivery_route_of_row,
     message_delivery_due_statement,
@@ -84,6 +85,7 @@ logger = get_logger(__name__)
 
 #: 耗尽结算只是维护动作，不需要跟领取同频；避免每 tick 扫全部 PENDING。
 SETTLE_INTERVAL_SEC = 30
+RECEIPT_LOOKBACK = timedelta(hours=1)
 
 #: 投递泵的单次 ACK 结局。NOT_SENT 经状态机转为 PENDING。
 MessageDeliveryOutcome = Literal[
@@ -200,6 +202,10 @@ class MessageDeliveryProtocolPort(Protocol):
 
 
 class MessageDeliverySenderPort(Protocol):
+    async def receipt(
+        self, intent: MessageDeliveryIntent, original: DeliveryReceipt,
+    ) -> MessageSendOutcome: ...
+
     async def send(
         self,
         intent: MessageDeliveryIntent,
@@ -210,6 +216,8 @@ class MessageDeliverySenderPort(Protocol):
 
 
 class MessageDeliveryTransportPort(Protocol):
+    async def receipt(self, request: DeliveryRequest) -> DeliveryResponse: ...
+
     async def deliver(
         self, request: DeliveryRequest, *, trace_id: str = ""
     ) -> DeliveryResponse: ...
@@ -234,6 +242,8 @@ class MessageDeliveryPump:
         self._wake = message_delivery_wake_hub().register()
         self._wakeup = wakeup
         self._last_settle_at: float | None = None
+        self._next_receipt_scan = 0.0
+        self._receipt_cursor: tuple[datetime, uuid.UUID] | None = None
 
     @property
     def policy(self) -> DeliveryPumpPolicy:
@@ -330,7 +340,59 @@ class MessageDeliveryPump:
             self._tasks[intent.delivery_id] = task
             task.add_done_callback(partial(self._finished, intent.delivery_id))
             started += 1
+        if self.free_slots and _monotonic() >= self._next_receipt_scan:
+            await self._check_unknown(min(self._policy.batch_size, self.free_slots))
         return started
+
+    async def _check_unknown(self, limit: int) -> None:
+        """只用空闲槽按页核实近期回执。缺少证据的旧行不能挡住后续消息。"""
+        order = (MessageDelivery.update_time, MessageDelivery.id)
+        query = sa.select(MessageDelivery).where(
+            MessageDelivery.status == MESSAGE_UNKNOWN,
+            MessageDelivery.is_deleted.is_(False),
+            MessageDelivery.delivery_result.is_not(None),
+            MessageDelivery.update_time >= sa.func.statement_timestamp() - RECEIPT_LOOKBACK,
+        ).order_by(*order).limit(limit + 1)
+        if self._receipt_cursor is not None:
+            query = query.where(sa.tuple_(*order) > self._receipt_cursor)
+        async with self._sessions()() as session:
+            rows = list(await session.scalars(query))
+        if len(rows) > limit:
+            last = rows[limit - 1]
+            self._receipt_cursor = (last.update_time, last.id)
+        else:
+            self._receipt_cursor = None
+            self._next_receipt_scan = _monotonic() + SETTLE_INTERVAL_SEC
+        for row in rows[:limit]:
+            if row.id in self._tasks:
+                continue
+            task = asyncio.create_task(self._check_receipt(row), name=f"message-receipt:{row.id}")
+            self._tasks[row.id] = task
+            task.add_done_callback(partial(self._finished, row.id))
+
+    async def _check_receipt(self, row: MessageDelivery) -> None:
+        try:
+            if row.delivery_result is None:
+                return
+            receipt = DeliveryReceipt.from_json(row.delivery_result)
+            if (receipt.outcome != MESSAGE_UNKNOWN or receipt.attempt != row.attempt_count
+                    or receipt.lease_epoch != row.lease_epoch):
+                return
+            async with asyncio.timeout(self._policy.timeout_sec):
+                outcome = await self._sender.receipt(_intent(row), receipt)
+            if outcome.outcome not in (MESSAGE_DELIVERED, MESSAGE_DEGRADED):
+                return
+            async with self._sessions()() as session, session.begin():
+                confirmed = await confirm_unknown_delivery(
+                    session, row, receipt, outcome=outcome.outcome, result=outcome.result,
+                )
+            if confirmed:
+                record_outcome(CHANNEL_DELIVERY_METRIC, outcome.outcome)
+                logger.info("message_delivery_receipt_confirmed delivery_id=%s", row.id)
+        except (AppError, ValueError, DeliveryUnavailableError, TimeoutError) as exc:
+            record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "receipt_unavailable")
+            logger.warning("message_delivery_receipt_unavailable delivery_id=%s error=%s",
+                           row.id, type(exc).__name__)
 
     @db_stage_scope("bg:delivery")
     async def run_forever(self) -> None:
@@ -596,27 +658,7 @@ class GatewayMessageDeliverySender:
             return MessageSendOutcome(
                 outcome=MESSAGE_FAILED, result={"reason": "text_missing"}
             )
-        request = DeliveryRequest(
-            tenant_id=intent.tenant_id,
-            task_id=intent.owner_id if intent.owner_type == "TASK" else None,
-            delivery_key=intent.message_key,
-            route=intent.route,
-            message=message,
-            artifact_ids=[
-                attachment.artifact_id
-                for attachment in payload.attachments
-                if attachment.artifact_id is not None
-            ],
-            # A human question is addressed to the original message stream: the connector
-            # finishes that stream with the question, replacing the transient status bubble.
-            message_id=intent.message_id,
-            delivery_attempt_id=attempt_id,
-            delivery_epoch=lease_epoch,
-            target_key=intent.target_key,
-            agent_id=intent.agent_id,
-            platform_user_id=intent.platform_user_id,
-            file_only=payload.file_only,
-        )
+        request = _delivery_request(intent, intent.route, message, attempt_id, lease_epoch)
         try:
             response = await self._client.deliver(request)
         except DeliveryNotSentError as exc:
@@ -627,29 +669,61 @@ class GatewayMessageDeliverySender:
             return MessageSendOutcome(
                 outcome=MESSAGE_UNKNOWN, result={"reason": str(exc)}
             )
-        judgement = judge_response(
-            response, expected_attachments=len(intent.payload.attachments)
-        )
-        result: dict[str, JsonValue] = {
-            "parts": [part.model_dump(mode="json") for part in judgement.parts],
-            "deduplicated": response.deduplicated,
-        }
-        if judgement.reason_code is not None:
-            result["code"] = judgement.reason_code
-        if judgement.outcome == "DEGRADED":
-            result["fallback_url"] = response.fallback_url
-        mapping = {
-            "DELIVERED": MESSAGE_DELIVERED,
-            "DEGRADED": MESSAGE_DEGRADED,
-            "NOT_SENT": MESSAGE_NOT_SENT,
-            "FAILED": MESSAGE_FAILED,
-            "CANCELLED": MESSAGE_CANCELLED,
-            "UNKNOWN": MESSAGE_UNKNOWN,
-        }
-        return MessageSendOutcome(
-            outcome=cast(MessageDeliveryOutcome, mapping[judgement.outcome]),
-            result=result,
-        )
+        return _send_outcome(request, response)
+
+    async def receipt(
+        self, intent: MessageDeliveryIntent, original: DeliveryReceipt,
+    ) -> MessageSendOutcome:
+        message = _delivery_message(intent, intent.payload)
+        if intent.route is None or message is None:
+            return MessageSendOutcome(MESSAGE_UNKNOWN)
+        request = _delivery_request(intent, intent.route, message, original.attempt_id, original.lease_epoch)
+        return _send_outcome(request, await self._client.receipt(request), require_complete=True)
+
+
+def _delivery_request(
+    intent: MessageDeliveryIntent, route: DeliveryRouteInput, message: DeliveryMessage,
+    attempt_id: uuid.UUID, lease_epoch: int,
+) -> DeliveryRequest:
+    return DeliveryRequest(
+        tenant_id=intent.tenant_id,
+        task_id=intent.owner_id if intent.owner_type == "TASK" else None,
+        delivery_key=intent.message_key,
+        route=route,
+        message=message,
+        artifact_ids=[
+            attachment.artifact_id
+            for attachment in intent.payload.attachments
+            if attachment.artifact_id is not None
+        ],
+        # A human question is addressed to the original message stream: the connector
+        # finishes that stream with the question, replacing the transient status bubble.
+        message_id=intent.message_id,
+        delivery_attempt_id=attempt_id,
+        delivery_epoch=lease_epoch,
+        target_key=intent.target_key,
+        agent_id=intent.agent_id,
+        platform_user_id=intent.platform_user_id,
+        file_only=intent.payload.file_only,
+    )
+
+
+def _send_outcome(
+    request: DeliveryRequest, response: DeliveryResponse, *, require_complete: bool = False,
+) -> MessageSendOutcome:
+    count, text = delivery_evidence(request)
+    judgement = judge_response(
+        response, expected_attachments=count, expected_text=text, require_complete=require_complete,
+    )
+    result: dict[str, JsonValue] = {
+        "parts": [part.model_dump(mode="json") for part in judgement.parts],
+        "deduplicated": response.deduplicated,
+    }
+    if judgement.reason_code is not None:
+        result["code"] = judgement.reason_code
+    if judgement.outcome == "DEGRADED":
+        result["fallback_url"] = response.fallback_url
+    return MessageSendOutcome(outcome=judgement.outcome, result=result)
 
 
 async def deliver_registered_now(
@@ -689,13 +763,21 @@ async def deliver_registered_now(
         return MessageSendOutcome(
             outcome=_receipt_outcome(lease.state, lease.receipt), result=None
         )
-    deadline = datetime.now(UTC) + timedelta(seconds=wait_sec)
-    while datetime.now(UTC) < deadline:
+    return await wait_for_receipt(
+        sessions, tenant_id=intent.tenant_id, message_key=intent.message_key,
+        target_key=intent.target_key, wait_sec=wait_sec,
+    )
+
+
+async def wait_for_receipt(
+    sessions: SessionFactoryProvider, *, tenant_id: str, message_key: str, target_key: str,
+    wait_sec: float,
+) -> MessageSendOutcome:
+    """Observe the original sender. Never reserve another lease for a pending replay."""
+    deadline = asyncio.get_running_loop().time() + wait_sec
+    while asyncio.get_running_loop().time() < deadline:
         state, result = await _current_receipt(
-            sessions,
-            tenant_id=intent.tenant_id,
-            message_key=intent.message_key,
-            target_key=intent.target_key,
+            sessions, tenant_id=tenant_id, message_key=message_key, target_key=target_key,
         )
         if state in {MESSAGE_DELIVERED, MESSAGE_DEGRADED, MESSAGE_FAILED, MESSAGE_CANCELLED, MESSAGE_UNKNOWN}:
             return MessageSendOutcome(
@@ -714,22 +796,17 @@ async def _current_receipt(
     target_key: str,
 ) -> tuple[str, dict[str, JsonValue] | None]:
     async with sessions()() as session:
-        row = await session.scalar(
-            sa.select(MessageDelivery).where(
+        row = (await session.execute(
+            sa.select(MessageDelivery.status, MessageDelivery.delivery_result["result"]).where(
                 MessageDelivery.tenant_id == tenant_id,
                 MessageDelivery.message_key == message_key,
                 MessageDelivery.target_key == target_key,
+                MessageDelivery.is_deleted.is_(False),
             )
-        )
-        if row is None:
-            return MESSAGE_UNKNOWN, None
-        result = await session.scalar(
-            sa.select(MessageDeliveryAttempt.result_json)
-            .where(MessageDeliveryAttempt.delivery_id == row.id)
-            .order_by(MessageDeliveryAttempt.attempt_no.desc(), MessageDeliveryAttempt.id.desc())
-            .limit(1)
-        )
-    return row.status, dict(result) if isinstance(result, dict) else None
+        )).one_or_none()
+    if row is None:
+        return MESSAGE_UNKNOWN, None
+    return row.status, row[1] if isinstance(row[1], dict) else None
 
 
 def _confirmed_outcome(state: str, outcome: MessageSendOutcome) -> MessageDeliveryOutcome:

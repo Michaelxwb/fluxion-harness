@@ -32,6 +32,7 @@ from muad_api.activity_messages import activity_messages
 from sqlalchemy import select
 
 from agent_runtime.memory_confirmation_support import source
+from tests.sql_capture import capture_sql
 
 
 def _interrupt(run) -> RunInterrupt:
@@ -371,7 +372,6 @@ async def test_review_yields_ownership_only_after_commit(
         reset_execution_lifecycle,
     )
 
-    from agent_runtime.test_clock_and_checkpoint_folding import _capture_sql
 
     factory, run, identity, submission_id = await source(async_tool_database)
     question = HumanQuestion(factory, identity, submission_id, None)
@@ -389,7 +389,7 @@ async def test_review_yields_ownership_only_after_commit(
             with pytest.raises(RuntimeError, match="notification failed"):
                 await question.suspend(progress)
         else:
-            with _capture_sql(async_tool_database) as statements:
+            with capture_sql(async_tool_database) as statements:
                 await question.suspend(progress)
             assert not any("FROM runtime.run_interrupt" in sql for sql in statements)
     finally:

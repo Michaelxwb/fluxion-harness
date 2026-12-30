@@ -3,12 +3,13 @@ from __future__ import annotations
 import uuid
 from collections import Counter
 from datetime import datetime
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
-from muad_api import ApiResponse, AppError, ok, paginate
-from muad_api.error_codes import ErrorCode
+from muad_api import ApiResponse, ok, paginate
 from muad_api.security import require_internal_service
+from muad_common.db_errors import is_unique_violation
 from muad_contracts import CreateTaskRequest, TaskStatus, TaskType, TriggerType
 from muad_logging import get_logger
 from pydantic import JsonValue
@@ -17,23 +18,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.submissions import (
-    ENDPOINT_CREATE_TASK,
     IDEMPOTENCY_HEADER,
+    SubmissionEndpoint,
     TaskSubmissionService,
     resolve_idempotency_key,
     submission_fingerprint,
 )
-from ..application.task_command_preflight import (
-    payload_adjudication_settings,
-    payload_skill_risk,
-    scan_task_payload,
-)
-from ..application.task_service import TERMINAL_STATUSES, TaskService
+from ..application.task_command_preflight import check_task_commands
+from ..application.task_service import TERMINAL_STATUSES, TaskProgress, TaskService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
+from ..infrastructure.models.task_submission import UNIQUE_SUBMISSION_INDEX
+from ..infrastructure.wakeup_hint import Wakeup
 from .deps import (
     ActorUserId,
+    AgentIds,
     PlatformSettingsClientDep,
+    commit_and_wake,
     ensure_tenant_consistent,
     get_tenant_id,
 )
@@ -53,30 +54,20 @@ TenantId = Annotated[str, Depends(get_tenant_id)]
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 
-async def _publish_wakeup(request: Request) -> None:
-    """提交事务已提交后再发 wakeup hint；失败只告警，不影响任务（PG 扫描仍可推进）。"""
-    notifier = getattr(request.app.state, "wakeup_notifier", None)
-    if notifier is None:
-        return
-    try:
-        await notifier.notify()
-    except Exception:
-        logger.warning("task_wakeup_hint_failed")
-
-
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
 def _skill_name(task: TaskExecution) -> str:
-    snapshot = task.execution_snapshot_json or {}
-    skills = snapshot.get("skills") if isinstance(snapshot, dict) else None
-    if isinstance(skills, list) and skills:
-        first = skills[0]
-        if isinstance(first, dict):
-            value = first.get("name") or first.get("key")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+    first = task.list_skill
+    if first is None:
+        snapshot = task.execution_snapshot_json
+        skills = snapshot.get("skills") if isinstance(snapshot, dict) else None
+        first = skills[0] if isinstance(skills, list) and skills else None
+    if isinstance(first, dict):
+        value = first.get("name") or first.get("key")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return f"{task.task_type} {str(task.id)[:8]}"
 
 
@@ -99,17 +90,7 @@ def _partial_failure(task: TaskExecution, counts: dict[str, int]) -> bool:
     )
 
 
-def _payload(
-    task: TaskExecution,
-    progress: tuple[int, int] | None = None,
-    *,
-    has_artifacts: bool = False,
-) -> dict[str, Any]:
-    """Task 摘要（设计 §3.4「Task 摘要字段」）。
-
-    `progress` 是 `(子任务总数, 已终态数)`；列表接口由 `child_progress()` 一次 GROUP BY
-    取回整页，详情接口直接用已加载的 `children` 长度。缺省 0 表示没有子任务。
-    """
+def _payload(task: TaskExecution, progress: TaskProgress) -> dict[str, Any]:
     counts = _result_counts(task)
     return {
         "task_id": str(task.id),
@@ -130,17 +111,12 @@ def _payload(
         "trigger_type": task.trigger_type,
         "schedule_fire_id": str(task.schedule_fire_id) if task.schedule_fire_id else None,
         "scheduled_at": _iso(task.scheduled_at),
-        # 等待载荷只在真正等待外部结果时对外可见；其余状态下它是内部事实
-        # （Human 续接会把 pending payload 留在行上，但那时它不是"正在等待"）。
+        # Human 续接会保留内部载荷，只有等待外部结果时才对外可见。
         "wait_kind": task.wait_kind,
-        "wait_payload": (
-            task.wait_payload_json if task.status == "WAITING_EXTERNAL" else None
-        ),
+        "wait_payload": task.wait_payload_json if task.status == "WAITING_EXTERNAL" else None,
         "input": task.input_json,
         "result": task.result_json,
-        "result_artifact_id": (
-            str(task.result_artifact_id) if task.result_artifact_id else None
-        ),
+        "result_artifact_id": str(task.result_artifact_id) if task.result_artifact_id else None,
         "error_code": task.error_code,
         "error_message": task.error_message,
         "failure_class": task.failure_class,
@@ -153,11 +129,11 @@ def _payload(
         "update_time": task.update_time.isoformat(),
         "started_at": _iso(task.started_at),
         "finished_at": _iso(task.finished_at),
-        "child_total": progress[0] if progress else 0,
-        "child_finished": progress[1] if progress else 0,
+        "child_total": progress.child_total,
+        "child_finished": progress.child_finished,
         "counts": counts,
         "partial_failure": _partial_failure(task, counts),
-        "has_artifacts": has_artifacts,
+        "has_artifacts": progress.has_artifacts,
     }
 
 
@@ -190,7 +166,7 @@ def detail_payload(
     """Task 详情 = 摘要 + 设计 §3.4「Task 详情额外字段」+ Timeline + 子任务。"""
     statuses = Counter(child.status for child in children)
     done = sum(statuses[status] for status in TERMINAL_STATUSES)
-    payload = _payload(task, (len(children), done))
+    payload = _payload(task, TaskProgress(child_total=len(children), child_finished=done))
     if children and task.task_type == TaskType.BATCH.value and task.status in TERMINAL_STATUSES:
         counts = {
             "total": len(children),
@@ -220,14 +196,8 @@ def detail_payload(
 async def list_payloads(
     service: TaskService, tenant_id: str, items: list[TaskExecution]
 ) -> list[dict[str, Any]]:
-    """整页 Task 摘要，子任务进度/产物存在性各用一次查询（不做逐行查询）。"""
-    ids = [task.id for task in items]
-    progress = await service.child_progress(tenant_id, ids)
-    artifacts = await service.artifact_presence(tenant_id, ids)
-    return [
-        _payload(task, progress.get(task.id), has_artifacts=artifacts.get(task.id, False))
-        for task in items
-    ]
+    progress = await service.page_progress(tenant_id, [task.id for task in items])
+    return [_payload(task, progress[task.id]) for task in items]
 
 
 async def _publish_cancel_hint(
@@ -253,40 +223,24 @@ async def create_task(
     settings_client: PlatformSettingsClientDep,
 ) -> ApiResponse[Any]:
     ensure_tenant_consistent(request, body.tenant_id)
-    command_decision = scan_task_payload(
-        body.execution_snapshot,
-        settings=payload_adjudication_settings(body.execution_snapshot),
-        skill_risk=payload_skill_risk(body.execution_snapshot),
-    )
-    if command_decision is not None:
-        # RULE-05：显式声明的命令在受理期拒绝；动态生成的命令由运行期审核兜底。
-        raise AppError(
-            ErrorCode.COMMON_VALIDATION_ERROR,
-            data={"reason": "TASK_COMMAND_BLOCKED", "decision": command_decision},
-        )
+    check_task_commands(body.execution_snapshot)
     submissions = TaskSubmissionService(session)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), body.idempotency_key)
     fingerprint = submission_fingerprint(
-        endpoint=ENDPOINT_CREATE_TASK,
-        tenant_id=body.tenant_id,
-        actor_user_id=body.actor_user_id,
-        action=body,
+        endpoint=SubmissionEndpoint.TASKS, tenant_id=body.tenant_id,
+        actor_user_id=body.actor_user_id, action=body,
     )
-
-    async def replay() -> ApiResponse[Any] | None:
-        row = await submissions.find_replay(
-            tenant_id=body.tenant_id,
-            idempotency_key=idempotency_key,
-            endpoint=ENDPOINT_CREATE_TASK,
-            fingerprint=fingerprint,
-        )
-        if row is None:
-            return None
-        return ok(request.app.state.message_catalog, row.response_json)
+    replay = partial(
+        submissions.find_replay,
+        tenant_id=body.tenant_id,
+        idempotency_key=idempotency_key,
+        endpoint=SubmissionEndpoint.TASKS,
+        fingerprint=fingerprint,
+    )
 
     already = await replay()
     if already is not None:
-        return already
+        return ok(request.app.state.message_catalog, already.response_json)
 
     try:
         async with session.begin_nested():
@@ -295,20 +249,21 @@ async def create_task(
             await submissions.record_in(
                 tenant_id=body.tenant_id,
                 idempotency_key=idempotency_key,
-                endpoint=ENDPOINT_CREATE_TASK,
+                endpoint=SubmissionEndpoint.TASKS,
                 actor_user_id=body.actor_user_id,
                 request_fingerprint=fingerprint,
                 response=response,
                 task_id=task.id,
             )
-    except IntegrityError:
-        # 并发落败者：首次提交已由赢家落库，读取其结果重放。
+    except IntegrityError as exc:
+        if not is_unique_violation(exc, UNIQUE_SUBMISSION_INDEX):
+            raise
+        # 整个创建保存点已回滚。只重放首份回执，执行可能已被领取。
         already = await replay()
         if already is None:
             raise
-        return already
-    await session.commit()
-    await _publish_wakeup(request)
+        return ok(request.app.state.message_catalog, already.response_json)
+    await commit_and_wake(session, request, Wakeup.SUBMITTED)
     return ok(request.app.state.message_catalog, response)
 
 
@@ -330,10 +285,10 @@ async def list_tasks(
     tenant_id: TenantId,
     session: Session,
     caller_actor: ActorUserId,
+    agent_ids: AgentIds,
     status: Annotated[TaskStatus | None, Query()] = None,
     trigger_type: Annotated[TriggerType | None, Query()] = None,
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
-    agent_ids: Annotated[str | None, Query()] = None,
     background_only: bool = False,
     actor_user_id: Annotated[uuid.UUID | None, Query()] = None,
     skill_id: Annotated[uuid.UUID | None, Query()] = None,
@@ -347,22 +302,12 @@ async def list_tasks(
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ApiResponse[Any]:
     service = TaskService(session)
-    parsed_agent_ids: tuple[uuid.UUID, ...] | None = None
-    if agent_ids:
-        try:
-            parsed_agent_ids = tuple(
-                uuid.UUID(part.strip()) for part in agent_ids.split(",") if part.strip()
-            )
-        except ValueError as exc:
-            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR) from exc
-        if not parsed_agent_ids:
-            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     items, total = await service.list(
         tenant_id,
         status=status,
         trigger_type=trigger_type,
         agent_id=agent_id,
-        agent_ids=parsed_agent_ids,
+        agent_ids=agent_ids,
         background_only=background_only,
         # Runtime 代表用户查询时只能看到自己的 Task，忽略 query 里的 actor。
         actor_user_id=caller_actor or actor_user_id,

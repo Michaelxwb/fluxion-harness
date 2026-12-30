@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -33,7 +32,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
@@ -43,30 +41,34 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService, RunStart
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord, RuntimeSnapshot
-from muad_agent_runtime.infrastructure.platform_settings_client import (
-    ConsolePlatformSettingsClient,
-)
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.platform_settings import (
+    ConsolePlatformSettingsClient,
+)
 from muad_common import SharedSettings
 from muad_console_platform.infrastructure.db import get_session_factory as console_session_factory
 from muad_console_platform.infrastructure.models.control import PlatformSetting
 from muad_contracts import ChannelContext, MessageInput, RunRequest
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettingsClient,
+    PlatformSettingsSnapshot,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from agent_runtime.conftest import CLEANUP_ORDER, FakeResolveClient, TenantContext
+from tests.agent_runtime.http_server import serve_admission
+from tests.agent_runtime.settings_source import runtime_settings_client
+from tests.internal_service import TOKEN as INTERNAL_TOKEN
 
 ENTRY_ID = uuid.uuid4()
 
 pytestmark = pytest.mark.integration
 
-#: 内部服务身份：与 Console `require_service_identity` 同源（env `INTERNAL_SERVICE_TOKEN`）。
-INTERNAL_TOKEN = "test-internal-token"
-LISTEN_TIMEOUT_SEC = 15.0
 WAIT_TIMEOUT_SEC = 30.0
 INSTANCE_ID = "instance-b230"
 SCOPE_USER = "USER"
@@ -109,26 +111,6 @@ async def admission_tenant(tenant: TenantContext) -> AsyncIterator[TenantContext
 
 
 @contextlib.asynccontextmanager
-async def _serve(target: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口，产出真实 base_url。"""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    config = uvicorn.Config(target, host="127.0.0.1", port=port, log_level="error", lifespan="off")
-    server = uvicorn.Server(config)
-    serving = asyncio.create_task(server.serve())
-    try:
-        deadline = time.monotonic() + LISTEN_TIMEOUT_SEC
-        while not server.started and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert server.started, "设置源未在超时内监听"
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serving, timeout=LISTEN_TIMEOUT_SEC)
-
-
-@contextlib.asynccontextmanager
 async def _console_source() -> AsyncIterator[str]:
     """真实 Console app（含内部取设置端点），真实 socket。"""
     from muad_console_platform.infrastructure import db as console_db
@@ -136,7 +118,7 @@ async def _console_source() -> AsyncIterator[str]:
 
     console_db.get_engine.cache_clear()
     console_db.get_session_factory.cache_clear()
-    async with _serve(console_app) as url:
+    async with serve_admission(console_app) as url:
         yield url
 
 
@@ -176,7 +158,7 @@ class _ScriptedSettingsSource:
 @contextlib.asynccontextmanager
 async def _scripted_source() -> AsyncIterator[tuple[_ScriptedSettingsSource, str]]:
     source = _ScriptedSettingsSource.create()
-    async with _serve(source.app) as url:
+    async with serve_admission(source.app) as url:
         yield source, url
 
 
@@ -199,7 +181,12 @@ def _document(
 # --------------------------------------------------------------------------------------
 
 
-async def _seed_setting(tenant_id: str, *, revision: int, settings: dict[str, Any]) -> None:
+async def _seed_setting(
+    tenant_id: str, *, revision: int, tenant_limit: int, user_limit: int, max_turns: int | None = None
+) -> None:
+    settings = _document(revision, tenant_limit=tenant_limit, user_limit=user_limit, max_turns=max_turns)[
+        "settings"
+    ]
     async with console_session_factory()() as session:
         session.add(PlatformSetting(tenant_id=tenant_id, revision=revision, settings_json=settings))
         await session.commit()
@@ -265,6 +252,12 @@ async def _read_counter(tenant_id: str, *, scope_type: str, scope_key: str) -> i
         )
 
 
+async def _user_count(tenant: TenantContext) -> int | None:
+    return await _read_counter(
+        tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
+    )
+
+
 async def _count_open_runs(tenant_id: str) -> int:
     """在飞 Run 的实时计数：租户上限的判据（TENANT 计数行已不再维护）。"""
     async with get_session_factory()() as session:
@@ -295,7 +288,7 @@ async def _count_rows(table: str, tenant_id: str, **filters: Any) -> int:
 
 
 async def _seed_conversation(
-    tenant_id: str, *, user_id: uuid.UUID, agent_id: uuid.UUID
+    tenant: TenantContext, *, user_id: uuid.UUID | None = None
 ) -> uuid.UUID:
     conversation_id = uuid.uuid4()
     async with get_session_factory()() as session:
@@ -306,9 +299,9 @@ async def _seed_conversation(
                 " VALUES (:id, :tenant_id, :user_id, :agent_id, 'ACTIVE', 0, :entry_id)"
             ).bindparams(
                 id=conversation_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                agent_id=agent_id,
+                tenant_id=tenant.tenant_id,
+                user_id=user_id or tenant.platform_user_id,
+                agent_id=tenant.agent_id,
                 entry_id=ENTRY_ID,
             )
         )
@@ -417,7 +410,7 @@ def _request(
 
 async def _start(
     tenant: TenantContext,
-    settings_client: Any,
+    settings_client: PlatformSettingsClient,
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
     supervisor: ExecutionSupervisor,
@@ -458,44 +451,34 @@ async def test_b230_create_run_commits_run_and_counts_in_one_transaction(
     """[B-230] 受理返回时 Run/快照/提交/事件已持久，USER→TENANT 计数恰好各 +1。"""
     tenant = admission_tenant
     request = _request(tenant, text="persisted before return")
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=7,
-                settings=_document(7, tenant_limit=4, user_limit=2, max_turns=7)["settings"],
-            )
-            started = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-commit-1", request=request,
-            )
-            # 返回时（尚未排空事件流）已持久：Run/快照/提交/事件都能被独立连接读到。
-            run_row = await _read_run_row(started.run_id)
-            assert run_row is not None, "受理返回前 Run 行必须已提交"
-            assert run_row["user_id"] == tenant.platform_user_id
-            run_snapshot_id = (await _read_run_row(started.run_id) or {}).get("snapshot_id")
-            assert run_snapshot_id is not None
-            assert await _count_rows("runtime_snapshot", tenant.tenant_id, id=run_snapshot_id) == 1
-            assert await _count_rows("run_submission", tenant.tenant_id, idempotency_key="b230-commit-1") == 1
-            events = await _count_rows("canonical_event", tenant.tenant_id, run_id=started.run_id)
-            assert events >= 2, "返回前 USER_MESSAGE/RUN_CREATED 必须已落库"
-            # 受理与计数同事务：两个 scope 恰好各占 1
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 1
-            assert await _count_open_runs(tenant.tenant_id) == 1
-            # 同一份设置快照：阈值来自 rev 7，冻结策略也来自 rev 7（max_turns=7）
-            assert await _read_policy(tenant.tenant_id) == {
-                "source_settings_revision": 7,
-                "max_open_runs_per_tenant": 4,
-                "max_open_runs_per_user": 2,
-            }
-            assert (await _read_frozen_policy(started.run_id))["max_turns"] == 7
-            gated_executor.release()
-            await _drain(started)
-        finally:
-            await client.aclose()
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=7, tenant_limit=4, user_limit=2, max_turns=7)
+        started = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-commit-1", request=request,
+        )
+        # 返回时（尚未排空事件流）已持久：Run/快照/提交/事件都能被独立连接读到。
+        run_row = await _read_run_row(started.run_id)
+        assert run_row is not None, "受理返回前 Run 行必须已提交"
+        assert run_row["user_id"] == tenant.platform_user_id
+        run_snapshot_id = (await _read_run_row(started.run_id) or {}).get("snapshot_id")
+        assert run_snapshot_id is not None
+        assert await _count_rows("runtime_snapshot", tenant.tenant_id, id=run_snapshot_id) == 1
+        assert await _count_rows("run_submission", tenant.tenant_id, idempotency_key="b230-commit-1") == 1
+        events = await _count_rows("canonical_event", tenant.tenant_id, run_id=started.run_id)
+        assert events >= 2, "返回前 USER_MESSAGE/RUN_CREATED 必须已落库"
+        # 受理与计数同事务：两个 scope 恰好各占 1
+        assert await _user_count(tenant) == 1
+        assert await _count_open_runs(tenant.tenant_id) == 1
+        # 同一份设置快照：阈值来自 rev 7，冻结策略也来自 rev 7（max_turns=7）
+        assert await _read_policy(tenant.tenant_id) == {
+            "source_settings_revision": 7,
+            "max_open_runs_per_tenant": 4,
+            "max_open_runs_per_user": 2,
+        }
+        assert (await _read_frozen_policy(started.run_id))["max_turns"] == 7
+        gated_executor.release()
+        await _drain(started)
 
 
 async def test_b230_single_settings_snapshot_serves_admission_and_freeze(
@@ -510,8 +493,7 @@ async def test_b230_single_settings_snapshot_serves_admission_and_freeze(
         source.script(
             tenant.tenant_id, _document(11, tenant_limit=4, user_limit=2, max_turns=11)
         )
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
+        async with contextlib.aclosing(runtime_settings_client(url)) as client:
             started = await _start(
                 tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
                 key="b230-snapshot-1",
@@ -525,8 +507,6 @@ async def test_b230_single_settings_snapshot_serves_admission_and_freeze(
             assert (await _read_frozen_policy(started.run_id))["max_turns"] == 11
             gated_executor.release()
             await _drain(started)
-        finally:
-            await client.aclose()
 
 
 async def test_b230_schema_default_limits_apply_without_settings_version(
@@ -538,15 +518,9 @@ async def test_b230_schema_default_limits_apply_without_settings_version(
     """[B-230] 无设置版本（revision 0 + 空文档）⇒ schema 默认上限生效：每用户 2 个非终态 Run。"""
     tenant = admission_tenant
     client = NullPlatformSettingsClient()
-    first_conv = await _seed_conversation(
-        tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-    )
-    second_conv = await _seed_conversation(
-        tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-    )
-    third_conv = await _seed_conversation(
-        tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-    )
+    first_conv = await _seed_conversation(tenant)
+    second_conv = await _seed_conversation(tenant)
+    third_conv = await _seed_conversation(tenant)
     first = await _start(
         tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
         key="b230-default-1", request=_request(tenant, conversation_id=first_conv),
@@ -567,9 +541,7 @@ async def test_b230_schema_default_limits_apply_without_settings_version(
             key="b230-default-3", request=_request(tenant, conversation_id=third_conv),
         )
     assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-    assert await _read_counter(
-        tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-    ) == 2
+    assert await _user_count(tenant) == 2
     assert await _count_rows("run_record", tenant.tenant_id) == 2
     gated_executor.release()
     await _drain(first, second)
@@ -584,23 +556,14 @@ async def test_b230_run_and_counts_commit_together_under_counter_lock(
     """[B-230] 计数行被别的连接锁住时：Run 与计数都不可见；放行后一起出现（同事务）。"""
     tenant = admission_tenant
     user_key = str(tenant.platform_user_id)
-    await _seed_setting(
-        tenant.tenant_id,
-        revision=3,
-        settings=_document(3, tenant_limit=8, user_limit=5)["settings"],
-    )
+    await _seed_setting(tenant.tenant_id, revision=3, tenant_limit=8, user_limit=5)
     await _seed_policy(tenant.tenant_id, revision=3, tenant_limit=8, user_limit=5)
     await _seed_counter(tenant.tenant_id, scope_type=SCOPE_USER, scope_key=user_key, count=0)
     engine: AsyncEngine = create_async_engine(SharedSettings().require_database_url())
-    blocker = None
-    transaction = None
     pending: asyncio.Task[RunStart] | None = None
     try:
-        async with _console_source() as url:
-            client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-            try:
-                blocker = await engine.connect()
-                transaction = await blocker.begin()
+        async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+            async with engine.connect() as blocker:
                 await blocker.execute(
                     sa.text(
                         "SELECT open_run_count FROM runtime.run_admission_counter"
@@ -617,35 +580,21 @@ async def test_b230_run_and_counts_commit_together_under_counter_lock(
                 await _wait_for_counter_waiter(engine)
                 # 事务未提交：受理自增没有提前落库，Run 行也还不可见
                 assert await _count_rows("run_record", tenant.tenant_id) == 0
-                assert await _read_counter(
-                    tenant.tenant_id, scope_type=SCOPE_USER, scope_key=user_key
-                ) == 0
-                await transaction.rollback()
-                transaction = None
-                await blocker.close()
-                blocker = None
-                started = await asyncio.wait_for(pending, timeout=WAIT_TIMEOUT_SEC)
-                pending = None
-                # 放行后两者一起出现：Run 行 + 计数各 1
-                assert await _count_rows("run_record", tenant.tenant_id) == 1
-                assert await _read_counter(
-                    tenant.tenant_id, scope_type=SCOPE_USER, scope_key=user_key
-                ) == 1
-                assert await _count_open_runs(tenant.tenant_id) == 1
-                gated_executor.release()
-                await _drain(started)
-            finally:
-                await client.aclose()
+                assert await _user_count(tenant) == 0
+                await blocker.rollback()
+            started = await asyncio.wait_for(pending, timeout=WAIT_TIMEOUT_SEC)
+            pending = None
+            # 放行后两者一起出现：Run 行 + 计数各 1
+            assert await _count_rows("run_record", tenant.tenant_id) == 1
+            assert await _user_count(tenant) == 1
+            assert await _count_open_runs(tenant.tenant_id) == 1
+            gated_executor.release()
+            await _drain(started)
     finally:
         if pending is not None and not pending.done():
             pending.cancel()
-            with contextlib.suppress(BaseException):
+            with contextlib.suppress(asyncio.CancelledError):
                 await pending
-        if transaction is not None:
-            with contextlib.suppress(Exception):
-                await transaction.rollback()
-        if blocker is not None:
-            await blocker.close()
         await engine.dispose()
 
 
@@ -676,6 +625,38 @@ async def _wait_for_counter_waiter(engine: AsyncEngine) -> None:
 # --------------------------------------------------------------------------------------
 
 
+def _advance_agent_revision(fake_resolve: FakeResolveClient) -> None:
+    # 更新定义，确保本次需要新建快照，不能命中已提交的共享行。
+    agent = fake_resolve.response.agent
+    fake_resolve.response = fake_resolve.response.model_copy(
+        update={"agent": agent.model_copy(update={"revision": agent.revision + 1})}
+    )
+
+
+async def _assert_blocked_new_conversation(
+    tenant: TenantContext,
+    client: PlatformSettingsClient,
+    fake_resolve: FakeResolveClient,
+    gated_executor: _GatedExecutorFactory,
+    supervisor: ExecutionSupervisor,
+    conversations_before: int,
+) -> None:
+    # 满额的用户在新会话上同样被拒：请求自己新建的会话也随事务回滚，不留半建行
+    blocked_user = uuid.uuid4()
+    await _seed_counter(
+        tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(blocked_user), count=2
+    )
+    with pytest.raises(AppError) as blocked:
+        await _start(
+            tenant, client, fake_resolve, gated_executor, supervisor,
+            key="b230-limit-4", request=_request(tenant, user_id=blocked_user),
+        )
+    assert blocked.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+    assert await _count_rows("run_record", tenant.tenant_id) == 2
+    assert await _count_rows("conversation", tenant.tenant_id) == conversations_before
+    assert await _count_rows("run_submission", tenant.tenant_id) == 2
+
+
 async def test_b230_capacity_exceeded_rolls_back_without_fake_run(
     admission_tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -684,73 +665,47 @@ async def test_b230_capacity_exceeded_rolls_back_without_fake_run(
 ) -> None:
     """[B-230] 用户份额满：`RUN_CAPACITY_EXCEEDED` 且整事务回滚（不留半建 Run/会话/提交）。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=2,
-                settings=_document(2, tenant_limit=4, user_limit=2)["settings"],
-            )
-            first_conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            second_conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            first = await _start(
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=2, tenant_limit=4, user_limit=2)
+        first_conv = await _seed_conversation(tenant)
+        second_conv = await _seed_conversation(tenant)
+        first = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-limit-1", request=_request(tenant, conversation_id=first_conv),
+        )
+        second = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-limit-2", request=_request(tenant, conversation_id=second_conv),
+        )
+        assert await _user_count(tenant) == 2
+        runs_before = await _count_rows("run_record", tenant.tenant_id)
+        # 满额后的新 key：给定第三个无活跃 Run 的会话，唯一能拒它的就是准入
+        third_conv = await _seed_conversation(tenant)
+        conversations_before = await _count_rows("conversation", tenant.tenant_id)
+        snapshots_before = await _count_rows("runtime_snapshot", tenant.tenant_id)
+        _advance_agent_revision(fake_resolve)
+        with pytest.raises(AppError) as denied:
+            await _start(
                 tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-limit-1", request=_request(tenant, conversation_id=first_conv),
+                key="b230-limit-3", request=_request(tenant, conversation_id=third_conv),
             )
-            second = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-limit-2", request=_request(tenant, conversation_id=second_conv),
-            )
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 2
-            runs_before = await _count_rows("run_record", tenant.tenant_id)
-            # 满额后的新 key：给定第三个无活跃 Run 的会话，唯一能拒它的就是准入
-            third_conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            conversations_before = await _count_rows("conversation", tenant.tenant_id)
-            with pytest.raises(AppError) as denied:
-                await _start(
-                    tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                    key="b230-limit-3", request=_request(tenant, conversation_id=third_conv),
-                )
-            assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-            # 整事务回滚：无 Run、无提交记录、无事件，计数不变
-            assert await _count_rows("run_record", tenant.tenant_id) == runs_before == 2
-            assert await _count_rows("conversation", tenant.tenant_id) == conversations_before
-            assert await _count_rows("canonical_event", tenant.tenant_id, conversation_id=third_conv) == 0
-            assert await _count_rows("run_submission", tenant.tenant_id) == 2
-            assert await _count_rows(
-                "run_submission", tenant.tenant_id, idempotency_key="b230-limit-3"
-            ) == 0
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 2
-            assert await _count_open_runs(tenant.tenant_id) == 2
-            # 满额的用户在新会话上同样被拒：请求自己新建的会话也随事务回滚，不留半建行
-            blocked_user = uuid.uuid4()
-            await _seed_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(blocked_user), count=2
-            )
-            with pytest.raises(AppError) as blocked:
-                await _start(
-                    tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                    key="b230-limit-4", request=_request(tenant, user_id=blocked_user),
-                )
-            assert blocked.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-            assert await _count_rows("run_record", tenant.tenant_id) == 2
-            assert await _count_rows("conversation", tenant.tenant_id) == conversations_before
-            assert await _count_rows("run_submission", tenant.tenant_id) == 2
-            gated_executor.release()
-            await _drain(first, second)
-        finally:
-            await client.aclose()
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+        # 整事务回滚：无 Run、无提交记录、无事件，计数不变
+        assert await _count_rows("run_record", tenant.tenant_id) == runs_before == 2
+        assert await _count_rows("runtime_snapshot", tenant.tenant_id) == snapshots_before
+        assert await _count_rows("conversation", tenant.tenant_id) == conversations_before
+        assert await _count_rows("canonical_event", tenant.tenant_id, conversation_id=third_conv) == 0
+        assert await _count_rows("run_submission", tenant.tenant_id) == 2
+        assert await _count_rows(
+            "run_submission", tenant.tenant_id, idempotency_key="b230-limit-3"
+        ) == 0
+        assert await _user_count(tenant) == 2
+        assert await _count_open_runs(tenant.tenant_id) == 2
+        await _assert_blocked_new_conversation(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary, conversations_before
+        )
+        gated_executor.release()
+        await _drain(first, second)
 
 
 async def test_b230_tenant_share_is_shared_across_users(
@@ -763,44 +718,32 @@ async def test_b230_tenant_share_is_shared_across_users(
     tenant = admission_tenant
     user_b = uuid.uuid4()
     user_c = uuid.uuid4()
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=4,
-                settings=_document(4, tenant_limit=2, user_limit=2)["settings"],
-            )
-            conv_a = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            conv_b = await _seed_conversation(
-                tenant.tenant_id, user_id=user_b, agent_id=tenant.agent_id
-            )
-            first = await _start(
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=4, tenant_limit=2, user_limit=2)
+        conv_a = await _seed_conversation(tenant)
+        conv_b = await _seed_conversation(tenant, user_id=user_b)
+        first = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-tenant-1", request=_request(tenant, conversation_id=conv_a),
+        )
+        second = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-tenant-2",
+            request=_request(tenant, user_id=user_b, conversation_id=conv_b),
+        )
+        assert await _count_open_runs(tenant.tenant_id) == 2
+        with pytest.raises(AppError) as denied:
+            await _start(
                 tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-tenant-1", request=_request(tenant, conversation_id=conv_a),
+                key="b230-tenant-3", request=_request(tenant, user_id=user_c),
             )
-            second = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-tenant-2",
-                request=_request(tenant, user_id=user_b, conversation_id=conv_b),
-            )
-            assert await _count_open_runs(tenant.tenant_id) == 2
-            with pytest.raises(AppError) as denied:
-                await _start(
-                    tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                    key="b230-tenant-3", request=_request(tenant, user_id=user_c),
-                )
-            assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(user_c)
-            ) is None, "被拒的请求不得留下自己的计数行"
-            assert await _count_rows("run_record", tenant.tenant_id) == 2
-            gated_executor.release()
-            await _drain(first, second)
-        finally:
-            await client.aclose()
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+        assert await _read_counter(
+            tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(user_c)
+        ) is None, "被拒的请求不得留下自己的计数行"
+        assert await _count_rows("run_record", tenant.tenant_id) == 2
+        gated_executor.release()
+        await _drain(first, second)
 
 
 async def test_b230_non_terminal_runs_occupy_the_shared_share(
@@ -811,55 +754,39 @@ async def test_b230_non_terminal_runs_occupy_the_shared_share(
 ) -> None:
     """[B-230] 全部非终态 Run 占份额：RUNNING/WAITING_INPUT/WAITING_TOOL 都不释放。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=5,
-                settings=_document(5, tenant_limit=4, user_limit=2)["settings"],
-            )
-            conv_one = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            conv_two = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            first = await _start(
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=5, tenant_limit=4, user_limit=2)
+        conv_one = await _seed_conversation(tenant)
+        conv_two = await _seed_conversation(tenant)
+        first = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-open-1", request=_request(tenant, conversation_id=conv_one),
+        )
+        second = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-open-2", request=_request(tenant, conversation_id=conv_two),
+        )
+        await _wait_until_running(tenant.tenant_id, first.run_id)
+        await _wait_until_running(tenant.tenant_id, second.run_id)
+        # 两个非终态 Run（RUNNING → WAITING_*）：份额仍被占用，第三个受理被拒
+        await _set_run_status(tenant.tenant_id, first.run_id, "WAITING_INPUT")
+        await _set_run_status(tenant.tenant_id, second.run_id, "WAITING_TOOL")
+        assert (await _read_run_row(first.run_id))["status"] == "WAITING_INPUT"
+        assert (await _read_run_row(second.run_id))["status"] == "WAITING_TOOL"
+        third_conv = await _seed_conversation(tenant)
+        with pytest.raises(AppError) as denied:
+            await _start(
                 tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-open-1", request=_request(tenant, conversation_id=conv_one),
+                key="b230-open-3", request=_request(tenant, conversation_id=third_conv),
             )
-            second = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-open-2", request=_request(tenant, conversation_id=conv_two),
-            )
-            await _wait_until_running(tenant.tenant_id, first.run_id)
-            await _wait_until_running(tenant.tenant_id, second.run_id)
-            # 两个非终态 Run（RUNNING → WAITING_*）：份额仍被占用，第三个受理被拒
-            await _set_run_status(tenant.tenant_id, first.run_id, "WAITING_INPUT")
-            await _set_run_status(tenant.tenant_id, second.run_id, "WAITING_TOOL")
-            assert (await _read_run_row(first.run_id))["status"] == "WAITING_INPUT"
-            assert (await _read_run_row(second.run_id))["status"] == "WAITING_TOOL"
-            third_conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            with pytest.raises(AppError) as denied:
-                await _start(
-                    tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                    key="b230-open-3", request=_request(tenant, conversation_id=third_conv),
-                )
-            assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 2
-            assert await _count_open_runs(tenant.tenant_id) == 2
-            # 断言完成：把两个 Run 还原为执行中再放行，让替身正常收尾（不留悬挂任务）
-            await _set_run_status(tenant.tenant_id, first.run_id, "RUNNING")
-            await _set_run_status(tenant.tenant_id, second.run_id, "RUNNING")
-            gated_executor.release()
-            await _drain(first, second)
-        finally:
-            await client.aclose()
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+        assert await _user_count(tenant) == 2
+        assert await _count_open_runs(tenant.tenant_id) == 2
+        # 断言完成：把两个 Run 还原为执行中再放行，让替身正常收尾（不留悬挂任务）
+        await _set_run_status(tenant.tenant_id, first.run_id, "RUNNING")
+        await _set_run_status(tenant.tenant_id, second.run_id, "RUNNING")
+        gated_executor.release()
+        await _drain(first, second)
 
 
 # --------------------------------------------------------------------------------------
@@ -876,61 +803,56 @@ async def test_b230_idempotent_replay_does_not_double_count(
     """[B-230] 同 key 同指纹回放原 Run、不重复占位；份额满也不影响已受理的重放。"""
     tenant = admission_tenant
     request = _request(tenant, text="replay me")
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=6,
-                settings=_document(6, tenant_limit=4, user_limit=2)["settings"],
-            )
-            first = await _start(
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=6, tenant_limit=4, user_limit=2)
+        first = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-replay-1", request=request,
+        )
+        replay = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-replay-1", request=request,
+        )
+        assert replay.run_id == first.run_id
+        assert await _count_rows("run_record", tenant.tenant_id) == 1
+        assert await _user_count(tenant) == 1
+        # 把用户份额占满（第二个新 key），再重放第一个 key：仍返回原 Run，不被准入拒
+        conv = await _seed_conversation(tenant)
+        second = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-replay-2", request=_request(tenant, conversation_id=conv),
+        )
+        assert await _user_count(tenant) == 2
+        replay_again = await _start(
+            tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+            key="b230-replay-1", request=request,
+        )
+        assert replay_again.run_id == first.run_id
+        assert await _count_rows("run_record", tenant.tenant_id) == 2
+        assert await _user_count(tenant) == 2
+        # 新 key 在满额时被拒：准入只拦未受理的新提交
+        third_conv = await _seed_conversation(tenant)
+        with pytest.raises(AppError) as denied:
+            await _start(
                 tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-replay-1", request=request,
+                key="b230-replay-3", request=_request(tenant, conversation_id=third_conv),
             )
-            replay = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-replay-1", request=request,
-            )
-            assert replay.run_id == first.run_id
-            assert await _count_rows("run_record", tenant.tenant_id) == 1
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 1
-            # 把用户份额占满（第二个新 key），再重放第一个 key：仍返回原 Run，不被准入拒
-            conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            second = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-replay-2", request=_request(tenant, conversation_id=conv),
-            )
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 2
-            replay_again = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-replay-1", request=request,
-            )
-            assert replay_again.run_id == first.run_id
-            assert await _count_rows("run_record", tenant.tenant_id) == 2
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 2
-            # 新 key 在满额时被拒：准入只拦未受理的新提交
-            third_conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            with pytest.raises(AppError) as denied:
-                await _start(
-                    tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                    key="b230-replay-3", request=_request(tenant, conversation_id=third_conv),
-                )
-            assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-            gated_executor.release()
-            await _drain(first, replay, second, replay_again)
-        finally:
-            await client.aclose()
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+        gated_executor.release()
+        await _drain(first, replay, second, replay_again)
+
+
+async def _fingerprint_mismatches(tenant: TenantContext) -> dict[str, RunRequest]:
+    other_conv = await _seed_conversation(tenant)
+    return {
+        "message": _request(tenant, text="changed text"),
+        "entry": _request(tenant, text="fingerprint base", entry_id=uuid.uuid4()),
+        "bot_id": _request(tenant, text="fingerprint base", bot_id="bot-2"),
+        "user": _request(tenant, text="fingerprint base", user_id=uuid.uuid4()),
+        "conversation": _request(
+            tenant, text="fingerprint base", conversation_id=other_conv
+        ),
+    }
 
 
 async def test_b230_fingerprint_covers_tenant_user_entry_and_conversation(
@@ -948,55 +870,34 @@ async def test_b230_fingerprint_covers_tenant_user_entry_and_conversation(
     )
     base = _request(tenant, text="fingerprint base")
     async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
         try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=8,
-                settings=_document(8, tenant_limit=8, user_limit=4)["settings"],
-            )
-            started = await _start(
-                tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
-                key="b230-fp-1", request=base,
-            )
-            other_conv = await _seed_conversation(
-                tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
-            )
-            mismatches = {
-                "message": _request(tenant, text="changed text"),
-                "entry": _request(tenant, text="fingerprint base", entry_id=uuid.uuid4()),
-                "bot_id": _request(tenant, text="fingerprint base", bot_id="bot-2"),
-                "user": _request(tenant, text="fingerprint base", user_id=uuid.uuid4()),
-                "conversation": _request(
-                    tenant, text="fingerprint base", conversation_id=other_conv
-                ),
-            }
-            for label, variant in mismatches.items():
-                with pytest.raises(AppError) as conflicted:
-                    await _start(
-                        tenant, client, fake_resolve, gated_executor,
-                        execution_supervisor_boundary, key="b230-fp-1", request=variant,
-                    )
-                assert conflicted.value.code == ErrorCode.IDEMPOTENCY_MISMATCH, label
-            assert await _count_rows("run_record", tenant.tenant_id) == 1
-            # 受理占位只在首次提交发生：冲突变体不新增 Run，也不新增计数
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 1
-            # tenant 是幂等身份的一部分（不是冲突）：同 key 在别的租户是新提交
-            other = await _start(
-                other_tenant, client, fake_resolve, gated_executor,
-                execution_supervisor_boundary, key="b230-fp-1", request=_request(other_tenant),
-            )
-            assert other.run_id != started.run_id
-            assert await _read_counter(
-                other_tenant.tenant_id, scope_type=SCOPE_USER,
-                scope_key=str(other_tenant.platform_user_id),
-            ) == 1
-            gated_executor.release()
-            await _drain(started, other)
+            async with contextlib.aclosing(runtime_settings_client(url)) as client:
+                await _seed_setting(tenant.tenant_id, revision=8, tenant_limit=8, user_limit=4)
+                started = await _start(
+                    tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
+                    key="b230-fp-1", request=base,
+                )
+                mismatches = await _fingerprint_mismatches(tenant)
+                for label, variant in mismatches.items():
+                    with pytest.raises(AppError) as conflicted:
+                        await _start(
+                            tenant, client, fake_resolve, gated_executor,
+                            execution_supervisor_boundary, key="b230-fp-1", request=variant,
+                        )
+                    assert conflicted.value.code == ErrorCode.IDEMPOTENCY_MISMATCH, label
+                assert await _count_rows("run_record", tenant.tenant_id) == 1
+                # 受理占位只在首次提交发生：冲突变体不新增 Run，也不新增计数
+                assert await _user_count(tenant) == 1
+                # tenant 是幂等身份的一部分（不是冲突）：同 key 在别的租户是新提交
+                other = await _start(
+                    other_tenant, client, fake_resolve, gated_executor,
+                    execution_supervisor_boundary, key="b230-fp-1", request=_request(other_tenant),
+                )
+                assert other.run_id != started.run_id
+                assert await _user_count(other_tenant) == 1
+                gated_executor.release()
+                await _drain(started, other)
         finally:
-            await client.aclose()
             await _purge_tenant(other_tenant.tenant_id)
 
 
@@ -1012,7 +913,7 @@ async def test_b230_settings_snapshot_is_fetched_outside_the_db_transaction(
     checked_out: list[int] = []
 
     class _PoolProbeSettings(ConsolePlatformSettingsClient):
-        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
+        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
             checked_out.append(get_engine().pool.checkedout())
             return await super().fetch_snapshot(tenant_id=tenant_id, trace_id=trace_id)
 
@@ -1021,7 +922,7 @@ async def test_b230_settings_snapshot_is_fetched_outside_the_db_transaction(
         source.script(
             tenant.tenant_id, _document(11, tenant_limit=4, user_limit=2, max_turns=11)
         )
-        client = _PoolProbeSettings(url, service_token=INTERNAL_TOKEN)
+        client = _PoolProbeSettings(url, caller="runtime", service_token=INTERNAL_TOKEN)
         try:
             started = await _start(
                 tenant, client, fake_resolve, gated_executor, execution_supervisor_boundary,
@@ -1046,8 +947,7 @@ async def test_b230_stale_settings_revision_refetches_and_never_admits_on_old_th
     await _seed_policy(tenant.tenant_id, revision=9, tenant_limit=4, user_limit=2)
     await _seed_counter(tenant.tenant_id, scope_type=SCOPE_USER, scope_key=user_key, count=2)
     async with _scripted_source() as (source, url):
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
+        async with contextlib.aclosing(runtime_settings_client(url)) as client:
             # 首次取到更宽的旧版本（rev 5），投影行已是 rev 9：必须重取，不按 rev 5 放行
             source.script(
                 tenant.tenant_id,
@@ -1067,7 +967,7 @@ async def test_b230_stale_settings_revision_refetches_and_never_admits_on_old_th
                 "max_open_runs_per_user": 2,
             }
             assert await _count_rows("run_record", tenant.tenant_id) == 0
-            assert await _read_counter(tenant.tenant_id, scope_type=SCOPE_USER, scope_key=user_key) == 2
+            assert await _user_count(tenant) == 2
             # 重取仍低：显式失败，不建 Run、不改投影、不占位
             source.script(tenant.tenant_id, _document(5, tenant_limit=100, user_limit=50))
             arrivals_before = len(source.arrivals)
@@ -1079,9 +979,7 @@ async def test_b230_stale_settings_revision_refetches_and_never_admits_on_old_th
             assert unavailable.value.code == ErrorCode.PLATFORM_SETTINGS_UNAVAILABLE
             assert len(source.arrivals) - arrivals_before == 2
             assert await _count_rows("run_record", tenant.tenant_id) == 0
-            assert await _read_counter(tenant.tenant_id, scope_type=SCOPE_USER, scope_key=user_key) == 2
-        finally:
-            await client.aclose()
+            assert await _user_count(tenant) == 2
 
 
 async def test_b230_stale_settings_revision_refreshes_and_admits_under_new_thresholds(
@@ -1094,8 +992,7 @@ async def test_b230_stale_settings_revision_refreshes_and_admits_under_new_thres
     tenant = admission_tenant
     await _seed_policy(tenant.tenant_id, revision=9, tenant_limit=4, user_limit=2)
     async with _scripted_source() as (source, url):
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
+        async with contextlib.aclosing(runtime_settings_client(url)) as client:
             source.script(
                 tenant.tenant_id,
                 _document(5, tenant_limit=100, user_limit=50),
@@ -1111,14 +1008,10 @@ async def test_b230_stale_settings_revision_refreshes_and_admits_under_new_thres
                 "max_open_runs_per_tenant": 4,
                 "max_open_runs_per_user": 2,
             }
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 1
+            assert await _user_count(tenant) == 1
             assert await _count_rows("run_record", tenant.tenant_id) == 1
             gated_executor.release()
             await _drain(started)
-        finally:
-            await client.aclose()
 
 
 # --------------------------------------------------------------------------------------
@@ -1135,37 +1028,27 @@ async def test_b230_concurrent_same_key_admits_exactly_one_run(
     """[B-230] 并发同 key：advisory 串行化 + partial unique 兜底 ⇒ 恰好一个 Run、一次占位。"""
     tenant = admission_tenant
     request = _request(tenant, text="concurrent same key")
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=12,
-                settings=_document(12, tenant_limit=8, user_limit=4)["settings"],
-            )
-            results = await asyncio.gather(
-                *(
-                    _start(
-                        tenant, client, fake_resolve, gated_executor,
-                        execution_supervisor_boundary, key="b230-concurrent-key", request=request,
-                    )
-                    for _ in range(2)
-                ),
-                return_exceptions=True,
-            )
-            failures = [item for item in results if isinstance(item, BaseException)]
-            assert failures == [], f"并发同 key 不应失败：{failures}"
-            run_ids = {item.run_id for item in results}
-            assert len(run_ids) == 1, "并发同 key 必须回放同一个 Run"
-            assert await _count_rows("run_record", tenant.tenant_id) == 1
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 1
-            assert await _count_rows("run_submission", tenant.tenant_id) == 1
-            gated_executor.release()
-            await _drain(*results)
-        finally:
-            await client.aclose()
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=12, tenant_limit=8, user_limit=4)
+        results = await asyncio.gather(
+            *(
+                _start(
+                    tenant, client, fake_resolve, gated_executor,
+                    execution_supervisor_boundary, key="b230-concurrent-key", request=request,
+                )
+                for _ in range(2)
+            ),
+            return_exceptions=True,
+        )
+        failures = [item for item in results if isinstance(item, BaseException)]
+        assert failures == [], f"并发同 key 不应失败：{failures}"
+        run_ids = {item.run_id for item in results}
+        assert len(run_ids) == 1, "并发同 key 必须回放同一个 Run"
+        assert await _count_rows("run_record", tenant.tenant_id) == 1
+        assert await _user_count(tenant) == 1
+        assert await _count_rows("run_submission", tenant.tenant_id) == 1
+        gated_executor.release()
+        await _drain(*results)
 
 
 async def test_b230_concurrent_distinct_keys_converge_exactly_to_threshold(
@@ -1176,50 +1059,38 @@ async def test_b230_concurrent_distinct_keys_converge_exactly_to_threshold(
 ) -> None:
     """[B-230] 并发新受理恰好收敛到阈值：限额 3 时 6 并发恰好 3 成 3 拒。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=13,
-                settings=_document(13, tenant_limit=4, user_limit=3)["settings"],
-            )
-            conversations = [
-                await _seed_conversation(
-                    tenant.tenant_id, user_id=tenant.platform_user_id, agent_id=tenant.agent_id
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=13, tenant_limit=4, user_limit=3)
+        conversations = [
+            await _seed_conversation(tenant)
+            for _ in range(6)
+        ]
+        results = await asyncio.gather(
+            *(
+                _start(
+                    tenant, client, fake_resolve, gated_executor,
+                    execution_supervisor_boundary, key=f"b230-race-{index}",
+                    request=_request(tenant, conversation_id=conversation_id),
                 )
-                for _ in range(6)
-            ]
-            results = await asyncio.gather(
-                *(
-                    _start(
-                        tenant, client, fake_resolve, gated_executor,
-                        execution_supervisor_boundary, key=f"b230-race-{index}",
-                        request=_request(tenant, conversation_id=conversation_id),
-                    )
-                    for index, conversation_id in enumerate(conversations)
-                ),
-                return_exceptions=True,
-            )
-            admitted = [item for item in results if isinstance(item, RunStart)]
-            rejected = [item for item in results if isinstance(item, AppError)]
-            other = [
-                item
-                for item in results
-                if isinstance(item, BaseException) and not isinstance(item, AppError)
-            ]
-            assert other == [], f"并发受理出现非准入失败：{other}"
-            assert len(admitted) == 3, f"限额 3 应恰好受理 3 个：{len(admitted)}"
-            assert all(item.code == ErrorCode.RUN_CAPACITY_EXCEEDED for item in rejected)
-            assert await _count_rows("run_record", tenant.tenant_id) == 3
-            assert await _read_counter(
-                tenant.tenant_id, scope_type=SCOPE_USER, scope_key=str(tenant.platform_user_id)
-            ) == 3
-            assert await _count_open_runs(tenant.tenant_id) == 3
-            gated_executor.release()
-            await _drain(*admitted)
-        finally:
-            await client.aclose()
+                for index, conversation_id in enumerate(conversations)
+            ),
+            return_exceptions=True,
+        )
+        admitted = [item for item in results if isinstance(item, RunStart)]
+        rejected = [item for item in results if isinstance(item, AppError)]
+        other = [
+            item
+            for item in results
+            if isinstance(item, BaseException) and not isinstance(item, AppError)
+        ]
+        assert other == [], f"并发受理出现非准入失败：{other}"
+        assert len(admitted) == 3, f"限额 3 应恰好受理 3 个：{len(admitted)}"
+        assert all(item.code == ErrorCode.RUN_CAPACITY_EXCEEDED for item in rejected)
+        assert await _count_rows("run_record", tenant.tenant_id) == 3
+        assert await _user_count(tenant) == 3
+        assert await _count_open_runs(tenant.tenant_id) == 3
+        gated_executor.release()
+        await _drain(*admitted)
 
 
 async def test_s13_admission_returns_before_history_loader_finishes(

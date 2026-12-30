@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
@@ -63,6 +64,69 @@ async def _write(
         )
         await session.commit()
     return seq
+
+
+@pytest.mark.parametrize("stage", ["RUNNING", "WAITING_TOOL"])
+async def test_compact_stage_replays_full_internal_and_public_status(
+    conversation: dict[str, str | uuid.UUID], stage: str,
+) -> None:
+    from muad_agent_runtime.application.event_tail_hub import event_view
+    from muad_agent_runtime.application.public_events import project_public_stream_event
+    from muad_agent_runtime.application.run_events import EventWriter
+    from muad_agent_runtime.application.run_service import _executor_event
+    from muad_contracts.webchat import WebchatExecutionStatus
+    from muad_contracts.webchat_events import WebchatStageEvent
+
+    status = WebchatExecutionStatus.model_validate({"stage": stage, "started_at": datetime.now(UTC)})
+    tenant, conv_id = conversation["tenant_id"], conversation["conversation_id"]
+    assert isinstance(tenant, str) and isinstance(conv_id, uuid.UUID)
+    async with get_session_factory().begin() as session:
+        await EventWriter(session).append_run_stage(
+            tenant_id=tenant, conversation_id=conv_id, run_id=uuid.uuid4(), status=status,
+        )
+    async with get_session_factory()() as session:
+        rows = await EventWriter(session).list_events(conv_id, tenant_id=tenant)
+    (row,) = rows
+    assert set(row.payload_json) == {"stage", "started_at"}
+    view = event_view(row)
+    assert _executor_event(view).data == status.model_dump(mode="json")
+    public = project_public_stream_event(view, {})
+    assert isinstance(public, WebchatStageEvent) and public.data == status
+    assert view.payload_json == row.payload_json
+
+
+def test_only_bounded_identical_inline_tool_results_share_text() -> None:
+    from muad_agent_runtime.application.run_events import stored_event_payload
+    from muad_contracts.tool_events import restore_tool_content
+
+    text = "查询已完成"
+    long_text = text * 300
+    payload = {
+        "state": "COMPLETED", "tool_call_id": "c", "tool_name": "test", "content": text, "preview": text,
+    }
+    compact = stored_event_payload("TOOL_CALL", payload, None)
+    assert "content" not in compact and restore_tool_content(compact) == payload
+    for invalid in (
+        {**compact, "tool_call_id": None},
+        {**compact, "tool_name": None},
+        {**compact, "artifacts": [{"role": "RESULT"}]},
+        {**compact, "artifact_id": str(uuid.uuid4())},
+        {**compact, "content_is_preview": 1},
+    ):
+        assert restore_tool_content(invalid) is invalid
+    assert stored_event_payload("OTHER", payload, None) is payload
+    assert stored_event_payload("TOOL_CALL", payload, uuid.uuid4()) is payload
+    for other in (
+        {**payload, "artifact_id": str(uuid.uuid4())},
+        {**payload, "artifacts": [{"role": "RESULT", "artifact_id": "invalid"}]},
+        {**payload, "content": long_text, "preview": long_text},
+        {**payload, "preview": "[redacted]"},
+        {**payload, "preview": None},
+        {"state": "COMPLETED", "content": "private"},
+        {"state": "COMPLETED", "preview": "truncated"},
+    ):
+        assert stored_event_payload("TOOL_CALL", other, None) is other
+        assert restore_tool_content(other) is other
 
 
 async def test_b102_concurrent_appends_no_duplicate_seq(conversation) -> None:
@@ -195,29 +259,19 @@ async def test_b102_append_many_allocates_contiguous_seqs_in_one_update(conversa
         seqs = await EventWriter(session).append_many(entries)
         await session.commit()
     assert seqs == (1, 2)
+    # 重放不取新序号，即使调用方传了活动时间也不能刷新会话。
     async with get_session_factory()() as session:
-        assert await session.scalar(
-            sa.select(Conversation.last_seq).where(Conversation.id == conv_id)
-        ) == 2
-        rows = (
-            await session.execute(
-                sa.select(CanonicalEvent.seq, CanonicalEvent.event_type).where(
-                    CanonicalEvent.conversation_id == conv_id
-                ).order_by(CanonicalEvent.seq)
-            )
-        ).all()
-    assert [(int(seq), event_type) for seq, event_type in rows] == [
-        (1, "RUN_CREATED"),
-        (2, "RUN_STAGE"),
-    ]
-    # 同 source_event_id 重放：返回既有 seq，不新增行
-    async with get_session_factory()() as session:
-        replay = await EventWriter(session).append_many(entries[:1])
+        before = await session.get(Conversation, conv_id)
+        assert before is not None and before.last_seq == 2 and before.last_message_at is None
+        replay = await EventWriter(session).append_many(entries[:1], last_message_at=datetime.now(UTC))
         await session.commit()
     assert replay == (1,)
     async with get_session_factory()() as session:
-        assert await session.scalar(
-            sa.select(sa.func.count()).select_from(CanonicalEvent).where(
-                CanonicalEvent.conversation_id == conv_id
-            )
-        ) == 2
+        row = await session.get(Conversation, conv_id)
+        assert row is not None and row.last_seq == 2 and row.last_message_at is None
+        events = await session.execute(
+            sa.select(CanonicalEvent.seq, CanonicalEvent.event_type)
+            .where(CanonicalEvent.conversation_id == conv_id)
+            .order_by(CanonicalEvent.seq)
+        )
+        assert events.all() == [(1, "RUN_CREATED"), (2, "RUN_STAGE")]

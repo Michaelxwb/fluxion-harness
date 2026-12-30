@@ -102,7 +102,8 @@ async def bots(
 ) -> ApiResponse[Any]:
     """入口快照：`channels`（逗号分隔）限定调用方拥有的通道，避免泄露别人的 bot secret。"""
     wanted = (
-        frozenset(item.strip().upper() for item in channels.split(",") if item.strip()) if channels else None
+        frozenset(item.strip().upper() for item in channels.split(",") if item.strip())
+        if channels is not None else None
     )
     snapshot = await ChannelService(session).bots(
         tenant_id,

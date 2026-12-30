@@ -35,6 +35,7 @@ def attachment_ref(row: Artifact) -> AttachmentRef:
         filename=_filename(row),
         checksum=row.checksum,
         artifact_id=row.id,
+        version=row.version,
     )
 
 

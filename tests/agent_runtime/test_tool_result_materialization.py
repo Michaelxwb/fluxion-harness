@@ -2,24 +2,35 @@
 
 import json
 import logging
+from collections.abc import Sequence
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
 from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.context.compactor import OMISSION_MARKER_PREFIX
+from muad_agent_core.context.plan import RunInput, plan_context, render_context
 from muad_agent_core.model import ModelMessage, ModelRequest, ModelRole, OpenAICompatibleProvider
 from muad_agent_core.tools.result_budget import ToolResultBudget
+from muad_agent_runtime.application import run_service
 from muad_agent_runtime.application.async_tools.continuation_service import checkpoint_execution
 from muad_agent_runtime.application.async_tools.materialization import materialize_results, result_text
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.context_compaction import RuntimeContextCompactor
+from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.models.async_tools import ToolResultInbox
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, CanonicalEvent, RunRecord
+from muad_api.metrics import render_metrics
 from muad_contracts import canonical_json
-from muad_contracts.platform_settings import CompactionSettings, SummarySettings
+from muad_contracts.platform_settings import CompactionSettings, NullPlatformSettingsClient, SummarySettings
 from muad_platform_sdk.types import SecretValue
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from agent_runtime.conftest import FakeResolveClient
 from tests.async_tool_continuations import operation, receipt, running_source
 
 
@@ -187,8 +198,9 @@ async def test_b03_multi_result_round_budget_selects_whole_batch(async_tool_data
 
 
 async def test_e10_batch_io_failure_rolls_back_all_artifacts_and_summary_keeps_history(
-    async_tool_database, tmp_path, caplog, monkeypatch
-):
+    async_tool_database: AsyncEngine, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, fake_resolve: FakeResolveClient,
+) -> None:
     factory, context, skill, run, identity = await running_source(async_tool_database)
     for index in range(2):
         op = await operation(factory, context, skill, call=f"call-{index}")
@@ -197,7 +209,7 @@ async def test_e10_batch_io_failure_rolls_back_all_artifacts_and_summary_keeps_h
     original = writer._write_immutable
     calls = 0
 
-    def fail_second(path, data):
+    def fail_second(path: Path, data: bytes) -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -205,49 +217,49 @@ async def test_e10_batch_io_failure_rolls_back_all_artifacts_and_summary_keeps_h
         original(path, data)
 
     monkeypatch.setattr(writer, "_write_immutable", fail_second)
-    from muad_api.metrics import render_metrics
-
-    before = render_metrics()
+    before = _failed_counter(render_metrics(), "background_results")
     with caplog.at_level(logging.WARNING):
         events = await materialize_results(
-            factory,
-            identity,
-            writer=writer,
+            factory, identity, writer=writer,
             settings=ToolResultBudget(
-                persist_threshold_bytes=50,
-                round_budget_bytes=100_000,
-                preview_head_bytes=0,
-                preview_tail_bytes=0,
+                persist_threshold_bytes=50, round_budget_bytes=100_000,
+                preview_head_bytes=0, preview_tail_bytes=0,
             ),
         )
     assert len(events) == 2 and all(row.artifact_id is None for row in events)
     assert not list(tmp_path.rglob("result.bin"))
     async with factory() as session:
-        assert await session.scalar(select(func.count()).select_from(Artifact)) == 0
-        assert (await session.get(RunRecord, run.id)).status == "RUNNING"
+        assert await session.scalar(select(func.count(Artifact.tenant_id)).where(
+            Artifact.tenant_id == run.tenant_id,
+        )) == 0
+        assert await session.scalar(select(RunRecord.status).where(RunRecord.id == run.id)) == "RUNNING"
         assert all(row.materialized for row in await session.scalars(select(ToolResultInbox)))
     assert "background_result_externalization_failed" in caplog.text
-    increment = _failed_counter(render_metrics(), "background_results") - _failed_counter(
-        before, "background_results"
-    )
-    assert increment == 1
+    assert _failed_counter(render_metrics(), "background_results") == before + 1
+    await _assert_summary_failure_preserves_inline_history(factory, run, tmp_path, caplog)
+    monkeypatch.setattr(run_service, "get_session_factory", lambda: factory)
+    await _assert_run_completes(factory, run, fake_resolve)
+
+
+async def _assert_summary_failure_preserves_inline_history(
+    factory: async_sessionmaker[AsyncSession], run: RunRecord,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     builder = DbBackedContextBuilder(session_factory=lambda: factory)
     loaded = await builder.load_history(
-        tenant_id=run.tenant_id,
-        conversation_id=run.conversation_id,
-        user_id=None,
-        budget_tokens=100_000,
+        tenant_id=run.tenant_id, conversation_id=run.conversation_id, user_id=None, budget_tokens=100_000,
     )
-    history = loaded.messages
+    assert len(loaded.messages) == 2
+    assert all("中" * 200 in str(message.content) for message in loaded.messages)
     messages = (
         ModelMessage(ModelRole.SYSTEM, "protected"),
         ModelMessage(ModelRole.USER, "old"),
         ModelMessage(ModelRole.ASSISTANT, "older reply"),
-        *history,
+        *loaded.messages,
         ModelMessage(ModelRole.USER, "current", message_id="current"),
     )
 
-    async def failed_summary(items):
+    async def failed_summary(items: Sequence[ModelMessage]) -> None:
         raise RuntimeError("injected summary failure")
 
     compactor = RuntimeContextCompactor(
@@ -255,28 +267,47 @@ async def test_e10_batch_io_failure_rolls_back_all_artifacts_and_summary_keeps_h
             history_budget_tokens=100_000,
             summary=SummarySettings(enabled=True, model_ref="frozen-summary"),
         ),
-        tenant_id=run.tenant_id,
-        run_id=run.id,
-        conversation_id=run.conversation_id,
-        artifact_root=tmp_path,
-        summary_runner=failed_summary,
-        session_factory=lambda: factory,
+        tenant_id=run.tenant_id, run_id=run.id, conversation_id=run.conversation_id,
+        artifact_root=tmp_path, summary_runner=failed_summary, session_factory=lambda: factory,
+    )
+    plan = plan_context(
+        messages, run_input=RunInput("current", "current"), active_skills=(),
+        covered_seq=0, material_scan_end_seq=10_000, earlier_records=1,
     )
     with caplog.at_level(logging.WARNING):
-        summary_before = _failed_counter(render_metrics(), "summary")
-        from muad_agent_core.context.plan import RunInput, plan_context, render_context
-
-        plan = plan_context(
-            messages,
-            run_input=RunInput("current", "current"),
-            active_skills=(),
-            covered_seq=0,
-            material_scan_end_seq=10_000,
-            earlier_records=1,
-        )
-        assert render_context(await compactor.compact_plan(plan))
+        before = _failed_counter(render_metrics(), "summary")
+        compacted = await compactor.compact_plan(plan)
+    visible = [m for m in render_context(compacted) if not str(m.content).startswith(OMISSION_MARKER_PREFIX)]
+    assert tuple(visible) == render_context(plan)
+    assert compacted.covered_seq == plan.covered_seq
     assert "context_summary_call_failed" in caplog.text
-    assert _failed_counter(render_metrics(), "summary") == summary_before + 1
+    assert _failed_counter(render_metrics(), "summary") == before + 1
+
+
+async def _assert_run_completes(
+    factory: async_sessionmaker[AsyncSession], run: RunRecord, fake_resolve: FakeResolveClient,
+) -> None:
+    async with factory() as session:
+        source = await session.get(RunRecord, run.id)
+        assert source is not None and source.lease_owner is not None
+        submission = await RunSubmissionService(lambda: factory).record_in(
+            session, tenant_id=run.tenant_id, idempotency_key=str(uuid4()), endpoint="create-run",
+            actor_user_id=run.user_id, run_id=run.id, conversation_id=run.conversation_id,
+            request_fingerprint="sha256:" + "a" * 64,
+        )
+        await session.commit()
+        service = run_service.RunService(
+            session, fake_resolve, source.lease_owner, NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        await service._finalize_run(source, submission.id, "done", agent_key="history")
+    async with factory() as session:
+        saved = await session.get(RunRecord, run.id)
+        assert saved is not None and saved.status == "COMPLETED" and saved.lease_owner is None
+        types = await session.scalars(select(CanonicalEvent.event_type).where(
+            CanonicalEvent.tenant_id == run.tenant_id, CanonicalEvent.run_id == run.id,
+        ).order_by(CanonicalEvent.seq))
+        assert [kind for kind in types if kind in ("CONTEXT_SUMMARY", "RUN_COMPLETED")] == ["RUN_COMPLETED"]
 
 
 async def test_e10_real_artifact_transaction_failure_rolls_back_whole_batch(

@@ -7,7 +7,7 @@ Redis Stream。探针/指标端口是运维面，不是业务面（design §4.1�
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import FastAPI
@@ -18,9 +18,11 @@ from muad_common.redis_client import (
     RedisClient,
     RedisTopologyMismatch,
     create_redis_client,
+    split_cluster_seeds,
     verify_redis_topology,
 )
 from muad_im_core import BotSnapshotCache, InboundPublisher, RedisBatchJournal
+from muad_im_gateway.application.console_client import ConsoleClient
 from muad_im_gateway.application.inbound_attachments import InboundAttachmentStore
 from muad_im_gateway.application.runtime_client import RuntimeClient
 from muad_im_gateway.channels.base import ArtifactLinkIssuer
@@ -35,7 +37,7 @@ from .outbound import CommandExecutor, OutboundRunner
 from .platform_settings import ConnectorPlatformSettings
 from .reply_store import ReplyStore
 from .runtime import ConnectorAdapterPort, ConnectorRuntime
-from .settings import connector_settings
+from .settings import ConnectorSettings, connector_settings
 
 logger = get_logger(__name__)
 
@@ -45,16 +47,11 @@ SERVICE_NAME = "muad-im-connector"
 @dataclass
 class ConnectorResources:
     redis: RedisClient
-    console: object
+    console: ConsoleClient
     platform_settings: ConnectorPlatformSettings
     adapter: ConnectorAdapterPort
     runtime: ConnectorRuntime
     run_reader: RuntimeClient
-
-
-def _cluster_seeds(settings: SharedSettings) -> list[str]:
-    raw = (settings.redis_cluster_seeds or "").strip()
-    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def _require(value: str | None, name: str) -> str:
@@ -82,9 +79,8 @@ def _build_adapter(
     )
 
 
-def _build_resources(settings: SharedSettings) -> ConnectorResources:
-    from muad_im_gateway.application.console_client import ConsoleClient
-    from muad_im_gateway.infrastructure.platform_settings_client import (
+def _build_resources(settings: SharedSettings, stack: AsyncExitStack) -> ConnectorResources:
+    from muad_api.platform_settings import (
         ConsolePlatformSettingsClient,
     )
 
@@ -92,28 +88,39 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
     redis = create_redis_client(
         _require(settings.redis_url, "REDIS_URL"),
         mode=settings.redis_mode,
-        seeds=_cluster_seeds(settings),
+        seeds=split_cluster_seeds(settings.redis_cluster_seeds),
         decode_responses=True,
         max_connections=64,
     )
+    stack.push_async_callback(redis.aclose)
     logger.info(
         "connector_redis_configured mode=%s owner=%s",
-        settings.redis_mode,
-        connector.owner_id,
+        settings.redis_mode, connector.owner_id,
     )
-    console = ConsoleClient(
-        _require(settings.console_platform_url, "CONSOLE_PLATFORM_URL"),
-        service_token=settings.internal_service_token,
-    )
+    url = _require(settings.console_platform_url, "CONSOLE_PLATFORM_URL")
+    token = settings.internal_service_token
+    console = ConsoleClient(url, service_token=token)
+    stack.push_async_callback(console.aclose)
     platform_settings = ConnectorPlatformSettings(
-        ConsolePlatformSettingsClient(
-            _require(settings.console_platform_url, "CONSOLE_PLATFORM_URL"),
-            service_token=settings.internal_service_token,
-            caller="connector",
-        )
+        ConsolePlatformSettingsClient(url, service_token=token, caller="connector")
     )
+    stack.push_async_callback(platform_settings.aclose)
     artifact_store = NfsArtifactStore(settings.artifact_root)
     adapter = _build_adapter(settings, artifact_store=artifact_store, fetch_links=console)
+    run_reader = RuntimeClient(settings.agent_runtime_url, service_token=token)
+    stack.push_async_callback(run_reader.aclose)
+    runtime = _connector_runtime(
+        settings, connector, redis, console, platform_settings, artifact_store, adapter, run_reader,
+    )
+    adapter.set_raw_sink(runtime.raw_sink)
+    return ConnectorResources(redis, console, platform_settings, adapter, runtime, run_reader)
+
+
+def _connector_runtime(
+    settings: SharedSettings, connector: ConnectorSettings, redis: RedisClient,
+    console: ConsoleClient, platform_settings: ConnectorPlatformSettings,
+    artifact_store: NfsArtifactStore, adapter: ConnectorAdapterPort, run_reader: RuntimeClient,
+) -> ConnectorRuntime:
     leases = RedisLeaseManager(
         redis, owner_id=connector.owner_id, ttl_sec=connector.connector_lease_ttl_sec
     )
@@ -125,7 +132,6 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
         lost_after_sec=connector.connector_inbound_lost_after_sec,
         pause_before_xadd_sec=connector.connector_test_pause_before_xadd_sec,
     )
-    run_reader = RuntimeClient(settings.agent_runtime_url, service_token=settings.internal_service_token)
     executor = CommandExecutor(
         adapter=adapter, leases=leases, replies=replies, owner_id=connector.owner_id, run_reader=run_reader,
     )
@@ -136,14 +142,10 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
         batch=connector.connector_outbound_batch,
         max_age_sec=connector.connector_command_max_age_sec,
     )
-    holder: dict[str, ConnectorRuntime] = {}
     snapshot = BotSnapshotCache(
-        console,
-        tenant_id=settings.default_tenant_id,
-        # 只取本角色接管的通道：企微 secret 不流向 Gateway，反之亦然（NFR-SEC-01）。
-        channels=connector.handled_channels,
-        interval_sec=settings.bot_snapshot_poll_sec,
-        on_snapshot_changed=lambda items: holder["runtime"].on_snapshot(items),
+        console, tenant_id=settings.default_tenant_id,
+        channels=connector.handled_channels, interval_sec=settings.bot_snapshot_poll_sec,
+        on_snapshot_changed=lambda items: runtime.on_snapshot(items),
     )
     runtime = ConnectorRuntime(
         tenant_id=settings.default_tenant_id,
@@ -161,46 +163,28 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
         # 入站附件：字节只在本进程取（渠道凭据不出适配器），落共享存储后上行只给引用。
         attachment_store=InboundAttachmentStore(artifact_store),
     )
-    holder["runtime"] = runtime
-    # 适配器的原始消息回调必须在 runtime 建好之后绑定（runtime 持有有界队列）。
-    adapter.set_raw_sink(runtime.raw_sink)
-    return ConnectorResources(
-        redis=redis,
-        console=console,
-        platform_settings=platform_settings,
-        adapter=adapter,
-        runtime=runtime,
-        run_reader=run_reader,
-    )
+    return runtime
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = SharedSettings()
-    resources = _build_resources(settings)
-    try:
-        await verify_redis_topology(resources.redis, mode=settings.redis_mode)
-    except RedisTopologyMismatch:
-        await resources.run_reader.aclose()
-        await resources.redis.aclose()
-        raise
-    except (RedisErrorType, OSError) as exc:
-        # 不可达属于可用性问题：租约/入站在循环里降级重试，不阻断进程启动。
-        logger.warning(
-            "connector_redis_topology_unverified mode=%s error=%s",
-            settings.redis_mode,
-            type(exc).__name__,
-        )
-    app.state.resources = resources
-    await resources.runtime.start()
-    try:
+    async with AsyncExitStack() as stack:
+        resources = _build_resources(settings, stack)
+        try:
+            await verify_redis_topology(resources.redis, mode=settings.redis_mode)
+        except RedisTopologyMismatch:
+            raise
+        except (RedisErrorType, OSError) as exc:
+            logger.warning(
+                "connector_redis_topology_unverified mode=%s error=%s",
+                settings.redis_mode, type(exc).__name__,
+            )
+        app.state.resources = resources
+        stack.callback(setattr, app.state, "resources", None)
+        stack.push_async_callback(resources.runtime.stop)
+        await resources.runtime.start()
         yield
-    finally:
-        await resources.runtime.stop()
-        await resources.platform_settings.aclose()
-        await resources.run_reader.aclose()
-        await resources.console.aclose()  # type: ignore[attr-defined]
-        await resources.redis.aclose()
 
 
 configure_logging(SERVICE_NAME)

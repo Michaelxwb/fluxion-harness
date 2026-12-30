@@ -340,3 +340,25 @@ async def test_single_artifact_failure_keeps_attachment_part(
     assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
         ("ATTACHMENT", 1, expected_part)
     ]
+
+
+async def test_partial_failure_retains_a_preceding_degraded_file_receipt() -> None:
+    class LinkFirst(_Channel):
+        async def deliver_artifact_with_target(
+            self, route: DeliveryRouteInput, artifact: AttachmentRef, *, tenant_id: str,
+            run_id: str | None, reply_ref: str | None, file_only: bool = False,
+            before_send: object = None,
+        ) -> tuple[str, str | None]:
+            self.artifacts.append(artifact.storage_key)
+            if len(self.artifacts) == 2:
+                raise SendRejected("BAD_FILE")
+            return "DEGRADED", "https://example.invalid/fetch"
+
+    channel = LinkFirst()
+    command = _command(
+        DeliveryKind.TEXT, text="", attachments=(_attachment("a.pdf"), _attachment("b.pdf")),
+    )
+    result = await _executor(channel).execute(command)
+    assert result.status is CommandStatus.FAILED
+    assert [p.status for p in result.parts] == ["DEGRADED", "FAILED"]
+    assert result.fallback_url == "https://example.invalid/fetch"

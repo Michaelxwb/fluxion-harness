@@ -36,6 +36,9 @@ export interface ConversationsIdentityPort {
 /** 页面持有的会话控制器：状态只读，动作只经服务（不暴露任何传输/取消能力）。 */
 export interface ConversationsController {
   snapshot: ConversationStateSnapshot;
+  currentSnapshot(): ConversationStateSnapshot;
+  forgetDeleted(id: string): void;
+  noteTerminalRuns(runIds: ReadonlySet<string>): void;
   open(entryId: string, options?: WebchatRequestOptions): Promise<ConversationStateSnapshot>;
   loadMore(options?: WebchatRequestOptions): Promise<ConversationStateSnapshot>;
   refresh(options?: WebchatRequestOptions): Promise<ConversationStateSnapshot>;
@@ -96,6 +99,9 @@ export function useConversations(
 
   return {
     snapshot,
+    currentSnapshot: service.snapshot,
+    forgetDeleted: service.forgetDeleted,
+    noteTerminalRuns: service.noteTerminalRuns,
     open: service.open,
     loadMore: service.loadMore,
     refresh: service.refresh,

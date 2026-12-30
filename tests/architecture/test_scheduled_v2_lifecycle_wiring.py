@@ -167,7 +167,15 @@ def test_t032_supervisor_is_independent_bounded_and_restarts_with_backoff() -> N
     source = SUPERVISION_SOURCE.read_text(encoding="utf-8")
     assert "WORKER_LOOP_STALE_METRIC" in source
     assert "WORKER_LOOP_RESTART_METRIC" in source
-    assert _calls(_function(tree, "_restart_after_backoff"), "sleep"), "重启必须退避"
+    check = _function(tree, "_check")
+    assert not _calls(check, "sleep"), "单个循环的退避不能阻塞其它循环"
+    assert "loop.restart_at = now + self._restart_backoff_sec" in ast.unparse(check)
+    assert any(
+        isinstance(branch, ast.If) and ast.unparse(branch.test) == "now >= loop.restart_at"
+        and _calls(branch, "_spawn") for branch in ast.walk(check)
+    ), "必须等到退避结束才重启"
+    watch = _function(tree, "_watch_forever")
+    assert "loop.restart_at - now" in ast.unparse(watch) and _calls(watch, "wait")
     aclose = _function(tree, "aclose")
     assert _calls(aclose, "cancel")
     bounded = _function(tree, "_await_bounded")

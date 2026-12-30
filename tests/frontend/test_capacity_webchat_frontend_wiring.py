@@ -36,16 +36,14 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import ESBUILD, FRONTEND, SRC, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 COMPONENTS = MODULE / "components"
 HOOKS = MODULE / "hooks"
@@ -80,9 +78,6 @@ MODEL_DEPLOYMENT_PANEL_TSX = SRC / "modules/model-management/ModelDeploymentPane
 SETTINGS_PAGE_TSX = SRC / "modules/settings/pages/SettingsPage.tsx"
 SETTINGS_GROUP_PANEL_TSX = SRC / "modules/settings/components/SettingsGroupPanel.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CONTEXT_A = "2c2c2c2c-2c2c-4c2c-8c2c-2c2c2c2c2c2c"
 TENANT_A = "1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a"
@@ -123,6 +118,7 @@ REQUIRED_KEYS = (
     "chat.thread.localFailed",
     "chat.workspace.emptyMessages",
     "chat.thread.empty",
+    "chat.thread.taskResult",
     "common.retry",
 )
 
@@ -267,6 +263,7 @@ export function Route() {
 """
 
 LOGIC_ENTRY = """export * from '{chat_page}';
+export {{ createConversationState }} from '{conversation_state}';
 export * from '{auth_state}';
 export * from '{config}';
 export * from '{service}';
@@ -401,10 +398,7 @@ const snapshotOf = (snapshot) => ({
   entryOutcome: snapshot.entryOutcome,
   entryErrorCode: snapshot.entryErrorCode,
   entryId: snapshot.entry === null ? null : snapshot.entry.entry_id,
-  conversationPhase: snapshot.conversationPhase,
-  conversationOutcome: snapshot.conversationOutcome,
-  conversationId: snapshot.conversationId,
-  conversationTitle: snapshot.conversation === null ? null : snapshot.conversation.title,
+  conversationId: snapshot.appliedSelection?.conversationId ?? null,
   appliedEntry: snapshot.appliedSelection === null ? null : snapshot.appliedSelection.entryId
 });
 const requestLog = () => requests.map((entry) => entry.method + ' ' + entry.url);
@@ -459,8 +453,6 @@ const obs = {};
   script = [
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话'), delayMs: 120 },
-    { status: 200, data: conversationDetail(CONVERSATION_2, ENTRY_A, '乙会话') }
   ];
   requests.length = 0;
   const slow = bootstrap.resolve(selectionOf(ENTRY_A, CONVERSATION_1));
@@ -531,8 +523,7 @@ const obs = {};
   const bootstrap = createChatPageBootstrap({ client, identity: auth });
 
   script = [
-    { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话') }
+    { status: 200, data: entryPage([ENTRY_ITEM_A]) }
   ];
   const selection = selectionOf(ENTRY_A, CONVERSATION_1);
   requests.length = 0;
@@ -551,8 +542,7 @@ const obs = {};
   await bootstrap.retry();
   const failed = snapshotOf(bootstrap.snapshot());
   script = [
-    { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话') }
+    { status: 200, data: entryPage([ENTRY_ITEM_A]) }
   ];
   await bootstrap.retry();
   obs.retry = {
@@ -566,6 +556,19 @@ const obs = {};
       selection
     })
   };
+  requests.length=0;
+  const next=selectionOf(ENTRY_A,CONVERSATION_2);
+  let cleared=0;
+  const conversations={
+    snapshot:{selection:{conversationId:CONVERSATION_2}},
+    select:async id=>{if(id===null)cleared++}
+  };
+  await mod.resolveWorkspaceRoute(bootstrap,next,conversations);
+  const local=bootstrap.snapshot().appliedSelection.conversationId;
+  const onSwitch=requests.length;
+  script=[{status:200,data:entryPage([ENTRY_ITEM_B])}];
+  await mod.resolveWorkspaceRoute(bootstrap,selectionOf(ENTRY_B,CONVERSATION_2),conversations);
+  obs.workspaceRoute={local,onSwitch,changedEntry:requests.length,cleared};
   auth.dispose();
 }
 
@@ -577,11 +580,6 @@ const obs = {};
     entryErrorCode: null,
     entries: [ENTRY_ITEM_A],
     entry: ENTRY_ITEM_A,
-    conversationPhase: 'ready',
-    conversationOutcome: 'new',
-    conversationErrorCode: null,
-    conversationId: null,
-    conversation: null,
     appliedSelection: null,
     ...patch
   });
@@ -616,13 +614,9 @@ const obs = {};
       emptyEntries: viewOf({ entryOutcome: 'empty', entry: null, entries: [] }),
       required: viewOf({ entryOutcome: 'required', entry: null }),
       unauthorized: viewOf({ entryOutcome: 'unauthorized', entry: null }),
-      conversationFailed: viewOf({ conversationPhase: 'failed', conversationOutcome: 'unavailable' }),
+      conversationFailed: viewOf({ appliedSelection:parseChatRoute(ENTRY_A,'?conversation=bad') }),
       newConversation: viewOf({}),
-      restored: viewOf({
-        conversationOutcome: 'restored',
-        conversationId: CONVERSATION_1,
-        conversation: conversationDetail(CONVERSATION_1, ENTRY_A, '甲会话')
-      }),
+      restored: viewOf({appliedSelection:selectionOf(ENTRY_A,CONVERSATION_1)}),
       unauthenticated: chatPageView({
         auth: { state: 'anonymous', errorCode: null },
         config: { loadState: 'ready', errorCode: null },
@@ -644,6 +638,78 @@ const obs = {};
   };
 }
 
+// 实际选择控制器先公布 ID，再加载详情和首屏历史。沿用页面的自动标读判断。
+{
+  let releaseDetail, releaseHistory;
+  const detail=new Promise(r=>{releaseDetail=r});
+  const history=new Promise(r=>{releaseHistory=r});
+  const state=mod.createConversationState({
+    client:{
+      listConversations:async()=>entryPage([]),
+      getConversation:id=>id===CONVERSATION_1 ? detail : Promise.reject(errorFor({}, {status:403})),
+      history:async()=>history
+    },limits:{limits:()=>({history_page_size:20})},maxScopedConversations:4
+  });
+  const shown=(visible=true,run=null)=>{
+    const {selection,history}=state.snapshot();
+    return mod.readableConversationId(visible,selection,history,run);
+  };
+  await state.open(ENTRY_A);
+  const waiting=state.select(CONVERSATION_1);
+  const slowDetail=shown();
+  releaseDetail(conversationDetail(CONVERSATION_1,ENTRY_A,'甲'));
+  await new Promise(resolve=>setImmediate(resolve));
+  const slowHistory=shown();
+  const previous=state.viewSignal();
+  await state.select(CONVERSATION_2);
+  releaseHistory({...entryPage([{event_id:'m',run_id:'seen',seq:1,role:'ASSISTANT'}]),through_seq:1});
+  await waiting;
+  const denied=shown();
+  await state.select(CONVERSATION_1);
+  const current={runId:'new',conversationId:CONVERSATION_1,completedMessages:[]};
+  obs.readable={slowDetail,slowHistory,denied,oldAborted:previous.aborted,
+    visible:shown(),task:shown(false),beforeReply:shown(true,current),
+    completed:shown(true,{...current,completedMessages:[{run_id:'new'}]})};
+  state.dispose();
+}
+
+// 切换时旧请求无论停在哪一段都不能继续或覆盖新选择。
+obs.delays=[];
+for (const phase of ['open','detail','history']) {
+  for (const boundary of ['identity','entry','selection']) {
+    const log=[];
+    let release, entered;
+    const gate=new Promise(r=>{release=r});
+    const started=new Promise(r=>{entered=r});
+    const wait=async key=>{
+      log.push(key);
+      if(key===phase) { entered(); await gate; }
+    };
+    const state=mod.createConversationState({
+      client:{
+        listConversations:async e=>{if(e===ENTRY_A) await wait('open');return entryPage([])},
+        getConversation:async id=>{
+          if(id===CONVERSATION_1) await wait('detail');
+          return conversationDetail(id,ENTRY_A,'private');
+        },
+        history:async id=>{
+          if(id===CONVERSATION_1) await wait('history');
+          return {...entryPage([]),through_seq:1};
+        }
+      }, limits:{limits:()=>({history_page_size:20})}, maxScopedConversations:4
+    });
+    const snap={entryPhase:'ready',entry:ENTRY_ITEM_A,appliedSelection:selectionOf(ENTRY_A,CONVERSATION_1)};
+    const pending=mod.openWorkspaceSelection({snapshot:()=>snap},snap,state);
+    await started;
+    if(boundary==='identity') state.reset();
+    if(boundary==='entry') await state.open(ENTRY_B);
+    if(boundary==='selection') await state.select(CONVERSATION_2);
+    const before=state.snapshot();
+    release();await pending;
+    obs.delays.push({phase,boundary,log,unchanged:state.snapshot()===before});
+    state.dispose();
+  }
+}
 console.log(JSON.stringify(obs));
 """
 
@@ -651,11 +717,16 @@ console.log(JSON.stringify(obs));
 
 RENDER_ENTRY = r"""
 import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import { createInstance } from 'i18next';
 import { initReactI18next, I18nextProvider } from 'react-i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { ChatWorkspace } from '__CHAT_PAGE__';
+import { useTaskResultLinks } from '__TASK_RESULT_LINK__';
+import { ConversationPanelVisible } from '__WORKSPACE_TABS__';
 import { WebchatShell } from '__SHELL__';
 import { createConversationState } from '__CONVERSATION_STATE__';
 import { createClientConfigService } from '__CLIENT_CONFIG__';
@@ -832,7 +903,8 @@ async function i18nFor(locale) {
 }
 
 const renderTree = (i18n, element) =>
-  renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, element));
+  renderToStaticMarkup(React.createElement(I18nextProvider, { i18n },
+    React.createElement(MemoryRouter, null, element)));
 
 const conversationItem = (conversationId, title, lastMessageAt, extra) => ({
   conversation_id: conversationId,
@@ -859,6 +931,17 @@ const notificationItem = () => ({
   created_at: '2026-10-18T17:40:00Z',
   read_at: null
 });
+
+const resultItems = () => [
+  {task_id: 'result-A-123', entry_id: '__ENTRY_B__'},
+  {task_id: 'result-B-456', read_at:'2026-10-19T00:00:00Z'},
+  {task_id: 'unloaded-run', run_id:'another-run'},
+  {task_id: 'other-conversation', conversation_id:'__CONVERSATION_2__'},
+  {task_id: 'other-agent', agent_id:'another-agent'}
+].map((row, index) => ({
+  ...notificationItem(), seq:index+1, id:'result-' + index, kind:'TASK_RESULT',
+  event_id:'internal-receipt-' + index, ...row
+}));
 
 /**
  * 真实控制器（页面 `ChatWorkspace` 的 props 形状）：状态层/控制器由真实 service 驱动，
@@ -950,6 +1033,7 @@ async function buildScenario(scenario) {
           page: 1,
           page_size: 20,
           total: scenario.messages === 'empty' ? 0 : 2,
+          task_results: scenario.historyResults ? {[RUN_1]: scenario.historyResults} : {},
           through_seq: 2
         }
       }
@@ -1047,18 +1131,20 @@ async function buildScenario(scenario) {
     preview: { createObjectUrl: () => 'blob:preview-293', revokeObjectUrl: () => {} },
     activity: { foreground: () => {} }
   });
-  if (scenario.notifications === true || scenario.notifications === 'empty') {
+  if (scenario.notifications) {
+    const items = scenario.notifications === 'results' ? resultItems() :
+      scenario.notifications === 'empty' ? [] : [notificationItem()];
     http.plan = [
       {
         status: 200,
         data: {
-          items: scenario.notifications === 'empty' ? [] : [notificationItem()],
+          items,
           page: 1,
           page_size: 20,
-          total: scenario.notifications === 'empty' ? 0 : 1,
+          total: items.length,
           through_seq: 9,
           next_seq: 9,
-          unread_count: scenario.notifications === 'empty' ? 0 : 1
+          unread_count: items.filter(item => !item.read_at).length
         }
       }
     ];
@@ -1142,6 +1228,36 @@ export async function renderScenarios(scenarios) {
   }
   return markup;
 }
+
+// 真实 React 挂载，观察器由宿主控制。只给已加载 Run 的一条未读结果注册观察。
+export function mountResults(container, markRead) {
+  const root = createRoot(container);
+  let items = resultItems();
+  let count;
+  const messages = [{run_id:RUN_1,event_id:EVENT_ASSISTANT}];
+  const detail = {conversation_id:CONVERSATION_1,agent_id:AGENT_A};
+  function Results({signal,synchronized}) {
+    const notifications = {snapshot:{items,synchronized},markRead};
+    const links = useTaskResultLinks(detail,messages,notifications,signal,{});
+    count = links.count;
+    return <ol>{links.byEvent.get(EVENT_ASSISTANT)}</ol>;
+  }
+  return {
+    evict(signal) {
+      items = [];
+      this.show(true,true,signal);
+      return count;
+    },
+    show(visible,synchronized,signal) {
+      flushSync(() => root.render(<MemoryRouter>
+        <ConversationPanelVisible.Provider value={visible}>
+          <Results signal={signal} synchronized={synchronized}/>
+        </ConversationPanelVisible.Provider>
+      </MemoryRouter>));
+    },
+    close(){root.unmount()}
+  };
+}
 """
 
 RENDER_HARNESS = r"""
@@ -1160,10 +1276,82 @@ const scenarios = JSON.parse(
   await (await import('node:fs/promises')).readFile('./scenarios.json', 'utf8')
 );
 const markup = await mod.renderScenarios(scenarios);
+class Element {
+  ownerDocument=document; nodeType=1; tagName='DIV'; nodeName='DIV'; style={setProperty(){}};
+  appendChild(child){child.parentNode=this}
+  removeChild(child){child.parentNode=null}
+  insertBefore(child){this.appendChild(child)}
+  setAttribute(){} removeAttribute(){} addEventListener(){} removeEventListener(){}
+}
+window.HTMLIFrameElement=Element;
+Object.assign(document,{
+  createElement:()=>new Element(),createElementNS:()=>new Element(),
+  createTextNode:text=>({nodeType:3,nodeValue:text})
+});
+const seen = [], observers = [];
+globalThis.IntersectionObserver = class {
+  constructor(callback) { observers.push(callback); }
+  observe() {}
+  disconnect() {}
+};
+const visible = { isIntersecting: true, intersectionRatio: 1 };
+const view = new AbortController();
+const mounted = mod.mountResults(new Element(), id=>seen.push(id));
+mounted.show(false,true,view.signal);
+mounted.show(true,false,view.signal);
+markup.observersWhileHidden = observers.length;
+mounted.show(true,true,view.signal);
+const notify = observers[0];
+notify([visible, { isIntersecting:false, intersectionRatio:0 }]);
+notify([{ isIntersecting:true, intersectionRatio:0 }]);
+notify([{ isIntersecting:true, intersectionRatio:0.1 }]);
+document.visibilityState = 'hidden';
+notify([visible]);
+mounted.show(true,false,view.signal);
+document.visibilityState = 'visible';
+notify([visible]);
+mounted.show(true,true,view.signal);
+mounted.show(false,true,view.signal);
+observers[1]([visible]);
+mounted.show(true,true,view.signal);
+view.abort();
+observers[2]([visible]);
+markup.beforeShow = [...seen];
+const nextView = new AbortController();
+mounted.show(true,true,nextView.signal);
+observers[3]([visible]);
+observers[3]([visible]);
+markup.linksAfterEviction = mounted.evict(nextView.signal);
+markup.linksAfterSwitch = mounted.evict(new AbortController().signal);
+mounted.close();
+markup.observers = observers.length;
+markup.seen = seen;
 console.log(JSON.stringify(markup));
 """
 
 SCENARIOS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "task-results",
+        "locale": "zh-CN",
+        "kind": "workspace",
+        "selected": CONVERSATION_1,
+        "messages": "list",
+        "draft": False,
+        "run": False,
+        "notifications": "results",
+        "historyResults": ["result-A-123"],
+    },
+    {
+        "id": "history-results",
+        "locale": "zh-CN",
+        "kind": "workspace",
+        "selected": CONVERSATION_1,
+        "messages": "list",
+        "draft": False,
+        "run": False,
+        "notifications": "empty",
+        "historyResults": ["result-A-123", "result-B-456"],
+    },
     {
         "id": "zh-CN-ready",
         "locale": "zh-CN",
@@ -1252,14 +1440,6 @@ def _fill(source: str, values: dict[str, str]) -> str:
     return source
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _bundle(
     tmp_path: Path,
     entry: Path,
@@ -1295,8 +1475,7 @@ def _bundle(
 @pytest.fixture(scope="module")
 def wiring_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实页面编排模块 + 真实认证状态机 + 真实 service/传输，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("webchat-wiring-logic")
     (tmp_path / "react-router-stub.mjs").write_text(REACT_ROUTER_STUB, encoding="utf-8")
@@ -1306,6 +1485,7 @@ def wiring_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     entry.write_text(
         LOGIC_ENTRY.format(
             chat_page=CHAT_PAGE_TSX,
+            conversation_state=CHAT_PAGE_TSX.parent / "conversationState.ts",
             auth_state=AUTH_STATE_TS,
             config=CLIENT_CONFIG_TS,
             service=SERVICE_TS,
@@ -1326,27 +1506,21 @@ def wiring_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
     )
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS, IDS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
 def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实 `ChatWorkspace` 装配（真实控制器 + 真实 Semi + 真实词条）静态渲染成真实编译产物。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("webchat-wiring-render")
     entry = tmp_path / "render.entry.tsx"
     entry.write_text(
         _fill(
             RENDER_ENTRY.replace("__CHAT_PAGE__", str(CHAT_PAGE_TSX))
+            .replace("__TASK_RESULT_LINK__", str(COMPONENTS / "TaskResultLink.tsx"))
+            .replace("__WORKSPACE_TABS__", str(COMPONENTS / "WebchatWorkspaceTabs.tsx"))
             .replace("__SHELL__", str(SHELL_TSX))
             .replace("__CONVERSATION_STATE__", str(CONVERSATION_STATE_TS))
             .replace("__CLIENT_CONFIG__", str(CLIENT_CONFIG_TS))
@@ -1368,14 +1542,7 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
     (tmp_path / "harness.mjs").write_text(_fill(RENDER_HARNESS, IDS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 # --------------------------------------------------------------------------- B-293 编译产物
@@ -1383,8 +1550,7 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 def test_b293_chat_page_compiles_and_reaches_every_surface(tmp_path: Path) -> None:
     """真实 TS 编译产物：页面模块图里可达全部模块组件与控制器（不是只有文件存在）。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     artifact = _bundle(
         tmp_path,
@@ -1470,9 +1636,12 @@ def test_b293_page_mounts_every_surface_and_cleans_up() -> None:
         "受理回执必须同时重读会话索引（新会话标题/最近活动/活跃状态随之更新）"
     )
     assert "service.setVisibleRun(visibleRunId)" in compact, "停止状态机必须绑定当前可见 Run"
-    assert "create().then((result)" in compact and "pendingSend.setText(text)" in compact, (
+    assert "pendingSend.sendDraft(create)" in compact, (
         "无会话发送必须先建会话并把当前输入交回新会话（不伪造会话号）"
     )
+    assert "useDeletionSync(session,clearRoute,pendingSend.forgetDeleted)" in compact
+    assert "clear.current(data)" in compact and "clear.current(id)" in compact
+    assert "noteTerminalRuns(completed)" in compact
 
     # 清理：身份边界清场（bootstrap + 两个页面持有的状态机）与卸载释放。
     assert compact.count("registerIdentityCleanup(") >= 3, "身份边界必须登记到每个页面持有的控制器"
@@ -1511,6 +1680,34 @@ def test_b293_workspace_renders_every_surface_from_real_controllers(
     assert rendered["zh-CN-ready"]["workspace"] != rendered["en-US-ready"]["workspace"]
 
 
+def test_task_results_link_only_loaded_runs_and_read_only_visible_notices(
+    rendered: dict[str, Any],
+) -> None:
+    markup = rendered["task-results"]["workspace"]
+    assert markup.count('data-testid="chat-message-item"') == 2
+    assert markup.count('class="chat-task-result"') == 2
+    assert markup.index(ASSISTANT_MESSAGE_TEXT) < markup.index("后台任务 result-A 已有结果")
+    for task in ("result-A-123", "result-B-456"):
+        assert markup.count(f'href="/chat/tasks?view=background&amp;taskId={task}"') == 1
+    for hidden in ("unloaded-run", "other-conversation", "other-agent", "internal-receipt-"):
+        assert hidden not in markup
+    assert rendered["observersWhileHidden"] == 0
+    assert rendered["observers"] == 4
+    assert rendered["beforeShow"] == []
+    assert rendered["seen"] == ["result-0"]
+
+
+def test_task_result_links_survive_notification_eviction_and_reload(rendered: dict[str, Any]) -> None:
+    assert rendered["linksAfterEviction"] == 2
+    assert rendered["linksAfterSwitch"] == 0
+    markup = rendered["history-results"]["workspace"]
+    assert markup.count('class="chat-task-result"') == 2
+    for task in ("result-A-123", "result-B-456"):
+        url = f'href="/chat/tasks?view=background&amp;taskId={task}"'
+        assert markup.count(url) == 1
+        assert markup.index(ASSISTANT_MESSAGE_TEXT) < markup.index(url)
+
+
 def test_b102_empty_lists_and_empty_children_render_explicit_states(
     rendered: dict[str, Any],
 ) -> None:
@@ -1536,6 +1733,32 @@ def test_b102_empty_lists_and_empty_children_render_explicit_states(
 # --------------------------------------------------------------------------- B-102 请求序号/中止
 
 
+class _IdentityBoundary(TypedDict):
+    afterBoundary: dict[str, str | None]
+    inFlightSettled: dict[str, str | None]
+    settled: dict[str, str | None]
+    requests: list[dict[str, str | bool]]
+
+
+def _assert_identity_boundary(boundary: _IdentityBoundary) -> None:
+    assert boundary["afterBoundary"]["entryPhase"] == "idle", "身份边界必须立即清空解析状态"
+    assert boundary["afterBoundary"]["entryId"] is None
+    assert boundary["inFlightSettled"]["entryId"] == ENTRY_B, (
+        "被中止请求的结果不得复活旧主体的选择"
+    )
+    assert boundary["inFlightSettled"]["entryErrorCode"] is None, (
+        "被中止请求的失败不得写回新主体的错误面"
+    )
+    assert boundary["settled"] == boundary["inFlightSettled"], "迟到结果不得再改动任何状态"
+    boundary_entries = [
+        entry for entry in boundary["requests"] if entry["url"] == "/webchat/entries"
+    ]
+    assert [entry["method"] for entry in boundary_entries] == ["GET", "GET"]
+    assert all(entry["hasSignal"] for entry in boundary_entries), "解析请求必须挂在身份信号上"
+    assert boundary_entries[0]["aborted"] is True, "身份边界必须中止在飞解析请求"
+    assert boundary_entries[1]["aborted"] is False, "新主体的解析请求不得被旧边界中止"
+
+
 def test_b102_request_sequence_and_abort_signal_fence_late_responses(
     wiring_logic: dict[str, Any],
 ) -> None:
@@ -1554,57 +1777,16 @@ def test_b102_request_sequence_and_abort_signal_fence_late_responses(
     assert late_conversation["afterFast"]["conversationId"] == CONVERSATION_2, (
         "新会话必须先落地"
     )
-    assert late_conversation["afterFast"]["conversationTitle"] == "乙会话"
-    assert late_conversation["afterSlow"] == late_conversation["afterFast"], (
-        "旧会话核属的迟到响应不得覆盖新会话（请求序号围栏覆盖入口与会话两级）"
-    )
+    assert late_conversation["afterSlow"] == late_conversation["afterFast"]
     assert late_conversation["requests"] == [
-        {
-            "request": "GET /webchat/entries",
-            "hasSignal": True,
-            "aborted": False,
-        },
-        {
-            "request": "GET /webchat/entries",
-            "hasSignal": True,
-            "aborted": False,
-        },
-        {
-            "request": f"GET /webchat/conversations/{CONVERSATION_1}",
-            "hasSignal": True,
-            "aborted": False,
-        },
-        {
-            "request": f"GET /webchat/conversations/{CONVERSATION_2}",
-            "hasSignal": True,
-            "aborted": False,
-        },
-    ], "入口与会话两级读请求都必须挂在同一身份信号上（响应未中止时才靠请求序号围栏）"
+        {"request": "GET /webchat/entries", "hasSignal": True, "aborted": False}
+    ] * 2, "入口控制器只解析路由，详情归会话控制器"
 
-    boundary = wiring_logic["identityBoundary"]
-    assert boundary["afterBoundary"]["entryPhase"] == "idle", "身份边界必须立即清空解析状态"
-    assert boundary["afterBoundary"]["entryId"] is None
-    assert boundary["inFlightSettled"]["entryId"] == ENTRY_B, (
-        "被中止请求的结果不得复活旧主体的选择"
-    )
-    assert boundary["inFlightSettled"]["entryErrorCode"] is None, (
-        "被中止请求的失败不得写回新主体的错误面"
-    )
-    assert boundary["settled"] == boundary["inFlightSettled"], "迟到结果不得再改动任何状态"
-    boundary_entries = [
-        entry for entry in boundary["requests"] if entry["url"] == "/webchat/entries"
-    ]
-    assert [entry["method"] for entry in boundary_entries] == ["GET", "GET"]
-    assert all(entry["hasSignal"] for entry in boundary_entries), "解析请求必须挂在身份信号上"
-    assert boundary_entries[0]["aborted"] is True, "身份边界必须中止在飞解析请求"
-    assert boundary_entries[1]["aborted"] is False, "新主体的解析请求不得被旧边界中止"
+    _assert_identity_boundary(wiring_logic["identityBoundary"])
 
     single = wiring_logic["singleFlight"]
     assert single["samePromise"] is True, "同一选择在飞必须合并为一次请求"
-    assert single["requests"] == [
-        "GET /webchat/entries",
-        f"GET /webchat/conversations/{CONVERSATION_1}",
-    ], "同选择只发一次入口/会话读请求"
+    assert single["requests"] == ["GET /webchat/entries"]
     assert single["state"]["conversationId"] == CONVERSATION_1
 
     retry = wiring_logic["retry"]
@@ -1615,7 +1797,6 @@ def test_b102_request_sequence_and_abort_signal_fence_late_responses(
     assert retry["requests"] == [
         "GET /webchat/entries",
         "GET /webchat/entries",
-        "GET /webchat/conversations/" + CONVERSATION_1,
     ], "重试只重发同一选择（不重发认证、不重发消息）"
     assert retry["gate"] is False, "已应用选择不得自动重发"
 
@@ -1673,8 +1854,7 @@ def test_b102_empty_lists_and_field_boundaries_are_deterministic(
 # --------------------------------------------------------------------------- B-293 管理模块接线
 
 
-def test_b293_management_cards_are_reachable_from_the_real_routes(tmp_path: Path) -> None:
-    """管理卡片由原详情页进入：真实路由 → 页面 → 卡片引用链 + 真实编译产物可达。"""
+def _assert_management_card_routes() -> None:
     app = _read(APP_TSX)
     assert re.search(r'path="chat/:entryId\?"', app), "CHAT 独立路由必须仍在"
     for route, page in (("models", "ModelPage"), ("users", "UserPage"), ("settings", "SettingsPage")):
@@ -1705,8 +1885,11 @@ def test_b293_management_cards_are_reachable_from_the_real_routes(tmp_path: Path
         "设置页不得内联分组键（分组只来自 API-01 元信息）"
     )
 
-    problem = _toolchain_problem()
-    if problem is not None:
+
+def test_b293_management_cards_are_reachable_from_the_real_routes(tmp_path: Path) -> None:
+    """管理卡片由原详情页进入：真实路由 → 页面 → 卡片引用链 + 真实编译产物可达。"""
+    _assert_management_card_routes()
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     externals = (
         "react",
@@ -1743,3 +1926,24 @@ def test_b293_wiring_copy_is_localized_in_both_locales() -> None:
         assert zh[key].strip() and en[key].strip(), f"词条不得为空：{key}"
     for key in ("chat.page.newConversation", "chat.thread.localFailed"):
         assert zh[key] != en[key], f"两侧必须真正翻译（不能同文）：{key}"
+
+
+def test_active_read_needs_visible_authorized_selection_and_renderable_reply(
+    wiring_logic: dict[str, Any],
+) -> None:
+    phases = ["open", "detail", "history"]
+    assert len(wiring_logic["delays"]) == 9
+    for result in wiring_logic["delays"]:
+        assert result["log"] == phases[:phases.index(result["phase"]) + 1], result
+        assert result["unchanged"], result
+    assert wiring_logic["workspaceRoute"] == {
+        "local": CONVERSATION_2, "onSwitch": 0, "changedEntry": 1, "cleared": 1,
+    }
+    assert wiring_logic["readable"] == {
+        "slowDetail": None, "slowHistory": None, "denied": None, "oldAborted": True,
+        "visible": CONVERSATION_1, "task": None, "beforeReply": None, "completed": CONVERSATION_1,
+    }
+    page = _compact(_read(CHAT_PAGE_TSX))
+    assert "useContext(ConversationPanelVisible)" in page
+    assert "document.visibilityState==='visible'" in page
+    assert "selection.generation" in page and "viewSignal()" in page

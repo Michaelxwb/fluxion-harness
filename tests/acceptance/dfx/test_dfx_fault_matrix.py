@@ -528,30 +528,25 @@ async def _unreachable_redis_probe() -> dict[str, str]:
             outcome["runtime_reserve"] = type(exc).__name__
     finally:
         await client.aclose()
-    # 启动期路径：`build_dedupe_store`（网关启动的同一构造）在 ping 失败时给出 Null 降级。
     startup = await build_dedupe_store(DEAD_REDIS_URL)
     try:
         key = f"{DELIVERY_DEDUPE_PREFIX}:{_new_key(FAULT_KEY_PREFIX)}"
         outcome["startup_store"] = type(startup).__name__
-        # 与生产同一条路径：占位拿不到 = 重复；Null 降级永远拿得到（fail-open）
-        outcome["startup_duplicate"] = str(await startup.reserve(key, DELIVERY_DEDUPE_TTL_SEC) is None)
+        with pytest.raises(DedupeStoreError):
+            await startup.reserve(key, DELIVERY_DEDUPE_TTL_SEC)
     finally:
         await startup.aclose()
     return outcome
 
 
 async def _dedupe_degrade_and_restore() -> dict[str, Any]:
-    """用生产构造路径取证：Redis 不可用 → Null 降级（at-least-once）；恢复 → 去重重新生效。"""
+    """恢复后，同一交付键只可成功占位一次。"""
     key = f"{DELIVERY_DEDUPE_PREFIX}:{_new_key(FAULT_KEY_PREFIX)}"
-    degraded = await build_dedupe_store(DEAD_REDIS_URL)
     restored = await build_dedupe_store(_redis_url())
     restored_owner: str | None = None
     try:
-        degraded_owner = await degraded.reserve(key, DELIVERY_DEDUPE_TTL_SEC)
         restored_owner = await restored.reserve(key, DELIVERY_DEDUPE_TTL_SEC)
         return {
-            "degraded_store": type(degraded).__name__,
-            "degraded_duplicate": degraded_owner is None,
             "restored_store": type(restored).__name__,
             "restored_first_duplicate": restored_owner is None,
             "restored_second_duplicate": (
@@ -562,14 +557,13 @@ async def _dedupe_degrade_and_restore() -> dict[str, Any]:
     finally:
         if restored_owner is not None:
             await restored.release(key, restored_owner)
-        await degraded.aclose()
         await restored.aclose()
 
 
-def test_e02_redis_unavailable_degrades_to_at_least_once_and_recovers(
+def test_e02_redis_unavailable_fences_delivery_and_recovers(
     live_stack: DfxStack, http: httpx.Client, tmp_path: Path
 ) -> None:
-    """E-02：Redis 不可达 → 去重降级 at-least-once、PG 事实不丢、恢复后去重重新生效。"""
+    """E-02：Redis 不可达 → 交付不放行、PG 事实不丢、恢复后去重重新生效。"""
     spec = resolve_task_spec(live_stack, http)
     artifacts_before = _artifact_files(live_stack.artifact_root)
     unreachable = cast(dict[str, str], run_async(_unreachable_redis_probe))
@@ -577,10 +571,7 @@ def test_e02_redis_unavailable_degrades_to_at_least_once_and_recovers(
     assert unreachable["runtime_reserve"] == "DedupeStoreError", (
         f"运行期去重必须在 Redis 不可用时显式失败：{unreachable}"
     )
-    assert unreachable["startup_store"] == "NullDedupeStore", unreachable
-    assert unreachable["startup_duplicate"] == "False", (
-        f"降级时不得假称重复而丢弃投递：{unreachable}"
-    )
+    assert unreachable["startup_store"] == "RedisDedupeStore", unreachable
     task_ids: list[uuid.UUID] = []
     with _degraded_worker(
         live_stack,
@@ -601,8 +592,6 @@ def test_e02_redis_unavailable_degrades_to_at_least_once_and_recovers(
         )
         assert row["finished_at"] is not None
         dedupe = cast(dict[str, Any], run_async(_dedupe_degrade_and_restore))
-        assert dedupe["degraded_store"] == "NullDedupeStore", dedupe
-        assert dedupe["degraded_duplicate"] is False, f"不得假称重复而丢弃投递：{dedupe}"
         assert dedupe["restored_store"] == "RedisDedupeStore", dedupe
         assert dedupe["restored_first_duplicate"] is False, dedupe
         assert dedupe["restored_second_duplicate"] is True, f"恢复后去重未重新生效：{dedupe}"

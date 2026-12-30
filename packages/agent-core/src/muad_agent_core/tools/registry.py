@@ -127,6 +127,7 @@ class ToolRegistry:
         self._items: dict[str, ToolDefinition] = {}
         self._model_names: dict[str, str] = {}
         self._model_name_for: dict[str, str] = {}
+        self._model_tools: tuple[ToolDefinition, ...] | None = None
 
     def register(self, definition: ToolDefinition) -> None:
         if definition.name in self._items:
@@ -135,6 +136,11 @@ class ToolRegistry:
         model_name = self._allocate_model_name(definition.name)
         self._model_names[model_name] = definition.name
         self._model_name_for[definition.name] = model_name
+        self._model_tools = None
+
+    def find(self, name: str) -> ToolDefinition | None:
+        """Look up a registry name without resolving provider aliases."""
+        return self._items.get(name)
 
     def get(self, name: str) -> ToolDefinition:
         try:
@@ -158,10 +164,12 @@ class ToolRegistry:
 
     def model_tools(self) -> tuple[ToolDefinition, ...]:
         """Definitions with a provider-safe `model_name` for the model request."""
-        return tuple(
-            replace(definition, model_name=self._model_name_for[definition.name])
-            for definition in self._items.values()
-        )
+        if self._model_tools is None:
+            self._model_tools = tuple(
+                replace(definition, model_name=self._model_name_for[definition.name])
+                for definition in self._items.values()
+            )
+        return self._model_tools
 
     def _allocate_model_name(self, name: str) -> str:
         candidate = _safe_model_tool_name(name)

@@ -14,8 +14,9 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     RunRecord,
 )
-from muad_contracts import RunStatus
+from muad_contracts import CompletionMode, OperationStatus, RunStatus
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.async_tool_continuations import operation, receipt, running_source
 
@@ -63,6 +64,30 @@ async def test_late_result_is_materialized_once_without_reviving_run(async_tool_
         )
         assert len(events) == 1
         assert "original result" in events[0].payload_json["content"]
+
+
+async def test_early_detached_result_survives_run_completion(async_tool_database: AsyncEngine) -> None:
+    factory, context, skill, run, _ = await running_source(async_tool_database)
+    detached = await operation(factory, context, skill, mode=CompletionMode.DETACH)
+    joined = await operation(factory, context, skill, call="joined")
+    await receipt(factory, run, detached, {"answer": "early"})
+    await receipt(factory, run, joined, {"answer": "joined"})
+    assert await materialize_late_results(factory) == 0
+
+    async with factory.begin() as session:
+        row = await session.get(RunRecord, run.id)
+        assert row is not None
+        row.status, row.end_time = RunStatus.COMPLETED, datetime.now(UTC)
+
+    assert await materialize_late_results(factory) == 1
+    assert await materialize_late_results(factory) == 0
+    async with factory() as session:
+        inbox = await session.scalar(select(ToolResultInbox).where(ToolResultInbox.materialized))
+        assert inbox and not inbox.late and inbox.operation_id == detached.id
+        op = await session.get(ToolOperation, detached.id)
+        assert op and op.status == OperationStatus.MATERIALIZED
+        event = await session.get(CanonicalEvent, inbox.canonical_event_id)
+        assert event and event.event_type == "BACKGROUND_RESULT" and "early" in event.payload_json["content"]
 
 
 async def test_deleted_conversation_is_not_revived(async_tool_database) -> None:

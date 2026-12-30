@@ -10,7 +10,6 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -34,16 +33,6 @@ from console_channel.conftest import (  # noqa: E402,F401  (fixture reuse)
     channel,
     database_guard,
 )
-
-
-@pytest.fixture()
-async def console_server(tmp_path: Path) -> AsyncIterator[ConsoleProcess]:
-    server = ConsoleProcess()
-    server.start(tmp_path)
-    try:
-        yield server
-    finally:
-        server.stop()
 
 
 def _pipeline(

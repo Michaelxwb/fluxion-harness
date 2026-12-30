@@ -2,9 +2,7 @@
 
 - 只对受信服务身份开放（`X-Internal-Service`，与 `/internal/admin/runs` 同门控）；租户从部署
   中间件导出，主体（`user_id`）与入口/Agent 由受信调用方显式携带 —— 浏览器自报字段没有位置。
-- **入口显式**：列表走路由；详情/消息也要求 `entry_id`+`agent_id`（TASK-052 的公共路径不带
-  入口，先经 `.../scope` 按 (tenant,user) 解析归属再调用），核属复用 TASK-049
-  （tenant/user/agent/入口 同时成立，404 不泄露存在性）。
+- **会话**：列表按入口读取。详情和消息从本人会话导出来源与助手，按当前 Web 渠道及授权复核。
 - **暂存上传登记**（`POST /internal/webchat/uploads`，TASK-058）：Gateway 把字节写进共享存储后
   只在这里登记权威元信息；入口/Agent 核属（`assert_entry_agent_binding`）与元信息边界由登记原语
   统一裁决，响应只回 `upload_id` 与权威元信息（无存储键、无预造制品引用）。
@@ -26,10 +24,11 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request
 from muad_api import ApiResponse, AppError, ok
 from muad_api.error_codes import ErrorCode
-from muad_api.security import require_internal_service
+from muad_api.security import parse_agent_scope, require_internal_service
+from muad_artifact_store.webchat_staging import STAGING_KEY_PREFIX
 from muad_common import process_settings
 from muad_contracts import BUILTIN_CHANNEL_NAMES, MAX_PAGE_SIZE, external_platform_channels
-from muad_contracts.platform_settings import WebchatSettings, parse_platform_settings
+from muad_contracts.platform_settings import PlatformSettingsClient, WebchatSettings, parse_platform_settings
 from muad_contracts.webchat import (
     WebchatMarkReadRequest,
     WebchatUpload,
@@ -48,10 +47,9 @@ from ..application.channel_uploads import (
 )
 from ..application.conversation_deletion import ConversationDeletionService
 from ..application.conversation_policy import ConversationPolicy
-from ..application.ports import PlatformSettingsClient
 from ..application.run_service import stream_scope_gate
 from ..application.webchat_artifacts import resolve_webchat_artifact
-from ..application.webchat_history import HistoryScope, WebchatHistoryService
+from ..application.webchat_history import HistoryReader, HistoryScope, WebchatHistoryService
 from ..infrastructure.models.runtime import ChannelUpload
 from .deps import PlatformSettingsClientDep, RunServiceDep, SessionDep, TenantDep
 
@@ -124,6 +122,16 @@ def _channel_types(value: str | None) -> tuple[str, ...] | None:
     if not parts or any(part not in _allowed_channel_names() for part in parts):
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     return parts
+
+
+def _history_reader(
+    request: Request, tenant_id: TenantDep, user_id: UserId, agent_ids: Annotated[str, Query()]
+) -> HistoryReader:
+    grants = parse_agent_scope(request, agent_ids, allow_empty=True)
+    return HistoryReader(tenant_id, user_id, grants)
+
+
+HistoryReaderDep = Annotated[HistoryReader, Depends(_history_reader)]
 
 
 def _scope(
@@ -214,6 +222,8 @@ async def register_staged_upload_endpoint(
     await assert_entry_agent_binding(
         session, tenant_id=tenant_id, entry_id=body.entry_id, agent_id=body.agent_id
     )
+    if not body.storage_key.startswith(f"{STAGING_KEY_PREFIX}/"):
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     row = await register_staged_upload(
         session,
         tenant_id=tenant_id,
@@ -225,7 +235,7 @@ async def register_staged_upload_endpoint(
         checksum=body.checksum,
         filename=body.filename,
         size=body.size,
-        limits=upload_limits_from_settings(snapshot.settings),
+        limits=upload_limits_from_settings(parse_platform_settings(snapshot.settings).webchat),
     )
     await session.commit()
     return ok(request.app.state.message_catalog, _upload_view(row))
@@ -253,7 +263,7 @@ async def list_entry_conversations(
     webchat = await _webchat_settings(settings_client, tenant_id)
     size = page_size if page_size is not None else webchat.history_page_size
     page_view = await WebchatHistoryService(session).list_conversations(
-        _scope(
+        HistoryScope(
             tenant_id,
             user_id=user_id,
             agent_id=agent_id,
@@ -310,26 +320,14 @@ async def delete_conversation_by_client_ref(
 async def get_conversation(
     conversation_id: uuid.UUID,
     request: Request,
-    tenant_id: TenantDep,
+    reader: HistoryReaderDep,
     session: SessionDep,
     settings_client: PlatformSettingsClientDep,
-    user_id: UserId,
-    agent_id: AgentId,
-    entry_id: EntryId,
-    entry_agnostic: EntryAgnostic = False,
-    channel_types: ChannelTypes = None,
 ) -> ApiResponse[dict[str, Any]]:
     """API-15：核属后的会话详情（活跃 Run 供打开历史后的恢复；跨入口时按 user + Agent）。"""
-    webchat = await _webchat_settings(settings_client, tenant_id)
+    webchat = await _webchat_settings(settings_client, reader.tenant_id)
     detail = await WebchatHistoryService(session).get_conversation(
-        _scope(
-            tenant_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            entry_id=entry_id,
-            entry_agnostic=entry_agnostic,
-            channel_types=_channel_types(channel_types),
-        ),
+        reader,
         conversation_id,
         policy=_conversation_policy(webchat),
     )
@@ -400,10 +398,7 @@ async def get_conversation_scope(
     session: SessionDep,
     user_id: UserId,
 ) -> ApiResponse[dict[str, Any]]:
-    """API-09/15 的入口解析（TASK-052）：公共路径不带入口 ⇒ 网关先解析归属再走入口显式读取。
-
-    只要求受信主体 `user_id`；入口/Agent 从会话行导出，调用方不能自报（也不泄露他主体存在性）。
-    """
+    """只按受信主体核属，供标记已读等独立操作使用。"""
     scope = await WebchatHistoryService(session).resolve_conversation_scope(
         tenant_id=tenant_id, user_id=user_id, conversation_id=conversation_id
     )
@@ -414,34 +409,24 @@ async def get_conversation_scope(
 async def list_messages(
     conversation_id: uuid.UUID,
     request: Request,
-    tenant_id: TenantDep,
+    reader: HistoryReaderDep,
     session: SessionDep,
     settings_client: PlatformSettingsClientDep,
-    user_id: UserId,
-    agent_id: AgentId,
-    entry_id: EntryId,
     page: PageNumber = 1,
     page_size: PageSize = None,
     through_seq: ThroughSeq = None,
-    entry_agnostic: EntryAgnostic = False,
-    channel_types: ChannelTypes = None,
+    include_task_results: bool = False,
 ) -> ApiResponse[dict[str, Any]]:
     """API-09：可见消息固定水位分页（首屏冻结 `through_seq`，后页沿用；跨入口按 user + Agent）。"""
-    webchat = await _webchat_settings(settings_client, tenant_id)
+    webchat = await _webchat_settings(settings_client, reader.tenant_id)
     size = page_size if page_size is not None else webchat.history_page_size
     page_view = await WebchatHistoryService(session).list_messages(
-        _scope(
-            tenant_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            entry_id=entry_id,
-            entry_agnostic=entry_agnostic,
-            channel_types=_channel_types(channel_types),
-        ),
+        reader,
         conversation_id,
         page=page,
         page_size=size,
         through_seq=through_seq,
+        include_task_results=include_task_results,
         policy=_conversation_policy(webchat),
     )
     return ok(request.app.state.message_catalog, page_view.model_dump(mode="json"))

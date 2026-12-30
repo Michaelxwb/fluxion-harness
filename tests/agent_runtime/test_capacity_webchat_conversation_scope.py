@@ -44,7 +44,6 @@ from muad_agent_runtime.application.executor import (
 )
 from muad_agent_runtime.application.memory_commands import MemoryWriteContext
 from muad_agent_runtime.application.memory_service import MemoryService
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService, RunStart
 from muad_agent_runtime.infrastructure.db import get_session_factory
@@ -58,6 +57,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import AttachmentRef, ChannelContext, MessageInput, RunRequest
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from agent_runtime.conftest import CLEANUP_ORDER, FakeResolveClient, TenantContext
 

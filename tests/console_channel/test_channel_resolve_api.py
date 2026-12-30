@@ -2,9 +2,18 @@ import uuid
 from typing import Any
 
 import httpx
+import pytest
 from httpx import AsyncClient
+from muad_console_platform.application.channel_service import ChannelService
 from muad_console_platform.infrastructure.db import get_session_factory
-from sqlalchemy import text
+from muad_console_platform.infrastructure.models.channel import ChannelIdentity
+from muad_console_platform.infrastructure.models.control import (
+    AgentAccessGrant,
+    AgentDefinition,
+    PlatformUser,
+)
+from muad_contracts import ChannelResolveRequest
+from sqlalchemy import Update, event, text, update
 
 from console_channel.conftest import CHANNEL, ChannelContext
 from tests.internal_service import service_headers
@@ -163,6 +172,79 @@ async def test_bound_with_grant_is_authorized(
         "platform_user_id": str(channel.actor_user_id),
         "authorized": True,
     }
+
+
+def _resolution_changes(channel: ChannelContext) -> dict[str, Update]:
+    identity = update(ChannelIdentity).where(
+        ChannelIdentity.bot_account_id == channel.bot_account_id,
+        ChannelIdentity.external_user_id == channel.bound_external_user_id,
+    )
+    user = update(PlatformUser).where(PlatformUser.id == channel.actor_user_id)
+    agent = update(AgentDefinition).where(AgentDefinition.id == channel.agent_id)
+    grant = update(AgentAccessGrant).where(
+        AgentAccessGrant.agent_id == channel.agent_id,
+        AgentAccessGrant.user_id == channel.actor_user_id,
+    )
+    return {
+        "deleted_identity": identity.values(is_deleted=True),
+        "foreign_identity": identity.values(tenant_id=channel.other_tenant_id),
+        "other_channel": identity.values(channel="MSSWWEB"),
+        "deleted_user": user.values(is_deleted=True),
+        "disabled_user": user.values(status="DISABLED"),
+        "foreign_user": user.values(tenant_id=channel.other_tenant_id),
+        "deleted_agent": agent.values(is_deleted=True),
+        "foreign_agent": agent.values(tenant_id=channel.other_tenant_id),
+        "revoked_grant": grant.values(is_deleted=True),
+        "other_user_grant": grant.values(user_id=channel.ungranted_user_id),
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "bound", "authorized"),
+    [
+        (None, True, True),
+        ("deleted_identity", False, False),
+        ("foreign_identity", False, False),
+        ("other_channel", False, False),
+        ("deleted_user", True, False),
+        ("disabled_user", True, False),
+        ("foreign_user", True, False),
+        ("deleted_agent", True, False),
+        ("foreign_agent", True, False),
+        ("revoked_grant", True, False),
+        ("other_user_grant", True, False),
+    ],
+)
+async def test_resolve_reads_current_binding_and_authorization_in_one_select(
+    channel: ChannelContext, change: str | None, bound: bool, authorized: bool
+) -> None:
+    statements: list[str] = []
+
+    def capture(conn: object, cursor: object, statement: str, *args: object) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    payload = ChannelResolveRequest(channel=CHANNEL, bot_id=channel.bot_id,
+                                    external_user_id=channel.bound_external_user_id)
+    async with get_session_factory()() as session:
+        service = ChannelService(session)
+        if change is not None:
+            assert (await service.resolve(channel.tenant_id, payload)).authorized
+            await session.execute(_resolution_changes(channel)[change])
+        connection = (await session.connection()).sync_connection
+        event.listen(connection, "before_cursor_execute", capture)
+        try:
+            result = await service.resolve(channel.tenant_id, payload)
+        finally:
+            event.remove(connection, "before_cursor_execute", capture)
+    assert len(statements) == 1
+    assert "bot_account.secret" not in statements[0]
+    assert "bot_account.is_deleted = false" in statements[0]  # uq_bot_account_bot_id
+    assert result.entry_id == channel.bot_account_id
+    assert result.agent_id == channel.agent_id
+    assert result.bound is bound
+    assert result.platform_user_id == (channel.actor_user_id if bound else None)
+    assert result.authorized is authorized
 
 
 async def test_disabled_platform_user_is_unauthorized(

@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any, Literal, cast
 
 import sqlalchemy as sa
@@ -60,8 +61,9 @@ from muad_contracts.enums import ScheduleStatus
 from muad_contracts.scheduling import BusinessStatus, DeliverySummary, ScheduleDestination
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
+from sqlalchemy.sql.selectable import LateralFromClause
 
-from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import (
     DeliveryRoute,
     ScheduleFire,
@@ -157,10 +159,10 @@ def _payload_artifact_ids(payload_json: Any) -> list[uuid.UUID]:
     return artifact_ids
 
 
-def _attachment_part_statuses(
-    delivery_result: Any, artifact_count: int
-) -> dict[int, str]:
-    """从消息级交付结果里取每个附件的真实状态；缺分项证据时回退整体状态。
+def _attachment_part_results(
+    delivery_result: object, artifact_count: int
+) -> dict[int, tuple[str, str | None]]:
+    """附件状态与错误码取自同一分项，缺分项时才回退消息级回执。
 
     `delivery_result` 可能是 JSONB 字典或文本；只接受 `ATTACHMENT` 分项，ordinal 与
     载荷附件顺序一致（正文固定为 0，附件从 1 开始）。
@@ -175,14 +177,15 @@ def _attachment_part_statuses(
     parts = result.get("parts") if isinstance(result, dict) else None
     if not isinstance(parts, list):
         return {}
-    statuses: dict[int, str] = {}
+    results: dict[int, tuple[str, str | None]] = {}
     for part in parts:
         if not isinstance(part, dict) or part.get("kind") != "ATTACHMENT":
             continue
         ordinal, status = part.get("ordinal"), part.get("status")
         if isinstance(ordinal, int) and 1 <= ordinal <= artifact_count and isinstance(status, str):
-            statuses[ordinal] = status
-    return statuses
+            reason = part.get("reason_code")
+            results[ordinal] = status, reason if status != "DELIVERED" and isinstance(reason, str) else None
+    return results
 
 
 def _delivery_ref(
@@ -257,6 +260,14 @@ class HistoryWindow:
     fire_history_days: int
     execution_history_days: int
 
+    def retention(self, now: datetime, oldest: datetime | None) -> HistoryRetention:
+        return HistoryRetention(
+            fire_history_days=self.fire_history_days,
+            execution_history_days=self.execution_history_days,
+            cleaned_before=now - timedelta(days=self.fire_history_days),
+            oldest_retained_at=oldest,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ExecutionRunFacts:
@@ -296,27 +307,295 @@ def _duration_ms(scheduled_at: datetime, facts: ExecutionRunFacts | None) -> int
     return max(0, int(round((end - scheduled_at).total_seconds() * 1000)))
 
 
+def schedule_revision_on(
+    revision_id: uuid.UUID | InstrumentedAttribute[uuid.UUID | None],
+) -> sa.ColumnElement[bool]:
+    """读面传当前指针，执行面传冻结的修订 ID。两者均要求计划、租户和有效性一致。"""
+    return sa.and_(
+        TaskScheduleRevision.id == revision_id,
+        TaskScheduleRevision.schedule_id == TaskSchedule.id,
+        TaskScheduleRevision.tenant_id == TaskSchedule.tenant_id,
+        TaskScheduleRevision.is_deleted.is_(False),
+    )
+
+
+def visible_schedules(
+    tenant_id: str | sa.BindParameter[str],
+    owner_user_id: uuid.UUID | sa.BindParameter[uuid.UUID] | None,
+    agent_ids: Sequence[uuid.UUID] | sa.BindParameter[Sequence[uuid.UUID]] | None,
+) -> sa.Select[tuple[TaskSchedule, TaskScheduleRevision]]:
+    query = (
+        select(TaskSchedule, TaskScheduleRevision)
+        .select_from(TaskSchedule)
+        .join(TaskScheduleRevision, schedule_revision_on(TaskSchedule.current_revision_id))
+        .where(TaskSchedule.tenant_id == tenant_id, TaskSchedule.is_deleted.is_(False))
+    )
+    if owner_user_id is not None:
+        query = query.where(TaskSchedule.owner_user_id == owner_user_id)
+    if agent_ids is not None:
+        query = query.where(TaskSchedule.agent_id.in_(agent_ids))
+    return query
+
+
+def _counted_page[Aggregate, *Columns](
+    ordered: sa.Select[tuple[*Columns]], *aggregates: sa.ColumnElement[Aggregate],
+) -> sa.Subquery:
+    """同一语句快照，越界仍保留计数行。调用方按页的排序键恢复外层顺序。"""
+    count = ordered.order_by(None).with_only_columns(
+        func.count().label("total"), *aggregates, maintain_column_froms=True
+    ).subquery()
+    items = ordered.limit(sa.bindparam("size", type_=sa.Integer)).offset(
+        sa.bindparam("offset", type_=sa.BigInteger)
+    ).subquery()
+    return select(count, items).select_from(count.outerjoin(items, sa.true())).subquery()
+
+
+def _pending_source(
+    *, human: bool, owner: bool, agents: bool, route: bool = False,
+) -> sa.Select[tuple[uuid.UUID]]:
+    """列表与徽标共用同一可见范围。仅聊天来源依赖执行冻结的修订。"""
+    source = TaskHumanInteraction if human else TaskSchedule
+    query = select(source.id).select_from(source).where(
+        source.tenant_id == sa.bindparam("tenant"),
+        source.is_deleted.is_(False),
+    )
+    if owner:
+        query = query.where(source.owner_user_id == sa.bindparam("owner"))
+    if agents:
+        query = query.where(source.agent_id.in_(sa.bindparam("agents", expanding=True)))
+    if not human:
+        return query.where(TaskSchedule.status == ScheduleStatus.NEEDS_ATTENTION.value)
+    query = (
+        query.join(TaskExecution, TaskExecution.id == TaskHumanInteraction.execution_id)
+        .join(TaskSchedule, TaskSchedule.id == TaskExecution.schedule_id)
+        .where(
+            TaskHumanInteraction.status == "OPEN",
+            TaskExecution.is_deleted.is_(False),
+            TaskExecution.tenant_id == TaskSchedule.tenant_id,
+            TaskExecution.actor_user_id == TaskSchedule.owner_user_id,
+            TaskExecution.agent_id == TaskSchedule.agent_id,
+            # 交互和执行分别与计划核属，避免把助手分布误作两次独立筛选。
+            sa.tuple_(
+                TaskHumanInteraction.tenant_id, TaskHumanInteraction.owner_user_id,
+                TaskHumanInteraction.agent_id,
+            ).is_not_distinct_from(sa.tuple_(
+                TaskSchedule.tenant_id, TaskSchedule.owner_user_id, TaskSchedule.agent_id,
+            )),
+            TaskSchedule.is_deleted.is_(False),
+        )
+    )
+    if not route:
+        return query
+    user = sa.bindparam("external_user", type_=sa.String)
+    return (
+        query.join(TaskScheduleRevision, schedule_revision_on(TaskExecution.schedule_revision_id))
+        .join(DeliveryRoute, DeliveryRoute.id == TaskScheduleRevision.delivery_route_id)
+        .where(
+            DeliveryRoute.tenant_id == TaskSchedule.tenant_id,
+            DeliveryRoute.is_deleted.is_(False),
+            DeliveryRoute.channel == sa.bindparam("channel"),
+            DeliveryRoute.bot_id == sa.bindparam("bot"),
+            sa.or_(user.is_(None), DeliveryRoute.external_user_id == user),
+            DeliveryRoute.external_conversation_id.is_not_distinct_from(sa.bindparam("conversation")),
+        )
+    )
+
+
+def _pending_projection(
+    *, human: bool, owner: bool, agents: bool, route: bool,
+) -> sa.Select[tuple[object, ...]]:
+    query = _pending_source(human=human, owner=owner, agents=agents, route=route)
+    return query.with_only_columns(
+        TaskSchedule.id.label("schedule_id"), TaskSchedule.name,
+        (TaskHumanInteraction.id if human else sa.null()).label("interaction_id"),
+        (TaskHumanInteraction.execution_id if human else sa.null()).label("execution_id"),
+        (TaskHumanInteraction.deadline_at if human else sa.null()).label("deadline_at"),
+        (TaskHumanInteraction.question if human else sa.null()).label("question"),
+        (TaskHumanInteraction.input_schema if human else sa.null()).label("input_schema"),
+        (sa.null() if human else TaskSchedule.attention_reason).label("reason"),
+    )
+
+
+def _pending_order(source: sa.Subquery | sa.CTE) -> tuple[
+    sa.ColumnElement[bool], sa.ColumnElement[uuid.UUID],
+    sa.ColumnElement[datetime], sa.ColumnElement[uuid.UUID],
+]:
+    cols = source.c
+    return cols.interaction_id.is_(None), cols.schedule_id, cols.deadline_at, cols.interaction_id
+
+
+@lru_cache(maxsize=24)
+def _pending_page(
+    *, kind: Literal["HUMAN", "NEEDS_ATTENTION"] | None, owner: bool, agents: bool, route: bool,
+) -> sa.Select[tuple[object, ...]]:
+    """两个消费者在同一 SQL 快照共享裁剪过的列，查询结构中不保存请求值。"""
+    sources = [
+        _pending_projection(human=human, owner=owner, agents=agents, route=route)
+        for name, human in (("HUMAN", True), ("NEEDS_ATTENTION", False))
+        if kind is None or name == kind
+    ]
+    items = (sources[0] if kind else sa.union_all(*sources)).cte("pending")
+    ordered = select(items).order_by(*_pending_order(items))
+    page = _counted_page(ordered)
+    return select(page).order_by(*_pending_order(page))
+
+
+@lru_cache(maxsize=4)
+def _badge_counts(*, owner: bool, agents: bool) -> sa.Select[tuple[int, int]]:
+    def count(human: bool) -> sa.ScalarSelect[int]:
+        query = _pending_source(human=human, owner=owner, agents=agents)
+        return query.with_only_columns(func.count()).scalar_subquery()
+
+    return select(count(True), count(False))
+
+
+def _pending_item(row: sa.RowMapping) -> PendingHumanItem | PendingAttentionItem:
+    if row["interaction_id"] is None:
+        return PendingAttentionItem(
+            schedule_id=row["schedule_id"], schedule_name=row["name"],
+            reason=row["reason"] or "ATTENTION_REQUIRED", action="修复依赖后恢复任务",
+        )
+    return PendingHumanItem(
+        interaction_id=row["interaction_id"], execution_id=row["execution_id"],
+        schedule_id=row["schedule_id"], schedule_name=row["name"],
+        question=row["question"], deadline_at=row["deadline_at"], input_schema=row["input_schema"] or None,
+    )
+
+
+def _latest_fire(
+    schedule_id: sa.ColumnElement[uuid.UUID] | InstrumentedAttribute[uuid.UUID],
+    tenant_id: str | sa.BindParameter[str],
+) -> LateralFromClause:
+    """按本页的计划 ID 查最近一次触发，复用 uq_schedule_fire_occurrence。"""
+    latest = (
+        select(
+            ScheduleFire.id.label("fire_id"), ScheduleFire.scheduled_at,
+            ScheduleFire.status.label("fire_status"), ScheduleFire.execution_id,
+            ScheduleFire.missed_count, ScheduleFire.dst_resolution,
+        )
+        .where(
+            ScheduleFire.tenant_id == tenant_id,
+            ScheduleFire.schedule_id == schedule_id,
+            ScheduleFire.is_deleted.is_(False),
+        )
+        .correlate_except(ScheduleFire)
+        .order_by(ScheduleFire.scheduled_at.desc())
+        .limit(1)
+        .subquery()
+    )
+    return _with_execution_status(latest, tenant_id).lateral("latest_fire")
+
+
+def _with_execution_status(
+    fires: sa.Subquery, tenant_id: str | sa.BindParameter[str],
+) -> sa.Select[tuple[object, ...]]:
+    return select(fires, TaskExecution.status.label("execution_status")).outerjoin(
+        TaskExecution, sa.and_(
+            TaskExecution.id == fires.c.execution_id,
+            TaskExecution.tenant_id == tenant_id,
+            TaskExecution.is_deleted.is_(False),
+        )
+    )
+
+
+@lru_cache(maxsize=1)
+def _fire_page() -> sa.Select[tuple[object, ...]]:
+    """计数时同步取最早保留时刻，仅本页关联执行。清理边界用同一语句的数据库时间。"""
+    tenant: sa.BindParameter[str] = sa.bindparam("tenant")
+    ordered = (
+        select(
+            ScheduleFire.id.label("fire_id"), ScheduleFire.scheduled_at, ScheduleFire.status,
+            ScheduleFire.skip_reason, ScheduleFire.missed_count, ScheduleFire.dst_resolution,
+            ScheduleFire.admission_error_code, ScheduleFire.execution_id,
+        )
+        .where(
+            ScheduleFire.tenant_id == tenant,
+            ScheduleFire.schedule_id == sa.bindparam("schedule"),
+            ScheduleFire.is_deleted.is_(False),
+        )
+        .order_by(ScheduleFire.scheduled_at.desc(), ScheduleFire.id)
+    )
+    page = _counted_page(
+        ordered, func.min(ScheduleFire.scheduled_at).label("oldest"),
+        func.statement_timestamp().label("now"),
+    )
+    return _with_execution_status(page, tenant).order_by(page.c.scheduled_at.desc(), page.c.fire_id)
+
+
+def _fire_item(row: sa.RowMapping, fact: ExecutionRunFacts | None) -> FireItem:
+    return FireItem(
+        result_status=fact.result_status if fact else None,
+        delivery_summary=fact.delivery_summary if fact else None,
+        fire_id=row["fire_id"],
+        scheduled_at=row["scheduled_at"],
+        status=row["status"],
+        skip_reason=row["skip_reason"],
+        missed_count=row["missed_count"],
+        dst_resolution=row["dst_resolution"],
+        admission_error_code=row["admission_error_code"],
+        execution_id=row["execution_id"],
+        execution_status=TaskStatus(row["execution_status"]) if row["execution_status"] else None,
+        duration_ms=_duration_ms(row["scheduled_at"], fact),
+        artifact_count=fact.artifact_count if fact else 0,
+    )
+
+
+@lru_cache(maxsize=32)
+def _schedule_page(
+    *, owner: bool, agents: bool, agent: bool, status: bool, mode: bool
+) -> sa.Select[tuple[object, ...]]:
+    """仅复用五个筛选开关对应的 SQL 结构。所有请求值都在执行时绑定。"""
+    tenant: sa.BindParameter[str] = sa.bindparam("tenant")
+    query = visible_schedules(
+        tenant, sa.bindparam("owner") if owner else None,
+        sa.bindparam("agents", expanding=True) if agents else None,
+    )
+    if agent:
+        query = query.where(TaskSchedule.agent_id == sa.bindparam("agent"))
+    if status:
+        query = query.where(TaskSchedule.status == sa.bindparam("status"))
+    if mode:
+        query = query.where(TaskScheduleRevision.mode == sa.bindparam("mode"))
+    ordered = query.with_only_columns(
+        TaskSchedule.id.label("schedule_id"), TaskSchedule.update_time, TaskSchedule.agent_id,
+        TaskSchedule.owner_user_id, TaskSchedule.name, TaskSchedule.status, TaskSchedule.config_version,
+        TaskSchedule.next_fire_at, TaskScheduleRevision.mode, TaskScheduleRevision.timezone,
+    ).order_by(TaskSchedule.update_time.desc(), TaskSchedule.id)
+    window = _counted_page(ordered)
+    latest = _latest_fire(window.c.schedule_id, tenant)
+    return (
+        select(window, latest)
+        .outerjoin(latest, sa.true())
+        .order_by(window.c.update_time.desc(), window.c.schedule_id)
+    )
+
+
+def _list_item(
+    row: sa.RowMapping,
+    last_fire: LastFireSummary | None,
+    pending_human: bool,
+) -> ScheduleListItem:
+    return ScheduleListItem(
+        schedule_id=row["schedule_id"],
+        agent_id=row["agent_id"],
+        actor_user_id=row["owner_user_id"],
+        name=row["name"],
+        mode=ScheduleMode(row["mode"]),
+        status=ScheduleStatus(row["status"]),
+        timezone=row["timezone"],
+        config_version=row["config_version"],
+        next_fire_at=row["next_fire_at"],
+        last_fire=last_fire,
+        needs_attention=row["status"] == ScheduleStatus.NEEDS_ATTENTION.value,
+        pending_human=pending_human,
+    )
+
+
 class ScheduleReadService:
     """读面查询集合；每个方法自我限定在调用方给出的可见范围内。"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
-
-    async def _visible_ids(
-        self, *, tenant_id: str, owner_user_id: uuid.UUID | None, agent_ids: Sequence[uuid.UUID] | None
-    ) -> list[uuid.UUID]:
-        conditions: list[Any] = [
-            TaskSchedule.tenant_id == tenant_id,
-            TaskSchedule.is_deleted.is_(False),
-        ]
-        if owner_user_id is not None:
-            conditions.append(TaskSchedule.owner_user_id == owner_user_id)
-        if agent_ids is not None:
-            if not agent_ids:
-                return []
-            conditions.append(TaskSchedule.agent_id.in_(list(agent_ids)))
-        rows = await self._session.scalars(select(TaskSchedule.id).where(*conditions))
-        return list(rows.all())
 
     async def list_page(
         self,
@@ -326,68 +605,30 @@ class ScheduleReadService:
         agent_ids: Sequence[uuid.UUID] | None = None,
         agent_id: uuid.UUID | None = None,
         status: ScheduleStatus | None = None,
+        mode: ScheduleMode | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[ScheduleListItem], int]:
-        conditions: list[Any] = [
-            TaskSchedule.tenant_id == tenant_id,
-            TaskSchedule.is_deleted.is_(False),
-        ]
-        if owner_user_id is not None:
-            conditions.append(TaskSchedule.owner_user_id == owner_user_id)
-        if agent_ids is not None:
-            if not agent_ids:
-                return [], 0
-            conditions.append(TaskSchedule.agent_id.in_(list(agent_ids)))
-        if agent_id is not None:
-            conditions.append(TaskSchedule.agent_id == agent_id)
-        if status is not None:
-            conditions.append(TaskSchedule.status == str(status))
-
-        total = int(
-            await self._session.scalar(
-                select(func.count()).select_from(TaskSchedule).where(*conditions)
-            )
-            or 0
+        if agent_ids is not None and not agent_ids:
+            return [], 0
+        statement = _schedule_page(
+            owner=owner_user_id is not None, agents=agent_ids is not None,
+            agent=agent_id is not None, status=status is not None, mode=mode is not None,
         )
-        rows = (
-            await self._session.execute(
-                select(TaskSchedule, TaskScheduleRevision)
-                .outerjoin(
-                    TaskScheduleRevision,
-                    TaskScheduleRevision.id == TaskSchedule.current_revision_id,
-                )
-                .where(*conditions)
-                .order_by(TaskSchedule.update_time.desc(), TaskSchedule.id)
-                .limit(page_size)
-                .offset((page - 1) * page_size)
-            )
-        ).all()
-        schedule_ids = [schedule.id for schedule, _ in rows]
-        last_fires = await self._last_fires(schedule_ids, tenant_id=tenant_id)
-        waiting = await self._pending_human_schedule_ids(schedule_ids)
-        items: list[ScheduleListItem] = []
-        for schedule, revision in rows:
-            # 没有当前 Revision 的 Schedule 是中间态（确认事务提交前后），不伪造配置。
-            if revision is None:
-                continue
-            items.append(
-                ScheduleListItem(
-                    schedule_id=schedule.id,
-                    agent_id=schedule.agent_id,
-                    actor_user_id=schedule.owner_user_id,
-                    name=schedule.name,
-                    mode=ScheduleMode(revision.mode),
-                    status=ScheduleStatus(schedule.status),
-                    timezone=revision.timezone,
-                    config_version=schedule.config_version,
-                    next_fire_at=schedule.next_fire_at,
-                    last_fire=last_fires.get(schedule.id),
-                    needs_attention=schedule.status == ScheduleStatus.NEEDS_ATTENTION.value,
-                    pending_human=schedule.id in waiting,
-                )
-            )
-        return items, total
+        params = {
+            "tenant": tenant_id, "owner": owner_user_id, "agents": agent_ids, "agent": agent_id,
+            "status": status, "mode": mode, "size": page_size, "offset": (page - 1) * page_size,
+        }
+        rows = (await self._session.execute(statement, params)).mappings().all()
+        total = rows[0]["total"]
+        if rows[0]["schedule_id"] is None:
+            return [], total
+        fires = await self._fire_summaries(tenant_id, rows)
+        waiting = await self._pending_human_schedule_ids([r["schedule_id"] for r in rows], tenant_id)
+        return [
+            _list_item(row, fires.get(row["schedule_id"]), row["schedule_id"] in waiting)
+            for row in rows
+        ], total
 
     async def _final_messages(
         self, tenant_id: str, ids: Sequence[uuid.UUID]
@@ -417,100 +658,50 @@ class ScheduleReadService:
     async def _last_fires(
         self, schedule_ids: Sequence[uuid.UUID], *, tenant_id: str
     ) -> dict[uuid.UUID, LastFireSummary]:
-        """每 Schedule 单次 LATERAL 查找最近 Fire（复用 `uq_schedule_fire_occurrence`）。"""
         if not schedule_ids:
             return {}
-        latest = (
-            select(
-                ScheduleFire.id.label("fire_id"),
-                ScheduleFire.scheduled_at.label("scheduled_at"),
-                ScheduleFire.status.label("fire_status"),
-                ScheduleFire.execution_id.label("fire_execution_id"),
-                ScheduleFire.missed_count.label("missed_count"),
-                ScheduleFire.dst_resolution.label("dst_resolution"),
-            )
+        latest = _latest_fire(TaskSchedule.id, tenant_id)
+        stmt = (
+            select(TaskSchedule.id.label("schedule_id"), latest)
+            .outerjoin(latest, sa.true())
             .where(
-                ScheduleFire.tenant_id == tenant_id,
-                ScheduleFire.schedule_id == TaskSchedule.id,
-                ScheduleFire.is_deleted.is_(False),
+                TaskSchedule.id.in_(schedule_ids),
+                TaskSchedule.tenant_id == tenant_id,
+                TaskSchedule.is_deleted.is_(False),
             )
-            .order_by(ScheduleFire.scheduled_at.desc())
-            .limit(1)
-            .lateral("latest_fire")
         )
-        rows = (
-            await self._session.execute(
-                select(
-                    TaskSchedule.id.label("schedule_id"),
-                    latest.c.fire_id,
-                    latest.c.scheduled_at,
-                    latest.c.fire_status,
-                    latest.c.fire_execution_id,
-                    latest.c.missed_count,
-                    latest.c.dst_resolution,
-                    TaskExecution.status.label("execution_status"),
-                )
-                .select_from(TaskSchedule)
-                .outerjoin(latest, sa.true())
-                .outerjoin(
-                    TaskExecution,
-                    sa.and_(
-                        TaskExecution.id == latest.c.fire_execution_id,
-                        TaskExecution.tenant_id == TaskSchedule.tenant_id,
-                        TaskExecution.is_deleted.is_(False),
-                    ),
-                )
-                .where(
-                    TaskSchedule.id.in_(list(schedule_ids)),
-                    TaskSchedule.tenant_id == tenant_id,
-                    TaskSchedule.is_deleted.is_(False),
-                )
-            )
-        ).all()
-        latest_by_schedule: dict[uuid.UUID, dict[str, Any]] = {}
-        for row in rows:
-            mapping = row._mapping
-            if mapping["fire_id"] is None:
-                continue
-            schedule_id = mapping["schedule_id"]
-            latest_by_schedule[schedule_id] = {
-                "scheduled_at": mapping["scheduled_at"],
-                "fire_status": mapping["fire_status"],
-                "execution_id": mapping["fire_execution_id"],
-                "execution_status": mapping["execution_status"],
-                "missed_count": mapping["missed_count"],
-                "dst_resolution": mapping["dst_resolution"],
-            }
+        rows = (await self._session.execute(stmt)).mappings().all()
+        return await self._fire_summaries(tenant_id, rows)
+
+    async def _fire_summaries(
+        self, tenant_id: str, rows: Sequence[sa.RowMapping]
+    ) -> dict[uuid.UUID, LastFireSummary]:
         facts = await self._execution_run_facts(
             tenant_id=tenant_id,
-            execution_ids=[
-                cast(uuid.UUID, item["execution_id"])
-                for item in latest_by_schedule.values()
-                if item["execution_id"] is not None
-            ],
+            execution_ids=[row["execution_id"] for row in rows if row["execution_id"] is not None],
         )
         result: dict[uuid.UUID, LastFireSummary] = {}
-        for schedule_id, item in latest_by_schedule.items():
-            execution_id = item["execution_id"]
+        for row in rows:
+            if row["fire_id"] is None:
+                continue
+            execution_id = row["execution_id"]
             fact = facts.get(execution_id) if execution_id else None
-            execution_status = item["execution_status"]
-            dst_resolution = item["dst_resolution"]
-            result[schedule_id] = LastFireSummary(
-                scheduled_at=item["scheduled_at"],
-                status=FireStatus(item["fire_status"]),
+            execution_status = row["execution_status"]
+            dst_resolution = row["dst_resolution"]
+            result[row["schedule_id"]] = LastFireSummary(
+                scheduled_at=row["scheduled_at"],
+                status=FireStatus(row["fire_status"]),
                 execution_status=TaskStatus(execution_status) if execution_status else None,
-                missed_count=item["missed_count"],
-                dst_resolution=(
-                    DstResolution(dst_resolution) if dst_resolution else None
-                ),
+                missed_count=row["missed_count"],
+                dst_resolution=DstResolution(dst_resolution) if dst_resolution else None,
                 execution_id=execution_id,
-                duration_ms=_duration_ms(item["scheduled_at"], fact),
+                duration_ms=_duration_ms(row["scheduled_at"], fact),
                 artifact_count=fact.artifact_count if fact else 0,
             )
         return result
 
     async def _pending_human_schedule_ids(
-        self, schedule_ids: Sequence[uuid.UUID]
+        self, schedule_ids: Sequence[uuid.UUID], tenant_id: str
     ) -> set[uuid.UUID]:
         if not schedule_ids:
             return set()
@@ -518,7 +709,10 @@ class ScheduleReadService:
             select(TaskExecution.schedule_id)
             .join(TaskHumanInteraction, TaskHumanInteraction.execution_id == TaskExecution.id)
             .where(
-                TaskExecution.schedule_id.in_(list(schedule_ids)),
+                TaskExecution.schedule_id.in_(schedule_ids),
+                TaskExecution.tenant_id == tenant_id,
+                TaskExecution.is_deleted.is_(False),
+                TaskHumanInteraction.tenant_id == tenant_id,
                 TaskHumanInteraction.status == "OPEN",
                 TaskHumanInteraction.is_deleted.is_(False),
             )
@@ -545,7 +739,7 @@ class ScheduleReadService:
 
     async def detail(self, *, schedule: TaskSchedule, revision: TaskScheduleRevision) -> ScheduleDetail:
         last = (await self._last_fires([schedule.id], tenant_id=schedule.tenant_id)).get(schedule.id)
-        waiting = await self._pending_human_schedule_ids([schedule.id])
+        waiting = await self._pending_human_schedule_ids([schedule.id], schedule.tenant_id)
         payload = parse_schedule_payload(revision.payload_json)
         mode = ScheduleMode(revision.mode)
         return ScheduleDetail(
@@ -584,113 +778,42 @@ class ScheduleReadService:
     async def fire_history(
         self,
         *,
-        schedule: TaskSchedule,
+        tenant_id: str,
+        schedule_id: uuid.UUID,
+        timezone: str,
         page: int = 1,
         page_size: int = 20,
         window: HistoryWindow | None = None,
     ) -> FireHistoryPage:
-        conditions = [
-            ScheduleFire.tenant_id == schedule.tenant_id,
-            ScheduleFire.schedule_id == schedule.id,
-            ScheduleFire.is_deleted.is_(False),
-        ]
-        total = int(
-            await self._session.scalar(
-                select(func.count()).select_from(ScheduleFire).where(*conditions)
-            )
-            or 0
-        )
-        rows = (
-            await self._session.execute(
-                select(ScheduleFire, TaskExecution.status)
-                .outerjoin(TaskExecution, sa.and_(
-                    TaskExecution.id == ScheduleFire.execution_id,
-                    TaskExecution.tenant_id == ScheduleFire.tenant_id,
-                    TaskExecution.is_deleted.is_(False),
-                ))
-                .where(*conditions)
-                .order_by(ScheduleFire.scheduled_at.desc(), ScheduleFire.id)
-                .limit(page_size)
-                .offset((page - 1) * page_size)
-            )
-        ).all()
+        params = {
+            "tenant": tenant_id, "schedule": schedule_id,
+            "size": page_size, "offset": (page - 1) * page_size,
+        }
+        rows = (await self._session.execute(_fire_page(), params)).mappings().all()
+        first = rows[0]
         facts = await self._execution_run_facts(
-            tenant_id=schedule.tenant_id,
-            execution_ids=[
-                fire.execution_id for fire, _ in rows if fire.execution_id is not None
-            ],
+            tenant_id=tenant_id,
+            execution_ids=[r["execution_id"] for r in rows if r["execution_id"] is not None],
         )
-        items = []
-        for fire, execution_status in rows:
-            fact = facts.get(fire.execution_id) if fire.execution_id else None
-            items.append(
-                FireItem(
-                    result_status=fact.result_status if fact else None,
-                    delivery_summary=fact.delivery_summary if fact else None,
-                    fire_id=fire.id,
-                    scheduled_at=fire.scheduled_at,
-                    status=fire.status,
-                    skip_reason=fire.skip_reason,
-                    missed_count=fire.missed_count,
-                    dst_resolution=fire.dst_resolution,
-                    admission_error_code=fire.admission_error_code,
-                    execution_id=fire.execution_id,
-                    execution_status=TaskStatus(execution_status) if execution_status else None,
-                    duration_ms=_duration_ms(fire.scheduled_at, fact),
-                    artifact_count=fact.artifact_count if fact else 0,
-                )
-            )
-        # DST 事件不是 Fire：它们在同一张事件表里，按页的时间窗对齐后一并返回。
-        timezone = await self._schedule_timezone(schedule)
-        dst_events = await self._dst_events(
-            schedule=schedule, page_items=items, timezone=timezone
-        )
+        items = [
+            _fire_item(row, facts.get(row["execution_id"])) for row in rows if row["fire_id"] is not None
+        ]
         return FireHistoryPage(
             items=items,
-            dst_events=dst_events,
+            dst_events=await self._dst_events(
+                tenant_id=tenant_id, schedule_id=schedule_id, page_items=items, timezone=timezone
+            ),
             page=page,
             page_size=page_size,
-            total=total,
-            retention=await self._retention(schedule=schedule, window=window),
+            total=first["total"],
+            retention=window.retention(first["now"], first["oldest"]) if window else None,
         )
-
-    async def _retention(
-        self, *, schedule: TaskSchedule, window: HistoryWindow | None
-    ) -> HistoryRetention | None:
-        """保留提示：`oldest_retained_at` 说明"还能查到多早"，`cleaned_before` 说明清理边界。
-
-        没有窗口（调用方不取设置）就不编造提示；有窗口时两次读都是按索引的单行/有界查询。
-        """
-        if window is None:
-            return None
-        now = await database_now(self._session)
-        oldest = await self._session.scalar(
-            select(func.min(ScheduleFire.scheduled_at)).where(
-                ScheduleFire.tenant_id == schedule.tenant_id,
-                ScheduleFire.schedule_id == schedule.id,
-                ScheduleFire.is_deleted.is_(False),
-            )
-        )
-        return HistoryRetention(
-            fire_history_days=window.fire_history_days,
-            execution_history_days=window.execution_history_days,
-            cleaned_before=now - timedelta(days=window.fire_history_days),
-            oldest_retained_at=oldest,
-        )
-
-    async def _schedule_timezone(self, schedule: TaskSchedule) -> str:
-        """DST 事件本身只记本地日期/时刻，时区来自它所属的 Revision。"""
-        timezone = await self._session.scalar(
-            select(TaskScheduleRevision.timezone).where(
-                TaskScheduleRevision.id == schedule.current_revision_id
-            )
-        )
-        return str(timezone or "UTC")
 
     async def _dst_events(
         self,
         *,
-        schedule: TaskSchedule,
+        tenant_id: str,
+        schedule_id: uuid.UUID,
         page_items: Sequence[FireItem],
         timezone: str,
     ) -> list[DstEvent]:
@@ -699,12 +822,12 @@ class ScheduleReadService:
         newest = max(item.scheduled_at for item in page_items)
         oldest = min(item.scheduled_at for item in page_items)
         rows = (
-            await self._session.scalars(
-                select(TaskEvent)
+            await self._session.execute(
+                select(TaskEvent.id, TaskEvent.event_type, TaskEvent.payload_json, TaskEvent.occurred_at)
                 .where(
-                    TaskEvent.tenant_id == schedule.tenant_id,
+                    TaskEvent.tenant_id == tenant_id,
                     TaskEvent.entity_type == "SCHEDULE",
-                    TaskEvent.entity_id == schedule.id,
+                    TaskEvent.entity_id == schedule_id,
                     TaskEvent.event_type.in_(DST_EVENT_TYPES),
                     TaskEvent.occurred_at >= oldest,
                     TaskEvent.occurred_at <= newest,
@@ -928,16 +1051,15 @@ class ScheduleReadService:
         for delivered in delivered_rows:
             label = _target_label(delivered.route_json)
             artifact_ids = _payload_artifact_ids(delivered.payload_json)
-            part_statuses = _attachment_part_statuses(
-                delivered.delivery_result, len(artifact_ids)
-            )
+            parts = _attachment_part_results(delivered.delivery_result, len(artifact_ids))
+            fallback = target_status(delivered.status), delivered.last_error_code
             for index, artifact_id in enumerate(artifact_ids, start=1):
-                status = part_statuses.get(index) or target_status(delivered.status)
+                status, error_code = parts.get(index, fallback)
                 facts[(artifact_id, delivered.target_key)] = _delivery_ref(
                     target_key=delivered.target_key,
                     target_label=label,
                     status=status,
-                    error_code=delivered.last_error_code,
+                    error_code=error_code,
                     retryable=status == "PENDING",
                     fallback_url=delivered.fallback_url,
                 )
@@ -1010,114 +1132,29 @@ class ScheduleReadService:
         tenant_id: str,
         owner_user_id: uuid.UUID | None = None,
         agent_ids: Sequence[uuid.UUID] | None = None,
-        kind: str | None = None,
+        kind: Literal["HUMAN", "NEEDS_ATTENTION"] | None = None,
         route: DeliveryRouteScope | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> PendingPage:
-        """HUMAN 与 NEEDS_ATTENTION 混在同一次分页里，游标由 (kind 排序, id) 稳定给出。
-
-        `route` 只收窄 HUMAN 条目到"推到这个会话"的那些（聊天入口回答用）；不传 = 全部。
-        """
-        humans = await self._pending_humans(
-            tenant_id=tenant_id,
-            owner_user_id=owner_user_id,
-            agent_ids=agent_ids,
-            route=route,
+        """按种类、计划、截止时间、交互 ID 排序。来源仅收窄 HUMAN。"""
+        stmt = _pending_page(
+            kind=kind, owner=owner_user_id is not None, agents=agent_ids is not None, route=route is not None,
         )
-        attention = await self._pending_attention(
-            tenant_id=tenant_id, owner_user_id=owner_user_id, agent_ids=agent_ids
-        )
-        items: list[PendingHumanItem | PendingAttentionItem] = []
-        if kind in (None, "HUMAN"):
-            items.extend(humans)
-        if kind in (None, "NEEDS_ATTENTION"):
-            items.extend(attention)
-        items.sort(key=lambda item: (item.kind, str(item.schedule_id)))
-        total = len(items)
-        start = (page - 1) * page_size
+        params: dict[str, object] = {
+            "tenant": tenant_id, "owner": owner_user_id, "agents": agent_ids,
+            "size": page_size, "offset": (page - 1) * page_size,
+        }
+        if route:
+            params.update(
+                channel=route.channel, bot=route.bot_id,
+                external_user=route.external_user_id, conversation=route.external_conversation_id,
+            )
+        rows = (await self._session.execute(stmt, params)).mappings().all()
         return PendingPage(
-            items=items[start : start + page_size], page=page, page_size=page_size, total=total
+            items=[_pending_item(row) for row in rows if row["schedule_id"] is not None],
+            page=page, page_size=page_size, total=rows[0]["total"],
         )
-
-    async def _pending_humans(
-        self,
-        *,
-        tenant_id: str,
-        owner_user_id: uuid.UUID | None,
-        agent_ids: Sequence[uuid.UUID] | None,
-        route: DeliveryRouteScope | None = None,
-    ) -> list[PendingHumanItem]:
-        conditions: list[Any] = [
-            TaskHumanInteraction.tenant_id == tenant_id,
-            TaskHumanInteraction.status == "OPEN",
-            TaskHumanInteraction.is_deleted.is_(False),
-        ]
-        if owner_user_id is not None:
-            conditions.append(TaskHumanInteraction.owner_user_id == owner_user_id)
-        if agent_ids is not None:
-            if not agent_ids:
-                return []
-            conditions.append(TaskHumanInteraction.agent_id.in_(list(agent_ids)))
-        if route is not None:
-            conditions.append(
-                TaskHumanInteraction.execution_id.in_(_executions_on_route(tenant_id, route))
-            )
-        rows = (
-            await self._session.execute(
-                select(TaskHumanInteraction, TaskExecution.schedule_id, TaskSchedule.name)
-                .join(TaskExecution, TaskExecution.id == TaskHumanInteraction.execution_id)
-                .join(TaskSchedule, TaskSchedule.id == TaskExecution.schedule_id)
-                .where(*conditions)
-                .order_by(TaskHumanInteraction.deadline_at)
-            )
-        ).all()
-        return [
-            PendingHumanItem(
-                interaction_id=interaction.id,
-                schedule_id=schedule_id,
-                execution_id=interaction.execution_id,
-                schedule_name=name,
-                question=interaction.question,
-                deadline_at=interaction.deadline_at,
-                input_schema=dict(interaction.input_schema) if interaction.input_schema else None,
-            )
-            for interaction, schedule_id, name in rows
-            if schedule_id is not None
-        ]
-
-    async def _pending_attention(
-        self,
-        *,
-        tenant_id: str,
-        owner_user_id: uuid.UUID | None,
-        agent_ids: Sequence[uuid.UUID] | None,
-    ) -> list[PendingAttentionItem]:
-        conditions: list[Any] = [
-            TaskSchedule.tenant_id == tenant_id,
-            TaskSchedule.status == ScheduleStatus.NEEDS_ATTENTION.value,
-            TaskSchedule.is_deleted.is_(False),
-        ]
-        if owner_user_id is not None:
-            conditions.append(TaskSchedule.owner_user_id == owner_user_id)
-        if agent_ids is not None:
-            if not agent_ids:
-                return []
-            conditions.append(TaskSchedule.agent_id.in_(list(agent_ids)))
-        rows = (
-            await self._session.scalars(
-                select(TaskSchedule).where(*conditions).order_by(TaskSchedule.attention_since)
-            )
-        ).all()
-        return [
-            PendingAttentionItem(
-                schedule_id=schedule.id,
-                schedule_name=schedule.name,
-                reason=schedule.attention_reason or "ATTENTION_REQUIRED",
-                action="修复依赖后恢复任务",
-            )
-            for schedule in rows
-        ]
 
     async def badges(
         self,
@@ -1126,13 +1163,10 @@ class ScheduleReadService:
         owner_user_id: uuid.UUID | None = None,
         agent_ids: Sequence[uuid.UUID] | None = None,
     ) -> TaskCenterBadges:
-        humans = await self._pending_humans(
-            tenant_id=tenant_id, owner_user_id=owner_user_id, agent_ids=agent_ids
-        )
-        attention = await self._pending_attention(
-            tenant_id=tenant_id, owner_user_id=owner_user_id, agent_ids=agent_ids
-        )
-        return TaskCenterBadges(pending_human=len(humans), needs_attention=len(attention))
+        stmt = _badge_counts(owner=owner_user_id is not None, agents=agent_ids is not None)
+        params = {"tenant": tenant_id, "owner": owner_user_id, "agents": agent_ids}
+        human, attention = (await self._session.execute(stmt, params)).one()
+        return TaskCenterBadges(pending_human=human, needs_attention=attention)
 
     async def timeout_warning(self, *, execution_id: uuid.UUID) -> datetime | None:
         """派发侧用的最小事实：该执行当前 OPEN 交互的截止时间（不存在即 None）。"""
@@ -1159,34 +1193,3 @@ class ScheduleReadService:
                 .limit(1)
             ),
         )
-
-
-def _executions_on_route(tenant_id: str, route: DeliveryRouteScope) -> Any:
-    """执行所属 Revision 的投递目标 = 这条入站消息的来源（同租户、未删除）。"""
-    conditions: list[Any] = [
-        DeliveryRoute.tenant_id == tenant_id,
-        DeliveryRoute.is_deleted.is_(False),
-        DeliveryRoute.channel == route.channel,
-        DeliveryRoute.bot_id == route.bot_id,
-    ]
-    if route.external_user_id is not None:
-        conditions.append(DeliveryRoute.external_user_id == route.external_user_id)
-    if route.external_conversation_id is None:
-        conditions.append(DeliveryRoute.external_conversation_id.is_(None))
-    else:
-        conditions.append(
-            DeliveryRoute.external_conversation_id == route.external_conversation_id
-        )
-    return (
-        select(TaskExecution.id)
-        .join(
-            TaskScheduleRevision,
-            TaskScheduleRevision.id == TaskExecution.schedule_revision_id,
-        )
-        .join(DeliveryRoute, DeliveryRoute.id == TaskScheduleRevision.delivery_route_id)
-        .where(
-            TaskExecution.tenant_id == tenant_id,
-            TaskExecution.is_deleted.is_(False),
-            *conditions,
-        )
-    )

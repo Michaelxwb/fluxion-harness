@@ -11,7 +11,7 @@ from muad_logging import get_logger
 from sqlalchemy import exists, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, load_only
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
@@ -27,13 +27,17 @@ class MemoryResumeDecision:
     hint: str | None = None
 
 
-async def owned_conversation(session: AsyncSession, run: RunRecord, *, lock: bool = False) -> None:
-    statement = select(Conversation.id).where(
+def _owned_conversation(run: RunRecord) -> sa.Select[tuple[UUID]]:
+    return select(Conversation.id).where(
         Conversation.id == run.conversation_id,
         Conversation.tenant_id == run.tenant_id,
         Conversation.user_id == run.user_id,
-        ((Conversation.is_deleted) == sa.false()),
+        Conversation.is_deleted.is_(False),
     )
+
+
+async def owned_conversation(session: AsyncSession, run: RunRecord, *, lock: bool = False) -> None:
+    statement = _owned_conversation(run)
     if lock:
         statement = statement.with_for_update()
     if await session.scalar(statement) is None:
@@ -79,24 +83,27 @@ async def resume_decision(
 
 
 async def _resume_events(factory: SessionFactory, run: RunRecord) -> list[CanonicalEvent]:
+    statement = (
+        _owned_conversation(run)
+        .add_columns(CanonicalEvent)
+        .outerjoin(CanonicalEvent, sa.and_(
+            CanonicalEvent.tenant_id == Conversation.tenant_id,
+            CanonicalEvent.conversation_id == Conversation.id,
+            CanonicalEvent.run_id == run.id,
+            CanonicalEvent.is_deleted.is_(False),
+            CanonicalEvent.event_type.in_(("MEMORY_RESUME_OPTIONS", "MEMORY_RESUME_RESOLVED")),
+        ))
+        .options(load_only(
+            CanonicalEvent.event_type, CanonicalEvent.submission_id,
+            CanonicalEvent.source_event_id, CanonicalEvent.payload_json,
+        ))
+        .order_by(CanonicalEvent.seq.desc())
+    )
     async with factory() as session:
-        await owned_conversation(session, run)
-        rows = list(
-            await session.scalars(
-                select(CanonicalEvent)
-                .where(
-                    CanonicalEvent.tenant_id == run.tenant_id,
-                    CanonicalEvent.conversation_id == run.conversation_id,
-                    CanonicalEvent.run_id == run.id,
-                    ((CanonicalEvent.is_deleted) == sa.false()),
-                    CanonicalEvent.event_type.in_(
-                        ("MEMORY_RESUME_OPTIONS", "MEMORY_RESUME_RESOLVED")
-                    ),
-                )
-                .order_by(CanonicalEvent.seq.desc())
-            )
-        )
-    return rows
+        rows = (await session.execute(statement)).all()
+    if not rows:
+        raise AppError(ErrorCode.FORBIDDEN)
+    return [event for _, event in rows if event is not None]
 
 
 def _selected_hint(

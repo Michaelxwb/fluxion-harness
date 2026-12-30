@@ -69,27 +69,6 @@ class InjectionAttribution:
 AttributionSink = Callable[[InjectionAttribution], Awaitable[None]]
 
 
-def _record(row: MemoryCandidateRow) -> MemoryRecord:
-    return MemoryRecord(
-        memory_key=row.memory_key,
-        memory_kind=row.memory_kind,
-        predicate=row.predicate,
-        scope_state=ScopeState(row.scope_state),
-        scope=row.scope,
-        content=cast(dict[str, object], row.content),
-        title=row.title,
-        summary=row.summary,
-        tags=row.tags,
-        cardinality=MemoryCardinality(row.cardinality),
-        priority=MemoryPriority(row.priority),
-        author=row.author,
-        version=row.version,
-        updated_at=row.updated_at,
-        expires_at=row.expires_at,
-        enabled=row.enabled,
-    )
-
-
 _WRITABLE_KINDS: frozenset[str] = frozenset(("PREFERENCE", "FACT", "NOTE"))
 
 
@@ -143,7 +122,6 @@ class MemoryContextLoader:
         self._query_scope: QueryScope | None = None
         self._on_attribution = on_attribution
         self._allowed_experience_keys: frozenset[str] | None = None
-        self._last_attribution_hash: str | None = None
         self._pending_attribution: InjectionAttribution | None = None
         self._component: MemoryComponent | None = None
         self._resolution: MemoryResolution | None = None
@@ -173,8 +151,9 @@ class MemoryContextLoader:
         return self._resolution
 
     def set_task_family(self, task_family: str | None) -> None:
-        """skill 执行后由执行层更新：下一次请求按新任务族注入经验。"""
-        self._task_family = task_family
+        """与终态派生一致，首个成功 Skill 确定本 Run 的任务族。"""
+        if not (self._task_family or "").startswith(("skill:", "skill-hash:")):
+            self._task_family = task_family
 
     def invalidate(self) -> None:
         self._generation += 1
@@ -237,9 +216,16 @@ class MemoryContextLoader:
             allowed_experience_keys=self._allowed_experience_keys,
         )
         tasks = self._task_state(snapshot)
+        selected = self._select_memories(snapshot)
+        self._component = self._render(snapshot, selection, tasks, selected)
+        self._resolution = self._resolve(snapshot, selected)
+        await self._emit_attribution()
+        return self._component
+
+    def _select_memories(self, snapshot: MemorySnapshot) -> tuple[SelectedMemory, ...]:
         self._query_scope = scope_from_messages((*self._recent_user_texts, self._query or ""))
-        selected = select_memory(
-            [_record(row) for row in snapshot.rows],
+        return select_memory(
+            [row.as_record() for row in snapshot.rows],
             QueryContext(
                 query=self._query,
                 now=snapshot.as_of,
@@ -251,10 +237,6 @@ class MemoryContextLoader:
             inject_inferred=self._settings.inject_inferred,
             preference_items=self._preference_items,
         )
-        self._component = self._render(snapshot, selection, tasks, selected)
-        self._resolution = self._resolve(snapshot, selected)
-        await self._emit_attribution()
-        return self._component
 
     def _freeze_experience(self, snapshot: MemorySnapshot) -> None:
         if self._allowed_experience_keys is not None:
@@ -406,11 +388,5 @@ class MemoryContextLoader:
     async def _emit_attribution(self) -> None:
         attribution = self._pending_attribution
         self._pending_attribution = None
-        if (
-            attribution is None
-            or self._on_attribution is None
-            or attribution.selection_hash == self._last_attribution_hash
-        ):
-            return
-        self._last_attribution_hash = attribution.selection_hash
-        await self._on_attribution(attribution)
+        if attribution is not None and self._on_attribution is not None:
+            await self._on_attribution(attribution)

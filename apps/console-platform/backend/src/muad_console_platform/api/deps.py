@@ -8,7 +8,7 @@ from muad_api.context import current_tenant_id
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_common import SharedSettings
-from muad_common.redis_client import create_redis_client
+from muad_common.redis_client import RedisClient, create_redis_client, split_cluster_seeds
 from muad_logging import get_logger
 from muad_platform_sdk import PlatformAdapterRegistry, RedisPlatformSessionInvalidator
 
@@ -74,12 +74,8 @@ class ConsoleRoleResolver:
         return (principal.account.role,) if isinstance(principal, ResolvedConsoleSession) else ()
 
 
-def _redis_client(settings: SharedSettings) -> Any:
-    seeds = [
-        item.strip()
-        for item in (settings.redis_cluster_seeds or "").split(",")
-        if item.strip()
-    ]
+def build_console_redis_client(settings: SharedSettings) -> RedisClient:
+    seeds = split_cluster_seeds(settings.redis_cluster_seeds)
     return create_redis_client(
         settings.redis_url or "",
         mode=settings.redis_mode,
@@ -282,7 +278,7 @@ def get_platform_sessions(request: Request) -> PlatformSessionInvalidator:
     if not redis_url:
         invalidator: PlatformSessionInvalidator = NullPlatformSessionInvalidator()
     else:
-        client = _redis_client(get_settings(request))
+        client = build_console_redis_client(get_settings(request))
         request.app.state.platform_sessions_client = client
         invalidator = RedisPlatformSessionInvalidator(client)
     request.app.state.platform_sessions = invalidator
@@ -297,7 +293,7 @@ def get_mcp_catalog_cache(request: Request) -> McpCatalogCache:
     if not redis_url:
         resolved: McpCatalogCache = NullMcpCatalogCache()
     else:
-        client = _redis_client(get_settings(request))
+        client = build_console_redis_client(get_settings(request))
         request.app.state.mcp_catalog_cache_client = client
         resolved = RedisMcpCatalogCache(client)
     request.app.state.mcp_catalog_cache = resolved
@@ -315,7 +311,7 @@ def get_artifact_fetch_tokens(request: Request) -> ArtifactFetchTokens:
         redis_url = get_settings(request).redis_url
         store: FetchGrantStore
         if redis_url:
-            client = _redis_client(get_settings(request))
+            client = build_console_redis_client(get_settings(request))
             # 生命周期收尾要能关掉这个连接（与 platform_sessions_client 同口径）。
             request.app.state.artifact_fetch_tokens_client = client
             store = RedisFetchGrantStore(client)

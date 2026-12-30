@@ -4,8 +4,8 @@
      └─ 单次模型请求预算 = min(上限, 剩余总预算)      # 由 deadline 派生，不再是独立默认
           └─ 重试预算 = agent.max_model_retries × 退避基数 ≤ 剩余总预算  # 总预算耗尽前停止重试
 
-本模块是这套层级在代码里的**单一实现**：agent-core 的 `AgentRunner` 重试循环、agent-runtime 的
-`ModelGateway` 恢复循环、模型 Provider 的 I/O 超时都从同一个 `ModelBudget` 取数。
+本模块是这套层级在代码里的**单一实现**：agent-core 的 `AgentRunner` 重试循环和
+模型 Provider 的 I/O 超时都从同一个 `ModelBudget` 取数。
 
 - `MAX_MODEL_REQUEST_MS` 与 `RETRY_BASE_SEC` 是**算法参数**（单次请求上限、指数退避基数），
   不开放为平台设置。

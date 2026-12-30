@@ -34,12 +34,12 @@ local function err(code, extra)
   return reply(t)
 end
 
-local function is_null(v)
+local function present(v)
   return v ~= nil and v ~= cjson.null
 end
 
 local function s_or_empty(v)
-  if is_null(v) then return tostring(v) end
+  if present(v) then return tostring(v) end
   return ''
 end
 
@@ -116,7 +116,7 @@ end
 if next(lease) ~= nil then return err('MODEL_CALL_LEASE_LOST') end
 if p.unknown_limit ~= nil and p.unknown_limit ~= cjson.null
     and redis.call('ZCARD', KEYS[p.ki.unknown_index]) >= p.unknown_limit then
-  return err('MODEL_CAPACITY_UNAVAILABLE')
+  return err('MODEL_CAPACITY_UNAVAILABLE', {reason = 'UNKNOWN_BACKLOG'})
 end
 if p.max_retained_attempts ~= nil and p.max_retained_attempts ~= cjson.null then
   local retained = redis.call('ZCARD', KEYS[p.ki.settled_index])
@@ -137,9 +137,10 @@ local dispatch_key = KEYS[p.ki.dispatch]
 local epoch_sec = p.dispatch_epoch_sec or 60
 local epoch_number = math.floor(now / (epoch_sec * 1000))
 
-local function cap_load(cap_idx, max_inflight, rpm, tpm)
-  if not is_null(cap_idx) then return true, 0, 1 end
-  if not max_inflight or max_inflight <= 0 then return false, 0, 1 end
+local function cap_load(cap_idx, max_inflight, rpm, tpm, busy)
+  if not present(cap_idx) then return nil, 0, 1 end
+  if present(tpm) and tpm and p.reserved_tokens > tpm then return 'REQUEST_TOO_LARGE' end
+  if not present(max_inflight) or not max_inflight or max_inflight <= 0 then return busy end
   local h = hgetall_map(KEYS[cap_idx])
   local inflight = tonumber(h['inflight'] or '0') or 0
   local req = tonumber(h['req'] or '0') or 0
@@ -148,12 +149,12 @@ local function cap_load(cap_idx, max_inflight, rpm, tpm)
   if bucket - win >= span_ms then
     win = bucket; req = 0; tokens = 0
   end
-  if inflight + 1 > max_inflight then return false, inflight, max_inflight end
-  if is_null(rpm) and rpm ~= false and req + 1 > rpm then return false, inflight, max_inflight end
-  if is_null(tpm) and tpm ~= false and tokens + p.reserved_tokens > tpm then
-    return false, inflight, max_inflight
+  if inflight + 1 > max_inflight then return busy end
+  if (present(rpm) and rpm and req + 1 > rpm)
+      or (present(tpm) and tpm and tokens + p.reserved_tokens > tpm) then
+    return busy == 'GROUP_BUSY' and 'GROUP_WINDOW' or busy
   end
-  return true, inflight, max_inflight
+  return nil, inflight, max_inflight
 end
 
 local best = nil
@@ -161,17 +162,23 @@ local best_score = nil
 local best_ratio = nil
 local best_last = nil
 local best_dep = nil
+local denial = nil
 local enabled_count = 0
 for i, cand in ipairs(p.candidates) do
   if cand.enabled then
     enabled_count = enabled_count + 1
-    local key_ok, key_inflight, key_max = cap_load(
-      cand.key_cap_idx, cand.key_max_inflight, cand.key_rpm, cand.key_tpm
+    local reason, group_inflight, group_max = cap_load(
+      cand.group_cap_idx, cand.group_max_inflight, cand.group_rpm, cand.group_tpm, 'GROUP_BUSY'
     )
-    local group_ok, group_inflight, group_max = cap_load(
-      cand.group_cap_idx, cand.group_max_inflight, cand.group_rpm, cand.group_tpm
-    )
-    if key_ok and group_ok then
+    local key_inflight, key_max
+    if not reason then
+      reason, key_inflight, key_max = cap_load(
+        cand.key_cap_idx, cand.key_max_inflight, cand.key_rpm, cand.key_tpm, 'KEY_BUSY'
+      )
+    end
+    if reason then
+      denial = denial and denial ~= reason and 'POOL_BUSY' or reason
+    else
       local field = 'd:' .. cand.deployment_id
       local stored_epoch = tonumber(redis.call('HGET', dispatch_key, field .. ':epoch') or '0') or 0
       local count = 0
@@ -182,7 +189,7 @@ for i, cand in ipairs(p.candidates) do
       local weight = tonumber(cand.weight) or 1
       if weight <= 0 then weight = 1 end
       local ratio = key_inflight / key_max
-      if is_null(cand.group_cap_idx) and group_max > 0 and group_max < key_max then
+      if present(cand.group_cap_idx) and group_max > 0 and group_max < key_max then
         ratio = group_inflight / group_max
       end
       local score = count / weight
@@ -209,7 +216,7 @@ for i, cand in ipairs(p.candidates) do
   end
 end
 if enabled_count == 0 then return err('MODEL_DISABLED') end
-if best == nil then return err('MODEL_CAPACITY_UNAVAILABLE') end
+if best == nil then return err('MODEL_CAPACITY_UNAVAILABLE', {reason = denial}) end
 if p.workload == 'BACKGROUND' and p.wait_since_ms ~= nil and p.wait_since_ms ~= cjson.null then
   local interactive, background = 0, 0
   for _, cand in ipairs(p.candidates) do
@@ -230,7 +237,7 @@ end
 local chosen = p.candidates[best]
 
 local function admit(cap_idx, max_inflight, rpm, tpm)
-  if not is_null(cap_idx) then return end
+  if not present(cap_idx) then return end
   local key = KEYS[cap_idx]
   local h = hgetall_map(key)
   local inflight = tonumber(h['inflight'] or '0') or 0
@@ -278,19 +285,19 @@ local routing = {
   task_actor_user_id = cjson.null,
   task_execution_id = cjson.null,
 }
-if is_null(chosen.quota_group_id) then
+if present(chosen.quota_group_id) then
   routing.quota_group_id = chosen.quota_group_id
 end
 if p.owner_type == 'TASK' then
   routing.task_actor_user_id = p.task_actor_user_id
   routing.task_execution_id = p.owner_id
-elseif is_null(p.task_actor_user_id) then
+elseif present(p.task_actor_user_id) then
   routing.task_actor_user_id = cjson.null
 end
 local routing_json = cjson.encode(routing)
 redis.call('SET', KEYS[p.ki.reservation], routing_json)
 local qg = ''
-if is_null(chosen.quota_group_id) then qg = chosen.quota_group_id end
+if present(chosen.quota_group_id) then qg = chosen.quota_group_id end
 redis.call(
   'HSET', lease_key,
   'state', 'ACTIVE', 'epoch', '1', 'owner_type', p.owner_type, 'owner_id', p.owner_id,
@@ -307,7 +314,7 @@ redis.call(
 redis.call('ZADD', KEYS[p.ki.active], lease_until, p.attempt_id)
 redis.call('ZADD', KEYS[chosen.workload_idx], lease_until, p.attempt_id)
 redis.call('SADD', KEYS[chosen.live_cred_idx], p.attempt_id)
-if is_null(chosen.live_group_idx) then redis.call('SADD', KEYS[chosen.live_group_idx], p.attempt_id) end
+if present(chosen.live_group_idx) then redis.call('SADD', KEYS[chosen.live_group_idx], p.attempt_id) end
 return reply({
   ok = true, code = 'OK', reuse = false,
   reservation_id = p.reservation_id, epoch = 1, lease_owner = p.lease_owner,
@@ -396,7 +403,7 @@ end
 if lease['state'] ~= 'ACTIVE' and lease['state'] ~= 'UNKNOWN' then
   return err('MODEL_CALL_LEASE_LOST')
 end
-local has_usage = is_null(p.usage_input) and is_null(p.usage_output)
+local has_usage = present(p.usage_input) and present(p.usage_output)
 local usage_total = nil
 if has_usage then usage_total = p.usage_input + p.usage_output end
 local reserved = tonumber(lease['reserved_tokens']) or 0
@@ -414,7 +421,7 @@ else
   if usage_total ~= nil then release_tokens = math.max(0, reserved - usage_total) end
 end
 local function release_cap(cap_idx)
-  if not is_null(cap_idx) then return end
+  if not present(cap_idx) then return end
   local key = KEYS[cap_idx]
   if redis.call('EXISTS', key) == 0 then return end
   local h = hgetall_map(key)
@@ -437,7 +444,7 @@ release_cap(p.ki.group_cap)
 redis.call('ZREM', KEYS[p.ki.active], p.attempt_id)
 redis.call('ZREM', KEYS[p.ki.workload], p.attempt_id)
 redis.call('SREM', KEYS[p.ki.live_cred], p.attempt_id)
-if is_null(p.ki.live_group) then redis.call('SREM', KEYS[p.ki.live_group], p.attempt_id) end
+if present(p.ki.live_group) then redis.call('SREM', KEYS[p.ki.live_group], p.attempt_id) end
 redis.call('ZREM', KEYS[p.ki.unknown_index], p.attempt_id)
 local retention = tonumber(p.retention_until_ms or now) or now
 redis.call('DEL', lease_key)
@@ -655,12 +662,12 @@ for _, seed in ipairs(p.seeds) do
       redis.call('ZADD', KEYS[seed.active_idx], seed.lease_until_ms, seed.attempt_id)
       redis.call('ZADD', KEYS[seed.workload_idx], seed.lease_until_ms, seed.attempt_id)
       redis.call('SADD', KEYS[seed.live_cred_idx], seed.attempt_id)
-      if is_null(seed.live_group_idx) then redis.call('SADD', KEYS[seed.live_group_idx], seed.attempt_id) end
+      if present(seed.live_group_idx) then redis.call('SADD', KEYS[seed.live_group_idx], seed.attempt_id) end
     else
       redis.call('HSET', lease_key, 'state', 'UNKNOWN')
       redis.call('ZADD', KEYS[seed.unknown_idx], seed_time, seed.attempt_id)
       redis.call('SADD', KEYS[seed.live_cred_idx], seed.attempt_id)
-      if is_null(seed.live_group_idx) then redis.call('SADD', KEYS[seed.live_group_idx], seed.attempt_id) end
+      if present(seed.live_group_idx) then redis.call('SADD', KEYS[seed.live_group_idx], seed.attempt_id) end
     end
   elseif seed.kind == 'SETTLED_REPLAY' then
     redis.call('DEL', lease_key)

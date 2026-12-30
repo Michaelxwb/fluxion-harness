@@ -18,17 +18,14 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote_plus
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import SRC, bundle, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 HELPERS_TS = MODULE / "workspaceTabs.ts"
 TABS_TSX = MODULE / "components/WebchatWorkspaceTabs.tsx"
@@ -37,25 +34,22 @@ TABS_HOOK_TS = MODULE / "hooks/useWorkspaceTabs.ts"
 APP_TSX = SRC / "App.tsx"
 LOCALES = SRC / "locales"
 
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
-
 RENDER_ENTRY = r"""
 import React from 'react';
 import { createInstance } from 'i18next';
 import { initReactI18next, I18nextProvider } from 'react-i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { WebchatWorkspaceTabs } from '__TABS__';
+import { ConversationPanelVisible, WebchatWorkspaceTabs } from '__TABS__';
 import { parseChatTabs, chatTabsVisible, chatLocationWith } from '__HELPERS__';
 import zh from '__ZH__';
 import en from '__EN__';
 
-const conversation = React.createElement(
-  'div',
-  { 'data-testid': 'conversation-child' },
-  'CONVERSATION'
-);
+const conversation = React.createElement(function Probe() {
+  const active = React.useContext(ConversationPanelVisible);
+  const props = { 'data-testid':'conversation-child', 'data-visible':String(active) };
+  return React.createElement('div', props, 'CONVERSATION');
+});
 const tasks = React.createElement('div', { 'data-testid': 'tasks-child' }, 'TASKS');
 
 async function i18nFor(locale) {
@@ -152,21 +146,11 @@ def _tag(markup: str, testid: str) -> str:
     return match.group(0)
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 @pytest.fixture(scope="module")
 def workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("webchat-workspace")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     entry = tmp_path / "render.entry.tsx"
     entry.write_text(
         RENDER_ENTRY.replace("__TABS__", str(TABS_TSX))
@@ -175,34 +159,12 @@ def workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         .replace("__EN__", str(LOCALES / "en-US.json")),
         encoding="utf-8",
     )
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(entry),
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            f"--outfile={tmp_path / 'render.mjs'}",
-            "--log-level=warning",
-            "--banner:js=import { createRequire as __cr } from 'module'; "
-            "const require = __cr(import.meta.url);",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle(tmp_path, entry, "render.mjs")
     (tmp_path / "scenarios.json").write_text(
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
     (tmp_path / "harness.mjs").write_text(RENDER_HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def test_static_task_routes_never_become_entry_ids(workspace: dict[str, Any]) -> None:
@@ -240,6 +202,7 @@ def test_conversation_panel_survives_task_tab(workspace: dict[str, Any]) -> None
     conversation_panel = _tag(conversation, "chat-tab-panel-conversation")
     assert "hidden" not in conversation_panel
     assert 'data-testid="conversation-child"' in conversation
+    assert 'data-visible="true"' in _tag(conversation, "conversation-child")
     assert 'data-testid="chat-tab-panel-tasks"' not in conversation
     assert 'aria-selected="true"' in _tag(conversation, "chat-tab-conversation")
     assert 'aria-selected="false"' in _tag(conversation, "chat-tab-tasks")
@@ -250,6 +213,7 @@ def test_conversation_panel_survives_task_tab(workspace: dict[str, Any]) -> None
         "任务 Tab 只应隐藏对话面板，不能移除它"
     )
     assert 'data-testid="conversation-child"' in tasks, "对话子树必须仍然渲染"
+    assert 'data-visible="false"' in _tag(tasks, "conversation-child")
     tasks_panel = _tag(tasks, "chat-tab-panel-tasks")
     assert "hidden" not in tasks_panel
     assert 'data-testid="tasks-child"' in tasks

@@ -47,6 +47,7 @@ resources:
     im-gateway: {cpu_request_millicores: 500, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 4096}
     connector: {cpu_request_millicores: 250, cpu_limit_millicores: 1000, memory_request_mb: 512, memory_limit_mb: 1024}
   # 每 Pod 进程数：与控制面/数据面同一口径；Connector 单进程（单 bot 只能一个 active owner）。
+  slots_per_process: {agent-runtime: 256, agent-worker: 8}
   process_counts: {console-platform: 4, agent-runtime: 1, agent-worker: 1, im-gateway: 1, connector: 1}
   replica_counts: {console-platform: 1, agent-runtime: 8, agent-worker: 4, im-gateway: 2, connector: 1}
   max_replica_counts: {console-platform: 1, agent-runtime: 8, agent-worker: 4, im-gateway: 2, connector: 1}

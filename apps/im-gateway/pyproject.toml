@@ -11,6 +11,7 @@ dependencies = [
   "muad-artifact-store",
   "muad-common",
   "muad-contracts",
+  "muad-im-core",
   "muad-message-delivery",
   "muad-logging",
   "muad-platform-sdk",
@@ -28,6 +29,7 @@ muad-api = { workspace = true }
 muad-artifact-store = { workspace = true }
 muad-common = { workspace = true }
 muad-contracts = { workspace = true }
+muad-im-core = { workspace = true }
 muad-message-delivery = { workspace = true }
 muad-logging = { workspace = true }
 muad-platform-sdk = { workspace = true }

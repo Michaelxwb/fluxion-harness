@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, MockTransport, Response
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.schedule_drafts import (
     draft_payload,
     schedule_draft_hash,
@@ -45,6 +44,7 @@ from muad_contracts import (
     SkillExecutionMode,
     SkillSource,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import internal_service_headers

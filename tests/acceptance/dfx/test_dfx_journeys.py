@@ -60,6 +60,7 @@ from tests.acceptance.im_gateway.environment import (
     stop_gateway_stack,
 )
 from tests.e2e.wecom_probe_app import WeComProbe, frame_text
+from tests.stop_command import stop_request
 
 pytestmark = pytest.mark.e2e
 
@@ -591,6 +592,46 @@ async def test_s09_waiting_input_resume_continues_without_seq_reset(
     assert seqs and seqs == sorted(set(seqs)), f"恢复后 seq 重排：{seqs}"
 
 
+async def _cancel_when_running(stack: GatewayStack) -> tuple[str, list[dict[str, Any]]]:
+    async with httpx.AsyncClient(timeout=STREAM_TIMEOUT_SEC) as client:
+        streamed: list[dict[str, Any]] = []
+        async with client.stream(
+            "POST",
+            f"{stack.runtime_url}{RUNS_PATH}",
+            json=_payload(stack, "需要一点时间的任务"),
+            headers=_runtime_headers(stack),
+        ) as response:
+            assert response.status_code == 200, await response.aread()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                streamed.append(json.loads(line[len("data:") :].strip()))
+                if len(streamed) == 1:
+                    assert streamed[0]["type"] == "run.created", streamed[0]
+                    # `run.created` 只证明 Run 行已提交，执行 Pod 可能还没领取、把状态迁到
+                    # RUNNING。此时取消会走「未开始执行直接 CAS 终态」路径（响应即
+                    # CANCELLED），本用例验证的是**执行中**的协作取消：先等真实盘面 RUNNING。
+                    run_id = str(streamed[0]["run_id"])
+                    await _await_value(
+                        lambda rid=run_id: _run_is_running(rid),
+                        what="Run 未在取消前进入 RUNNING（协作取消路径未被覆盖）",
+                    )
+                    cancelled = await client.post(
+                        f"{stack.runtime_url}{CANCEL_ACTIVE_PATH}",
+                        **stop_request(_runtime_headers(stack), {
+                            "agent_id": str(stack.agent_id),
+                            "platform_user_id": str(stack.platform_user_id),
+                            "source": {
+                                "entry_id": str(stack.bot_account_id),
+                                "external_thread_id": stack.chat_id,
+                            },
+                        }),
+                    )
+                    assert cancelled.status_code == 200, cancelled.text
+                    assert cancelled.json()["data"]["status"] == "CANCELLING", cancelled.text
+    return run_id, streamed
+
+
 async def test_s09_cancel_running_is_cooperative_and_terminal(
     gateway_stack: GatewayStack,
 ) -> None:
@@ -605,43 +646,7 @@ async def test_s09_cancel_running_is_cooperative_and_terminal(
     probe_process.env[LLM_DELAY_ENV] = LLM_SLOW_MS
     restart_process(probe_process)
     try:
-        async with httpx.AsyncClient(timeout=STREAM_TIMEOUT_SEC) as client:
-            streamed: list[dict[str, Any]] = []
-            async with client.stream(
-                "POST",
-                f"{stack.runtime_url}{RUNS_PATH}",
-                json=_payload(stack, "需要一点时间的任务"),
-                headers=_runtime_headers(stack),
-            ) as response:
-                assert response.status_code == 200, await response.aread()
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    streamed.append(json.loads(line[len("data:") :].strip()))
-                    if len(streamed) == 1:
-                        assert streamed[0]["type"] == "run.created", streamed[0]
-                        # `run.created` 只证明 Run 行已提交，执行 Pod 可能还没领取、把状态迁到
-                        # RUNNING。此时取消会走「未开始执行直接 CAS 终态」路径（响应即
-                        # CANCELLED），本用例验证的是**执行中**的协作取消：先等真实盘面 RUNNING。
-                        run_id = str(streamed[0]["run_id"])
-                        await _await_value(
-                            lambda rid=run_id: _run_is_running(rid),
-                            what="Run 未在取消前进入 RUNNING（协作取消路径未被覆盖）",
-                        )
-                        cancelled = await client.post(
-                            f"{stack.runtime_url}{CANCEL_ACTIVE_PATH}",
-                            json={
-                                "agent_id": str(stack.agent_id),
-                                "platform_user_id": str(stack.platform_user_id),
-                                "source": {
-                                    "entry_id": str(stack.bot_account_id),
-                                    "external_thread_id": stack.chat_id,
-                                },
-                            },
-                            headers=_runtime_headers(stack),
-                        )
-                        assert cancelled.status_code == 200, cancelled.text
-                        assert cancelled.json()["data"]["status"] == "CANCELLING", cancelled.text
+        run_id, streamed = await _cancel_when_running(stack)
     finally:
         if original_delay is None:
             probe_process.env.pop(LLM_DELAY_ENV, None)
@@ -676,15 +681,14 @@ async def test_s09_cancel_waiting_input_is_cas_cancelled(gateway_stack: GatewayS
     async with httpx.AsyncClient(timeout=STREAM_TIMEOUT_SEC) as client:
         cancelled = await client.post(
             f"{stack.runtime_url}{CANCEL_ACTIVE_PATH}",
-            json={
+            **stop_request(_runtime_headers(stack), {
                 "agent_id": str(stack.agent_id),
                 "platform_user_id": str(stack.platform_user_id),
                 "source": {
                     "entry_id": str(stack.bot_account_id),
                     "external_thread_id": stack.chat_id,
                 },
-            },
-            headers=_runtime_headers(stack),
+            }),
         )
     assert cancelled.status_code == 200, cancelled.text
     body = cancelled.json()["data"]
@@ -722,15 +726,14 @@ async def _no_active_run(stack: GatewayStack) -> bool:
     async with httpx.AsyncClient(timeout=STREAM_TIMEOUT_SEC) as client:
         response = await client.post(
             f"{stack.runtime_url}{CANCEL_ACTIVE_PATH}",
-            json={
+            **stop_request(_runtime_headers(stack), {
                 "agent_id": str(stack.agent_id),
                 "platform_user_id": str(stack.platform_user_id),
                 "source": {
                     "entry_id": str(stack.bot_account_id),
                     "external_thread_id": stack.chat_id,
                 },
-            },
-            headers=_runtime_headers(stack),
+            }),
         )
     if response.status_code == 200:
         # 仍有活跃 Run（`CANCELLING` 也是非终态）：这是等待前置条件的一部分，

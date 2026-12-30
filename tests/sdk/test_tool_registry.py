@@ -108,3 +108,41 @@ def test_model_tools_keep_valid_names_and_avoid_collisions() -> None:
     for definition in model_tools:
         assert registry.get_by_model_name(definition.model_name).name == definition.name
 
+
+
+def test_model_tools_refresh_only_after_successful_registration() -> None:
+    registry = ToolRegistry()
+    assert registry.model_tools() == ()
+    original = _tool("mcp::a::b.c")
+    registry.register(original)
+    first = registry.model_tools()
+    assert first is registry.model_tools()
+    assert first[0].input_schema is original.input_schema
+    with pytest.raises(ToolAlreadyRegisteredError):
+        registry.register(original)
+    assert registry.model_tools() is first
+    registry.register(_tool("mcp::a::b_c"))
+    second = registry.model_tools()
+    assert len(first) == 1 and len(second) == 2 and second[0] == first[0]
+    assert second[0].model_name != second[1].model_name
+    assert registry.get_by_model_name(first[0].model_name) is original
+
+
+def test_model_tools_are_local_and_release_handlers_with_registry() -> None:
+    import weakref
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    handler = AsyncMock()
+    reference = weakref.ref(handler)
+    first, second = ToolRegistry(), ToolRegistry()
+    first.register(replace(_tool("echo"), handler=handler))
+    second.register(_tool("echo"))
+    assert first.model_tools()[0].handler is handler
+    assert second.model_tools()[0].handler is None
+    assert first.model_tools()[0].input_schema is not second.model_tools()[0].input_schema
+    del first, handler
+    import gc
+
+    gc.collect()
+    assert reference() is None

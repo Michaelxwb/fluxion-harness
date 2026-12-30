@@ -282,51 +282,48 @@ def _database_url(args: argparse.Namespace) -> str:
     return _dsn(url)
 
 
-async def _pgsample(dsn: str, interval: float, duration: float) -> None:
-    import asyncpg  # type: ignore[import-untyped]
+async def _pgsample(
+    dsn: str, interval: float, duration: float, monitor_database: str = "postgres",
+) -> None:
+    if interval <= 0 or duration < 0 or not math.isfinite(interval + duration):
+        raise DiagError("PG 采样间隔须为正，时长须非负")
+    if __package__ in (None, ""):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from scripts.probe_runtime_pg import PgSampleError, pg_monitor
 
-    connection = await asyncpg.connect(dsn, timeout=10)
     try:
-        async def commits() -> int:
-            return int(
-                await connection.fetchval(
-                    "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()"
-                )
-            )
-
-        previous, previous_at = await commits(), time.monotonic()
-        deadline = previous_at + duration if duration > 0 else None
-        print("commits/s idle_in_tx  top idle-in-tx (age, query)")
-        try:
+        async with pg_monitor(dsn, monitor_database) as monitor:
+            before = await monitor.edge()
+            previous, previous_at = before.counters.xact_commit, before.observed_at
+            deadline = previous_at + duration if duration > 0 else None
+            print(f"target_oid={monitor.target.oid} server_started_us={monitor.target.server_started_us}")
+            print("commits/s idle_in_tx  top idle-in-tx (age, query_id)")
             while deadline is None or time.monotonic() < deadline:
                 await asyncio.sleep(interval)
-                now = time.monotonic()
-                current = await commits()
-                rows = await connection.fetch(
-                    "SELECT query, EXTRACT(EPOCH FROM (now() - xact_start)) AS age "
-                    "FROM pg_stat_activity WHERE datname = current_database() "
-                    "AND state = 'idle in transaction' AND pid <> pg_backend_pid() "
-                    "ORDER BY xact_start DESC LIMIT 3"
-                )
-                rate = (current - previous) / max(now - previous_at, 1e-6)
+                row = await monitor.counters()
+                current, now = int(row["xact_commit"]), time.monotonic()
+                if row["reset_us"] != before.stats_reset_us or current < previous or now <= previous_at:
+                    raise DiagError("PG 统计重置、计数倒退或采样时间异常")
+                rows = await monitor.idle_transactions(None)
+                rate = (current - previous) / (now - previous_at)
                 previous, previous_at = current, now
-                top = " | ".join(
-                    f"{float(row['age'] or 0):.2f}s {(row['query'] or '').strip()[:80]}" for row in rows
-                )
+                top = " | ".join(f"{age:.2f}s {key}" for key, age in rows[:3])
                 print(f"{rate:9.1f} {len(rows):10d}  {top}")
-        except KeyboardInterrupt:
-            return
-    finally:
-        await connection.close()
+    except PgSampleError as exc:
+        raise DiagError(str(exc)) from exc
+    except DiagError:
+        raise
+    except Exception as exc:
+        raise DiagError(f"PG 采样失败（{type(exc).__name__}）") from None
 
 
 def cmd_pgsample(args: argparse.Namespace) -> int:
-    asyncio.run(_pgsample(_database_url(args), args.interval, args.duration))
+    asyncio.run(_pgsample(_database_url(args), args.interval, args.duration, args.monitor_database))
     return 0
 
 
 async def _sync_commit(dsn: str, action: str, role: str | None) -> None:
-    import asyncpg
+    import asyncpg  # type: ignore[import-untyped]
 
     connection = await asyncpg.connect(dsn, timeout=10)
     try:
@@ -354,6 +351,7 @@ def cmd_sync_commit(args: argparse.Namespace) -> int:
 
 
 DEFAULT_FAMILIES = (
+    "gateway_http_pool_acquire_seconds",
     "db_pool_checkout_seconds",
     "db_connection_hold_seconds",
     "run_persist_event_seconds",
@@ -383,6 +381,7 @@ def _parser() -> argparse.ArgumentParser:
 
     pg = sub.add_parser("pgsample", help="采 commits/s 与 idle-in-tx")
     pg.add_argument("--database-url", default=None)
+    pg.add_argument("--monitor-database", default="postgres")
     pg.add_argument("--interval", type=float, default=0.5)
     pg.add_argument("--duration", type=float, default=0.0)
     pg.set_defaults(func=cmd_pgsample)

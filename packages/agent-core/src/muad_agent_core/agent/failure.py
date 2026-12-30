@@ -57,6 +57,7 @@ class FailureSignal:
     #: The call that originally produced the failure this gate/signal points at.
     source_call_id: str = ""
     external_started: bool = False
+    retry_safety: str = "NON_RETRYABLE"
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
     review_progress: tuple[str, int, int, int, str] | None = None
@@ -112,19 +113,14 @@ def unverified_write_sources(
         matched = True
         source = state.unknown_target_sources.get(target)
         sources.add(source or "")
-    if operation_key is not None:
-        if operation_key in state.unknown_write_operations:
-            # An idempotent operation may safely repeat with the same host-owned key.
-            if retry_safety != "IDEMPOTENT":
-                matched = True
-                source = state.unknown_operation_sources.get(operation_key)
-                sources.add(source or "")
-    else:
-        for key, unknown_targets in state.unknown_write_operations.items():
-            if overlaps_unknown_write(unknown_targets, bounded_targets):
-                matched = True
-                source = state.unknown_operation_sources.get(key)
-                sources.add(source or "")
+    for key, unknown_targets in state.unknown_write_operations.items():
+        same = key == operation_key
+        if (same and retry_safety == "IDEMPOTENT" and key in state.idempotent_operations
+                and targets and targets == unknown_targets):
+            continue
+        if same or overlaps_unknown_write(unknown_targets, bounded_targets):
+            matched = True
+            sources.add(state.unknown_operation_sources.get(key) or "")
     if "" in sources:
         return frozenset()
     return frozenset(sources) if matched else None
@@ -154,6 +150,7 @@ def record_unverified_write(
     *,
     fallback_target: str,
     source_call_id: str = "",
+    retry_safety: str = "NON_RETRYABLE",
 ) -> FailureState:
     bounded_targets = targets or frozenset({fallback_target})
     if operation_key is None:
@@ -167,6 +164,11 @@ def record_unverified_write(
             unknown_target_sources=target_sources,
         )
     previous = state.unknown_write_operations.get(operation_key, frozenset())
+    safe = state.idempotent_operations
+    if retry_safety == "IDEMPOTENT" and targets and not previous:
+        safe = safe | {operation_key}
+    elif retry_safety != "IDEMPOTENT" or previous != targets:
+        safe = safe - {operation_key}
     operation_sources = dict(state.unknown_operation_sources)
     if operation_key not in operation_sources and source_call_id:
         operation_sources[operation_key] = source_call_id
@@ -176,6 +178,7 @@ def record_unverified_write(
             **state.unknown_write_operations, operation_key: previous | bounded_targets,
         },
         unknown_operation_sources=operation_sources,
+        idempotent_operations=safe,
     )
 
 
@@ -187,6 +190,7 @@ def clear_unverified_write(state: FailureState, operation_key: str | None) -> Fa
         unknown_write_operations={
             key: value for key, value in state.unknown_write_operations.items() if key != operation_key
         },
+        idempotent_operations=state.idempotent_operations - {operation_key},
         unknown_operation_sources={
             key: value
             for key, value in state.unknown_operation_sources.items()
@@ -313,107 +317,56 @@ def update_failure_state(
         return state
     if state.no_progress and state.last_failure is not None and is_hard_tool_failure(state.last_failure):
         return state
-    if signal.external_started and not signal.outcome_known:
+    if signal.external_started and (not signal.outcome_known or not signal.stop_confirmed):
         state = record_unverified_write(
             state,
             signal.write_targets,
             signal.write_operation_key,
             fallback_target=f"tool:{signal.tool}",
-            source_call_id=signal.tool_call_id,
+            source_call_id=signal.tool_call_id, retry_safety=signal.retry_safety,
         )
-    evidence = (
-        _evidence(signal) if signal.business_status in FAILURE_STATUSES else None
-    )
+    evidence = _evidence(signal) if signal.business_status in FAILURE_STATUSES else None
     if evidence is not None and is_hard_tool_failure(evidence):
-        pending_outputs = state.pending_output_failures
-        confirmed = state.confirmed_deliveries
-        pending_ordinary = state.pending_ordinary_failure
-        if _is_output_boundary_failure(evidence):
-            pending_outputs = _upsert_pending_output(pending_outputs, evidence)
-            if evidence.tool_call_id:
-                confirmed = frozenset(
-                    ref for ref in confirmed
-                    if ref.tool_call_id != evidence.tool_call_id
-                )
-        else:
-            pending_ordinary = evidence
+        ordinary, outputs, confirmed = _failure_obligations(state, evidence)
         return replace(
-            state,
-            last_failure=evidence,
-            pending_ordinary_failure=pending_ordinary,
-            no_progress=True,
-            confirmed_deliveries=confirmed,
-            pending_output_failures=pending_outputs,
+            state, last_failure=evidence, pending_ordinary_failure=ordinary,
+            confirmed_deliveries=confirmed, pending_output_failures=outputs, no_progress=True,
             no_progress_trigger_call_id=signal.tool_call_id,
             no_progress_source_call_id=signal.source_call_id or signal.tool_call_id,
         )
     if signal.review_progress is not None:
         return _review_progress(state, signal, max_identical_failures=max_identical_failures)
-    status = signal.business_status
-    if status not in FAILURE_STATUSES or signal.failure_layer == FailureLayer.NONE:
+    if evidence is None or signal.failure_layer == FailureLayer.NONE:
         if (
-            status in {BusinessStatus.SUCCEEDED, BusinessStatus.NOT_APPLICABLE}
+            signal.business_status in {BusinessStatus.SUCCEEDED, BusinessStatus.NOT_APPLICABLE}
             and signal.failure_layer == FailureLayer.NONE and signal.outcome_known
         ):
-            counts = {
-                key: count for key, count in state.identical_failures.items()
-                if not key.startswith(signal.tool + ":")
-            }
-            state = clear_unverified_write(state, signal.write_operation_key)
-            confirmed = state.confirmed_deliveries
-            pending_outputs = state.pending_output_failures
-            if pending_outputs:
-                remaining: list[FailureEvidence] = []
-                for obligation in pending_outputs:
-                    confirmed = _confirmed_with_delivery(
-                        obligation, confirmed, signal.delivery_fact
-                    )
-                    remediated = (
-                        obligation.code in OUTPUT_BOUNDARY_REMEDIABLE_CODES
-                        and output_failure_fully_remediated(
-                            obligation,
-                            signal.delivery_fact,
-                            state.confirmed_deliveries,
-                        )
-                    )
-                    if not remediated:
-                        remaining.append(obligation)
-                pending_outputs = tuple(remaining)
-            pending_ordinary = state.pending_ordinary_failure
-            if pending_ordinary is not None:
-                same_operation = (
-                    signal.write_operation_key is not None
-                    and signal.write_operation_key == pending_ordinary.write_operation_key
-                )
-                same_target = bool(
-                    pending_ordinary.write_targets
-                    and signal.write_targets
-                    and pending_ordinary.write_targets & signal.write_targets
-                )
-                if pending_ordinary.tool == signal.tool or same_operation or same_target:
-                    pending_ordinary = None
-            return replace(
-                state,
-                identical_failures=counts,
-                pending_ordinary_failure=pending_ordinary,
-                confirmed_deliveries=confirmed,
-                pending_output_failures=pending_outputs,
-            )
+            return _resolve_success(state, signal)
         return state
 
     blocked, attempt_sources = _blocked_attempts(state, signal)
-    key_code = signal.error_code or "TOOL_FAILED"
-    if key_code == "TOOL_RETRY_UNSAFE":
-        key_code = "TOOL_RETRY_BLOCKED"
     return _count_failure(
         state,
-        evidence if evidence is not None else _evidence(signal),
-        key=f"{signal.tool}:{key_code}:{signal.failure_layer}",
+        evidence,
+        key=_failure_key(state, signal),
         max_identical_failures=max_identical_failures,
         source_call_id=signal.source_call_id,
         blocked_attempts=blocked,
         blocked_attempt_sources=attempt_sources,
     )
+
+
+def _failure_key(state: FailureState, signal: FailureSignal) -> str:
+    code = signal.error_code or "TOOL_FAILED"
+    if code == "TOOL_RETRY_UNSAFE":
+        # Repeating the exact denied operation counts against its original failure budget.
+        source = state.pending_ordinary_failure
+        if (source and signal.source_call_id == source.tool_call_id and signal.source_call_id
+                and signal.attempt and not signal.read_scope
+                and state.blocked_attempt_sources.get(signal.attempt) == signal.source_call_id):
+            return f"{source.tool}:{source.code}:{source.failure_layer}"
+        code = "TOOL_RETRY_BLOCKED"
+    return f"{signal.tool}:{code}:{signal.failure_layer}"
 
 
 def _blocked_attempts(state: FailureState, signal: FailureSignal) -> tuple[frozenset[str], Mapping[str, str]]:
@@ -483,48 +436,64 @@ def _count_failure(
         if blocked_attempt_sources is not None
         else state.blocked_attempt_sources
     )
-    output_failure = _is_output_boundary_failure(evidence)
-    pending_outputs = state.pending_output_failures
+    ordinary, outputs, confirmed = _failure_obligations(state, evidence, key=key, source=source_call_id)
+    trigger, source = state.no_progress_trigger_call_id, state.no_progress_source_call_id
+    if no_progress and not state.no_progress:
+        # Freeze the first trigger and its source, even if a gate has no unique source.
+        trigger = evidence.tool_call_id
+        source = source_call_id if evidence.code == "TOOL_RETRY_UNSAFE" else trigger
+    return replace(
+        state, last_failure=evidence, pending_ordinary_failure=ordinary,
+        confirmed_deliveries=confirmed, pending_output_failures=outputs,
+        identical_failures=counts, no_progress=no_progress,
+        blocked_attempts=blocked, blocked_attempt_sources=sources,
+        no_progress_trigger_call_id=trigger, no_progress_source_call_id=source,
+    )
+
+
+def _failure_obligations(
+    state: FailureState, evidence: FailureEvidence, *, key: str = "", source: str = "",
+) -> tuple[FailureEvidence | None, tuple[FailureEvidence, ...], frozenset[FailureArtifactRef]]:
+    ordinary = state.pending_ordinary_failure
+    outputs = state.pending_output_failures
     confirmed = state.confirmed_deliveries
-    pending_ordinary = state.pending_ordinary_failure
-    if output_failure:
-        pending_outputs = _upsert_pending_output(pending_outputs, evidence)
+    if _is_output_boundary_failure(evidence):
+        outputs = _upsert_pending_output(outputs, evidence)
         if evidence.tool_call_id:
-            confirmed = frozenset(
-                ref for ref in confirmed
-                if ref.tool_call_id != evidence.tool_call_id
-            )
-    else:
-        pending_ordinary = evidence
-    if state.no_progress or not no_progress:
-        return replace(
-            state,
-            last_failure=evidence,
-            pending_ordinary_failure=pending_ordinary,
-            confirmed_deliveries=confirmed,
-            pending_output_failures=pending_outputs,
-            identical_failures=counts,
-            no_progress=no_progress,
-            blocked_attempts=blocked,
-            blocked_attempt_sources=sources,
-        )
-    # Freeze the first trigger/source pair; later failures must not rewrite the root cause.
-    trigger = evidence.tool_call_id
-    # A gate block points at an explicit business source; a direct failure is its own source.
-    # An empty source on a gate block means the relation is ambiguous, so it must stay empty.
-    source = source_call_id if evidence.code == "TOOL_RETRY_UNSAFE" else trigger
+            confirmed = frozenset(ref for ref in confirmed if ref.tool_call_id != evidence.tool_call_id)
+    elif not (
+        evidence.code == "TOOL_RETRY_UNSAFE" and ordinary and source and ordinary.tool_call_id == source
+        and key == f"{ordinary.tool}:{ordinary.code}:{ordinary.failure_layer}"
+    ):
+        ordinary = evidence
+    return ordinary, outputs, confirmed
+
+
+def _resolve_success(state: FailureState, signal: FailureSignal) -> FailureState:
+    key = signal.write_operation_key
+    if key and signal.stop_confirmed and state.unknown_write_operations.get(key) == signal.write_targets:
+        state = clear_unverified_write(state, key)
+    ordinary = state.pending_ordinary_failure
+    if ordinary and (
+        ordinary.tool == signal.tool
+        or (key is not None and key == ordinary.write_operation_key)
+        or ordinary.write_targets & signal.write_targets
+    ):
+        ordinary = None
+    confirmed = state.confirmed_deliveries
+    remaining: list[FailureEvidence] = []
+    for obligation in state.pending_output_failures:
+        confirmed = _confirmed_with_delivery(obligation, confirmed, signal.delivery_fact)
+        if not output_failure_fully_remediated(obligation, signal.delivery_fact, state.confirmed_deliveries):
+            remaining.append(obligation)
     return replace(
         state,
-        last_failure=evidence,
-        pending_ordinary_failure=pending_ordinary,
-        confirmed_deliveries=confirmed,
-        pending_output_failures=pending_outputs,
-        identical_failures=counts,
-        no_progress=True,
-        blocked_attempts=blocked,
-        blocked_attempt_sources=sources,
-        no_progress_trigger_call_id=trigger,
-        no_progress_source_call_id=source,
+        identical_failures={
+            name: count for name, count in state.identical_failures.items()
+            if not name.startswith(signal.tool + ":")
+        },
+        pending_ordinary_failure=ordinary, confirmed_deliveries=confirmed,
+        pending_output_failures=tuple(remaining),
     )
 
 

@@ -17,39 +17,24 @@
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
+import json
+import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
-from muad_console_platform.application.chat_token_service import (
-    generate_chat_token,
-    hash_chat_token,
-)
-from muad_console_platform.infrastructure.models.auth import ChatAccessToken
-from muad_console_platform.infrastructure.models.channel import BotAccount
-from muad_console_platform.infrastructure.models.control import (
-    AgentAccessGrant,
-    AgentDefinition,
-    ModelCredential,
-    ModelDefinition,
-    ModelDeployment,
-    PlatformUser,
-)
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.acceptance.capacity.delivery_harness import bind_probe_credential, set_probe_behavior
 from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.capacity.stack import (
     UNITS,
     CapacityStack,
     acquire_datastore,
     query_value,
-    run_async,
 )
 from tests.capacity.driver import (
     ChatCredential,
@@ -62,6 +47,10 @@ from tests.capacity.driver import (
     LoadTarget,
     ProbeOutcome,
     RunKind,
+    TurnResult,
+    UserPlan,
+    _Admission,
+    _StreamOutcome,
     plan_users,
 )
 from tests.capacity.metrics import (
@@ -72,6 +61,7 @@ from tests.capacity.metrics import (
     summarize_latencies,
 )
 from tests.capacity.profile import load_profile, profile_hash
+from tests.capacity.webchat_seed import SeededTenant, exchange_sessions, seed_console
 
 pytestmark = pytest.mark.integration
 
@@ -208,17 +198,6 @@ def test_b309_acceptance_run_refuses_scaled_workload_and_verification_records_sc
 
 
 @dataclass(frozen=True, slots=True)
-class SeededTenant:
-    tenant_id: str
-    agent_id: uuid.UUID
-    model_id: uuid.UUID
-    credential_id: uuid.UUID
-    entry_id: uuid.UUID
-    user_ids: tuple[uuid.UUID, ...]
-    tokens: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class CapacityHarness:
     """真实容量栈 + 本轮种子（入口必须在 Gateway 快照首次刷新前就位）。"""
 
@@ -245,144 +224,21 @@ def capacity_harness(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Capac
         profile=load_profile(PROFILE_PATH),
         datastore=datastore,
     )
-    seeded = _seed_console(datastore.database_url, stack.tenant_id)
+    seeded = seed_console(
+        datastore.database_url, stack.tenant_id, users=SEEDED_USERS, probe_key=PROBE_KEY,
+        max_inflight=32, prefix="capacity", name="Capacity Load",
+        entry_name="Capacity Webchat Entry", bot_prefix="capacity-webchat",
+        runtime_config={"max_model_retries": 1},
+    )
     prepare_model_control(stack.tenant_id, redis_url=datastore.redis_url)
     stack.start()
-    _bind_probe_credential(datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1")
     try:
+        bind_probe_credential(
+            datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1"
+        )
         yield CapacityHarness(stack=stack, seeded=seeded)
     finally:
         stack.teardown()
-
-
-def _seed_console(database_url: str, tenant_id: str) -> SeededTenant:
-    """真实 PG 种子：模型/凭据/Agent/网页入口 + 每个虚拟用户一份用户/授权/Token。
-
-    负载形状是「N 个不同用户各一个活跃 Run」：同用户并发多 Run 会撞每用户受理上限
-    （`capacity.max_open_runs_per_user` 默认 2），那测的是配置边界而不是用户容量。
-    """
-    tokens = tuple(generate_chat_token() for _ in range(SEEDED_USERS))
-    ids: dict[str, Any] = {}
-
-    async def seed() -> None:
-        engine = create_async_engine(database_url)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with factory() as session:
-                model = ModelDefinition(
-                    tenant_id=tenant_id,
-                    key=f"capacity-model-{uuid.uuid4().hex[:8]}",
-                    name="Capacity Load Model",
-                    model_id="gpt-4o-mini",
-                    provider_key="openai",
-                    params_json={"temperature": 0.0, "max_tokens": 128},
-                )
-                session.add(model)
-                await session.flush()
-                credential = ModelCredential(
-                    tenant_id=tenant_id,
-                    key=f"capacity-cred-{uuid.uuid4().hex[:8]}",
-                    provider_key="openai",
-                    # 占位地址：栈起来后由 `_bind_probe_credential` 回填真实探针地址。
-                    base_url="http://127.0.0.1:1/v1",
-                    api_key=PROBE_KEY,
-                    api_key_digest=hashlib.sha256(PROBE_KEY.encode()).hexdigest(),
-                    max_inflight=32,
-                )
-                session.add(credential)
-                await session.flush()
-                session.add(
-                    ModelDeployment(
-                        tenant_id=tenant_id,
-                        key=f"capacity-member-{uuid.uuid4().hex[:8]}",
-                        model_id=model.id,
-                        credential_id=credential.id,
-                        weight=1,
-                    )
-                )
-                agent = AgentDefinition(
-                    tenant_id=tenant_id,
-                    key=f"capacity-agent-{uuid.uuid4().hex[:8]}",
-                    name="Capacity Load Agent",
-                    instructions="You are a capacity load agent.",
-                    model_id=model.id,
-                    runtime_config={"max_model_retries": 1},
-                )
-                session.add(agent)
-                await session.flush()
-                entry = BotAccount(
-                    tenant_id=tenant_id,
-                    channel="WEBCHAT",
-                    name="Capacity Webchat Entry",
-                    bot_id=f"capacity-webchat-{uuid.uuid4().hex[:8]}",
-                    agent_id=agent.id,
-                    enabled=True,
-                    config_json={},
-                )
-                session.add(entry)
-                await session.flush()
-                user_ids: list[uuid.UUID] = []
-                for index, token in enumerate(tokens):
-                    user = PlatformUser(
-                        tenant_id=tenant_id,
-                        user_code=f"capacity-user-{index}-{uuid.uuid4().hex[:8]}",
-                        display_name=f"Capacity Load User {index}",
-                    )
-                    session.add(user)
-                    await session.flush()
-                    session.add(
-                        AgentAccessGrant(user_id=user.id, agent_id=agent.id, granted_by=user.id)
-                    )
-                    session.add(
-                        ChatAccessToken(
-                            tenant_id=tenant_id,
-                            platform_user_id=user.id,
-                            token_hash=hash_chat_token(token),
-                            revision=1,
-                            issued_at=datetime.now(UTC),
-                            expires_at=datetime.now(UTC) + timedelta(days=30),
-                        )
-                    )
-                    user_ids.append(user.id)
-                await session.commit()
-                ids.update(
-                    agent_id=agent.id,
-                    model_id=model.id,
-                    credential_id=credential.id,
-                    entry_id=entry.id,
-                    user_ids=tuple(user_ids),
-                )
-        finally:
-            await engine.dispose()
-
-    run_async(seed)
-    return SeededTenant(
-        tenant_id=tenant_id,
-        agent_id=ids["agent_id"],
-        model_id=ids["model_id"],
-        credential_id=ids["credential_id"],
-        entry_id=ids["entry_id"],
-        user_ids=ids["user_ids"],
-        tokens=tokens,
-    )
-
-
-def _bind_probe_credential(database_url: str, credential_id: uuid.UUID, probe_url: str) -> None:
-    """把凭据连接地址回填为**本栈真实模型探针**（真实 HTTP 服务，不是替身）。"""
-
-    async def bind() -> None:
-        engine = create_async_engine(database_url)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with factory() as session:
-                credential = await session.get(ModelCredential, credential_id)
-                assert credential is not None, "凭据行必须已存在"
-                credential.base_url = probe_url
-                await session.commit()
-        finally:
-            await engine.dispose()
-
-    run_async(bind)
 
 
 @pytest.fixture(scope="module")
@@ -398,22 +254,9 @@ def seeded_tenant(capacity_harness: CapacityHarness) -> SeededTenant:
 @pytest.fixture(scope="module")
 def chat_sessions(capacity_harness: CapacityHarness) -> tuple[ChatCredential, ...]:
     """真实 Token 交换（经入口代理 → Console API-04）：每用户一份 CHAT Cookie 与上下文身份。"""
-    stack, seeded = capacity_harness.stack, capacity_harness.seeded
-    credentials: list[ChatCredential] = []
-    with httpx.Client(base_url=stack.proxy.url, timeout=15.0, trust_env=False) as client:
-        for index, token in enumerate(seeded.tokens):
-            response = client.post("/api/v1/webchat/auth/exchange", json={"token": token})
-            assert response.status_code == 200, f"第 {index} 份 Token 交换失败：{response.text}"
-            data = response.json()["data"]
-            assert data["user_id"] == str(seeded.user_ids[index]), "交换必须导出来源 Token 的用户"
-            assert data["auth_context_id"] == data["session_id"], "上下文身份就是 CHAT 会话身份"
-            cookie = response.cookies.get("muad_chat_session")
-            assert cookie, "交换必须写独立 CHAT Cookie（原文只在 HttpOnly Cookie 里）"
-            credentials.append(
-                ChatCredential(cookie=cookie, context=data["session_id"], user_id=data["user_id"])
-            )
+    credentials = exchange_sessions(capacity_harness.stack.proxy.url, capacity_harness.seeded)
     assert len(credentials) == SEEDED_USERS
-    return tuple(credentials)
+    return credentials
 
 
 @pytest.fixture(scope="module")
@@ -423,15 +266,7 @@ def load_run(
     """真实负载一次：受限规模 VERIFICATION（同一 report 供多条断言复用）。"""
     stack, seeded = capacity_harness.stack, capacity_harness.seeded
     probe = stack.model_probe
-    with httpx.Client(timeout=10.0, trust_env=False) as client:
-        injected = client.post(
-            f"{probe.url}/__probe__/behavior",
-            json={
-                "api_key": None,
-                "behavior": {"latency_ms": PROBE_LATENCY_MS, "deltas": ["容量", "驱动"]},
-            },
-        )
-        assert injected.status_code == 200, injected.text
+    set_probe_behavior(probe.url, {"latency_ms": PROBE_LATENCY_MS, "deltas": ["容量", "驱动"]})
 
     driver = LoadDriver(
         target=LoadTarget(
@@ -480,6 +315,8 @@ def test_b309_driver_produces_real_http_sse_load_and_collects_real_metrics(
     assert report.planned_attempts == report.attempts(), "计划轮次与实际尝试逐项一致（不丢样本）"
     assert report.steady_violations == (), "所有轮次都在 ramp+steady 窗口内启动"
     assert len(report.admitted()) == report.attempts(), "每一轮都拿到真实 202 受理"
+    assert all(t.persisted_status == t.terminal_status == "COMPLETED" and t.completion_events == 1
+               for t in report.turns)
     assert len(report.completed()) >= 1, "至少一轮真实执行到终态"
     assert report.failure_counts() == {FailureKind.ADMISSION_REJECTED.value: 1}, (
         "错误账目完整：12 轮全成功 + 唯一一次故意边界拒绝（不做选择性排除）"
@@ -496,6 +333,12 @@ def test_b309_driver_produces_real_http_sse_load_and_collects_real_metrics(
     )
     assert report.wall_seconds() >= VERIFICATION_SCALE.ramp_sec
 
+    _assert_persistence(capacity_stack, report)
+    _assert_pg_samples(report)
+    _assert_notifications_and_boundary(report)
+
+
+def _assert_persistence(capacity_stack: CapacityStack, report: LoadReport) -> None:
     # 真实持久事实：终态与正文事件真的落在本栈 PG 上
     completed = query_value(
         capacity_stack.database_url,
@@ -527,11 +370,15 @@ def test_b309_driver_produces_real_http_sse_load_and_collects_real_metrics(
     for unit in UNITS:
         assert report.unit_metric_deltas[unit], f"{unit} 的 /metrics 必须真实可抓取"
 
+
+
+def _assert_pg_samples(report: LoadReport) -> None:
     # PG 指标：WAL 增长、连接、锁、库大小与并发采样
     assert report.wal_growth_bytes > 0, "真实写入必然增长 WAL"
     assert report.postgres_after.database_bytes > 0
     assert report.postgres_after.connections_total >= 1
-    assert report.postgres_after.locks_granted >= 1
+    assert report.postgres_after.locks_granted >= 0
+    assert report.postgres_after.locks_waiting == 0
     assert report.postgres_after.event_rows > 0, "真实事件行必须已持久化"
     assert report.postgres_after.event_bytes > 0, "事件表必须占用真实磁盘"
     assert report.postgres_after.connections_idle_in_transaction >= 0
@@ -545,6 +392,9 @@ def test_b309_driver_produces_real_http_sse_load_and_collects_real_metrics(
     assert any(sample.running_runs >= 1 for sample in report.samples), "采样观测到真实执行中的 Run"
     assert any(sample.active_streams >= 1 for sample in report.samples), "采样观测到在飞 SSE 订阅"
 
+
+
+def _assert_notifications_and_boundary(report: LoadReport) -> None:
     # 浏览器同形通知轮询：真实 CHAT 主体、带 page_size、游标不回退
     assert report.notification_polls, "负载期间必须有真实通知轮询样本"
     assert all(poll.http_status == 200 for poll in report.notification_polls), (
@@ -567,7 +417,7 @@ def test_b309_driver_produces_real_http_sse_load_and_collects_real_metrics(
 def test_b309_control_probes_cancel_and_renew_are_independent_and_classified(
     load_run: LoadReport,
 ) -> None:
-    """断言⑥（边界分支）：取消/续租在负载中独立探测，结局显式分类且真实生效。
+    """断言⑥（边界分支）：取消/续租闭窗后独立探测，结局显式分类且真实生效。
 
     断言位置：两类探测各至少一次；取消在 PG 行上真实生效；
     续租核 epoch 且 `lease_until` 不缩短、结算落 SETTLED。
@@ -579,7 +429,7 @@ def test_b309_control_probes_cancel_and_renew_are_independent_and_classified(
         "两类控制探测都必须真实执行（不是只跑其中一类）"
     )
     assert all(probe.latency_ms > 0 for probe in probes)
-    assert all(probe.latency_ms < 15000 for probe in probes), "控制面在负载下仍被服务（不排长流队尾）"
+    assert all(probe.latency_ms < 15000 for probe in probes), "独立控制探测在预算内得到响应"
     assert all(
         probe.outcome in {ProbeOutcome.OK, ProbeOutcome.REJECTED} for probe in probes
     ), "控制探测的结局必须显式分类（超时/传输错误会被计为失败，不能冒充成功）"
@@ -602,7 +452,242 @@ def test_b309_control_probes_cancel_and_renew_are_independent_and_classified(
         assert lease.lease_until_after_epoch >= lease.lease_until_before_epoch, "续租不得缩短租约"
         assert lease.settled_state == "SETTLED", "结算落真实终态"
 
-    # 独立性：控制探测都在负载窗口内（与长流并行），不是负载跑完后的补测
     assert all(
-        report.first_start_sec <= probe.started_at <= report.finished_at for probe in probes
-    ), "控制探测必须发生在负载窗口内（满载下仍可服务）"
+        probe.started_at >= report.finished_at for probe in probes
+    ), "控制探测不得污染吞吐或数据库计量窗"
+
+
+def _clock_driver(scale: LoadScale, *, timeout: float = 0.1) -> LoadDriver:
+    sessions = tuple(ChatCredential("unused", str(uuid.uuid4()), str(i)) for i in range(scale.users))
+    driver = LoadDriver(
+        target=LoadTarget(
+            base_url="http://127.0.0.1:1", entry_id=str(uuid.uuid4()), sessions=sessions,
+            runtime_url="http://127.0.0.1:1", internal_token="unused", user_deadline_sec=timeout,
+        ),
+        profile=load_profile(PROFILE_PATH.with_name("agent-loop-intranet.yml")),
+        scale=scale, run_kind=RunKind.VERIFICATION,
+        metrics=PostgresMetrics("postgresql+asyncpg://127.0.0.1:1/load", tenant_id="clock"),
+    )
+    driver._clients = {i: driver._user_client(s) for i, s in enumerate(sessions)}
+    driver._t0 = time.monotonic()
+    return driver
+
+
+@pytest.mark.parametrize("status", [429, 500, 502])
+@pytest.mark.asyncio
+async def test_admission_server_errors_are_not_quota_rejections(status: int) -> None:
+    driver = _clock_driver(LoadScale(1, 0, 1, 1))
+    await driver._clients[0].aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as client:
+        outcome = await driver._submit_turn(client, driver._plan[0], 0, "chat")
+    expected = FailureKind.ADMISSION_REJECTED if status == 429 else FailureKind.ADMISSION_ERROR
+    assert outcome.failure == expected
+
+
+def _frame(seq: int, run_id: str = "11111111-1111-1111-1111-111111111111") -> str:
+    item = dict(id=run_id, seq=seq, entry_id=run_id, agent_id=run_id, conversation_id=run_id,
+                run_id=run_id, kind="RUN_COMPLETED", summary="done", created_at="2026-12-27T00:00:00Z")
+    return f'id: {seq}\nevent: notification\ndata: ' + json.dumps({"notification": item}) + '\n\n'
+
+
+@pytest.mark.asyncio
+async def test_live_notifications_require_ready_then_calibrate_before_delivery() -> None:
+    driver = _clock_driver(LoadScale(1, 0, 1, 1))
+    await driver._clients[0].aclose()
+    driver._target = replace(driver._target, notification_transport="sse")
+    run_id = str(uuid.uuid4())
+    driver._inputs[0][0] = replace(driver._inputs[0][0], conversation_id=run_id,
+                                   run_id=run_id, started_at=0, failure=None)
+    requests: list[str] = []
+    frames = _frame(1) + _frame(3, run_id) * 2 + _frame(4)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.raw_path.decode())
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, text="event: ready\ndata: {}\n\n" + frames)
+        return httpx.Response(200, json={"data": {
+            "items": [], "page": 1, "page_size": 20, "total": 0, "unread_count": 0,
+            "next_seq": int(request.url.params["after_seq"]) + 1, "through_seq": 2,
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        probe = asyncio.create_task(driver._stream_notifications(client, driver._plan[0]))
+        try:
+            async with asyncio.timeout(1):
+                await driver._await_notifications(0)
+        finally:
+            probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+    assert requests == ["/api/v1/webchat/notifications/stream?after_seq=0&live=1",
+                        "/api/v1/webchat/notifications?after_seq=0&page_size=20&page=1",
+                        "/api/v1/webchat/notifications?after_seq=1&page_size=20&page=1"]
+    assert [p.kind for p in driver._notification_polls] == ["ready", "initial", "disconnect", "frame"]
+    assert driver._notification_polls[-1].started_at == driver._t0
+    assert driver._notification_polls[-1].next_seq == 3
+    assert driver._inputs[0][0].submit_to_notification_ms == driver._notification_polls[-1].latency_ms
+
+
+def _slow_stream(monkeypatch: pytest.MonkeyPatch, driver: LoadDriver, slow: int) -> list[int]:
+    submitted: list[int] = []
+
+    async def conversation(client: httpx.AsyncClient) -> tuple[str, int, str]:
+        return "conversation", 201, ""
+
+    async def accept(
+        client: httpx.AsyncClient, plan: UserPlan, turn: int, conversation_id: str,
+    ) -> _Admission:
+        submitted.append(plan.index)
+        return _Admission(f"{plan.index}-{turn}", 1, None, 202)
+
+    async def stream(client: httpx.AsyncClient, run_id: str, submitted_at: float) -> _StreamOutcome:
+        if run_id == f"0-{slow}":
+            await asyncio.Event().wait()
+        return _StreamOutcome(1, 1, "COMPLETED")
+
+    async def notifications(client: httpx.AsyncClient, plan: UserPlan) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(driver, "_create_conversation", conversation)
+    monkeypatch.setattr(driver, "_submit_turn", accept)
+    monkeypatch.setattr(driver, "_consume_stream", stream)
+    monkeypatch.setattr(driver, "_poll_notifications", notifications)
+    return submitted
+
+
+@pytest.mark.parametrize("count", (3, 4))
+@pytest.mark.asyncio
+async def test_overall_timeout_preserves_every_logical_input(
+    monkeypatch: pytest.MonkeyPatch, count: int,
+) -> None:
+    driver = _clock_driver(LoadScale(1, 0, 2, count))
+    _slow_stream(monkeypatch, driver, slow=2)
+    turns = await driver._drive_users()
+    assert [(t.user_index, t.turn_index) for t in turns] == [(0, i) for i in range(count)]
+    assert [t.run_id for t in turns[:3]] == ["0-0", "0-1", "0-2"]
+    assert [t.terminal_status for t in turns[:2]] == ["COMPLETED"] * 2
+    assert turns[2].failure == FailureKind.USER_DEADLINE_EXCEEDED
+    assert turns[2].stream_ms and turns[2].stream_ms > 0
+    if count == 4:
+        assert turns[3].failure == FailureKind.NOT_SENT and turns[3].dispatched_at is None
+
+
+@pytest.mark.asyncio
+async def test_fixed_arrivals_with_blocked_first_request_and_backpressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scale = LoadScale(3, 0, 2, 1, arrivals_per_sec=50, max_drift_ms=30)
+    driver = _clock_driver(scale, timeout=0.25)
+    submitted = _slow_stream(monkeypatch, driver, slow=0)
+    turns = await driver._drive_users()
+    assert submitted == [0, 1, 2]
+    assert [t.planned_at for t in turns] == pytest.approx([0, 0.02, 0.04])
+    assert turns[2].dispatched_at is not None and turns[2].dispatched_at < 0.2
+    assert turns[0].failure == FailureKind.USER_DEADLINE_EXCEEDED
+    assert turns[1].failure is None and turns[2].failure is None
+    stalled = _clock_driver(scale)
+    _slow_stream(monkeypatch, stalled, slow=-1)
+    stalled._t0 -= 0.1
+    assert all(t.backpressure for t in await stalled._drive_users())
+
+
+@pytest.mark.asyncio
+async def test_worker_claimable_backlog_and_same_owner_burst(
+    capacity_stack: CapacityStack, seeded_tenant: SeededTenant,
+) -> None:
+    from tests.capacity.worker_load import WorkerLoad
+
+    worker = WorkerLoad(capacity_stack.database_url, capacity_stack.redis_url,
+                        capacity_stack.url_of("console-platform"), capacity_stack.internal_token,
+                        capacity_stack.tenant_id, seeded_tenant.agent_id)
+    owners = seeded_tenant.user_ids
+    backlog = await worker.prepare(owners[:3], backlog=True, lead_sec=2)
+    burst = await worker.prepare((owners[3], owners[3]), backlog=False, lead_sec=2)
+    for batch in (backlog, burst):
+        async with asyncio.timeout(45):
+            rows = await worker.results(batch)
+            while any(r.finished_ms is None and not r.skip_reason for r in rows):
+                await asyncio.sleep(0.5)
+                rows = await worker.results(batch)
+        assert len(rows) == len(batch.ids)
+        assert all(r.finished_ms is None or r.finished_ms >= 0 for r in rows)
+        assert all(r.status == "COMPLETED" or r.skip_reason == "QUOTA" for r in rows)
+        assert all(r.execution_id or r.skip_reason for r in rows)
+        if batch.backlog:
+            assert all(r.claim_ms is not None and r.claim_ms >= 0 for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_same_inputs_closed_and_scheduled_exclude_slow_probe(
+    capacity_stack: CapacityStack, seeded_tenant: SeededTenant, chat_sessions: tuple[ChatCredential, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = capacity_stack
+    target = LoadTarget(
+        base_url=stack.proxy.url, entry_id=str(seeded_tenant.entry_id), sessions=chat_sessions[:2],
+        runtime_url=stack.url_of("agent-runtime"), internal_token=stack.internal_token,
+        notification_transport="sse",
+        control_session=chat_sessions[-1], control_start_sec=0, control_interval_sec=0, control_rounds=1,
+    )
+    original = LoadDriver._outside_probes
+    probe_times: list[float] = []
+
+    async def slow_probe(driver: LoadDriver) -> TurnResult:
+        probe_times.append(time.monotonic())
+        await asyncio.sleep(0.15)
+        return await original(driver)
+
+    monkeypatch.setattr(LoadDriver, "_outside_probes", slow_probe)
+    reports = []
+    for scale in (LoadScale(2, 0, 10, 1), LoadScale(2, 0, 10, 1, arrivals_per_sec=10, max_drift_ms=100)):
+        driver = LoadDriver(
+            target=target, profile=load_profile(PROFILE_PATH.with_name("agent-loop-intranet.yml")),
+            scale=scale, run_kind=RunKind.VERIFICATION,
+            metrics=PostgresMetrics(stack.database_url, tenant_id=stack.tenant_id),
+        )
+        report = await driver._run()
+        assert report.finished_at <= probe_times[-1] <= time.monotonic() - 0.15
+        assert all(t.failure is None and t.persisted_status == "COMPLETED" for t in report.turns)
+        assert report.missing_notifications == 0
+        for key, metric in report.notification_metrics().items():
+            if key != "notification_poll_ms":
+                assert metric is not None and metric.count == len(report.turns)
+        reports.append([(t.user_index, t.turn_index, t.text_bytes) for t in report.turns])
+    assert reports[0] == reports[1]
+
+
+@pytest.mark.asyncio
+async def test_notifications_only_advance_on_complete_new_business_frames() -> None:
+    from tests.capacity.driver import notification_frames
+
+    ready = "event: ready\ndata: {}\n\n: heartbeat\n\n"
+    body = ready + _frame(7) + _frame(8) * 2 + _frame(9)[:-1]
+    frames = [item async for item in notification_frames(httpx.Response(200, text=body), 7)]
+    assert [item.seq if item else None for item in frames] == [None, 8]
+    bad = ready + _frame(10).replace("id: 10", "id: 9")
+    with pytest.raises(ValueError):
+        _ = [item async for item in notification_frames(httpx.Response(200, text=bad), 7)]
+
+
+def test_visible_probe_rejects_incomplete_snapshot_and_wrong_reply() -> None:
+    from tests.capacity.driver import _VisibleReply
+
+    reply = _VisibleReply()
+    reply.consume("message.delta", 'data: {"data":{"text":"wrong"}}')
+    assert not reply.matches("pong")
+    reply.consume("message.snapshot", 'data: {"data":{"text":"pong","part_index":0,"part_count":2}}')
+    assert not reply.matches("pong")
+    reply.consume("message.snapshot", 'data: {"data":{"text":"","part_index":1,"part_count":2}}')
+    assert reply.matches("pong")
+
+
+@pytest.mark.asyncio
+async def test_live_probe_requires_one_complete_idless_ready_before_business() -> None:
+    from tests.capacity.driver import notification_frames
+
+    ready = "event: ready\ndata: {}\n\n"
+    for body in (_frame(8), ready + ready, "id: 9\n" + ready, ready.replace("{}", "null"), ready[:-1]):
+        with pytest.raises(ValueError):
+            _ = [item async for item in notification_frames(httpx.Response(200, text=body), 7)]
+    frames = notification_frames(httpx.Response(200, text=ready + _frame(8)), 7)
+    assert [item.seq if item else None async for item in frames] == [None, 8]

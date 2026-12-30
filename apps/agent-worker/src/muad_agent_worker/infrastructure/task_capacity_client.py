@@ -26,12 +26,17 @@ from typing import Any
 
 import httpx
 from muad_contracts import (
+    CapacityReason,
+    ModelAttemptFact,
+    TaskAttemptCheck,
     TaskCallSettlement,
     TaskCapacityGrant,
     TaskCapacityRelease,
     TaskCapacityReservationRequest,
+    TaskCapacitySelection,
     TaskLeaseRenewal,
 )
+from pydantic import ValidationError
 
 TASK_RESERVATIONS_PATH = "/internal/model-capacity/task-reservations"
 DEFAULT_TIMEOUT_SEC = 5.0
@@ -43,7 +48,10 @@ CAPACITY_UNAVAILABLE_CODE = "MODEL_CAPACITY_UNAVAILABLE"
 class TaskCapacityError(Exception):
     """容量调用没有得出结论或未获准：没有结论就不能继续调用模型。"""
 
-    def __init__(self, reason: str, *, code: str | None = None) -> None:
+    def __init__(
+        self, reason: str, *, code: str | None = None, capacity_reason: CapacityReason | None = None,
+    ) -> None:
+        self.reason = capacity_reason
         self.code = code
         super().__init__(reason)
 
@@ -83,14 +91,32 @@ class TaskCapacityClient:
         tenant_id: str,
         actor_user_id: uuid.UUID,
         request: TaskCapacityReservationRequest,
-    ) -> TaskCapacityGrant:
+    ) -> TaskCapacitySelection:
         data = await self._post(
             TASK_RESERVATIONS_PATH,
             tenant_id=tenant_id,
             actor_user_id=actor_user_id,
             payload=request.model_dump(mode="json"),
         )
-        return TaskCapacityGrant.model_validate(data)
+        try:
+            return TaskCapacitySelection.model_validate(data)
+        except ValidationError as exc:
+            raise TaskCapacityError("malformed_capacity_selection") from exc
+
+    async def verify(
+        self, *, tenant_id: str, actor_user_id: uuid.UUID, request: TaskAttemptCheck,
+    ) -> dict[uuid.UUID, ModelAttemptFact]:
+        data = await self._post(
+            f"{TASK_RESERVATIONS_PATH}/verify", tenant_id=tenant_id, actor_user_id=actor_user_id,
+            payload=request.model_dump(mode="json"),
+        )
+        expected = {str(ref.call_attempt_id): ref.call_attempt_id for ref in request.attempts}
+        if data.keys() != expected.keys():
+            raise TaskCapacityError("inconsistent_attempt_response")
+        try:
+            return {key: ModelAttemptFact.model_validate(data[name]) for name, key in expected.items()}
+        except ValidationError as exc:
+            raise TaskCapacityError("malformed_attempt_response") from exc
 
     async def renew(
         self,
@@ -131,7 +157,7 @@ class TaskCapacityClient:
         tenant_id: str,
         actor_user_id: uuid.UUID,
         payload: dict[str, Any],
-    ) -> Any:
+    ) -> dict[str, object]:
         headers = {"X-Tenant-Id": tenant_id, "X-Actor-User-Id": str(actor_user_id)}
         if self._service_token:
             headers["X-Internal-Service"] = self._service_token
@@ -143,7 +169,7 @@ class TaskCapacityClient:
             raise TaskCapacityError(type(exc).__name__) from exc
         body = self._envelope(response)
         code = body.get("code")
-        if code == "0":
+        if code == "0" and response.is_success:
             data = body.get("data")
             if not isinstance(data, dict):
                 raise TaskCapacityError("malformed_capacity_response")
@@ -152,7 +178,10 @@ class TaskCapacityClient:
         if code == LEASE_LOST_CODE:
             raise CapacityLeaseLost(reason, code=reason)
         if code == CAPACITY_UNAVAILABLE_CODE:
-            raise CapacityUnavailable(reason, code=reason)
+            details = body.get("data")
+            denial = CapacityReason.parse(details.get("reason") if isinstance(details, dict) else None)
+            error = CapacityUnavailable if denial.denied else TaskCapacityError
+            raise error(reason, code=reason, capacity_reason=denial)
         raise TaskCapacityError(reason, code=reason)
 
     @staticmethod

@@ -82,6 +82,37 @@ class HumanAnswer:
     resolved_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class HumanAnswerTarget:
+    """当前可信主体与提问目标。重放、首次读取及加锁重读共用核属。"""
+
+    interaction_id: uuid.UUID
+    tenant_id: str
+    actor_user_id: uuid.UUID
+    agent_ids: tuple[uuid.UUID, ...]
+    expected_task_id: uuid.UUID | None = None
+
+    async def load(self, session: AsyncSession, *, lock: bool = False) -> TaskHumanInteraction:
+        query = select(TaskHumanInteraction).where(
+            TaskHumanInteraction.id == self.interaction_id,
+            TaskHumanInteraction.tenant_id == self.tenant_id,
+            TaskHumanInteraction.is_deleted.is_(False),
+        )
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        interaction = await session.scalar(query)
+        if interaction is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        if interaction.owner_user_id != self.actor_user_id or interaction.agent_id not in self.agent_ids:
+            raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+        if self.expected_task_id is not None and interaction.execution_id != self.expected_task_id:
+            raise AppError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                data={"reason": "EXPECTED_TASK_MISMATCH"},
+            )
+        return interaction
+
+
 class HumanInteractionService:
     """回答一个 OPEN interaction；调用方负责提交或回滚，本服务不 commit。"""
 
@@ -90,124 +121,58 @@ class HumanInteractionService:
         self._now = now
 
     async def respond(
-        self,
-        interaction_id: uuid.UUID,
-        *,
-        tenant_id: str,
-        actor_user_id: uuid.UUID,
-        agent_id: uuid.UUID | None,
-        response: Mapping[str, Any],
-        expected_task_id: uuid.UUID | None = None,
-    ) -> tuple[uuid.UUID, uuid.UUID, str]:
-        """返回 `(interaction_id, execution_id, execution_status)`；重放返回首次结果。"""
-        interaction = await self._load(interaction_id, tenant_id)
-        self._check_owner(interaction, actor_user_id=actor_user_id, agent_id=agent_id)
-        if (
-            expected_task_id is not None
-            and interaction.execution_id != expected_task_id
-        ):
-            # 交叉核对必须发生在任何状态变更之前：否则模型串 ID 会先恢复错的 Task。
-            raise AppError(
-                ErrorCode.COMMON_VALIDATION_ERROR,
-                data={"reason": "EXPECTED_TASK_MISMATCH"},
-            )
+        self, target: HumanAnswerTarget, *, response: Mapping[str, Any],
+    ) -> tuple[uuid.UUID, uuid.UUID, bool]:
+        """返回交互和执行身份，以及本次是否真正重新排队。"""
+        interaction = await target.load(self._session)
         if interaction.status != OPEN:
             return self._settled(interaction, response)
         execution = await self._load_execution(interaction)
         # 锁序与取消/超时一致：先任务树（operation→Schedule→Fire→root→parent→本行），再 interaction。
         await lock_task_tree(self._session, execution)
-        interaction = await self._lock_interaction(interaction.id, tenant_id)
+        interaction = await target.load(self._session, lock=True)
+        if interaction.execution_id != execution.id:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
         if interaction.status != OPEN:
             return self._settled(interaction, response)
         if interaction.deadline_at <= self._now:
             # 过期不再改写：超时 sweep 是 TIMED_OUT 的唯一写入方。
             raise AppError(ErrorCode.HUMAN_INTERACTION_EXPIRED)
         _validate_response(interaction.input_schema, response)
-        execution = await self._lock_execution(execution.id, tenant_id)
+        execution = await self._load_execution(interaction, lock=True)
         await self._requeue(execution, interaction, response)
-        return interaction.id, execution.id, QUEUED
-
-    async def _load(self, interaction_id: uuid.UUID, tenant_id: str) -> TaskHumanInteraction:
-        interaction = await self._session.scalar(
-            select(TaskHumanInteraction).where(
-                TaskHumanInteraction.id == interaction_id,
-                TaskHumanInteraction.tenant_id == tenant_id,
-                TaskHumanInteraction.is_deleted.is_(False),
-            )
-        )
-        if interaction is None:
-            # 跨租户与不存在同形：不暴露存在性。
-            raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        return interaction
-
-    def _check_owner(
-        self,
-        interaction: TaskHumanInteraction,
-        *,
-        actor_user_id: uuid.UUID,
-        agent_id: uuid.UUID | None,
-    ) -> None:
-        """回答只属于提问的 owner 与 Agent；调用方声明了 Agent 就必须一致。"""
-        if interaction.owner_user_id != actor_user_id:
-            raise AppError(ErrorCode.TASK_ACCESS_DENIED)
-        if agent_id is not None and interaction.agent_id != agent_id:
-            raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+        return interaction.id, execution.id, True
 
     def _settled(
         self, interaction: TaskHumanInteraction, response: Mapping[str, Any]
-    ) -> tuple[uuid.UUID, uuid.UUID, str]:
+    ) -> tuple[uuid.UUID, uuid.UUID, bool]:
         """已决的 interaction：同内容重放首次结果，不同内容冲突，超时/取消显式拒绝。"""
         if interaction.status == RESOLVED:
             stored = interaction.response_json or {}
             if response_hash(stored) != response_hash(response):
                 raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
-            return interaction.id, interaction.execution_id, QUEUED
+            return interaction.id, interaction.execution_id, False
         if interaction.status == TIMED_OUT:
             raise AppError(ErrorCode.HUMAN_INTERACTION_EXPIRED)
         if interaction.status == CANCELLED:
             raise AppError(ErrorCode.EXECUTION_NOT_RESUMABLE)
         raise AppError(ErrorCode.EXECUTION_NOT_RESUMABLE)
 
-    async def _load_execution(self, interaction: TaskHumanInteraction) -> TaskExecution:
-        execution = await self._session.scalar(
-            select(TaskExecution).where(
-                TaskExecution.id == interaction.execution_id,
-                TaskExecution.tenant_id == interaction.tenant_id,
-                TaskExecution.is_deleted.is_(False),
-            )
+    async def _load_execution(
+        self, interaction: TaskHumanInteraction, *, lock: bool = False,
+    ) -> TaskExecution:
+        query = select(TaskExecution).where(
+            TaskExecution.id == interaction.execution_id,
+            TaskExecution.tenant_id == interaction.tenant_id,
+            TaskExecution.actor_user_id == interaction.owner_user_id,
+            TaskExecution.agent_id == interaction.agent_id,
+            TaskExecution.is_deleted.is_(False),
         )
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        execution = await self._session.scalar(query)
         if execution is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        return execution
-
-    async def _lock_interaction(
-        self, interaction_id: uuid.UUID, tenant_id: str
-    ) -> TaskHumanInteraction:
-        interaction = await self._session.scalar(
-            select(TaskHumanInteraction)
-            .where(
-                TaskHumanInteraction.id == interaction_id,
-                TaskHumanInteraction.tenant_id == tenant_id,
-                TaskHumanInteraction.is_deleted.is_(False),
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        assert interaction is not None  # 上一读已确认存在且同租户
-        return interaction
-
-    async def _lock_execution(self, execution_id: uuid.UUID, tenant_id: str) -> TaskExecution:
-        execution = await self._session.scalar(
-            select(TaskExecution)
-            .where(
-                TaskExecution.id == execution_id,
-                TaskExecution.tenant_id == tenant_id,
-                TaskExecution.is_deleted.is_(False),
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        assert execution is not None
         return execution
 
     async def _requeue(

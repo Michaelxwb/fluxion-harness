@@ -23,27 +23,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import os
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Sequence
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.channel_retention import cleanup_staging_uploads
 from muad_agent_runtime.application.channel_uploads import (
     ChannelUploadLimits,
     cleanup_expired_staging,
-    load_owned_upload,
     register_staged_upload,
     resolve_message_uploads,
     run_artifact_storage_key,
     upload_limits_from_settings,
 )
 from muad_agent_runtime.application.executor import ExecutorFactory
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import RunService, RunStart
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     ChannelUpload,
@@ -53,8 +57,18 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import ChannelContext, MessageInput, RunRequest
+from muad_contracts.platform_settings import WebchatSettings, parse_platform_settings
 
-from agent_runtime.conftest import CLEANUP_ORDER, FakeResolveClient, TenantContext
+from agent_runtime.conftest import FakeResolveClient, TenantContext
+from agent_runtime.test_capacity_webchat_upload_runtime_api import (
+    RUNTIME_PURGE_ORDER,
+    _expire_upload,
+    _snapshot,
+    _upload_row,
+    _UploadSettings,
+    _write_staged_bytes,
+)
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -62,8 +76,9 @@ INSTANCE_ID = "instance-b253"
 WAIT_TIMEOUT_SEC = 30.0
 DOC_BYTES = b"%PDF-1.7 staged webchat upload bytes"
 DOC_CHECKSUM = "sha256:" + hashlib.sha256(DOC_BYTES).hexdigest()
-#: 清理顺序：暂存登记/制品/入口指针先于 run_record/conversation（同 Owner 物理 FK）。
-PURGE_ORDER = ("channel_upload", "artifact", "channel_conversation", *CLEANUP_ORDER)
+DEFAULT_LIMITS = ChannelUploadLimits(
+    upload_max_bytes=50 * 1024 * 1024, upload_max_per_message=5, staging_ttl_sec=86_400,
+)
 
 
 # --------------------------------------------------------------------------------------
@@ -73,58 +88,24 @@ PURGE_ORDER = ("channel_upload", "artifact", "channel_conversation", *CLEANUP_OR
 
 @pytest.fixture
 async def staging_tenant(
-    tenant: TenantContext, tmp_path: Path
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[tuple[TenantContext, Path]]:
     """隔离租户 + 隔离 artifact root（真实文件；不触碰共享 dev 目录）。"""
     root = tmp_path / "artifacts"
     root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ARTIFACT_ROOT", str(root))
     try:
         yield tenant, root
     finally:
-        async with get_session_factory()() as session:
-            for table in PURGE_ORDER:
-                await session.execute(
-                    sa.text(f"DELETE FROM runtime.{table} WHERE tenant_id = :tenant_id"),
-                    {"tenant_id": tenant.tenant_id},
-                )
-            await session.commit()
+        await _purge_staging(tenant.tenant_id)
 
 
-class _StagingSettings:
-    """本套件设置源：足够大的准入容量；webchat 组可注入（TTL/限额边界）。"""
-
-    def __init__(self, *, webchat: dict[str, Any] | None = None) -> None:
-        self._webchat = webchat
-
-    async def fetch_snapshot(
-        self, *, tenant_id: str, trace_id: str = ""
-    ) -> PlatformSettingsSnapshot:
-        settings: dict[str, Any] = {
-            "capacity": {
-                "max_open_runs_per_tenant": 100_000,
-                "max_open_runs_per_user": 100,
-            }
-        }
-        if self._webchat is not None:
-            settings["webchat"] = self._webchat
-        return PlatformSettingsSnapshot(revision=0, settings=settings)
-
-
-def _limits(**overrides: Any) -> ChannelUploadLimits:
-    base: dict[str, Any] = {
-        "upload_max_bytes": 50 * 1024 * 1024,
-        "upload_max_per_message": 5,
-        "staging_ttl_sec": 86_400,
-    }
-    base.update(overrides)
-    return ChannelUploadLimits(**base)
-
-
-def _write_staged_bytes(root: Path, storage_key: str, data: bytes = DOC_BYTES) -> str:
-    path = root / storage_key
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+async def _purge_staging(tenant_id: str) -> None:
+    async with get_session_factory().begin() as session:
+        for table in RUNTIME_PURGE_ORDER:
+            await session.execute(
+                sa.text(f"DELETE FROM runtime.{table} WHERE tenant_id = :tenant_id"), {"tenant_id": tenant_id},
+            )
 
 
 async def _register(
@@ -141,9 +122,12 @@ async def _register(
     filename: str | None = "报告.pdf",
     size: int | None = None,
     checksum: str | None = None,
+    write_file: bool = True,
 ) -> ChannelUpload:
     key = storage_key if storage_key is not None else f"webchat/staging/{uuid.uuid4().hex}"
-    actual_checksum = _write_staged_bytes(root, key, data)
+    actual_checksum = (
+        _write_staged_bytes(root, key, data) if write_file else "sha256:" + hashlib.sha256(data).hexdigest()
+    )
     async with get_session_factory()() as session:
         row = await register_staged_upload(
             session,
@@ -156,7 +140,7 @@ async def _register(
             checksum=checksum if checksum is not None else actual_checksum,
             filename=filename,
             size=len(data) if size is None else size,
-            limits=limits or _limits(),
+            limits=limits or DEFAULT_LIMITS,
         )
         await session.commit()
         return row
@@ -179,7 +163,7 @@ async def _resolve(
             entry_id=entry_id,
             text=text,
             upload_ids=list(upload_ids),
-            limits=limits or _limits(),
+            limits=limits or DEFAULT_LIMITS,
         )
 
 
@@ -237,11 +221,10 @@ async def _start_run(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     request: RunRequest,
     *,
     root: Path,
-    settings_client: Any = None,
     key: str | None = None,
 ) -> RunStart:
     async with get_session_factory()() as session:
@@ -249,7 +232,7 @@ async def _start_run(
             session,
             fake_resolve,
             INSTANCE_ID,
-            settings_client if settings_client is not None else _StagingSettings(),
+            _UploadSettings(),
             executor_factory=executor_factory,
             supervisor=supervisor,
             artifact_root=str(root),
@@ -259,11 +242,12 @@ async def _start_run(
 
 async def _drain(*starts: RunStart) -> None:
     for started in starts:
-        async for _ in started.events:
-            pass
+        async with asyncio.timeout(WAIT_TIMEOUT_SEC):
+            async for _ in started.events:
+                pass
 
 
-async def _rejects(start_coro: Any) -> AppError:
+async def _rejects(start_coro: Awaitable[object]) -> AppError:
     with pytest.raises(AppError) as raised:
         await start_coro
     return raised.value
@@ -286,28 +270,6 @@ async def _run_count(tenant_id: str) -> int:
             sa.select(sa.func.count()).select_from(RunRecord).where(RunRecord.tenant_id == tenant_id)
         )
     return int(count or 0)
-
-
-async def _read_upload(upload_id: uuid.UUID) -> ChannelUpload:
-    async with get_session_factory()() as session:
-        row = await session.get(ChannelUpload, upload_id)
-        assert row is not None
-        return row
-
-
-async def _expire_staging(upload_id: uuid.UUID) -> None:
-    """把暂存行推到过期（create_time 一并后退以维持 `expires_at > create_time` 约束）。"""
-    async with get_session_factory()() as session:
-        await session.execute(
-            sa.text(
-                "UPDATE runtime.channel_upload"
-                " SET create_time = now() - interval '2 hours',"
-                "     expires_at = now() - interval '1 hour'"
-                " WHERE id = :upload_id"
-            ),
-            {"upload_id": upload_id},
-        )
-        await session.commit()
 
 
 async def _soft_delete_upload(upload_id: uuid.UUID) -> None:
@@ -352,52 +314,26 @@ async def test_registration_rejects_unsafe_keys_bad_checksum_and_oversize(
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
-    limits = _limits(upload_max_bytes=len(DOC_BYTES))
+    limits = replace(DEFAULT_LIMITS, upload_max_bytes=len(DOC_BYTES))
 
-    async def attempt(**overrides: Any) -> AppError:
-        data = overrides.pop("data", DOC_BYTES)
-        key = overrides.pop("storage_key", f"webchat/staging/{uuid.uuid4().hex}")
-        write_file = overrides.pop("write_file", True)
-        checksum = overrides.pop("checksum", None)
-        if checksum is None:
-            checksum = (
-                _write_staged_bytes(root, key, data)
-                if write_file
-                else "sha256:" + hashlib.sha256(data).hexdigest()
-            )
-        async with get_session_factory()() as session:
-            with pytest.raises(AppError) as raised:
-                await register_staged_upload(
-                    session,
-                    tenant_id=tenant.tenant_id,
-                    user_id=tenant.platform_user_id,
-                    entry_id=entry,
-                    storage_key=key,
-                    kind=overrides.pop("kind", "DOCUMENT"),
-                    media_type=overrides.pop("media_type", "application/pdf"),
-                    checksum=checksum,
-                    filename=overrides.pop("filename", "报告.pdf"),
-                    size=overrides.pop("size", len(data)),
-                    limits=limits,
-                )
-        return raised.value
-
-    assert (await attempt(storage_key="../escape/1")).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(storage_key="/absolute/1", write_file=False)).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(storage_key="", write_file=False)).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(checksum="sha256:NOT-A-DIGEST")).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(kind="VIDEO")).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(media_type="not-a-mime")).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(size=0)).code == ErrorCode.COMMON_VALIDATION_ERROR
-    too_large = await attempt(size=len(DOC_BYTES) + 1)
+    attempt = partial(_register, tenant, root, entry_id=entry, limits=limits)
+    invalid = ErrorCode.COMMON_VALIDATION_ERROR
+    assert (await _rejects(attempt(storage_key="../escape/1"))).code == invalid
+    assert (await _rejects(attempt(storage_key="/absolute/1", write_file=False))).code == invalid
+    assert (await _rejects(attempt(storage_key="", write_file=False))).code == invalid
+    assert (await _rejects(attempt(checksum="sha256:NOT-A-DIGEST", write_file=False))).code == invalid
+    assert (await _rejects(attempt(kind="VIDEO"))).code == invalid
+    assert (await _rejects(attempt(media_type="not-a-mime"))).code == invalid
+    assert (await _rejects(attempt(size=0))).code == invalid
+    assert (await _rejects(attempt(write_file=False))).code == ErrorCode.UPLOAD_EXPIRED
+    assert (await _rejects(attempt(size=len(DOC_BYTES) - 1))).code == ErrorCode.COMMON_CONFLICT
+    too_large = await _rejects(attempt(size=len(DOC_BYTES) + 1))
     assert too_large.code == ErrorCode.ATTACHMENT_TOO_LARGE
     # 文案模板带 {limit}：必须回传单文件上限，否则用户看到未渲染的占位符
     assert too_large.message_args == {"limit": limits.upload_max_bytes}
 
     # 恰好等于上限是允许的（边界值语义与既有附件门控一致）
-    exact = await _register(
-        tenant, root, entry_id=entry, limits=limits, size=len(DOC_BYTES), data=DOC_BYTES
-    )
+    exact = await attempt(size=len(DOC_BYTES), data=DOC_BYTES)
     assert exact.size == len(DOC_BYTES)
     async with get_session_factory()() as session:
         total = await session.scalar(
@@ -416,22 +352,8 @@ async def test_duplicate_registration_conflicts_but_other_tenants_reuse_the_key(
     key = f"webchat/staging/{uuid.uuid4().hex}"
     await _register(tenant, root, entry_id=entry, storage_key=key)
 
-    async with get_session_factory()() as session:
-        with pytest.raises(AppError) as raised:
-            await register_staged_upload(
-                session,
-                tenant_id=tenant.tenant_id,
-                user_id=tenant.platform_user_id,
-                entry_id=entry,
-                storage_key=key,
-                kind="DOCUMENT",
-                media_type="application/pdf",
-                checksum=DOC_CHECKSUM,
-                filename="报告.pdf",
-                size=len(DOC_BYTES),
-                limits=_limits(),
-            )
-    assert raised.value.code == ErrorCode.COMMON_CONFLICT, "同租户活跃暂存键重复登记必须显式冲突"
+    duplicate = _register(tenant, root, entry_id=entry, storage_key=key, write_file=False, checksum=DOC_CHECKSUM)
+    assert (await _rejects(duplicate)).code == ErrorCode.COMMON_CONFLICT, "同租户活跃暂存键重复登记必须显式冲突"
 
     # 活跃唯一是 (tenant_id, storage_key)：另一个租户的同一键不冲突
     foreign = TenantContext(
@@ -441,26 +363,21 @@ async def test_duplicate_registration_conflicts_but_other_tenants_reuse_the_key(
         foreign_row = await _register(foreign, root, entry_id=uuid.uuid4(), storage_key=key)
         assert foreign_row.tenant_id == foreign.tenant_id
     finally:
-        async with get_session_factory()() as session:
-            for table in PURGE_ORDER:
-                await session.execute(
-                    sa.text(f"DELETE FROM runtime.{table} WHERE tenant_id = :tenant_id"),
-                    {"tenant_id": foreign.tenant_id},
-                )
-            await session.commit()
+        await _purge_staging(foreign.tenant_id)
 
 
 async def test_upload_limits_follow_webchat_settings(
     staging_tenant: tuple[TenantContext, Path],
 ) -> None:
     _, _ = staging_tenant
-    limits = upload_limits_from_settings(
+    settings = parse_platform_settings(
         {"webchat": {"upload_max_bytes": 1024, "upload_max_per_message": 2, "upload_staging_ttl_sec": 120}}
     )
+    limits = upload_limits_from_settings(settings.webchat)
     assert limits == ChannelUploadLimits(
         upload_max_bytes=1024, upload_max_per_message=2, staging_ttl_sec=120
     )
-    defaults = upload_limits_from_settings(None)
+    defaults = upload_limits_from_settings(parse_platform_settings(None).webchat)
     assert defaults.upload_max_bytes == 50 * 1024 * 1024
     assert defaults.upload_max_per_message == 5
     assert defaults.staging_ttl_sec == 86_400
@@ -476,54 +393,56 @@ async def test_admission_rejects_cross_tenant_forbidden_and_soft_deleted(
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
-    upload = await _register(tenant, root, entry_id=entry)
+    valid = (await _register(tenant, root, entry_id=entry)).id
+    other = (await _register(tenant, root, entry_id=entry, user_id=uuid.uuid4())).id
+    expired = (await _register(tenant, root, entry_id=entry)).id
+    deleted = (await _register(tenant, root, entry_id=entry)).id
+    await _expire_upload(other)  # 同一件同时越权且过期，先判归属。
+    await _expire_upload(expired)
+    await _soft_delete_upload(deleted)
+    foreign = replace(tenant, tenant_id=f"test-{uuid.uuid4()}")
+    missing = uuid.uuid4()
+    stranger = replace(tenant, platform_user_id=uuid.uuid4())
+    loaded: list[uuid.UUID] = []
 
-    # 跨租户：不泄露存在性
-    async with get_session_factory()() as session:
-        with pytest.raises(AppError) as raised:
-            await load_owned_upload(
-                session,
-                tenant_id=f"test-{uuid.uuid4()}",
-                user_id=tenant.platform_user_id,
-                entry_id=entry,
-                upload_id=upload.id,
-            )
-    assert raised.value.code == ErrorCode.COMMON_NOT_FOUND
+    def record(row: ChannelUpload, _context: object) -> None:
+        loaded.append(row.id)
 
-    # 同租户越权用户 / 借其他入口：显式拒绝
-    async with get_session_factory()() as session:
-        with pytest.raises(AppError) as raised:
-            await load_owned_upload(
-                session,
-                tenant_id=tenant.tenant_id,
-                user_id=uuid.uuid4(),
-                entry_id=entry,
-                upload_id=upload.id,
-            )
-    assert raised.value.code == ErrorCode.FORBIDDEN
-    async with get_session_factory()() as session:
-        with pytest.raises(AppError) as raised:
-            await load_owned_upload(
-                session,
-                tenant_id=tenant.tenant_id,
-                user_id=tenant.platform_user_id,
-                entry_id=uuid.uuid4(),
-                upload_id=upload.id,
-            )
-    assert raised.value.code == ErrorCode.FORBIDDEN
+    for actor, channel, ids, code, found in (
+        (foreign, entry, [valid], ErrorCode.COMMON_NOT_FOUND, 0),
+        (stranger, entry, [valid], ErrorCode.FORBIDDEN, 1),
+        (tenant, uuid.uuid4(), [valid], ErrorCode.FORBIDDEN, 1),
+        (tenant, entry, [other, missing, expired], ErrorCode.FORBIDDEN, 1),
+        (tenant, entry, [missing, expired, other], ErrorCode.COMMON_NOT_FOUND, 0),
+        (tenant, entry, [expired, other, missing], ErrorCode.UPLOAD_EXPIRED, 1),
+        (tenant, entry, [valid, other, expired, missing], ErrorCode.FORBIDDEN, 2),
+        (tenant, entry, [valid, deleted, other, expired], ErrorCode.COMMON_NOT_FOUND, 1),
+        (tenant, entry, [valid, expired, missing, other], ErrorCode.UPLOAD_EXPIRED, 2),
+    ):
+        loaded.clear()
+        sa.event.listen(ChannelUpload, "load", record)
+        try:
+            error = await _rejects(_resolve(actor, entry_id=channel, upload_ids=ids))
+        finally:
+            sa.event.remove(ChannelUpload, "load", record)
+        assert error.code == code
+        assert loaded == ids[:found], "不得读取首错之后的上传记录"
 
-    # 已软删（清理后）视同不存在
-    await _soft_delete_upload(upload.id)
-    async with get_session_factory()() as session:
-        with pytest.raises(AppError) as raised:
-            await load_owned_upload(
-                session,
-                tenant_id=tenant.tenant_id,
-                user_id=tenant.platform_user_id,
-                entry_id=entry,
-                upload_id=upload.id,
-            )
-    assert raised.value.code == ErrorCode.COMMON_NOT_FOUND
+
+async def test_upload_admission_preserves_request_order_with_bounded_reads(
+    staging_tenant: tuple[TenantContext, Path],
+) -> None:
+    tenant, root = staging_tenant
+    entry = uuid.uuid4()
+    limits = replace(DEFAULT_LIMITS, upload_max_per_message=20)
+    ids = [(await _register(tenant, root, entry_id=entry)).id for _ in range(20)]
+    for count in (0, 1, 2, 5, limits.upload_max_per_message):
+        requested = ids[:count][::-1]
+        with capture_sql(get_engine()) as reads:
+            rows = await _resolve(tenant, entry_id=entry, upload_ids=requested, limits=limits)
+        assert [row.id for row in rows] == requested
+        assert len(reads) == int(bool(count))
+        assert sum(sql.count("statement_timestamp()") for sql in reads) == int(bool(count))
 
 
 async def test_admission_rejects_expired_count_and_empty_content(
@@ -531,7 +450,7 @@ async def test_admission_rejects_expired_count_and_empty_content(
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
-    limits = _limits(upload_max_per_message=2)
+    limits = replace(DEFAULT_LIMITS, upload_max_per_message=2)
 
     # 空正文且无附件：显式校验失败；纯附件（无正文）放行
     error = await _rejects(
@@ -541,8 +460,7 @@ async def test_admission_rejects_expired_count_and_empty_content(
 
     # 数量边界：恰好等于上限放行，超一个显式拒绝
     uploads = [
-        await _register(tenant, root, entry_id=entry, storage_key=f"webchat/staging/{i}")
-        for i in range(3)
+        await _register(tenant, root, entry_id=entry) for _ in range(3)
     ]
     accepted = await _resolve(
         tenant, entry_id=entry, upload_ids=[u.id for u in uploads[:2]], text="", limits=limits
@@ -555,14 +473,17 @@ async def test_admission_rejects_expired_count_and_empty_content(
     # 文案模板带 {limit}：必须回传单条消息附件上限，否则用户看到未渲染的占位符
     assert error.message_args == {"limit": limits.upload_max_per_message}
 
-    # 重复 upload_id 是非法输入（与 API-06 契约一致）
-    error = await _rejects(
-        _resolve(tenant, entry_id=entry, upload_ids=[uploads[0].id, uploads[0].id], limits=limits)
-    )
-    assert error.code == ErrorCode.COMMON_VALIDATION_ERROR
+    # 重复 upload_id 即使同时超限也应优先拒绝，门禁失败不做数据库读取。
+    for count in (2, 3):
+        with capture_sql(get_engine()) as reads:
+            error = await _rejects(
+                _resolve(tenant, entry_id=entry, upload_ids=[uploads[0].id] * count, limits=limits)
+            )
+        assert error.code == ErrorCode.COMMON_VALIDATION_ERROR
+        assert not reads
 
     # 过期只阻止新受理
-    await _expire_staging(uploads[0].id)
+    await _expire_upload(uploads[0].id)
     error = await _rejects(_resolve(tenant, entry_id=entry, upload_ids=[uploads[0].id], limits=limits))
     assert error.code == ErrorCode.UPLOAD_EXPIRED
     fresh = await _resolve(tenant, entry_id=entry, upload_ids=[uploads[1].id], limits=limits)
@@ -578,7 +499,7 @@ async def test_run_admission_publishes_its_own_immutable_artifact(
     staging_tenant: tuple[TenantContext, Path],
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
-    execution_supervisor_boundary: Any,
+    execution_supervisor_boundary: ExecutionSupervisor,
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
@@ -618,13 +539,13 @@ async def test_run_admission_publishes_its_own_immutable_artifact(
         NfsArtifactStore(root).write(run_key, b"tampered")
 
     # 登记行在受理后不被改写（上传引用不可变）
-    reloaded = await _read_upload(upload.id)
-    assert reloaded.storage_key == upload.storage_key
-    assert reloaded.checksum == upload.checksum
-    assert reloaded.user_id == upload.user_id
-    assert reloaded.entry_id == upload.entry_id
-    assert reloaded.expires_at == upload.expires_at
+    reloaded = await _upload_row(upload.id)
+    assert await _snapshot(reloaded) == await _snapshot(upload)
 
+    await _assert_attachment_event(tenant.tenant_id, started.run_id, artifact.id)
+
+
+async def _assert_attachment_event(tenant_id: str, run_id: uuid.UUID, artifact_id: uuid.UUID) -> None:
     # 事件载荷只带安全摘要（含 artifact_id），不带存储键
     async with get_session_factory()() as session:
         payload = await session.scalar(
@@ -632,11 +553,11 @@ async def test_run_admission_publishes_its_own_immutable_artifact(
                 "SELECT payload_json FROM runtime.canonical_event"
                 " WHERE tenant_id = :tenant_id AND run_id = :run_id AND event_type = 'USER_MESSAGE'"
             ),
-            {"tenant_id": tenant.tenant_id, "run_id": started.run_id},
+            {"tenant_id": tenant_id, "run_id": run_id},
         )
     assert payload is not None
     attachments = payload["attachments"]
-    assert [item["artifact_id"] for item in attachments] == [str(artifact.id)]
+    assert [item["artifact_id"] for item in attachments] == [str(artifact_id)]
     assert all("storage_key" not in item for item in attachments)
 
 
@@ -644,7 +565,7 @@ async def test_two_runs_get_independent_immutable_copies_of_the_same_upload(
     staging_tenant: tuple[TenantContext, Path],
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
-    execution_supervisor_boundary: Any,
+    execution_supervisor_boundary: ExecutionSupervisor,
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
@@ -691,7 +612,7 @@ async def test_staging_cleanup_never_deletes_accepted_run_artifacts(
     staging_tenant: tuple[TenantContext, Path],
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
-    execution_supervisor_boundary: Any,
+    execution_supervisor_boundary: ExecutionSupervisor,
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
@@ -714,16 +635,16 @@ async def test_staging_cleanup_never_deletes_accepted_run_artifacts(
     run_key = run_artifact_storage_key(run_id=started.run_id, upload_id=accepted.id)
 
     # 两个暂存行都过期：已受理引用的与未归属的
-    await _expire_staging(accepted.id)
-    await _expire_staging(unclaimed.id)
+    await _expire_upload(accepted.id)
+    await _expire_upload(unclaimed.id)
     async with get_session_factory()() as session:
         removed = await cleanup_expired_staging(session, artifact_root=root)
         await session.commit()
     assert removed == 2
 
     # 暂存行软删、暂存文件删除；已受理 Run 制品字节完好
-    assert (await _read_upload(accepted.id)).is_deleted is True
-    assert (await _read_upload(unclaimed.id)).is_deleted is True
+    assert (await _upload_row(accepted.id)).is_deleted is True
+    assert (await _upload_row(unclaimed.id)).is_deleted is True
     assert not (root / accepted.storage_key).exists()
     assert not (root / unclaimed.storage_key).exists()
     assert (root / run_key).read_bytes() == DOC_BYTES, "暂存清理不能删除已受理制品"
@@ -737,121 +658,117 @@ async def test_replay_after_staging_expiry_returns_the_original_run(
     staging_tenant: tuple[TenantContext, Path],
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
-    execution_supervisor_boundary: Any,
+    execution_supervisor_boundary: ExecutionSupervisor,
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
     conversation_id = await _seed_conversation(tenant, entry_id=entry)
     upload = await _register(tenant, root, entry_id=entry)
-    message_id = f"msg-{uuid.uuid4()}"
 
-    first = await _start_run(
-        tenant,
-        fake_resolve,
-        executor_factory,
-        execution_supervisor_boundary,
-        _request(
-            tenant,
-            conversation_id=conversation_id,
-            entry_id=entry,
-            upload_ids=[upload.id],
-            message_id=message_id,
-        ),
-        root=root,
-        key="idem-b253-replay",
-    )
+    async def start(message_id: str, key: str) -> RunStart:
+        request = _request(
+            tenant, conversation_id=conversation_id, entry_id=entry,
+            upload_ids=[upload.id], message_id=message_id,
+        )
+        return await _start_run(
+            tenant, fake_resolve, executor_factory, execution_supervisor_boundary, request, root=root, key=key,
+        )
+
+    first = await start("original", "idem-b253-replay")
     await _drain(first)
-
-    # 暂存过期且字节已被清理：已受理提交的重放不重新依赖暂存
-    await _expire_staging(upload.id)
+    await _expire_upload(upload.id)
     (root / upload.storage_key).unlink()
-    replay = await _start_run(
-        tenant,
-        fake_resolve,
-        executor_factory,
-        execution_supervisor_boundary,
-        _request(
-            tenant,
-            conversation_id=conversation_id,
-            entry_id=entry,
-            upload_ids=[upload.id],
-            message_id=message_id,
-        ),
-        root=root,
-        key="idem-b253-replay",
-    )
-    await _drain(replay)
-    assert replay.run_id == first.run_id, "同键同指纹重放必须返回原 Run"
+    with capture_sql(get_engine()) as reads:
+        replay = await start("original", "idem-b253-replay")
+        await _drain(replay)
+    assert not any("runtime.channel_upload" in sql for sql in reads)
+    assert replay.run_id == first.run_id
     assert await _run_count(tenant.tenant_id) == 1
     assert len(await _artifact_rows(tenant.tenant_id)) == 1
 
-    # 未受理的新提交才校验暂存 TTL：过期上传明确拒绝且不留 Run/制品
-    error = await _rejects(
-        _start_run(
-            tenant,
-            fake_resolve,
-            executor_factory,
-            execution_supervisor_boundary,
-            _request(
-                tenant,
-                conversation_id=conversation_id,
-                entry_id=entry,
-                upload_ids=[upload.id],
-                message_id=f"msg-{uuid.uuid4()}",
-            ),
-            root=root,
-            key="idem-b253-new",
-        )
-    )
+    error = await _rejects(start("new", "idem-b253-new"))
     assert error.code == ErrorCode.UPLOAD_EXPIRED
     assert await _run_count(tenant.tenant_id) == 1
     assert len(await _artifact_rows(tenant.tenant_id)) == 1
 
 
-async def test_missing_or_tampered_staged_bytes_fail_explicitly_without_side_effects(
-    staging_tenant: tuple[TenantContext, Path],
-    fake_resolve: FakeResolveClient,
-    executor_factory: ExecutorFactory,
-    execution_supervisor_boundary: Any,
+@pytest.mark.parametrize("retention", [False, True])
+@pytest.mark.parametrize("before_read", [False, True])
+async def test_cleanup_before_read_or_before_publication(
+    staging_tenant: tuple[TenantContext, Path], fake_resolve: FakeResolveClient,
+    executor_factory: ExecutorFactory, execution_supervisor_boundary: ExecutionSupervisor,
+    monkeypatch: pytest.MonkeyPatch, retention: bool, before_read: bool,
 ) -> None:
     tenant, root = staging_tenant
     entry = uuid.uuid4()
-    conversation_id = await _seed_conversation(tenant, entry_id=entry)
+    conversation = await _seed_conversation(tenant, entry_id=entry)
+    first, last = [await _register(tenant, root, entry_id=entry) for _ in range(2)]
+    request = _request(tenant, conversation_id=conversation, entry_id=entry, upload_ids=[first.id, last.id])
+    original = RunService._resolve_message_uploads
 
-    missing = await _register(tenant, root, entry_id=entry)
-    (root / missing.storage_key).unlink()
-    error = await _rejects(
-        _start_run(
-            tenant,
-            fake_resolve,
-            executor_factory,
-            execution_supervisor_boundary,
-            _request(
-                tenant, conversation_id=conversation_id, entry_id=entry, upload_ids=[missing.id]
-            ),
-            root=root,
-        )
-    )
-    assert error.code == ErrorCode.UPLOAD_EXPIRED
+    async def sweep() -> None:
+        await _expire_upload(last.id)
+        async with get_session_factory().begin() as session:
+            if retention:
+                report = await cleanup_staging_uploads(
+                    session, artifact_root=root, tenant_id=tenant.tenant_id, grace_seconds=0,
+                )
+                assert report.removed == 1
+            else:
+                assert await cleanup_expired_staging(session, artifact_root=root) == 1
 
-    tampered = await _register(tenant, root, entry_id=entry)
-    (root / tampered.storage_key).write_bytes(b"different bytes than registered")
-    error = await _rejects(
-        _start_run(
-            tenant,
-            fake_resolve,
-            executor_factory,
-            execution_supervisor_boundary,
-            _request(
-                tenant, conversation_id=conversation_id, entry_id=entry, upload_ids=[tampered.id]
-            ),
-            root=root,
-        )
-    )
-    assert error.code == ErrorCode.COMMON_CONFLICT
+    async def resolve(
+        service: RunService, message: RunRequest, tenant_id: str, webchat: WebchatSettings,
+    ) -> tuple[ChannelUpload, ...]:
+        rows = await original(service, message, tenant_id, webchat)
+        await sweep()
+        return rows
 
-    assert await _run_count(tenant.tenant_id) == 0, "失败路径不得留下 Run"
+    if before_read:
+        await sweep()
+    else:
+        monkeypatch.setattr(RunService, "_resolve_message_uploads", resolve)
+    error = await _rejects(_start_run(
+        tenant, fake_resolve, executor_factory, execution_supervisor_boundary, request, root=root,
+    ))
+    assert error.code == (ErrorCode.COMMON_NOT_FOUND if before_read else ErrorCode.UPLOAD_EXPIRED)
+    assert (await _upload_row(last.id)).is_deleted and not (root / last.storage_key).exists()
+    assert (root / first.storage_key).read_bytes() == DOC_BYTES
+    assert await _run_count(tenant.tenant_id) == 0
     assert await _artifact_rows(tenant.tenant_id) == []
-    assert not (root / "runs").exists() or not any((root / "runs").rglob("*")), (
-        "失败路径不得留下 Run 制品文件"
-    )
+    assert not any(path.is_file() for path in (root / "runs").rglob("*"))
+
+
+@pytest.mark.parametrize("fault, code", [
+    ("missing", ErrorCode.UPLOAD_EXPIRED),
+    ("tampered", ErrorCode.COMMON_CONFLICT),
+    ("link", ErrorCode.COMMON_INTERNAL_ERROR),
+])
+async def test_publication_failure_has_no_side_effects(
+    staging_tenant: tuple[TenantContext, Path], fake_resolve: FakeResolveClient,
+    executor_factory: ExecutorFactory, execution_supervisor_boundary: ExecutionSupervisor,
+    monkeypatch: pytest.MonkeyPatch, fault: str, code: ErrorCode,
+) -> None:
+    tenant, root = staging_tenant
+    entry = uuid.uuid4()
+    conversation = await _seed_conversation(tenant, entry_id=entry)
+    upload = await _register(tenant, root, entry_id=entry)
+    request = _request(tenant, conversation_id=conversation, entry_id=entry, upload_ids=[upload.id])
+    path = root / upload.storage_key
+    if fault == "missing":
+        path.unlink()
+    elif fault == "tampered":
+        path.write_bytes(b"different bytes than registered")
+    else:
+        monkeypatch.setattr(os, "link", Mock(side_effect=OSError))
+    error = await _rejects(_start_run(
+        tenant, fake_resolve, executor_factory, execution_supervisor_boundary, request, root=root,
+    ))
+    assert error.code == code
+    assert await _run_count(tenant.tenant_id) == 0
+    assert await _artifact_rows(tenant.tenant_id) == []
+    if fault == "link":
+        assert path.read_bytes() == DOC_BYTES
+        assert not any(p.is_file() for p in (root / "runs").rglob("*"))
+    else:
+        assert not any((root / "runs").rglob("*"))

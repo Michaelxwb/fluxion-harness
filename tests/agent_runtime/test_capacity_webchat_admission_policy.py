@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -32,7 +31,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from muad_agent_runtime.application.run_admission import (
@@ -42,24 +40,23 @@ from muad_agent_runtime.application.run_admission import (
     CapacitySnapshot,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.platform_settings_client import (
-    PLATFORM_SETTINGS_PATH,
-    ConsolePlatformSettingsClient,
-)
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.platform_settings import (
+    PLATFORM_SETTINGS_PATH,
+)
 from muad_common import SharedSettings
 from muad_console_platform.infrastructure.db import get_session_factory as console_session_factory
 from muad_console_platform.infrastructure.models.control import PlatformSetting
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction, create_async_engine
 
 from agent_runtime.conftest import TenantContext
+from tests.agent_runtime.http_server import serve_admission
+from tests.agent_runtime.settings_source import runtime_settings_client
+from tests.internal_service import TOKEN as INTERNAL_TOKEN
 
 pytestmark = pytest.mark.integration
 
-#: 内部服务身份：与 Console `require_service_identity` 同源（env `INTERNAL_SERVICE_TOKEN`）。
-INTERNAL_TOKEN = "test-internal-token"
-LISTEN_TIMEOUT_SEC = 15.0
 WAIT_TIMEOUT_SEC = 30.0
 #: 行锁被占的真实 PG 错误码（LockNotAvailable）。
 LOCK_NOT_AVAILABLE = "55P03"
@@ -103,26 +100,6 @@ async def admission_tenant(tenant: TenantContext) -> AsyncIterator[TenantContext
 
 
 @contextlib.asynccontextmanager
-async def _serve(target: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口，产出真实 base_url。"""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    config = uvicorn.Config(target, host="127.0.0.1", port=port, log_level="error", lifespan="off")
-    server = uvicorn.Server(config)
-    serving = asyncio.create_task(server.serve())
-    try:
-        deadline = time.monotonic() + LISTEN_TIMEOUT_SEC
-        while not server.started and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert server.started, "设置源未在超时内监听"
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serving, timeout=LISTEN_TIMEOUT_SEC)
-
-
-@contextlib.asynccontextmanager
 async def _console_source() -> AsyncIterator[str]:
     """真实 Console app（含内部取设置端点），真实 socket。"""
     from muad_console_platform.infrastructure import db as console_db
@@ -130,7 +107,7 @@ async def _console_source() -> AsyncIterator[str]:
 
     console_db.get_engine.cache_clear()
     console_db.get_session_factory.cache_clear()
-    async with _serve(console_app) as url:
+    async with serve_admission(console_app) as url:
         yield url
 
 
@@ -181,18 +158,15 @@ class ScriptedSettingsSource:
 @contextlib.asynccontextmanager
 async def _probe_source() -> AsyncIterator[tuple[ScriptedSettingsSource, str]]:
     source = ScriptedSettingsSource.create()
-    async with _serve(source.app) as url:
+    async with serve_admission(source.app) as url:
         yield source, url
 
 
 @contextlib.asynccontextmanager
 async def _service(url: str) -> AsyncIterator[AdmissionPolicyService]:
     """每个实例独立构造（无进程内缓存）：多实例语义用两个实例证明。"""
-    client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-    try:
+    async with contextlib.aclosing(runtime_settings_client(url)) as client:
         yield AdmissionPolicyService(get_session_factory, client)
-    finally:
-        await client.aclose()
 
 
 def _document(revision: int, *, tenant_limit: int, user_limit: int) -> dict[str, Any]:

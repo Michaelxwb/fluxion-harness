@@ -54,11 +54,28 @@ export interface ApiErrorBody {
 
 export function apiErrorBody(error: unknown): ApiErrorBody | null {
   const candidate = error as { response?: { data?: ApiErrorBody } } & Partial<ApiErrorBody>;
+  if (candidate?.response?.data instanceof Blob) return null;
   if (candidate?.response?.data?.code) {
     return candidate.response.data;
   }
   if (candidate?.code) {
     return candidate as ApiErrorBody;
+  }
+  return null;
+}
+
+/** 下载失败时 axios 同样返回 Blob。只解码错误封套，保留原响应状态与成功文件字节。 */
+async function downloadErrorBody(data: Blob): Promise<ApiErrorBody | null> {
+  if (data.size > 64 * 1024) return null;
+  try {
+    const body: unknown = JSON.parse(await data.text());
+    if (body && typeof body === 'object' && 'code' in body && 'msg' in body &&
+        typeof body.code === 'string' && body.code !== '0' && typeof body.msg === 'string') {
+      return { code: body.code, msg: body.msg };
+    }
+  } catch {
+    // 代理错误页或不可读的 Blob 没有可信业务码，交给调用方展示通用下载失败。
+    return null;
   }
   return null;
 }
@@ -152,7 +169,7 @@ api.interceptors.response.use(
     }
     return response;
   },
-  (error: AxiosError<ApiResponse<unknown>>) => {
+  async (error: AxiosError<ApiErrorBody | Blob>) => {
     if (error.response?.status === UNAUTHORIZED_STATUS) {
       if (currentAuthScope() === CHAT_AUTH_SCOPE) {
         // CHAT 会话失效：通知认证层关闭流并回到 TokenAccess；不跳 Console 登录、不叠加全局 Toast。
@@ -164,6 +181,11 @@ api.interceptors.response.use(
         window.location.assign(`/login?returnUrl=${returnUrl}`);
         return Promise.reject(error);
       }
+    }
+    if (error.response?.data instanceof Blob) {
+      const decoded = await downloadErrorBody(error.response.data);
+      if (!decoded) return Promise.reject(error);
+      error.response.data = decoded;
     }
     const body = error.response?.data;
     const isSessionProbe = error.config?.url?.includes('/auth/me') ?? false;

@@ -61,7 +61,9 @@ from .enums import (
     TerminalStatus,
     WaitKind,
 )
+from .model_control import ModelAttemptRef
 from .model_pool import (
+    MemberWeight,
     ModelTokenUsage,
     RemoteCompletionProof,
     SettlementOutcome,
@@ -942,19 +944,42 @@ class TaskCapacityOwner(ContractModel):
     task_execution_id: UUID
 
 
+class FrozenMember(ContractModel):
+    """冻结的部署、凭据版本和调度权重，不携带计量身份或密钥。"""
+
+    deployment_id: UUID
+    credential_id: UUID
+    revision: int = Field(strict=True, ge=1)
+    weight: MemberWeight = 1
+
+
 class TaskCapacityReservationRequest(ContractModel):
-    """API-29：Task 的模型调用容量预占（workload 固定 BACKGROUND）。"""
+    """API-29 由 Runtime 按当前配置一次核对整个冻结池。"""
 
     call_attempt_id: UUID
     model_id: UUID
-    deployment_id: UUID
-    credential_id: UUID
-    credential_revision: int = Field(ge=1)
-    key_resource_id: UUID
-    quota_group_id: UUID | None = None
+    members: tuple[FrozenMember, ...] = Field(min_length=1)
     owner: TaskCapacityOwner
     deadline_at: AwareDatetime
     reserved_tokens: int = Field(ge=1)
+
+    @field_validator("members")
+    @classmethod
+    def unique_deployments(cls, members: tuple[FrozenMember, ...]) -> tuple[FrozenMember, ...]:
+        if len({item.deployment_id for item in members}) != len(members):
+            raise ValueError("duplicate deployment")
+        return members
+
+
+class TaskAttemptCheck(ContractModel):
+    owner: TaskCapacityOwner
+    attempts: tuple[ModelAttemptRef, ...] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def _unique_attempts(self) -> Self:
+        if len({ref.call_attempt_id for ref in self.attempts}) != len(self.attempts):
+            raise ValueError("duplicate model attempt")
+        return self
 
 
 class TaskLeaseRenewal(ContractModel):
@@ -987,6 +1012,12 @@ class TaskCapacityGrant(ContractModel):
     reservation_id: UUID
     epoch: int = Field(ge=1)
     lease_until: AwareDatetime
+
+
+class TaskCapacitySelection(TaskCapacityGrant):
+    """只有首次预占返回选中的冻结成员下标。"""
+
+    member_index: int = Field(strict=True, ge=0)
 
 
 class TaskCapacityRelease(ContractModel):
@@ -1465,10 +1496,13 @@ __all__ = [
     "TaskArtifactRef",
     "TaskArtifactWriteRequest",
     "TaskArtifactWriteResponse",
+    "FrozenMember",
+    "TaskCapacitySelection",
     "TaskCapacityGrant",
     "TaskCapacityOwner",
     "TaskCapacityRelease",
     "TaskCapacityReservationRequest",
+    "TaskAttemptCheck",
     "TaskCallSettlement",
     "TaskLeaseRenewal",
     "TaskCenterBadges",

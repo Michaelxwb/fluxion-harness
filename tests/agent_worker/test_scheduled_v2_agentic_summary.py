@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+from muad_agent_core.context.compactor import fit_history
 from muad_agent_core.context.plan import ContextPlan, render_context
-from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole
+from muad_agent_core.model import ModelMessage, ModelProvider, ModelRequest, ModelResponse, ModelRole
 from muad_agent_worker.application.agentic import compaction as compaction_module
 from muad_agent_worker.application.agentic import run as run_module
-from muad_agent_worker.application.agentic.run import _compactor
+from muad_agent_worker.application.agentic.model import ModelTarget
+from muad_agent_worker.application.agentic.run import _compaction_ports
 from muad_agent_worker.metrics import CONTEXT_COMPACTION_METRIC
 from muad_contracts import (
     ScheduleMode,
@@ -22,6 +24,8 @@ from muad_contracts import (
     SnapshotModel,
     TaskExecutionSnapshotV4,
 )
+
+from tests.kernel_adapter_contract import MODEL_PARAM_CASES, ScriptedModelProvider, text_reply
 
 MAIN_MODEL_ID = uuid.uuid4()
 MAIN_DEPLOYMENT_ID = uuid.uuid4()
@@ -105,11 +109,12 @@ def _frozen(*, malformed_summary: bool = False, budget: int = 1) -> Any:
 
 
 class _Pool:
-    def __init__(self, provider: Any) -> None:
+    def __init__(self, provider: ModelProvider | None) -> None:
         self._provider = provider
-        self.targets: list[Any] = []
+        self.targets: list[ModelTarget] = []
 
-    async def provider(self, target: Any) -> Any:
+    async def provider(self, target: ModelTarget) -> ModelProvider:
+        assert self._provider is not None
         self.targets.append(target)
         return self._provider
 
@@ -119,7 +124,7 @@ class _Provider:
         self.content, self.fail = content, fail
         self.calls = 0
 
-    async def complete(self, _request: Any) -> ModelResponse:
+    async def complete(self, request: ModelRequest) -> ModelResponse:
         self.calls += 1
         if self.fail:
             raise RuntimeError("summary down")
@@ -178,15 +183,23 @@ def _plan() -> ContextPlan:
 
 
 @pytest.mark.asyncio
-async def test_complete_frozen_summary_target_is_actually_used() -> None:
-    provider = _Provider(content=_summary_payload())
+@pytest.mark.parametrize(("params", "limit"), [(p, n) for p, _, n in MODEL_PARAM_CASES])
+async def test_complete_frozen_summary_target_is_actually_used(
+    params: dict[str, object], limit: int | None,
+) -> None:
+    provider = ScriptedModelProvider([text_reply(_summary_payload())])
     pool = _Pool(provider)
     artifacts = _Artifacts()
-    compactor = _compactor(_frozen(), SimpleNamespace(artifacts=artifacts), pool)
+    frozen = _frozen()
+    frozen.snapshot.model.summary_model["model_json"]["params"] = params
+    target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
+    compactor, writer = _compaction_ports(frozen, SimpleNamespace(artifacts=artifacts), pool, target)
+    assert writer is not None and not pool.targets
 
     outbound = render_context(await compactor.compact_plan(_plan()))
 
-    assert provider.calls == 1
+    request, = provider.requests
+    assert request.max_tokens == limit and request.temperature is None and not request.params
     assert artifacts.writes == 1
     assert len(pool.targets) == 1
     target = pool.targets[0]
@@ -196,27 +209,30 @@ async def test_complete_frozen_summary_target_is_actually_used() -> None:
     assert any(message.content.startswith("[历史摘要]") for message in outbound)
 
 
+def _observe_degradation(
+    monkeypatch: pytest.MonkeyPatch, module: ModuleType,
+) -> tuple[list[str], list[tuple[str, str, dict[str, str]]]]:
+    warnings: list[str] = []
+    outcomes: list[tuple[str, str, dict[str, str]]] = []
+
+    def record(metric: str, status: str, labels: dict[str, str] | None = None) -> None:
+        outcomes.append((metric, status, dict(labels or {})))
+
+    monkeypatch.setattr(module.logger, "warning", lambda event, **_kwargs: warnings.append(event))
+    monkeypatch.setattr(module, "record_outcome", record)
+    return warnings, outcomes
+
+
 @pytest.mark.asyncio
 async def test_unparseable_existing_summary_snapshot_degrades_visibly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    warnings: list[str] = []
-    outcomes: list[tuple[str, str, dict[str, str]]] = []
-    monkeypatch.setattr(
-        run_module.logger,
-        "warning",
-        lambda event, **_kwargs: warnings.append(event),
-    )
-    monkeypatch.setattr(
-        run_module,
-        "record_outcome",
-        lambda metric, status, labels=None: outcomes.append(
-            (metric, status, dict(labels or {}))
-        ),
-    )
+    warnings, outcomes = _observe_degradation(monkeypatch, run_module)
     frozen = _frozen(malformed_summary=True, budget=100_000)
     artifacts = _Artifacts()
-    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), _Pool(None))
+    target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
+    assert target is None
+    compactor, _ = _compaction_ports(frozen, SimpleNamespace(artifacts=artifacts), _Pool(None), target)
 
     plan = _plan()
     compacted = await compactor.compact_plan(plan)
@@ -241,23 +257,11 @@ async def test_runtime_summary_failure_degrades_with_visible_metrics(
     warning: str,
     status: str,
 ) -> None:
-    warnings: list[str] = []
-    outcomes: list[tuple[str, str, dict[str, str]]] = []
-    monkeypatch.setattr(
-        compaction_module.logger,
-        "warning",
-        lambda event, **_kwargs: warnings.append(event),
-    )
-    monkeypatch.setattr(
-        compaction_module,
-        "record_outcome",
-        lambda metric, outcome, labels=None: outcomes.append(
-            (metric, outcome, dict(labels or {}))
-        ),
-    )
+    warnings, outcomes = _observe_degradation(monkeypatch, compaction_module)
     frozen = _frozen(budget=1)
     artifacts = _Artifacts()
-    compactor = _compactor(frozen, SimpleNamespace(artifacts=artifacts), _Pool(provider))
+    target = ModelTarget.summary_from_snapshot(frozen.snapshot.model)
+    compactor, _ = _compaction_ports(frozen, SimpleNamespace(artifacts=artifacts), _Pool(provider), target)
     original = _plan()
 
     compacted = await compactor.compact_plan(original)
@@ -270,6 +274,5 @@ async def test_runtime_summary_failure_degrades_with_visible_metrics(
     assert outbound
     assert not any(message.content.startswith("[历史摘要]") for message in outbound)
     assert any(message.content == "current" for message in outbound)
-    assert any(
-        message.content.startswith("old-") for message in render_context(original)
-    )
+    expected, _ = fit_history(original, budget_tokens=1)
+    assert compacted == expected and original == _plan()

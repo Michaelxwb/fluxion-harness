@@ -18,26 +18,19 @@
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import SRC, bundle_with_semi_stub, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 SERVICE_TS = MODULE / "services/taskCenterApi.ts"
 TYPES_TS = MODULE / "types.ts"
 CLIENT_TS = SRC / "api/client.ts"
 AUTH_SCOPE_TS = SRC / "api/authScope.ts"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TASK_ID = "11111111-1111-4111-8111-111111111111"
 SCHEDULE_ID = "22222222-2222-4222-8222-222222222222"
@@ -482,18 +475,9 @@ def _strip_comments(source: str) -> str:
     return re.sub(r"//[^\n]*", "", re.sub(r"/\*[\s\S]*?\*/", "", source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包真实 typed service（含共享传输与 authScope）并驱动真实拦截器。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -518,28 +502,9 @@ def _run_harness(tmp_path: Path) -> dict[str, Any]:
         harness = harness.replace(placeholder, value)
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'task-center.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "task-center.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")

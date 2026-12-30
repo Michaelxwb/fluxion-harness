@@ -24,28 +24,27 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunResult
 from muad_agent_core.model import (
     ModelMessage,
+    ModelOutcomeUnknown,
     ModelRequest,
     ModelRole,
     ModelUnavailableError,
 )
 from muad_agent_core.tools import ToolRegistry
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import (
     POOL_RESELECTION_LIMIT,
     PoolCallScope,
@@ -66,6 +65,7 @@ from muad_contracts.platform_settings import CapacitySettings, ModelPoolSettings
 from redis.asyncio import Redis
 
 from agent_runtime.model_control_support import ready_control
+from tests.agent_runtime.http_server import serve_bound
 
 ENTRY_ID = uuid.uuid4()
 
@@ -178,41 +178,11 @@ def _probe_app(probe: ModelProbe) -> FastAPI:
     return app
 
 
-@asynccontextmanager
-async def _serve(app: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口（真实 socket，非 ASGI 内存传输）。"""
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            await asyncio.sleep(0.01)
-        assert server.started
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=10)
-        listener.close()
-
-
 @pytest.fixture
 async def model_probe() -> AsyncIterator[tuple[ModelProbe, str]]:
     probe = ModelProbe()
-    async with _serve(_probe_app(probe)) as url:
+    async with serve_bound(_probe_app(probe)) as url:
         yield probe, url
-
-
-@pytest.fixture
-async def console_url() -> AsyncIterator[str]:
-    """真实 Console 应用（真实 API-09 路由 + 真实服务身份门控 + 真实 PG）。"""
-    from muad_console_platform.main import app as console_app
-
-    async with _serve(console_app) as url:
-        yield url
 
 
 # --------------------------------------------------------------------------- #
@@ -618,10 +588,10 @@ class _PgSettingsClient:
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
         from dataclasses import asdict
 
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
         from muad_console_platform.application.platform_settings_service import (
             PlatformSettingsService,
         )
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         async with get_session_factory()() as session:
             current = await PlatformSettingsService(session).read_current(tenant_id)
@@ -673,7 +643,7 @@ async def _start_run(
     tenant: PoolTenant,
     *,
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     conversation_id: uuid.UUID | None = None,
     text: str = "pool chain",
     model_pool: ModelPoolSettings | None = None,
@@ -712,17 +682,6 @@ async def _start_run(
             async for _ in started.events:
                 pass
         return started.run_id
-
-
-@pytest.fixture
-async def supervisor() -> AsyncIterator[Any]:
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-
-    instance = ExecutionSupervisor()
-    try:
-        yield instance
-    finally:
-        await instance.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -874,7 +833,7 @@ async def test_b225_reserves_before_key_resolution_then_settles_by_usage(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """预占提交后才解析所选 Key；成功后按**实际 usage** 结算，容量归零。"""
     probe, _ = model_probe
@@ -931,7 +890,7 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     console_url: str,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """预占提交后凭据被轮换：解析返回 409 → 释放该预占（不消费新 Key 的槽位）→ 重选。"""
     probe, _ = model_probe
@@ -953,6 +912,10 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     finally:
         await credentials.aclose()
 
+    await _assert_rotated_reservations(pool_tenant, probe, run_id)
+
+
+async def _assert_rotated_reservations(pool_tenant: PoolTenant, probe: ModelProbe, run_id: uuid.UUID) -> None:
     leases = await _lease_rows(pool_tenant.tenant_id, run_id)
     assert len(leases) == 2, "轮换竞争必须按未发送释放并重新选择"
     first, second = leases
@@ -982,6 +945,12 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     )
     assert new_capacity["inflight"] == 0
 
+    await _assert_rotation_audits(pool_tenant, run_id, [row["call_attempt_id"] for row in leases])
+
+
+async def _assert_rotation_audits(
+    pool_tenant: PoolTenant, run_id: uuid.UUID, attempts: list[uuid.UUID],
+) -> None:
     # 逐 attempt 审计可追溯：轮换释放与上游发送各有审计行、各有尝试序号
     audits = await _audit_rows(pool_tenant.tenant_id, run_id)
     assert [(audit["status"], audit["retry_reason"]) for audit in audits] == [
@@ -990,6 +959,15 @@ async def test_b225_rotation_race_releases_unsent_and_reselects(
     ]
     assert [audit["attempt"] for audit in audits] == [0, 1]
     assert len({str(audit["id"]) for audit in audits}) == 2
+    assert [audit["id"] for audit in audits] == attempts
+    async with get_session_factory()() as session:
+        starts = (await session.execute(sa.text(
+            "SELECT payload_json FROM runtime.canonical_event WHERE tenant_id=:tenant AND run_id=:run "
+            "AND event_type='MODEL_CALL_STARTED' ORDER BY seq"
+        ), {"tenant": pool_tenant.tenant_id, "run": run_id})).scalars().all()
+    assert [item["call_attempt_id"] for item in starts] == [str(audit["id"]) for audit in audits]
+    assert [item["attempt_no"] for item in starts] == [1, 2]
+    assert len({item["logical_call_id"] for item in starts}) == 1
     # 重试也计一次尝试（ADR-04）：两次尝试都写调度计数
     assert sum(int(row["dispatch_count"]) for row in await _dispatch_rows(pool_tenant.tenant_id)) == 2
 
@@ -1043,7 +1021,7 @@ async def test_b225_same_conversation_switches_key_but_keeps_model_and_context(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
     """同一会话两轮：第二轮换到另一名成员（另一把 Key），型号与上下文保持冻结语义。"""
     probe, _ = model_probe
@@ -1177,7 +1155,7 @@ async def test_b225_lease_loss_stops_the_local_call_and_keeps_unknown_occupancy(
     inflight, reserved = await _capacity_totals(pool_tenant.tenant_id, leases)
     assert inflight == 1 and reserved > 0, "失约不等于远端已停：UNKNOWN 保留占用"
     audits = await _audit_rows(pool_tenant.tenant_id, run_id)
-    assert [audit["status"] for audit in audits] == ["RETRY"], "停手的尝试不得落成 OK"
+    assert [audit["status"] for audit in audits] == ["ERROR"], "停手的尝试不得落成 OK"
 
 
 # --------------------------------------------------------------------------- #
@@ -1276,13 +1254,12 @@ async def test_e04_retry_after_beyond_deadline_stops_within_budget(
 # --------------------------------------------------------------------------- #
 
 
-async def test_e04_5xx_retries_are_bounded_and_occupancy_stays_unknown(
+async def test_e04_5xx_is_not_retry_authorization_and_occupancy_stays_unknown(
     pool_tenant: PoolTenant,
     model_probe: tuple[ModelProbe, str],
     credentials: ObservingCredentialsClient,
 ) -> None:
-    """5xx 在重试预算内处理：次数用尽即终止；无法确认远端结束的尝试保留 UNKNOWN 占用。"""
-    from muad_agent_core.agent import RunnerModelError
+    """5xx 无法证明供方未处理，即使有剩余重试预算也保留原占用。"""
 
     probe, _ = model_probe
     probe.expect("500", "500", "500", "500")
@@ -1290,20 +1267,18 @@ async def test_e04_5xx_retries_are_bounded_and_occupancy_stays_unknown(
     provider = await _pool_provider(
         pool_tenant, credentials=credentials, run_id=run_id, probe_url=pool_tenant.base_url
     )
-    with pytest.raises(RunnerModelError):
+    with pytest.raises(ModelOutcomeUnknown):
         await _drive_runner(provider, deadline_ms=8000, retries=2)
 
-    assert len(probe.calls) == 3, "重试预算 = max_model_retries（含首次共 3 次）"
+    assert len(probe.calls) == 1
     leases = await _lease_rows(pool_tenant.tenant_id, run_id)
-    assert [lease["state"] for lease in leases] == ["UNKNOWN"] * 3
+    assert [lease["state"] for lease in leases] == ["UNKNOWN"]
     inflight, reserved = await _capacity_totals(pool_tenant.tenant_id, leases)
-    assert inflight == 3, "未知远端是否停止：不释放占用（不超发）"
+    assert inflight == 1, "未知远端是否停止：不释放占用（不超发）"
     assert reserved == sum(int(lease["reserved_tokens"]) for lease in leases)
     audits = await _audit_rows(pool_tenant.tenant_id, run_id)
     assert [(audit["status"], audit["retry_reason"]) for audit in audits] == [
-        ("RETRY", "UNAVAILABLE"),
-        ("RETRY", "UNAVAILABLE"),
-        ("RETRY", "UNAVAILABLE"),
+        ("ERROR", "UNAVAILABLE"),
     ]
 
 
@@ -1327,7 +1302,7 @@ async def test_image_stream_timeout_settles_unknown_with_audit_and_supersedes(
     )
     trace = pool._trace
     assert trace is not None
-    trace.begin()
+    trace.begin(uuid.uuid4())
     provider = _image_provider(pool, MODEL_NAME, pool_tenant.base_url)
     request = replace(
         _model_request(), messages=(ModelMessage(ModelRole.USER, ("read", _part(32, 32))),), timeout_sec=1
@@ -1341,12 +1316,12 @@ async def test_image_stream_timeout_settles_unknown_with_audit_and_supersedes(
     with pytest.raises(ModelUnavailableError):
         await provider.stream(request, collect)
     trace.close_round()
-    assert trace.begin().supersedes
+    assert trace.begin(uuid.uuid4()).supersedes
     assert deltas == ["partial-a"] and len(probe.calls) == 1
     leases = await _lease_rows(pool_tenant.tenant_id, run_id)
     assert [lease["state"] for lease in leases] == ["UNKNOWN"]
     audits = await _audit_rows(pool_tenant.tenant_id, run_id)
-    assert [(a["status"], a["retry_reason"]) for a in audits] == [("RETRY", "UNAVAILABLE")]
+    assert [(a["status"], a["retry_reason"]) for a in audits] == [("ERROR", "UNAVAILABLE")]
 
 
 async def test_e04_stream_break_terminates_without_mixing_another_round(
@@ -1355,8 +1330,6 @@ async def test_e04_stream_break_terminates_without_mixing_another_round(
     credentials: ObservingCredentialsClient,
 ) -> None:
     """断流（无收尾信号）按终止处理：不重试、不把另一 attempt 的回答拼到旧正文。"""
-    from muad_agent_core.agent import RunnerModelError
-
     probe, _ = model_probe
     probe.expect("break")
     run_id = await _seed_run(pool_tenant)
@@ -1368,7 +1341,7 @@ async def test_e04_stream_break_terminates_without_mixing_another_round(
     async def collect(text: str) -> None:
         deltas.append(text)
 
-    with pytest.raises(RunnerModelError):
+    with pytest.raises(ModelOutcomeUnknown):
         await _drive_runner(provider, deadline_ms=8000, retries=3, on_delta=collect)
 
     assert deltas == ["partial-a", "partial-b"], "已输出正文只出现一次，不得重放"
@@ -1393,7 +1366,6 @@ async def test_b225_reservation_estimate_scales_with_frozen_multiplier(
     probe, _ = model_probe
     run_id = await _seed_run(pool_tenant)
     text = "pool estimate " * 8
-    request = _model_request(text)
     reserved: dict[float, int] = {}
     for multiplier in (1.0, 4.0):
         provider = await _pool_provider(
@@ -1403,7 +1375,7 @@ async def test_b225_reservation_estimate_scales_with_frozen_multiplier(
             probe_url=pool_tenant.base_url,
             multiplier=multiplier,
         )
-        await provider.complete(request)
+        await provider.complete(_model_request(text))
         leases = await _lease_rows(pool_tenant.tenant_id, run_id)
         reserved[multiplier] = int(leases[-1]["reserved_tokens"])
 

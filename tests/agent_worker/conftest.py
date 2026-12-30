@@ -5,8 +5,8 @@ from dataclasses import dataclass
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory
+from muad_agent_worker.infrastructure.wakeup_hint import NullWakeupNotifier, Wakeup
 from muad_agent_worker.main import app
 from muad_common import SharedSettings
 from muad_contracts import (
@@ -15,6 +15,7 @@ from muad_contracts import (
     ScheduleGrantMaterials,
     ScheduleModelMaterials,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -315,3 +316,18 @@ async def client() -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client
+
+
+class RecordingNotifier(NullWakeupNotifier):
+    def __init__(self) -> None:
+        self.calls: list[Wakeup] = []
+
+    async def notify(self, purpose: Wakeup = Wakeup.SUBMITTED) -> None:
+        self.calls.append(purpose)
+
+
+@pytest.fixture
+def notifier(monkeypatch: pytest.MonkeyPatch) -> RecordingNotifier:
+    recorder = RecordingNotifier()
+    monkeypatch.setattr(app.state, "wakeup_notifier", recorder, raising=False)
+    return recorder

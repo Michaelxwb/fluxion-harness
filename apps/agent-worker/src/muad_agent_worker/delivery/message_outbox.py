@@ -18,12 +18,15 @@ from typing import Any
 from muad_api import inc_counter
 from muad_common import SharedSettings
 from muad_contracts import MessageDeliveryEnqueueRequest
-from muad_contracts.platform_settings import PlatformSettings
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettings,
+    PlatformSettingsClient,
+)
 from muad_logging import get_logger
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
 from ..application.schedule_attention import flag_schedule_attention
 from ..application.task_message_outbox import (
     OUTBOX_PENDING,

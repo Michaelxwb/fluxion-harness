@@ -16,20 +16,13 @@ import { DateTimeText } from '../../../components/common/DateTimeText';
 import { PaginationFooter } from '../../../components/common/PaginationFooter';
 import { endReasonLabel, FireStatusTag, ExecutionStatusTag, ModeTag, ScheduleStatusTag } from './labels';
 import { isNotFoundCode, type ScheduleListState } from './taskCenterState';
-import type { TaskCenterBadges } from '../types';
-
-/** 授权 Agent 的展示项（来自 WebChat 入口集合；页面只知道这些）。 */
-export interface AgentOption {
-  agent_id: string;
-  display_name: string;
-}
+import type { AgentOption, TaskCenterBadges } from '../types';
 
 const AGENT_ALL = '__ALL__';
 
 export interface ScheduleListPanelProps {
   /** 打开待处理视图（同一 Agent 范围）；徽标数字来自服务端。 */
   onOpenPending?(): void;
-  pendingCount?: number;
   state: ScheduleListState;
   /** 授权 Agent 集合；为空时不渲染过滤控件（页面仍按「全部授权 Agent」读取）。 */
   agents?: readonly AgentOption[];
@@ -40,7 +33,7 @@ export interface ScheduleListPanelProps {
   onPageSizeChange(pageSize: number): void;
 }
 
-function TaskCenterBadge(props: { badges: TaskCenterBadges | null; errorCode: string | null }) {
+export function TaskCenterBadge(props: { badges: TaskCenterBadges | null; errorCode: string | null }) {
   const { t } = useTranslation();
   if (props.errorCode !== null) {
     return (
@@ -62,18 +55,29 @@ function TaskCenterBadge(props: { badges: TaskCenterBadges | null; errorCode: st
   );
 }
 
-function AgentFilter(props: {
-  agents: readonly AgentOption[];
+export function AgentFilter(props: {
+  testId: string;
+  agents?: readonly AgentOption[];
   agentId: string | null;
   onChange(agentId: string | null): void;
 }) {
   const { t } = useTranslation();
+  if (!props.agents?.length) {
+    const all = t('chat.taskCenter.agentFilter.all');
+    return props.agentId === null ? (
+      <span className="chat-task-center-agent-scope" data-testid="chat-task-center-agent-scope">{all}</span>
+    ) : (
+      <Button theme="borderless" data-testid={props.testId} onClick={() => props.onChange(null)}>
+        {all}
+      </Button>
+    );
+  }
   return (
     <label className="chat-task-center-agent-filter">
       <span>{t('chat.taskCenter.agentFilter.label')}</span>
       <select
         className="chat-task-center-agent-select"
-        data-testid="chat-task-center-agent-filter"
+        data-testid={props.testId}
         value={props.agentId ?? AGENT_ALL}
         onChange={(event) =>
           props.onChange(event.target.value === AGENT_ALL ? null : event.target.value)
@@ -171,13 +175,51 @@ function ScheduleRow(props: {
   );
 }
 
+function ListFeedback(props: ScheduleListPanelProps) {
+  const { t } = useTranslation();
+  const { state } = props;
+  if (isNotFoundCode(state.errorCode)) {
+    return (
+      <div className="chat-task-center-state" data-testid="chat-task-center-not-found" role="alert">
+        {t('chat.taskCenter.error.notFound')}
+      </div>
+    );
+  }
+  if (state.errorCode !== null) {
+    return (
+      <>
+        <div className="chat-task-center-error" data-testid="chat-task-center-error">
+          <Banner type="danger" closeIcon={null} description={t('chat.taskCenter.error.list')} />
+          <Button size="small" data-testid="chat-task-center-retry" onClick={props.onRefresh}>
+            {t('chat.taskCenter.list.retry')}
+          </Button>
+        </div>
+        <p className="chat-task-center-error-code" data-testid="chat-task-center-error-code">
+          {t('chat.taskCenter.error.codeSuffix', { code: state.errorCode })}
+        </p>
+      </>
+    );
+  }
+  if (state.items.length > 0) return null;
+  if (state.phase === 'LOADING') {
+    return (
+      <div className="chat-task-center-loading" data-testid="chat-task-center-loading">
+        <Skeleton placeholder={<Skeleton.Paragraph rows={3} />} loading />
+      </div>
+    );
+  }
+  if (state.phase !== 'READY') return null;
+  return (
+    <div className="chat-task-center-empty" data-testid="chat-task-center-empty">
+      <Empty description={t('chat.taskCenter.empty')} />
+      <p>{t('chat.taskCenter.list.emptyHint')}</p>
+    </div>
+  );
+}
+
 export function ScheduleListPanel(props: ScheduleListPanelProps) {
   const { t } = useTranslation();
   const { state } = props;
-  const showError = state.errorCode !== null && !isNotFoundCode(state.errorCode);
-  const notFound = isNotFoundCode(state.errorCode);
-  const firstLoad = state.phase === 'LOADING' && state.items.length === 0;
-
   return (
     <section
       className="chat-task-center"
@@ -187,18 +229,18 @@ export function ScheduleListPanel(props: ScheduleListPanelProps) {
     >
       <header className="chat-task-center-header">
         <Typography.Title heading={5}>{t('chat.taskCenter.title')}</Typography.Title>
-        <TaskCenterBadge badges={state.badges} errorCode={state.badgesErrorCode} />
-        {props.agents === undefined || props.agents.length === 0 ? (
-          <span className="chat-task-center-agent-scope" data-testid="chat-task-center-agent-scope">
-            {t('chat.taskCenter.agentFilter.all')}
-          </span>
-        ) : (
-          <AgentFilter
-            agents={props.agents}
-            agentId={state.filters.agentId}
-            onChange={props.onAgentChange}
-          />
-        )}
+        {props.onOpenPending ? (
+          <Button theme="borderless" onClick={props.onOpenPending} data-testid="task-center-pending-entry">
+            {state.badges === null ? t('chat.taskCenter.pending.entry') : null}
+            <TaskCenterBadge badges={state.badges} errorCode={state.badgesErrorCode} />
+          </Button>
+        ) : <TaskCenterBadge badges={state.badges} errorCode={state.badgesErrorCode} />}
+        <AgentFilter
+          testId="chat-task-center-agent-filter"
+          agents={props.agents}
+          agentId={state.filters.agentId}
+          onChange={props.onAgentChange}
+        />
         <Button
           size="small"
           theme="borderless"
@@ -209,45 +251,7 @@ export function ScheduleListPanel(props: ScheduleListPanelProps) {
           {t('chat.taskCenter.list.refresh')}
         </Button>
       </header>
-
-      {notFound ? (
-        <div className="chat-task-center-state" data-testid="chat-task-center-not-found" role="alert">
-          {t('chat.taskCenter.error.notFound')}
-        </div>
-      ) : null}
-      {showError ? (
-        <div className="chat-task-center-error" data-testid="chat-task-center-error">
-          <Banner type="danger" closeIcon={null} description={t('chat.taskCenter.error.list')} />
-          {props.onOpenPending ? (
-            <Button onClick={props.onOpenPending} data-testid="task-center-pending-entry">
-              {t('chat.taskCenter.pending.entry')}
-              {props.pendingCount ? ` (${props.pendingCount})` : ''}
-            </Button>
-          ) : null}
-          <Button size="small" data-testid="chat-task-center-retry" onClick={props.onRefresh}>
-            {t('chat.taskCenter.list.retry')}
-          </Button>
-        </div>
-      ) : null}
-      {showError && state.errorCode !== null ? (
-        <p className="chat-task-center-error-code" data-testid="chat-task-center-error-code">
-          {t('chat.taskCenter.error.codeSuffix', { code: state.errorCode })}
-        </p>
-      ) : null}
-
-      {firstLoad ? (
-        <div className="chat-task-center-loading" data-testid="chat-task-center-loading">
-          <Skeleton placeholder={<Skeleton.Paragraph rows={3} />} loading />
-        </div>
-      ) : null}
-
-      {!firstLoad && !notFound && state.items.length === 0 ? (
-        <div className="chat-task-center-empty" data-testid="chat-task-center-empty">
-          <Empty description={t('chat.taskCenter.empty')} />
-          <p>{t('chat.taskCenter.list.emptyHint')}</p>
-        </div>
-      ) : null}
-
+      <ListFeedback {...props} />
       {state.items.length > 0 ? (
         <ul className="chat-schedule-list" data-testid="chat-schedule-list" role="list">
           {state.items.map((item) => (
@@ -255,7 +259,6 @@ export function ScheduleListPanel(props: ScheduleListPanelProps) {
           ))}
         </ul>
       ) : null}
-
       {state.items.length > 0 && state.pageSize > 0 ? (
         <PaginationFooter
           page={state.page}

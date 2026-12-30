@@ -23,6 +23,7 @@ from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import ModelCallEvidence
 from muad_agent_runtime.main import app as runtime_app
 from muad_contracts import (
+    FrozenMember,
     TaskCallSettlement,
     TaskCapacityOwner,
     TaskCapacityReservationRequest,
@@ -120,11 +121,9 @@ def _task_body(seed: MemberSeed, execution_id: uuid.UUID, *,
     return TaskCapacityReservationRequest(
         call_attempt_id=attempt or uuid.uuid4(),
         model_id=seed.model_id,
-        deployment_id=seed.deployment_id,
-        credential_id=seed.credential_id,
-        credential_revision=1,
-        key_resource_id=seed.key_resource_id,
-        quota_group_id=seed.quota_group_id,
+        members=(FrozenMember(
+            deployment_id=seed.deployment_id, credential_id=seed.credential_id, revision=1,
+        ),),
         owner=TaskCapacityOwner(task_execution_id=execution_id),
         deadline_at=deadline or future(180),
         reserved_tokens=32,
@@ -500,3 +499,31 @@ async def test_api_renew_settle_rtt_and_internal_context_single_lua() -> None:
     assert release.state == "SETTLED" and release.released is True
     assert counting.get_routing_calls == 2
     assert counting.lua_calls == ["RESERVE", "RENEW", "RENEW", "SETTLE"]
+
+
+async def test_task_reserve_skips_whole_small_group_and_accounts_only_selected_key(
+    api_client: httpx.AsyncClient,
+) -> None:
+    tenant = f"api-{uuid.uuid4().hex[:16]}"
+    model_id = await seed_model(tenant)
+    small = await seed_quota_group(tenant, max_inflight=5, tpm=3191)
+    fits = await seed_quota_group(tenant, max_inflight=5, tpm=3192)
+    seeds = [await seed_member(tenant, model_id, quota_group_id=group) for group in (small, small, fits)]
+    await ready_control(tenant)
+    actor = uuid.uuid4()
+    execution = await insert_execution(tenant, actor_user_id=actor)
+    headers = _headers(tenant, actor=actor)
+    body = _task_body(seeds[0], execution)
+    body["members"] = [_task_body(seed, execution)["members"][0] for seed in seeds[:2]]
+    body["reserved_tokens"] = 3192
+    denied = await api_client.post(TASK_PATH, headers=headers, json=body)
+    assert denied.status_code == 503
+    assert denied.json()["data"]["reason"] == "REQUEST_TOO_LARGE"
+    assert await _evidence(uuid.UUID(body["call_attempt_id"])) is None
+    body["members"].extend(_task_body(seeds[2], execution)["members"])
+    granted = await api_client.post(TASK_PATH, headers=headers, json=body)
+    assert granted.status_code == 200
+    assert granted.json()["data"]["member_index"] == 2
+    record = await _evidence(uuid.UUID(body["call_attempt_id"]))
+    assert record is not None and record.key_resource_id == seeds[2].key_resource_id
+    assert record.quota_group_id == fits and record.reserved_tokens == 3192

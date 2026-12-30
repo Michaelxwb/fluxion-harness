@@ -1,7 +1,7 @@
 """压缩配置与模型池执行策略的读取缝：平台设置快照（调用方在边界取好）+ Agent 覆盖 + 默认值。
 
-ADR-03：**不保留任何进程内设置缓存**——平台设置快照在业务操作边界取一次（Runtime 是 Run
-创建事务内），随调用栈显式传入 `platform_overrides`，解析结果立即冻结进 `policy_json`。
+ADR-03：**不保留任何进程内设置缓存**——平台设置快照在业务操作边界取一次（Runtime 在 Run
+创建事务前取齐），同次受理复用校验结果，执行策略冻结进 `policy_json`。
 因此「保存后等一会儿才生效」的 TTL 语义被彻底删除；在飞的 Run 用的仍是它自己那份冻结值。
 
 模型池策略（设计 §3.7 `model_pool` / `capacity` 两组里 Run 冻结的叶）走同一条缝：路由五叶
@@ -22,11 +22,12 @@ from muad_contracts.platform_settings import (
     CompactionConfigError,
     CompactionSettings,
     LearningSettings,
+    PlatformSettings,
     PlatformSettingsError,
+    default_platform_settings,
     merge_compaction_payload,
     parse_compaction_settings,
     parse_frozen_compaction_settings,
-    parse_platform_settings,
     validate_history_budget_tokens,
 )
 
@@ -61,15 +62,9 @@ class FrozenLearning:
     eval_max_items_per_case: int = 10
 
 
-def frozen_learning_payload(document: Mapping[str, Any] | None) -> dict[str, Any]:
-    """平台设置快照 → 冻进 policy_json 的 learning 段（按 schema 默认补齐）。"""
-    settings = parse_platform_settings(document or {})
-    return asdict(settings.learning)
-
-
-def frozen_learning_from_settings(settings: LearningSettings) -> FrozenLearning:
-    """平台设置（新建 Run 边界）→ 冻结形态，供 ExecutionDefaults 注入。"""
-    return learning_of({LEARNING_POLICY_KEY: asdict(settings)})
+def frozen_learning_payload(settings: LearningSettings) -> dict[str, object]:
+    """保留完整的学习设置，包括执行器不直接消费的信号检测和验证开关。"""
+    return asdict(settings)
 
 
 def learning_of(policy_json: Mapping[str, Any] | None) -> FrozenLearning:
@@ -132,14 +127,9 @@ class PoolExecutionPolicy:
         )
 
 
-def resolve_pool_execution_policy(
-    platform_overrides: Mapping[str, Any] | None,
-) -> PoolExecutionPolicy:
-    """从平台设置快照解析模型池路由与模型等待预算；缺省回落 schema 默认，非法显式报错。
-
-    与压缩配置同一条纪律：坏值/未知键由 `parse_platform_settings` 显式拒绝，绝不静默回退。
-    """
-    parsed = parse_platform_settings(platform_overrides)
+def resolve_pool_execution_policy(settings: PlatformSettings | None) -> PoolExecutionPolicy:
+    """从已校验的平台设置提取模型池路由与等待预算。直构快照使用 schema 默认。"""
+    parsed = settings if settings is not None else default_platform_settings()
     pool = parsed.model_pool
     return PoolExecutionPolicy(
         dispatch_epoch_sec=pool.dispatch_epoch_sec,
@@ -224,17 +214,19 @@ def _require_wait_timeout(policy: Mapping[str, Any]) -> int:
 def resolve_compaction_settings(
     agent_runtime_config: Mapping[str, Any] | None,
     *,
-    platform_overrides: Mapping[str, Any] | None,
+    platform_overrides: object,
     model_context_window_min_tokens: int | None = None,
 ) -> CompactionSettings:
     """把**平台设置快照**（`compaction` 分组）与 Agent 显式覆盖合并成完整压缩配置。
 
-    `platform_overrides` 由调用方在业务边界取好（Runtime = `_create_run` 事务内）；
+    `platform_overrides` 由调用方在业务边界取好（Runtime 在受理写事务前）；
     Agent 的 `runtime_config.budget.compaction` 优先级更高。非法配置显式报错。
     """
     budget = (agent_runtime_config or {}).get("budget") or {}
     if not isinstance(budget, Mapping):
         raise CompactionConfigError("runtime_config.budget 必须是对象")
+    if platform_overrides is not None and not isinstance(platform_overrides, Mapping):
+        raise CompactionConfigError("platform compaction must be an object")
     payload = merge_compaction_payload(base=platform_overrides, override=budget.get("compaction"))
     settings = parse_compaction_settings(payload)
     validate_history_budget_tokens(

@@ -10,39 +10,36 @@
  * 点下载、点刷新）——没有定时器、没有 SSE、切走即卸载。
  */
 
-import { Typography } from '@douyinfe/semi-ui';
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { Button, Typography } from '@douyinfe/semi-ui';
+import { useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
-import { createActionsController, type ActionsPort } from './actionsState';
+import { CHAT_AUTH_SCOPE, chatContextForScope } from '../../../api/authScope';
+import { createActionsController } from './actionsState';
 import { BackgroundTaskDetailPanel } from './BackgroundTaskDetailPanel';
 import { BackgroundTaskListPanel } from './BackgroundTaskListPanel';
 import {
   createBackgroundTaskDetailController,
-  createBackgroundTaskListController
+  createBackgroundTaskListController,
+  emptyBackgroundTaskDetailState
 } from './backgroundState';
-import { createPendingController, type PendingPort } from './pendingState';
+import { createPendingController } from './pendingState';
 import { PendingPanel } from './PendingPanel';
 import { createTaskCenterClient } from '../services/taskCenterApi';
-import type { TaskArtifact, TaskCenterClient } from '../types';
-import {
-  browserArtifactEnvironment,
-  createArtifactDownloadController
-} from './artifactDownload';
+import { createArtifactDownloadController } from './artifactDownload';
 import { ScheduleDetailPanel } from './ScheduleDetailPanel';
-import { ScheduleListPanel, type AgentOption } from './ScheduleListPanel';
+import { ScheduleListPanel, TaskCenterBadge } from './ScheduleListPanel';
 import {
   createScheduleDetailController,
-  createScheduleListController
+  createScheduleListController,
+  emptyScheduleDetailState
 } from './taskCenterState';
-import { parseTaskCenterQuery } from './taskCenterRoute';
+import { backgroundTaskPath, parseTaskCenterQuery } from './taskCenterRoute';
 
 export interface WebchatTaskCenterPageProps {
   /** `/chat/tasks/:scheduleId` 的深链目标；列表态为 null。 */
   scheduleId?: string | null;
-  /** 授权 Agent 集合（来自 WebChat 入口）；缺省不渲染过滤控件，读取仍是全部授权 Agent。 */
-  agents?: readonly AgentOption[];
   /** `pending` = 待处理过滤视图（`/chat/tasks?view=pending`）；列表态为 null。 */
   view?: 'pending' | null;
   /** 回到对话：复用离开任务前的入口/会话位置，可额外合并 `draft` 等导航参数。 */
@@ -86,373 +83,213 @@ function TaskCenterGroups(props: {
   );
 }
 
+function createViews() {
+  const port = createTaskCenterClient({ includeAgents: true });
+  const downloads = createArtifactDownloadController({ port });
+  return {
+    list: createScheduleListController({ port }),
+    detail: createScheduleDetailController({ port, onExecutionChange: downloads.reset }),
+    backgroundList: createBackgroundTaskListController({ port }),
+    backgroundDetail: createBackgroundTaskDetailController({ port, onExecutionChange: downloads.reset }),
+    downloads,
+    pending: createPendingController({ port }),
+    actions: createActionsController({ port })
+  };
+}
+
+type Views = ReturnType<typeof createViews>;
+
+function PendingView({ pending, actions, list }: Pick<Views, 'pending' | 'actions' | 'list'>) {
+  const navigate = useNavigate();
+  const { t } = useTranslation();
+  const state = useSyncExternalStore(pending.subscribe, pending.snapshot);
+  useEffect(() => {
+    void pending.setAgentId(list.snapshot().filters.agentId);
+    return () => pending.invalidate();
+  }, [pending, list]);
+
+  return (
+    <section className="chat-task-center">
+      <header className="chat-task-center-header">
+        <Button onClick={() => navigate('/chat/tasks')} data-testid="task-center-pending-back">
+          {t('chat.taskCenter.detail.back')}
+        </Button>
+        <TaskCenterBadge badges={state.badges} errorCode={state.badgesErrorCode} />
+      </header>
+      <PendingPanel
+        state={state}
+        onRespond={(id, response, key) => void pending.respond(id, response, key)}
+        onRefresh={() => void pending.refresh()}
+        onPage={(page) => void pending.setPage(page)}
+        onResume={(id) => void actions.run(id, 'resume', { idempotencyKey: `resume-${id}` })}
+        onOpenSchedule={(id) => navigate(`/chat/tasks/${id}`)}
+      />
+    </section>
+  );
+}
+
+function ScheduleView(props: {
+  views: Views;
+  scheduleId: string;
+  onOpenConversation: WebchatTaskCenterPageProps['onOpenConversation'];
+}) {
+  const navigate = useNavigate();
+  const { detail, list, downloads, actions } = props.views;
+  const { scheduleId } = props;
+  const agentId = list.snapshot().filters.agentId;
+  const state = useSyncExternalStore(detail.subscribe, detail.snapshot);
+  const files = useSyncExternalStore(downloads.subscribe, downloads.snapshot);
+  const actionState = useSyncExternalStore(actions.subscribe, actions.snapshot);
+  useEffect(() => {
+    void detail.open(scheduleId, agentId);
+    return () => detail.invalidate();
+  }, [scheduleId, agentId, detail]);
+
+  return (
+    <ScheduleDetailPanel
+      state={state.scheduleId === scheduleId ? state : emptyScheduleDetailState()}
+      downloads={files}
+      onBack={() => navigate('/chat/tasks')}
+      onRefresh={() => void detail.refresh()}
+      onFirePage={(page) => void detail.loadFires(page)}
+      onOpenExecution={(id) => void detail.openExecution(id)}
+      onCloseExecution={() => detail.closeExecution()}
+      onDownloadArtifact={downloads.download}
+      actions={{
+        state: actionState,
+        onAction: (action, scope) => void actions.run(scheduleId, action, {
+          scope, idempotencyKey: `${action}-${scheduleId}`
+        }),
+        onRecreate: () => props.onOpenConversation(),
+        onEdit: () => {
+          const name = state.detail?.name ?? '';
+          props.onOpenConversation({ draft: `修改任务 ${name}：` });
+        }
+      }}
+      onOpenPending={() => navigate('/chat/tasks?view=pending')}
+    />
+  );
+}
+
+function BackgroundView(props: {
+  views: Views;
+  taskId: string;
+  onOpen(taskId?: string): void;
+}) {
+  const { backgroundDetail: detail, downloads } = props.views;
+  const state = useSyncExternalStore(detail.subscribe, detail.snapshot);
+  const files = useSyncExternalStore(downloads.subscribe, downloads.snapshot);
+  useEffect(() => {
+    void detail.open(props.taskId);
+    return () => detail.invalidate();
+  }, [props.taskId, detail]);
+
+  return (
+    <BackgroundTaskDetailPanel
+      state={state.taskId === props.taskId ? state : emptyBackgroundTaskDetailState()}
+      downloads={files}
+      agents={props.views.backgroundList.snapshot().agents}
+      onBack={() => props.onOpen()}
+      onBackToParent={props.onOpen}
+      onRefresh={detail.refresh}
+      onChildPage={detail.loadChildrenPage}
+      onSelectChild={detail.selectChild}
+      onClearChild={detail.clearChild}
+      onRetryChild={detail.retryChild}
+      onDownloadArtifact={downloads.download}
+    />
+  );
+}
+
+function BackgroundList(props: {
+  list: Views['backgroundList'];
+  onOpen(taskId: string): void;
+}) {
+  const { list } = props;
+  const state = useSyncExternalStore(list.subscribe, list.snapshot);
+  useEffect(() => {
+    void list.load();
+    return () => list.invalidate();
+  }, [list]);
+  return (
+    <BackgroundTaskListPanel
+      state={state}
+      agents={state.agents}
+      onOpen={props.onOpen}
+      onPage={list.setPage}
+      onPageSizeChange={list.setPageSize}
+      onAgentChange={(agentId) => void list.setFilter({ agentId })}
+      onRefresh={list.refresh}
+    />
+  );
+}
+
+function ScheduleList({ list }: Pick<Views, 'list'>) {
+  const navigate = useNavigate();
+  const state = useSyncExternalStore(list.subscribe, list.snapshot);
+  useEffect(() => {
+    void list.load();
+    return () => list.invalidate();
+  }, [list]);
+  return (
+    <ScheduleListPanel
+      onOpenPending={() => navigate('/chat/tasks?view=pending')}
+      state={state}
+      agents={state.agents}
+      onRefresh={list.refresh}
+      onOpen={(id) => navigate(`/chat/tasks/${id}`)}
+      onAgentChange={(agentId) => void list.setFilter({ agentId })}
+      onPageChange={list.setPage}
+      onPageSizeChange={list.setPageSize}
+    />
+  );
+}
+
 export function WebchatTaskCenterPage(props: WebchatTaskCenterPageProps): ReactNode {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
   const scheduleId = props.scheduleId ?? null;
   const route = parseTaskCenterQuery(location.search, scheduleId);
-  const pendingView = route.pending || props.view === 'pending';
-  const backgroundView = route.background;
-  const backgroundTaskId = route.backgroundTaskId;
-  const clientRef = useRef<TaskCenterClient | null>(null);
-  if (clientRef.current === null) clientRef.current = createTaskCenterClient();
-  const client = clientRef.current;
+  const context = chatContextForScope(CHAT_AUTH_SCOPE);
+  const views = useMemo(createViews, [context]);
+  useEffect(() => () => {
+    for (const view of Object.values(views)) view.dispose();
+  }, [views]);
 
-  const list = useMemo(
-    () => createScheduleListController({ port: client }),
-    [client]
-  );
-  const detail = useMemo(
-    () => createScheduleDetailController({ port: client }),
-    [client]
-  );
-  const backgroundList = useMemo(
-    () => createBackgroundTaskListController({ port: client }),
-    [client]
-  );
-  const backgroundDetail = useMemo(
-    () => createBackgroundTaskDetailController({ port: client }),
-    [client]
-  );
-  const pending = useMemo(
-    () => createPendingController({ port: client as PendingPort }),
-    [client]
-  );
-  const actions = useMemo(
-    () => createActionsController({ port: client as ActionsPort }),
-    [client]
-  );
-  const pendingState = useSyncExternalStore(pending.subscribe, pending.snapshot);
-  const actionsState = useSyncExternalStore(actions.subscribe, actions.snapshot);
-  const backgroundListState = useSyncExternalStore(backgroundList.subscribe, backgroundList.snapshot);
-  const backgroundDetailState = useSyncExternalStore(
-    backgroundDetail.subscribe,
-    backgroundDetail.snapshot
-  );
-  const downloads = useMemo(
-    () =>
-      createArtifactDownloadController({
-        port: client,
-        environment: browserArtifactEnvironment()
-      }),
-    [client]
-  );
-
-  const listState = useSyncExternalStore(list.subscribe, list.snapshot);
-  const detailState = useSyncExternalStore(detail.subscribe, detail.snapshot);
-  const downloadState = useSyncExternalStore(downloads.subscribe, downloads.snapshot);
-
-  useEffect(
-    () => () => {
-      list.dispose();
-      detail.dispose();
-      backgroundList.dispose();
-      backgroundDetail.dispose();
-      downloads.dispose();
-      pending.dispose();
-      actions.dispose();
-    },
-    [list, detail, backgroundList, backgroundDetail, downloads, pending, actions]
-  );
-
-  // 待处理视图：与列表同一 Agent 范围，独立分页；切走时不轮询。
-  useEffect(() => {
-    if (!pendingView) return;
-    void pending.load();
-  }, [pendingView, pending]);
-
-  // 列表态：进入/返回列表时读取当前筛选；详情态不读列表（避免两套事实互相覆盖）。
-  useEffect(() => {
-    if (pendingView || backgroundView || scheduleId !== null) return;
-    void list.load();
-  }, [pendingView, backgroundView, scheduleId, list]);
-
-  // 后台列表：只在分组可见且没有详情目标时读取一次；翻页/过滤才再读。
-  useEffect(() => {
-    if (!backgroundView || backgroundTaskId !== null) return;
-    void backgroundList.load();
-  }, [backgroundView, backgroundTaskId, backgroundList]);
-
-  // 后台详情：深链与列表点击走同一入口；换目标时丢弃旧目标的在途响应。
-  useEffect(() => {
-    if (!backgroundView || backgroundTaskId === null) return;
-    void backgroundDetail.open(backgroundTaskId);
-  }, [backgroundView, backgroundTaskId, backgroundDetail]);
-
-  // 详情态：深链或列表点击都走同一入口；换 Schedule 时丢弃旧目标的在途响应。
-  const agentId = listState.filters.agentId;
-  useEffect(() => {
-    if (scheduleId === null) return;
-    void detail.open(scheduleId, agentId);
-  }, [scheduleId, agentId, detail]);
-
-  const handleOpen = useCallback(
-    (target: string) => {
-      navigate(`/chat/tasks/${target}`);
-    },
-    [navigate]
-  );
-
-  const handleBack = useCallback(() => {
-    navigate('/chat/tasks');
-  }, [navigate]);
-
-  const handleRefresh = useCallback(() => {
-    if (scheduleId === null) {
-      void list.refresh();
-      return;
-    }
-    void detail.refresh();
-  }, [scheduleId, list, detail]);
-
-  const handleAgentChange = useCallback(
-    (nextAgentId: string | null) => {
-      void list.setFilter({ agentId: nextAgentId });
-    },
-    [list]
-  );
-
-  const handlePageChange = useCallback(
-    (page: number) => {
-      void list.setPage(page);
-    },
-    [list]
-  );
-
-  const handlePageSizeChange = useCallback(
-    (pageSize: number) => {
-      void list.setPageSize(pageSize);
-    },
-    [list]
-  );
-
-  const handleFirePage = useCallback(
-    (page: number) => {
-      void detail.loadFires(page);
-    },
-    [detail]
-  );
-
-  const handleOpenExecution = useCallback(
-    (executionId: string) => {
-      // 换执行 = 换产物身份：先丢弃上一份下载状态与兜底释放 URL。
-      downloads.reset();
-      void detail.openExecution(executionId);
-    },
-    [detail, downloads]
-  );
-
-  const handleCloseExecution = useCallback(() => {
-    downloads.reset();
-    detail.closeExecution();
-  }, [detail, downloads]);
-
-  const handleDownloadArtifact = useCallback(
-    (artifact: TaskArtifact) => {
-      downloads.download(artifact);
-    },
-    [downloads]
-  );
-
-  const handleSelectGroup = useCallback(
-    (group: TaskCenterGroup) => {
-      navigate(group === 'background' ? '/chat/tasks?view=background' : '/chat/tasks');
-    },
-    [navigate]
-  );
-
-  const handleBackgroundOpen = useCallback(
-    (taskId: string) => {
-      downloads.reset();
-      navigate(`/chat/tasks?view=background&taskId=${encodeURIComponent(taskId)}`);
-    },
-    [downloads, navigate]
-  );
-
-  const handleBackgroundBack = useCallback(() => {
-    downloads.reset();
-    navigate('/chat/tasks?view=background');
-  }, [downloads, navigate]);
-
-  const handleBackgroundParent = useCallback(
-    (parentId: string) => {
-      downloads.reset();
-      navigate(`/chat/tasks?view=background&taskId=${encodeURIComponent(parentId)}`);
-    },
-    [downloads, navigate]
-  );
-
-  const handleBackgroundRefresh = useCallback(() => {
-    if (backgroundTaskId === null) {
-      void backgroundList.refresh();
-      return;
-    }
-    void backgroundDetail.refresh();
-  }, [backgroundTaskId, backgroundList, backgroundDetail]);
-
-  const handleBackgroundPage = useCallback(
-    (page: number) => {
-      void backgroundList.setPage(page);
-    },
-    [backgroundList]
-  );
-
-  const handleBackgroundPageSize = useCallback(
-    (pageSize: number) => {
-      void backgroundList.setPageSize(pageSize);
-    },
-    [backgroundList]
-  );
-
-  const handleBackgroundAgentChange = useCallback(
-    (nextAgentId: string | null) => {
-      void backgroundList.setFilter({ agentId: nextAgentId });
-    },
-    [backgroundList]
-  );
-
-  const handleBackgroundChildPage = useCallback(
-    (page: number) => {
-      void backgroundDetail.loadChildrenPage(page);
-    },
-    [backgroundDetail]
-  );
-
-  const handleBackgroundSelectChild = useCallback(
-    (childId: string) => {
-      downloads.reset();
-      void backgroundDetail.selectChild(childId);
-    },
-    [downloads, backgroundDetail]
-  );
-
-  const handleBackgroundClearChild = useCallback(() => {
-    downloads.reset();
-    backgroundDetail.clearChild();
-  }, [downloads, backgroundDetail]);
-
-  const handleBackgroundRetryChild = useCallback(() => {
-    void backgroundDetail.retryChild();
-  }, [backgroundDetail]);
-
-  const navigateToPending = useCallback(() => {
-    navigate('/chat/tasks?view=pending');
-  }, [navigate]);
-
-  const handleRespond = useCallback(
-    (interactionId: string, response: Record<string, unknown>, idempotencyKey: string) => {
-      void pending.respond(interactionId, response, idempotencyKey);
-    },
-    [pending]
-  );
-
-  const handleResumeFromPending = useCallback(
-    (target: string) => {
-      void actions.run(target, 'resume', { idempotencyKey: `resume-${target}` });
-    },
-    [actions]
-  );
-
-  if (pendingView) {
+  const openBackground = (taskId?: string) => {
+    views.downloads.reset();
+    navigate(backgroundTaskPath(taskId));
+  };
+  if (route.pending || props.view === 'pending') {
+    return <PendingView pending={views.pending} actions={views.actions} list={views.list} />;
+  }
+  if (scheduleId !== null) {
     return (
-      <PendingPanel
-        state={pendingState}
-        onRespond={handleRespond}
-        onRefresh={() => void pending.refresh()}
-        onPage={(page) => void pending.setPage(page)}
-        onResume={handleResumeFromPending}
-        onOpenSchedule={handleOpen}
+      <ScheduleView views={views} scheduleId={scheduleId} onOpenConversation={props.onOpenConversation} />
+    );
+  }
+  if (route.backgroundTaskId !== null) {
+    return (
+      <BackgroundView
+        views={views} taskId={route.backgroundTaskId} onOpen={openBackground}
       />
     );
   }
-
-  if (backgroundView) {
-    if (backgroundTaskId !== null) {
-      return (
-        <BackgroundTaskDetailPanel
-          state={backgroundDetailState}
-          downloads={downloadState}
-          agents={props.agents}
-          onBack={handleBackgroundBack}
-          onBackToParent={handleBackgroundParent}
-          onRefresh={handleBackgroundRefresh}
-          onChildPage={handleBackgroundChildPage}
-          onSelectChild={handleBackgroundSelectChild}
-          onClearChild={handleBackgroundClearChild}
-          onRetryChild={handleBackgroundRetryChild}
-          onDownloadArtifact={handleDownloadArtifact}
-        />
-      );
-    }
-    return (
-      <div className="chat-task-center-shell">
-        <header className="chat-task-center-page-header">
-          <Typography.Title heading={4}>{t('chat.taskCenter.label')}</Typography.Title>
-        </header>
-        <TaskCenterGroups active="background" onSelect={handleSelectGroup} />
-        <BackgroundTaskListPanel
-          state={backgroundListState}
-          agents={props.agents}
-          onOpen={handleBackgroundOpen}
-          onPage={handleBackgroundPage}
-          onPageSizeChange={handleBackgroundPageSize}
-          onAgentChange={handleBackgroundAgentChange}
-          onRefresh={handleBackgroundRefresh}
-        />
-      </div>
-    );
-  }
-
-  if (scheduleId === null) {
-    return (
-      <div className="chat-task-center-shell">
-        <header className="chat-task-center-page-header">
-          <Typography.Title heading={4}>{t('chat.taskCenter.label')}</Typography.Title>
-        </header>
-        <TaskCenterGroups active="schedule" onSelect={handleSelectGroup} />
-        <ScheduleListPanel
-          onOpenPending={() => navigate('/chat/tasks?view=pending')}
-          pendingCount={listState.badges?.pending_human ?? 0}
-          state={listState}
-          agents={props.agents}
-          onRefresh={handleRefresh}
-          onOpen={handleOpen}
-          onAgentChange={handleAgentChange}
-          onPageChange={handlePageChange}
-          onPageSizeChange={handlePageSizeChange}
-        />
-      </div>
-    );
-  }
-
   return (
-    <ScheduleDetailPanel
-      state={detailState}
-      downloads={downloadState}
-      onBack={handleBack}
-      onRefresh={handleRefresh}
-      onFirePage={handleFirePage}
-      onOpenExecution={handleOpenExecution}
-      onCloseExecution={handleCloseExecution}
-      onDownloadArtifact={handleDownloadArtifact}
-      actions={{
-        state: actionsState,
-        onAction: (
-          action: 'pause' | 'resume' | 'cancel',
-          scope?: 'FUTURE_ONLY' | 'ALL_ACTIVE'
-        ) =>
-          void actions.run(scheduleId as string, action, {
-            scope,
-            idempotencyKey: `${action}-${scheduleId}`
-          }),
-        onRecreate: () => props.onOpenConversation(),
-        onEdit: () => {
-          const name = detailState.detail?.name ?? '';
-          props.onOpenConversation({ draft: `修改任务 ${name}：` });
-        }
-      }}
-      onOpenPending={navigateToPending}
-    />
+    <div className="chat-task-center-shell">
+      <header className="chat-task-center-page-header">
+        <Typography.Title heading={4}>{t('chat.taskCenter.label')}</Typography.Title>
+      </header>
+      <TaskCenterGroups
+        active={route.background ? 'background' : 'schedule'}
+        onSelect={(group) => navigate(group === 'background' ? backgroundTaskPath() : '/chat/tasks')}
+      />
+      {route.background ? (
+        <BackgroundList list={views.backgroundList} onOpen={openBackground} />
+      ) : (
+        <ScheduleList list={views.list} />
+      )}
+    </div>
   );
 }

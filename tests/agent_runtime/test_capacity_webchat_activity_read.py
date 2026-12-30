@@ -44,7 +44,7 @@ from typing import Any
 import httpx
 import pytest
 import sqlalchemy as sa
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.channel_notification_queries import (
     ChannelNotificationQueryService,
@@ -63,7 +63,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService, RunStart
 from muad_agent_runtime.infrastructure import db as runtime_db
@@ -88,6 +87,7 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_contracts.webchat_events import WebchatTaskResultRegistration
 from muad_message_delivery import task_result_key
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -713,6 +713,9 @@ async def test_b264_incremental_pagination_by_feed_seq_has_no_skips(
 
     offset = await _list_notifications(client, tenant, after_seq=0, page=2, page_size=2)
     assert [item["seq"] for item in offset["items"]] == [3, 4], "offset 页与水位语义一致"
+    empty = await _list_notifications(client, tenant, after_seq=2, page=3, page_size=2)
+    assert empty["items"] == [] and empty["total"] == 3
+    assert empty["next_seq"] == empty["through_seq"] == empty["unread_count"] == 5
 
     # 新提交只出现在既有水位之后：增量读取不回溯、不跳过
     extra_run = await _seed_run(tenant, conversation_id)
@@ -751,10 +754,9 @@ async def test_b264_idle_cursor_skips_count_and_page_queries(
     assert idle["items"] == []
     assert idle["next_seq"] == idle["through_seq"] == first["through_seq"]
     assert idle["unread_count"] == first["unread_count"]
-    assert len(statements) == 2, (
-        "空闲轮询只允许水位 + 未读两条 SELECT（不再 count/page 全跑）；"
-        f"实际 {len(statements)} 条：{statements}"
-    )
+    assert len(statements) == 1
+    snapshot = statements[0].lower()
+    assert "channel_notification_feed" in snapshot and "read_at is null" in snapshot
 
 
 async def test_b264_projection_is_safe_and_carries_public_refs(
@@ -1131,9 +1133,39 @@ async def test_b03_notification_seq_advances_in_user_commit_order(
 # --------------------------------------------------------------------------------------
 
 
+async def _assert_tail_sequence(
+    tenant: ActivityTenant, supervisor: ExecutionSupervisor, run_id: uuid.UUID
+) -> None:
+    async with _service(tenant, supervisor) as service:
+        replay = await service.tail_run_events(run_id, tenant.tenant_id)
+    events = await _drain(replay)
+    tail_seqs = [event.seq for event in events]
+    assert tail_seqs == sorted(tail_seqs) and len(set(tail_seqs)) == len(tail_seqs)
+    assert events[-1].type == "run.completed"
+    stream_rows = await _run_stream_rows(run_id)
+    assert tail_seqs == [row.seq for row in stream_rows], "追尾无跳过：与持久流事件逐一对应"
+
+
+async def _page_at_watermark(
+    client: AsyncClient, tenant: ActivityTenant, conversation_id: uuid.UUID,
+    watermark: int, *, number: int, size: int,
+) -> Response:
+    return await client.get(
+        MESSAGES_PATH.format(conversation_id=conversation_id),
+        headers=_headers(tenant),
+        params={
+            "user_id": str(tenant.platform_user_id),
+            "agent_ids": str(tenant.agent_id),
+            "page": number,
+            "page_size": size,
+            "through_seq": watermark,
+        },
+    )
+
+
 async def test_b03_event_tailing_and_history_pagination_do_not_skip(
     client: AsyncClient, activity_tenant: ActivityTenant
-):
+) -> None:
     """冻结水位的消息分页无跳过/重复；Run 事件追尾按 seq 严格递增；新提交不移动旧水位。"""
     tenant = activity_tenant
     supervisor = ExecutionSupervisor()
@@ -1148,17 +1180,8 @@ async def test_b03_event_tailing_and_history_pagination_do_not_skip(
     seen: list[dict[str, Any]] = []
     page = 1
     while True:
-        response = await client.get(
-            MESSAGES_PATH.format(conversation_id=conversation_id),
-            headers=_headers(tenant),
-            params={
-                "user_id": str(tenant.platform_user_id),
-                "agent_id": str(tenant.agent_id),
-                "entry_id": str(tenant.entry_id),
-                "page": page,
-                "page_size": 1,
-                "through_seq": watermark,
-            },
+        response = await _page_at_watermark(
+            client, tenant, conversation_id, watermark, number=page, size=1
         )
         assert response.status_code == 200, response.text
         view = response.json()["data"]
@@ -1171,29 +1194,13 @@ async def test_b03_event_tailing_and_history_pagination_do_not_skip(
     assert len({item["event_id"] for item in seen}) == len(seen), "历史分页不得重复"
     assert {item["event_id"] for item in seen} == {str(row.id) for row in visible}
 
-    async with _service(tenant, supervisor) as service:
-        replay = await service.tail_run_events(started.run_id, tenant.tenant_id)
-    events = await _drain(replay)
-    tail_seqs = [event.seq for event in events]
-    assert tail_seqs == sorted(tail_seqs) and len(set(tail_seqs)) == len(tail_seqs)
-    assert events[-1].type == "run.completed"
-    stream_rows = await _run_stream_rows(started.run_id)
-    assert tail_seqs == [row.seq for row in stream_rows], "追尾无跳过：与持久流事件逐一对应"
+    await _assert_tail_sequence(tenant, supervisor, started.run_id)
 
     # 新一轮提交不移动已冻结水位，也不让旧页出现跳过/重复
     second = await _start(tenant, conversation_id, supervisor)
     await _drain(second)
-    frozen = await client.get(
-        MESSAGES_PATH.format(conversation_id=conversation_id),
-        headers=_headers(tenant),
-        params={
-            "user_id": str(tenant.platform_user_id),
-            "agent_id": str(tenant.agent_id),
-            "entry_id": str(tenant.entry_id),
-            "page": 1,
-            "page_size": 10,
-            "through_seq": watermark,
-        },
+    frozen = await _page_at_watermark(
+        client, tenant, conversation_id, watermark, number=1, size=10
     )
     assert frozen.status_code == 200, frozen.text
     frozen_view = frozen.json()["data"]
@@ -1203,12 +1210,32 @@ async def test_b03_event_tailing_and_history_pagination_do_not_skip(
     ], "冻结水位不受新提交影响"
 
 
+async def _assert_feed_cursor_isolation(client: AsyncClient, tenant: ActivityTenant) -> None:
+    other_user = uuid.uuid4()
+    # 用户 feed 游标只在自己流内有效：他用户的水位在本用户 feed 上显式拒绝
+    feed_a = await _list_notifications(client, tenant, page_size=10)
+    assert feed_a["through_seq"] == 3
+    crossed_user = await client.get(
+        NOTIFICATIONS_PATH,
+        headers=_headers(tenant),
+        params={
+            "user_id": str(other_user),
+            "after_seq": feed_a["through_seq"],
+            "page": 1,
+            "page_size": 10,
+        },
+    )
+    assert crossed_user.status_code == 400, crossed_user.text
+    assert crossed_user.json()["code"] == "CURSOR_AHEAD", "活动游标不得跨用户"
+    empty = await _list_notifications(client, tenant, user_id=other_user, page_size=10)
+    assert empty["items"] == [] and empty["unread_count"] == 0
+
+
 async def test_b03_read_cursors_cannot_cross_conversations_or_users(
     client: AsyncClient, activity_tenant: ActivityTenant
-):
+) -> None:
     """会话消息水位与用户 feed 水位都只在自己流内有效：跨会话/跨用户显式 CURSOR_AHEAD。"""
     tenant = activity_tenant
-    other_user = uuid.uuid4()
     conversation_a = await _seed_conversation(tenant)
     conversation_b = await _seed_conversation(tenant)
     run_a = await _seed_run(tenant, conversation_a)
@@ -1228,51 +1255,55 @@ async def test_b03_read_cursors_cannot_cross_conversations_or_users(
     a_watermark = int(seq)
     assert a_watermark > await _conversation_last_seq(conversation_b)
 
+    path = MESSAGES_PATH.format(conversation_id=conversation_b)
+    params: dict[str, str | int] = {
+        "user_id": str(tenant.platform_user_id),
+        "agent_ids": str(tenant.agent_id),
+        "page": 1,
+        "page_size": 10,
+    }
     crossed = await client.get(
-        MESSAGES_PATH.format(conversation_id=conversation_b),
-        headers=_headers(tenant),
-        params={
-            "user_id": str(tenant.platform_user_id),
-            "agent_id": str(tenant.agent_id),
-            "entry_id": str(tenant.entry_id),
-            "page": 1,
-            "page_size": 10,
-            "through_seq": a_watermark,
-        },
+        path, headers=_headers(tenant), params={**params, "through_seq": a_watermark}
     )
     assert crossed.status_code == 400, crossed.text
     assert crossed.json()["code"] == "CURSOR_AHEAD", "会话读游标不得跨会话"
 
-    own = await client.get(
-        MESSAGES_PATH.format(conversation_id=conversation_b),
-        headers=_headers(tenant),
-        params={
-            "user_id": str(tenant.platform_user_id),
-            "agent_id": str(tenant.agent_id),
-            "entry_id": str(tenant.entry_id),
-            "page": 1,
-            "page_size": 10,
-        },
-    )
+    own = await client.get(path, headers=_headers(tenant), params=params)
     assert own.status_code == 200, own.text
     own_view = own.json()["data"]
     assert {item["conversation_id"] for item in own_view["items"]} <= {str(conversation_b)}
 
-    # 用户 feed 游标只在自己流内有效：他用户的水位在本用户 feed 上显式拒绝
-    feed_a = await _list_notifications(client, tenant, page_size=10)
-    assert feed_a["through_seq"] == 3
-    crossed_user = await client.get(
-        NOTIFICATIONS_PATH,
-        headers=_headers(tenant),
-        params={
-            "user_id": str(other_user),
-            "after_seq": feed_a["through_seq"],
-            "page": 1,
-            "page_size": 10,
-        },
-    )
-    assert crossed_user.status_code == 400, crossed_user.text
-    assert crossed_user.json()["code"] == "CURSOR_AHEAD", "活动游标不得跨用户"
+    await _assert_feed_cursor_isolation(client, tenant)
 
-    empty = await _list_notifications(client, tenant, user_id=other_user, page_size=10)
-    assert empty["items"] == [] and empty["unread_count"] == 0
+
+async def test_read_concurrency_commits_one_invalidation_and_rollback_none(
+    client: AsyncClient, activity_tenant: ActivityTenant, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import channel_notifications
+    from muad_agent_runtime.application.channel_notification_queries import NotificationScope
+
+    tenant = activity_tenant
+    conversation = await _seed_conversation(tenant)
+    run = await _seed_run(tenant, conversation)
+    receipt = await _write_notification(tenant, run.id)
+    scope = NotificationScope(tenant.tenant_id, tenant.platform_user_id)
+    notices: list[tuple[str, uuid.UUID]] = []
+    monkeypatch.setattr(channel_notifications, "invalidate_notifications",
+                        lambda tenant_id, user_id: notices.append((tenant_id, user_id)))
+    async with runtime_db.get_session_factory()() as session:
+        async with session.begin_nested():
+            await ChannelNotificationQueryService(session).mark_read(scope, receipt.id)
+        await session.rollback()
+    assert notices == []
+    responses = await asyncio.gather(*(_mark_read(client, tenant, receipt.id) for _ in range(8)))
+    assert all(r.status_code == 200 for r in responses)
+    assert len({r.json()["data"]["read_at"] for r in responses}) == 1
+    assert notices == [(scope.tenant_id, scope.user_id)]
+    extra = await _write_notification(tenant, run.id)
+    assert notices == [(scope.tenant_id, scope.user_id)] * 2
+    async with runtime_db.get_session_factory()() as session:
+        service = ChannelNotificationQueryService(session)
+        for _ in range(2):
+            await service.mark_conversation_read(scope, conversation, extra.seq)
+            await session.commit()
+    assert notices == [(scope.tenant_id, scope.user_id)] * 3

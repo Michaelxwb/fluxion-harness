@@ -295,6 +295,11 @@ def _bearer(header: str | None) -> str | None:
     return header[len(prefix) :] if header.startswith(prefix) else header
 
 
+class _ModelHTTPServer(ThreadingHTTPServer):
+    # 构造时已调用 listen()，须提前设置队列以承接并发建连。
+    request_queue_size = 512
+
+
 class ModelProbeServer:
     """真实 HTTP 模型探针：可编程响应/延迟/故障 + 真实 Key 计数与观测。"""
 
@@ -344,12 +349,7 @@ class ModelProbeServer:
             def do_POST(self) -> None:  # noqa: N802
                 endpoint._handle_post(self)
 
-        server = ThreadingHTTPServer((self._host, self._requested_port), Handler)
-        # 默认 listen backlog 只有 5：容量负载下几十上百个并发建连会触发 SYN 重传/连接失败，
-        # 把"探针自己的接入能力"误测成被测系统的失败。探针是测量面，必须比被测面更宽。
-        server.request_queue_size = 512
-        server.daemon_threads = True
-        self._server = server
+        self._server = _ModelHTTPServer((self._host, self._requested_port), Handler)
 
     def start(self) -> str:
         server = self._server

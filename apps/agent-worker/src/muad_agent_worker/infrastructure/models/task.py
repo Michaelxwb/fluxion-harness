@@ -11,7 +11,7 @@ from typing import Any
 import sqlalchemy as sa
 from muad_contracts.enums import CompletionMode
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, query_expression
 
 from .base import Base, StandardColumnsMixin
 
@@ -434,6 +434,8 @@ class TaskExecution(StandardColumnsMixin, Base):
         server_default=sa.text("4"),
     )
     execution_snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    #: 列表专用投影，与详情和恢复需要的完整快照分开装载。
+    list_skill: Mapped[dict[str, object] | None] = query_expression()
     snapshot_hash: Mapped[str] = mapped_column(sa.String(128), nullable=False)
     snapshot_bytes: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default=sa.text("0"))
     idempotency_key: Mapped[str] = mapped_column(sa.String(256), nullable=False)

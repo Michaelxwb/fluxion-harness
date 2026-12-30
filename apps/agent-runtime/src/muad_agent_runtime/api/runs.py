@@ -5,7 +5,7 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from muad_api import ApiResponse, AppError, ok
 from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_api.security import require_internal_service
@@ -22,7 +22,7 @@ from muad_contracts.webchat import (
 from ..application.dto import (
     CancelActiveRequest,
     CreateConversationRequest,
-    conversation_view,
+    conversation_created_view,
     run_cancel_view,
     run_view,
 )
@@ -41,19 +41,15 @@ router = APIRouter(
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
-async def _sse_response(
-    service: RunService, run: RunStart, request: Request
-) -> StreamingResponse:
-    frames = iter_sse_frames(
-        run.events,
-        run_id=run.run_id,
-        heartbeat_sec=process_settings().run_event_heartbeat_sec,
-    )
-    headers = dict(SSE_HEADERS)
-    headers[ADMISSION_RUN_ID_HEADER] = str(run.run_id)
-    headers[ADMISSION_CONVERSATION_ID_HEADER] = str(run.conversation_id)
-    headers[ADMISSION_RESUMED_HEADER] = "1" if run.resumed else "0"
-    headers[ADMISSION_RUN_STATUS_HEADER] = str(run.status)
+async def _run_response(
+    service: RunService, run: RunStart, *, minimal: bool = False
+) -> Response:
+    headers = {
+        ADMISSION_RUN_ID_HEADER: str(run.run_id),
+        ADMISSION_CONVERSATION_ID_HEADER: str(run.conversation_id),
+        ADMISSION_RESUMED_HEADER: "1" if run.resumed else "0",
+        ADMISSION_RUN_STATUS_HEADER: str(run.status),
+    }
     if run.execution_status is not None:
         headers[ADMISSION_EXECUTION_STATUS_HEADER] = json.dumps(
             run.execution_status.model_dump(mode="json"), ensure_ascii=True
@@ -61,7 +57,14 @@ async def _sse_response(
     # 关键：StreamingResponse 会活到流结束；先把请求级 Session 归还连接池，
     # 否则 1000 条流 = 1000 条 idle-in-transaction 连接。
     await service.release_session()
-    return StreamingResponse(frames, media_type=SSE_MEDIA_TYPE, headers=headers)
+    if minimal:
+        return Response(status_code=202, headers=headers)
+    frames = iter_sse_frames(
+        run.events,
+        run_id=run.run_id,
+        heartbeat_sec=process_settings().run_event_heartbeat_sec,
+    )
+    return StreamingResponse(frames, media_type=SSE_MEDIA_TYPE, headers=SSE_HEADERS | headers)
 
 
 @router.post("/runs")
@@ -71,7 +74,12 @@ async def create_run(
     tenant_id: TenantDep,
     service: RunServiceDep,
     idempotency_key: IdempotencyKey = None,
-) -> StreamingResponse:
+) -> Response:
+    if request.headers.get("prefer") == "replay-only":
+        original = await service.replay_admission(payload, tenant_id, idempotency_key)
+        if original is None:
+            return Response(status_code=204)
+        return await _run_response(service, original)
     try:
         run = await service.start(payload, tenant_id, idempotency_key=idempotency_key)
     except ReplayedRunRejection:
@@ -85,21 +93,21 @@ async def create_run(
         )
         if run is None:
             raise
-    return await _sse_response(service, run, request)
+    return await _run_response(service, run, minimal=request.headers.get("prefer") == "return=minimal")
 
 
-@router.post("/runs/cancel-active")
+@router.post("/runs/cancel-active", response_model=None)
 async def cancel_active_run(
     payload: CancelActiveRequest,
     request: Request,
     tenant_id: TenantDep,
     service: RunServiceDep,
-) -> ApiResponse[Any]:
-    """停止命令：`source` 给出会话或入口+外线线程时只取消该来源的活跃 Run（RISK-F03）。"""
-    run = await service.cancel_active(
-        payload.agent_id, payload.platform_user_id, tenant_id, source=payload.source
-    )
-    return ok(request.app.state.message_catalog, run_cancel_view(run))
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+) -> ApiResponse[dict[str, object]] | Response:
+    decision = await service.cancel_active(payload, tenant_id, idempotency_key)
+    if decision is None:
+        return Response(status_code=204)
+    return ok(request.app.state.message_catalog, decision)
 
 
 @router.post("/runs/{run_id}/cancel")
@@ -120,14 +128,13 @@ async def cancel_run(
 @router.get("/runs/{run_id}/events")
 async def run_events(
     run_id: uuid.UUID,
-    request: Request,
     tenant_id: TenantDep,
     service: RunServiceDep,
     after_seq: Annotated[int, Query(ge=0)] = 0,
-) -> StreamingResponse:
+) -> Response:
     """API-04：按已确认 canonical seq 重放/续跟既有 Run 的持久事件（SSE 重连，不重新执行）。"""
     run = await service.tail_run_events(run_id, tenant_id, after_seq=after_seq)
-    return await _sse_response(service, run, request)
+    return await _run_response(service, run)
 
 
 @router.get("/runs/{run_id}")
@@ -170,4 +177,4 @@ async def create_conversation(
         channel=payload.channel,
         client_ref=payload.client_ref,
     )
-    return ok(request.app.state.message_catalog, conversation_view(conversation))
+    return ok(request.app.state.message_catalog, conversation_created_view(conversation))

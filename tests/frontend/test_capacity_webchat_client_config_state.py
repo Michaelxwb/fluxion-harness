@@ -26,18 +26,21 @@ TASK-112），`hooks/useClientConfig.ts` 以源码契约 + 真实编译产物登
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    ROOT,
+    SRC,
+    build_esm,
+    bundle_with_semi_stub,
+    run_harness,
+    toolchain_problem,
+)
+
 API_DIR = SRC / "api"
 MODULE = SRC / "modules/webchat"
 CLIENT_CONFIG_TS = MODULE / "clientConfig.ts"
@@ -49,9 +52,6 @@ CLIENT_TS = API_DIR / "client.ts"
 AUTH_SCOPE_TS = API_DIR / "authScope.ts"
 STREAM_TS = API_DIR / "stream.ts"
 CONTRACTS_WEBCHAT = ROOT / "packages/contracts/src/muad_contracts/webchat.py"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TOKEN_A = "muad-ut-canary-276-a-91c4f7d2b8e0"
 TOKEN_B = "muad-ut-canary-276-b-4d2a8f1c6b73"
@@ -766,18 +766,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_config_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包配置消费模块（含认证状态机/模块 service/共享流层）并执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -809,28 +800,9 @@ def _run_config_harness(tmp_path: Path) -> dict[str, Any]:
         harness = harness.replace(placeholder, value)
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'config.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "config.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -1233,25 +1205,17 @@ def test_use_client_config_hook_only_wires_the_service_to_react_and_identity() -
 
 def test_use_client_config_hook_compiles_to_a_real_typescript_artifact(tmp_path: Path) -> None:
     """TypeScript 编译产物：真实 hook（含模块依赖）经 esbuild 编译成 ESM。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     outfile = tmp_path / "use-client-config.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(USE_CLIENT_CONFIG_TS),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        USE_CLIENT_CONFIG_TS,
+        f"--outfile={outfile}",
+        "--external:react",
+        "--external:@douyinfe/semi-ui",
+        "--external:@douyinfe/semi-icons",
+        failure="hook 编译失败",
     )
-    assert completed.returncode == 0, f"hook 编译失败：{completed.stderr}"
     artifact = outfile.read_text(encoding="utf-8")
     assert "useClientConfig" in artifact, "编译产物必须包含 hook 本身（不是空转）"
     for token in (TOKEN_A, TOKEN_B):

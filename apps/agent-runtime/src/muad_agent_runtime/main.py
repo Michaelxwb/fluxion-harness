@@ -5,7 +5,7 @@ import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -21,8 +21,9 @@ from muad_api import (
     install_health_probes,
     validate_startup,
 )
+from muad_api.platform_settings import ConsolePlatformSettingsClient
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
-from muad_common import SharedSettings, process_settings, workspace_policy_from_settings
+from muad_common import SharedSettings, process_settings, split_cluster_seeds, workspace_policy_from_settings
 from muad_common.db_counters import db_stage, db_stage_scope, publish_db_counters
 from muad_logging import configure_logging, get_logger
 from sqlalchemy import text
@@ -46,10 +47,14 @@ from .application.async_tools.runtime import set_control_dispatcher
 from .application.async_tools.supervisor import ExecutionSupervisor, reclaim_stale_executions
 from .application.attachments.tool_results import ArtifactResultWriter
 from .application.capacity_metrics import capacity_metrics_loop
-from .application.channel_retention import retention_policy_from_settings, run_retention_sweep
+from .application.channel_retention import (
+    RetentionCursor,
+    retention_policy_from_settings,
+    run_retention_sweep,
+)
 from .application.continuation_execution import continuation_executor
 from .application.executor import ExecutorFactory, default_executor_factory
-from .application.leader_election import build_leader_elector
+from .application.leader_election import LeaderElector, build_leader_elector
 from .application.learning_activation import LearningActivation
 from .application.learning_admin_service import LearningAdminService
 from .application.learning_case_runner import ProductionCaseRunner, database_credentials_resolver
@@ -66,6 +71,7 @@ from .application.message_delivery_pump import (
     GatewayMessageDeliverySender,
     MessageDeliveryPump,
 )
+from .application.model_capacity_service import close_model_control_stores
 from .application.model_control_recovery import ModelControlRecovery
 from .application.model_control_sweep import ModelControlSweep
 from .application.run_deadline import expire_runs
@@ -75,6 +81,7 @@ from .application.run_service import (
     rebuild_run_tick_coordinator,
 )
 from .application.runtime_wakeup import (
+    RuntimeWakeupHint,
     configure_runtime_wakeup,
     create_runtime_wakeup_hint,
 )
@@ -92,8 +99,7 @@ from .infrastructure.console_client import (
 from .infrastructure.db import dispose_engine, get_engine, get_session_factory
 from .infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from .infrastructure.http_clients import RuntimeHttpPools, build_runtime_http_pools
-from .infrastructure.notification_publisher import close_notification_publisher
-from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
+from .infrastructure.notification_publisher import close_notification_publisher, start_notification_publisher
 from .infrastructure.runtime_snapshot_store import cleanup_unreferenced_snapshots
 from .metrics import (
     DB_PROBE_SECONDS,
@@ -319,18 +325,22 @@ async def _retention_loop(
     from .application.leader_election import leader_lease
 
     lease = leader_lease(leader, loop_name="runtime.retention", owner=owner)
+    cursor = RetentionCursor()
     try:
         while True:
             await lease.sleep(interval_sec)
             if not await lease.ensure():
+                cursor.close()
                 continue
             await _retention_tick(
                 settings_client,
                 tenant_id=tenant_id,
                 artifact_root=artifact_root,
                 leader_check=lease.confirm,
+                cursor=cursor,
             )
     finally:
+        cursor.close()
         await lease.release()
 
 
@@ -384,6 +394,7 @@ async def _retention_tick(
     tenant_id: str,
     artifact_root: str,
     leader_check: Callable[[], Awaitable[bool]] | None = None,
+    cursor: RetentionCursor | None = None,
 ) -> None:
     try:
         snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
@@ -393,13 +404,14 @@ async def _retention_tick(
         logger.exception("webchat_retention_settings_failed")
         return
     try:
-        async with get_session_factory()() as session, session.begin():
+        async with get_session_factory()() as session:
             report = await run_retention_sweep(
                 session,
                 policy=policy,
                 artifact_root=artifact_root,
                 tenant_id=tenant_id,
                 leader_check=leader_check,
+                cursor=cursor,
             )
     except Exception:
         record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "retention"})
@@ -409,34 +421,39 @@ async def _retention_tick(
     logger.info("webchat_retention_loop_tick", extra={"summary": report.summary()})
     # 共享快照的无引用超期行复用同一 retention 入口（独立短事务；有引用行由 SQL 排除）。
     if leader_check is None or await leader_check():
-        try:
-            async with get_session_factory()() as session, session.begin():
-                snapshots_removed = await cleanup_unreferenced_snapshots(
-                    session,
-                    tenant_id=tenant_id,
-                    older_than=datetime.now(UTC) - timedelta(days=1),
-                )
-        except Exception:
-            record_outcome(
-                RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "snapshot_cleanup"}
+        await _retire_snapshots(tenant_id)
+    if leader_check is None or await leader_check():
+        await _retire_task_artifacts(artifact_root, tenant_id, policy.task_execution_history_days)
+
+
+async def _retire_snapshots(tenant_id: str) -> None:
+    try:
+        async with get_session_factory()() as session, session.begin():
+            snapshots_removed = await cleanup_unreferenced_snapshots(
+                session,
+                tenant_id=tenant_id,
+                older_than=datetime.now(UTC) - timedelta(days=1),
             )
-            logger.exception("runtime_snapshot_cleanup_failed")
-        else:
-            if snapshots_removed:
-                logger.info(
-                    "runtime_snapshot_cleanup_tick",
-                    extra={"removed": snapshots_removed},
-                )
-    # Task 产物的回收由 Runtime owner 做（Worker 不跨 schema 直写）；字节删除在两次短事务
-    # 之间，不持行锁，因此与上面的清理分开、各自成败（§3.5.11，TASK-031）。
-    if leader_check is not None and not await leader_check():
-        return
+    except Exception:
+        record_outcome(
+            RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "snapshot_cleanup"}
+        )
+        logger.exception("runtime_snapshot_cleanup_failed")
+    else:
+        if snapshots_removed:
+            logger.info(
+                "runtime_snapshot_cleanup_tick",
+                extra={"removed": snapshots_removed},
+            )
+
+
+async def _retire_task_artifacts(artifact_root: str, tenant_id: str, history_days: int) -> None:
     try:
         artifacts = await run_task_artifact_retention(
             get_session_factory(),
             artifact_root=artifact_root,
             tenant_id=tenant_id,
-            execution_history_days=policy.task_execution_history_days,
+            execution_history_days=history_days,
         )
     except Exception:
         record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifacts"})
@@ -533,91 +550,54 @@ class _Outbound:
     credentials: ConsoleCredentialsClient
     platform_settings: ConsolePlatformSettingsClient
     dispatcher: ControlDispatcher
-    leader: Any = None
-    wakeup: Any = None
+    leader: LeaderElector
+    wakeup: RuntimeWakeupHint
 
 
 async def _build_outbound(app: FastAPI, settings: SharedSettings) -> _Outbound:
-    """建分池与出站客户端：池在装配根建/关，调用方只借用（design §3.7 唯一来源）。"""
-    pools = build_runtime_http_pools(settings)
-    cancel_hints = await create_cancel_hint_store(
-        settings.redis_url,
-        mode=settings.redis_mode,
-        seeds=[
-            item.strip()
-            for item in (settings.redis_cluster_seeds or "").split(",")
-            if item.strip()
-        ],
-    )
-    resolve = ConsoleResolveClient(
-        settings.console_platform_url,
-        service_token=settings.internal_service_token,
-        client=pools.control,
-    )
-    credentials = ConsoleCredentialsClient(
-        settings.console_platform_url,
-        service_token=settings.internal_service_token,
-        client=pools.control,
-    )
-    platform_settings = ConsolePlatformSettingsClient(
-        settings.console_platform_url,
-        service_token=settings.internal_service_token,
-        client=pools.control,
-    )
-    wakeup = await create_runtime_wakeup_hint(
-        settings.redis_url,
-        mode=settings.redis_mode,
-        seeds=[
-            item.strip()
-            for item in (settings.redis_cluster_seeds or "").split(",")
-            if item.strip()
-        ],
-    )
-    configure_runtime_wakeup(wakeup)
-    app.state.runtime_wakeup = wakeup
-    dispatcher = ControlDispatcher(
-        get_session_factory(),
-        pools.control,
-        settings.agent_worker_url,
-        service_token=settings.internal_service_token,
-        policy=ControlDispatchPolicy.from_settings(settings),
-        wakeup=wakeup,
-    )
-    set_control_dispatcher(dispatcher)
-    leader = build_leader_elector(
-        settings.redis_url,
-        mode=settings.redis_mode,
-        seeds=[
-            item.strip()
-            for item in (settings.redis_cluster_seeds or "").split(",")
-            if item.strip()
-        ],
-    )
-    app.state.leader_elector = leader
-    app.state.http_pools = pools
-    app.state.resolve_client = resolve
-    app.state.credentials_client = credentials
-    app.state.platform_settings_client = platform_settings
-    app.state.control_dispatcher = dispatcher
-    app.state.cancel_hint_store = cancel_hints
-    return _Outbound(
-        pools,
-        cancel_hints,
-        resolve,
-        credentials,
-        platform_settings,
-        dispatcher,
-        leader,
-        wakeup,
-    )
+    """所有连接建立后才发布。中途失败只回收本次创建的资源。"""
+    seeds = split_cluster_seeds(settings.redis_cluster_seeds)
+    url, mode = settings.redis_url, settings.redis_mode
+    async with AsyncExitStack() as stack:
+        pools = build_runtime_http_pools(settings)
+        stack.push_async_callback(pools.aclose)
+        cancel_hints = await create_cancel_hint_store(url, mode=mode, seeds=seeds)
+        stack.push_async_callback(cancel_hints.aclose)
+        target, token = settings.console_platform_url, settings.internal_service_token
+        resolve = ConsoleResolveClient(target, service_token=token, client=pools.control)
+        credentials = ConsoleCredentialsClient(target, service_token=token, client=pools.control)
+        platform_settings = ConsolePlatformSettingsClient(
+            target, caller="runtime", service_token=token, client=pools.control,
+        )
+        wakeup = await create_runtime_wakeup_hint(url, mode=mode, seeds=seeds)
+        stack.push_async_callback(wakeup.aclose)
+        dispatcher = ControlDispatcher(
+            get_session_factory(), pools.control, settings.agent_worker_url,
+            service_token=token, policy=ControlDispatchPolicy.from_settings(settings),
+            wakeup=wakeup,
+        )
+        leader = build_leader_elector(url, mode=mode, seeds=seeds)
+        stack.push_async_callback(leader.aclose)
+        outbound = _Outbound(
+            pools, cancel_hints, resolve, credentials, platform_settings, dispatcher, leader, wakeup,
+        )
+        configure_runtime_wakeup(wakeup)
+        set_control_dispatcher(dispatcher)
+        app.state.runtime_wakeup = wakeup
+        app.state.leader_elector = leader
+        app.state.http_pools = pools
+        app.state.resolve_client = resolve
+        app.state.credentials_client = credentials
+        app.state.platform_settings_client = platform_settings
+        app.state.control_dispatcher = dispatcher
+        app.state.cancel_hint_store = cancel_hints
+        stack.pop_all()
+        return outbound
 
 
-def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) -> list[asyncio.Task[None]]:
-    """装配并启动各**独立**循环：续跑/记忆/期限/控制/回收/槽监督/投递/保留清理互不排队尾。
-
-    每个循环是独立的 `asyncio` 任务（具名，退出即停）；执行槽上限与各节拍都来自启动设置
-    （§3.7），不在这里复制默认值。
-    """
+def _continuation_pumps(
+    app: FastAPI, settings: SharedSettings, outbound: _Outbound,
+) -> tuple[ContinuationPump, LateBackgroundResultPump]:
     app.state.skill_cache = SkillArtifactCache(
         NfsArtifactStore(settings.artifact_root),
         settings.skill_cache_root,
@@ -655,6 +635,12 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
         poll_sec=settings.async_tool_dispatch_poll_sec,
         wakeup=outbound.wakeup,
     )
+    return pump, late_results
+
+
+def _mount_learning(
+    app: FastAPI, settings: SharedSettings, outbound: _Outbound,
+) -> tuple[MemorySupervisor, LearningSupervisor, LearningJobRunner]:
     invoker = ConsolidationInvoker(
         get_session_factory(), outbound.credentials, client=outbound.pools.model
     )
@@ -690,6 +676,68 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
         factory, replay, settings_provider=learning_admin.learning_settings
     )
     app.state.learning_jobs = learning_jobs
+    return memory, learning, learning_jobs
+
+
+type _StartLoop = Callable[[str, Coroutine[object, object, None]], asyncio.Task[None]]
+
+
+def _start_maintenance(
+    app: FastAPI, settings: SharedSettings, outbound: _Outbound, start: _StartLoop,
+) -> None:
+    owner, leader = app.state.instance_id, outbound.leader
+    interval = settings.run_reaper_interval_sec
+    start(DEADLINE_LOOP_NAME, _deadline_loop(interval, leader=leader, owner=owner))
+    start(CONTROL_LOOP_NAME, outbound.dispatcher.run_forever())
+    start(REAPER_LOOP_NAME, _reaper_loop(interval, leader=leader, owner=owner))
+    app.state.execution_slot_task = start(
+        EXECUTION_SLOT_LOOP_NAME, _execution_slot_loop(interval, app.state.execution_supervisor, owner),
+    )
+    app.state.delivery_pump_task = start(DELIVERY_LOOP_NAME, app.state.delivery_pump.run_forever())
+    # db_stage_scope 的公开返回类型只承诺 Awaitable，实际装饰的是异步函数。
+    metrics = capacity_metrics_loop(
+        get_session_factory(), tenant_id=settings.default_tenant_id,
+        interval_sec=max(2.0, float(interval)),
+    )
+    start(CAPACITY_METRICS_LOOP_NAME, cast(Coroutine[object, object, None], metrics))
+    app.state.retention_task = start(
+        RETENTION_LOOP_NAME,
+        _retention_loop(
+            interval, outbound.platform_settings, tenant_id=settings.default_tenant_id,
+            artifact_root=settings.artifact_root, leader=leader, owner=owner,
+        ),
+    )
+    app.state.model_control_task = start(
+        MODEL_CONTROL_LOOP_NAME,
+        _model_control_loop(
+            get_session_factory, owner=owner, interval_sec=max(1.0, float(interval)), leader=leader,
+        ),
+    )
+    app.state.orphan_output_task = start(
+        ORPHAN_OUTPUT_LOOP_NAME,
+        _orphan_output_loop(
+            settings.artifact_root, interval_sec=max(60.0, float(interval) * 60.0),
+            leader=leader, owner=owner,
+        ),
+    )
+
+
+def _start_loops(
+    app: FastAPI, settings: SharedSettings, outbound: _Outbound, stack: AsyncExitStack,
+) -> None:
+    """先登记退出清理，再启动独立的具名循环。探针参数错误时不留下后台任务。"""
+    probe_ms = int(os.environ.get("DB_PROBE_INTERVAL_MS", "0") or "0")
+    lag_ms = int(os.environ.get("LOOP_LAG_INTERVAL_MS", "0") or "0")
+    tasks: list[asyncio.Task[None]] = []
+    stack.push_async_callback(_stop_loops, tasks)
+
+    def start(name: str, loop: Coroutine[object, object, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(loop, name=name)
+        tasks.append(task)
+        return task
+
+    pump, late_results = _continuation_pumps(app, settings, outbound)
+    memory, learning, learning_jobs = _mount_learning(app, settings, outbound)
     # 出站投递泵：独立于请求/执行路径（不占执行槽、不受请求并发影响），只重试已持久结果。
     app.state.delivery_pump = _mount_delivery_pump(
         settings,
@@ -697,109 +745,22 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
         outbound.pools,
         wakeup=outbound.wakeup,
     )
-    loops = (
-        (pump.run_forever(), CONTINUATION_LOOP_NAME),
-        (late_results.run_forever(), "runtime.late_results"),
-        (memory.run_forever(), MEMORY_LOOP_NAME),
-        (learning.run_forever(), LEARNING_LOOP_NAME),
-        (learning_jobs.run_forever(), LEARNING_JOBS_LOOP_NAME),
-        (
-            _deadline_loop(
-                settings.run_reaper_interval_sec,
-                leader=outbound.leader,
-                owner=app.state.instance_id,
-            ),
-            DEADLINE_LOOP_NAME,
-        ),
-        (outbound.dispatcher.run_forever(), CONTROL_LOOP_NAME),
-        (
-            _reaper_loop(
-                settings.run_reaper_interval_sec,
-                leader=outbound.leader,
-                owner=app.state.instance_id,
-            ),
-            REAPER_LOOP_NAME,
-        ),
-        # 槽位独立监督循环：与领取/回收/控制各自独立，长任务不阻塞它，它也不阻塞长任务。
-        (
-            _execution_slot_loop(
-                settings.run_reaper_interval_sec,
-                app.state.execution_supervisor,
-                app.state.instance_id,
-            ),
-            EXECUTION_SLOT_LOOP_NAME,
-        ),
-        (app.state.delivery_pump.run_forever(), DELIVERY_LOOP_NAME),
-        # 队列/等待年龄/内存队列：HPA 的自定义指标来源；采样失败不杀死循环。
-        (
-            capacity_metrics_loop(
-                get_session_factory(),
-                tenant_id=settings.default_tenant_id,
-                interval_sec=max(2.0, float(settings.run_reaper_interval_sec)),
-            ),
-            CAPACITY_METRICS_LOOP_NAME,
-        ),
-        # 保留清理：节拍沿用既有维护节拍（§3.7「不新增同义键」），一处来源。
-        (
-            _retention_loop(
-                settings.run_reaper_interval_sec,
-                outbound.platform_settings,
-                tenant_id=settings.default_tenant_id,
-                artifact_root=settings.artifact_root,
-                leader=outbound.leader,
-                owner=app.state.instance_id,
-            ),
-            RETENTION_LOOP_NAME,
-        ),
-        (
-            _model_control_loop(
-                get_session_factory,
-                owner=app.state.instance_id,
-                interval_sec=max(1.0, float(settings.run_reaper_interval_sec)),
-                leader=outbound.leader,
-            ),
-            MODEL_CONTROL_LOOP_NAME,
-        ),
-        (
-            _orphan_output_loop(
-                settings.artifact_root,
-                interval_sec=max(60.0, float(settings.run_reaper_interval_sec) * 60.0),
-                leader=outbound.leader,
-                owner=app.state.instance_id,
-            ),
-            ORPHAN_OUTPUT_LOOP_NAME,
-        ),
-    )
-    tasks = [
-        asyncio.create_task(cast(Coroutine[Any, Any, None], loop), name=name)
-        for loop, name in loops
-    ]
-    tasks.append(asyncio.create_task(_sample_db_pool(), name="runtime.db_pool"))
-    probe_ms = int(os.environ.get("DB_PROBE_INTERVAL_MS", "0") or "0")
+    start(CONTINUATION_LOOP_NAME, pump.run_forever())
+    start("runtime.late_results", late_results.run_forever())
+    start(MEMORY_LOOP_NAME, memory.run_forever())
+    start(LEARNING_LOOP_NAME, learning.run_forever())
+    start(LEARNING_JOBS_LOOP_NAME, learning_jobs.run_forever())
+    _start_maintenance(app, settings, outbound, start)
+    start("runtime.db_pool", _sample_db_pool())
     if probe_ms > 0:
-        tasks.append(
-            asyncio.create_task(
-                _db_probe_loop(max(0.01, probe_ms / 1000.0)), name="runtime.db_probe"
-            )
-        )
-    lag_ms = int(os.environ.get("LOOP_LAG_INTERVAL_MS", "0") or "0")
+        start("runtime.db_probe", _db_probe_loop(max(0.01, probe_ms / 1000.0)))
     if lag_ms > 0:
-        tasks.append(
-            asyncio.create_task(
-                _loop_lag_loop(max(0.002, lag_ms / 1000.0)), name="runtime.loop_lag"
-            )
-        )
+        start("runtime.loop_lag", _loop_lag_loop(max(0.002, lag_ms / 1000.0)))
     if os.environ.get("GC_PROBE") == "1":
-        gc.callbacks.append(_gc_probe_callback())
-        tasks.append(asyncio.create_task(_gc_flush_loop(0.1), name="runtime.gc_probe"))
-    named = {task.get_name(): task for task in tasks}
-    # 既有观测点保持原名（TASK-032/066 的验收与运维都读它们）。
-    app.state.execution_slot_task = named[EXECUTION_SLOT_LOOP_NAME]
-    app.state.delivery_pump_task = named[DELIVERY_LOOP_NAME]
-    app.state.retention_task = named[RETENTION_LOOP_NAME]
-    app.state.model_control_task = named[MODEL_CONTROL_LOOP_NAME]
-    app.state.orphan_output_task = named[ORPHAN_OUTPUT_LOOP_NAME]
-    return tasks
+        callback = _gc_probe_callback()
+        gc.callbacks.append(callback)
+        stack.callback(gc.callbacks.remove, callback)
+        start("runtime.gc_probe", _gc_flush_loop(0.1))
 
 
 async def _measure_loop_lag(interval_sec: float) -> float:
@@ -910,7 +871,7 @@ async def _close_resources(app: FastAPI, outbound: _Outbound) -> None:
     """收尾：先停泵/槽监督，再关装配根拥有的资源；分池最后关（借用方先停）。"""
     errors: list[Exception] = []
 
-    async def attempt(label: str, operation: Any) -> None:
+    async def attempt(label: str, operation: Callable[[], Awaitable[None]]) -> None:
         try:
             await operation()
         except Exception as exc:
@@ -920,16 +881,23 @@ async def _close_resources(app: FastAPI, outbound: _Outbound) -> None:
             )
             errors.append(exc)
 
-    await attempt("notifications", close_notification_publisher)
     configure_runtime_wakeup(None)
-    if outbound.leader is not None:
-        await attempt("leader", outbound.leader.aclose)
-    if outbound.wakeup is not None:
-        await attempt("wakeup", outbound.wakeup.aclose)
-    await attempt("memory_supervisor", app.state.memory_supervisor.close)
-    await attempt("learning_supervisor", app.state.learning_supervisor.close)
-    await attempt("delivery_pump", app.state.delivery_pump.close)
-    await attempt("execution_supervisor", app.state.execution_supervisor.close)
+    await attempt("leader", outbound.leader.aclose)
+    await attempt("wakeup", outbound.wakeup.aclose)
+    if getattr(app.state, "memory_supervisor", None) is not None:
+        await attempt("memory_supervisor", app.state.memory_supervisor.close)
+        app.state.memory_supervisor = None
+    if getattr(app.state, "learning_supervisor", None) is not None:
+        await attempt("learning_supervisor", app.state.learning_supervisor.close)
+        app.state.learning_supervisor = None
+    if getattr(app.state, "delivery_pump", None) is not None:
+        await attempt("delivery_pump", app.state.delivery_pump.close)
+        app.state.delivery_pump = None
+    if getattr(app.state, "execution_supervisor", None) is not None:
+        await attempt("execution_supervisor", app.state.execution_supervisor.close)
+        app.state.execution_supervisor = None
+    await attempt("model_control", close_model_control_stores)
+    await attempt("notifications", close_notification_publisher)
     await attempt("local_skill_supervisor", close_local_skill_supervisor)
     await attempt("run_tick_coordinator", rebuild_run_tick_coordinator)
     set_control_dispatcher(None)
@@ -951,28 +919,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 启动期校验审核配置：非法域档位/取值立即失败，而不是等到第一个 Run。
     # 校验通过后再打一条启动快照（F19/RULE-D9）：宽松档结构化日志 + 告警指标留痕。
     emit_startup_snapshot(AdjudicationConfigResolver.resolve(), source="env")
-    artifact_store = NfsArtifactStore(settings.artifact_root)
-    await validate_startup(
-        settings,
-        get_engine(),
-        artifact_store,
-        migrations_dir=settings.migrations_dir,
-    )
-    outbound = await _build_outbound(app, settings)
-    tasks = _start_loops(app, settings, outbound)
-    try:
-        yield
-    finally:
-        await _stop_loops(tasks)
-        from .application.event_batcher import close_event_batcher
-
+    async with AsyncExitStack() as stack:
+        stack.callback(setattr, app.state, "settings", None)
+        stack.push_async_callback(dispose_engine)
+        await validate_startup(
+            settings, get_engine(), NfsArtifactStore(settings.artifact_root),
+            migrations_dir=settings.migrations_dir,
+        )
+        outbound = await _build_outbound(app, settings)
+        for name in ("memory_supervisor", "learning_supervisor", "delivery_pump", "execution_supervisor"):
+            stack.callback(setattr, app.state, name, getattr(app.state, name, None))
+            setattr(app.state, name, None)
         try:
-            await close_event_batcher()
-            await _close_resources(app, outbound)
+            start_notification_publisher()
+            async with AsyncExitStack() as background:
+                from .application.event_batcher import close_event_batcher
+
+                background.push_async_callback(close_event_batcher)
+                _start_loops(app, settings, outbound, background)
+                yield
         finally:
-            await dispose_engine()
-            # 测试/同进程重入不继承上一轮启动快照；生产退出后进程即结束。
-            app.state.settings = None
+            await _close_resources(app, outbound)
 
 
 app = FastAPI(title="MUAD Agent Runtime", version="0.1.0", lifespan=lifespan)

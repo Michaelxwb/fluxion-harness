@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
+from muad_agent_core.tools import skill_result_outcome
 from muad_console_platform.infrastructure.skill_validator import validated_package
 from muad_contracts import CredentialMode
 from muad_platform_sdk.adapter.mss import MSSAdapter
@@ -290,8 +291,26 @@ def test_offline_parent_and_child_failure_are_explicit(tmp_path: Path) -> None:
 
     broken = _run_skill(items[1], output_dir=tmp_path / "broken", tmp_dir=tmp_path)
     assert broken.returncode != 0
-    assert "simulated failure" in broken.stderr
+    assert broken.stdout == ""
+    envelope = json.loads(broken.stderr)
+    assert envelope["ok"] is False and envelope["error"]["retryable"] is False
+    assert "simulated failure" in envelope["error"]["message"]
+    outcome = skill_result_outcome(status="FAILED", exit_code=broken.returncode, stderr=broken.stderr)
+    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.control.outcome_known and not outcome.retryable
     assert not (tmp_path / "broken" / "report-broken.json").exists()
+
+
+@pytest.mark.integration
+def test_batch_error_does_not_expose_platform_address(tmp_path: Path) -> None:
+    profile = {"baseUrl": "invalid-scheme://internal-address"}
+    state = {"platforms": {PLATFORM_KEY: {"requestProfile": profile}}}
+    parent = _run_skill({}, state=state, tmp_dir=tmp_path)
+    assert parent.returncode != 0 and parent.stdout == ""
+    assert "internal-address" not in parent.stderr
+    envelope = json.loads(parent.stderr)
+    assert envelope["ok"] is False and envelope["error"]["code"] == "SKILL_EXECUTION_FAILED"
+    assert envelope["error"]["message"] and envelope["error"]["retryable"] is False
 
 
 def test_chinese_target_keeps_its_region_in_file_names(tmp_path: Path) -> None:

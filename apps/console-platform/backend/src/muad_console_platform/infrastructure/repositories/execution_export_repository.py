@@ -12,13 +12,14 @@ projection (same pattern as ``audit_query_repository`` / ``run_query_repository`
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any
+from typing import Any, Literal
 
 from muad_common.task_delivery import FINAL_MESSAGES_SQL
 from muad_logging import get_logger
-from sqlalchemy import text
+from sqlalchemy import TextClause, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -107,8 +108,8 @@ _SNAPSHOT_SQL = text(
 )
 
 #: Run 的补充段与核心段；键即 Owner 表名，渲染层按表名映射为报告字段。
-_RUN_SECTION_SQL: dict[str, str] = {
-    "runtime.runtime_snapshot": """
+_RUN_SECTION_SQL: dict[str, TextClause] = {
+    "runtime.runtime_snapshot": text("""
         SELECT to_jsonb(s) AS record
           FROM runtime.runtime_snapshot s
           JOIN runtime.run_record r
@@ -116,56 +117,56 @@ _RUN_SECTION_SQL: dict[str, str] = {
          WHERE r.tenant_id = :tenant_id AND r.id = :run_id AND NOT r.is_deleted
            AND s.tenant_id = :tenant_id AND NOT s.is_deleted
          ORDER BY s.create_time, s.id
-    """,
-    "runtime.canonical_event": """
+    """),
+    "runtime.canonical_event": text("""
         SELECT to_jsonb(e) AS record FROM runtime.canonical_event e
          WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id AND e.is_deleted = false
            AND e.event_type <> 'ASSISTANT_DELTA'
          ORDER BY e.seq, e.id
          LIMIT :row_limit
-    """,
-    "runtime.tool_call_audit": """
+    """),
+    "runtime.tool_call_audit": text("""
         SELECT to_jsonb(a) AS record FROM runtime.tool_call_audit a
          WHERE a.tenant_id = :tenant_id AND a.run_id = :run_id AND a.is_deleted = false
          ORDER BY a.create_time, a.id
-    """,
-    "runtime.model_invocation_audit": """
+    """),
+    "runtime.model_invocation_audit": text("""
         SELECT to_jsonb(a) AS record FROM runtime.model_invocation_audit a
          WHERE a.tenant_id = :tenant_id AND a.run_id = :run_id AND a.is_deleted = false
          ORDER BY a.create_time, a.id
-    """,
-    "runtime.egress_audit": """
+    """),
+    "runtime.egress_audit": text("""
         SELECT to_jsonb(a) AS record FROM runtime.egress_audit a
          WHERE a.tenant_id = :tenant_id AND a.run_id = :run_id AND a.is_deleted = false
          ORDER BY a.create_time, a.id
-    """,
-    "runtime.tool_operation": """
+    """),
+    "runtime.tool_operation": text("""
         SELECT to_jsonb(o) AS record FROM runtime.tool_operation o
          WHERE o.tenant_id = :tenant_id AND o.run_id = :run_id AND o.is_deleted = false
          ORDER BY o.create_time, o.id
-    """,
-    "runtime.run_continuation": """
+    """),
+    "runtime.run_continuation": text("""
         SELECT to_jsonb(c) AS record FROM runtime.run_continuation c
          WHERE c.tenant_id = :tenant_id AND c.run_id = :run_id AND c.is_deleted = false
-    """,
-    "runtime.tool_result_inbox": """
+    """),
+    "runtime.tool_result_inbox": text("""
         SELECT to_jsonb(i) AS record FROM runtime.tool_result_inbox i
          WHERE i.tenant_id = :tenant_id AND i.run_id = :run_id AND i.is_deleted = false
          ORDER BY i.receipt_seq, i.id
-    """,
-    "runtime.run_submission": """
+    """),
+    "runtime.run_submission": text("""
         SELECT to_jsonb(s) AS record FROM runtime.run_submission s
          WHERE s.tenant_id = :tenant_id AND s.run_id = :run_id AND s.is_deleted = false
          ORDER BY s.create_time, s.id
-    """,
-    "runtime.run_interrupt": """
+    """),
+    "runtime.run_interrupt": text("""
         SELECT to_jsonb(i) AS record FROM runtime.run_interrupt i
          WHERE i.tenant_id = :tenant_id AND i.run_id = :run_id AND i.is_deleted = false
          ORDER BY i.create_time, i.id
-    """,
+    """),
 }
 
-_TASK_TREE_SQL = """
+_TASK_TREE_SQL = text("""
     WITH RECURSIVE related(id) AS (
         SELECT t.id
           FROM task.task_execution t
@@ -184,37 +185,45 @@ _TASK_TREE_SQL = """
       JOIN related r ON r.id = t.id
      ORDER BY t.create_time, t.id
      LIMIT :row_limit
-"""
+""")
 
-_TASK_EVENT_SQL = """
+_TASK_ROOT_EVENT_SQL = text("""
+    SELECT to_jsonb(e) AS record FROM task.task_event e
+     WHERE e.tenant_id = :tenant_id AND e.entity_type = 'EXECUTION'
+       AND e.entity_id = :task_id AND e.is_deleted = false
+     ORDER BY e.seq, e.id
+     LIMIT :row_limit
+""")
+
+_TASK_EVENT_SQL = text("""
     SELECT to_jsonb(e) AS record FROM task.task_event e
      WHERE e.tenant_id = :tenant_id AND e.entity_type = 'EXECUTION'
        AND e.entity_id = ANY(CAST(:task_ids AS uuid[])) AND e.is_deleted = false
      ORDER BY e.entity_id, e.seq, e.id
      LIMIT :row_limit
-"""
+""")
 
-_CONTROL_OUTBOX_SQL = """
+_CONTROL_OUTBOX_SQL = text("""
     SELECT to_jsonb(o) AS record FROM runtime.tool_control_outbox o
      WHERE o.tenant_id = :tenant_id
        AND o.operation_id = ANY(CAST(:operation_ids AS uuid[]))
        AND o.is_deleted = false
      ORDER BY o.not_before, o.id
-"""
+""")
 
-_ARTIFACT_SQL = """
+_ARTIFACT_SQL = text("""
     SELECT to_jsonb(a) AS record FROM runtime.artifact a
      WHERE a.tenant_id = :tenant_id AND a.is_deleted = false
        AND (a.run_id = :run_id OR a.task_id = ANY(CAST(:task_ids AS uuid[])))
      ORDER BY a.create_time, a.id
-"""
+""")
 
-_CONVERSATION_SQL = """
+_CONVERSATION_SQL = text("""
     SELECT to_jsonb(c) AS record FROM runtime.conversation c
      WHERE c.tenant_id = :tenant_id AND c.id = :conversation_id AND c.is_deleted = false
-"""
+""")
 
-_TASK_CHILD_SQL = """
+_TASK_CHILD_SQL = text("""
     WITH RECURSIVE related(id) AS (
         SELECT t.id FROM task.task_execution t
          WHERE t.tenant_id = :tenant_id AND t.id = :task_id AND t.is_deleted = false
@@ -227,15 +236,15 @@ _TASK_CHILD_SQL = """
       JOIN related r ON r.id = t.id
      ORDER BY t.create_time, t.id
      LIMIT :row_limit
-"""
+""")
 
-_TASK_EVENT_COUNT_SQL = """
+_TASK_EVENT_COUNT_SQL = text("""
     SELECT count(*) AS total FROM task.task_event e
      WHERE e.tenant_id = :tenant_id AND e.entity_type = 'EXECUTION'
        AND e.entity_id = ANY(CAST(:task_ids AS uuid[])) AND e.is_deleted = false
-"""
+""")
 
-_TASK_TREE_COUNT_SQL = """
+_TASK_TREE_COUNT_SQL = text("""
     WITH RECURSIVE related(id) AS (
         SELECT t.id
           FROM task.task_execution t
@@ -250,9 +259,9 @@ _TASK_TREE_COUNT_SQL = """
            AND t.is_deleted = false
     )
     SELECT count(*) AS total FROM related
-"""
+""")
 
-_TASK_CHILD_COUNT_SQL = """
+_TASK_CHILD_COUNT_SQL = text("""
     WITH RECURSIVE related(id) AS (
         SELECT t.id FROM task.task_execution t
          WHERE t.tenant_id = :tenant_id AND t.id = :task_id AND t.is_deleted = false
@@ -262,20 +271,20 @@ _TASK_CHILD_COUNT_SQL = """
          WHERE t.tenant_id = :tenant_id AND t.is_deleted = false
     )
     SELECT count(*) AS total FROM related
-"""
+""")
 
-_TASK_SOURCE_RUN_SQL = """
+_TASK_SOURCE_RUN_SQL = text("""
     SELECT to_jsonb(r) AS record FROM runtime.run_record r
      WHERE r.tenant_id = :tenant_id AND r.id = :run_id AND r.is_deleted = false
-"""
+""")
 
-_RUN_EVENT_COUNT_SQL = """
+_RUN_EVENT_COUNT_SQL = text("""
     SELECT count(*) AS total FROM runtime.canonical_event e
      WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id AND e.is_deleted = false
        AND e.event_type <> 'ASSISTANT_DELTA'
-"""
+""")
 
-_TASK_SOURCE_EVENT_SQL = """
+_TASK_SOURCE_EVENT_SQL = text("""
     SELECT to_jsonb(e) AS record FROM runtime.canonical_event e
      WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id AND e.is_deleted = false
        AND e.event_type <> 'ASSISTANT_DELTA'
@@ -286,32 +295,45 @@ _TASK_SOURCE_EVENT_SQL = """
        )
      ORDER BY e.seq, e.id
      LIMIT :row_limit
-"""
+""")
 
 _TASK_AUDIT_SQL = {
-    "runtime.tool_call_audit": """
+    "runtime.tool_call_audit": text("""
         SELECT to_jsonb(a) AS record FROM runtime.tool_call_audit a
          WHERE a.tenant_id = :tenant_id AND a.task_id = :task_id AND a.is_deleted = false
          ORDER BY a.create_time, a.id
-    """,
-    "runtime.model_invocation_audit": """
+    """),
+    "runtime.model_invocation_audit": text("""
         SELECT to_jsonb(a) AS record FROM runtime.model_invocation_audit a
          WHERE a.tenant_id = :tenant_id AND a.task_id = :task_id AND a.is_deleted = false
          ORDER BY a.create_time, a.id
-    """,
-    "runtime.egress_audit": """
+    """),
+    "runtime.egress_audit": text("""
         SELECT to_jsonb(a) AS record FROM runtime.egress_audit a
          WHERE a.tenant_id = :tenant_id AND a.task_id = :task_id AND a.is_deleted = false
          ORDER BY a.create_time, a.id
-    """,
+    """),
 }
 
-_TASK_OPERATION_SQL = """
+_TASK_FINAL_MESSAGES_SQL = text(f"SELECT to_jsonb(m) AS record FROM ({FINAL_MESSAGES_SQL}) m")
+
+_TASK_ARTIFACT_SQL = text("""
+    SELECT * FROM (
+        SELECT DISTINCT ON (a.logical_file_id)
+               to_jsonb(a) AS record, a.logical_file_id, a.version, a.create_time
+          FROM runtime.artifact a
+         WHERE a.tenant_id = :tenant_id AND a.task_id = :task_id AND a.is_deleted = false
+         ORDER BY a.logical_file_id, a.version DESC
+    ) latest
+    ORDER BY latest.create_time, (latest.record->>'id')
+""")
+
+_TASK_OPERATION_SQL = text("""
     SELECT to_jsonb(o) AS record FROM runtime.tool_operation o
      WHERE o.tenant_id = :tenant_id AND o.is_deleted = false
        AND (o.task_id = :task_id OR o.id::text = :source_operation_id)
      ORDER BY o.create_time, o.id
-"""
+""")
 
 
 def _ids(rows: tuple[dict[str, Any], ...] | list[dict[str, Any]], column: str) -> list[uuid.UUID]:
@@ -362,8 +384,8 @@ class ExecutionExportRepository:
     async def _read(
         self,
         name: str,
-        sql: str,
-        params: dict[str, Any],
+        sql: TextClause,
+        params: Mapping[str, object],
         *,
         required: bool = False,
         row_limit: int | None = None,
@@ -371,7 +393,7 @@ class ExecutionExportRepository:
         try:
             async with self._session.begin_nested():
                 rows = (
-                    (await self._session.execute(text(sql), {**params, "row_limit": row_limit or 1_000_000}))
+                    (await self._session.execute(sql, {**params, "row_limit": row_limit or 1_000_000}))
                     .mappings()
                     .all()
                 )
@@ -384,10 +406,12 @@ class ExecutionExportRepository:
             rows=tuple(dict(row["record"]) for row in rows),
         )
 
-    async def _count(self, sql: str, params: dict[str, Any], *, section: str) -> int | None:
+    async def _count(
+        self, sql: TextClause, params: Mapping[str, object], *, section: str,
+    ) -> int | None:
         try:
             async with self._session.begin_nested():
-                value = (await self._session.execute(text(sql), params)).scalar_one()
+                value = (await self._session.execute(sql, params)).scalar_one()
         except SQLAlchemyError as exc:
             logger.warning(
                 "execution_export_count_failed section=%s error=%s",
@@ -412,242 +436,147 @@ class ExecutionExportRepository:
 
     async def run_bundle(self, tenant_id: str, run_id: uuid.UUID) -> ExecutionExportBundle | None:
         await self._begin_snapshot()
-        run_row = (
-            (await self._session.execute(_RUN_SQL, {"tenant_id": tenant_id, "run_id": run_id}))
-            .mappings()
-            .one_or_none()
-        )
-        if run_row is None:
-            return None
-        record = dict(run_row["record"])
-        conversation_id = record.get("conversation_id")
         params = {"tenant_id": tenant_id, "run_id": run_id}
-
+        row = (await self._session.execute(_RUN_SQL, params)).mappings().one_or_none()
+        if row is None:
+            return None
+        record = dict(row["record"])
         sections: dict[str, ExportSection] = {}
-        warnings: list[dict[str, str]] = []
         truncation: dict[str, int | bool] = {"truncated": False}
-
+        limit = self._settings.max_events
         for name, sql in _RUN_SECTION_SQL.items():
-            limit = self._settings.max_events + 1 if name == "runtime.canonical_event" else None
-            section = await self._read(name, sql, params, row_limit=limit)
-            sections[name] = section
-            if section.status != "ok":
-                warnings.append(
-                    {"section": name, "status": section.status, "error_code": section.error_code or ""}
-                )
+            budget = limit + 1 if name == "runtime.canonical_event" else None
+            sections[name] = await self._read(name, sql, params, row_limit=budget)
 
-        events = sections.get("runtime.canonical_event")
-        if events and events.status == "ok" and len(events.rows) > self._settings.max_events:
-            sections["runtime.canonical_event"] = ExportSection(
-                status="ok", rows=events.rows[: self._settings.max_events]
-            )
-            total_events = await self._count(_RUN_EVENT_COUNT_SQL, params, section="canonical_event")
-            _record_truncation(
-                truncation, "events", self._settings.max_events, total_events, len(events.rows)
-            )
+        events = sections["runtime.canonical_event"]
+        if events.status == "ok" and len(events.rows) > limit:
+            total = await self._count(_RUN_EVENT_COUNT_SQL, params, section="canonical_event")
+            _record_truncation(truncation, "events", limit, total, len(events.rows))
+            sections["runtime.canonical_event"] = ExportSection(status="ok", rows=events.rows[:limit])
 
-        operations = sections.get("runtime.tool_operation")
-        operation_rows = operations.rows if operations and operations.status == "ok" else ()
-        operation_ids = _ids(operation_rows, "id")
-        operation_task_ids = _ids(operation_rows, "task_id")
-
-        tasks = await self._read(
-            "task.task_execution",
-            _TASK_TREE_SQL,
-            {
-                "tenant_id": tenant_id,
-                "run_id": run_id,
-                "operation_task_ids": operation_task_ids,
-            },
-            row_limit=self._settings.max_task_children + 1,
+        task_ids = await self._task_tree("RUN", tenant_id, run_id, sections, truncation)
+        sections["runtime.tool_control_outbox"] = await self._control_outbox(
+            tenant_id, sections["runtime.tool_operation"]
         )
-        if tasks.status == "ok" and len(tasks.rows) > self._settings.max_task_children:
-            total_children = await self._count(
-                _TASK_TREE_COUNT_SQL,
-                {
-                    "tenant_id": tenant_id,
-                    "run_id": run_id,
-                    "operation_task_ids": operation_task_ids,
-                },
-                section="task_children",
-            )
-            _record_truncation(
-                truncation, "task_children", self._settings.max_task_children, total_children, len(tasks.rows)
-            )
-            tasks = ExportSection(status="ok", rows=tasks.rows[: self._settings.max_task_children])
-        sections["task.task_execution"] = tasks
-        if tasks.status != "ok":
-            warnings.append(
-                {
-                    "section": "task.task_execution",
-                    "status": tasks.status,
-                    "error_code": tasks.error_code or "",
-                }
-            )
-
-        task_ids = _ids(tasks.rows, "id") if tasks.status == "ok" else []
-        task_events = await self._read(
-            "task.task_event",
-            _TASK_EVENT_SQL,
-            {"tenant_id": tenant_id, "task_ids": task_ids},
-            row_limit=self._settings.max_task_events + 1,
+        # Artifacts can belong directly to the Run even when there are no tasks.
+        sections["runtime.artifact"] = await self._read(
+            "runtime.artifact", _ARTIFACT_SQL, {**params, "task_ids": task_ids}
         )
-        if task_events.status == "ok" and len(task_events.rows) > self._settings.max_task_events:
-            total_task_events = await self._count(
-                _TASK_EVENT_COUNT_SQL,
-                {"tenant_id": tenant_id, "task_ids": task_ids},
-                section="task_events",
-            )
-            _record_truncation(
-                truncation, "task_events", self._settings.max_task_events,
-                total_task_events, len(task_events.rows),
-            )
-            task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
-        sections["task.task_event"] = task_events
-        if task_events.status != "ok":
-            warnings.append(
-                {
-                    "section": "task.task_event",
-                    "status": task_events.status,
-                    "error_code": task_events.error_code or "",
-                }
-            )
-
-        for name, sql in (
-            ("runtime.tool_control_outbox", _CONTROL_OUTBOX_SQL),
-            ("runtime.artifact", _ARTIFACT_SQL),
-        ):
-            section = await self._read(
-                name,
-                sql,
-                {
-                    "tenant_id": tenant_id,
-                    "run_id": run_id,
-                    "task_ids": task_ids,
-                    "operation_ids": operation_ids,
-                },
-            )
-            sections[name] = section
-            if section.status != "ok":
-                warnings.append(
-                    {"section": name, "status": section.status, "error_code": section.error_code or ""}
-                )
-
-        if conversation_id:
-            section = await self._read(
-                "runtime.conversation",
-                _CONVERSATION_SQL,
+        if conversation_id := record.get("conversation_id"):
+            sections["runtime.conversation"] = await self._read(
+                "runtime.conversation", _CONVERSATION_SQL,
                 {"tenant_id": tenant_id, "conversation_id": conversation_id},
             )
-            sections["runtime.conversation"] = section
-            if section.status != "ok":
-                warnings.append(
-                    {
-                        "section": "runtime.conversation",
-                        "status": section.status,
-                        "error_code": section.error_code or "",
-                    }
-                )
-
-        snapshot = await self._snapshot()
-        return ExecutionExportBundle(
-            kind="RUN",
-            record=record,
-            sections=sections,
-            database_snapshot=snapshot,
-            warnings=tuple(warnings),
-            truncation=truncation,
-        )
+        return await self._bundle("RUN", record, sections, truncation)
 
     async def task_bundle(self, tenant_id: str, task_id: uuid.UUID) -> ExecutionExportBundle | None:
         await self._begin_snapshot()
-        task_row = (
-            (await self._session.execute(_TASK_SQL, {"tenant_id": tenant_id, "task_id": task_id}))
-            .mappings()
-            .one_or_none()
-        )
-        if task_row is None:
+        params = {"tenant_id": tenant_id, "task_id": task_id}
+        row = (await self._session.execute(_TASK_SQL, params)).mappings().one_or_none()
+        if row is None:
             return None
-        record = dict(task_row["record"])
-        params = {"tenant_id": tenant_id}
-
-        sections: dict[str, ExportSection] = {}
-        warnings: list[dict[str, str]] = []
+        record = dict(row["record"])
         truncation: dict[str, int | bool] = {"truncated": False}
-
-        task_events = await self._read(
-            "task.task_event",
-            """
-            SELECT to_jsonb(e) AS record FROM task.task_event e
-             WHERE e.tenant_id = :tenant_id AND e.entity_type = 'EXECUTION'
-               AND e.entity_id = :task_id AND e.is_deleted = false
-             ORDER BY e.seq, e.id
-             LIMIT :row_limit
-            """,
-            {**params, "task_id": task_id},
-            row_limit=self._settings.max_task_events + 1,
+        root = await self._read(
+            "task.task_event", _TASK_ROOT_EVENT_SQL, params, row_limit=self._settings.max_task_events + 1
         )
-        if task_events.status == "ok" and len(task_events.rows) > self._settings.max_task_events:
-            total_task_events = await self._count(
-                _TASK_EVENT_COUNT_SQL,
-                {"tenant_id": tenant_id, "task_ids": [task_id]},
-                section="task_events",
-            )
-            _record_truncation(
-                truncation, "task_events", self._settings.max_task_events,
-                total_task_events, len(task_events.rows),
-            )
-            task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
-        sections["task.task_event"] = task_events
+        root = await self._cap_task_events(root, tenant_id, [task_id], truncation, "task_events")
+        sections = {"task.task_event": root}
+        await self._task_tree("TASK", tenant_id, task_id, sections, truncation)
+        sections.update(await self._task_details(tenant_id, task_id, record))
+        if record.get("source_run_id"):
+            sections.update(await self._task_source(tenant_id, task_id, record, truncation))
+        return await self._bundle("TASK", record, sections, truncation)
 
-        children = await self._read(
-            "task.task_execution",
-            _TASK_CHILD_SQL,
-            {**params, "task_id": task_id},
-            row_limit=self._settings.max_task_children + 1,
+    async def _bundle(
+        self, kind: Literal["RUN", "TASK"], record: dict[str, object],
+        sections: dict[str, ExportSection], truncation: dict[str, int | bool],
+    ) -> ExecutionExportBundle:
+        warnings = tuple(
+            {"section": name, "status": section.status, "error_code": section.error_code or ""}
+            for name, section in sections.items()
+            if section.status != "ok"
         )
-        if children.status == "ok" and len(children.rows) > self._settings.max_task_children:
-            total_children = await self._count(
-                _TASK_CHILD_COUNT_SQL,
-                {**params, "task_id": task_id},
-                section="task_children",
-            )
-            _record_truncation(
-                truncation, "task_children", self._settings.max_task_children,
-                total_children, len(children.rows),
-            )
-            children = ExportSection(status="ok", rows=children.rows[: self._settings.max_task_children])
-        sections["task.task_execution"] = children
-
-        child_ids = _ids(children.rows, "id") if children.status == "ok" else []
-        # The recursive task query always includes the root; its events are already
-        # collected in task.task_event. Only child events belong in the child section.
-        child_ids = [child_id for child_id in child_ids if child_id != task_id]
-        child_events = await self._read(
-            "task.task_event.children",
-            _TASK_EVENT_SQL,
-            {**params, "task_ids": child_ids},
-            row_limit=self._settings.max_task_events + 1,
+        return ExecutionExportBundle(
+            kind=kind, record=record, sections=sections, database_snapshot=await self._snapshot(),
+            warnings=warnings, truncation=truncation,
         )
-        if child_events.status == "ok" and len(child_events.rows) > self._settings.max_task_events:
-            total_task_events = await self._count(
-                _TASK_EVENT_COUNT_SQL,
-                {"tenant_id": tenant_id, "task_ids": child_ids},
-                section="task_events",
-            )
-            _record_truncation(
-                truncation, "task_child_events", self._settings.max_task_events,
-                total_task_events, len(child_events.rows),
-            )
-            child_events = ExportSection(
-                status="ok", rows=child_events.rows[: self._settings.max_task_events]
-            )
-        sections["task.task_event.children"] = child_events
 
+    async def _control_outbox(self, tenant_id: str, operations: ExportSection) -> ExportSection:
+        # Operations have no row cap. A failed read or missing ID cannot establish emptiness.
+        if operations.status == "ok" and not operations.rows:
+            return ExportSection(status="ok")
+        ids = _ids(operations.rows, "id") if operations.status == "ok" else []
+        return await self._read(
+            "runtime.tool_control_outbox", _CONTROL_OUTBOX_SQL,
+            {"tenant_id": tenant_id, "operation_ids": ids},
+        )
+
+    async def _task_tree(
+        self, kind: Literal["RUN", "TASK"], tenant_id: str, execution_id: uuid.UUID,
+        sections: dict[str, ExportSection], truncation: dict[str, int | bool],
+    ) -> list[uuid.UUID]:
+        params: dict[str, object] = {"tenant_id": tenant_id}
+        if kind == "RUN":
+            operations = sections["runtime.tool_operation"]
+            params["run_id"] = execution_id
+            operation_rows = operations.rows if operations.status == "ok" else ()
+            params["operation_task_ids"] = _ids(operation_rows, "task_id")
+            sql, count_sql = _TASK_TREE_SQL, _TASK_TREE_COUNT_SQL
+            event_section, count_key = "task.task_event", "task_events"
+        else:
+            params["task_id"] = execution_id
+            sql, count_sql = _TASK_CHILD_SQL, _TASK_CHILD_COUNT_SQL
+            event_section, count_key = "task.task_event.children", "task_child_events"
+
+        limit = self._settings.max_task_children
+        tasks = await self._read("task.task_execution", sql, params, row_limit=limit + 1)
+        clipped = tasks.status == "ok" and len(tasks.rows) > limit
+        if clipped:
+            total = await self._count(count_sql, params, section="task_children")
+            _record_truncation(truncation, "task_children", limit, total, len(tasks.rows))
+            tasks = ExportSection(status="ok", rows=tasks.rows[:limit])
+        sections["task.task_execution"] = tasks
+
+        ids = _ids(tasks.rows, "id") if tasks.status == "ok" else []
+        complete = tasks.status == "ok" and not clipped and len(ids) == len(tasks.rows)
+        if kind == "TASK":
+            # The root is already the main timeline, never a child event.
+            ids = [task_id for task_id in ids if task_id != execution_id]
+        if complete and not ids:
+            sections[event_section] = ExportSection(status="ok")
+        else:
+            events = await self._read(
+                event_section, _TASK_EVENT_SQL, {"tenant_id": tenant_id, "task_ids": ids},
+                row_limit=self._settings.max_task_events + 1,
+            )
+            sections[event_section] = await self._cap_task_events(
+                events, tenant_id, ids, truncation, count_key
+            )
+        return ids
+
+    async def _cap_task_events(
+        self, events: ExportSection, tenant_id: str, task_ids: list[uuid.UUID],
+        truncation: dict[str, int | bool], name: str,
+    ) -> ExportSection:
+        limit = self._settings.max_task_events
+        if events.status != "ok" or len(events.rows) <= limit:
+            return events
+        total = await self._count(
+            _TASK_EVENT_COUNT_SQL, {"tenant_id": tenant_id, "task_ids": task_ids}, section="task_events"
+        )
+        _record_truncation(truncation, name, limit, total, len(events.rows))
+        return ExportSection(status="ok", rows=events.rows[:limit])
+
+    async def _task_details(
+        self, tenant_id: str, task_id: uuid.UUID, record: Mapping[str, object]
+    ) -> dict[str, ExportSection]:
+        sections: dict[str, ExportSection] = {}
+        params = {"tenant_id": tenant_id}
         # TASK 自己的审计/操作/产物不依赖 source_run_id：定时任务没有来源 Run 也要可复盘。
         sections["task.final_messages"] = await self._read(
             "task.final_messages",
-            f"SELECT to_jsonb(m) AS record FROM ({FINAL_MESSAGES_SQL}) m",
+            _TASK_FINAL_MESSAGES_SQL,
             {**params, "execution_ids": [task_id]},
         )
         for name, sql in _TASK_AUDIT_SQL.items():
@@ -661,71 +590,44 @@ class ExecutionExportRepository:
                 "source_operation_id": record.get("source_operation_id") or "",
             },
         )
-        operations = sections["runtime.tool_operation"]
-        operation_ids = _ids(operations.rows, "id") if operations.status == "ok" else []
-        sections["runtime.tool_control_outbox"] = await self._read(
-            "runtime.tool_control_outbox",
-            _CONTROL_OUTBOX_SQL,
-            {**params, "operation_ids": operation_ids},
+        sections["runtime.tool_control_outbox"] = await self._control_outbox(
+            tenant_id, sections["runtime.tool_operation"]
         )
         sections["runtime.artifact"] = await self._read(
             "runtime.artifact",
-            """
-            SELECT * FROM (
-                SELECT DISTINCT ON (a.logical_file_id)
-                       to_jsonb(a) AS record, a.logical_file_id, a.version, a.create_time
-                  FROM runtime.artifact a
-                 WHERE a.tenant_id = :tenant_id AND a.task_id = :task_id AND a.is_deleted = false
-                 ORDER BY a.logical_file_id, a.version DESC
-            ) latest
-            ORDER BY latest.create_time, (latest.record->>'id')
-            """,
+            _TASK_ARTIFACT_SQL,
             {**params, "task_id": task_id},
         )
+        return sections
 
-        source_run_id = record.get("source_run_id")
-        if source_run_id:
-            source_run = await self._read(
-                "runtime.run_record",
-                _TASK_SOURCE_RUN_SQL,
-                {**params, "run_id": source_run_id},
-            )
-            sections["runtime.run_record"] = source_run
-            source_events = await self._read(
-                "runtime.canonical_event",
-                _TASK_SOURCE_EVENT_SQL,
-                {
-                    **params,
-                    "run_id": source_run_id,
-                    "task_id": str(task_id),
-                    "tool_call_id": record.get("source_tool_call_id") or "",
-                    "operation_id": record.get("source_operation_id") or "",
-                },
-                row_limit=self._settings.max_events,
-            )
-            sections["runtime.canonical_event"] = source_events
-            conversation_id = (sections.get("runtime.run_record") or ExportSection(status="error")).rows
-            if conversation_id:
-                cid = conversation_id[0].get("conversation_id")
-                if cid:
-                    sections["runtime.conversation"] = await self._read(
-                        "runtime.conversation",
-                        _CONVERSATION_SQL,
-                        {**params, "conversation_id": cid},
-                    )
-
-        for name, section in sections.items():
-            if section.status != "ok":
-                warnings.append(
-                    {"section": name, "status": section.status, "error_code": section.error_code or ""}
-                )
-
-        snapshot = await self._snapshot()
-        return ExecutionExportBundle(
-            kind="TASK",
-            record=record,
-            sections=sections,
-            database_snapshot=snapshot,
-            warnings=tuple(warnings),
-            truncation=truncation,
+    async def _task_source(
+        self, tenant_id: str, task_id: uuid.UUID, record: Mapping[str, object],
+        truncation: dict[str, int | bool],
+    ) -> dict[str, ExportSection]:
+        params = {"tenant_id": tenant_id, "run_id": record["source_run_id"]}
+        run = await self._read("runtime.run_record", _TASK_SOURCE_RUN_SQL, params)
+        limit = self._settings.max_events
+        events = await self._read(
+            "runtime.canonical_event",
+            _TASK_SOURCE_EVENT_SQL,
+            {
+                **params,
+                "task_id": str(task_id),
+                "tool_call_id": record.get("source_tool_call_id") or "",
+                "operation_id": record.get("source_operation_id") or "",
+            },
+            row_limit=limit + 1,
         )
+        # Supplemental evidence can only establish a lower bound, never the root task total.
+        if events.status == "ok" and len(events.rows) > limit:
+            _record_truncation(truncation, "events", limit, None, len(events.rows))
+            events = ExportSection(status="ok", rows=events.rows[:limit])
+
+        sections = {"runtime.run_record": run, "runtime.canonical_event": events}
+        conversation_id = run.rows[0].get("conversation_id") if run.rows else None
+        if conversation_id:
+            sections["runtime.conversation"] = await self._read(
+                "runtime.conversation", _CONVERSATION_SQL,
+                {"tenant_id": tenant_id, "conversation_id": conversation_id},
+            )
+        return sections

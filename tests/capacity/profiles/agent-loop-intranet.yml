@@ -1,0 +1,32 @@
+# 内网执行链路，短回复诊断。千用户验收使用原 WebChat 示例。
+workload:
+  users: 64
+  active_runs_per_user: 1
+  ramp_sec: 0
+  steady_sec: 30
+  turns_per_user: 8
+  input_distribution:
+    think_time_ms: {p50: 0, p95: 0, max: 0}
+    text_bytes: {p50: 32, p95: 32, max: 32}
+  attachment_distribution: {ratio: 0}
+model:
+  mode: CONTROLLED_PROBE
+  probe_latency_ms: {p50: 10, p95: 10, max: 10}
+  output_distribution: {p50: 2, p95: 2, max: 2}
+resources:
+  nginx_replicas: 2
+  hardware:
+    console-platform: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 2048, memory_limit_mb: 4096}
+    agent-runtime: {cpu_request_millicores: 1000, cpu_limit_millicores: 1000, memory_request_mb: 2048, memory_limit_mb: 2048}
+    agent-worker: {cpu_request_millicores: 500, cpu_limit_millicores: 1000, memory_request_mb: 1024, memory_limit_mb: 2048}
+    im-gateway: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 2048}
+  slots_per_process: {agent-runtime: 8, agent-worker: 8}
+  process_counts: {console-platform: 2, agent-runtime: 1, agent-worker: 1, im-gateway: 1}
+  replica_counts: {console-platform: 2, agent-runtime: 8, agent-worker: 4, im-gateway: 2}
+  max_replica_counts: {console-platform: 2, agent-runtime: 8, agent-worker: 4, im-gateway: 2}
+  pg_connection_budget: 750
+  fd_budget: 16384
+  storage_budget:
+    event_bytes_per_day: 5368709120
+    retention_days: 30
+    artifact_bytes: 107374182400

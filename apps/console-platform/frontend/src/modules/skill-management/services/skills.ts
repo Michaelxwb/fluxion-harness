@@ -1,6 +1,5 @@
 import {
   api,
-  apiErrorBody,
   newRequestId,
   type ApiResponse,
   type RequestOptions
@@ -274,27 +273,6 @@ export async function downloadArtifact(
   };
 }
 
-/**
- * 下载失败响应体是 Blob，`apiErrorBody` 取不到封套；这里按需读取 Blob 文本并解析
- * JSON 错误码，仍无法解析时返回 null 由调用方使用兜底文案。
- */
-export async function skillDownloadErrorCode(error: unknown): Promise<string | null> {
-  const direct = apiErrorBody(error);
-  if (direct?.code) {
-    return direct.code;
-  }
-  const data = (error as { response?: { data?: unknown } })?.response?.data;
-  if (data instanceof Blob) {
-    try {
-      const parsed = JSON.parse(await data.text()) as { code?: string };
-      return parsed.code ?? null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 export async function setUserScope(
   id: string,
   user_scope: 'ALL' | 'SELECTED'
@@ -335,9 +313,17 @@ export async function listAllSkillAgents(id: string): Promise<SkillAgentItem[]> 
 }
 
 export async function addSelectedUser(id: string, userId: string): Promise<void> {
-  await unwrap(await api.post<ApiResponse<Record<string, unknown>>>(`/skills/${id}/users/${userId}`));
+  const { data: body } = await api.post<ApiResponse<SkillGrantItem>>(
+    `/skills/${id}/users/${userId}`, undefined, { errorTip: 'never' }
+  );
+  if (body?.code !== '0' || body.data?.user_id !== userId) throw new Error('Grant not confirmed');
 }
 
 export async function removeSelectedUser(id: string, userId: string): Promise<void> {
-  await unwrap(await api.delete<ApiResponse<Record<string, unknown>>>(`/skills/${id}/users/${userId}`));
+  const { data: body } = await api.delete<ApiResponse<{ deleted: boolean }>>(
+    `/skills/${id}/users/${userId}`, { errorTip: 'never' }
+  );
+  if (body?.code !== '0' || body.data?.deleted !== true) {
+    throw new Error('Grant removal not confirmed');
+  }
 }

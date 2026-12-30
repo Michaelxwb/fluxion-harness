@@ -1,0 +1,4908 @@
+[
+  {
+    "dataset": "platform_docs_hard",
+    "mode": "sag2",
+    "phases": {
+      "initial": {
+        "overall": {
+          "n": 52,
+          "mean_ms": 4133.52,
+          "AllEvidence@1": 0.5192,
+          "AllEvidence@1_n": 52,
+          "AllEvidence@10": 1.0,
+          "AllEvidence@10_n": 52,
+          "AllEvidence@3": 0.8846,
+          "AllEvidence@3_n": 52,
+          "AllEvidence@5": 0.9231,
+          "AllEvidence@5_n": 52,
+          "Recall@1": 0.6987,
+          "Recall@1_n": 52,
+          "Recall@10": 1.0,
+          "Recall@10_n": 52,
+          "Recall@3": 0.9423,
+          "Recall@3_n": 52,
+          "Recall@5": 0.976,
+          "Recall@5_n": 52
+        },
+        "by_question_phase": {
+          "initial": {
+            "n": 52,
+            "mean_ms": 4133.52,
+            "AllEvidence@1": 0.5192,
+            "AllEvidence@1_n": 52,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 52,
+            "AllEvidence@3": 0.8846,
+            "AllEvidence@3_n": 52,
+            "AllEvidence@5": 0.9231,
+            "AllEvidence@5_n": 52,
+            "Recall@1": 0.6987,
+            "Recall@1_n": 52,
+            "Recall@10": 1.0,
+            "Recall@10_n": 52,
+            "Recall@3": 0.9423,
+            "Recall@3_n": 52,
+            "Recall@5": 0.976,
+            "Recall@5_n": 52
+          }
+        },
+        "by_category": {
+          "cross_language": {
+            "n": 1,
+            "mean_ms": 3895.15,
+            "AllEvidence@1": 1.0,
+            "AllEvidence@1_n": 1,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 1,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 1,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 1,
+            "Recall@1": 1.0,
+            "Recall@1_n": 1,
+            "Recall@10": 1.0,
+            "Recall@10_n": 1,
+            "Recall@3": 1.0,
+            "Recall@3_n": 1,
+            "Recall@5": 1.0,
+            "Recall@5_n": 1
+          },
+          "exact": {
+            "n": 20,
+            "mean_ms": 4082.97,
+            "AllEvidence@1": 0.7,
+            "AllEvidence@1_n": 20,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 20,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 20,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 20,
+            "Recall@1": 0.8,
+            "Recall@1_n": 20,
+            "Recall@10": 1.0,
+            "Recall@10_n": 20,
+            "Recall@3": 1.0,
+            "Recall@3_n": 20,
+            "Recall@5": 1.0,
+            "Recall@5_n": 20
+          },
+          "multi_hop": {
+            "n": 15,
+            "mean_ms": 4104.86,
+            "AllEvidence@1": 0.2667,
+            "AllEvidence@1_n": 15,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 15,
+            "AllEvidence@3": 0.9333,
+            "AllEvidence@3_n": 15,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 15,
+            "Recall@1": 0.5389,
+            "Recall@1_n": 15,
+            "Recall@10": 1.0,
+            "Recall@10_n": 15,
+            "Recall@3": 0.9833,
+            "Recall@3_n": 15,
+            "Recall@5": 1.0,
+            "Recall@5_n": 15
+          },
+          "old_version": {
+            "n": 1,
+            "mean_ms": 4041.49,
+            "AllEvidence@1": 1.0,
+            "AllEvidence@1_n": 1,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 1,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 1,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 1,
+            "Recall@1": 1.0,
+            "Recall@1_n": 1,
+            "Recall@10": 1.0,
+            "Recall@10_n": 1,
+            "Recall@3": 1.0,
+            "Recall@3_n": 1,
+            "Recall@5": 1.0,
+            "Recall@5_n": 1
+          },
+          "paraphrase": {
+            "n": 15,
+            "mean_ms": 4251.61,
+            "AllEvidence@1": 0.4667,
+            "AllEvidence@1_n": 15,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 15,
+            "AllEvidence@3": 0.6667,
+            "AllEvidence@3_n": 15,
+            "AllEvidence@5": 0.7333,
+            "AllEvidence@5_n": 15,
+            "Recall@1": 0.6833,
+            "Recall@1_n": 15,
+            "Recall@10": 1.0,
+            "Recall@10_n": 15,
+            "Recall@3": 0.8167,
+            "Recall@3_n": 15,
+            "Recall@5": 0.9167,
+            "Recall@5_n": 15
+          }
+        },
+        "rows": [
+          {
+            "id": "p01",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "MSSP 告警列表接口的请求路径是什么？",
+            "gold_docs": [
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_api",
+              "mssp_skill",
+              "fake_platform",
+              "mssp_integration",
+              "legacy_mssp_api",
+              "sandbox_doc",
+              "memory_doc",
+              "vms_vuln_doc",
+              "unified_session_design",
+              "agent_skill_doc"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3946.09,
+            "internal_ms": 3946.03
+          },
+          {
+            "id": "p02",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "MSSP 告警查询里客户名称怎么转换成告警筛选用的 company_id？",
+            "gold_docs": [
+              "mssp_integration",
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_integration",
+              "mssp_skill",
+              "mssp_api",
+              "fake_platform",
+              "mssp_input_schema",
+              "unified_session_design",
+              "invocation_contract",
+              "http_headers",
+              "session_manager",
+              "sandbox_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4317.41,
+            "internal_ms": 4317.28
+          },
+          {
+            "id": "p03",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "自建 Skill 脚本怎么获取平台登录态？应该调用哪个命令？",
+            "gold_docs": [
+              "session_manager"
+            ],
+            "retrieved_docs": [
+              "session_manager",
+              "http_headers",
+              "skill_review_rules",
+              "skill_manifest",
+              "sandbox_doc",
+              "naming_pitfalls",
+              "mssp_skill",
+              "legacy_skill_migration",
+              "platform_session_doc",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4202.94,
+            "internal_ms": 4202.79
+          },
+          {
+            "id": "p04",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "Skill 请求受保护平台时，Cookie、CSRF 头和 Host 头应该从哪里来？",
+            "gold_docs": [
+              "http_headers"
+            ],
+            "retrieved_docs": [
+              "http_headers",
+              "session_manager",
+              "skill_review_rules",
+              "mssp_skill",
+              "naming_pitfalls",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "platform_session_doc",
+              "fake_platform",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4312.33,
+            "internal_ms": 4312.15
+          },
+          {
+            "id": "p05",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "muad.skill.json 里 platforms 字段有什么作用和格式？",
+            "gold_docs": [
+              "skill_manifest"
+            ],
+            "retrieved_docs": [
+              "skill_manifest",
+              "naming_pitfalls",
+              "skill_review_rules",
+              "session_manager",
+              "sandbox_doc",
+              "http_headers",
+              "legacy_skill_migration",
+              "unified_session_design",
+              "agent_skill_doc",
+              "fake_platform"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4572.07,
+            "internal_ms": 4571.94
+          },
+          {
+            "id": "p06",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "muad.skill.json 的 name 字段有哪些校验要求，和 SKILL.md 什么关系？",
+            "gold_docs": [
+              "skill_manifest",
+              "skill_md"
+            ],
+            "retrieved_docs": [
+              "skill_manifest",
+              "skill_review_rules",
+              "skill_md",
+              "naming_pitfalls",
+              "agent_skill_doc",
+              "sandbox_doc",
+              "http_headers",
+              "mssp_integration",
+              "session_manager",
+              "legacy_skill_migration"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4065.27,
+            "internal_ms": 4065.07
+          },
+          {
+            "id": "p07",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "自建可执行 Skill 的默认入口必须声明什么调用契约？argv 和 stdin 怎么选？",
+            "gold_docs": [
+              "invocation_contract"
+            ],
+            "retrieved_docs": [
+              "invocation_contract",
+              "skill_md",
+              "legacy_skill_migration",
+              "skill_review_rules",
+              "skill_manifest",
+              "mssp_input_schema",
+              "sandbox_doc",
+              "mssp_skill",
+              "mssp_integration",
+              "session_manager"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3862.34,
+            "internal_ms": 3862.19
+          },
+          {
+            "id": "p08",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "Skill 的 SKILL_DATA_DIR 和 SKILL_OUTPUT_DIR 有什么区别和生命周期？",
+            "gold_docs": [
+              "skill_output_dir"
+            ],
+            "retrieved_docs": [
+              "sandbox_doc",
+              "skill_output_dir",
+              "legacy_skill_migration",
+              "skill_review_rules",
+              "fake_platform",
+              "invocation_contract",
+              "unified_session_design",
+              "legacy_mssp_api"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4001.75,
+            "internal_ms": 4001.68
+          },
+          {
+            "id": "p09",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "为什么 skill 名不能和平台名长得像？有哪些命名易错点？",
+            "gold_docs": [
+              "naming_pitfalls",
+              "skill_manifest"
+            ],
+            "retrieved_docs": [
+              "naming_pitfalls",
+              "skill_manifest",
+              "skill_md",
+              "session_manager",
+              "legacy_skill_migration",
+              "mssp_skill",
+              "platform_session_doc",
+              "invocation_contract",
+              "mssp_integration",
+              "fake_platform"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3649.25,
+            "internal_ms": 3649.11
+          },
+          {
+            "id": "p10",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "平台接入层支持哪些 PlatformAdapter 能力？登录态、请求准备和 Session 缓存是怎么划分的？",
+            "gold_docs": [
+              "platform_session_doc"
+            ],
+            "retrieved_docs": [
+              "platform_session_doc",
+              "http_headers",
+              "unified_session_design",
+              "fake_platform",
+              "mssp_skill",
+              "sandbox_doc",
+              "session_manager",
+              "vms_vuln_doc",
+              "skill_review_rules",
+              "mssp_integration"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4496.48,
+            "internal_ms": 4496.41
+          },
+          {
+            "id": "p11",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "通过 MSSP 访问受保护接口需要哪些固定请求头？CSRF 缺失时会返回什么？",
+            "gold_docs": [
+              "fake_platform"
+            ],
+            "retrieved_docs": [
+              "fake_platform",
+              "http_headers",
+              "sandbox_doc",
+              "skill_review_rules",
+              "session_manager",
+              "skill_manifest",
+              "mssp_skill",
+              "platform_session_doc",
+              "legacy_skill_migration",
+              "invocation_contract"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3928.7,
+            "internal_ms": 3928.58
+          },
+          {
+            "id": "p12",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "用户自建 Skill 上传后怎么审批？管理员直接导入和用户提交有什么区别？",
+            "gold_docs": [
+              "agent_skill_doc"
+            ],
+            "retrieved_docs": [
+              "sandbox_doc",
+              "agent_skill_doc",
+              "http_headers",
+              "skill_review_rules",
+              "skill_md",
+              "skill_manifest",
+              "session_manager",
+              "invocation_contract",
+              "naming_pitfalls",
+              "platform_session_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3811.79,
+            "internal_ms": 3811.72
+          },
+          {
+            "id": "p13",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "要写一个查询某客户告警的 Skill，脚本里怎样拿到 mssp 登录态、调告警列表接口并把客户名称转成公司 ID？",
+            "gold_docs": [
+              "session_manager",
+              "mssp_integration",
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_integration",
+              "mssp_api",
+              "session_manager",
+              "mssp_skill",
+              "http_headers",
+              "sandbox_doc",
+              "skill_manifest",
+              "legacy_skill_migration",
+              "skill_review_rules",
+              "naming_pitfalls"
+            ],
+            "metrics": {
+              "Recall@1": 0.3333333333333333,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4225.16,
+            "internal_ms": 4225.05
+          },
+          {
+            "id": "p14",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户只想说“帮我看看这家公司最近的安全告警”，Skill 负责提取哪些业务输入、不要求用户提供什么？",
+            "gold_docs": [
+              "mssp_skill"
+            ],
+            "retrieved_docs": [
+              "mssp_skill",
+              "mssp_input_schema",
+              "mssp_integration",
+              "http_headers",
+              "mssp_api",
+              "session_manager",
+              "platform_session_doc",
+              "unified_session_design",
+              "skill_output_dir",
+              "invocation_contract"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3696.48,
+            "internal_ms": 3696.4
+          },
+          {
+            "id": "p15",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "MSSP 告警查询结果里 host_ip、sync 同步状态、priority 分别取响应中的哪个字段？",
+            "gold_docs": [
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_api",
+              "mssp_skill",
+              "mssp_integration",
+              "mssp_input_schema",
+              "sandbox_doc",
+              "memory_doc",
+              "session_manager",
+              "unified_session_design",
+              "vms_vuln_doc",
+              "legacy_skill_migration"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4124.78,
+            "internal_ms": 4124.65
+          },
+          {
+            "id": "p16",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "MSSP 告警查询单页多少条、最多翻多少页、总耗时上限是多少？",
+            "gold_docs": [
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_api",
+              "mssp_integration",
+              "mssp_skill",
+              "fake_platform",
+              "legacy_mssp_api",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "skill_output_dir",
+              "vms_vuln_doc",
+              "agent_skill_doc"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4030.65,
+            "internal_ms": 4030.58
+          },
+          {
+            "id": "p17",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "本地模拟平台提供哪些 MSSP 只读端点？客户列表和资产台账的路径是什么？",
+            "gold_docs": [
+              "fake_platform"
+            ],
+            "retrieved_docs": [
+              "fake_platform",
+              "mssp_integration",
+              "mssp_api",
+              "sandbox_doc",
+              "platform_session_doc",
+              "memory_doc",
+              "invocation_contract",
+              "legacy_skill_migration",
+              "http_headers",
+              "skill_review_rules"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3513.33,
+            "internal_ms": 3513.23
+          },
+          {
+            "id": "p18",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "自建 Skill 提交前审查里 SS-R011 和 SS-R012 分别检查什么？",
+            "gold_docs": [
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "http_headers",
+              "session_manager",
+              "skill_manifest",
+              "naming_pitfalls",
+              "skill_md",
+              "sandbox_doc",
+              "skill_output_dir",
+              "agent_skill_doc",
+              "memory_doc"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4148.91,
+            "internal_ms": 4148.81
+          },
+          {
+            "id": "p19",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "用户不懂开发，只想描述业务想法来生成一个平台对接 Skill，平台希望 Skill 自己处理哪些开发细节（登录态、请求头、参数校验）？",
+            "gold_docs": [
+              "mssp_skill",
+              "session_manager",
+              "http_headers",
+              "invocation_contract"
+            ],
+            "retrieved_docs": [
+              "http_headers",
+              "invocation_contract",
+              "session_manager",
+              "skill_review_rules",
+              "skill_md",
+              "mssp_integration",
+              "skill_manifest",
+              "naming_pitfalls",
+              "mssp_skill",
+              "legacy_skill_migration"
+            ],
+            "metrics": {
+              "Recall@1": 0.25,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.75,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.75,
+              "AllEvidence@5": 0,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4539.27,
+            "internal_ms": 4539.15
+          },
+          {
+            "id": "p20",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "写 Skill 时如果要在脚本里调用业务平台接口并输出结果，请求方式、登录态、输出目录和失败出口分别有什么规范？",
+            "gold_docs": [
+              "session_manager",
+              "http_headers",
+              "skill_output_dir",
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "skill_output_dir",
+              "session_manager",
+              "http_headers",
+              "legacy_skill_migration",
+              "sandbox_doc",
+              "naming_pitfalls",
+              "fake_platform",
+              "invocation_contract",
+              "platform_session_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.25,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.75,
+              "AllEvidence@3": 0,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4194.56,
+            "internal_ms": 4194.39
+          },
+          {
+            "id": "p21",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "我想让用户只说一句业务需求，系统自动生成可复用的任务包，同时不用用户自己处理账号登录和请求头，这套规范应该看哪些文档？",
+            "gold_docs": [
+              "skill_md",
+              "session_manager",
+              "http_headers"
+            ],
+            "retrieved_docs": [
+              "http_headers",
+              "invocation_contract",
+              "platform_session_doc",
+              "legacy_skill_migration",
+              "skill_md",
+              "skill_manifest",
+              "session_manager",
+              "skill_review_rules",
+              "mssp_integration",
+              "sandbox_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.3333333333333333,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.3333333333333333,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.6666666666666666,
+              "AllEvidence@5": 0,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4111.05,
+            "internal_ms": 4110.91
+          },
+          {
+            "id": "p22",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "平台如何防止技能作者把内部域名和凭证写进交付包里？",
+            "gold_docs": [
+              "skill_manifest",
+              "skill_review_rules",
+              "http_headers"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "agent_skill_doc",
+              "platform_session_doc",
+              "skill_output_dir",
+              "http_headers",
+              "session_manager",
+              "skill_manifest",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "skill_md"
+            ],
+            "metrics": {
+              "Recall@1": 0.3333333333333333,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.3333333333333333,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.6666666666666666,
+              "AllEvidence@5": 0,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4608.08,
+            "internal_ms": 4607.95
+          },
+          {
+            "id": "hp01",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "用户只想在聊天里说一句“帮我查某客户上周的告警”，不希望自己填 URL、Cookie 或时间戳，这个能力应该遵循什么使用规范？",
+            "gold_docs": [
+              "mssp_skill"
+            ],
+            "retrieved_docs": [
+              "mssp_skill",
+              "session_manager",
+              "mssp_integration",
+              "mssp_input_schema",
+              "http_headers",
+              "skill_review_rules",
+              "skill_md",
+              "platform_session_doc",
+              "unified_session_design",
+              "agent_skill_doc"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4243.82,
+            "internal_ms": 4243.71
+          },
+          {
+            "id": "hp02",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "写出来的脚本怎么拿到平台登录凭证，而不用向用户索要账号密码？",
+            "gold_docs": [
+              "session_manager",
+              "http_headers"
+            ],
+            "retrieved_docs": [
+              "session_manager",
+              "http_headers",
+              "skill_manifest",
+              "skill_review_rules",
+              "mssp_integration",
+              "mssp_skill",
+              "skill_md",
+              "naming_pitfalls",
+              "platform_session_doc",
+              "sandbox_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4595.34,
+            "internal_ms": 4595.16
+          },
+          {
+            "id": "hp03",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "我不想把公司内网域名写死在脚本里，平台提供了什么替代方式？",
+            "gold_docs": [
+              "http_headers",
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "http_headers",
+              "session_manager",
+              "legacy_skill_migration",
+              "skill_manifest",
+              "skill_review_rules",
+              "fake_platform",
+              "sandbox_doc",
+              "naming_pitfalls",
+              "mssp_integration",
+              "platform_session_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.5,
+              "AllEvidence@3": 0,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4476.3,
+            "internal_ms": 4476.17
+          },
+          {
+            "id": "hp04",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "脚本入口怎么让平台知道是收命令行参数还是读标准输入？",
+            "gold_docs": [
+              "invocation_contract"
+            ],
+            "retrieved_docs": [
+              "invocation_contract",
+              "skill_md",
+              "legacy_skill_migration",
+              "skill_review_rules",
+              "skill_manifest",
+              "mssp_integration",
+              "fake_platform",
+              "mssp_skill",
+              "sandbox_doc",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4061.05,
+            "internal_ms": 4060.93
+          },
+          {
+            "id": "hp05",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "上传 Skill 时提示 name 不一致，应该检查哪几个地方？",
+            "gold_docs": [
+              "skill_manifest",
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_manifest",
+              "skill_md",
+              "skill_review_rules",
+              "naming_pitfalls",
+              "legacy_skill_migration",
+              "mssp_integration",
+              "session_manager",
+              "http_headers",
+              "skill_output_dir",
+              "sandbox_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3999.57,
+            "internal_ms": 3999.44
+          },
+          {
+            "id": "hp06",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "一个 Skill 要同时对接两个平台时，muad.skill.json 怎么声明，脚本里怎么从 session-manager 取两个平台的登录态？",
+            "gold_docs": [
+              "skill_manifest",
+              "session_manager"
+            ],
+            "retrieved_docs": [
+              "skill_manifest",
+              "session_manager",
+              "http_headers",
+              "naming_pitfalls",
+              "skill_review_rules",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "fake_platform",
+              "platform_session_doc",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4279.69,
+            "internal_ms": 4279.63
+          },
+          {
+            "id": "hp07",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "自建 Skill 包里允许和禁止哪些文件类型？",
+            "gold_docs": [
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "skill_md",
+              "legacy_skill_migration",
+              "skill_manifest",
+              "mssp_integration",
+              "http_headers",
+              "sandbox_doc",
+              "skill_output_dir",
+              "session_manager",
+              "fake_platform"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4261.41,
+            "internal_ms": 4261.34
+          },
+          {
+            "id": "hp08",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "MSSP 告警查询失败但前两页已有结果时，脚本应该怎么返回？用户看到什么？",
+            "gold_docs": [
+              "mssp_skill"
+            ],
+            "retrieved_docs": [
+              "mssp_integration",
+              "mssp_skill",
+              "skill_review_rules",
+              "session_manager",
+              "http_headers",
+              "legacy_skill_migration",
+              "invocation_contract",
+              "skill_output_dir",
+              "skill_md",
+              "platform_session_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3668.98,
+            "internal_ms": 3668.92
+          },
+          {
+            "id": "hp09",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户名称模糊匹配出多个候选时，脚本应该自动选第一条吗？正确流程是什么？",
+            "gold_docs": [
+              "mssp_skill"
+            ],
+            "retrieved_docs": [
+              "mssp_skill",
+              "mssp_integration",
+              "mssp_input_schema",
+              "invocation_contract",
+              "mssp_api",
+              "session_manager",
+              "fake_platform",
+              "legacy_skill_migration",
+              "sandbox_doc",
+              "agent_skill_doc"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4371.87,
+            "internal_ms": 4371.71
+          },
+          {
+            "id": "hp10",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "用户说的“昨天”在告警查询 Skill 里要怎么转成接口参数？",
+            "gold_docs": [
+              "mssp_skill"
+            ],
+            "retrieved_docs": [
+              "mssp_skill",
+              "mssp_input_schema",
+              "invocation_contract",
+              "mssp_api",
+              "mssp_integration",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "fake_platform",
+              "skill_md",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4114.1,
+            "internal_ms": 4114.04
+          },
+          {
+            "id": "hp11",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "MSSP 告警列表默认按什么字段排序、每页多少条、默认查哪些状态和来源？",
+            "gold_docs": [
+              "mssp_api",
+              "mssp_skill"
+            ],
+            "retrieved_docs": [
+              "mssp_api",
+              "mssp_skill",
+              "mssp_input_schema",
+              "mssp_integration",
+              "legacy_mssp_api",
+              "fake_platform",
+              "platform_session_doc",
+              "legacy_skill_migration",
+              "invocation_contract",
+              "sandbox_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4109.8,
+            "internal_ms": 4109.73
+          },
+          {
+            "id": "hp12",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "MSSP 客户名称查询接口用什么字段搜索客户，返回结果里拿哪些字段去筛告警？",
+            "gold_docs": [
+              "mssp_integration",
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_integration",
+              "mssp_skill",
+              "mssp_api",
+              "fake_platform",
+              "invocation_contract",
+              "mssp_input_schema",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "platform_session_doc",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4069.62,
+            "internal_ms": 4069.55
+          },
+          {
+            "id": "hp13",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "MSSP 告警列表响应里 rows 的兼容路径有哪些？",
+            "gold_docs": [
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_api",
+              "mssp_integration",
+              "skill_md",
+              "unified_session_design",
+              "vms_vuln_doc",
+              "legacy_skill_migration",
+              "agent_skill_doc",
+              "skill_output_dir",
+              "platform_session_doc",
+              "invocation_contract"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4205.07,
+            "internal_ms": 4205.01
+          },
+          {
+            "id": "hp14",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "脚本真正失败时 stderr 的错误信封格式是什么？哪些写法只算 warning 不阻断提交？",
+            "gold_docs": [
+              "session_manager",
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "session_manager",
+              "http_headers",
+              "skill_output_dir",
+              "invocation_contract",
+              "sandbox_doc",
+              "mssp_integration",
+              "legacy_skill_migration",
+              "mssp_skill",
+              "fake_platform"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4054.83,
+            "internal_ms": 4054.7
+          },
+          {
+            "id": "hp15",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "SKILL.md 正文多长会触发平台告警，应该怎么拆分？",
+            "gold_docs": [
+              "skill_review_rules",
+              "skill_md"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "skill_md",
+              "invocation_contract",
+              "legacy_skill_migration",
+              "skill_manifest",
+              "sandbox_doc",
+              "unified_session_design",
+              "skill_output_dir",
+              "naming_pitfalls",
+              "agent_skill_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4234.43,
+            "internal_ms": 4234.29
+          },
+          {
+            "id": "hp16",
+            "category": "cross_language",
+            "question_phase": "initial",
+            "query": "Which endpoint on the local fake platform returns XDR alert details?",
+            "gold_docs": [
+              "fake_platform"
+            ],
+            "retrieved_docs": [
+              "fake_platform",
+              "http_headers",
+              "mssp_api",
+              "mssp_integration",
+              "skill_md",
+              "vms_vuln_doc",
+              "skill_manifest",
+              "sandbox_doc",
+              "platform_session_doc",
+              "skill_review_rules"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3895.15,
+            "internal_ms": 3895.04
+          },
+          {
+            "id": "hp17",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "本地模拟平台怎么注入故障来测试分页失败或认证失败？",
+            "gold_docs": [
+              "fake_platform"
+            ],
+            "retrieved_docs": [
+              "fake_platform",
+              "mssp_integration",
+              "platform_session_doc",
+              "session_manager",
+              "mssp_input_schema",
+              "mssp_api",
+              "http_headers",
+              "sandbox_doc",
+              "skill_review_rules",
+              "mssp_skill"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4398.41,
+            "internal_ms": 4398.28
+          },
+          {
+            "id": "hp18",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "MSSP、MSSW 和 XDR 经代理访问时，Host、Timezone、CSRF、Referer 等请求头有什么差异？",
+            "gold_docs": [
+              "http_headers"
+            ],
+            "retrieved_docs": [
+              "http_headers",
+              "platform_session_doc",
+              "skill_review_rules",
+              "fake_platform",
+              "sandbox_doc",
+              "mssp_skill",
+              "naming_pitfalls",
+              "skill_manifest",
+              "session_manager",
+              "legacy_skill_migration"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4123.38,
+            "internal_ms": 4123.32
+          },
+          {
+            "id": "hp19",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "平台怎么防止技能作者把内部 URL 和账号凭据写死或打包进 Skill？",
+            "gold_docs": [
+              "skill_review_rules",
+              "http_headers",
+              "skill_manifest"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "agent_skill_doc",
+              "platform_session_doc",
+              "http_headers",
+              "sandbox_doc",
+              "skill_manifest",
+              "session_manager",
+              "unified_session_design",
+              "mssp_integration",
+              "skill_output_dir"
+            ],
+            "metrics": {
+              "Recall@1": 0.3333333333333333,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.3333333333333333,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.6666666666666666,
+              "AllEvidence@5": 0,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4153.56,
+            "internal_ms": 4153.4
+          },
+          {
+            "id": "hp20",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "两个平台共用 state 文件时，platforms 字段和脚本里的平台字面量如何对应？任一平台失败怎么处理？",
+            "gold_docs": [
+              "session_manager",
+              "skill_manifest"
+            ],
+            "retrieved_docs": [
+              "session_manager",
+              "skill_manifest",
+              "naming_pitfalls",
+              "skill_review_rules",
+              "http_headers",
+              "mssp_integration",
+              "fake_platform",
+              "sandbox_doc",
+              "agent_skill_doc",
+              "skill_md"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4086.67,
+            "internal_ms": 4086.57
+          },
+          {
+            "id": "hp21",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "为什么 SS-R007 只告警不阻断，而其他确定性规则会阻断提交？",
+            "gold_docs": [
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "http_headers",
+              "platform_session_doc",
+              "sandbox_doc",
+              "unified_session_design",
+              "skill_manifest",
+              "fake_platform",
+              "legacy_skill_migration",
+              "skill_md",
+              "agent_skill_doc"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3743.27,
+            "internal_ms": 3743.14
+          },
+          {
+            "id": "hp22",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "用户自建 Skill 被驳回后怎么修改重提？管理员直接导入和用户提交的生效流程有什么区别？",
+            "gold_docs": [
+              "agent_skill_doc"
+            ],
+            "retrieved_docs": [
+              "sandbox_doc",
+              "agent_skill_doc",
+              "skill_manifest",
+              "skill_review_rules",
+              "skill_md",
+              "http_headers",
+              "naming_pitfalls",
+              "legacy_skill_migration",
+              "skill_output_dir",
+              "invocation_contract"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3992.33,
+            "internal_ms": 3992.27
+          },
+          {
+            "id": "hp23",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "平台接入层里 Session 存在哪里？丢失后怎么处理？",
+            "gold_docs": [
+              "platform_session_doc"
+            ],
+            "retrieved_docs": [
+              "platform_session_doc",
+              "fake_platform",
+              "unified_session_design",
+              "sandbox_doc",
+              "memory_doc",
+              "skill_manifest",
+              "legacy_skill_migration",
+              "naming_pitfalls"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4321.9,
+            "internal_ms": 4321.82
+          },
+          {
+            "id": "hp24",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "模拟平台 mssw 模式用什么认证方式驱动 MSSAdapter？MSSP 的 X-MSSW-Company-Id 在哪个路径前缀必填？",
+            "gold_docs": [
+              "fake_platform"
+            ],
+            "retrieved_docs": [
+              "fake_platform",
+              "http_headers",
+              "platform_session_doc",
+              "skill_review_rules",
+              "agent_skill_doc",
+              "skill_md",
+              "sandbox_doc",
+              "memory_doc",
+              "legacy_skill_migration",
+              "mssp_api"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3822.89,
+            "internal_ms": 3822.81
+          },
+          {
+            "id": "hp25",
+            "category": "old_version",
+            "question_phase": "initial",
+            "query": "当前 MSSP 告警列表接口的路径、单页条数和最多翻页数是多少？不要用旧版接口。",
+            "gold_docs": [
+              "mssp_api"
+            ],
+            "retrieved_docs": [
+              "mssp_api",
+              "mssp_integration",
+              "legacy_mssp_api",
+              "mssp_skill",
+              "fake_platform",
+              "agent_skill_doc",
+              "sandbox_doc",
+              "vms_vuln_doc",
+              "http_headers",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4041.49,
+            "internal_ms": 4041.4
+          },
+          {
+            "id": "hp26",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "MSSP 告警列表和 VMS 漏洞列表的接口路径与分页上限分别是什么？",
+            "gold_docs": [
+              "mssp_api",
+              "vms_vuln_doc"
+            ],
+            "retrieved_docs": [
+              "vms_vuln_doc",
+              "mssp_api",
+              "mssp_integration",
+              "http_headers",
+              "legacy_mssp_api",
+              "unified_session_design",
+              "invocation_contract",
+              "sandbox_doc",
+              "fake_platform",
+              "legacy_skill_migration"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3944.42,
+            "internal_ms": 3944.3
+          },
+          {
+            "id": "hp27",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "Skill 的交付文件应该放哪个目录，跨调用保留的状态应该放哪个目录？",
+            "gold_docs": [
+              "skill_output_dir"
+            ],
+            "retrieved_docs": [
+              "skill_output_dir",
+              "skill_review_rules",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "http_headers",
+              "agent_skill_doc",
+              "platform_session_doc",
+              "skill_md",
+              "unified_session_design"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4450.67,
+            "internal_ms": 4450.6
+          },
+          {
+            "id": "hp28",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "为什么 Skill 不应该自己手工构造 CSRF 或 TraceId 请求头？",
+            "gold_docs": [
+              "http_headers",
+              "skill_review_rules"
+            ],
+            "retrieved_docs": [
+              "skill_review_rules",
+              "http_headers",
+              "platform_session_doc",
+              "sandbox_doc",
+              "session_manager",
+              "mssp_skill",
+              "legacy_skill_migration",
+              "fake_platform",
+              "unified_session_design",
+              "skill_manifest"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4723.14,
+            "internal_ms": 4722.99
+          },
+          {
+            "id": "hp29",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "同一个 Agent 下多个 Skill 共用一份业务数据文件，怎么做并发写保护？平台提供跨 Skill 分布式锁吗？",
+            "gold_docs": [
+              "skill_output_dir"
+            ],
+            "retrieved_docs": [
+              "skill_output_dir",
+              "sandbox_doc",
+              "legacy_skill_migration",
+              "skill_review_rules",
+              "platform_session_doc",
+              "unified_session_design",
+              "memory_doc",
+              "skill_md",
+              "mssp_integration",
+              "mssp_skill"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 4186.65,
+            "internal_ms": 4186.48
+          },
+          {
+            "id": "hp30",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "怎么让用户只给业务参数，不让他接触底层请求体、时间戳和客户 ID 映射？",
+            "gold_docs": [
+              "mssp_skill",
+              "mssp_integration"
+            ],
+            "retrieved_docs": [
+              "mssp_skill",
+              "mssp_integration",
+              "invocation_contract",
+              "skill_md",
+              "http_headers",
+              "session_manager",
+              "legacy_skill_migration",
+              "skill_manifest",
+              "platform_session_doc",
+              "sandbox_doc"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 3954.55,
+            "internal_ms": 3954.49
+          }
+        ]
+      }
+    }
+  },
+  {
+    "dataset": "customer_kb_hard",
+    "mode": "sag2",
+    "phases": {
+      "initial": {
+        "overall": {
+          "n": 40,
+          "mean_ms": 1472.14,
+          "AllEvidence@1": 0.475,
+          "AllEvidence@1_n": 40,
+          "AllEvidence@10": 0.9,
+          "AllEvidence@10_n": 40,
+          "AllEvidence@3": 0.875,
+          "AllEvidence@3_n": 40,
+          "AllEvidence@5": 0.9,
+          "AllEvidence@5_n": 40,
+          "FactHit@10": 0.3333,
+          "FactHit@10_n": 6,
+          "Recall@1": 0.6687,
+          "Recall@1_n": 40,
+          "Recall@10": 0.925,
+          "Recall@10_n": 40,
+          "Recall@3": 0.9187,
+          "Recall@3_n": 40,
+          "Recall@5": 0.925,
+          "Recall@5_n": 40
+        },
+        "by_question_phase": {
+          "after_update": {
+            "n": 7,
+            "mean_ms": 1569.92,
+            "AllEvidence@1": 0.0,
+            "AllEvidence@1_n": 7,
+            "AllEvidence@10": 0.4286,
+            "AllEvidence@10_n": 7,
+            "AllEvidence@3": 0.4286,
+            "AllEvidence@3_n": 7,
+            "AllEvidence@5": 0.4286,
+            "AllEvidence@5_n": 7,
+            "FactHit@10": 0.3333,
+            "FactHit@10_n": 6,
+            "Recall@1": 0.2857,
+            "Recall@1_n": 7,
+            "Recall@10": 0.5714,
+            "Recall@10_n": 7,
+            "Recall@3": 0.5714,
+            "Recall@3_n": 7,
+            "Recall@5": 0.5714,
+            "Recall@5_n": 7
+          },
+          "initial": {
+            "n": 33,
+            "mean_ms": 1451.4,
+            "AllEvidence@1": 0.5758,
+            "AllEvidence@1_n": 33,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 33,
+            "AllEvidence@3": 0.9697,
+            "AllEvidence@3_n": 33,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 33,
+            "Recall@1": 0.75,
+            "Recall@1_n": 33,
+            "Recall@10": 1.0,
+            "Recall@10_n": 33,
+            "Recall@3": 0.9924,
+            "Recall@3_n": 33,
+            "Recall@5": 1.0,
+            "Recall@5_n": 33
+          }
+        },
+        "by_category": {
+          "exact": {
+            "n": 9,
+            "mean_ms": 1781.41,
+            "AllEvidence@1": 0.8889,
+            "AllEvidence@1_n": 9,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 9,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 9,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 9,
+            "Recall@1": 0.8889,
+            "Recall@1_n": 9,
+            "Recall@10": 1.0,
+            "Recall@10_n": 9,
+            "Recall@3": 1.0,
+            "Recall@3_n": 9,
+            "Recall@5": 1.0,
+            "Recall@5_n": 9
+          },
+          "multi_hop": {
+            "n": 9,
+            "mean_ms": 1707.55,
+            "AllEvidence@1": 0.3333,
+            "AllEvidence@1_n": 9,
+            "AllEvidence@10": 0.8889,
+            "AllEvidence@10_n": 9,
+            "AllEvidence@3": 0.8889,
+            "AllEvidence@3_n": 9,
+            "AllEvidence@5": 0.8889,
+            "AllEvidence@5_n": 9,
+            "FactHit@10": 0.5,
+            "FactHit@10_n": 1,
+            "Recall@1": 0.6667,
+            "Recall@1_n": 9,
+            "Recall@10": 0.9444,
+            "Recall@10_n": 9,
+            "Recall@3": 0.9444,
+            "Recall@3_n": 9,
+            "Recall@5": 0.9444,
+            "Recall@5_n": 9
+          },
+          "paraphrase": {
+            "n": 20,
+            "mean_ms": 1214.53,
+            "AllEvidence@1": 0.4,
+            "AllEvidence@1_n": 20,
+            "AllEvidence@10": 0.9,
+            "AllEvidence@10_n": 20,
+            "AllEvidence@3": 0.85,
+            "AllEvidence@3_n": 20,
+            "AllEvidence@5": 0.9,
+            "AllEvidence@5_n": 20,
+            "FactHit@10": 0.3333,
+            "FactHit@10_n": 3,
+            "Recall@1": 0.6375,
+            "Recall@1_n": 20,
+            "Recall@10": 0.925,
+            "Recall@10_n": 20,
+            "Recall@3": 0.9125,
+            "Recall@3_n": 20,
+            "Recall@5": 0.925,
+            "Recall@5_n": 20
+          },
+          "update": {
+            "n": 2,
+            "mean_ms": 1597.13,
+            "AllEvidence@1": 0.0,
+            "AllEvidence@1_n": 2,
+            "AllEvidence@10": 0.5,
+            "AllEvidence@10_n": 2,
+            "AllEvidence@3": 0.5,
+            "AllEvidence@3_n": 2,
+            "AllEvidence@5": 0.5,
+            "AllEvidence@5_n": 2,
+            "FactHit@10": 0.25,
+            "FactHit@10_n": 2,
+            "Recall@1": 0.0,
+            "Recall@1_n": 2,
+            "Recall@10": 0.5,
+            "Recall@10_n": 2,
+            "Recall@3": 0.5,
+            "Recall@3_n": 2,
+            "Recall@5": 0.5,
+            "Recall@5_n": 2
+          }
+        },
+        "rows": [
+          {
+            "id": "c01",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下科技有限公司的告警日报应在几点前推送，通过什么渠道？",
+            "gold_docs": [
+              "cust_a_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_a_old_notes",
+              "cust_b_requirements",
+              "cust_b_preferences",
+              "cust_a_ticket",
+              "cust_d_requirements",
+              "cust_b_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 761.65,
+            "internal_ms": 761.64
+          },
+          {
+            "id": "c02",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下告警日报的验收标准有哪些？",
+            "gold_docs": [
+              "cust_a_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_ticket",
+              "cust_a_requirements",
+              "cust_a_profile",
+              "cust_a_preferences",
+              "cust_b_profile",
+              "cust_c_ticket",
+              "cust_c_requirements",
+              "cust_c_acceptance",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1901.56,
+            "internal_ms": 1901.51
+          },
+          {
+            "id": "c03",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下投诉日报遗漏高优告警后，服务经理承诺什么时候修复、要求做什么校验？",
+            "gold_docs": [
+              "cust_a_ticket"
+            ],
+            "retrieved_docs": [
+              "cust_a_ticket",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_a_acceptance",
+              "cust_b_acceptance",
+              "cust_c_old_acceptance",
+              "cust_d_preferences",
+              "cust_b_ticket",
+              "cust_a_preferences",
+              "cust_a_old_notes"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2091.99,
+            "internal_ms": 2091.96
+          },
+          {
+            "id": "c04",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "如何称呼风行天下的对接人，日常和重要事项分别用什么沟通方式？",
+            "gold_docs": [
+              "cust_a_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_a_ticket",
+              "cust_a_acceptance",
+              "cust_c_requirements",
+              "cust_d_ticket",
+              "cust_c_old_acceptance",
+              "cust_d_profile",
+              "cust_c_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2025.13,
+            "internal_ms": 2025.11
+          },
+          {
+            "id": "c05",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "风行天下的 SLA 等级与响应恢复时间要求、日志保留多久？",
+            "gold_docs": [
+              "cust_a_profile"
+            ],
+            "retrieved_docs": [
+              "cust_a_profile",
+              "global_service_policy",
+              "cust_d_preferences",
+              "cust_d_profile",
+              "cust_d_acceptance",
+              "cust_c_profile",
+              "cust_d_requirements",
+              "cust_a_preferences",
+              "cust_b_preferences",
+              "cust_b_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1318.6,
+            "internal_ms": 1318.58
+          },
+          {
+            "id": "c06",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "星河智能只关心哪些网段，是否需要统计互联网侧攻击？",
+            "gold_docs": [
+              "cust_b_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_b_requirements",
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_c_profile",
+              "cust_d_profile",
+              "global_service_policy",
+              "global_kb_policy",
+              "cust_a_ticket",
+              "cust_d_requirements",
+              "cust_d_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2099.78,
+            "internal_ms": 2099.73
+          },
+          {
+            "id": "c07",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "星河智能资产变更清单的验收方式和抽检要求是什么？",
+            "gold_docs": [
+              "cust_b_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_b_acceptance",
+              "cust_b_ticket",
+              "cust_b_profile",
+              "cust_b_requirements",
+              "cust_d_preferences",
+              "cust_b_preferences",
+              "cust_c_requirements",
+              "cust_d_acceptance",
+              "global_kb_policy",
+              "cust_c_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1263.55,
+            "internal_ms": 1263.54
+          },
+          {
+            "id": "c08",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "星河智能的 SLA、联系人和沟通偏好分别是什么？",
+            "gold_docs": [
+              "cust_b_profile",
+              "cust_b_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_b_profile",
+              "cust_b_acceptance",
+              "cust_b_requirements",
+              "cust_b_ticket",
+              "cust_a_preferences",
+              "cust_d_preferences",
+              "cust_c_profile",
+              "cust_a_profile",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 611.53,
+            "internal_ms": 611.52
+          },
+          {
+            "id": "c09",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "蓝海物流月度风险评分需要包含哪些维度，报告受众和呈现偏好是什么？",
+            "gold_docs": [
+              "cust_c_requirements",
+              "cust_c_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_c_profile",
+              "cust_c_old_acceptance",
+              "global_service_policy",
+              "cust_d_profile",
+              "cust_d_ticket",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1933.42,
+            "internal_ms": 1933.4
+          },
+          {
+            "id": "c10",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "蓝海物流月度报告的截止时间、导出格式和缺失分支怎么展示？",
+            "gold_docs": [
+              "cust_c_acceptance",
+              "cust_c_ticket"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_c_preferences",
+              "cust_c_old_acceptance",
+              "cust_c_requirements",
+              "cust_c_profile",
+              "global_kb_policy",
+              "cust_d_profile",
+              "cust_a_old_notes",
+              "cust_d_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1776.9,
+            "internal_ms": 1776.89
+          },
+          {
+            "id": "c11",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "比较风行天下和星河智能的 SLA 等级与响应时间要求",
+            "gold_docs": [
+              "cust_a_profile",
+              "cust_b_profile"
+            ],
+            "retrieved_docs": [
+              "cust_b_profile",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_b_preferences",
+              "cust_b_requirements",
+              "cust_a_preferences",
+              "cust_b_acceptance",
+              "cust_a_acceptance",
+              "global_kb_policy",
+              "cust_d_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1999.05,
+            "internal_ms": 1999.03
+          },
+          {
+            "id": "c12",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户明确要求报告不要写技术细节、要面向管理层并多用红黄绿图表？",
+            "gold_docs": [
+              "cust_c_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_acceptance",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_b_preferences",
+              "cust_a_profile",
+              "cust_c_ticket",
+              "cust_d_preferences",
+              "cust_c_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 633.94,
+            "internal_ms": 633.92
+          },
+          {
+            "id": "c13",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "客户 CUST-38170862 的验收人是谁，CSV 导出编码是什么？",
+            "gold_docs": [
+              "cust_a_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_c_requirements",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_b_acceptance",
+              "cust_c_acceptance",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1976.5,
+            "internal_ms": 1976.48
+          },
+          {
+            "id": "c14",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "新服务经理接手蓝海物流前，最需要强调的客户偏好和交接要求是什么？",
+            "gold_docs": [
+              "cust_c_preferences",
+              "cust_c_profile"
+            ],
+            "retrieved_docs": [
+              "cust_c_ticket",
+              "cust_c_profile",
+              "cust_c_preferences",
+              "cust_c_acceptance",
+              "global_service_policy",
+              "cust_c_requirements",
+              "global_kb_policy",
+              "cust_a_ticket",
+              "cust_c_old_acceptance",
+              "cust_a_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 636.5,
+            "internal_ms": 636.49
+          },
+          {
+            "id": "c15",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户只接受邮件沟通、不要打电话，并且周报要在周一 10 点前发？",
+            "gold_docs": [
+              "cust_b_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_b_acceptance",
+              "cust_d_preferences",
+              "cust_b_requirements",
+              "cust_a_preferences",
+              "cust_b_ticket",
+              "cust_a_old_notes",
+              "cust_d_requirements",
+              "cust_a_requirements",
+              "cust_c_old_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1316.16,
+            "internal_ms": 1316.14
+          },
+          {
+            "id": "c16",
+            "category": "update",
+            "question_phase": "after_update",
+            "query": "风行天下告警日报现在要求在几点前推送到哪个渠道？还需要同时生成什么？",
+            "gold_docs": [
+              "cust_a_update"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_a_old_notes",
+              "cust_a_ticket",
+              "cust_b_profile",
+              "cust_b_requirements",
+              "cust_d_requirements",
+              "cust_d_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.0,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.0,
+              "AllEvidence@5": 0,
+              "Recall@10": 0.0,
+              "AllEvidence@10": 0,
+              "FactHit@10": 0.5
+            },
+            "elapsed_ms": 1266.58,
+            "internal_ms": 1266.57
+          },
+          {
+            "id": "c17",
+            "category": "update",
+            "question_phase": "after_update",
+            "query": "蓝海物流月度报告现在的截止时间是每月几号前？",
+            "gold_docs": [
+              "cust_c_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_preferences",
+              "cust_c_acceptance",
+              "cust_c_old_acceptance",
+              "cust_c_profile",
+              "cust_c_ticket",
+              "cust_b_requirements",
+              "cust_b_ticket",
+              "global_kb_policy",
+              "cust_d_profile",
+              "cust_b_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 0.0
+            },
+            "elapsed_ms": 1927.69,
+            "internal_ms": 1927.67
+          },
+          {
+            "id": "c18",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户要求把网络里的异常外连也纳入每月打分，并希望看到各分支排名",
+            "gold_docs": [
+              "cust_c_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_c_requirements",
+              "cust_c_acceptance",
+              "cust_c_profile",
+              "cust_c_preferences",
+              "cust_b_profile",
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_b_requirements",
+              "cust_d_requirements",
+              "cust_c_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 702.27,
+            "internal_ms": 702.26
+          },
+          {
+            "id": "c19",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "如果某个分支机构的数据没采到，报告里该怎么写才不会被管理层误读？",
+            "gold_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance",
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_old_acceptance",
+              "cust_c_profile",
+              "cust_d_acceptance",
+              "cust_a_ticket",
+              "cust_b_preferences",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1963.61,
+            "internal_ms": 1963.59
+          },
+          {
+            "id": "c20",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "风行天下的李总最反感服务经理做什么，希望汇报先讲什么？",
+            "gold_docs": [
+              "cust_a_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_a_ticket",
+              "cust_a_acceptance",
+              "cust_b_requirements",
+              "cust_c_requirements",
+              "cust_b_acceptance",
+              "cust_d_ticket",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1896.49,
+            "internal_ms": 1896.47
+          },
+          {
+            "id": "hc01",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "风行天下现在到底把完整日报发到哪里？旧会议纪要里的渠道还有效吗？",
+            "gold_docs": [
+              "cust_a_update",
+              "cust_a_old_notes"
+            ],
+            "retrieved_docs": [
+              "cust_a_old_notes",
+              "cust_a_acceptance",
+              "cust_a_ticket",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_a_profile",
+              "global_kb_policy",
+              "global_service_policy",
+              "cust_c_profile",
+              "cust_c_old_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.5,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.5,
+              "AllEvidence@5": 0,
+              "Recall@10": 0.5,
+              "AllEvidence@10": 0,
+              "FactHit@10": 0.5
+            },
+            "elapsed_ms": 1925.17,
+            "internal_ms": 1925.14
+          },
+          {
+            "id": "hc02",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "客户明确说不要再往原来的企微群发完整日报，那现在完整日报只发哪里？",
+            "gold_docs": [
+              "cust_a_update"
+            ],
+            "retrieved_docs": [
+              "cust_a_old_notes",
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_a_ticket",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_b_requirements",
+              "cust_b_preferences",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.0,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.0,
+              "AllEvidence@5": 0,
+              "Recall@10": 0.0,
+              "AllEvidence@10": 0,
+              "FactHit@10": 0.0
+            },
+            "elapsed_ms": 1301.46,
+            "internal_ms": 1301.44
+          },
+          {
+            "id": "hc03",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "星河智能和北辰能源的对接人怎么称呼、分别偏好什么沟通方式？",
+            "gold_docs": [
+              "cust_b_preferences",
+              "cust_d_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_d_preferences",
+              "cust_d_profile",
+              "cust_b_profile",
+              "cust_d_requirements",
+              "cust_b_ticket",
+              "cust_b_acceptance",
+              "cust_d_ticket",
+              "cust_d_acceptance",
+              "cust_c_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1887.97,
+            "internal_ms": 1887.93
+          },
+          {
+            "id": "hc04",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "CUST-2002 的 SLA 和重点监测网段是什么？",
+            "gold_docs": [
+              "cust_d_profile"
+            ],
+            "retrieved_docs": [
+              "cust_d_profile",
+              "cust_c_requirements",
+              "cust_d_acceptance",
+              "cust_a_profile",
+              "cust_a_preferences",
+              "cust_c_acceptance",
+              "cust_b_profile",
+              "global_service_policy",
+              "cust_c_profile",
+              "global_kb_policy"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1961.72,
+            "internal_ms": 1961.69
+          },
+          {
+            "id": "hc05",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪家客户要求把工控协议异常纳入每日报告，并按站点展示 Top3？",
+            "gold_docs": [
+              "cust_d_requirements",
+              "cust_d_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_d_acceptance",
+              "cust_d_requirements",
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_d_profile",
+              "cust_b_requirements",
+              "cust_a_requirements",
+              "cust_b_preferences",
+              "cust_a_profile",
+              "cust_a_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 711.28,
+            "internal_ms": 711.27
+          },
+          {
+            "id": "hc06",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "新服务经理接手星河智能时，客户最反感什么、希望周报怎么写？",
+            "gold_docs": [
+              "cust_b_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_b_requirements",
+              "cust_b_ticket",
+              "cust_b_profile",
+              "cust_b_acceptance",
+              "cust_a_preferences",
+              "global_service_policy",
+              "cust_d_preferences",
+              "cust_c_profile",
+              "cust_a_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 694.53,
+            "internal_ms": 694.52
+          },
+          {
+            "id": "hc07",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "比较风行天下和蓝海物流的 P1 事件响应与恢复时间要求",
+            "gold_docs": [
+              "cust_a_profile",
+              "cust_c_profile"
+            ],
+            "retrieved_docs": [
+              "cust_c_profile",
+              "cust_a_profile",
+              "cust_a_preferences",
+              "global_service_policy",
+              "global_kb_policy",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_d_profile",
+              "cust_c_requirements",
+              "cust_c_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1880.08,
+            "internal_ms": 1880.03
+          },
+          {
+            "id": "hc08",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户要求报告按大区汇总、列出得分最低的三个分支？",
+            "gold_docs": [
+              "cust_c_acceptance",
+              "cust_c_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_c_profile",
+              "cust_a_requirements",
+              "cust_d_preferences",
+              "cust_d_ticket",
+              "cust_c_old_acceptance",
+              "cust_d_acceptance",
+              "cust_c_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 658.36,
+            "internal_ms": 658.35
+          },
+          {
+            "id": "hc09",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "蓝海物流月度报告截止时间现在按哪一版执行？旧版 V1.0 还适用吗？",
+            "gold_docs": [
+              "cust_c_acceptance",
+              "cust_c_old_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_old_acceptance",
+              "cust_c_acceptance",
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_profile",
+              "cust_c_ticket",
+              "cust_a_profile",
+              "cust_d_profile",
+              "cust_b_profile",
+              "global_kb_policy"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 0.5
+            },
+            "elapsed_ms": 1928.9,
+            "internal_ms": 1928.85
+          },
+          {
+            "id": "hc10",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户要求缺失数据的机构不能按 0 分算，应该怎么标注？",
+            "gold_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance",
+              "cust_d_acceptance",
+              "cust_c_old_acceptance",
+              "cust_c_requirements",
+              "cust_a_ticket",
+              "cust_d_preferences",
+              "cust_a_profile",
+              "cust_c_profile",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 603.84,
+            "internal_ms": 603.83
+          },
+          {
+            "id": "hc11",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "风行天下日报验收标准里对 Top5 攻击方向、CSV 编码和时区的要求是什么？",
+            "gold_docs": [
+              "cust_a_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_profile",
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_b_profile",
+              "cust_d_acceptance",
+              "cust_d_preferences",
+              "cust_a_ticket",
+              "cust_b_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1962.44,
+            "internal_ms": 1962.42
+          },
+          {
+            "id": "hc12",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户只要求周报、不需要每日日报，并且验收时要人工抽检 20 条？",
+            "gold_docs": [
+              "cust_b_requirements",
+              "cust_b_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_b_acceptance",
+              "cust_b_preferences",
+              "cust_b_requirements",
+              "cust_b_profile",
+              "cust_d_requirements",
+              "cust_b_ticket",
+              "cust_a_acceptance",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_d_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 671.52,
+            "internal_ms": 671.51
+          },
+          {
+            "id": "hc13",
+            "category": "multi_hop",
+            "question_phase": "after_update",
+            "query": "北辰能源日报和风行天下日报在推送渠道与频率上有什么区别？",
+            "gold_docs": [
+              "cust_d_requirements",
+              "cust_a_update"
+            ],
+            "retrieved_docs": [
+              "cust_d_requirements",
+              "cust_a_requirements",
+              "cust_a_acceptance",
+              "cust_d_acceptance",
+              "cust_a_old_notes",
+              "cust_d_preferences",
+              "cust_a_ticket",
+              "cust_d_profile",
+              "cust_a_preferences",
+              "cust_a_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.5,
+              "AllEvidence@3": 0,
+              "Recall@5": 0.5,
+              "AllEvidence@5": 0,
+              "Recall@10": 0.5,
+              "AllEvidence@10": 0,
+              "FactHit@10": 0.5
+            },
+            "elapsed_ms": 1958.59,
+            "internal_ms": 1958.57
+          },
+          {
+            "id": "hc14",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户投诉站点数据串了，要求后续怎么分组？",
+            "gold_docs": [
+              "cust_d_ticket"
+            ],
+            "retrieved_docs": [
+              "cust_d_ticket",
+              "cust_d_requirements",
+              "cust_d_profile",
+              "cust_d_preferences",
+              "cust_d_acceptance",
+              "cust_b_requirements",
+              "cust_b_ticket",
+              "cust_b_preferences",
+              "cust_b_profile",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1362.15,
+            "internal_ms": 1362.13
+          },
+          {
+            "id": "hc15",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "星河智能的资产清单验收抽检多少条、每周什么时候发邮件给谁？",
+            "gold_docs": [
+              "cust_b_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_b_acceptance",
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_b_requirements",
+              "cust_b_ticket",
+              "cust_d_preferences",
+              "cust_a_profile",
+              "cust_d_ticket",
+              "global_service_policy",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1927.38,
+            "internal_ms": 1927.35
+          },
+          {
+            "id": "hc16",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "蓝海物流管理层更关心哪些可视化呈现，不喜欢看到什么？",
+            "gold_docs": [
+              "cust_c_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_c_profile",
+              "cust_c_old_acceptance",
+              "global_service_policy",
+              "cust_a_preferences",
+              "cust_b_ticket",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2118.94,
+            "internal_ms": 2118.9
+          },
+          {
+            "id": "hc17",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下 P1 事件的恢复时限和日志保留期分别是多少？",
+            "gold_docs": [
+              "cust_a_profile"
+            ],
+            "retrieved_docs": [
+              "cust_a_profile",
+              "cust_b_acceptance",
+              "cust_d_acceptance",
+              "cust_a_preferences",
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_d_profile",
+              "cust_d_requirements",
+              "cust_d_ticket",
+              "cust_b_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1950.85,
+            "internal_ms": 1950.83
+          },
+          {
+            "id": "hc18",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "北辰能源日报缺失站点数据时应该怎么处理，验收抽检多少条？",
+            "gold_docs": [
+              "cust_d_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_d_acceptance",
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_d_requirements",
+              "cust_d_profile",
+              "cust_a_preferences",
+              "cust_b_profile",
+              "cust_c_profile",
+              "cust_c_preferences",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1941.59,
+            "internal_ms": 1941.55
+          },
+          {
+            "id": "hc19",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "星河智能和北辰能源都只接受邮件沟通吗？各自服务经理是谁？",
+            "gold_docs": [
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_d_profile",
+              "cust_d_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_d_profile",
+              "cust_d_preferences",
+              "cust_b_acceptance",
+              "cust_d_requirements",
+              "cust_b_ticket",
+              "cust_d_acceptance",
+              "cust_d_ticket",
+              "global_kb_policy"
+            ],
+            "metrics": {
+              "Recall@1": 0.25,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.75,
+              "AllEvidence@3": 0,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 654.88,
+            "internal_ms": 654.87
+          },
+          {
+            "id": "hc20",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "风行天下的旧偏好文档说只接受邮件不要电话，最新客户偏好是什么？",
+            "gold_docs": [
+              "cust_a_preferences",
+              "cust_a_old_notes"
+            ],
+            "retrieved_docs": [
+              "cust_a_preferences",
+              "cust_a_requirements",
+              "cust_a_old_notes",
+              "cust_a_acceptance",
+              "cust_a_profile",
+              "cust_b_preferences",
+              "cust_a_ticket",
+              "cust_c_profile",
+              "cust_d_preferences",
+              "cust_c_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 681.05,
+            "internal_ms": 681.04
+          }
+        ]
+      },
+      "after_update": {
+        "overall": {
+          "n": 40,
+          "mean_ms": 1489.4,
+          "AllEvidence@1": 0.5,
+          "AllEvidence@1_n": 40,
+          "AllEvidence@10": 1.0,
+          "AllEvidence@10_n": 40,
+          "AllEvidence@3": 0.95,
+          "AllEvidence@3_n": 40,
+          "AllEvidence@5": 1.0,
+          "AllEvidence@5_n": 40,
+          "FactHit@10": 1.0,
+          "FactHit@10_n": 6,
+          "Recall@1": 0.6813,
+          "Recall@1_n": 40,
+          "Recall@10": 1.0,
+          "Recall@10_n": 40,
+          "Recall@3": 0.9812,
+          "Recall@3_n": 40,
+          "Recall@5": 1.0,
+          "Recall@5_n": 40
+        },
+        "by_question_phase": {
+          "after_update": {
+            "n": 7,
+            "mean_ms": 1360.32,
+            "AllEvidence@1": 0.1429,
+            "AllEvidence@1_n": 7,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 7,
+            "AllEvidence@3": 0.8571,
+            "AllEvidence@3_n": 7,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 7,
+            "FactHit@10": 1.0,
+            "FactHit@10_n": 6,
+            "Recall@1": 0.3571,
+            "Recall@1_n": 7,
+            "Recall@10": 1.0,
+            "Recall@10_n": 7,
+            "Recall@3": 0.9286,
+            "Recall@3_n": 7,
+            "Recall@5": 1.0,
+            "Recall@5_n": 7
+          },
+          "initial": {
+            "n": 33,
+            "mean_ms": 1516.78,
+            "AllEvidence@1": 0.5758,
+            "AllEvidence@1_n": 33,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 33,
+            "AllEvidence@3": 0.9697,
+            "AllEvidence@3_n": 33,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 33,
+            "Recall@1": 0.75,
+            "Recall@1_n": 33,
+            "Recall@10": 1.0,
+            "Recall@10_n": 33,
+            "Recall@3": 0.9924,
+            "Recall@3_n": 33,
+            "Recall@5": 1.0,
+            "Recall@5_n": 33
+          }
+        },
+        "by_category": {
+          "exact": {
+            "n": 9,
+            "mean_ms": 1776.08,
+            "AllEvidence@1": 0.8889,
+            "AllEvidence@1_n": 9,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 9,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 9,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 9,
+            "Recall@1": 0.8889,
+            "Recall@1_n": 9,
+            "Recall@10": 1.0,
+            "Recall@10_n": 9,
+            "Recall@3": 1.0,
+            "Recall@3_n": 9,
+            "Recall@5": 1.0,
+            "Recall@5_n": 9
+          },
+          "multi_hop": {
+            "n": 9,
+            "mean_ms": 1663.32,
+            "AllEvidence@1": 0.3333,
+            "AllEvidence@1_n": 9,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 9,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 9,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 9,
+            "FactHit@10": 1.0,
+            "FactHit@10_n": 1,
+            "Recall@1": 0.6667,
+            "Recall@1_n": 9,
+            "Recall@10": 1.0,
+            "Recall@10_n": 9,
+            "Recall@3": 1.0,
+            "Recall@3_n": 9,
+            "Recall@5": 1.0,
+            "Recall@5_n": 9
+          },
+          "paraphrase": {
+            "n": 20,
+            "mean_ms": 1303.8,
+            "AllEvidence@1": 0.4,
+            "AllEvidence@1_n": 20,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 20,
+            "AllEvidence@3": 0.9,
+            "AllEvidence@3_n": 20,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 20,
+            "FactHit@10": 1.0,
+            "FactHit@10_n": 3,
+            "Recall@1": 0.6125,
+            "Recall@1_n": 20,
+            "Recall@10": 1.0,
+            "Recall@10_n": 20,
+            "Recall@3": 0.9625,
+            "Recall@3_n": 20,
+            "Recall@5": 1.0,
+            "Recall@5_n": 20
+          },
+          "update": {
+            "n": 2,
+            "mean_ms": 1272.76,
+            "AllEvidence@1": 0.5,
+            "AllEvidence@1_n": 2,
+            "AllEvidence@10": 1.0,
+            "AllEvidence@10_n": 2,
+            "AllEvidence@3": 1.0,
+            "AllEvidence@3_n": 2,
+            "AllEvidence@5": 1.0,
+            "AllEvidence@5_n": 2,
+            "FactHit@10": 1.0,
+            "FactHit@10_n": 2,
+            "Recall@1": 0.5,
+            "Recall@1_n": 2,
+            "Recall@10": 1.0,
+            "Recall@10_n": 2,
+            "Recall@3": 1.0,
+            "Recall@3_n": 2,
+            "Recall@5": 1.0,
+            "Recall@5_n": 2
+          }
+        },
+        "rows": [
+          {
+            "id": "c01",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下科技有限公司的告警日报应在几点前推送，通过什么渠道？",
+            "gold_docs": [
+              "cust_a_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_a_update",
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_b_preferences",
+              "cust_d_requirements",
+              "cust_a_old_notes",
+              "cust_a_ticket",
+              "cust_b_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 662.79,
+            "internal_ms": 662.78
+          },
+          {
+            "id": "c02",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下告警日报的验收标准有哪些？",
+            "gold_docs": [
+              "cust_a_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_ticket",
+              "cust_a_update",
+              "cust_a_profile",
+              "cust_a_preferences",
+              "cust_b_profile",
+              "cust_c_ticket",
+              "cust_c_requirements",
+              "cust_c_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2204.54,
+            "internal_ms": 2204.48
+          },
+          {
+            "id": "c03",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下投诉日报遗漏高优告警后，服务经理承诺什么时候修复、要求做什么校验？",
+            "gold_docs": [
+              "cust_a_ticket"
+            ],
+            "retrieved_docs": [
+              "cust_a_ticket",
+              "cust_a_profile",
+              "cust_a_acceptance",
+              "cust_a_preferences",
+              "cust_b_acceptance",
+              "cust_c_old_acceptance",
+              "cust_d_preferences",
+              "cust_a_update",
+              "cust_b_ticket",
+              "cust_a_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2382.37,
+            "internal_ms": 2382.34
+          },
+          {
+            "id": "c04",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "如何称呼风行天下的对接人，日常和重要事项分别用什么沟通方式？",
+            "gold_docs": [
+              "cust_a_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_a_preferences",
+              "cust_a_update",
+              "cust_a_requirements",
+              "cust_a_profile",
+              "cust_a_ticket",
+              "cust_a_acceptance",
+              "cust_c_requirements",
+              "cust_d_ticket",
+              "cust_c_old_acceptance",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2130.5,
+            "internal_ms": 2130.46
+          },
+          {
+            "id": "c05",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "风行天下的 SLA 等级与响应恢复时间要求、日志保留多久？",
+            "gold_docs": [
+              "cust_a_profile"
+            ],
+            "retrieved_docs": [
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_d_preferences",
+              "cust_d_profile",
+              "cust_d_acceptance",
+              "cust_c_profile",
+              "cust_d_requirements",
+              "cust_a_preferences",
+              "cust_b_preferences",
+              "cust_a_update"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1371.7,
+            "internal_ms": 1371.69
+          },
+          {
+            "id": "c06",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "星河智能只关心哪些网段，是否需要统计互联网侧攻击？",
+            "gold_docs": [
+              "cust_b_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_b_requirements",
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_c_profile",
+              "cust_d_profile",
+              "global_kb_policy",
+              "cust_d_requirements",
+              "cust_d_ticket",
+              "cust_a_ticket",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1962.41,
+            "internal_ms": 1962.38
+          },
+          {
+            "id": "c07",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "星河智能资产变更清单的验收方式和抽检要求是什么？",
+            "gold_docs": [
+              "cust_b_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_b_acceptance",
+              "cust_b_ticket",
+              "cust_b_profile",
+              "cust_b_requirements",
+              "cust_b_preferences",
+              "cust_d_preferences",
+              "cust_d_acceptance",
+              "cust_c_acceptance",
+              "global_kb_policy",
+              "cust_a_update"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 646.27,
+            "internal_ms": 646.26
+          },
+          {
+            "id": "c08",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "星河智能的 SLA、联系人和沟通偏好分别是什么？",
+            "gold_docs": [
+              "cust_b_profile",
+              "cust_b_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_b_ticket",
+              "cust_b_requirements",
+              "cust_b_acceptance",
+              "cust_d_preferences",
+              "cust_a_acceptance",
+              "cust_a_update",
+              "global_service_policy",
+              "cust_a_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1884.17,
+            "internal_ms": 1884.12
+          },
+          {
+            "id": "c09",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "蓝海物流月度风险评分需要包含哪些维度，报告受众和呈现偏好是什么？",
+            "gold_docs": [
+              "cust_c_requirements",
+              "cust_c_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_c_profile",
+              "global_service_policy",
+              "cust_c_old_acceptance",
+              "cust_d_profile",
+              "cust_d_ticket",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2060.91,
+            "internal_ms": 2060.87
+          },
+          {
+            "id": "c10",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "蓝海物流月度报告的截止时间、导出格式和缺失分支怎么展示？",
+            "gold_docs": [
+              "cust_c_acceptance",
+              "cust_c_ticket"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_profile",
+              "cust_c_old_acceptance",
+              "cust_d_profile",
+              "cust_d_preferences",
+              "cust_b_preferences",
+              "cust_a_old_notes"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1949.18,
+            "internal_ms": 1949.16
+          },
+          {
+            "id": "c11",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "比较风行天下和星河智能的 SLA 等级与响应时间要求",
+            "gold_docs": [
+              "cust_a_profile",
+              "cust_b_profile"
+            ],
+            "retrieved_docs": [
+              "cust_b_profile",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_b_requirements",
+              "cust_a_acceptance",
+              "cust_a_update",
+              "global_kb_policy",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_b_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1964.38,
+            "internal_ms": 1964.36
+          },
+          {
+            "id": "c12",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户明确要求报告不要写技术细节、要面向管理层并多用红黄绿图表？",
+            "gold_docs": [
+              "cust_c_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_acceptance",
+              "cust_a_preferences",
+              "cust_a_update",
+              "cust_c_profile",
+              "cust_b_preferences",
+              "cust_a_ticket",
+              "cust_c_ticket",
+              "cust_d_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 636.05,
+            "internal_ms": 636.04
+          },
+          {
+            "id": "c13",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "客户 CUST-38170862 的验收人是谁，CSV 导出编码是什么？",
+            "gold_docs": [
+              "cust_a_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_profile",
+              "cust_a_ticket",
+              "cust_a_preferences",
+              "cust_c_requirements",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_b_acceptance",
+              "cust_c_acceptance",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2124.4,
+            "internal_ms": 2124.36
+          },
+          {
+            "id": "c14",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "新服务经理接手蓝海物流前，最需要强调的客户偏好和交接要求是什么？",
+            "gold_docs": [
+              "cust_c_preferences",
+              "cust_c_profile"
+            ],
+            "retrieved_docs": [
+              "cust_c_ticket",
+              "cust_c_preferences",
+              "cust_c_profile",
+              "cust_c_acceptance",
+              "global_service_policy",
+              "global_kb_policy",
+              "cust_c_requirements",
+              "cust_a_update",
+              "cust_c_old_acceptance",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 622.47,
+            "internal_ms": 622.46
+          },
+          {
+            "id": "c15",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户只接受邮件沟通、不要打电话，并且周报要在周一 10 点前发？",
+            "gold_docs": [
+              "cust_b_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_b_profile",
+              "cust_b_acceptance",
+              "cust_b_requirements",
+              "cust_d_preferences",
+              "cust_a_old_notes",
+              "cust_d_requirements",
+              "cust_a_preferences",
+              "cust_b_ticket",
+              "cust_c_old_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1297.05,
+            "internal_ms": 1297.03
+          },
+          {
+            "id": "c16",
+            "category": "update",
+            "question_phase": "after_update",
+            "query": "风行天下告警日报现在要求在几点前推送到哪个渠道？还需要同时生成什么？",
+            "gold_docs": [
+              "cust_a_update"
+            ],
+            "retrieved_docs": [
+              "cust_a_requirements",
+              "cust_a_update",
+              "cust_a_acceptance",
+              "cust_d_requirements",
+              "cust_a_preferences",
+              "cust_d_acceptance",
+              "cust_a_profile",
+              "cust_d_ticket",
+              "cust_a_ticket",
+              "cust_a_old_notes"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 1.0
+            },
+            "elapsed_ms": 656.34,
+            "internal_ms": 656.34
+          },
+          {
+            "id": "c17",
+            "category": "update",
+            "question_phase": "after_update",
+            "query": "蓝海物流月度报告现在的截止时间是每月几号前？",
+            "gold_docs": [
+              "cust_c_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_old_acceptance",
+              "cust_c_preferences",
+              "cust_c_profile",
+              "cust_b_ticket",
+              "cust_a_old_notes",
+              "cust_a_requirements",
+              "cust_d_profile",
+              "global_kb_policy",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 1.0
+            },
+            "elapsed_ms": 1889.18,
+            "internal_ms": 1889.15
+          },
+          {
+            "id": "c18",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户要求把网络里的异常外连也纳入每月打分，并希望看到各分支排名",
+            "gold_docs": [
+              "cust_c_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_c_requirements",
+              "cust_c_acceptance",
+              "cust_c_preferences",
+              "cust_c_profile",
+              "cust_b_profile",
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_b_requirements",
+              "cust_c_ticket",
+              "cust_d_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 596.38,
+            "internal_ms": 596.37
+          },
+          {
+            "id": "c19",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "如果某个分支机构的数据没采到，报告里该怎么写才不会被管理层误读？",
+            "gold_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance",
+              "cust_c_preferences",
+              "cust_c_requirements",
+              "cust_c_profile",
+              "cust_c_old_acceptance",
+              "cust_d_acceptance",
+              "cust_a_ticket",
+              "cust_b_ticket",
+              "cust_a_update"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2021.01,
+            "internal_ms": 2020.96
+          },
+          {
+            "id": "c20",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "风行天下的李总最反感服务经理做什么，希望汇报先讲什么？",
+            "gold_docs": [
+              "cust_a_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_a_requirements",
+              "cust_a_ticket",
+              "cust_a_update",
+              "cust_b_requirements",
+              "cust_c_requirements",
+              "cust_b_acceptance",
+              "cust_d_ticket",
+              "cust_b_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1850.7,
+            "internal_ms": 1850.68
+          },
+          {
+            "id": "hc01",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "风行天下现在到底把完整日报发到哪里？旧会议纪要里的渠道还有效吗？",
+            "gold_docs": [
+              "cust_a_update",
+              "cust_a_old_notes"
+            ],
+            "retrieved_docs": [
+              "cust_a_requirements",
+              "cust_a_update",
+              "cust_a_old_notes",
+              "cust_a_acceptance",
+              "global_kb_policy",
+              "cust_a_preferences",
+              "cust_a_profile",
+              "cust_a_ticket",
+              "cust_c_profile",
+              "cust_c_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 1.0
+            },
+            "elapsed_ms": 1906.81,
+            "internal_ms": 1906.77
+          },
+          {
+            "id": "hc02",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "客户明确说不要再往原来的企微群发完整日报，那现在完整日报只发哪里？",
+            "gold_docs": [
+              "cust_a_update"
+            ],
+            "retrieved_docs": [
+              "cust_a_requirements",
+              "cust_a_update",
+              "cust_a_preferences",
+              "cust_a_old_notes",
+              "cust_a_acceptance",
+              "cust_c_requirements",
+              "cust_c_old_acceptance",
+              "cust_b_preferences",
+              "cust_c_acceptance",
+              "cust_c_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 0.0,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 1.0
+            },
+            "elapsed_ms": 1830.35,
+            "internal_ms": 1830.32
+          },
+          {
+            "id": "hc03",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "星河智能和北辰能源的对接人怎么称呼、分别偏好什么沟通方式？",
+            "gold_docs": [
+              "cust_b_preferences",
+              "cust_d_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_d_preferences",
+              "cust_b_profile",
+              "cust_d_profile",
+              "cust_d_requirements",
+              "cust_b_ticket",
+              "cust_b_acceptance",
+              "cust_d_ticket",
+              "cust_d_acceptance",
+              "cust_c_old_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1948.33,
+            "internal_ms": 1948.31
+          },
+          {
+            "id": "hc04",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "CUST-2002 的 SLA 和重点监测网段是什么？",
+            "gold_docs": [
+              "cust_d_profile"
+            ],
+            "retrieved_docs": [
+              "cust_d_profile",
+              "cust_d_requirements",
+              "cust_c_requirements",
+              "cust_d_acceptance",
+              "cust_a_profile",
+              "cust_a_preferences",
+              "cust_a_update",
+              "cust_b_profile",
+              "cust_c_acceptance",
+              "global_service_policy"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1926.47,
+            "internal_ms": 1926.44
+          },
+          {
+            "id": "hc05",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪家客户要求把工控协议异常纳入每日报告，并按站点展示 Top3？",
+            "gold_docs": [
+              "cust_d_requirements",
+              "cust_d_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_d_acceptance",
+              "cust_d_requirements",
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_d_profile",
+              "cust_a_profile",
+              "cust_b_requirements",
+              "cust_a_requirements",
+              "cust_b_preferences",
+              "cust_b_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 673.92,
+            "internal_ms": 673.91
+          },
+          {
+            "id": "hc06",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "新服务经理接手星河智能时，客户最反感什么、希望周报怎么写？",
+            "gold_docs": [
+              "cust_b_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_b_preferences",
+              "cust_b_requirements",
+              "cust_b_acceptance",
+              "cust_b_ticket",
+              "cust_b_profile",
+              "cust_d_preferences",
+              "global_service_policy",
+              "cust_a_requirements",
+              "cust_c_requirements",
+              "cust_c_old_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1967.73,
+            "internal_ms": 1967.69
+          },
+          {
+            "id": "hc07",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "比较风行天下和蓝海物流的 P1 事件响应与恢复时间要求",
+            "gold_docs": [
+              "cust_a_profile",
+              "cust_c_profile"
+            ],
+            "retrieved_docs": [
+              "cust_c_profile",
+              "cust_a_profile",
+              "cust_a_preferences",
+              "cust_a_update",
+              "cust_a_requirements",
+              "global_service_policy",
+              "global_kb_policy",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1866.95,
+            "internal_ms": 1866.91
+          },
+          {
+            "id": "hc08",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户要求报告按大区汇总、列出得分最低的三个分支？",
+            "gold_docs": [
+              "cust_c_acceptance",
+              "cust_c_requirements"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_c_profile",
+              "cust_d_preferences",
+              "cust_b_requirements",
+              "cust_d_acceptance",
+              "cust_c_ticket",
+              "cust_c_old_acceptance",
+              "cust_a_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 777.13,
+            "internal_ms": 777.12
+          },
+          {
+            "id": "hc09",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "蓝海物流月度报告截止时间现在按哪一版执行？旧版 V1.0 还适用吗？",
+            "gold_docs": [
+              "cust_c_acceptance",
+              "cust_c_old_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_old_acceptance",
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_c_profile",
+              "cust_c_ticket",
+              "cust_a_profile",
+              "cust_a_ticket",
+              "cust_b_profile",
+              "cust_d_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 1.0
+            },
+            "elapsed_ms": 1826.25,
+            "internal_ms": 1826.22
+          },
+          {
+            "id": "hc10",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户要求缺失数据的机构不能按 0 分算，应该怎么标注？",
+            "gold_docs": [
+              "cust_c_ticket",
+              "cust_c_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_d_acceptance",
+              "cust_c_old_acceptance",
+              "cust_c_requirements",
+              "cust_a_ticket",
+              "cust_c_preferences",
+              "cust_d_profile",
+              "cust_c_profile",
+              "cust_d_ticket"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 734.03,
+            "internal_ms": 734.02
+          },
+          {
+            "id": "hc11",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "风行天下日报验收标准里对 Top5 攻击方向、CSV 编码和时区的要求是什么？",
+            "gold_docs": [
+              "cust_a_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_a_acceptance",
+              "cust_a_requirements",
+              "cust_a_update",
+              "cust_a_profile",
+              "cust_c_requirements",
+              "cust_c_preferences",
+              "cust_b_profile",
+              "cust_d_acceptance",
+              "cust_a_preferences",
+              "cust_d_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1885.4,
+            "internal_ms": 1885.34
+          },
+          {
+            "id": "hc12",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "哪个客户只要求周报、不需要每日日报，并且验收时要人工抽检 20 条？",
+            "gold_docs": [
+              "cust_b_requirements",
+              "cust_b_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_b_acceptance",
+              "cust_b_preferences",
+              "cust_b_requirements",
+              "cust_b_profile",
+              "cust_b_ticket",
+              "cust_a_acceptance",
+              "cust_d_requirements",
+              "cust_a_requirements",
+              "cust_a_profile",
+              "cust_d_acceptance"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 735.16,
+            "internal_ms": 735.15
+          },
+          {
+            "id": "hc13",
+            "category": "multi_hop",
+            "question_phase": "after_update",
+            "query": "北辰能源日报和风行天下日报在推送渠道与频率上有什么区别？",
+            "gold_docs": [
+              "cust_d_requirements",
+              "cust_a_update"
+            ],
+            "retrieved_docs": [
+              "cust_a_update",
+              "cust_a_requirements",
+              "cust_d_requirements",
+              "cust_a_acceptance",
+              "cust_d_acceptance",
+              "cust_a_profile",
+              "cust_a_old_notes",
+              "cust_d_preferences",
+              "cust_a_ticket",
+              "cust_a_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1,
+              "FactHit@10": 1.0
+            },
+            "elapsed_ms": 706.98,
+            "internal_ms": 706.97
+          },
+          {
+            "id": "hc14",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "客户投诉站点数据串了，要求后续怎么分组？",
+            "gold_docs": [
+              "cust_d_ticket"
+            ],
+            "retrieved_docs": [
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_d_requirements",
+              "cust_d_profile",
+              "cust_d_acceptance",
+              "cust_b_requirements",
+              "cust_b_ticket",
+              "cust_b_preferences",
+              "cust_b_profile",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1259.13,
+            "internal_ms": 1259.11
+          },
+          {
+            "id": "hc15",
+            "category": "multi_hop",
+            "question_phase": "initial",
+            "query": "星河智能的资产清单验收抽检多少条、每周什么时候发邮件给谁？",
+            "gold_docs": [
+              "cust_b_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_b_acceptance",
+              "cust_b_preferences",
+              "cust_b_profile",
+              "cust_b_requirements",
+              "cust_d_preferences",
+              "cust_b_ticket",
+              "cust_d_ticket",
+              "cust_a_ticket",
+              "cust_d_profile",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1280.23,
+            "internal_ms": 1280.21
+          },
+          {
+            "id": "hc16",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "蓝海物流管理层更关心哪些可视化呈现，不喜欢看到什么？",
+            "gold_docs": [
+              "cust_c_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_c_preferences",
+              "cust_c_acceptance",
+              "cust_c_requirements",
+              "cust_c_ticket",
+              "cust_c_profile",
+              "global_service_policy",
+              "cust_c_old_acceptance",
+              "cust_b_ticket",
+              "cust_d_profile",
+              "cust_a_preferences"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1893.1,
+            "internal_ms": 1893.09
+          },
+          {
+            "id": "hc17",
+            "category": "exact",
+            "question_phase": "initial",
+            "query": "风行天下 P1 事件的恢复时限和日志保留期分别是多少？",
+            "gold_docs": [
+              "cust_a_profile"
+            ],
+            "retrieved_docs": [
+              "cust_a_profile",
+              "cust_b_acceptance",
+              "cust_d_acceptance",
+              "cust_a_preferences",
+              "cust_c_acceptance",
+              "cust_c_ticket",
+              "cust_d_requirements",
+              "cust_d_ticket",
+              "cust_a_update",
+              "cust_a_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 1944.95,
+            "internal_ms": 1944.93
+          },
+          {
+            "id": "hc18",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "北辰能源日报缺失站点数据时应该怎么处理，验收抽检多少条？",
+            "gold_docs": [
+              "cust_d_acceptance"
+            ],
+            "retrieved_docs": [
+              "cust_d_acceptance",
+              "cust_d_ticket",
+              "cust_d_preferences",
+              "cust_d_requirements",
+              "cust_d_profile",
+              "cust_a_preferences",
+              "cust_b_profile",
+              "cust_c_profile",
+              "cust_c_preferences",
+              "cust_c_requirements"
+            ],
+            "metrics": {
+              "Recall@1": 1.0,
+              "AllEvidence@1": 1,
+              "Recall@3": 1.0,
+              "AllEvidence@3": 1,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 2111.98,
+            "internal_ms": 2111.94
+          },
+          {
+            "id": "hc19",
+            "category": "paraphrase",
+            "question_phase": "initial",
+            "query": "星河智能和北辰能源都只接受邮件沟通吗？各自服务经理是谁？",
+            "gold_docs": [
+              "cust_b_profile",
+              "cust_b_preferences",
+              "cust_d_profile",
+              "cust_d_preferences"
+            ],
+            "retrieved_docs": [
+              "cust_d_profile",
+              "cust_b_preferences",
+              "cust_b_profile",
+              "cust_d_preferences",
+              "cust_b_ticket",
+              "cust_b_acceptance",
+              "cust_d_requirements",
+              "cust_d_acceptance",
+              "cust_d_ticket",
+              "global_kb_policy"
+            ],
+            "metrics": {
+              "Recall@1": 0.25,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.75,
+              "AllEvidence@3": 0,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 682.07,
+            "internal_ms": 682.06
+          },
+          {
+            "id": "hc20",
+            "category": "paraphrase",
+            "question_phase": "after_update",
+            "query": "风行天下的旧偏好文档说只接受邮件不要电话，最新客户偏好是什么？",
+            "gold_docs": [
+              "cust_a_preferences",
+              "cust_a_old_notes"
+            ],
+            "retrieved_docs": [
+              "cust_a_preferences",
+              "cust_a_requirements",
+              "cust_a_update",
+              "cust_a_old_notes",
+              "cust_a_acceptance",
+              "cust_a_profile",
+              "cust_b_preferences",
+              "global_kb_policy",
+              "cust_a_ticket",
+              "cust_b_profile"
+            ],
+            "metrics": {
+              "Recall@1": 0.5,
+              "AllEvidence@1": 0,
+              "Recall@3": 0.5,
+              "AllEvidence@3": 0,
+              "Recall@5": 1.0,
+              "AllEvidence@5": 1,
+              "Recall@10": 1.0,
+              "AllEvidence@10": 1
+            },
+            "elapsed_ms": 706.32,
+            "internal_ms": 706.31
+          }
+        ]
+      }
+    }
+  }
+]

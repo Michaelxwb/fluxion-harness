@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 
 from muad_common import SharedSettings
-from muad_common.redis_client import RedisClient, create_redis_client
+from muad_common.redis_client import RedisClient, create_redis_client, split_cluster_seeds
 from muad_contracts.egress_budget import EffectiveEgressBudget
 from muad_contracts.egress_identity import freeze_egress_identity_budgets
 from muad_contracts.shared_egress import FrozenIdentityBudgets, SharedEgressPolicy
@@ -139,7 +139,7 @@ async def configured_host_egress(
     redis = create_redis_client(
         settings.redis_url,
         mode=settings.redis_mode,
-        seeds=[item.strip() for item in settings.redis_cluster_seeds.split(",") if item.strip()],
+        seeds=split_cluster_seeds(settings.redis_cluster_seeds),
         max_connections=settings.redis_max_connections,
     )
     root: HostEgressExecution | None = None

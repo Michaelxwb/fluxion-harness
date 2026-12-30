@@ -16,21 +16,21 @@
 
 ## 盘点范围与完整明细
 
-遍历 `apps/`、`packages/` 下全部 **775** 个 Python 文件与 **260** 个 TS/TSX 文件（不含 `node_modules`）：Python 大写命名常量（含类内枚举）、配置/策略类默认值、带 timeout/ttl/limit/budget 等语义的函数默认参数、直接环境读取和部分内联 I/O 参数，以及前端大写命名常量。另人工核对 `.env.example`、`scripts/dev.sh`、Vite 和 k8s 部署配置。
+遍历 `apps/`、`packages/` 下全部 **815** 个 Python 文件与 **262** 个 TS/TSX 文件（不含 `node_modules`）：Python 大写命名常量（含类内枚举）、配置/策略类默认值、带 timeout/ttl/limit/budget 等语义的函数默认参数、直接环境读取和部分内联 I/O 参数，以及前端大写命名常量。另人工核对 `.env.example`、`scripts/dev.sh`、Vite 和 k8s 部署配置。
 
 完整声明明细见 [configuration-inventory.csv](configuration-inventory.csv)。CSV 每行包含源码路径、行号、名称、当前默认表达式、声明类型、目标分类和理由；重复声明不等于独立设置项。只读取 `.env.example` 的键名，不读取或输出真实 `.env` 的秘密值。
 
 扫描不把每个 SQL `.limit(1)`、计数器初始零、CSS 尺寸或循环算术都当作配置；调用方传入且没有默认值的参数不属于常量默认。本清单是当前源码快照，不能宣称通过语法扫描穷尽所有隐含业务策略。
 
-**当前声明点合计 3401**，其中 `code` 3096、`environment` 187、`business` 106、`business-resource` 12。2026-12-25 随 agent-run-effectiveness 修复补齐本地长 Skill 超时/续租批处理并发与回退预留常量、输出登记哈希/逻辑读指标及评审常量后，已用 `scripts/regen_config_inventory.py` 重新校准并归入 `code`。
+**当前声明点合计 3533**，其中 `code` 3223、`environment` 192、`business` 106、`business-resource` 12。2026-12-26 通过 `scripts/regen_config_inventory.py` 重新生成 CSV，按声明类型与分类复核统计。时间工具已迁至 `packages/agent-tools/src/muad_agent_tools/shared/time_tools.py`。续跑候选分页、企微租约校验和批次恢复脚本归为 `code`。
 
 2026-12-19 的盘点随定时任务健壮性修复 TASK-005/007/009/010/012/013/014 新增 `scheduler_admission_concurrency`、`scheduler_fire_lease_sec`、`schedule.max_draft_history_days`、共享 CRON 校验常量、调度观测指标/延迟桶/日志字段白名单、维护降级协调常量、预览依赖/长度上限常量与 Draft 保留清理常量/指标，并由 `scripts/regen_config_inventory.py` 重新校准。TASK-019 新增 Skill 输出评估/登记记录、失败产物引用与交付事实、输出通知/事件诊断及导出模型调用 scope 常量。行号按 AST 对齐。清单中大量 `code` 行是状态码、事件名、协议文本与各服务持有的实现常量。分类由 `tests/test_configuration_inventory.py` 的机检与分类断言兜底（路径/行号/符号/默认值直接与源码 AST 对齐；分类主张逐条钉住）。
 
-## SharedSettings：当前 157 项全部是环境设置
+## SharedSettings：当前 162 项全部是环境设置
 
-迁移已把 12 个业务键从启动 settings 摘除（`default_locale`、`default_timezone`、`artifact_retention_days`、`mcp_max_tools_per_server`、`im_progress_interval_sec`、`task_default_deadline_hours`、`task_max_attempts`、`batch_max_concurrency`、`misfire_grace_sec`、`delivery_max_attempts`、`delivery_backoff_base_sec`、`context_settings_cache_ttl_sec`）；它们的值现由平台设置提供（见下节）。`.env.example` 已补全为 **157 个键**，与 `SharedSettings` 的字段集一一对应，形成完整运维契约。
+迁移已把 12 个业务键从启动 settings 摘除（`default_locale`、`default_timezone`、`artifact_retention_days`、`mcp_max_tools_per_server`、`im_progress_interval_sec`、`task_default_deadline_hours`、`task_max_attempts`、`batch_max_concurrency`、`misfire_grace_sec`、`delivery_max_attempts`、`delivery_backoff_base_sec`、`context_settings_cache_ttl_sec`）；它们的值现由平台设置提供（见下节）。`.env.example` 已补全为 **162 个键**，与 `SharedSettings` 的字段集一一对应，形成完整运维契约。
 
-余下 157 项**全部保留为环境项**（`packages/common/src/muad_common/settings.py`；下表为分组示例，完整键集以 `.env.example` 为准），分三类：
+余下 162 项**全部保留为环境项**（`packages/common/src/muad_common/settings.py`；下表为分组示例，完整键集以 `.env.example` 为准），分三类：
 
 | 类别 | 字段 |
 |---|---|
@@ -41,7 +41,7 @@
 
 `im_progress_updates_per_second` 是每机器人状态刷新的**服务资源预算上限**，留在环境；面向用户的刷新节拍是平台设置 `im.progress_interval_sec`（见下节），两者语义不同。
 
-`local_skill_inline_grace_ms` 是长执行 Sync Skill 转为持久本地等待前的 inline grace 窗口；只影响超过窗口的 Sync Skill，短执行路径不产生等待记录。
+`local_skill_inline_grace_ms` 控制本地 Sync Skill 的常规内联窗口。单工具回合可在 `local_skill_pressure_grace_ms` 后提前交接，条件是本进程执行槽已全部运行且有提交后直领遇阻的提示。提示按 Run 去重，最多保留一个常规窗口。其他副本可能已领取请求，本地提示只决定交接时机。多工具回合和无排队提示的调用沿用常规窗口。把压力窗口设为不小于常规窗口可关闭提前交接，常规窗口为零时仍立即交接。
 
 ## 平台设置已接管的业务默认（58 个叶子）
 

@@ -15,7 +15,7 @@ import {
 } from './scheduleCatalog';
 import { TaskBasicDetails } from './TaskBasicDetails';
 import { TaskTimeline } from './TaskTimeline';
-import { getTask, type TaskChild, type TaskDetail } from './services/tasks';
+import { getTask, type TaskChild, type TaskDetail, type TaskListItem } from './services/tasks';
 
 const TERMINAL_STATUSES = ['COMPLETED', 'FAILED', 'CANCELLED'];
 const REFRESH_INTERVAL_MS = 1500;
@@ -25,6 +25,7 @@ const CANCEL_MAX_REFRESHES = 30;
 
 export interface TaskDetailSideSheetProps {
   taskId: string | null;
+  source?: TaskListItem;
   onCancel(): void;
   onSelectTask?(taskId: string): void;
   reloadKey?: number;
@@ -50,8 +51,10 @@ export function TaskDetailSideSheet(props: TaskDetailSideSheetProps) {
   const [activeTab, setActiveTab] = useState('basic');
   const [refreshCount, setRefreshCount] = useState(0);
   const requestSeq = useRef(0);
+  const source = useRef(props.source);
+  source.current = props.source;
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (known = source.current) => {
     if (!props.taskId) {
       return;
     }
@@ -59,7 +62,7 @@ export function TaskDetailSideSheet(props: TaskDetailSideSheetProps) {
     setLoading(true);
     setFailed(false);
     try {
-      const value = await getTask(props.taskId);
+      const value = await getTask(props.taskId, known);
       if (current === requestSeq.current) {
         setDetail(value);
       }
@@ -99,7 +102,7 @@ export function TaskDetailSideSheet(props: TaskDetailSideSheetProps) {
     }
     const timer = setTimeout(() => {
       setRefreshCount((count) => count + 1);
-      void load();
+      void load(detail);
     }, REFRESH_INTERVAL_MS);
     return () => clearTimeout(timer);
   }, [props.taskId, detail, refreshCount, load]);

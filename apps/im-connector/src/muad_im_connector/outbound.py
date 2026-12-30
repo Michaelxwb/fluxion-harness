@@ -21,7 +21,7 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol, cast, runtime_checkable
@@ -33,7 +33,6 @@ from muad_contracts import (
     DeliveryMessage,
     DeliveryPart,
     DeliveryPartStatus,
-    DeliveryResponse,
     DeliveryRouteInput,
     RunStatus,
 )
@@ -47,15 +46,16 @@ from muad_contracts.im import (
     outbound_dead_stream_key,
     outbound_stream_key_for,
 )
+from muad_im_core.streams import stream_text
 from muad_im_gateway.channels.base import ArtifactDeliveryError, ChannelBotNotFound
 from muad_logging import get_logger
 from muad_message_delivery import (
-    DeliveryJudgement,
     aggregate_parts,
-    judge_response,
+    delivery_fingerprint,
+    is_delivery_fingerprint,
     run_terminal_key,
-    validate_parts,
 )
+from muad_message_delivery.receipts import cancelled_attachments, judge_receipt
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
@@ -74,6 +74,7 @@ from .reply_store import (
     RedisScript,
     ReplyHandoff,
     ReplyStore,
+    delivery_blocks_retry,
     register_redis_script,
     run_redis_script,
 )
@@ -410,8 +411,28 @@ class _DeliveryAttempt(_SendFence):
         self._replies = replies
         self.owner = owner
         self.delivery_key = delivery_key
+        self.fingerprint = delivery_fingerprint(command)
         self._intent_ttl_sec = intent_ttl_sec
         self._last_renew = clock()
+
+    async def start(self, retry: _RetryClaim | None = None) -> bool:
+        command = self._command
+        started = await self._replies.start_delivery_attempt(
+            tenant_id=command.tenant_id,
+            delivery_key=self.delivery_key,
+            target_key=command.target_key,
+            owner=self.owner,
+            delivery_epoch=command.delivery_epoch or 0,
+            command_id=str(command.command_id),
+            delivery_attempt_id=str(command.delivery_attempt_id or ""),
+            bot_lease_epoch=self.lease.epoch,
+            fingerprint=self.fingerprint,
+            expected_epoch=retry.epoch if retry else None,
+            expected_command_id=retry.command_id if retry else None,
+        )
+        if not started:
+            record_outbound("RETRY", "DELIVERY_DISPATCH_NOT_ELIGIBLE")
+        return started
 
     async def _prepare_send(self) -> None:
         if self._clock() - self._last_renew >= self._intent_ttl_sec / 2:
@@ -420,6 +441,7 @@ class _DeliveryAttempt(_SendFence):
                 delivery_key=self.delivery_key,
                 target_key=self._command.target_key,
                 owner=self.owner,
+                fingerprint=self.fingerprint,
                 delivery_epoch=self._command.delivery_epoch or 0,
             )
             if not renewed:
@@ -651,47 +673,23 @@ class CommandExecutor:
     async def _claim_attempt(
         self, command: DeliveryCommand, lease: BotLease, receipt_key: str
     ) -> _DeliveryAttempt | CommandResult:
-        owner = uuid.uuid4().hex
-        if await self._start_attempt(command, lease, owner, receipt_key):
-            return self._new_attempt(command, lease, owner, receipt_key)
+        attempt = _DeliveryAttempt(
+            command=command, delivery_key=receipt_key, lease=lease, replies=self._replies,
+            leases=self._leases, owner_id=self._owner_id, owner=uuid.uuid4().hex, clock=self._clock,
+        )
+        if await attempt.start():
+            return attempt
         decision = await self._arbitrate_receipt(command, lease, receipt_key)
         if isinstance(decision, CommandResult):
             return decision
         if decision is None:
             return self._in_flight_result(command, lease)
-        replaced = await self._replies.start_delivery_attempt(
-            tenant_id=command.tenant_id,
-            delivery_key=receipt_key,
-            target_key=command.target_key,
-            owner=owner,
-            delivery_epoch=command.delivery_epoch or 0,
-            command_id=str(command.command_id),
-            bot_lease_epoch=lease.epoch,
-            expected_epoch=decision.epoch,
-            expected_command_id=decision.command_id,
-        )
-        if replaced:
-            return self._new_attempt(command, lease, owner, receipt_key)
+        if await attempt.start(decision):
+            return attempt
         blocked = await self._arbitrate_receipt(command, lease, receipt_key)
         if isinstance(blocked, CommandResult):
             return blocked
         return self._in_flight_result(command, lease)
-
-    async def _start_attempt(
-        self, command: DeliveryCommand, lease: BotLease, owner: str, receipt_key: str
-    ) -> bool:
-        started = await self._replies.start_delivery_attempt(
-            tenant_id=command.tenant_id,
-            delivery_key=receipt_key,
-            target_key=command.target_key,
-            owner=owner,
-            delivery_epoch=command.delivery_epoch or 0,
-            command_id=str(command.command_id),
-            bot_lease_epoch=lease.epoch,
-        )
-        if not started:
-            record_outbound("RETRY", "DELIVERY_DISPATCH_NOT_ELIGIBLE")
-        return started
 
     def _in_flight_result(
         self, command: DeliveryCommand, lease: BotLease
@@ -703,24 +701,6 @@ class CommandExecutor:
             code=RESULT_CODE_DELIVERY_IN_FLIGHT,
             detail="delivery dispatch not eligible",
             epoch=lease.epoch,
-        )
-
-    def _new_attempt(
-        self,
-        command: DeliveryCommand,
-        lease: BotLease,
-        owner: str,
-        receipt_key: str,
-    ) -> _DeliveryAttempt:
-        return _DeliveryAttempt(
-            command=command,
-            delivery_key=receipt_key,
-            lease=lease,
-            replies=self._replies,
-            leases=self._leases,
-            owner_id=self._owner_id,
-            owner=owner,
-            clock=self._clock,
         )
 
     async def finalize_attempt(
@@ -761,14 +741,22 @@ class CommandExecutor:
         )
         if receipt is None:
             return None, None
-        parsed = self._parse_receipt(command, receipt)
+        stored = receipt.get("ordered_fingerprint")
+        parsed = None
+        if is_delivery_fingerprint(stored):
+            if stored != delivery_fingerprint(command):
+                record_outbound("FAILED", "IDEMPOTENCY_MISMATCH")
+                return None, CommandResult(
+                    str(command.command_id), CommandStatus.FAILED, code="IDEMPOTENCY_MISMATCH"
+                )
+            parsed = self._parse_receipt(command, receipt)
         if parsed is None:
             logger.warning(
                 "connector_delivery_receipt_corrupt command_id=%s", command.command_id
             )
             record_outbound("UNKNOWN", "DELIVERY_RECEIPT_CORRUPT")
-            return None, self._result(
-                command,
+            return None, CommandResult(
+                str(command.command_id),
                 CommandStatus.UNKNOWN,
                 code=RESULT_CODE_OUTCOME_UNKNOWN,
                 detail="delivery receipt corrupt",
@@ -781,19 +769,19 @@ class CommandExecutor:
     ) -> CommandResult:
         if parsed.bot_epoch is not None and parsed.bot_epoch != lease_epoch:
             record_outbound("UNKNOWN", "DELIVERY_LEASE_SUPERSEDED")
-            return self._result(
-                command, CommandStatus.UNKNOWN, code=RESULT_CODE_OUTCOME_UNKNOWN,
+            return CommandResult(
+                str(command.command_id), CommandStatus.UNKNOWN, code=RESULT_CODE_OUTCOME_UNKNOWN,
                 detail="delivery attempt superseded", epoch=0,
             )
         now_ms = await self._replies.server_time_ms()
         if parsed.deadline_ms is not None and now_ms < parsed.deadline_ms:
-            return self._result(
-                command, CommandStatus.RETRY, code=RESULT_CODE_DELIVERY_IN_FLIGHT,
+            return CommandResult(
+                str(command.command_id), CommandStatus.RETRY, code=RESULT_CODE_DELIVERY_IN_FLIGHT,
                 detail="delivery attempt in flight", epoch=lease_epoch,
             )
         record_outbound("UNKNOWN", "DELIVERY_ATTEMPT_ABANDONED")
-        return self._result(
-            command, CommandStatus.UNKNOWN, code=RESULT_CODE_OUTCOME_UNKNOWN,
+        return CommandResult(
+            str(command.command_id), CommandStatus.UNKNOWN, code=RESULT_CODE_OUTCOME_UNKNOWN,
             detail="delivery attempt abandoned", epoch=0,
         )
 
@@ -873,41 +861,21 @@ class CommandExecutor:
         command_id: str,
         aborted: bool = False,
     ) -> _ParsedReceipt:
-        status, parts, fallback_url = _decode_receipt(receipt)
-        dispatched_raw = str(receipt.get("dispatched") or "")
-        if dispatched_raw not in {"0", "1"}:
+        dispatched_raw = receipt.get("dispatched")
+        if dispatched_raw not in ("0", "1"):
             raise ValueError("invalid dispatched flag")
-        if aborted:
-            if (
-                status is not CommandStatus.FAILED
-                or parts
-                or dispatched_raw != "0"
-                or str(receipt.get("blocking") or "") != "0"
-            ):
+        result = _decode_receipt(command, receipt, aborted=aborted)
+        blocking = delivery_blocks_retry(result.status.value, result.parts)
+        if receipt.get("blocking") != ("1" if blocking else "0"):
+            if aborted:
                 raise ValueError("invalid aborted receipt")
-        judged = _validate_stored_receipt(
-            command, status, parts, fallback_url, str(receipt.get("code") or ""),
-            require_complete=not aborted,
-        )
-        blocking = status in {
-            CommandStatus.DELIVERED, CommandStatus.DEGRADED, CommandStatus.UNKNOWN,
-        } or any(
-            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"}
-            for part in judged.parts
-        )
-        if str(receipt.get("blocking") or "") != ("1" if blocking else "0"):
-            raise ValueError("stored blocking flag mismatch")
-        result = self._result(
-            command, status,
-            code=str(receipt.get("code") or ""),
-            detail=str(receipt.get("detail") or "delivery receipt replay"),
-            epoch=0, fallback_url=fallback_url or None, parts=judged.parts,
-        )
+            result = replace(result, status=CommandStatus.UNKNOWN, code=RESULT_CODE_OUTCOME_UNKNOWN)
+            blocking = True
         return _ParsedReceipt(
             phase="aborted" if aborted else "final", raw_epoch=raw_epoch, epoch=epoch,
             command_id=command_id, owner=owner, deadline_ms=None, bot_epoch=None,
             result=result, blocking=blocking,
-            dispatched=dispatched_raw == "1", status=status,
+            dispatched=dispatched_raw == "1", status=result.status,
         )
 
     async def _settle_attempt(
@@ -931,6 +899,7 @@ class CommandExecutor:
             delivery_key=attempt.delivery_key,
             target_key=command.target_key,
             owner=attempt.owner,
+            fingerprint=attempt.fingerprint,
             delivery_epoch=command.delivery_epoch or 0,
             code=result.code,
             detail=result.detail,
@@ -949,12 +918,14 @@ class CommandExecutor:
             delivery_key=attempt.delivery_key,
             target_key=command.target_key,
             owner=attempt.owner,
+            fingerprint=attempt.fingerprint,
             delivery_epoch=command.delivery_epoch or 0,
             status=result.status.value,
             code=result.code,
             detail=result.detail,
             fallback_url=result.fallback_url,
             parts=result.parts,
+            route_key=result.route_key,
             dispatched=attempt.dispatched,
         )
         if persisted:
@@ -1704,7 +1675,9 @@ class CommandExecutor:
             if part is not None:
                 parts.append(part)
             if result.status in _MESSAGE_STOP_STATUSES:
-                return self._message_failure(command, lease, result, parts, index + 1)
+                return self._message_failure(
+                    command, lease, result, parts, index + 1, fallback_url
+                )
             if result.status is CommandStatus.DEGRADED:
                 fallback_url = fallback_url or result.fallback_url
                 code = code or result.code
@@ -1787,6 +1760,7 @@ class CommandExecutor:
         result: CommandResult,
         parts: list[DeliveryPart],
         next_attachment: int,
+        fallback_url: str | None = None,
     ) -> CommandResult:
         return self._result(
             command,
@@ -1794,8 +1768,8 @@ class CommandExecutor:
             code=result.code,
             detail=result.detail,
             epoch=lease.epoch,
-            fallback_url=result.fallback_url,
-            parts=tuple(parts + _cancelled_attachments(command, next_attachment)),
+            fallback_url=fallback_url or result.fallback_url,
+            parts=tuple(parts + cancelled_attachments(len(command.attachments), next_attachment)),
         )
 
     def _partial_failure(
@@ -1814,7 +1788,7 @@ class CommandExecutor:
             detail=result.detail,
             epoch=lease.epoch,
             fallback_url=fallback_url,
-            parts=tuple(parts + _cancelled_attachments(command, index)),
+            parts=tuple(parts + cancelled_attachments(len(command.attachments), index)),
         )
 
     def _partial_unknown(
@@ -1833,7 +1807,7 @@ class CommandExecutor:
             detail=result.detail or "delivery interrupted",
             epoch=lease.epoch,
             fallback_url=fallback_url,
-            parts=tuple(parts + _cancelled_attachments(command, index)),
+            parts=tuple(parts + cancelled_attachments(len(command.attachments), index)),
         )
 
     def _artifact_result(
@@ -2224,7 +2198,7 @@ class OutboundRunner:
             stored = await self._redis.get(outbound_cursor_key(tenant, bot))
             if self._bots is not snapshot:
                 return
-            loaded[key] = _text(stored) or "0-0"
+            loaded[key] = stream_text(stored) or "0-0"
         if self._bots is not snapshot:
             return
         self._cursors.update(loaded)
@@ -2234,7 +2208,7 @@ class OutboundRunner:
     ) -> None:
         """处理一批消息；某 bot 需重试时只停止该 bot 的 Stream 并记录其独立退避时间。"""
         for stream_key, entries in response:
-            key = stream_bots.get(_text(stream_key))
+            key = stream_bots.get(stream_text(stream_key))
             if key is None:
                 continue
             for entry_id, fields in entries:
@@ -2243,7 +2217,7 @@ class OutboundRunner:
                 try:
                     context = _ExecutionContext()
                     outcome = await self._handle_entry(
-                        key, _text(entry_id), _fields(fields), context
+                        key, stream_text(entry_id), _fields(fields), context
                     )
                     if outcome == "retry":
                         if key in self._bot_set:
@@ -2252,7 +2226,7 @@ class OutboundRunner:
                             )
                         break
                     advanced = await self._advance(
-                        key, _text(entry_id), expected_epoch=context.lease_epoch
+                        key, stream_text(entry_id), expected_epoch=context.lease_epoch
                     )
                     if not advanced:
                         break
@@ -2522,7 +2496,7 @@ class OutboundRunner:
         if raw is None:
             return
         try:
-            payload = json.loads(_text(raw))
+            payload = json.loads(stream_text(raw))
         except ValueError:
             logger.warning(
                 "connector_outbound_result_corrupt command_id=%s", command.command_id
@@ -2595,70 +2569,39 @@ class OutboundRunner:
             return True
         stored = await self._redis.get(cursor_key)
         if stored is not None:
-            self._cursors[key] = _text(stored)
+            self._cursors[key] = stream_text(stored)
         return False
 
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
 
+
 def _decode_receipt(
-    receipt: Mapping[str, Any],
-) -> tuple[CommandStatus, tuple[DeliveryPart, ...], str | None]:
-    if "parts" not in receipt or "status" not in receipt:
-        raise ValueError("receipt is missing required fields")
-    status = CommandStatus(str(receipt.get("status") or ""))
+    command: DeliveryCommand, receipt: Mapping[str, object], *, aborted: bool,
+) -> CommandResult:
+    """An expired or reissued command must use the original sender's evidence and route."""
+    status = CommandStatus(str(receipt["status"]))
     if status not in _STORED_RECEIPT_STATUSES:
         raise ValueError("receipt has non-terminal status")
-    raw_parts = json.loads(str(receipt["parts"]))
-    if not isinstance(raw_parts, list):
-        raise ValueError("receipt parts must be a list")
-    parts = validate_parts(
-        tuple(DeliveryPart.model_validate(item) for item in raw_parts)
+    raw = json.loads(str(receipt["parts"]))
+    if aborted:
+        if status != CommandStatus.FAILED or raw != [] or receipt.get("dispatched") != "0":
+            raise ValueError("invalid aborted receipt")
+        return CommandResult(str(command.command_id), status, code=str(receipt.get("code") or ""))
+    judged = judge_receipt(
+        command, status=status.value, parts=raw,
+        code=receipt.get("code"), fallback_url=receipt.get("fallback_url"),
     )
-    fallback_url = receipt.get("fallback_url")
-    if fallback_url is not None and not isinstance(fallback_url, str):
-        raise ValueError("invalid fallback url")
-    return status, parts, fallback_url
-
-
-def _validate_stored_receipt(
-    command: DeliveryCommand,
-    status: CommandStatus,
-    parts: tuple[DeliveryPart, ...],
-    fallback_url: str | None,
-    error_code: str,
-    *,
-    require_complete: bool = True,
-) -> DeliveryJudgement:
-    expected_attachments, expected_text = _expected_receipt_evidence(command)
-    response = DeliveryResponse(
-        accepted=status in _SUCCESSFUL_RECEIPT_STATUSES,
-        delivered=status in _SUCCESSFUL_RECEIPT_STATUSES,
-        deduplicated=False,
-        outcome=cast(Any, status.value),
-        error_code=error_code or None,
-        fallback_url=fallback_url or None,
-        parts=list(parts),
+    if judged.outcome == "UNKNOWN":
+        status = CommandStatus.UNKNOWN
+    route = receipt.get("route_key")
+    return CommandResult(
+        str(command.command_id), status, code=judged.error_code or "",
+        detail=str(receipt.get("detail") or "delivery receipt replay"),
+        fallback_url=judged.fallback_url, parts=tuple(judged.parts),
+        route_key=route if isinstance(route, str) else "",
     )
-    judged = judge_response(
-        response,
-        expected_attachments=expected_attachments,
-        expected_text=expected_text,
-        require_complete=require_complete,
-    )
-    if judged.outcome not in _JUDGEMENTS_BY_RECEIPT_STATUS[status]:
-        raise ValueError("receipt evidence does not match its status")
-    return judged
-
-
-def _expected_receipt_evidence(command: DeliveryCommand) -> tuple[int, bool]:
-    if command.kind is DeliveryKind.ARTIFACT and not command.attachments:
-        return 1, False
-    if command.attachments:
-        has_text = bool(command.text.strip()) or command.kind is DeliveryKind.TERMINAL
-        return len(command.attachments), has_text
-    return 0, bool(command.text.strip())
 
 
 def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
@@ -2682,15 +2625,6 @@ _STORED_RECEIPT_STATUSES = frozenset(
         CommandStatus.FAILED,
     }
 )
-_SUCCESSFUL_RECEIPT_STATUSES = frozenset(
-    {CommandStatus.DELIVERED, CommandStatus.DEGRADED}
-)
-_JUDGEMENTS_BY_RECEIPT_STATUS: dict[CommandStatus, frozenset[str]] = {
-    CommandStatus.DELIVERED: frozenset({"DELIVERED"}),
-    CommandStatus.DEGRADED: frozenset({"DEGRADED"}),
-    CommandStatus.UNKNOWN: frozenset({"UNKNOWN"}),
-    CommandStatus.FAILED: frozenset({"FAILED", "CANCELLED"}),
-}
 
 
 _MESSAGE_STOP_STATUSES = frozenset(
@@ -2721,30 +2655,10 @@ def _evidence_part(
     )
 
 
-def _cancelled_attachments(command: DeliveryCommand, start: int) -> list[DeliveryPart]:
-    return [
-        DeliveryPart(
-            kind="ATTACHMENT",
-            ordinal=index,
-            status="CANCELLED",
-            reason_code="NOT_ATTEMPTED",
-        )
-        for index in range(start, len(command.attachments) + 1)
-    ]
-
-
 def _fields(raw: Any) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
-    return {_text(key): _text(value) for key, value in raw.items()}
-
-
-def _text(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8")
-    return str(value)
+    return {stream_text(key): stream_text(value) for key, value in raw.items()}
 
 
 __all__ = [

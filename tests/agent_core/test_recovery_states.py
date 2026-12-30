@@ -68,6 +68,7 @@ def _completed(
         "tool_name": "skill::s::run",
         "status": "OK" if code is None else "ERROR",
         "outcome": {
+            "outcome_known": True,
             "business_status": "SUCCEEDED" if code is None else "FAILED",
             "failure_layer": "NONE" if code is None else "TOOL",
             "error_code": code,
@@ -206,6 +207,7 @@ def test_prepared_async_with_accepted_operation_is_not_an_unknown_write() -> Non
         "event_type": "TOOL_TASK_ACCEPTED",
         "payload": {
             "source_tool_call_id": "c1",
+            "operation_id": "op-1",
             "task_id": "task-1",
             "task_status": "QUEUED",
         },
@@ -307,3 +309,44 @@ def test_round_follow_ups_come_after_every_tool_result_and_keep_references() -> 
     ]
     assert "second result" in str(messages[2].content)
     assert "art-1" in str(messages[3].content)
+
+
+def test_approval_opens_a_new_dispatch_and_old_placeholders_never_close_it() -> None:
+    pending = _completed("a", "awaiting approval", code="COMMAND_REVIEW_PENDING")
+    pending["handler_entered"] = False
+    review = _events(calls=[_declaration("a")], completed=[pending])
+    started = _events(calls=[], prepared=[_prepared("a", mode="SYNC")])[1]
+    for events in (review + [started], review + [started, review[-1]]):
+        fold = fold_events(events)
+        assert recover_call(fold.calls[0])[0] is RecoveryState.SYNC_UNKNOWN
+        assert OUTCOME_UNKNOWN_CODE in str(history_messages(fold)[1].content)
+        assert replay_failure_state(fold, max_identical_failures=2).unknown_write_targets
+    done = _events(calls=[], completed=[_completed("a", "real")])[1]
+    fold = fold_events([*review, started, done])
+    assert recover_call(fold.calls[0]) == (RecoveryState.COMPLETED, "real")
+    assert not replay_failure_state(fold, max_identical_failures=2).unknown_write_targets
+    retry = fold_events([*review, started, done, started])
+    assert recover_call(retry.calls[0])[0] is RecoveryState.SYNC_UNKNOWN
+
+
+def test_reuse_keeps_turn_identity_and_earlier_unverified_writes() -> None:
+    def start(target: str) -> dict[str, object]:
+        return {**_prepared("x", mode="SYNC"), "write_targets": [target]}
+
+    events = _events(calls=[_declaration("x")], prepared=[start("first")])
+    events += _events(calls=[_declaration("x")], prepared=[start("second")],
+                      completed=[_completed("x", "ambiguous")])
+    fold = fold_events(events)
+    assert len(fold.calls) == len(fold.turns) == 2
+    assert all(call.completed is None for call in fold.calls)
+    assert replay_failure_state(fold, max_identical_failures=2).unknown_write_targets == {"first", "second"}
+    same = fold_events([events[0], events[1], events[3], events[4]])
+    assert "first" in replay_failure_state(same, max_identical_failures=2).unknown_write_targets
+
+
+def test_duplicate_declarations_cannot_take_each_others_result() -> None:
+    events = _events(calls=[_declaration("d"), _declaration("d")],
+                     prepared=[_prepared("d", mode="SYNC")], completed=[_completed("d", "late")])
+    fold = fold_events(events)
+    assert len(fold.calls) == 2 and all(call.completed is None for call in fold.calls)
+    assert replay_failure_state(fold, max_identical_failures=2).unknown_write_targets

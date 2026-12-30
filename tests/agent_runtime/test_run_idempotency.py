@@ -12,10 +12,15 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.run_submission import (
+    ENDPOINT_CANCEL_ACTIVE,
+    ENDPOINT_CREATE_CONVERSATION,
+    ENDPOINT_CREATE_RUN,
+    SUBMISSION_REJECTED,
     RunSubmissionService,
+    stop_submission_id,
     submission_fingerprint,
 )
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     RunRecord,
@@ -23,6 +28,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+
+from tests.sql_capture import capture_sql
 
 TENANT = f"idem-{uuid.uuid4()}"
 USER = uuid.uuid4()
@@ -176,8 +183,9 @@ async def test_b01_http_create_run_replays_and_rejects_mismatch(
     tenant: Any,
 ) -> None:
     """[B-01] HTTP 层：同 key 同指纹重放原 SSE 事件；异指纹 IDEMPOTENCY_MISMATCH。"""
-    import json as json_module
     import uuid as uuid_module
+
+    from agent_runtime.conftest import parse_sse
 
     payload = {
         "agent_id": str(tenant.agent_id),
@@ -191,30 +199,27 @@ async def test_b01_http_create_run_replays_and_rejects_mismatch(
     }
     headers = {"X-Tenant-Id": tenant.tenant_id, "Idempotency-Key": f"k-{uuid_module.uuid4()}"}
 
+    verify = {**headers, "Prefer": "replay-only"}
+    missing = await client.post("/v1/runs", json=payload, headers=verify)
+    assert missing.status_code == 204
+    assert not missing.content
     first = await client.post("/v1/runs", json=payload, headers=headers)
     assert first.status_code == 200
 
-    def parse(body: str) -> list[dict[str, Any]]:
-        events = []
-        for block in body.split("\n\n"):
-            data_lines = [
-                line[len("data:") :].lstrip()
-                for line in block.splitlines()
-                if line.startswith("data:")
-            ]
-            if data_lines:
-                events.append(json_module.loads("\n".join(data_lines)))
-        return events
-
-    first_events = parse(first.text)
+    first_events = parse_sse(first.text)
+    checked = await client.post("/v1/runs", json=payload, headers=verify)
+    assert checked.status_code == 200
+    assert parse_sse(checked.text) == first_events
     replay = await client.post("/v1/runs", json=payload, headers=headers)
     assert replay.status_code == 200
-    replay_events = parse(replay.text)
+    replay_events = parse_sse(replay.text)
     assert [(e["seq"], e["type"]) for e in replay_events] == [
         (e["seq"], e["type"]) for e in first_events
     ]
 
     changed = {**payload, "message": {**payload["message"], "text": "changed"}}
+    conflict = await client.post("/v1/runs", json=changed, headers=verify)
+    assert conflict.status_code == 409
     mismatch = await client.post("/v1/runs", json=changed, headers=headers)
     assert mismatch.status_code == 409
     assert mismatch.json()["code"] == "IDEMPOTENCY_MISMATCH"
@@ -230,3 +235,62 @@ def test_fingerprint_rejects_non_finite_numbers() -> None:
         submission_fingerprint(endpoint="create-run", key_payload={"threshold": float("nan")})
 
     assert excinfo.value.code == str(ErrorCode.COMMON_VALIDATION_ERROR)
+
+
+@pytest.mark.integration
+async def test_replay_uses_live_receipt_for_exact_tenant_key_and_endpoint() -> None:
+    service = RunSubmissionService(get_session_factory)
+    run_id, conversation_id = await _seed_run()
+    identity = dict(tenant_id=TENANT, idempotency_key=uuid.uuid4().hex, endpoint=ENDPOINT_CREATE_RUN)
+    fingerprint = submission_fingerprint(endpoint=ENDPOINT_CREATE_RUN, key_payload={"tenant_id": TENANT})
+    async with get_session_factory()() as session:
+        async def record() -> RunSubmission:
+            return await service.record_in(
+                session, **identity, actor_user_id=USER, run_id=run_id,
+                conversation_id=conversation_id, request_fingerprint=fingerprint,
+            )
+
+        old = await record()
+        old.is_deleted = True
+        await session.flush()
+        with capture_sql(get_engine(), "FROM runtime.run_submission") as reads:
+            assert await service.find_replay_in(session, **identity, fingerprint=fingerprint) is None
+            live = await record()
+            assert live.id != old.id
+            assert await service.find_replay_in(session, **identity, fingerprint=fingerprint) is live
+            for other in (
+                {"tenant_id": f"{TENANT}-other"},
+                {"endpoint": ENDPOINT_CREATE_CONVERSATION},
+                {"idempotency_key": uuid.uuid4().hex},
+            ):
+                replay = await service.find_replay_in(session, **(identity | other), fingerprint=fingerprint)
+                assert replay is None
+        assert len(reads) == 5
+        assert all("run_submission.is_deleted = false" in sql.lower() for sql in reads)
+        await session.commit()
+
+
+@pytest.mark.integration
+async def test_stop_replay_uses_original_id_even_for_deleted_decision() -> None:
+    service = RunSubmissionService(get_session_factory)
+    key = uuid.uuid4().hex
+    fingerprint = submission_fingerprint(
+        endpoint=ENDPOINT_CANCEL_ACTIVE, message_id=key, key_payload={"tenant_id": TENANT},
+    )
+    decision = RunSubmission(
+        id=stop_submission_id(key), tenant_id=TENANT, actor_user_id=USER, idempotency_key=key,
+        endpoint=ENDPOINT_CANCEL_ACTIVE, request_fingerprint=fingerprint, is_deleted=True,
+        status=SUBMISSION_REJECTED, response_status=404, terminal_result_json={"code": "NO_ACTIVE_RUN"},
+    )
+    async with get_session_factory()() as session:
+        session.add(decision)
+        await session.flush()
+        with capture_sql(get_engine()) as reads:
+            replay = await service.find_replay_in(
+                session, tenant_id=TENANT, idempotency_key=key,
+                endpoint=ENDPOINT_CANCEL_ACTIVE, fingerprint=fingerprint,
+            )
+        assert replay is decision and replay.is_deleted
+        [sql] = reads
+        where = sql.lower().partition("where ")[2]
+        assert "run_submission.id =" in where and "run_submission.is_deleted" not in where

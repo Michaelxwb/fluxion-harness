@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -24,6 +25,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _WRITTEN_PATHS: list[Path] = []
 _SOURCE_DIRS = ("apps", "packages", "migrations")
@@ -64,7 +66,19 @@ def _source_metadata() -> dict[str, str]:
     return {"revision": revision, "digest": digest.hexdigest()}
 
 
-def _environment_metadata() -> dict[str, Any]:
+async def _pg_metadata(database_url: str) -> dict[str, str | int]:
+    from scripts.probe_runtime_pg import pg_connection
+
+    async with pg_connection(database_url) as connection:
+        row = await connection.fetchrow(
+            "SELECT current_setting('server_version'), current_setting('block_size')"
+        )
+        if row is None:
+            raise ValueError("PostgreSQL settings missing")
+        return {"pg_version": str(row[0]), "pg_block_size": int(row[1])}
+
+
+def _environment_metadata() -> dict[str, str | int]:
     """采集时读取真实 PG/Redis 版本（与容量栈同一本地服务，不替代栈内断言）。"""
     database_url = os.environ.get("DATABASE_URL", "").strip()
     redis_url = os.environ.get("REDIS_URL", "").strip()
@@ -75,47 +89,37 @@ def _environment_metadata() -> dict[str, Any]:
             settings = SharedSettings()
             database_url = database_url or str(settings.database_url or "")
             redis_url = redis_url or str(settings.redis_url or "")
-        except Exception:  # noqa: BLE001 - caller finalization validates missing metadata
-            pass
+        except Exception as exc:  # noqa: BLE001 - never log a connection string
+            logger.warning("smoke_settings_unavailable error=%s", type(exc).__name__)
     if not database_url or not redis_url:
         return {}
-    box: dict[str, Any] = {}
+    box: dict[str, str | int] = {}
 
     def pg_query() -> None:
-        import asyncpg
-
-        async def query() -> None:
-            connection = await asyncpg.connect(
-                database_url.replace("postgresql+asyncpg://", "postgresql://", 1),
-                timeout=5,
-            )
-            try:
-                box["pg_version"] = str(
-                    await connection.fetchval("SELECT current_setting('server_version')")
-                )
-                box["pg_block_size"] = int(
-                    await connection.fetchval("SELECT current_setting('block_size')")
-                )
-            finally:
-                await connection.close()
-
-        asyncio.run(query())
+        try:
+            box.update(asyncio.run(_pg_metadata(database_url)))
+        except Exception as exc:  # noqa: BLE001 - missing metadata fails finalization
+            logger.warning("smoke_postgres_unavailable error=%s", type(exc).__name__)
 
     thread = threading.Thread(target=pg_query, daemon=True)
     thread.start()
     thread.join(timeout=10)
+    if thread.is_alive():
+        logger.warning("smoke_postgres_timeout")
     try:
         import redis
 
         client = redis.Redis.from_url(redis_url, decode_responses=True)
         try:
             info = client.info()
+            if not isinstance(info, Mapping):
+                raise ValueError("Redis INFO 响应无效")
             box["redis_version"] = str(info.get("redis_version", "unknown"))
             box["redis_role"] = str(info.get("role", "unknown"))
         finally:
             client.close()
-    except Exception:  # noqa: BLE001 - environment metadata is diagnostic; missing fields fail finalization
-        pass
+    except Exception as exc:  # noqa: BLE001 - missing metadata fails finalization
+        logger.warning("smoke_redis_unavailable error=%s", type(exc).__name__)
     return {
         "pg_version": box.get("pg_version", ""),
         "pg_block_size": box.get("pg_block_size", 0),
@@ -147,7 +151,8 @@ def summarize(report: Any, *, include_unit_metrics: bool = False) -> dict[str, A
         "wall_seconds": round(float(report.wall_seconds()), 2),
         "admission_ms": _latency(report.admission_latency()),
         "first_delta_ms": _latency(report.first_delta_latency()),
-        "notification_ms": _latency(report.notification_latency()),
+        **{key: _latency(value) for key, value in report.notification_metrics().items()},
+        "missing_notifications": report.missing_notifications,
         "system_error_ratio": round(float(report.system_error_ratio()), 4),
         "failures": dict(report.failure_counts()),
         "max_connections_total": report.max_connections_total,

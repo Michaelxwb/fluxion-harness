@@ -22,6 +22,7 @@ import {
 } from '../run-observability/RelatedDetailController';
 import { ScheduleDetailSideSheet } from './ScheduleDetailSideSheet';
 import { EntityNameText } from './EntityNameText';
+import { usePickerOptions } from './usePickerOptions';
 import { TaskDetailSideSheet } from './TaskDetailSideSheet';
 import { TaskStatusIcons } from './TaskStatusIcons';
 import { useTaskActions } from './useTaskActions';
@@ -37,13 +38,6 @@ import { listTasks, type TaskListItem, type TaskListParams } from './services/ta
 const DEFAULT_PARAMS: TaskListParams = { page: 1, page_size: 15 };
 
 const TRIGGER_TYPES = ['IMMEDIATE', 'SCHEDULED'] as const;
-/** 下拉可选项一次取够（后端 page_size 上限 100），超出部分无法在此选择。 */
-const PICKER_PAGE_SIZE = 100;
-
-interface PickerOption {
-  value: string;
-  label: string;
-}
 
 function toIsoDate(value: Date | null | undefined): string | undefined {
   return value ? value.toISOString() : undefined;
@@ -57,35 +51,6 @@ function toIsoEndOfDay(value: Date | null | undefined): string | undefined {
   const end = new Date(value);
   end.setHours(23, 59, 59, 999);
   return end.toISOString();
-}
-
-/**
- * 筛选下拉的可选项**首次展开时才取**：这三个端点与任务列表无关，进页面就抓会白白多发三个
- * 请求；端点不可用时还会在用户什么都没做的情况下连弹三条错误。
- *
- * 失败不在这里兜底成错误态——共享 ApiClient 拦截器已经 Toast 过；这里只保证下拉留空、
- * 下次展开可重试，绝不让一个便利筛选器的故障升级成页面级失败。
- */
-function usePickerOptions(load: () => Promise<PickerOption[]>): {
-  options: PickerOption[];
-  onDropdownVisibleChange(visible: boolean): void;
-} {
-  const [options, setOptions] = useState<PickerOption[]>([]);
-  const loaded = useRef(false);
-  const loadRef = useRef(load);
-  loadRef.current = load;
-
-  const onDropdownVisibleChange = useCallback((visible: boolean) => {
-    if (!visible || loaded.current) {
-      return;
-    }
-    loaded.current = true;
-    void loadRef.current().then(setOptions, () => {
-      loaded.current = false;
-    });
-  }, []);
-
-  return { options, onDropdownVisibleChange };
 }
 
 export function TaskPage() {
@@ -150,36 +115,9 @@ export function TaskPage() {
   }, [deepLinkScheduleId]);
 
   // 三个筛选下拉的可选项：首次展开时各自按需加载。
-  const agentPicker = usePickerOptions(
-    useCallback(
-      () =>
-        listAgentsForPicker({ errorTip: 'always' }).then((page) =>
-          page.items.map((agent) => ({ value: agent.id, label: `${agent.name} (${agent.key})` }))
-        ),
-      []
-    )
-  );
-  const actorPicker = usePickerOptions(
-    useCallback(
-      () =>
-        listUsers({ page: 1, page_size: PICKER_PAGE_SIZE }, { errorTip: 'always' }).then((page) =>
-          page.items.map((user) => ({
-            value: user.id,
-            label: `${user.display_name} (${user.user_code})`
-          }))
-        ),
-      []
-    )
-  );
-  const skillPicker = usePickerOptions(
-    useCallback(
-      () =>
-        listSkills({ page: 1, page_size: PICKER_PAGE_SIZE }, { errorTip: 'always' }).then((page) =>
-          page.items.map((skill) => ({ value: skill.id, label: `${skill.name} (${skill.key})` }))
-        ),
-      []
-    )
-  );
+  const agentPicker = usePickerOptions(query => listAgentsForPicker({ errorTip: 'always' }, query));
+  const actorPicker = usePickerOptions(query => listUsers(query, { errorTip: 'always' }));
+  const skillPicker = usePickerOptions(query => listSkills(query, { errorTip: 'always' }));
 
   const reload = useCallback(async () => {
     const current = ++requestSeq.current;
@@ -295,10 +233,8 @@ export function TaskPage() {
               value={params.agent_id ?? undefined}
               style={{ width: 145 }}
               showClear
-              filter
+              {...agentPicker}
               placeholder={t('task.filter.agent')}
-              optionList={agentPicker.options}
-              onDropdownVisibleChange={agentPicker.onDropdownVisibleChange}
               onChange={(value) => setFilter({ agent_id: (value as string) ?? undefined })}
             />
             <Select
@@ -306,10 +242,8 @@ export function TaskPage() {
               value={params.actor_user_id ?? undefined}
               style={{ width: 145 }}
               showClear
-              filter
+              {...actorPicker}
               placeholder={t('task.filter.actorUser')}
-              optionList={actorPicker.options}
-              onDropdownVisibleChange={actorPicker.onDropdownVisibleChange}
               onChange={(value) => setFilter({ actor_user_id: (value as string) ?? undefined })}
             />
             <Select
@@ -317,10 +251,8 @@ export function TaskPage() {
               value={params.skill_id ?? undefined}
               style={{ width: 145 }}
               showClear
-              filter
+              {...skillPicker}
               placeholder={t('task.filter.skill')}
-              optionList={skillPicker.options}
-              onDropdownVisibleChange={skillPicker.onDropdownVisibleChange}
               onChange={(value) => setFilter({ skill_id: (value as string) ?? undefined })}
             />
             <DateRangeFilter
@@ -503,6 +435,7 @@ export function TaskPage() {
       </PageSection>
       <TaskDetailSideSheet
         taskId={detailTaskId}
+        source={items.find(item => item.task_id === detailTaskId)}
         reloadKey={detailReloadKey}
         onCancel={() => setDetailTaskId(null)}
         onSelectTask={(taskId) => setDetailTaskId(taskId)}

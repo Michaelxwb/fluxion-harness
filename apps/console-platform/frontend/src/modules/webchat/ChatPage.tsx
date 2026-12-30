@@ -36,7 +36,7 @@
 
 import { Avatar, Banner, Button, Empty, Modal, Spin, Typography } from '@douyinfe/semi-ui';
 import { IconCustomerSupport } from '@douyinfe/semi-icons';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, useSearchParams } from 'react-router-dom';
@@ -66,7 +66,8 @@ import {
 } from './components/RunActions';
 import { composerPrimaryAction } from './stopCommand';
 import { TokenAccess } from './components/TokenAccess';
-import { WebchatWorkspaceTabs } from './components/WebchatWorkspaceTabs';
+import { useTaskResultLinks } from './components/TaskResultLink';
+import { ConversationPanelVisible, WebchatWorkspaceTabs } from './components/WebchatWorkspaceTabs';
 import { useWorkspaceTabs } from './hooks/useWorkspaceTabs';
 import { chatTabsVisible } from './workspaceTabs';
 import { ChatThinking, thinkingAnchorOf } from './components/ChatThinking';
@@ -98,13 +99,12 @@ import { createNotificationStreamPort } from './services/notificationStream';
 import { createWebchatClient, webchatErrorCode } from './services/webchatApi';
 import type { ChatAuthenticationSnapshot, ChatIdentityCleanup } from './authenticationState';
 import type { ClientConfigSnapshot } from './clientConfig';
-import type { ConversationLimitsPort, ConversationSelectionSnapshot } from './conversationState';
+import type { ConversationHistorySnapshot, ConversationLimitsPort, ConversationSelectionSnapshot } from './conversationState';
 import { isTerminalRunStatus, mergeMessages, withoutPersistedReply } from './runState';
 import type { ActiveRunState, RunConnectionSnapshot, StreamingReplyProps } from './runState';
 import type {
   WebchatAttachment,
   WebchatClient,
-  WebchatConversationDetail,
   WebchatConversationItem,
   WebchatEntry,
   WebchatEntryPage,
@@ -197,9 +197,6 @@ export function resolveChatEntry(
 /** 解析阶段：`ready` 表示结论已落地（成功或显式失败面由 `outcome`/`errorCode` 区分）。 */
 export type ChatBootstrapPhase = 'idle' | 'loading' | 'ready' | 'failed';
 
-/** 会话结论：`new`（无 URL 会话 → 新对话空态）、`restored`（核属后恢复）、`unavailable`。 */
-export type ChatConversationOutcome = 'new' | 'restored' | 'unavailable';
-
 /** 页面级入口/会话解析状态（design §3.5）：字段名沿用服务端 wire 形状。 */
 export interface ChatPageBootstrapSnapshot {
   entryPhase: ChatBootstrapPhase;
@@ -209,22 +206,13 @@ export interface ChatPageBootstrapSnapshot {
   entries: WebchatEntry[];
   /** 解析落地后的入口；未落地为 null。 */
   entry: WebchatEntry | null;
-  conversationPhase: ChatBootstrapPhase;
-  conversationOutcome: ChatConversationOutcome | null;
-  conversationErrorCode: string | null;
-  conversationId: string | null;
-  conversation: WebchatConversationDetail | null;
   /** 已应用的选择（解析成功与失败都记录），用于"同一选择不重复解析"的门控。 */
   appliedSelection: ChatRouteSelection | null;
 }
 
-/** 解析端口：只取 `WebchatClient` 的两个读方法（结构上没有任何写/认证能力）。 */
+/** 解析端口：只取 `WebchatClient` 的入口列表（结构上没有任何写/认证能力）。 */
 export interface ChatPageBootstrapClient {
   listEntries(options?: WebchatRequestOptions): Promise<WebchatEntryPage>;
-  getConversation(
-    conversationId: string,
-    options?: WebchatRequestOptions
-  ): Promise<WebchatConversationDetail>;
 }
 
 /** 身份作用域端口：`ChatAuthenticationService` 与 `useChatAuth` 控制器都满足（同一语义）。 */
@@ -259,18 +247,7 @@ export interface ChatPageBootstrap {
 
 type ChatPageBootstrapListener = (snapshot: ChatPageBootstrapSnapshot) => void;
 
-interface BootstrapCore {
-  entryPhase: ChatBootstrapPhase;
-  entryOutcome: ChatEntryOutcome | null;
-  entryErrorCode: string | null;
-  entries: WebchatEntry[];
-  entry: WebchatEntry | null;
-  conversationPhase: ChatBootstrapPhase;
-  conversationOutcome: ChatConversationOutcome | null;
-  conversationErrorCode: string | null;
-  conversationId: string | null;
-  conversation: WebchatConversationDetail | null;
-  appliedSelection: ChatRouteSelection | null;
+interface BootstrapCore extends ChatPageBootstrapSnapshot {
   /** 身份边界与每次解析各自递增；边界之后完成的旧解析据此被 fence。 */
   epoch: number;
   inFlight: Promise<ChatPageBootstrapSnapshot> | null;
@@ -291,11 +268,6 @@ function initialCore(): BootstrapCore {
     entryErrorCode: null,
     entries: [],
     entry: null,
-    conversationPhase: 'idle',
-    conversationOutcome: null,
-    conversationErrorCode: null,
-    conversationId: null,
-    conversation: null,
     appliedSelection: null,
     epoch: 0,
     inFlight: null
@@ -312,11 +284,6 @@ function currentSnapshot(runtime: BootstrapRuntime): ChatPageBootstrapSnapshot {
     entryErrorCode: core.entryErrorCode,
     entries: core.entries,
     entry: core.entry,
-    conversationPhase: core.conversationPhase,
-    conversationOutcome: core.conversationOutcome,
-    conversationErrorCode: core.conversationErrorCode,
-    conversationId: core.conversationId,
-    conversation: core.conversation,
     appliedSelection: core.appliedSelection
   };
   return runtime.cached;
@@ -346,14 +313,6 @@ function entryOf(items: readonly WebchatEntry[], entryId: string | null): Webcha
   return match === undefined ? null : match;
 }
 
-function clearConversation(core: BootstrapCore): void {
-  core.conversationPhase = 'idle';
-  core.conversationOutcome = null;
-  core.conversationErrorCode = null;
-  core.conversationId = null;
-  core.conversation = null;
-}
-
 /** 入口加载失败：显式失败态（不回落默认、不伪造空授权）；边界之后完成的失败被 fence。 */
 function applyEntryFailure(
   runtime: BootstrapRuntime,
@@ -367,7 +326,6 @@ function applyEntryFailure(
   core.entryErrorCode = code;
   core.entries = [];
   core.entry = null;
-  clearConversation(core);
   emit(runtime);
   return currentSnapshot(runtime);
 }
@@ -386,100 +344,8 @@ function applyEntryResolution(
   core.entryErrorCode = resolution.outcome === 'unauthorized' ? ENTRY_UNAUTHORIZED : null;
   core.entries = [...items];
   core.entry = entryOf(items, resolution.entryId);
-  clearConversation(core);
   emit(runtime);
   return currentSnapshot(runtime);
-}
-
-/** 无 URL 会话 → 新对话空态：不发会话详情请求（`conversationId` 保持 null）。 */
-function applyNewConversation(
-  runtime: BootstrapRuntime,
-  epoch: number
-): ChatPageBootstrapSnapshot {
-  if (epoch !== runtime.core.epoch) return currentSnapshot(runtime);
-  const { core } = runtime;
-  core.conversationPhase = 'ready';
-  core.conversationOutcome = 'new';
-  core.conversationErrorCode = null;
-  core.conversationId = null;
-  core.conversation = null;
-  emit(runtime);
-  return currentSnapshot(runtime);
-}
-
-/** 会话失败面：404/越权/非法标识都是显式不可用，不留下半份会话事实。 */
-function applyConversationFailure(
-  runtime: BootstrapRuntime,
-  epoch: number,
-  code: string
-): ChatPageBootstrapSnapshot {
-  if (epoch !== runtime.core.epoch) return currentSnapshot(runtime);
-  const { core } = runtime;
-  core.conversationPhase = 'failed';
-  core.conversationOutcome = 'unavailable';
-  core.conversationErrorCode = code;
-  core.conversationId = null;
-  core.conversation = null;
-  emit(runtime);
-  return currentSnapshot(runtime);
-}
-
-/**
- * 会话核属成功：`entry_id` 只是创建来源，跨入口共享时与当前 URL 入口不同是合法事实；
- * 用户+Agent 的访问边界由服务端 API-15 核验，页面不按来源入口拒绝会话。
- */
-function applyConversation(
-  runtime: BootstrapRuntime,
-  epoch: number,
-  detail: WebchatConversationDetail
-): ChatPageBootstrapSnapshot {
-  if (epoch !== runtime.core.epoch) return currentSnapshot(runtime);
-  const { core } = runtime;
-  core.conversationPhase = 'ready';
-  core.conversationOutcome = 'restored';
-  core.conversationErrorCode = null;
-  core.conversationId = detail.conversation_id;
-  core.conversation = detail;
-  emit(runtime);
-  return currentSnapshot(runtime);
-}
-
-/** 会话阶段：非法标识不发请求；无标识 → 新对话；有标识 → API-15 核属。 */
-function resolveConversation(
-  runtime: BootstrapRuntime,
-  epoch: number,
-  selection: ChatRouteSelection,
-  options: WebchatRequestOptions
-): Promise<ChatPageBootstrapSnapshot> {
-  if (selection.conversationParam !== null && selection.conversationId === null) {
-    return Promise.resolve(applyConversationFailure(runtime, epoch, CONVERSATION_ID_INVALID));
-  }
-  const conversationId = selection.conversationId;
-  if (conversationId === null) return Promise.resolve(applyNewConversation(runtime, epoch));
-  if (epoch === runtime.core.epoch) {
-    runtime.core.conversationPhase = 'loading';
-    emit(runtime);
-  }
-  return runtime.client.getConversation(conversationId, options).then(
-    (detail) => applyConversation(runtime, epoch, detail),
-    (error: unknown) => applyConversationFailure(runtime, epoch, webchatErrorCode(error))
-  );
-}
-
-/** 入口核验 → 会话核属：入口未落地时不越过授权边界去请求会话。 */
-function applyEntryPage(
-  runtime: BootstrapRuntime,
-  epoch: number,
-  selection: ChatRouteSelection,
-  page: WebchatEntryPage,
-  options: WebchatRequestOptions
-): Promise<ChatPageBootstrapSnapshot> {
-  const resolution = resolveChatEntry(selection, page.items);
-  if (resolution.outcome !== 'resolved' || resolution.entryId === null) {
-    return Promise.resolve(applyEntryResolution(runtime, epoch, resolution, page.items));
-  }
-  applyEntryResolution(runtime, epoch, resolution, page.items);
-  return resolveConversation(runtime, epoch, selection, options);
 }
 
 /** 发起一次解析：入口请求挂在当前身份信号上（身份边界即中止），旧解析按 epoch fence。 */
@@ -495,13 +361,12 @@ function startResolution(
   core.entryPhase = 'loading';
   core.entryOutcome = null;
   core.entryErrorCode = null;
-  clearConversation(core);
   emit(runtime);
   const signal = options.signal ?? runtime.identity.identitySignal();
   return runtime.client
     .listEntries({ signal })
     .then(
-      (page) => applyEntryPage(runtime, epoch, selection, page, { signal }),
+      (page) => applyEntryResolution(runtime, epoch, resolveChatEntry(selection, page.items), page.items),
       (error: unknown) => applyEntryFailure(runtime, epoch, webchatErrorCode(error))
     );
 }
@@ -517,7 +382,6 @@ function resetResolution(runtime: BootstrapRuntime): void {
   core.entryErrorCode = null;
   core.entries = [];
   core.entry = null;
-  clearConversation(core);
   emit(runtime);
 }
 
@@ -594,13 +458,11 @@ export type ChatPageView =
   | { kind: 'entry-empty' }
   | { kind: 'entry-required' }
   | { kind: 'entry-unauthorized' }
-  | { kind: 'conversation-loading'; entry: WebchatEntry }
   | { kind: 'conversation-unavailable'; entry: WebchatEntry; errorCode: string | null }
   | {
       kind: 'workspace';
       entry: WebchatEntry;
       conversationId: string | null;
-      conversation: WebchatConversationDetail | null;
     };
 
 export interface ChatPageViewInput {
@@ -636,22 +498,15 @@ export function chatPageView(input: ChatPageViewInput): ChatPageView {
     // 不可达分支：`resolved` 必然带入口；保持加载态而不是伪造工作区。
     return { kind: 'entry-loading' };
   }
-  if (bootstrap.conversationPhase === 'failed') {
-    return {
-      kind: 'conversation-unavailable',
-      entry,
-      errorCode: bootstrap.conversationErrorCode
-    };
+  const target = bootstrap.appliedSelection;
+  if (target && invalidConversation(target)) {
+    return { kind: 'conversation-unavailable', entry, errorCode: CONVERSATION_ID_INVALID };
   }
-  if (bootstrap.conversationPhase !== 'ready') {
-    return { kind: 'conversation-loading', entry };
-  }
-  return {
-    kind: 'workspace',
-    entry,
-    conversationId: bootstrap.conversationId,
-    conversation: bootstrap.conversation
-  };
+  return { kind: 'workspace', entry, conversationId: target?.conversationId ?? null };
+}
+
+function invalidConversation(selection: ChatRouteSelection): boolean {
+  return selection.conversationParam !== null && selection.conversationId === null;
 }
 
 export interface ChatPageResolutionGateInput {
@@ -671,7 +526,6 @@ export function chatPageResolutionNeeded(input: ChatPageResolutionGateInput): bo
   const { auth, config, bootstrap, selection } = input;
   if (auth.state !== 'authenticated') return false;
   if (config.loadState !== 'ready') return false;
-  if (bootstrap.entryPhase === 'loading') return false;
   return !sameSelection(bootstrap.appliedSelection, selection);
 }
 
@@ -917,6 +771,8 @@ interface ChatMessageAreaProps {
   conversationId: string | null;
   loading: boolean;
   messages: MessagesController;
+  displayed: WebchatHistoryMessage[];
+  taskResults: ReturnType<typeof useTaskResultLinks>['byEvent'];
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
@@ -929,12 +785,7 @@ interface ChatMessageAreaProps {
 function ChatMessageArea(props: ChatMessageAreaProps) {
   const history = props.messages.history;
   const run = props.run;
-  const completedMessages = run?.completedMessages ?? [];
-  // 历史已按 seq 有序，完成消息也已按到达顺序；两段用双指针合并，按 (run_id, seq) 去重。
-  const messages = useMemo(
-    () => mergeMessages(history.items, completedMessages),
-    [history.items, completedMessages]
-  );
+  const messages = props.displayed;
   const hasMessages = messages.length > 0;
   const thinkingAnchor =
     run === null
@@ -943,7 +794,7 @@ function ChatMessageArea(props: ChatMessageAreaProps) {
           runStatus: run.status,
           executionStatus: run.executionStatus,
           hasVisibleContent:
-            completedMessages.length > 0 ||
+            run.completedMessages.length > 0 ||
             (props.streaming !== null &&
               (props.streaming.text !== '' || props.streaming.attachments.length > 0))
         });
@@ -952,6 +803,7 @@ function ChatMessageArea(props: ChatMessageAreaProps) {
       {props.conversationId === null ? <ChatNewConversationNotice /> : null}
       <MessageThread
         messages={messages}
+        taskResults={props.taskResults}
         loading={props.loading && !hasMessages}
         loadingOlder={history.loadingOlder}
         hasOlder={history.hasOlder}
@@ -1079,6 +931,7 @@ function ChatComposerSurface(props: {
         onDiscard={pendingSend.discard}
         onCancel={pendingSend.cancel}
         runActive={stopPrimary}
+        textOnly={run?.status === 'WAITING_INPUT'}
         stopDisabled={stopDisabled}
         stopNotice={stopNotice}
         onStop={handleStop}
@@ -1125,14 +978,7 @@ function useChatWorkspaceActions(input: ChatWorkspaceActionsInput): ChatWorkspac
       fireAndForget(pendingSend.send());
       return;
     }
-    const text = pendingSend.snapshot.text;
-    fireAndForget(
-      create().then((result) => {
-        if (!result.created) return; // 失败面由控制器 `index.errorCode` 显式展示
-        pendingSend.setText(text);
-        return pendingSend.send();
-      })
-    );
+    fireAndForget(pendingSend.sendDraft(create));
   }, [conversationId, create, pendingSend]);
   return { retryHistory, sendNow, downloadAttachment };
 }
@@ -1142,6 +988,8 @@ interface ChatWorkspaceState {
   selection: ConversationSelectionSnapshot;
   conversationId: string | null;
   messages: MessagesController;
+  displayed: WebchatHistoryMessage[];
+  taskResults: ReturnType<typeof useTaskResultLinks>;
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
@@ -1157,11 +1005,21 @@ interface ChatWorkspaceState {
  * 释放由各控制器自己的登记/释放语义承担（`registerIdentityCleanup` + `dispose`）。
  */
 function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
-  const { client, auth, conversations, notifications, runEvents, pendingSend, onActionFailure } = props;
+  const { client, auth, conversations, runEvents, pendingSend, onActionFailure } = props;
   const selection = conversations.snapshot.selection;
   const conversationId = selection.conversationId;
   const messages = useMessages(conversations, conversationId, selection.generation);
   const run = runEvents.run;
+  // 线程与自动已读共用本次渲染的消息，流式增量尚未成为完成消息时不算已展示。
+  const completed = run?.conversationId === conversationId ? run.completedMessages : undefined;
+  const displayed = useMemo(
+    () => mergeMessages(messages.history.items, completed ?? []),
+    [messages.history.items, completed]
+  );
+  const taskResults = useTaskResultLinks(
+    loadedConversation(selection, messages.history), displayed, props.notifications,
+    conversations.viewSignal(), messages.history.taskResults
+  );
   const stop = useRunStopBinding(client, auth, run === null ? null : run.runId);
   const changeDraft = useScopedDraft({ conversationId, conversations, pendingSend });
   const actions = useChatWorkspaceActions({
@@ -1178,6 +1036,8 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
     selection,
     conversationId,
     messages,
+    displayed,
+    taskResults,
     run,
     streaming: runEvents.streaming,
     connection: runEvents.connection,
@@ -1187,29 +1047,55 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   };
 }
 
-/**
- * 活跃会话自动已读：选中且页面可见时，把该会话的未读整体标读；隐藏页/别的会话保留未读。
- * 这样“我在对话窗口里”不再被通知打扰，侧栏只对真正没看的会话显示标记。
- */
-function useActiveConversationRead(
-  notifications: NotificationsController,
-  conversationId: string | null
-): void {
-  const unread =
-    conversationId === null
-      ? 0
-      : notifications.snapshot.unreadByConversation[conversationId];
+/** ID 会先于核属详情和历史发布。两者就绪后，才能将通知关联到当前线程。 */
+function loadedConversation(selection: ConversationSelectionSnapshot, history: ConversationHistorySnapshot) {
+  const id = selection.conversationId;
+  if (!id || selection.loading || selection.errorCode !== null ||
+      selection.conversation?.conversation_id !== id || history.conversationId !== id ||
+      history.errorCode !== null || history.historyPage < 1) return null;
+  return selection.conversation;
+}
+
+/** 当前 Run 的通知还可能先于可展示的完成消息到达。 */
+export function readableConversationId(
+  visible: boolean,
+  selection: ConversationSelectionSnapshot,
+  history: ConversationHistorySnapshot,
+  run: ActiveRunState | null
+): string | null {
+  const conversation = loadedConversation(selection, history);
+  if (!visible || !conversation) return null;
+  const id = conversation.conversation_id;
+  if (run?.conversationId === id && run.status !== 'WAITING_INPUT' && !run.completedMessages.length &&
+      !history.items.some(item => item.run_id === run.runId && item.role === 'ASSISTANT')) return null;
+  return id;
+}
+
+function useActiveConversationRead(props: ChatWorkspaceProps, state: ChatWorkspaceState): void {
+  const { notifications, conversations } = props;
+  const visible = useContext(ConversationPanelVisible);
+  const { selection, messages, run, displayed } = state;
+  // expectedConversationId 只描述入口。侧栏切换后以当前选择、授权详情和历史为准。
+  const id = readableConversationId(visible, selection, messages.history, run);
+  const activeRunId = run && run.conversationId === id && !isTerminalRunStatus(run.status)
+    ? run.runId : selection.conversation?.active_run?.id ?? null;
+  const { generation } = selection;
+  const { synchronized, unreadByConversation, cursor } = notifications.snapshot;
+  const unread = id ? unreadByConversation[id] : 0;
+  const viewSignal = conversations.viewSignal;
+  const canRead = useRef<() => boolean>(() => false);
+  // 每次派发都复查原视图。读回执只改变未读数，不能中断同一批剩余项。
+  useLayoutEffect(() => {
+    const signal = viewSignal();
+    let current = true;
+    canRead.current = () => current && !signal.aborted && document.visibilityState === 'visible';
+    return () => { current = false; };
+  }, [generation, id, viewSignal]);
   useEffect(() => {
-    if (conversationId === null || unread === undefined || unread <= 0) return;
-    const mark = (): void => {
-      if (document.visibilityState === 'visible') {
-        notifications.markConversationRead(conversationId);
-      }
-    };
-    mark();
-    document.addEventListener('visibilitychange', mark);
-    return () => document.removeEventListener('visibilitychange', mark);
-  }, [conversationId, unread, notifications]);
+    if (id && synchronized && unread > 0 && canRead.current()) {
+      notifications.markConversationRead(id, { messages: displayed, activeRunId, canRead: canRead.current });
+    }
+  }, [id, generation, cursor, unread, synchronized, displayed, activeRunId, notifications.markConversationRead]);
 }
 
 /**
@@ -1272,121 +1158,134 @@ function useStickToBottom(
   }, [viewportRef, streamingText, messageCount, loadingOlder]);
 }
 
-/**
- * 认证后的完整工作区：历史侧栏 + 单会话工作区（消息/输入/回复/控制）。
- *
- * 控制器由页面持有；本组件只把真实快照与动作挂到 `WebchatShell` 的接缝上。
- */
-export function ChatWorkspace(props: ChatWorkspaceProps) {
+function deleteConversation(props: ChatWorkspaceProps, id: string): void {
+  const identity = props.auth.identitySignal();
+  props.conversations.remove(id).then(result => {
+    if (!result.deleted || identity.aborted) return;
+    props.onConversationDeleted?.(id);
+    if (typeof document !== 'undefined') {
+      document.querySelector<HTMLElement>('[data-testid="chat-sidebar-new"]')?.focus();
+    }
+  }).catch((error: unknown) => props.onActionFailure(error));
+}
+
+function ConversationDeleteDialog(props: {
+  target: WebchatConversationItem;
+  onClose(): void;
+  onConfirm(): void;
+}) {
   const { t } = useTranslation();
+  return (
+    <Modal
+      centered
+      visible
+      title={t('chat.sidebar.deleteConfirmTitle')}
+      data-testid="chat-sidebar-delete-dialog"
+      onCancel={props.onClose}
+      footer={
+        <div className="chat-sidebar-delete-actions">
+          <Button data-testid="chat-sidebar-delete-cancel" onClick={props.onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="danger" theme="solid" data-testid="chat-sidebar-delete-confirm" onClick={props.onConfirm}>
+            {t('chat.sidebar.deleteConfirmOk')}
+          </Button>
+        </div>
+      }
+    >
+      <p data-testid="chat-sidebar-delete-content">
+        {t('chat.sidebar.deleteConfirmContent', { title: props.target.title })}
+      </p>
+    </Modal>
+  );
+}
+
+function workspaceContent(props: ChatWorkspaceProps, state: ChatWorkspaceState) {
+  const loading = state.selection.loading ||
+    (props.expectedConversationId !== null && state.conversationId === null);
+  return {
+    messageArea: (
+      <ChatMessageArea
+        conversationId={state.conversationId}
+        loading={loading}
+        messages={state.messages}
+        displayed={state.displayed}
+        taskResults={state.taskResults.byEvent}
+        run={state.run}
+        streaming={state.streaming}
+        connection={state.connection}
+        runEvents={props.runEvents}
+        onRetryHistory={state.actions.retryHistory}
+        onDownloadAttachment={state.actions.downloadAttachment}
+      />
+    ),
+    composer: (
+      <ChatComposerSurface
+        replyLocale={props.entry.reply_locale}
+        disabled={!props.config.ready || props.conversations.snapshot.index.creating}
+        loading={loading && state.messages.history.items.length > 0}
+        policy={props.config.snapshot.webchat}
+        pendingSend={props.pendingSend}
+        run={state.run}
+        stop={state.stop}
+        onTextChange={state.changeDraft}
+        onSend={state.actions.sendNow}
+      />
+    )
+  };
+}
+
+function useTerminalRuns(props: ChatWorkspaceProps, run: ActiveRunState | null): ReadonlySet<string> {
+  const { items } = props.notifications.snapshot;
+  const terminalId = run && runActivityPhase(run.status, run.executionStatus) === 'terminal' ? run.runId : null;
+  const completed = useMemo(() => {
+    const ids = new Set(items.filter(item => item.kind === 'RUN_COMPLETED').map(item => item.run_id));
+    if (terminalId) ids.add(terminalId);
+    return ids;
+  }, [items, terminalId]);
+  // 详情回读失败或旧通知被淘汰后，已确认结束的执行也不能恢复为处理中。
+  const { noteTerminalRuns, snapshot } = props.conversations;
+  useLayoutEffect(() => noteTerminalRuns(completed), [noteTerminalRuns, completed, snapshot.index.items]);
+  return completed;
+}
+
+/** 控制器由页面持有。任务页仅关闭自动已读，回复流与终态刷新继续。 */
+export function ChatWorkspace(props: ChatWorkspaceProps) {
   const state = useChatWorkspaceState(props);
   const [deleteTarget, setDeleteTarget] = useState<WebchatConversationItem | null>(null);
-  // 删除成功后清掉 URL 里的会话参数：否则刷新会回到「会话不存在」的报错面。
-  const deleteConversation = (conversationId: string): void => {
-    props.conversations
-      .remove(conversationId)
-      .then((result) => {
-        if (!result.deleted) return;
-        props.onConversationDeleted?.(conversationId);
-        // 被删条目的操作按钮已从 DOM 移除：把焦点交给侧栏常驻的新建入口，不停在 body 上。
-        if (typeof document !== 'undefined') {
-          document
-            .querySelector<HTMLElement>('[data-testid="chat-sidebar-new"]')
-            ?.focus();
-        }
-      })
-      .catch((error: unknown) => props.onActionFailure(error));
-  };
-  useActiveConversationRead(props.notifications, state.conversationId);
+  const completedRuns = useTerminalRuns(props, state.run);
+  useActiveConversationRead(props, state);
   useTerminalRunRefresh(state.conversationId, state.run, props.conversations);
-  const completedCount = state.run === null ? 0 : state.run.completedMessages.length;
   useStickToBottom(
     state.messages.viewportRef,
     state.streaming?.text ?? '',
-    state.messages.history.items.length + completedCount,
+    state.displayed.length + state.taskResults.count,
     state.messages.history.loadingOlder
   );
-  const selectionLoading =
-    state.selection.loading ||
-    (props.expectedConversationId !== null && state.conversationId === null);
-  const hasMessages = state.messages.history.items.length > 0;
+  const { messageArea, composer } = workspaceContent(props, state);
+  const items = props.conversations.snapshot.index.items;
   return (
     <>
       <WebchatShell
-        stoppedRunId={state.run?.status === 'CANCELLED' ? state.run.runId : null}
+        completedRuns={completedRuns}
         entry={props.entry}
         conversations={props.conversations}
         unreadCounts={props.notifications.snapshot.unreadByConversation}
         messageViewportRef={state.messages.viewportRef}
-        messageArea={
-          <ChatMessageArea
-            conversationId={state.conversationId}
-            loading={selectionLoading}
-            messages={state.messages}
-            run={state.run}
-            streaming={state.streaming}
-            connection={state.connection}
-            runEvents={props.runEvents}
-            onRetryHistory={state.actions.retryHistory}
-            onDownloadAttachment={state.actions.downloadAttachment}
-          />
-        }
-        composer={
-          <ChatComposerSurface
-            replyLocale={props.entry.reply_locale}
-            disabled={!props.config.ready}
-            loading={selectionLoading && hasMessages}
-            policy={props.config.snapshot.webchat}
-            pendingSend={props.pendingSend}
-            run={state.run}
-            stop={state.stop}
-            onTextChange={state.changeDraft}
-            onSend={state.actions.sendNow}
-          />
-        }
-        onDeleteConversation={(conversationId) =>
-          setDeleteTarget(
-            props.conversations.snapshot.index.items.find(
-              (item) => item.conversation_id === conversationId
-            ) ?? null
-          )
-        }
+        messageArea={messageArea}
+        composer={composer}
+        onDeleteConversation={id => setDeleteTarget(items.find(item => item.conversation_id === id) ?? null)}
         onActionFailure={props.onActionFailure}
       />
-      {deleteTarget === null ? null : (
-        <Modal
-          centered
-          visible
-          title={t('chat.sidebar.deleteConfirmTitle')}
-          data-testid="chat-sidebar-delete-dialog"
-          onCancel={() => setDeleteTarget(null)}
-          footer={
-            <div className="chat-sidebar-delete-actions">
-              <Button
-                data-testid="chat-sidebar-delete-cancel"
-                onClick={() => setDeleteTarget(null)}
-              >
-                {t('common.cancel')}
-              </Button>
-              <Button
-                type="danger"
-                theme="solid"
-                data-testid="chat-sidebar-delete-confirm"
-                onClick={() => {
-                  const target = deleteTarget.conversation_id;
-                  setDeleteTarget(null);
-                  deleteConversation(target);
-                }}
-              >
-                {t('chat.sidebar.deleteConfirmOk')}
-              </Button>
-            </div>
-          }
-        >
-          <p data-testid="chat-sidebar-delete-content">
-            {t('chat.sidebar.deleteConfirmContent', { title: deleteTarget.title })}
-          </p>
-        </Modal>
+      {deleteTarget !== null && (
+        <ConversationDeleteDialog
+          target={deleteTarget}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={() => {
+            setDeleteTarget(null);
+            deleteConversation(props, deleteTarget.conversation_id);
+          }}
+        />
       )}
     </>
   );
@@ -1485,7 +1384,6 @@ function ChatPageSurface(props: ChatPageSurfaceProps) {
       );
     case 'config-loading':
     case 'entry-loading':
-    case 'conversation-loading':
       return <ChatPageLoading />;
     case 'config-failed':
       return (
@@ -1522,12 +1420,7 @@ function ChatPageSurface(props: ChatPageSurfaceProps) {
   }
 }
 
-/**
- * `/chat/:entryId?` 的页面元素：自己的布局与认证初始化，管理 Console 的 `RequireAuth`/`AppLayout`
- * 不参与其中。挂载时探测 `/me`；认证与配置就绪后按 URL 解析入口与会话，落地后装配完整工作区。
- */
-export default function ChatPage() {
-  const { t } = useTranslation();
+function useChatSession() {
   const client = useMemo(() => createWebchatClient(), []);
   const auth = useChatAuth(client);
   const config = useClientConfig(client, auth);
@@ -1546,45 +1439,6 @@ export default function ChatPage() {
     bootstrap.snapshot,
     bootstrap.snapshot
   );
-  const [searchParams, setSearchParams] = useSearchParams();
-  const handleConversationSelected = useCallback(
-    (conversationId: string): void => {
-      // 先记录已应用选择，再写 URL：URL 变化不会触发一次多余的重解析/加载态。
-      bootstrap.noteConversation(conversationId);
-      setSearchParams(
-        (previous) => {
-          if (previous.get('conversation') === conversationId) return previous;
-          const next = new URLSearchParams(previous);
-          next.set('conversation', conversationId);
-          return next;
-        },
-        { replace: true }
-      );
-    },
-    [bootstrap, setSearchParams]
-  );
-  const handleConversationDeleted = useCallback(
-    (conversationId: string): void => {
-      // 删除成功后清掉 URL 参数：否则刷新会回到「会话不存在」的报错面。
-      setSearchParams(
-        (previous) => {
-          if (previous.get('conversation') !== conversationId) return previous;
-          const next = new URLSearchParams(previous);
-          next.delete('conversation');
-          return next;
-        },
-        { replace: true }
-      );
-    },
-    [setSearchParams]
-  );
-  const params = useParams<{ entryId?: string }>();
-  const selection = useMemo(
-    () => parseChatRoute(params.entryId, searchParams),
-    [params.entryId, searchParams]
-  );
-  const workspaceTabs = useWorkspaceTabs();
-  const onTasks = workspaceTabs.onTasks;
   const restore = auth.restore;
 
   useEffect(() => {
@@ -1606,16 +1460,24 @@ export default function ChatPage() {
   const conversations = useConversations(client, auth, limitsPort, MAX_SCOPED_CONVERSATIONS);
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
+  return { client, auth, config, bootstrap, snapshot, conversations, conversationsRef };
+}
+
+type ChatSession = ReturnType<typeof useChatSession>;
+
+function useWorkspaceSend({ client, auth, config, snapshot, conversationsRef }: ChatSession) {
+  const { t } = useTranslation();
+  const { registerIdentityCleanup } = auth;
   const pendingSendLimits = useMemo<PendingSendLimitsPort>(
     () => ({ limits: config.limits }),
     [config.limits]
   );
   const pendingSendView = useMemo<PendingSendViewPort>(
     () => ({
-      conversationId: () => conversationsRef.current.snapshot.selection.conversationId,
+      conversationId: () => conversationsRef.current.currentSnapshot().selection.conversationId,
       viewSignal: () => conversationsRef.current.viewSignal()
     }),
-    []
+    [conversationsRef]
   );
   const entryId = snapshot.entry?.entry_id ?? null;
   const replyLocale = snapshot.entry?.reply_locale;
@@ -1635,15 +1497,11 @@ export default function ChatPage() {
     }),
     [entryId, replyLocale, t, client, pendingSendLimits, pendingSendView, registerIdentityCleanup]
   );
-  const pendingSend = usePendingSend(pendingSendDeps);
-  const runEvents = useRunEvents(conversations, config, auth, MAX_SCOPED_RUNS);
-  // 懒创建/侧栏切换后把所选会话写回 URL：普通刷新（不带参数）也能回到同一会话。
-  const selectedConversationId = conversations.snapshot.selection.conversationId;
-  useEffect(() => {
-    if (selectedConversationId === null) return;
-    handleConversationSelected(selectedConversationId);
-  }, [selectedConversationId, handleConversationSelected]);
+  return usePendingSend(pendingSendDeps);
+}
 
+function useWorkspaceNotifications({ client, auth, config, conversationsRef }: ChatSession) {
+  const { t } = useTranslation();
   const [actionFailure, setActionFailure] = useState<string | null>(null);
   const onActionFailure = useCallback(
     (error: unknown): void => {
@@ -1662,7 +1520,7 @@ export default function ChatPage() {
         fireAndForget(conversationsRef.current.refresh());
       }
     }),
-    []
+    [conversationsRef]
   );
   // `config` 控制器每次渲染都是新对象；`newConnectionConfig` 是稳定方法，建流时才读取当前投影。
   const newConnectionConfig = config.newConnectionConfig;
@@ -1681,35 +1539,125 @@ export default function ChatPage() {
   );
   const notifications = useNotifications(client, config, auth, notificationOptions);
 
-  // 任务 Tab 不解析对话入口：URL 里没有 entryId，重新解析会把正在运行/已就绪的会话选择清空，
-  // 切 Tab 就会断流。对话选择只在回到对话路由时按 URL 重新核对。
-  const resolutionNeeded =
-    !onTasks &&
-    chatPageResolutionNeeded({
-      auth: auth.snapshot,
-      config: config.snapshot,
-      bootstrap: snapshot,
-      selection
-    });
+  return { notifications, onActionFailure, actionFailure, setActionFailure };
+}
 
+/** 侧栏选择已由当前入口的会话控制器负责。待 Router 确认新 URL 才登记，
+ * 否则同步发布快照时仍看到旧 URL，会重选旧会话。跨入口始终重新核验。 */
+export async function resolveWorkspaceRoute(
+  bootstrap: ChatPageBootstrap,
+  selection: ChatRouteSelection,
+  conversations: Pick<ConversationsController, 'snapshot' | 'select'>
+): Promise<void> {
+  const { appliedSelection, entryPhase } = bootstrap.snapshot();
+  const selected = conversations.snapshot.selection.conversationId;
+  if (selected && selected === selection.conversationId && entryPhase === 'ready' &&
+      appliedSelection?.entryId === selection.entryId) {
+    bootstrap.noteConversation(selected);
+    return;
+  }
+  // 先使旧详情和历史失效，避免等待入口请求期间继续读取或更新旧会话。
+  if (selected) fireAndForget(conversations.select(null));
+  await bootstrap.resolve(selection);
+}
+
+function useWorkspaceRoute(session: ChatSession, onTasks: boolean) {
+  const { auth, config, bootstrap, snapshot, conversations } = session;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const params = useParams<{ entryId?: string }>();
+  const selection = useMemo(
+    () => parseChatRoute(params.entryId, searchParams),
+    [params.entryId, searchParams]
+  );
+  const selected = conversations.snapshot.selection.conversationId;
+  const previous = useRef(selected);
+  const resolutionNeeded = !onTasks && chatPageResolutionNeeded({
+    auth: auth.snapshot, config: config.snapshot, bootstrap: snapshot, selection
+  });
   useEffect(() => {
-    if (!resolutionNeeded) return;
-    void bootstrap.resolve(selection);
-  }, [resolutionNeeded, bootstrap, selection]);
+    const changed = previous.current !== selected;
+    previous.current = selected;
+    if (onTasks) return;
+    if (resolutionNeeded) {
+      fireAndForget(resolveWorkspaceRoute(bootstrap, selection, conversations));
+      return;
+    }
+    if (!changed || !selected || selected === selection.conversationId ||
+        !sameSelection(snapshot.appliedSelection, selection)) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('conversation', selected);
+    setSearchParams(next, { replace: true });
+  }, [onTasks, resolutionNeeded, selected, conversations, bootstrap, snapshot.appliedSelection, selection,
+    searchParams, setSearchParams]);
 
-  const entryPhase = snapshot.entryPhase;
-  const appliedSelection = snapshot.appliedSelection;
+  return useCallback((conversationId: string) => {
+    if (searchParams.get('conversation') !== conversationId) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('conversation');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+}
 
+// 同源窗口只广播已确认删除的会话 ID。接收方仅清理本地状态，不再次调用删除接口。
+function useDeletionSync(session: ChatSession, clearRoute: (id: string) => void, forgetSend: (id: string) => void) {
+  const principal = session.auth.snapshot.principal;
+  const tenant = principal?.tenant_id;
+  const user = principal?.user_id;
+  const forget = session.conversations.forgetDeleted;
+  const channel = useRef<BroadcastChannel | null>(null);
+  const clear = useRef(clearRoute);
+  clear.current = (id) => {
+    forgetSend(id);
+    clearRoute(id);
+  };
   useEffect(() => {
-    if (entryPhase !== 'ready' || entryId === null || appliedSelection === null) return;
-    // 入口索引 → URL 会话：顺序在页面上显式（选择需要入口已绑定）；失败面由快照/侧栏展示。
-    fireAndForget(
-      conversationsRef.current
-        .open(entryId)
-        .then(() => conversationsRef.current.select(appliedSelection.conversationId))
-    );
-  }, [entryPhase, entryId, appliedSelection]);
+    if (!tenant || !user || typeof BroadcastChannel === 'undefined') return;
+    const bus = new BroadcastChannel(JSON.stringify(['webchat-delete', tenant, user]));
+    channel.current = bus;
+    bus.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (typeof data !== 'string' || !data) return;
+      forget(data);
+      clear.current(data);
+    };
+    return () => {
+      bus.close();
+      channel.current = null;
+    };
+  }, [tenant, user, forget]);
+  return (id: string) => {
+    channel.current?.postMessage(id);
+    clear.current(id);
+  };
+}
 
+export async function openWorkspaceSelection(
+  bootstrap: ChatPageBootstrap,
+  snapshot: ChatPageBootstrapSnapshot,
+  conversations: Pick<ConversationsController, 'open' | 'viewSignal' | 'select'>
+): Promise<void> {
+  const { entryPhase, entry, appliedSelection } = snapshot;
+  if (entryPhase !== 'ready' || !entry || !appliedSelection || invalidConversation(appliedSelection) ||
+      bootstrap.snapshot() !== snapshot) return;
+  const pending = conversations.open(entry.entry_id);
+  const signal = conversations.viewSignal();
+  const { selection } = await pending;
+  if (signal.aborted || bootstrap.snapshot() !== snapshot || selection.entryId !== entry.entry_id ||
+      selection.conversationId === appliedSelection.conversationId) return;
+  await conversations.select(appliedSelection.conversationId);
+}
+
+function useEntrySelection({ bootstrap, snapshot, conversationsRef }: ChatSession) {
+  useEffect(() => {
+    fireAndForget(openWorkspaceSelection(bootstrap, snapshot, conversationsRef.current));
+  }, [bootstrap, snapshot, conversationsRef]);
+}
+
+function useConversationSurface(
+  { auth, config, bootstrap, snapshot, conversations }: ChatSession,
+  workspace: ChatWorkspacePorts,
+  onActionFailure: (error: unknown) => void,
+  onConversationDeleted: (id: string) => void
+) {
   const submitToken = useCallback(
     async (token: string): Promise<void> => {
       await auth.exchangeToken(token);
@@ -1723,32 +1671,17 @@ export default function ChatPage() {
     bootstrap: snapshot
   });
 
-  const retrySelection = useCallback((): void => {
-    const target = conversationsRef.current.snapshot.selection.conversationId;
-    if (target === null) return;
-    fireAndForget(conversationsRef.current.select(target));
-  }, []);
-
-  const tabsVisible = chatTabsVisible({
-    auth: auth.snapshot,
-    config: config.snapshot
-  });
-  // 对话面始终构造：切到任务 Tab 时只隐藏，不卸载控制器（正在输出的回答必须继续）。
-  const conversationSurface = (
+  const retrySelection = () => {
+    const target = conversations.snapshot.selection.conversationId;
+    if (target !== null) fireAndForget(conversations.select(target));
+  };
+  return (
     <ChatPageSurface
       view={view}
       submitting={auth.snapshot.state === 'exchanging'}
       selectionErrorCode={conversations.snapshot.selection.errorCode}
-      workspace={{
-        client,
-        auth,
-        config,
-        conversations,
-        notifications,
-        runEvents,
-        pendingSend
-      }}
-      onConversationDeleted={handleConversationDeleted}
+      workspace={workspace}
+      onConversationDeleted={onConversationDeleted}
       onActionFailure={onActionFailure}
       onTokenSubmit={submitToken}
       onRetryConfig={() => {
@@ -1761,6 +1694,23 @@ export default function ChatPage() {
     />
   );
 
+}
+
+export default function ChatPage() {
+  const { t } = useTranslation();
+  const session = useChatSession();
+  const { client, auth, config, conversations } = session;
+  const workspaceTabs = useWorkspaceTabs();
+  const { onTasks } = workspaceTabs;
+  const clearRoute = useWorkspaceRoute(session, onTasks);
+  useEntrySelection(session);
+  const pendingSend = useWorkspaceSend(session);
+  const handleConversationDeleted = useDeletionSync(session, clearRoute, pendingSend.forgetDeleted);
+  const runEvents = useRunEvents(conversations, config, auth, MAX_SCOPED_RUNS);
+  const { notifications, onActionFailure, actionFailure, setActionFailure } = useWorkspaceNotifications(session);
+  const tabsVisible = chatTabsVisible({ auth: auth.snapshot, config: config.snapshot });
+  const workspace = { client, auth, config, conversations, notifications, runEvents, pendingSend };
+  const conversationSurface = useConversationSurface(session, workspace, onActionFailure, handleConversationDeleted);
   return (
     <div className="chat-page" data-testid="chat-page" data-workspace-tab={onTasks ? 'tasks' : 'conversation'}>
       {actionFailure === null ? null : (

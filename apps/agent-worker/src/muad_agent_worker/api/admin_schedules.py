@@ -21,9 +21,11 @@ from ..application.schedule_admission import ScheduleAdmissionService
 from ..application.schedule_lifecycle import ScheduleService
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
+from ..infrastructure.wakeup_hint import Wakeup
 from .deps import (
     PlatformSettingsClientDep,
     ScheduleMaterialsClientDep,
+    commit_and_wake,
     ensure_tenant_consistent,
     get_tenant_id,
 )
@@ -123,7 +125,7 @@ async def admin_resume_schedule(
     schedule = outcome.schedule
     assert schedule is not None
     payload = _payload(schedule)
-    await session.commit()
+    await commit_and_wake(session, request, Wakeup.SCHEDULE if outcome.resumed else None)
     return ok(request.app.state.message_catalog, payload)
 
 

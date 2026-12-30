@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from muad_agent_worker.application.delivery_routes import upsert_delivery_route
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.delivery.records import DeliveryKind, DeliveryState
 from muad_agent_worker.delivery.service import DeliveryLoop
 from muad_agent_worker.infrastructure.models.task import (
@@ -21,7 +20,7 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskDelivery,
     TaskExecution,
 )
-from muad_contracts.platform_settings import parse_platform_settings
+from muad_contracts.platform_settings import PlatformSettingsSnapshot, parse_platform_settings
 from muad_message_delivery import execution_final_key
 from sqlalchemy import select
 

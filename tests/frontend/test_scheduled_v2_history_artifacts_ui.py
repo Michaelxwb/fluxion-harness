@@ -17,16 +17,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE, SRC, bundle, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 TASK_CENTER = MODULE / "task-center"
 DOWNLOAD_TS = TASK_CENTER / "artifactDownload.ts"
@@ -36,41 +33,12 @@ CLIENT_TS = SRC / "api/client.ts"
 AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 LOCALES = SRC / "locales"
 
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
-
 ARTIFACT_1 = "77777777-7777-4777-8777-777777777771"
 ARTIFACT_2 = "77777777-7777-4777-8777-777777777772"
 CHECKSUM = "sha256:" + "c" * 64
 CHECKSUM_2 = "sha256:" + "d" * 64
 VERSION = "v3"
 NOW_ISO = "2026-11-17T01:00:00Z"
-
-
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
-def _bundle(tmp_path: Path, entry: Path, outfile: str, with_stub: bool) -> None:
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    if with_stub:
-        command.append(f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}")
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-
 
 SEMI_STUB = """export const Button = () => null;
 export const Typography = Object.assign(() => null, { Title: () => null, Text: () => null });
@@ -147,7 +115,9 @@ const {
   setChatContextId
 } = mod;
 
-setChatContextId('88888888-8888-4888-8888-888888888888');
+const CONTEXT_A = '88888888-8888-4888-8888-888888888888';
+const CONTEXT_B = '99999999-9999-4999-8999-999999999999';
+setChatContextId(CONTEXT_A);
 
 const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 const artifact = (overrides = {}) => ({
@@ -201,12 +171,13 @@ const blobOk = (marker) =>
     headers: {},
     config: {}
   });
-const fail = (status, code) => {
+const fail = (status, code, data = { code, msg: code }) => {
   const error = new Error(code);
   error.isAxiosError = true;
+  error.code = 'ERR_BAD_REQUEST';
   error.config = {};
   error.request = {};
-  error.response = { status, data: { code, msg: code }, headers: {}, config: {} };
+  error.response = { status, data, headers: {}, config: {} };
   return Promise.reject(error);
 };
 const transportFailure = () => {
@@ -268,7 +239,9 @@ const observations = {};
 // 3) 版本/校验冲突：明确失败，不创建 URL、不冒充成功。
 {
   http.requests = [];
-  http.handler = () => fail(409, 'ARTIFACT_VERSION_CONFLICT');
+  http.handler = () => fail(409, 'ARTIFACT_VERSION_CONFLICT', new Blob([
+    JSON.stringify({code: 'ARTIFACT_VERSION_CONFLICT', msg: 'conflict'})
+  ], {type: 'application/json'}));
   const { state, environment } = env();
   const controller = controllerWith({ environment });
   controller.download(artifact());
@@ -280,6 +253,24 @@ const observations = {};
     needsCode: artifactErrorNeedsCode(entry.errorCode),
     env: state,
     requests: http.requests.slice()
+  };
+  controller.dispose();
+}
+
+// 浏览器收到的失败响应也是 Blob，业务码优先于 axios 的 ERR_BAD_REQUEST。
+for (const [key, payload] of [
+  ['missing', JSON.stringify({code: 'TASK_ARTIFACT_NOT_FOUND', msg: 'missing'})],
+  ['proxy', '<html>bad gateway</html>']
+]) {
+  http.requests = [];
+  http.handler = () => fail(404, 'ERR_BAD_REQUEST', new Blob([payload]));
+  const { state, environment } = env();
+  const controller = controllerWith({ environment });
+  controller.download(artifact());
+  await settle(30);
+  const entry = controller.entry(ARTIFACT_1);
+  observations[key] = {
+    entry, key: artifactErrorKey(entry.errorCode), env: state, requests: http.requests.length
   };
   controller.dispose();
 }
@@ -382,6 +373,36 @@ const observations = {};
   await settle(40);
   observations.resetFence = { entry: controller.entry(ARTIFACT_1), env: state };
   controller.dispose();
+}
+
+// 身份已经切换、React 还没有执行卸载时，过期成功和失败都不能发布。
+observations.contextChange = [];
+for (const [previous, next, reject] of [
+  [CONTEXT_A, CONTEXT_B, false], [CONTEXT_B, null, false], [null, CONTEXT_A, true]
+]) {
+  setChatContextId(previous);
+  http.requests = [];
+  const slot = deferred();
+  http.handler = () => slot.promise;
+  const old = env(), active = env();
+  const stale = controllerWith(old);
+  stale.download(artifact());
+  await new Promise(setImmediate);
+  const pending = stale.snapshot();
+  setChatContextId(next);
+  const current = controllerWith(active);
+  http.handler = () => blobOk('current');
+  stale.download(artifact({artifact_id: ARTIFACT_2}));
+  current.download(artifact());
+  slot.resolve(reject ? transportFailure() : blobOk('old'));
+  await new Promise(setImmediate);
+  observations.contextChange.push({
+    requests: http.requests.length, unchanged: stale.snapshot() === pending,
+    oldUrls: old.state.created.length, phase: current.entry(ARTIFACT_1).phase,
+    clicks: active.state.clicks, revoked: active.state.revoked.length
+  });
+  stale.dispose();
+  current.dispose();
 }
 
 // 8) 保存阶段抛错：URL 仍然释放，状态是失败而不是已保存。
@@ -566,11 +587,9 @@ def _fill(source: str) -> str:
 
 @pytest.fixture(scope="module")
 def artifact_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("artifact-logic")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
     entry = tmp_path / "logic.entry.ts"
     entry.write_text(
@@ -582,7 +601,7 @@ def artifact_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    _bundle(tmp_path, entry, "logic.mjs", with_stub=True)
+    bundle(tmp_path, entry, "logic.mjs", aliases=(f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",))
     (tmp_path / "harness.mjs").write_text(_fill(LOGIC_HARNESS), encoding="utf-8")
     completed = subprocess.run(
         [str(NODE), str(tmp_path / "harness.mjs")],
@@ -597,11 +616,9 @@ def artifact_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def artifact_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("artifact-render")
-    (tmp_path / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     entry = tmp_path / "render.entry.tsx"
     entry.write_text(
         _fill(
@@ -612,19 +629,12 @@ def artifact_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    _bundle(tmp_path, entry, "render.mjs", with_stub=False)
+    bundle(tmp_path, entry, "render.mjs")
     (tmp_path / "scenarios.json").write_text(
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
     (tmp_path / "harness.mjs").write_text(RENDER_HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def test_controller_is_read_only_until_clicked(artifact_logic: dict[str, Any]) -> None:
@@ -659,6 +669,19 @@ def test_version_conflict_is_an_explicit_failure(artifact_logic: dict[str, Any])
     assert conflict["env"]["created"] == [], "失败不得创建下载 URL"
     assert conflict["env"]["clicks"] == 0
     assert len(conflict["requests"]) == 1
+
+
+def test_blob_download_errors_never_save_or_request_latest(artifact_logic: dict[str, Any]) -> None:
+    for kind, code, suffix in (
+        ("missing", "TASK_ARTIFACT_NOT_FOUND", "notFound"),
+        ("proxy", "UNKNOWN", "failed"),
+    ):
+        result = artifact_logic[kind]
+        assert result["entry"] == {"phase": "FAILED", "errorCode": code}
+        assert result["key"] == f"chat.taskCenter.artifact.error.{suffix}"
+        assert result["requests"] == 1
+        assert result["env"]["created"] == []
+        assert result["env"]["clicks"] == 0
 
 
 def test_failure_classes_map_to_the_catalog(artifact_logic: dict[str, Any]) -> None:
@@ -697,6 +720,14 @@ def test_identity_reset_discards_late_results(artifact_logic: dict[str, Any]) ->
     fence = artifact_logic["resetFence"]
     assert fence["entry"] == {"phase": "IDLE", "errorCode": None}
     assert fence["env"]["created"] == [], "重置后的迟到响应不得创建 URL"
+
+
+def test_download_completion_belongs_to_the_original_identity(
+    artifact_logic: dict[str, object],
+) -> None:
+    assert artifact_logic["contextChange"] == [
+        {"requests": 2, "unchanged": True, "oldUrls": 0, "phase": "SAVED", "clicks": 1, "revoked": 1}
+    ] * 3
 
 
 def test_save_stage_failure_still_releases_the_url(artifact_logic: dict[str, Any]) -> None:

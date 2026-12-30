@@ -23,6 +23,7 @@ from muad_agent_core.model import (
     ModelRequest,
     ModelRole,
 )
+from muad_agent_core.model.attempts import complete_summary
 from muad_contracts.platform_settings import CompactionSettings
 from muad_logging import get_logger
 
@@ -66,7 +67,8 @@ def make_summary_runner(
     """
 
     async def runner(messages: Sequence[ModelMessage]) -> SummaryFields | None:
-        response = await provider.complete(
+        response = await complete_summary(
+            provider,
             ModelRequest(
                 model_id=model_id,
                 messages=(

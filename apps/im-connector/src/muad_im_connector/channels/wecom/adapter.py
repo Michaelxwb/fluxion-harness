@@ -108,6 +108,26 @@ ACCEPTED_MEDIA_TYPES = frozenset({IMAGE_MESSAGE_TYPE, FILE_MESSAGE_TYPE})
 #: 本适配器已"认得"的消息类型。未列出的类型不是格式错误，而是**本渠道不接收**，须走反馈路径。
 ACCEPTED_MESSAGE_TYPES = frozenset({TEXT_MESSAGE_TYPE, MIXED_MESSAGE_TYPE}) | ACCEPTED_MEDIA_TYPES
 _UNSUPPORTED_MESSAGE_TYPES: dict[str, UnsupportedMedia] = {"voice": "VOICE", "video": "VIDEO"}
+_FILE_COUNT = r"([一二两三四五六七八九十多几]|[1-9][0-9]?)\s*[份个]\s*"
+_EXPLICIT_COUNTS = {char: index for index, char in enumerate("一二三四五六七八九十", 1)} | {"两": 2}
+_ATTACHMENT_OBJECT = (
+    r"(?:(?:[本这](?:[次条](?:消息[里中]?)?|份|个)(?:发送|上传|随附|附带)?|随附)的?"
+    rf"\s*(?:全部|所有|{_FILE_COUNT})?(?:附件|文件)"
+    rf"|这?{_FILE_COUNT}(?:附件|文件)|(?:全部|所有)?附件)(?!夹|系统|格式|类型)"
+)
+_ATTACHMENT_REQUEST = re.compile(
+    rf"(?:读取|核对|确认|提取|列出|对比|比较|解析|总结|汇总)(?:一下)?\s*{_ATTACHMENT_OBJECT}"
+    r"|(?:读取|核对|确认|提取)(?:一下)?\s*文件(?:名|大小)"
+    rf"|从\s*{_ATTACHMENT_OBJECT}[里中]?(?:提取|列出)"
+)
+_ATTACHMENT_CLAUSE = re.compile(r"[^，,。；;！？!?\r\n]+")
+_INDIRECT_REQUEST = re.compile(
+    r"不|(?<!分)别|勿|禁止|无需|能否|是否|支持|引用|历史|之前|刚才|上一|上次|生成|发送|说明"
+    r'|示例|例如|比如|[“"‘「『]'
+)
+_ATTACHMENT_HELP = re.compile(r"工具|限制|上限|用法|使用说明|怎么|如何|吗")
+_CURRENT_ATTACHMENT = re.compile(r"[本这][条次份个]|随附|附带")
+_MULTIPLE_ATTACHMENTS = re.compile(r"逐[个份]|分别|全部|所有|[每多几]\s*[个份]")
 STREAM_HEADER_KEY = "headers"
 STREAM_REPLY_ID_KEY = "req_id"
 CONNECTED_GAUGE = "wecom_ws_connected"
@@ -379,6 +399,22 @@ def _media_ref(payload: Mapping[str, object]) -> WeComMediaRef | None:
     return WeComMediaRef(url=url, aes_key=_as_str(payload, "aeskey") or None)
 
 
+def _attachment_request(text: str) -> tuple[bool, bool, int, bool]:
+    """随附指令延长等待。只有明确写出的件数才参与缺件校验。"""
+    if "附件" not in text and "文件" not in text:
+        return False, False, 0, False
+    for clause in _ATTACHMENT_CLAUSE.finditer(text):
+        request = _ATTACHMENT_REQUEST.search(text, clause.start(), clause.end())
+        if request is None or _INDIRECT_REQUEST.search(text, clause.start(), request.start()):
+            continue
+        if not _ATTACHMENT_HELP.search(text, clause.start(), clause.end()):
+            number = next((value for value in request.groups() if value), "")
+            count = int(number) if number.isdecimal() else _EXPLICIT_COUNTS.get(number, 0)
+            multiple = not count and bool(_MULTIPLE_ATTACHMENTS.search(text, clause.start(), request.end()))
+            return True, bool(_CURRENT_ATTACHMENT.search(request[0])), count, multiple
+    return False, False, 0, False
+
+
 def _payload(body: Mapping[str, object], msgtype: str) -> tuple[str, tuple[WeComMediaRef, ...]]:
     """返回 `(并入消息文本, 媒体引用)`——`mixed` 下两者可同时非空。"""
     if msgtype == TEXT_MESSAGE_TYPE:
@@ -642,6 +678,9 @@ class _AibotClientPort:
         unsupported = None if text or media else _unsupported_media(msgtype)
         if not text and not media and unsupported is None:
             return None
+        wait, current, expected, multiple = False, False, 0, False
+        if text and not body.get("quote"):
+            wait, current, expected, multiple = _attachment_request(text)
         return WeComInboundMessage(
             bot_id=self._bot_id,
             message_id=message_id,
@@ -652,6 +691,10 @@ class _AibotClientPort:
             reply_id=_as_str(headers, STREAM_REPLY_ID_KEY),
             media=media,
             unsupported_media=unsupported,
+            wait_for_media=wait and not media,
+            current_media=current,
+            expected_media_count=expected,
+            multiple_media=multiple,
         )
 
     def _to_inbound_event(self, frame: object) -> WeComInboundEvent | None:
@@ -761,7 +804,7 @@ class WeComAdapter:
         #: （见 `_reply_target`）：产物交付可能比收尾还晚。
         self._run_reply_refs: dict[str, tuple[str, float, str]] = {}
         self._streams: dict[RouteKey, _StreamState] = {}
-        self._pending_media: dict[str, _PendingMedia] = {}
+        self._pending_media: dict[tuple[str, str], _PendingMedia] = {}
         self._started = False
 
     @property
@@ -843,6 +886,7 @@ class WeComAdapter:
         self._connections.clear()
         self._reply_refs.clear()
         self._run_reply_refs.clear()
+        self._pending_media.clear()
 
     async def apply_snapshot(self, items: Sequence[BotSnapshotItem]) -> None:
         # 只认**本通道**的条目：WEBCHAT 稳定入口没有企微 secret，混进来就会去开一条根本
@@ -1354,6 +1398,9 @@ class WeComAdapter:
         for ref_key in tuple(self._message_refs):
             if ref_key[0] == bot_id:
                 del self._message_refs[ref_key]
+        for media_key in tuple(self._pending_media):
+            if media_key[0] == bot_id:
+                del self._pending_media[media_key]
         for key in tuple(self._streams):
             if key[0] == bot_id:
                 del self._streams[key]
@@ -1372,7 +1419,7 @@ class WeComAdapter:
         self._reply_refs[key] = message.reply_id
         self._remember_reply(message)
         if message.media:
-            self._remember_media(message.message_id, message.media)
+            self._remember_media(message)
         if self._raw_sink is not None:
             # Connector：保留 reply_id/media 的原始消息给流发布器；不再生产无人消费的 envelope。
             self._raw_sink(message)
@@ -1386,6 +1433,7 @@ class WeComAdapter:
                 external_user_id=message.external_user_id,
                 external_conversation_id=message.external_conversation_id,
                 message_id=message.message_id,
+                received_at=message.received_at,
                 text=message.text,
                 unsupported_media=message.unsupported_media,
             )
@@ -1400,7 +1448,7 @@ class WeComAdapter:
             del self._message_refs[next(iter(self._message_refs))]
         self._message_refs[(message.bot_id, message.message_id)] = (message.reply_id, now)
 
-    def _remember_media(self, message_id: str, refs: tuple[WeComMediaRef, ...]) -> None:
+    def _remember_media(self, message: WeComInboundMessage) -> None:
         """记下待取件引用并**驱逐**：过期的一律丢掉，仍超容量则丢最旧的。
 
         不驱逐就会漏：命令消息、被去重丢弃的重复投递、空载荷兜底——这些路径都不取件，
@@ -1415,10 +1463,12 @@ class WeComAdapter:
         while len(self._pending_media) >= MEDIA_REF_CAPACITY:
             oldest = min(self._pending_media, key=lambda key: self._pending_media[key].created_at)
             del self._pending_media[oldest]
-        self._pending_media[message_id] = _PendingMedia(refs=refs, created_at=now)
+        self._pending_media[(message.bot_id, message.message_id)] = _PendingMedia(
+            refs=message.media, created_at=now
+        )
 
     def attachment_count(self, envelope: ChannelEnvelope) -> int:
-        pending = self._pending_media.get(envelope.message_id)
+        pending = self._pending_media.get((envelope.bot_id, envelope.message_id))
         return len(pending.refs) if pending is not None else 0
 
     async def fetch_attachment(
@@ -1431,7 +1481,7 @@ class WeComAdapter:
         （实测：bot 处于 BACKOFF 时 `ChannelAdapterUnavailable` 直接冒到 `_consume_one`，
         用户既没收到反馈、也没写审计、更没建 Run）。
         """
-        pending = self._pending_media.get(envelope.message_id)
+        pending = self._pending_media.get((envelope.bot_id, envelope.message_id))
         if pending is None or index < 0 or index >= len(pending.refs):
             # 过期/已驱逐/越界：明确失败，不静默给空字节（上层据此走 E-03 的失败反馈）
             raise AttachmentFetchError(ATTACHMENT_FETCH_FAILED)

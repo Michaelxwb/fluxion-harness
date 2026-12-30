@@ -112,7 +112,7 @@ _INSERT_TOOL_AUDIT = text(
         (id, tenant_id, run_id, task_id, conversation_id, tool_call_id, tool_name,
          tool_kind, prepared_args_hash, args_preview_json, status, start_time,
          end_time, latency_ms, create_time)
-    VALUES (:audit_id, :tenant_id, :run_id, NULL, :conversation_id, 'call-1',
+    VALUES (:audit_id, :tenant_id, :run_id, NULL, :conversation_id, :tool_call_id,
             'execute_skill', 'SKILL', 'sha256:seed', CAST(:args_preview AS jsonb), 'OK',
             :occurred_at, :occurred_at, 812, :occurred_at)
     """
@@ -157,6 +157,8 @@ class ExportSeed:
     audit_ids: tuple[uuid.UUID, uuid.UUID]
     other_audit_id: uuid.UUID
     account_id: uuid.UUID
+    run_id: uuid.UUID
+    conversation_id: uuid.UUID
     artifact_root: Path
 
     @property
@@ -305,6 +307,7 @@ async def _seed_tool_audit(
             "tenant_id": tenant.tenant_id,
             "run_id": run_id,
             "conversation_id": conversation_id,
+            "tool_call_id": "call-1",
             "args_preview": args_preview,
             "occurred_at": occurred_at,
         },
@@ -354,12 +357,8 @@ async def _seed_audit_facts(
 
 async def _seed(session: AsyncSession, tenant: TenantContext, seed: ExportSeed) -> None:
     """按外键依赖顺序落前置实体，再写入两条目标 trace 行 + 一条干扰 trace 行。"""
-    agent_id, user_id, run_id, conversation_id = (
-        uuid.uuid4(),
-        uuid.uuid4(),
-        uuid.uuid4(),
-        uuid.uuid4(),
-    )
+    agent_id, user_id = uuid.uuid4(), uuid.uuid4()
+    run_id, conversation_id = seed.run_id, seed.conversation_id
     await _seed_agent(session, tenant, agent_id)
     await _seed_platform_user(session, tenant, user_id)
     await _seed_conversation(
@@ -437,6 +436,8 @@ async def export_env(
             audit_ids=(uuid.uuid4(), uuid.uuid4()),
             other_audit_id=uuid.uuid4(),
             account_id=await _registered_account(session, tenant.tenant_id),
+            run_id=uuid.uuid4(),
+            conversation_id=uuid.uuid4(),
             artifact_root=tmp_path,
         )
         await _seed(session, tenant, seed)
@@ -452,11 +453,11 @@ async def export_env(
 
 
 async def _create_export(
-    client: AsyncClient, tenant: TenantContext, seed: ExportSeed, export_format: str
+    client: AsyncClient, tenant: TenantContext, seed: ExportSeed, export_format: str, **filters: str
 ) -> tuple[str, dict[str, Any]]:
     response = await client.post(
         EXPORT_PATH,
-        json={"export_format": export_format, "trace_id": seed.trace_id},
+        json={"export_format": export_format, "trace_id": seed.trace_id, **filters},
         headers={**_headers(tenant), "Idempotency-Key": f"export-{uuid.uuid4()}"},
     )
     assert response.status_code == 200, response.text
@@ -513,6 +514,51 @@ def _assert_status_envelope(data: dict[str, Any], export_id: str) -> None:
     assert data["export_id"] == export_id
     assert DATE_TIME_PATTERN.match(str(data["create_time"])), data["create_time"]
     assert DATE_TIME_PATTERN.match(str(data["update_time"])), data["update_time"]
+
+
+async def test_trace_paging_and_csv_include_every_call_through_the_last_microsecond(
+    client: AsyncClient, tenant: TenantContext, export_env: ExportSeed
+) -> None:
+    """[S-04/B-02] 同一运行的逐次调用，日界内外各一微秒，跨页排序按原始清单核对。"""
+    start = datetime.fromisoformat("2020-03-08T00:00:00-05:00")
+    end = datetime.fromisoformat("2020-03-08T23:59:59.999999-04:00")
+    tick = timedelta(microseconds=1)
+    times = [start - tick, start, *([end.replace(microsecond=999001)] * 99), end, end + tick]
+    facts = [(time, uuid.uuid4()) for time in times]
+    expected = [str(key) for _, key in sorted(facts[1:-1], reverse=True)]
+    async with get_session_factory()() as session:
+        await session.execute(_INSERT_TOOL_AUDIT, [
+            {
+                "audit_id": key, "tenant_id": tenant.tenant_id, "run_id": export_env.run_id,
+                "conversation_id": export_env.conversation_id, "tool_call_id": f"call-{key}",
+                "args_preview": "{}", "occurred_at": time,
+            }
+            for time, key in facts
+        ])
+        await session.commit()
+
+    period = {"start_time": start.isoformat(), "end_time": end.isoformat()}
+    query = {"view": "detail", "trace_id": export_env.trace_id, "page_size": 100, **period}
+    for page, ids in ((1, expected[:100]), (2, expected[100:]), (1, expected[:100])):
+        response = await client.get(
+            "/api/v1/audits", params={**query, "page": page}, headers=_headers(tenant)
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["total"] == 101
+        assert [row["audit_id"] for row in data["items"]] == ids
+    exact = {**query, "end_time": end.replace(microsecond=999000).isoformat()}
+    response = await client.get("/api/v1/audits", params=exact, headers=_headers(tenant))
+    assert response.json()["data"]["total"] == 1
+
+    export_id, _ = await _create_export(client, tenant, export_env, "CSV", **period)
+    status = await _poll_until_terminal(client, tenant, export_id)
+    assert status["status"] == "SUCCEEDED" and status["row_count"] == 101
+    download = await _download(client, tenant, export_id)
+    assert download.status_code == 200
+    _, rows = _parse_csv(download.content)
+    assert [row["audit_id"] for row in rows] == expected
+    assert {row["run_id"] for row in rows} == {str(export_env.run_id)}
 
 
 async def test_b202_export_status_progresses_and_download_returns_artifact(

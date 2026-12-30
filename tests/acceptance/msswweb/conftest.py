@@ -49,7 +49,7 @@ PLATFORMS_ENV = "EXTERNAL_ASSERTION_PLATFORMS_JSON"
 MAX_SESSION_AGE_SEC = 60
 MAX_SESSION_AGE_ENV = "EXTERNAL_ASSERTION_MAX_SESSION_AGE_SEC"
 #: 入口快照轮询间隔：生产默认 30s，验收里压到 1s —— 种子在栈启动**之后**写库，必须让
-#: Gateway 尽快看到新入口（否则 `list_entries` 恒为空，测出来的是假失败）。
+#: Gateway 的资源路由尽快看到新入口。
 SNAPSHOT_POLL_SEC = 1.0
 SNAPSHOT_POLL_ENV = "BOT_SNAPSHOT_POLL_SEC"
 #: 等快照收敛的上界：1s 间隔下 60s 足够，超时即判失败（不默认通过）。
@@ -133,33 +133,28 @@ def mssw_stack(
 
 
 def _wait_for_entry(stack: GatewayStack, seed: MsswSeed, platform: MsswPlatform) -> None:
-    """等 Gateway 的入口快照收敛到种子里那个 MSSWWEB 入口。
-
-    快照是**轮询**来的（`BOT_SNAPSHOT_POLL_SEC`，验收里压到 1s）：种子在栈启动后写库，不等待
-    就会拿旧 revision 快照做断言。超时直接失败——不能默认通过，否则 S-01 变成永远绿的空壳。
-    """
+    """授权列表可先于 Gateway 快照可用。等无副作用的会话列表读到真实入口。"""
     import time
 
     from tests.e2e.mssw_token_factory import issue
 
     token = issue(platform, expert_id=seed.expert_id, tenant_id=seed.platform_tenant_id)
+    url = f"{stack.gateway_url}/api/v1/msswweb/entries/{seed.entry_id}/conversations"
     deadline = time.monotonic() + SNAPSHOT_WAIT_SEC
-    while time.monotonic() < deadline:
-        try:
-            response = httpx.get(
-                f"{stack.gateway_url}/api/v1/msswweb/entries",
-                headers={"soc-token": token},
-                timeout=5.0,
-            )
-        except httpx.HTTPError:
-            time.sleep(0.5)
-            continue
-        if response.status_code == 200:
-            items = response.json().get("data", {}).get("items", [])
-            if any(item.get("entry_id") == str(seed.entry_id) for item in items):
-                return
-        time.sleep(0.5)
-    raise AssertionError(f"MSSWWEB 入口 {seed.entry_id} 未在 {SNAPSHOT_WAIT_SEC}s 内进入 Gateway 快照")
+    with httpx.Client(headers={"soc-token": token}, timeout=5.0) as client:
+        while True:
+            response = client.get(url)
+            if response.status_code == 200:
+                break
+            assert response.status_code == 404, response.status_code
+            assert time.monotonic() < deadline, "MSSWWEB 入口未及时进入 Gateway 快照"
+            time.sleep(0.25)
+        entries = client.get(f"{stack.gateway_url}/api/v1/msswweb/entries")
+        assert entries.status_code == 200
+        assert any(
+            item["entry_id"] == str(seed.entry_id) and item["allowed"]
+            for item in entries.json()["data"]["items"]
+        )
 
 
 def _restore_env(name: str, previous: str | None) -> None:

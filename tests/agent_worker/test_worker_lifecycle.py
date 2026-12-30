@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from muad_agent_worker.application.task_service import TaskService
 from muad_agent_worker.infrastructure.models.task import TaskExecution
+from muad_agent_worker.infrastructure.wakeup_hint import NullWakeupNotifier
 from muad_agent_worker.scheduler.service import TASK_DEADLINE_EXCEEDED, DeadlineSweeper
 from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_agent_worker.worker.service import WorkerLoop
@@ -240,7 +241,12 @@ class _FakeLoop:
         self.sweep_started = asyncio.Event()
         self.sweep_stopped = False
         self._forever = asyncio.Event()
+        self.closed = False
         _FakeLoop.instances.append(self)
+
+    async def aclose(self) -> None:
+        assert self.stopped and self.maintenance_stopped and self.sweep_stopped
+        self.closed = True
 
     async def run_forever(self) -> None:
         self.started.set()
@@ -301,21 +307,16 @@ class _FakeWorkspaceLoop:
             raise
 
 
-class _FakeNotifier:
+class _FakeNotifier(NullWakeupNotifier):
     def __init__(self) -> None:
         self.closed = False
-
-    async def notify(self) -> None:
-        return None
 
     async def aclose(self) -> None:
         self.closed = True
 
 
-async def test_b122_lifespan_runs_and_stops_all_background_loops(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """真实 lifespan 启动各后台循环（含独立维护循环）；退出时全部取消并等待，无悬挂任务。"""
+@pytest.fixture
+def loop_notifier(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _FakeNotifier:
     import muad_agent_worker.main as main_module
 
     artifacts = tmp_path / "artifacts"
@@ -339,6 +340,13 @@ async def test_b122_lifespan_runs_and_stops_all_background_loops(
         return notifier
 
     monkeypatch.setattr(main_module, "create_wakeup_notifier", fake_notifier)
+    return notifier
+
+
+async def test_b122_lifespan_runs_and_stops_all_background_loops(loop_notifier: _FakeNotifier) -> None:
+    """真实 lifespan 启动各后台循环（含独立维护循环）；退出时全部取消并等待，无悬挂任务。"""
+    import muad_agent_worker.main as main_module
+
     before = asyncio.all_tasks()
 
     async with main_module.app.router.lifespan_context(main_module.app):
@@ -360,16 +368,49 @@ async def test_b122_lifespan_runs_and_stops_all_background_loops(
         assert not worker_fake.maintenance_stopped
         assert not worker_fake.sweep_stopped
         assert not workspace_fake.stopped
-        assert main_module.app.state.wakeup_notifier is notifier
+        assert main_module.app.state.wakeup_notifier is loop_notifier
         assert main_module.app.state.workspace_maintenance is workspace_fake
+        budgets = {item.name: item.stale_after_sec for item in main_module.app.state.loop_supervisor._loops}
+        settings = main_module.app.state.settings
+        assert budgets["worker.results"] >= (
+            settings.async_tool_dispatch_timeout_sec + settings.async_tool_dispatch_poll_sec
+            + settings.db_pool_timeout_sec
+        )
+        assert budgets["worker.claim"] >= settings.db_pool_timeout_sec + settings.worker_poll_interval_sec
 
     assert all(loop.stopped for loop in _FakeLoop.instances), "退出必须取消并等待后台任务"
     assert worker_fake.maintenance_stopped, "维护循环同样随退出停止"
     assert worker_fake.sweep_stopped, "补扫循环同样随退出停止"
     assert workspace_fake.stopped, "workspace 清理循环同样随退出停止"
-    assert notifier.closed is True
+    assert worker_fake.closed is True
+    assert loop_notifier.closed is True
     leftover = [task for task in asyncio.all_tasks() - before if not task.done()]
     assert leftover == [], f"存在悬挂后台任务: {leftover}"
+
+
+async def test_partial_wakeup_startup_closes_owned_notifier(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from muad_agent_worker import main
+
+    notifier = _FakeNotifier()
+    hosts = "node1:7000, node2:7000, node1:7000 "
+    monkeypatch.setenv("ARTIFACT_ROOT", str(tmp_path))
+    monkeypatch.setenv("REDIS_CLUSTER_SEEDS", hosts)
+
+    async def create(url: str | None, *, mode: str, seeds: list[str]) -> _FakeNotifier:
+        assert seeds == ["node1:7000", "node2:7000", "node1:7000"]
+        return notifier
+
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("listener failed")
+
+    monkeypatch.setattr(main, "create_wakeup_notifier", create)
+    monkeypatch.setattr(main, "create_wakeup_listener", fail)
+    with pytest.raises(OSError, match="listener failed"):
+        async with main.lifespan(main.app):
+            pytest.fail("startup must fail")
+    assert notifier.closed and main.app.state.settings is None
 
 
 async def test_b122_lifespan_fails_fast_when_migrations_missing(monkeypatch: pytest.MonkeyPatch) -> None:

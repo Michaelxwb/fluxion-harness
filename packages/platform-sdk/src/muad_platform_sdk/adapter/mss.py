@@ -8,13 +8,12 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 from muad_logging import get_logger
 
 from ..egress_attempt_audit import BUSINESS_TRACE_EXTENSION
-from ..platform_transport import PlatformBudgetScope
 from ..types import (
     PlatformConfig,
     PlatformRequest,
@@ -33,6 +32,9 @@ from .mss_config import (
     signing_credentials,
 )
 from .mss_signing import login_authorization
+
+if TYPE_CHECKING:
+    from ..platform_transport import PlatformBudgetScope
 
 logger = get_logger(__name__)
 

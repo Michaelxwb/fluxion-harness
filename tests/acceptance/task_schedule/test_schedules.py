@@ -12,8 +12,6 @@ import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from tests.acceptance.capacity.execution_support import prepare_model_control
-
 from .environment import MODEL_API_KEY, SCHEDULER_POLL_INTERVAL_SEC, LiveStack, run_db, seed_v2_schedule
 from .test_delivery import _my_deliveries, _task_row, _wait
 
@@ -219,7 +217,6 @@ def test_agent_turn_freezes_unused_owner_skill_and_delivers_once(
     live_stack: LiveStack, http: httpx.Client,
 ) -> None:
     prompt = f"Report status {uuid.uuid4().hex} without using any skills."
-    prepare_model_control(live_stack.tenant_id)
     run_db(lambda factory: _set_declaration(factory, live_stack, True))
     try:
         schedule_id = seed_v2_schedule(live_stack, cron="0 3 * * *", agent_prompt=prompt)

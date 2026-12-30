@@ -44,13 +44,14 @@ from uuid import UUID
 
 import pytest
 import uvicorn
-from fakes import StubConsole
-from fastapi import Request
+from fakes import StubConsole, enabled_snapshot
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx import ASGITransport, AsyncClient
+from httpx import Response as HttpResponse
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import WEB_SURFACE_CHANNELS, BotSnapshotItem, BotSnapshotResponse
+from muad_contracts import WEB_SURFACE_CHANNELS, BotSnapshotItem
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
     ADMISSION_EXECUTION_STATUS_HEADER,
@@ -80,6 +81,7 @@ OTHER_ENTRY_ID = UUID("f2a3b4c5-d6e7-4f8a-9b0c-1d2e3f4a5b6c")
 DISABLED_ENTRY_ID = UUID("a3b4c5d6-e7f8-4a9b-8c0d-1e2f3a4b5c6d")
 CONVERSATION_ID = UUID("b4c5d6e7-f8a9-4b0c-9d1e-2f3a4b5c6d7e")
 RUN_ID = UUID("c5d6e7f8-a9b0-4c1d-8e2f-3a4b5c6d7e8f")
+RESULT_TASK_ID = uuid.uuid4()
 SUBMISSION_ID = UUID("d6e7f8a9-b0c1-4d2e-9f3a-4b5c6d7e8f90")
 SOURCE_EVENT_ID = UUID("e7f8a9b0-c1d2-4e3f-8a4b-5c6d7e8f9012")
 MESSAGE_ID = "webchat-b252-message-1"
@@ -200,11 +202,7 @@ class _ConsoleProbe:
 
     async def _bots(self, request: Request) -> Response:
         self.calls.append(("/internal/channel/bots", dict(request.headers), {}))
-        return _json(
-            BotSnapshotResponse(
-                revision="rev-b252", items=self.items, page=1, page_size=20, total=len(self.items)
-            ).model_dump(mode="json")
-        )
+        return _json(enabled_snapshot(self.items, "rev-b252").model_dump(mode="json"))
 
 
 # --- 真实 Runtime Owner 接口桩（真实 socket + 真实 SSE） -----------------------------------
@@ -283,11 +281,16 @@ class _RuntimeProbe:
             ADMISSION_EXECUTION_STATUS_HEADER: json.dumps(EXECUTION_STATUS, ensure_ascii=True),
         }
 
-    def _build_app(self) -> Any:
-        from fastapi import FastAPI
-
+    def _build_app(self) -> FastAPI:
         runtime_app = FastAPI()
+        self._register_runs(runtime_app)
+        self._register_scope(runtime_app)
+        self._register_conversation_list(runtime_app)
+        self._register_detail(runtime_app)
+        self._register_messages(runtime_app)
+        return runtime_app
 
+    def _register_runs(self, runtime_app: FastAPI) -> None:
         @runtime_app.post("/v1/runs")
         async def _create_run(request: Request) -> Response:
             body = json.loads(await request.body() or b"{}")
@@ -323,6 +326,7 @@ class _RuntimeProbe:
             self._record(f"/v1/runs/{run_id}/cancel", request)
             return _json({"run_id": run_id, "status": "CANCELLING", "cancel_requested": True})
 
+    def _register_scope(self, runtime_app: FastAPI) -> None:
         @runtime_app.post("/v1/conversations")
         async def _conversation(request: Request) -> Response:
             body = json.loads(await request.body() or b"{}")
@@ -351,6 +355,7 @@ class _RuntimeProbe:
                 }
             )
 
+    def _register_conversation_list(self, runtime_app: FastAPI) -> None:
         @runtime_app.get("/internal/webchat/entries/{entry_id}/conversations")
         async def _conversations(entry_id: str, request: Request) -> Response:
             self._record(f"/internal/webchat/entries/{entry_id}/conversations", request)
@@ -390,9 +395,12 @@ class _RuntimeProbe:
                 }
             )
 
+    def _register_detail(self, runtime_app: FastAPI) -> None:
         @runtime_app.get("/internal/webchat/conversations/{conversation_id}")
         async def _detail(conversation_id: str, request: Request) -> Response:
             self._record(f"/internal/webchat/conversations/{conversation_id}", request)
+            if str(self.scope_agent_id) not in request.query_params["agent_ids"].split(","):
+                return _error("FORBIDDEN", 403)
             return _json(
                 {
                     "conversation_id": conversation_id,
@@ -421,9 +429,12 @@ class _RuntimeProbe:
             self._record(f"/internal/webchat/conversations/{conversation_id}", request)
             return _json({"conversation_id": conversation_id, "deleted": True})
 
+    def _register_messages(self, runtime_app: FastAPI) -> None:
         @runtime_app.get("/internal/webchat/conversations/{conversation_id}/messages")
         async def _messages(conversation_id: str, request: Request) -> Response:
             self._record(f"/internal/webchat/conversations/{conversation_id}/messages", request)
+            if str(self.scope_agent_id) not in request.query_params["agent_ids"].split(","):
+                return _error("FORBIDDEN", 403)
             return _json(
                 {
                     "items": [
@@ -441,10 +452,9 @@ class _RuntimeProbe:
                     "page_size": 50,
                     "total": 1,
                     "through_seq": 7,
+                    "task_results": {str(RUN_ID): [str(RESULT_TASK_ID)]},
                 }
             )
-
-        return runtime_app
 
     async def _run_stream(self, run_id: UUID) -> AsyncIterator[str]:
         """受理帧后保持打开：网关必须在受理后立即返回，不能持流等待终态。"""
@@ -533,7 +543,7 @@ async def _gateway_client(
     app.state.console_client = console
     app.state.runtime_client = runtime
     app.state.bot_snapshot = snapshot
-    from muad_im_gateway.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
     class EnglishSettings:
         async def fetch_snapshot(self, *, tenant_id: str) -> PlatformSettingsSnapshot:
@@ -955,18 +965,30 @@ async def test_b253_conversation_read_rejects_cursor_ahead(
     assert response.json()["code"] == "CURSOR_AHEAD"
 
 
-async def test_b252_conversation_detail_and_history_resolve_scope_then_read_entry_scoped(
+async def test_b252_conversation_detail_and_history_each_resolve_access_once(
     stub_console: StubConsole,
     console_probe: _ConsoleProbe,
     runtime_probe: _RuntimeProbe,
 ) -> None:
-    """API-15/09：公共路径不带入口 ⇒ 先经 Owner 解析归属，再走入口显式读取；投影原样。"""
+    """API-15/09：每次直接交给 Owner 复核授权，投影原样。"""
     async with _gateway_client(stub_console, runtime_probe) as client:
         detail = await client.get(CONVERSATION_URL, headers=_chat_headers())
         history = await client.get(
             HISTORY_URL, headers=_chat_headers(), params={"page": 1, "page_size": 50, "through_seq": 7}
         )
 
+    _assert_conversation_projection(detail, history)
+    _assert_authorized_reads(runtime_probe)
+    runtime_probe.scope_agent_id = OTHER_AGENT_ID
+    async with _gateway_client(stub_console, runtime_probe) as client:
+        for url in (CONVERSATION_URL, HISTORY_URL):
+            revoked = await client.get(url, headers=_chat_headers())
+            assert revoked.status_code == 403 and revoked.json()["code"] == "FORBIDDEN"
+            assert SESSION_TOKEN not in revoked.text
+    assert sum(map(len, runtime_probe.calls.values())) == 4
+
+
+def _assert_conversation_projection(detail: HttpResponse, history: HttpResponse) -> None:
     assert detail.status_code == 200, detail.text
     assert detail.json()["data"] == {
         "conversation_id": str(CONVERSATION_ID),
@@ -1007,50 +1029,20 @@ async def test_b252_conversation_detail_and_history_resolve_scope_then_read_entr
         "page_size": 50,
         "total": 1,
         "through_seq": 7,
+        "task_results": {str(RUN_ID): [str(RESULT_TASK_ID)]},
     }
 
-    scope_path = f"/internal/webchat/conversations/{CONVERSATION_ID}/scope"
-    assert [call.query for call in runtime_probe.calls[scope_path]] == [
-        {"user_id": str(PLATFORM_USER_ID)},
-        {"user_id": str(PLATFORM_USER_ID)},
-    ], "详情与历史各自解析一次归属（只带受信主体）"
-    detail_read = runtime_probe.calls[f"/internal/webchat/conversations/{CONVERSATION_ID}"][0]
-    # `entry_id` 是「从哪个入口访问」，而 `entry_agnostic=true` 表示会话本身跨入口共享
-    # （同一用户+Agent 的会话在任一入口都能读，TASK-007）；两者并不矛盾。
-    assert detail_read.query == {
-        "user_id": str(PLATFORM_USER_ID),
-        "agent_id": str(AGENT_ID),
-        "entry_id": str(ENTRY_ID),
-        "entry_agnostic": "true",
-        "channel_types": ",".join(WEB_SURFACE_CHANNELS),
-        # 对外入口必须显式关闭内部明细，避免把原始参数带出去。
-        "include_internal": "false",
-    }
-    history_read = runtime_probe.calls[
-        f"/internal/webchat/conversations/{CONVERSATION_ID}/messages"
-    ][0]
-    assert history_read.query == {
-        "user_id": str(PLATFORM_USER_ID),
-        "agent_id": str(AGENT_ID),
-        "entry_id": str(ENTRY_ID),
-        "entry_agnostic": "true",
-        "channel_types": ",".join(WEB_SURFACE_CHANNELS),
-        "page": "1",
-        "page_size": "50",
-        "through_seq": "7",
-        "include_internal": "false",
-    }
-    assert history_read.headers["x-internal-service"] == INTERNAL_TOKEN
 
-    # 会话的 Agent 不在**当前**授权集合（授权已撤销）：读取被拒，且不触达入口显式读取端点。
-    runtime_probe.scope_agent_id = OTHER_AGENT_ID
-    async with _gateway_client(stub_console, runtime_probe) as client:
-        revoked = await client.get(CONVERSATION_URL, headers=_chat_headers())
-    assert revoked.status_code == 403 and revoked.json()["code"] == "FORBIDDEN"
-    assert (
-        len(runtime_probe.calls[f"/internal/webchat/conversations/{CONVERSATION_ID}"]) == 1
-    ), "撤销授权后不得再读入口显式详情"
-    assert SESSION_TOKEN not in revoked.text
+def _assert_authorized_reads(runtime_probe: _RuntimeProbe) -> None:
+    path = f"/internal/webchat/conversations/{CONVERSATION_ID}"
+    assert set(runtime_probe.calls) == {path, f"{path}/messages"}
+    (detail,) = runtime_probe.calls[path]
+    (history,) = runtime_probe.calls[f"{path}/messages"]
+    assert detail.query == {"user_id": str(PLATFORM_USER_ID), "agent_ids": str(AGENT_ID)}
+    assert history.query == {
+        **detail.query, "page": "1", "page_size": "50", "through_seq": "7", "include_task_results": "true",
+    }
+    assert history.headers["x-internal-service"] == INTERNAL_TOKEN
 
 
 # --- B-252：API-08 精确取消与恢复 -----------------------------------------------------------

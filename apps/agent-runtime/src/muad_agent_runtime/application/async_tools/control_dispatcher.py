@@ -116,6 +116,16 @@ class ControlDispatcher:
             else literal(now, type_=DateTime(timezone=True))
         )
 
+    def lease_command(self, row: ToolControlOutbox, moment: datetime) -> None:
+        """在写入新命令或锁定待发送命令的事务内预留一次发送。"""
+        if row.attempts < self._policy.max_attempts:
+            row.attempts += 1
+        else:
+            row.last_error_code = "CONTROL_ATTEMPTS_EXHAUSTED"
+        row.lease_owner = self._owner
+        row.lease_until = moment + timedelta(seconds=self._policy.lease_sec)
+        row.update_time = moment
+
     async def claim(
         self, now: datetime | None = None, operation_id: UUID | None = None
     ) -> list[ToolControlOutbox]:
@@ -127,15 +137,7 @@ class ControlDispatcher:
                 return []
             rows: list[ToolControlOutbox] = []
             for row, moment in selected:
-                if row.attempts < self._policy.max_attempts:
-                    row.attempts += 1
-                else:
-                    row.last_error_code = "CONTROL_ATTEMPTS_EXHAUSTED"
-                row.lease_owner, row.lease_until = (
-                    self._owner,
-                    moment + timedelta(seconds=self._policy.lease_sec),
-                )
-                row.update_time = moment
+                self.lease_command(row, moment)
                 rows.append(row)
             if rows and operation_id is None:
                 last = rows[-1]
@@ -175,7 +177,12 @@ class ControlDispatcher:
             await self._dispatch(row, now)
         return len(rows)
 
-    async def dispatch_operation(self, operation_id: UUID) -> None:
+    async def dispatch_operation(self, operation_id: UUID, *, claim: ToolControlOutbox | None = None) -> None:
+        if claim is not None:
+            if claim.operation_id != operation_id or claim.lease_owner != self._owner:
+                raise ValueError("control claim does not belong to this dispatcher and operation")
+            await self._dispatch(claim, None)
+            return
         for row in await self.claim(operation_id=operation_id):
             await self._dispatch(row, None)
 

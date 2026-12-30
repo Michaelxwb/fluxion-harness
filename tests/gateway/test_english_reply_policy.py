@@ -72,13 +72,14 @@ async def test_overload_in_english(english_gateway):
     "locale, expected", [("en-US", "Request validation failed"), ("zh-CN", "请求参数校验失败")]
 )
 async def test_upstream_validation_receipt(catalog, locale, expected):
-    from muad_im_gateway.application.envelope import error_code_from_payload, rendered_message_from_payload
+    from muad_api.response import nested_or_top_error_code
+    from muad_im_gateway.application.envelope import rendered_message_from_payload
 
     payload = {"code": "COMMON_VALIDATION_ERROR", "msg": "请求参数校验失败", "data": {"errors": []}}
     console, runtime = FakeConsoleClient(), FakeRuntimeClient()
     console.resolve_response = resolved_response()
     runtime.run_error = AppError(
-        error_code_from_payload(payload), rendered_message=rendered_message_from_payload(payload)
+        nested_or_top_error_code(payload), rendered_message=rendered_message_from_payload(payload)
     )
     pipeline = _pipeline(console, runtime, catalog=catalog, settings_client=_LocaleSettingsClient(locale))
     adapter = FakeChannelAdapter()

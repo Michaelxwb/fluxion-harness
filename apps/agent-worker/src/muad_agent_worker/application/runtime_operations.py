@@ -19,8 +19,7 @@ from muad_contracts import (
     TaskToolOperationOwner,
     ToolOperationOwner,
 )
-from sqlalchemy import false, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.runtime_operations import RuntimeOperation
@@ -49,33 +48,36 @@ async def lock_operation(
     source_tool_call_id: str,
     actor_user_id: UUID,
 ) -> RuntimeOperation:
-    """墓碑先落库：同一 operation 的提交与取消因此共用一行（唯一键兜底并发）。"""
-    await session.execute(
-        insert(RuntimeOperation)
-        .values(
-            tenant_id=tenant,
-            operation_id=operation_id,
-            source_tool_call_id=source_tool_call_id,
-            actor_user_id=actor_user_id,
-            **_owner_values(owner),
+    """先串行化相同操作，再用独立读快照核对已提交的操作。新行随调用者事务写入。
+
+    TASK 的父外键会取 KEY SHARE。调用方建子时须在锁完调度树、复核父执行权前禁止自动刷新。
+    """
+    key = f"{tenant}:runtime-operation:{operation_id}"
+    guard = select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0)))
+    if isinstance(owner, TaskToolOperationOwner):
+        # 先按主键读取再比较 actor，避免同一用户大量历史导致扫描 actor 索引。
+        parent = guard.add_columns(TaskExecution.actor_user_id).where(
+            TaskExecution.tenant_id == tenant, TaskExecution.id == owner.task_execution_id,
+            TaskExecution.is_deleted.is_(False),
         )
-        .on_conflict_do_nothing(
-            index_elements=[RuntimeOperation.tenant_id, RuntimeOperation.operation_id],
-            index_where=RuntimeOperation.is_deleted == false(),
-        )
+        if (await session.execute(parent)).scalars(1).one_or_none() != actor_user_id:
+            raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+    else:
+        await session.execute(guard)
+    operation = await session.scalar(
+        select(RuntimeOperation).where(
+            RuntimeOperation.tenant_id == tenant,
+            RuntimeOperation.operation_id == operation_id,
+            RuntimeOperation.is_deleted.is_(False),
+        ).with_for_update().execution_options(populate_existing=True)
     )
-    operation = (
-        await session.scalars(
-            select(RuntimeOperation)
-            .where(
-                RuntimeOperation.tenant_id == tenant,
-                RuntimeOperation.operation_id == operation_id,
-                RuntimeOperation.is_deleted.is_(False),
-            )
-            .with_for_update()
+    if operation is None:
+        operation = RuntimeOperation(
+            tenant_id=tenant, operation_id=operation_id, source_tool_call_id=source_tool_call_id,
+            actor_user_id=actor_user_id, cancel_requested=False, **_owner_values(owner),
         )
-    ).one()
-    if (
+        session.add(operation)
+    elif (
         not _same_owner(operation, owner)
         or operation.source_tool_call_id != source_tool_call_id
         or operation.actor_user_id != actor_user_id
@@ -125,7 +127,8 @@ async def cancel_operation(
         source_tool_call_id=request.source_tool_call_id,
         actor_user_id=request.actor_user_id,
     )
-    operation.cancel_requested, operation.update_time = True, datetime.now(UTC)
+    if not operation.cancel_requested:
+        operation.cancel_requested, operation.update_time = True, datetime.now(UTC)
     task = None
     if operation.task_id is not None:
         task = await session.scalar(
@@ -137,9 +140,16 @@ async def cancel_operation(
         )
         if task is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        if task.status not in TERMINAL_STATUSES:
+        if (
+            task.actor_user_id != operation.actor_user_id
+            or task.source_operation_id != operation.operation_id
+            or task.source_tool_call_id != operation.source_tool_call_id
+            or task.parent_id != operation.task_execution_id
+            or task.source_run_id != operation.source_run_id
+        ):
+            raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+        if task.status not in TERMINAL_STATUSES and not task.cancel_requested:
             await TaskService(session).cancel(tenant, task.id, actor_user_id=request.actor_user_id)
-            await session.refresh(task)
     await session.flush()
     return CancelOperationResponse(
         operation_id=operation_id,

@@ -408,6 +408,11 @@ kubectl -n muad create secret docker-registry regcred \
 --set ingress.enabled=false
 ```
 
+Console 模板在每个 Pod 的独立内存型 `emptyDir` 中汇总进程指标。
+保留容器的 `PROMETHEUS_MULTIPROC_DIR` 和对应的可写挂载。不要在 `muad-common` 中设置此变量。
+每个 Pod 启动后确认 `/metrics` 中的 `muad_process_up` 包含本 Pod 的所有服务进程，
+再按[压测手册](../scripts/capacity/PLAYBOOK.md#agentloop-对照前的副本与进程核验)执行实时预检。
+
 ### 2.2 muad-agent-runtime
 
 ```bash

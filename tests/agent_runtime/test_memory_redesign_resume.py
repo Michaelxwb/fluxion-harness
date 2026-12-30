@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from muad_agent_runtime.infrastructure.models.runtime import Conversation
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_contracts.platform_settings import MemoryPolicySettings
 
 from tests.agent_runtime.memory_confirmation_support import model_endpoint, source
@@ -38,14 +45,25 @@ async def test_single_candidate_stays_pending_and_model_answers(async_tool_datab
     assert results[-1].data["final_text"] == "ok"
 
 
-async def test_explicit_selection_binds_the_original_task_ref(async_tool_database, monkeypatch):
+async def test_explicit_selection_binds_the_original_task_ref(async_tool_database):
     factory, run, _, _ = await source(async_tool_database)
     await seed_tasks(async_tool_database, run)
     await inbound(factory, run, "继续上次任务")
     listed = (await events(factory, run, "MEMORY_RESUME_OPTIONS"))[0]
 
     second, _ = await inbound(factory, run, "第2个")
-    result = await decision(factory, run, second)
+    statements: list[str] = []
+
+    def capture(connection: object, cursor: object, statement: str, *args: object) -> None:
+        statements.append(statement)
+
+    engine = async_tool_database.sync_engine
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        result = await decision(factory, run, second)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+    assert len(statements) == 1
     assert result.reference is not None
     selected = listed.payload_json["items"][1]
     assert result.reference.memory_key == selected["memory_key"]
@@ -55,6 +73,22 @@ async def test_explicit_selection_binds_the_original_task_ref(async_tool_databas
     resolved = (await events(factory, run, "MEMORY_RESUME_RESOLVED"))[0]
     assert resolved.source_event_id == listed.id
     assert resolved.payload_json["outcome"] == "SELECTED"
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "user_id", "is_deleted"])
+async def test_resume_read_rejects_unowned_or_deleted_conversation(async_tool_database, field: str):
+    factory, run, _, submission = await source(async_tool_database)
+    assert (await decision(factory, run, submission)).hint is None
+    values = {"tenant_id": str(uuid4()), "user_id": uuid4(), "is_deleted": True}
+    async with factory.begin() as session:
+        await session.execute(
+            sa.update(Conversation)
+            .where(Conversation.id == run.conversation_id, Conversation.tenant_id == run.tenant_id)
+            .values({field: values[field]})
+        )
+    with pytest.raises(AppError) as error:
+        await decision(factory, run, submission)
+    assert error.value.code == str(ErrorCode.FORBIDDEN)
 
 
 async def test_no_candidates_does_not_write_platform_notice_and_model_answers(

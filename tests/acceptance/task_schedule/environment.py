@@ -28,6 +28,7 @@ from muad_contracts.platform_settings import PlatformSettings, parse_platform_se
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.datastores import seed_platform_settings
 
 TENANT = "e2e-task-schedule"
@@ -198,6 +199,16 @@ def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def distinct_free_ports(count: int) -> list[int]:
+    """取 `count` 个互不相同的空闲端口：避免两个服务抢到同一个 ephemeral 端口。"""
+    ports: list[int] = []
+    while len(ports) < count:
+        port = free_port()
+        if port not in ports:
+            ports.append(port)
+    return ports
 
 
 def build_skill_zip(root: Path, storage_key: str, *, body: str | None = None) -> str:
@@ -719,14 +730,10 @@ def start_live_stack(root: Path) -> tuple[LiveStack, list[ServiceProcess]]:
         "DELIVERY_POLL_INTERVAL_SEC": str(DELIVERY_POLL_INTERVAL_SEC),
     }
 
-    console_port = free_port()
-    runtime_port = free_port()
-    worker_port = free_port()
-    worker2_port = free_port()
-    gateway_port = free_port()
-    channel_port = free_port()
-    connector_port = free_port()
-    llm_port = free_port()
+    (
+        console_port, runtime_port, worker_port, worker2_port,
+        gateway_port, channel_port, connector_port, llm_port,
+    ) = distinct_free_ports(8)
 
     console_url = f"http://127.0.0.1:{console_port}"
     runtime_url = f"http://127.0.0.1:{runtime_port}"
@@ -810,6 +817,9 @@ def start_live_stack(root: Path) -> tuple[LiveStack, list[ServiceProcess]]:
     channel_probe.start()
     cleanup(database_url, artifact_root)
     ids = seed_control(database_url, llm_url, artifact_root)
+    # 隔离栈首次模型请求可能早于 Runtime 首轮恢复，随种子一起初始化真实 Redis 控制面。
+    if os.environ.get("MUAD_ACCEPTANCE_SHARED_DB") != "1":
+        prepare_model_control(TENANT, redis_url=redis_url)
     # 与生产同构：把原先 env 注入的业务默认按本栈租户种一行平台设置（服务在此之后才起）。
     seed_platform_settings(database_url, TENANT, PLATFORM_SETTINGS_OVERRIDES)
     console.start()
@@ -875,6 +885,7 @@ __all__ = [
     "TENANT",
     "cleanup",
     "clear_engine_caches",
+    "distinct_free_ports",
     "free_port",
     "require",
     "run_async",

@@ -814,3 +814,19 @@ async def test_no_platform_context_yields_no_injection() -> None:
     async with skill_platform_environment(None, "") as session:
         assert session.env == {}
         assert session.mounts == ()
+
+
+async def test_skill_access_constructs_one_owned_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_platform_sdk import skill_access
+
+    client = AsyncMock()
+    create = Mock(return_value=client)
+    monkeypatch.setattr(skill_access, "create_redis_client", create)
+    context = replace(_context(), redis_url="redis://localhost", redis_cluster_seeds=" a:1,,a:1 ")
+    access = SkillPlatformAccess(context)
+    create.assert_called_once_with(context.redis_url, mode=context.redis_mode, seeds=["a:1", "a:1"])
+    await access.close()
+    client.aclose.assert_awaited_once_with()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
 from httpx import AsyncClient
 
 from console_mcp.conftest import create_mcp, tenant_headers
@@ -221,3 +222,93 @@ async def test_b05_paginated_envelope_and_unknown_user(
     )
     assert unknown.status_code == 404
     assert unknown.json()["code"] == "COMMON_NOT_FOUND"
+
+
+async def test_selected_mcp_read_only_and_mutation_audits(
+    client: AsyncClient, env: dict[str, object],
+) -> None:
+    from muad_console_platform.infrastructure.db import get_session_factory
+    from muad_console_platform.infrastructure.models.auth import ROLE_BUILDER, ConsoleAccount
+    from muad_console_platform.infrastructure.models.control import ConfigAuditLog
+    from sqlalchemy import func, select
+
+    server_id = await _registered_mcp(client, env)
+    factory = get_session_factory()
+    headers = tenant_headers(env)
+    scope = await client.put(
+        f"/api/v1/mcp-servers/{server_id}/user-scope", json={"user_scope": "SELECTED"}, headers=headers,
+    )
+    assert scope.status_code == 200
+    users = f"/api/v1/mcp-servers/{server_id}/users"
+    target = f"{users}/{env['actor_user_id']}"
+
+    async def count_changes() -> int:
+        async with factory() as session:
+            return int(await session.scalar(select(func.count(ConfigAuditLog.id)).where(
+                ConfigAuditLog.tenant_id == env["tenant_id"],
+                ConfigAuditLog.resource_type == "MCP_SERVER",
+                ConfigAuditLog.resource_id == uuid.UUID(server_id),
+            )) or 0)
+
+    before = await count_changes()
+    added = await client.post(target, headers=headers)
+    assert added.status_code == 200 and added.json()["data"]["user_id"] == str(env["actor_user_id"])
+    assert await count_changes() == before + 1
+    removed = await client.delete(target, headers=headers)
+    assert removed.status_code == 200 and removed.json()["data"] == {}
+    assert await count_changes() == before + 2
+    assert (await client.post(target, headers=headers)).status_code == 200
+    async with factory.begin() as session:
+        account = await session.get(ConsoleAccount, env["admin_id"])
+        assert account is not None and account.tenant_id == env["tenant_id"]
+        account.role = ROLE_BUILDER
+    visible = await client.get(users, headers=headers)
+    assert visible.status_code == 200
+    assert [item["user_id"] for item in visible.json()["data"]["items"]] == [str(env["actor_user_id"])]
+    assert (await client.post(f"{users}/{env['other_user_id']}", headers=headers)).status_code == 403
+    assert (await client.delete(target, headers=headers)).status_code == 403
+    assert await count_changes() == before + 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("deleted", [True, False], ids=["soft_deleted", "foreign_tenant"])
+async def test_mcp_grant_page_filters_users_before_pagination(
+    client: AsyncClient, env: dict[str, object], deleted: bool,
+) -> None:
+    from muad_console_platform.infrastructure.db import get_session_factory
+    from muad_console_platform.infrastructure.models.control import PlatformUser
+
+    headers = tenant_headers(env)
+    server_id = await _registered_mcp(client, env)
+    resource = f"/api/v1/mcp-servers/{server_id}"
+    users = f"{resource}/users"
+    target = f"{users}/{env['actor_user_id']}"
+    added = await client.post(target, headers=headers)
+    assert added.status_code == 200
+    other_id = uuid.UUID(str(env["other_user_id"]))
+    assert (await client.post(f"{users}/{other_id}", headers=headers)).status_code == 200
+    async with get_session_factory().begin() as session:
+        other = await session.get(PlatformUser, other_id)
+        assert other is not None and other.tenant_id == env["tenant_id"]
+        if deleted:
+            other.is_deleted = True
+        else:
+            other.tenant_id = str(uuid.uuid4())
+
+    assert (await client.post(f"{users}/{other_id}", headers=headers)).status_code == 404
+    first = await client.get(f"{users}?page_size=1", headers=headers)
+    assert first.status_code == 200
+    assert first.json()["data"] == {"items": [added.json()["data"]], "total": 1, "page": 1, "page_size": 1}
+    more = await client.get(f"{users}?page=2&page_size=1", headers=headers)
+    assert more.status_code == 200
+    assert more.json()["data"] == {"items": [], "total": 1, "page": 2, "page_size": 1}
+    assert (await client.delete(target, headers=headers)).status_code == 200
+    empty = await client.get(users, headers=headers)
+    assert empty.status_code == 200
+    assert empty.json()["data"] == {"items": [], "total": 0, "page": 1, "page_size": 20}
+    # 资源统计仍包含授权未撤销、用户已不可见的记录。
+    detail = await client.get(resource, headers=headers)
+    listing = await client.get("/api/v1/mcp-servers", headers=headers)
+    assert detail.status_code == listing.status_code == 200
+    row = next(item for item in listing.json()["data"]["items"] if item["mcp_id"] == server_id)
+    assert detail.json()["data"]["selected_user_count"] == row["selected_user_count"] == 1
