@@ -4996,6 +4996,13 @@ class RunService:
         final_text = (
             result.final_text if result.final_text.strip() else result.receipt_text
         )
+        # 取消时流式正文只作为 message.delta 存在、从未落为消息，而公开历史只投影
+        # USER_MESSAGE/ASSISTANT_MESSAGE；把已生成正文带给收尾，取消分支据此补一条消息，
+        # 否则刷新后半截回答整体消失。预览事务已落库时不再补，避免重复气泡。
+        # 范围：仅"执行器正常返回后才确认取消"；执行器抛错或租约丢失走 _finalize_failed，
+        # 那里的正文由已落事件重建，不在这里补。
+        settled_text = result.final_text.strip()
+        partial_text = settled_text if settled_text and not result.preview_published else None
         if result.outcome == AgentRunStatus.COMPLETED:
             final_text = await self._apply_final_media(run, final_text)
             final_text = await self._drop_repeated_preview(run, final_text)
@@ -5004,7 +5011,9 @@ class RunService:
                     run, result.snapshot, final_text, submission_id=submission_id
                 )
         return await self._timed_finalize(
-            self._finalize_run(run, submission_id, final_text, agent_key=agent_key)
+            self._finalize_run(
+                run, submission_id, final_text, agent_key=agent_key, partial_text=partial_text
+            )
         )
 
     async def _append_pending_failure(
@@ -5195,12 +5204,18 @@ class RunService:
         )
 
     async def _finalize_run(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        final_text: str | None,
+        *,
+        agent_key: str,
+        partial_text: str | None = None,
     ) -> ExecutorEvent:
         lifecycle = await self._begin_terminal_intent()
         commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
             lambda: self._finalize_run_once(
-                run, submission_id, final_text, agent_key=agent_key
+                run, submission_id, final_text, agent_key=agent_key, partial_text=partial_text
             ),
             run_id=run.id,
             operation_name="run_completed",
@@ -5287,7 +5302,13 @@ class RunService:
 
     @db_stage_scope("finalize")
     async def _finalize_run_once(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        final_text: str | None,
+        *,
+        agent_key: str,
+        partial_text: str | None = None,
     ) -> _TerminalCommit:
         async with get_session_factory()() as session:
             claim = await self._lock_terminal_source(
@@ -5304,6 +5325,7 @@ class RunService:
                 identity=identity,
                 submission_id=submission_id,
                 final_text=final_text,
+                partial_text=partial_text,
             )
 
     async def _finalize_run_in_session(
@@ -5316,6 +5338,7 @@ class RunService:
         identity: ExecutionIdentity,
         submission_id: uuid.UUID,
         final_text: str | None,
+        partial_text: str | None = None,
     ) -> _TerminalCommit:
         applied = await self._apply_success_terminal_row(
             session, run=run, row=row, now=now, identity=identity, submission_id=submission_id
@@ -5331,6 +5354,7 @@ class RunService:
             locale=locale,
             final_text=final_text,
             submission_id=submission_id,
+            partial_text=partial_text,
         )
         await self._submissions.finalize_in(
             session,
@@ -5393,6 +5417,7 @@ class RunService:
         locale: str | None,
         final_text: str | None,
         submission_id: uuid.UUID,
+        partial_text: str | None = None,
     ) -> tuple[int, dict[str, Any], uuid.UUID]:
         writer = EventWriter(session, allow_deleted_conversation=cancelled)
         terminal_event_id = uuid.uuid4()
@@ -5408,7 +5433,23 @@ class RunService:
             session, row=row, target=target, cancelled=cancelled,
             locale=locale, final_text=final_text or "",
         )
-        seqs = await writer.append_many(
+        appends: list[EventAppend] = []
+        if cancelled and partial_text:
+            # 取消 run 的正文只以 message.delta 存在、从未落为消息；公开历史只投影
+            # USER_MESSAGE/ASSISTANT_MESSAGE，缺这一条会让半截回答刷新后消失。
+            # CANCEL 事件与固定"已停止"文案保持不变（CANCEL 不参与公开消息投影，
+            # 所以取消终态是两条事件：这条正文消息 + CANCEL；正文消息不带 attachments）。
+            appends.append(
+                EventAppend(
+                    tenant_id=row.tenant_id,
+                    conversation_id=row.conversation_id,
+                    run_id=row.id,
+                    event_type=ASSISTANT_MESSAGE_EVENT,
+                    payload={"text": partial_text},
+                    submission_id=submission_id,
+                )
+            )
+        appends.extend(
             [
                 EventAppend(
                     tenant_id=row.tenant_id,
@@ -5430,6 +5471,7 @@ class RunService:
                 ),
             ]
         )
+        seqs = await writer.append_many(appends)
         return int(seqs[-1]), payload, terminal_event_id
 
     async def _success_payloads(

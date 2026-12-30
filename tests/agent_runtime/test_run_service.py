@@ -104,6 +104,49 @@ async def _insert_run(
         return run.id
 
 
+async def _wait_running(session_factory, run_id) -> None:
+    """`run.created` 只证明存储行已提交；取消必须发生在协作式执行真正开始之后。"""
+    for _ in range(500):
+        async with session_factory() as probe:
+            run = await probe.get(RunRecord, run_id)
+            if run is not None and run.status == RunStatus.RUNNING:
+                return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Run 未在取消前进入 RUNNING")
+
+
+async def _business_event_types(session_factory, conversation_id) -> list[str]:
+    async with session_factory() as session:
+        _, event_types = await _business_events(session, conversation_id)
+    return event_types
+
+
+async def _streamed_assistant_messages(session_factory, conversation_id):
+    """取消/完成终态落下的助手消息（stream_type 为空的事件级消息）。"""
+    async with session_factory() as session:
+        return (
+            await session.scalars(
+                select(CanonicalEvent).where(
+                    CanonicalEvent.conversation_id == conversation_id,
+                    CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+                    CanonicalEvent.stream_type.is_(None),
+                )
+            )
+        ).all()
+
+
+async def _cancel_run(session_factory, fake_resolve, run_id, tenant_id):
+    async with session_factory() as cancel_session:
+        canceller = RunService(
+            cancel_session,
+            fake_resolve,
+            "instance-b",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        return await canceller.cancel_run(run_id, tenant_id)
+
+
 async def test_cooperative_cancel_stops_running_execution(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -135,28 +178,12 @@ async def test_cooperative_cancel_stops_running_execution(
         first = await anext(iterator)
         assert first.type == "run.created"
 
-        # `run.created` 只证明存储行已提交；执行任务可能还没把 Run 迁到 RUNNING。
-        # 取消必须发生在协作式执行真正开始之后，否则会走「未运行直接取消」路径。
-        for _ in range(500):
-            async with session_factory() as probe:
-                run = await probe.get(RunRecord, started.run_id)
-                if run is not None and run.status == RunStatus.RUNNING:
-                    break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("Run 未在取消前进入 RUNNING")
-
-        async with session_factory() as cancel_session:
-            canceller = RunService(
-                cancel_session,
-                fake_resolve,
-                "instance-b",
-                NullPlatformSettingsClient(),
-                supervisor=ExecutionSupervisor(),
-            )
-            cancelled = await canceller.cancel_run(started.run_id, tenant.tenant_id)
-            assert cancelled.status == RunStatus.RUNNING
-            assert cancelled.cancel_requested is True
+        await _wait_running(session_factory, started.run_id)
+        cancelled = await _cancel_run(
+            session_factory, fake_resolve, started.run_id, tenant.tenant_id
+        )
+        assert cancelled.status == RunStatus.RUNNING
+        assert cancelled.cancel_requested is True
         gate.set()
 
         remaining = [event async for event in iterator]
@@ -168,8 +195,116 @@ async def test_cooperative_cancel_stops_running_execution(
         assert run is not None
         assert run.status == "CANCELLED"
         assert run.end_time is not None
-        _, event_types = await _business_events(session, started.conversation_id)
-        assert event_types == ["USER_MESSAGE", "CANCEL"]
+    # 取消前已输出的正文必须作为可投影的助手消息落库，否则刷新后整段消失。
+    assert await _business_event_types(session_factory, started.conversation_id) == [
+        "USER_MESSAGE",
+        "ASSISTANT_MESSAGE",
+        "CANCEL",
+    ]
+    streamed = await _streamed_assistant_messages(session_factory, started.conversation_id)
+    assert streamed[0].payload_json == {"text": "started"}
+
+
+async def test_cooperative_cancel_with_published_preview_skips_extra_message(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    executor_factory: ExecutorFactory,
+) -> None:
+    """预览事务已落库后取消：正文已持久化，不再补消息，避免重复气泡。"""
+    gate = asyncio.Event()
+
+    class PreviewExecutor:
+        def __init__(self, request):
+            self.request = request
+
+        async def run(self):
+            yield ExecutorEvent("message.delta", {"delta": "draft-card"})
+            await gate.wait()
+            yield ExecutorEvent(
+                "runner.outcome",
+                {"status": "COMPLETED", "final_text": "draft-card", "preview_published": True},
+            )
+
+    async def preview_factory(request):
+        return PreviewExecutor(request)
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            executor_factory=preview_factory,
+            supervisor=ExecutionSupervisor(),
+        )
+        started = await service.start(_request(tenant), tenant.tenant_id)
+        iterator = started.events
+        first = await anext(iterator)
+        assert first.type == "run.created"
+        await _wait_running(session_factory, started.run_id)
+        cancelled = await _cancel_run(
+            session_factory, fake_resolve, started.run_id, tenant.tenant_id
+        )
+        assert cancelled.cancel_requested is True
+        gate.set()
+        remaining = [event async for event in iterator]
+        assert remaining[-1].type == "run.completed"
+
+    assert await _business_event_types(session_factory, started.conversation_id) == [
+        "USER_MESSAGE",
+        "CANCEL",
+    ]
+    assert await _streamed_assistant_messages(session_factory, started.conversation_id) == []
+
+
+async def test_cooperative_cancel_without_text_writes_no_empty_message(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    executor_factory: ExecutorFactory,
+) -> None:
+    """取消时还没产出正文：不补空的助手消息，保持 USER_MESSAGE → CANCEL。"""
+    gate = asyncio.Event()
+
+    class SilentExecutor:
+        def __init__(self, request):
+            self.request = request
+
+        async def run(self):
+            await gate.wait()
+            if not await self.request.is_cancel_requested():
+                yield ExecutorEvent("message.delta", {"delta": "late"})
+
+    async def silent_factory(request):
+        return SilentExecutor(request)
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            executor_factory=silent_factory,
+            supervisor=ExecutionSupervisor(),
+        )
+        started = await service.start(_request(tenant), tenant.tenant_id)
+        iterator = started.events
+        first = await anext(iterator)
+        assert first.type == "run.created"
+        await _wait_running(session_factory, started.run_id)
+        cancelled = await _cancel_run(
+            session_factory, fake_resolve, started.run_id, tenant.tenant_id
+        )
+        assert cancelled.cancel_requested is True
+        gate.set()
+        remaining = [event async for event in iterator]
+        assert remaining[-1].type == "run.completed"
+
+    assert await _business_event_types(session_factory, started.conversation_id) == [
+        "USER_MESSAGE",
+        "CANCEL",
+    ]
 
 
 async def test_cancel_run_returns_cancelling_for_running_run(
