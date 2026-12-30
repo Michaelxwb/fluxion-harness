@@ -1023,6 +1023,8 @@ async def test_b252_conversation_detail_and_history_resolve_scope_then_read_entr
         "entry_id": str(ENTRY_ID),
         "entry_agnostic": "true",
         "channel_types": ",".join(WEB_SURFACE_CHANNELS),
+        # 对外入口必须显式关闭内部明细，避免把原始参数带出去。
+        "include_internal": "false",
     }
     history_read = runtime_probe.calls[
         f"/internal/webchat/conversations/{CONVERSATION_ID}/messages"
@@ -1036,6 +1038,7 @@ async def test_b252_conversation_detail_and_history_resolve_scope_then_read_entr
         "page": "1",
         "page_size": "50",
         "through_seq": "7",
+        "include_internal": "false",
     }
     assert history_read.headers["x-internal-service"] == INTERNAL_TOKEN
 
