@@ -96,6 +96,7 @@ from muad_agent_tools.runtime.exports import (
     register_execution_export_tool,
     register_skill_package_export_tool,
 )
+from muad_agent_tools.runtime.usage_export import UsageExportTool, register_usage_export_tool
 from muad_agent_tools.shared.execute import SESSION_MANAGER_LIST_COMMAND
 from muad_api import AppError
 from muad_api.context import current_locale, current_trace_id
@@ -3109,6 +3110,12 @@ def _register_export_tools(
         writer=artifact_writer,
         delivery=delivery,
         trace_id=current_trace_id() or "",
+    )
+    register_usage_export_tool(
+        registry,
+        request.skills,
+        UsageExportTool(context.tenant_id, current_trace_id() or "", export_client,
+                        artifact_writer, delivery),
     )
 
 

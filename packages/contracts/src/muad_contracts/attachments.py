@@ -21,6 +21,8 @@ class AttachmentFormat(ContractModel):
     extensions: tuple[str, ...]
 
 
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
 SUPPORTED_UPLOAD_FORMATS: tuple[AttachmentFormat, ...] = (
     AttachmentFormat(media_type="image/png", extensions=(".png",)),
     AttachmentFormat(media_type="image/jpeg", extensions=(".jpg", ".jpeg")),
@@ -32,7 +34,7 @@ SUPPORTED_UPLOAD_FORMATS: tuple[AttachmentFormat, ...] = (
         extensions=(".docx",),
     ),
     AttachmentFormat(
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        media_type=XLSX_MEDIA_TYPE,
         extensions=(".xlsx",),
     ),
     AttachmentFormat(
