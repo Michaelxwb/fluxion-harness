@@ -18,7 +18,10 @@ from muad_agent_tools.runtime.exports import (
     execution_export_enabled,
     register_execution_export_tool,
 )
+from muad_agent_tools.runtime.usage_export import UsageExportTool, register_usage_export_tool
 from muad_contracts import SkillSource
+from muad_contracts.attachments import XLSX_MEDIA_TYPE
+from muad_contracts.resolve import USAGE_EXPORT_SKILL_KEY
 
 
 def _call(**arguments: object) -> ToolCall:
@@ -341,3 +344,30 @@ def test_register_execution_export_tool_is_gated() -> None:
         **common,  # type: ignore[arg-type]
     )
     assert [item.name for item in registry.list()] == ["export_execution_record"]
+
+
+async def test_usage_export_tool_is_gated_and_delivers_one_workbook() -> None:
+    class UsageConsole:
+        async def export_usage(self, **kwargs: object) -> bytes:
+            assert kwargs["tenant_id"] == "tenant"
+            assert kwargs["start"] == "2026-12-23"
+            assert kwargs["end"] == "2026-12-29"
+            return b"workbook"
+
+    registry = ToolRegistry()
+    writer, delivery = FakeWriter(), FakeDelivery()
+    tool = UsageExportTool("tenant", "trace-1", UsageConsole(), writer, delivery)
+    for source in (SkillSource.USER, SkillSource.SYSTEM):
+        skills = [SimpleNamespace(key=USAGE_EXPORT_SKILL_KEY, source=source)]
+        register_usage_export_tool(registry, skills, tool)
+        assert not registry.list()
+
+    register_usage_export_tool(
+        registry, [SimpleNamespace(key=USAGE_EXPORT_SKILL_KEY, source=SkillSource.ADMIN)], tool,
+    )
+    assert [item.name for item in registry.list()] == ["export_usage_data"]
+    args = {"start": "2026-12-23", "end": "2026-12-29"}
+    await tool.call(args, call=ToolCall(call_id="usage-1", name="export_usage_data", arguments=args))
+    assert len(writer.saved) == 1
+    assert writer.saved[0]["filename"] == "fluxion-usage-2026-12-23--2026-12-29.xlsx"
+    assert writer.saved[0]["media_type"] == XLSX_MEDIA_TYPE
