@@ -39,6 +39,7 @@ class BatchSettings:
     quiet_ms: int
     max_wait_ms: int
     max_attachments: int
+    multi_quiet_ms: Annotated[int, Field(exclude_if=lambda value: value == 0)] = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +57,7 @@ class BatchFrame:
     received_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     # 未指定件数时省略字段，保证已封存的 PUBLISHING 快照重放时逐字节不变。
     expected_media_count: Annotated[int, Field(exclude_if=lambda value: value == 0)] = 0
+    multiple_media: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
 
     @property
     def route(self) -> str:
@@ -84,6 +86,12 @@ class BatchRecord(BaseModel):
     settings: BatchSettings | None = None
     deadline_at: datetime | None = None
     event: InboundEvent | None = None
+    # 尾帧随本次保存原子绑定去重键。快照只保留首个超限成员及累计件数。
+    overflow_id: str | None = Field(default=None, exclude=True)
+
+    @property
+    def bindings(self) -> tuple[str, ...]:
+        return self.members if self.overflow_id is None else (*self.members, self.overflow_id)
 
     @model_validator(mode="after")
     def consistent_identity(self) -> BatchRecord:
@@ -200,7 +208,7 @@ class RedisBatchJournal:
             lease_key(tenant_id, bot_id),
             inbound_batch_key(tenant_id, bot_id, payload.batch_id),
             inbound_batch_pending_key(tenant_id, bot_id),
-            *(inbound_batch_member_key(tenant_id, bot_id, mid) for mid in payload.members),
+            *(inbound_batch_member_key(tenant_id, bot_id, mid) for mid in payload.bindings),
         ]
         # Published records need only the identity and member bindings for redelivery.
         record = payload.model_dump_json(

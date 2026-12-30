@@ -31,6 +31,7 @@ from muad_agent_core.tools.outcome import (
 from muad_contracts import AsyncToolPolicy, ModelAttemptFact, ModelAttemptRef
 from muad_contracts.model_pool import RunCallOwner
 from muad_logging import get_logger
+from muad_logging.redaction import redact_text
 from pydantic import JsonValue
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -160,9 +161,9 @@ def _window_failure(item: Mapping[str, object], outcome: Mapping[str, Any]) -> F
         business_status=str(outcome["business_status"]),
         failure_layer=str(outcome.get("failure_layer", "NONE")),
         error_code=outcome.get("error_code"),
-        message=str(outcome.get("error_message") or "")[:1024],
+        message=redact_text(str(outcome.get("error_message") or ""))[:1024],
         exit_code=outcome.get("exit_code"),
-        evidence_preview=str(outcome.get("evidence_preview") or ""),
+        evidence_preview=redact_text(str(outcome.get("evidence_preview") or "")),
         artifact_refs=artifact_refs_from_payload(outcome.get("artifact_refs")),
         required_count=required_artifact_count(outcome.get("required_count")),
         all_required_registered=outcome.get("all_required_registered") is True,

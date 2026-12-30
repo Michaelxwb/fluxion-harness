@@ -48,6 +48,7 @@ from muad_contracts import (
     DeliveryRequest,
     DeliveryRouteInput,
 )
+from muad_contracts.delivery import delivery_target_key
 from muad_contracts.im import DeliveryCommand, command_result_key, outbound_stream_key_for
 from muad_im_connector.channels.outcomes import SendRejected
 from muad_im_connector.lease import RedisLeaseManager
@@ -91,6 +92,7 @@ from tests.internal_service import internal_service_token  # noqa: F401  (fixtur
 GATEWAY_TENANT = "tenant-1"
 SERVICE_HEADERS = {"X-Internal-Service": INTERNAL_TOKEN}
 DELIVERIES_URL = "/internal/deliveries"
+RECEIPT_URL = f"{DELIVERIES_URL}/receipt"
 
 
 class _Streams:
@@ -312,6 +314,18 @@ async def test_stream_timeout_returns_unknown_outcome_and_keeps_evidence() -> No
     assert data["outcome"] == "UNKNOWN"
     assert data["error_code"] == "DELIVERY_OUTCOME_UNKNOWN"
     assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
+
+
+@pytest.mark.contract
+async def test_receipt_lookup_requires_service_tenant_and_attempt() -> None:
+    streams, body = _Streams(), _body()
+    async with _client(ChannelRegistry(), streams) as client:
+        denied = await client.post(RECEIPT_URL, json=body, headers={"X-Internal-Service": ""})
+        assert denied.status_code == 403
+        other = await client.post(RECEIPT_URL, json={**body, "tenant_id": "other"})
+        assert other.status_code == 403
+        assert (await client.post(RECEIPT_URL, json=body)).status_code == 422
+    assert not streams.commands
 
 
 async def test_stream_failed_result_is_not_reported_as_delivered() -> None:
@@ -966,7 +980,7 @@ class _RecordingFiles(RecordingChannel):
 
 @asynccontextmanager
 async def _live_delivery(
-    factory: SessionFactory, redis: Redis, channel: _RecordingFiles,
+    factory: SessionFactory, redis: Redis, channel: _RecordingFiles, *, wait_sec: float = 2.0,
 ) -> AsyncIterator[tuple[AsyncClient, CommandExecutor, _LiveAudit]]:
     leases = RedisLeaseManager(redis, owner_id=uuid.uuid4().hex, ttl_sec=60)
     lease = await leases.acquire(GATEWAY_TENANT, channel.bot)
@@ -984,13 +998,81 @@ async def _live_delivery(
             audit = _LiveAudit(console)
             async with (
                 _client(ChannelRegistry(), DeliveryStreams(redis), dedupe=RedisDedupeStore(redis),
-                        resolver=resolver, console=audit, wait_sec=2.0),
+                        resolver=resolver, console=audit, wait_sec=wait_sec),
                 serve(app) as gateway_url,
                 AsyncClient(base_url=gateway_url, headers=SERVICE_HEADERS) as gateway,
             ):
                 yield gateway, executor, audit
     finally:
         await leases.release(lease)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("evicted", [False, True])
+async def test_late_confirmation_uses_original_command_without_resending(
+    async_tool_datastore: dict[str, str], evicted: bool,
+) -> None:
+    engine = create_async_engine(async_tool_datastore["database_url"])
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    channel, ref = _RecordingFiles(bot=uuid.uuid4().hex), _artifact()
+    route = DeliveryRouteInput(channel="WECOM", bot_id=channel.bot, external_user_id="receiver")
+    target = delivery_target_key(route)
+    body = _artifact_body(ref) | {
+        "route": route.model_dump(mode="json"), "target_key": target,
+        "delivery_attempt_id": str(uuid.uuid4()), "delivery_epoch": 1, "file_only": True,
+    }
+    key = outbound_stream_key_for(GATEWAY_TENANT, channel.bot)
+    marker = f"muad:delivery:dedupe:{body['delivery_key']}:{target}"
+    try:
+        await _queue_files(factory, route, (ref,))
+        async with (
+            Redis.from_url(async_tool_datastore["redis_url"], decode_responses=True) as redis,
+            _live_delivery(factory, redis, channel, wait_sec=0.05) as (gateway, executor, audit),
+        ):
+            initial = await gateway.post(DELIVERIES_URL, json=body)
+            assert initial.json()["data"]["outcome"] == "UNKNOWN"
+            assert (await gateway.post(RECEIPT_URL, json=body)).json()["data"]["outcome"] == "UNKNOWN"
+            command = await _receive_one(redis, key, "UNKNOWN")
+            assert (await executor.execute(command)).status == "DELIVERED"
+            if evicted:
+                assert await redis.delete(marker)
+            else:
+                await _reject_conflicting_receipts(gateway, redis, body, marker)
+            confirmed = (await gateway.post(RECEIPT_URL, json=body)).json()["data"]
+            assert confirmed["delivered"] and confirmed["parts"][0]["status"] == "DELIVERED"
+            assert (await gateway.post(RECEIPT_URL, json=body)).json()["data"] == confirmed
+            replay = (await gateway.post(DELIVERIES_URL, json=body)).json()["data"]
+            assert replay["delivered"] and replay["deduplicated"]
+            assert len(audit.delivery_audit_calls) == len(channel.artifacts or ()) == 1
+            assert await redis.xlen(key) == 1
+    finally:
+        await engine.dispose()
+
+
+async def _reject_conflicting_receipts(
+    gateway: AsyncClient, redis: Redis, body: dict[str, object], marker: str,
+) -> None:
+    from muad_im_gateway.api.delivery import _confirm_receipt
+
+    original = await redis.get(marker)
+    assert original
+    request = DeliveryRequest.model_validate(body)
+    receipt = ReplyStore.delivery_key(GATEWAY_TENANT, request.delivery_key, request.target_key)
+    record = await redis.hgetall(receipt)
+    for field, value in (("delivery_attempt_id", str(uuid.uuid4())), ("delivery_epoch", "2"),
+                         ("dispatched", "0"), ("phase", "intent"), ("parts", "[]"),
+                         ("ordered_fingerprint", "a" * 64)):
+        outcome = await _confirm_receipt(request, {**record, field: value},
+                                         InMemoryDedupeStore(), FakeConsoleClient())
+        assert outcome.outcome == "UNKNOWN"
+    await redis.hset(receipt, "delivery_command_id", str(uuid.uuid4()))
+    assert (await gateway.post(RECEIPT_URL, json=body)).json()["data"]["outcome"] == "UNKNOWN"
+    await redis.hset(receipt, "delivery_command_id", record["delivery_command_id"])
+    assert await redis.get(marker) == original
+    await redis.set(marker, "in-flight:newer")
+    assert (await gateway.post(RECEIPT_URL, json=body)).json()["data"]["outcome"] == "UNKNOWN"
+    assert await redis.get(marker) == "in-flight:newer"
+    await redis.set(marker, original)
 
 
 async def _post_and_execute(

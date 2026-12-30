@@ -198,6 +198,7 @@
 1. 同一用户、同一 Agent 下运行两个已发布的 Python 测试技能。甲在 `SKILL_DATA_DIR` 写入带短码的 `companies.json`，乙读出短码并写入 `incidents.json`，再让甲读取乙的结果。
 2. 分别换另一用户、同用户的另一 Agent、离线 JS 技能和草稿试跑，检查能否读取上述短码。
 3. 两份草稿分别试跑并写入不同短码。只对第一份执行 `reset_data=true`，再读两份草稿和正式数据。用工作区读取和文件交付工具尝试访问草稿目录及测试人员预置的指向该目录的符号链接。
+4. 让两份草稿各自尝试读取正式数据同名的 `companies.json`，离线 JavaScript 通过 Runtime 发起。先确认链接目标真实存在，再检查读取与交付拒绝。中英文提示应指导改用可访问文件，不显示受限路径。受控模型为记忆整理单独提供合法空批次，另测非法响应仍拒绝。
 
 **应该看到**　甲乙能相互读到本轮新内容。其他用户、其他 Agent、离线 JS 和草稿看不到正式短码。重置只清掉第一份草稿的试跑数据。工作区工具无法读取或发送草稿文件。
 
@@ -210,6 +211,7 @@
 1. 用 Python 模板副本在 `config/source.json` 写入 `api_key` 和普通字段 `region`，分别填不同的随机测试串。让入口只返回配置校验是否通过和地区。用同一份内容分别做 Console 导入和草稿写入、读取、审查、试跑、提交。
 2. 用已授权的测试账号核对包内配置和入口校验结果。另让隔离夹具产生一条诊断，其中 JSON 字符串内嵌 `api_key`、`region` 和 `input_tokens`。记录本次运行编号。
 3. 查看本次运行的脱敏日志，导出 JSON 和 ZIP，解压后核对 Markdown 和 JSON。检索测试串，解析嵌套字段并核对用量。
+4. 复制未截断的事件详情，依次解析外层结果、两行标准错误和内嵌诊断。用随机测试串反查新工具结果、事件正文与预览、外置结果和后续模型请求。复验外置失败回退和旧预览重放。业务配置与诊断使用不同标记，只在授权业务文件链路保留原配置。
 
 **应该看到**　业务配置能保存和读取，试跑校验通过。导出和日志隐藏 `api_key` 的测试串，普通地区和用量可核对，嵌套 JSON 仍可解析。
 
@@ -246,6 +248,9 @@
 
 | 日期 | 构建/镜像 | 数据库版本 | 跑了哪些场景 | 结果 | 证据 |
 |---|---|---|---|---|---|
+| 2026-12-30 | `94fbe2b5b` 加工作区未提交修复；每场景独立空库与 Redis，真实 Console/Runtime 子进程 + 受控模型（指令/心跳/长调用） | 0075 隔离库 | BL-AGT-04、05、06、07（此前未执行的剩余 4 个 P1） | **AGT-04 通过**：真实三 Runtime 实例共享隔离 PG/Redis；第一步技能运行中 SIGKILL 持有实例，另一实例按过期租约把工具结果收口为 `SKILL_EXECUTION_FAILED/outcome_known=false`，Run 恢复后只回复一次且技能启动标记仍 1 次、无输出产物；第二步锁住 continuation 待结果提交后（模型请求仍 1 次、Run 仍 `WAITING_TOOL`）SIGKILL 负责实例，第三实例接管并沿用已保存结果，技能启动 1 次、`report.txt` 产物 1 件（9 B，`report-B1`）、历史 1 条助手回复。**AGT-05 通过**：步骤 1–2 真实隔离栈上传 `范围.txt`（短码 `SCAN-TIGER-7Q2`）并约定只看华南/表格输出/未经确认不发文件，分轮读取 3 份长资料并追问，触发 5 次 `CONTEXT_COMPACTED`（budget 2 次；summary 3 次，3 次摘要请求输入均含原始约定）；最终轮请求仍含华南/表格/不发文件约束，经 `read_attachment` 成功读回原附件并输出表格答案，未调用交付工具、无新输出产物，原附件字节与校验一致。步骤 3 隔离组件故障注入（真实 PG/落盘目录）第二项大结果写入失败时两项均回滚为内联、零产物行/文件，重建历史仍含两项中段短码与首尾全文；定向 pytest 2 passed。**AGT-06 通过（超时按结果未知收口）**：流式先返回半截短码后持续心跳 119 次，仍于约 60.0 s 被单次请求上限截断；非流式返回头后不返回正文同样约 60.0 s 截断；已派发超时记为 `MODEL_CALL_OUTCOME_UNKNOWN`，不自动重发（场景所述“重试耗尽”未发生，因结果未知按安全策略收口），明确失败提示且半截内容不记为成功；另以 `deadline_ms=3500` 验证受剩余预算限制约 3.34 s 截断；服务恢复后两个原会话各新一轮 `COMPLETED` 且只答复一次。**AGT-07 通过**：6 轮同回合组合（提问→长调用、长调用→提问、记忆确认→长调用、长调用→记忆确认、非法记忆确认→提问、非法记忆确认→长调用）均由真实 Runtime/DB/历史 API 核对；每轮只出现一种等待（`WAITING_INPUT` 或 `WAITING_TOOL`），冲突工具得到 `COMMON_CONFLICT` 或 `MEMORY_TAXONOMY_INVALID` 明确结果，问题/回答/最终答复各一次，记忆仅在确认轮保存 1 条（`output_style=表格`），各长调用技能真实启动标记均 1 次。所有等待→回答/完成均未卡住。未用浏览器操作页面，等待与刷新核对走历史 API 与 PG。 | `.data/acceptance/testing-baseline-20261229/`（`blagt04-evidence.json`、`blagt05-evidence.json`、`blagt05-step3-evidence.json`、`blagt06-evidence.json`、`blagt07-evidence.json`；脚本与日志在 `remaining_20261230/`） |
+| 2026-12-30 | `94fbe2b5b` 加工作区修改，真实事件详情接口、请求体构造与 Docker 沙箱 | 0075 隔离库 | BL-AGT-24、25 | **自动化专项通过**。技能诊断在写入、外置、失败回退与旧预览重放中均未检出测试串。详情与 JSON、ZIP 报告保留两行诊断、地区和用量。真实草稿文件和链接均禁止读取及交付。草稿重置与离线 JavaScript 隔离验收 3 项通过。未重跑客户端导入、复制或外部模型调用。 | `.data/acceptance/testing-baseline-20261229/baseline-regression-fixes-20261230.json` |
+| 2026-12-30 | `94fbe2b5b` 加工作区修改；本地 dev 栈临时租户 + 受控模型（离线 JS 由 Docker bwrap 执行） | 0075 | BL-AGT-24、BL-AGT-25 | **AGT-24 通过**：同用户同 Agent 两正式 Python 技能共享 `SKILL_DATA_DIR`：甲写 `companies.json` 短码，乙读出并写 `incidents.json`，甲再读回一致；另一用户同 Agent、同用户另一 Agent 均看不到（null）；离线 JS 真实 bwrap 运行时 `data/companies.json` 不可见（found=[]/ENOENT，共享原件仍在）；两份草稿分别试跑写入不同短码，仅第一份 `reset_data=true` 后为 NO_STATE，第二份保留、正式共享数据保留；工作区 `read_workspace_file`/`deliver_artifact` 对 `skill-drafts`、`draft-tests` 及预置的 `data/link-to-draft`、`data/link-to-skill-draft` 符号链接共 8 次均拒绝 `ATTACHMENT_PATH_INVALID`，同轮合法读取正式 `data/companies.json` 成功；临时租户/技能/草稿/缓存已清理。**AGT-25 通过**：Python 模板副本含 `config/source.json`(随机 api_key+region) 经 Console 导入返回 200，下载包内容逐字节一致；已授权测试账号执行导入技能与草稿试跑均 exit 0、`configured=true`+region 且未回显 api_key；草稿 skill_draft create/write×5/read/review/submit 全成功，read 原文含 api_key，review 仅 PLATFORMS warn/无 SECRET_SCAN，submit 得 PENDING artifact 且包内配置一致；隔离诊断夹具 run `08c85b3a-4853-4a8c-9437-e4205df6a1e5` 在 stderr 产生内嵌 api_key/region/input_tokens 的 JSON 诊断，运行日志与 Console 事件详情无测试串，事件详情把嵌套 api_key 脱敏为 *** 且保留 region=diag-region-th9w5lmfykeg、input_tokens=321；JSON 与 ZIP 导出均 200（文件名 partial），ZIP 含 report.json/report.md/events.csv/failures.csv/calls.csv/tasks.csv/README.md，所有成员无 api_key 测试串，report.json 与 ZIP 中嵌套 diagnostic 解析得 api_key="***"、region 与 input_tokens=321，Markdown 保留脱敏 evidence；模型调用用量 input_tokens=5/output_tokens=3 保留；临时租户/技能/草稿/缓存已清理 | `.data/acceptance/testing-baseline-20261229/`（`blagt24-evidence.json`、`blagt25-evidence.json`、`downloads/blagt25-08c85b3a-4853-4a8c-9437-e4205df6a1e5-export.json`、`downloads/blagt25-08c85b3a-4853-4a8c-9437-e4205df6a1e5-export.zip`、`downloads/blagt25-08c85b3a-4853-4a8c-9437-e4205df6a1e5-report.md`） |
 | 2026-12-30 | `f81a6b5fc` 加工作区修改，Chrome 生产构建 | 0073 隔离库 | BL-AGT-03 同轮倒序返回、刷新、停止和追问，受控模型 | **专项通过**。原三个技能解包未触发重载。正常轮各执行一次，乙丙执行时间重叠，甲丙乙依次返回。丙先返回时重开仍在等待，乙返回后才按甲乙丙列出短码。取消轮保留甲的成功输出，Console 关联操作显示乙丙均已取消。追问历史标明乙丙结果未知，未再调用工具，延后复查无新增事件。 | `.data/acceptance/testing-baseline-20261229/blagt03-isolated-recheck.json` 及同目录 `screenshots/blagt03-isolated-*.png` |
 | 2026-12-30 | `f81a6b5fc` 加工作区修改，审查脚本 0.1.14 与 0.1.15 | 0073 隔离库 | BL-AGT-20 步骤 2–4，真实 Runtime 和 Console，受控模型 | **修后专项通过**。同一运行从待答恢复，四个文件的草稿试跑输出两行 CSV，未提交。另一个草稿的普通条件分支只写 `{"ok":false}` 并退出 1，旧版连续三次误判零错误。修后第 4 版连续两次命中同一处 SS-R015，触发 RUN_NO_PROGRESS。新一轮补全错误字段后第 5 版零错误。外部模型两次在等待响应头时超时，自主创作与页面流程仍待验证。 | `.data/acceptance/testing-baseline-20261229/` 中的 `blagt20-isolated-recheck.json` 和 `blagt20-isolated-after.json` |
 | 2026-12-29 | `f81a6b5f` + 本地修复，Linux amd64 / bwrap | 0073 隔离库，JS 探针不依赖数据库 | BL-AGT-02 写入保护、BL-AGT-22 入口与 BL-AGT-23 隔离专项 | 写入结果未确认时同目标改参被拦截，独立目标可执行。Console 校验拒绝缺失、HTML 和包外入口，原版 JS 每次输出 B。主、子进程隔离通过。无沙箱拒绝执行，超限 1 字节没有发布文件，随后正常生成小文件。未重新验证真实模型同会话恢复、Console 绑定、聊天与后台任务的文件下载。 | `.data/acceptance/testing-baseline-20261229/baseline-review-isolated-20261229.json`、`tests/acceptance/user_skill_sandbox/test_local_js_isolation.py` |
@@ -260,6 +265,11 @@
 | 2026-12-29 | 当前工作区（本地 dev 栈，非隔离） | 0073 | BL-AGT-03 同轮多工具倒序返回（尝试：3 个等待样本 0s/8s/4s，WebChat HTTP API） | **环境阻塞未完成**：创建并绑定三个临时技能后，首次调用触发 `.data/skill-cache` 解包导致共享 dev Runtime/Worker 热重载；两次 Run `c5866e37`、`73b3f373` 均 `RUN_SHUTDOWN`（第二次 execute 记 `TOOL_RETRY_UNSAFE`），未取得技能短码/并行启动/取消后记录核对。临时技能已解绑删除 | `.data/acceptance/testing-baseline-20261229/blagt03-evidence.json` |
 
 ## 六、变更记录
+
+- 2026-12-30 补验 BL-AGT-04、05、06、07（隔离库真实 Runtime 双/多实例中断恢复、长会话压缩与原附件、模型挂起/预算超时与恢复、提问/记忆确认/长调用同轮冲突）；此前未执行的剩余 P1 全部补测。
+
+- 2026-12-30 补充诊断写入、重放、报告与受限路径的自动化回归，记录真实沙箱验收。
+- 2026-12-30 补验 BL-AGT-24、BL-AGT-25（共享 dev 栈临时租户/受控模型；离线 JS 为 Docker bwrap）。
 
 - 2026-12-30 补验 BL-AGT-03 和 BL-AGT-20。修复系统审查包漏查普通条件分支中不完整失败信封的问题，保留共享环境的原始阻塞记录。
 - 2026-12-29 BL-AGT-20 步骤1：真实模型先调用 self-skill-creator 的 load_skill 并 ask_user 集中询问 6 项缺项；步骤2–4因上游模型连续超时未跑（MODEL_CALL_OUTCOME_UNKNOWN）。证据 `.data/acceptance/testing-baseline-20261229/blagt20-evidence.json`。

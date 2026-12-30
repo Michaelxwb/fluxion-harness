@@ -408,6 +408,12 @@ messages:
   failure.EXECUTION_ENVIRONMENT.next:
     zh-CN: "请缩小任务范围或稍后重试。"
     en-US: "Narrow the task or retry later."
+  failure.ATTACHMENT_PATH_INVALID.title:
+    zh-CN: "文件路径无效或无权访问。"
+    en-US: "The file path is invalid or access is restricted."
+  failure.ATTACHMENT_PATH_INVALID.next:
+    zh-CN: "请改用当前工作区中可访问的文件，或重新上传附件。"
+    en-US: "Choose a file you can access in this workspace or upload the attachment again."
   failure.WORKSPACE_QUOTA.title:
     zh-CN: "工作区已超限：{reason} 已用 {used}，上限 {limit}。"
     en-US: "Workspace quota exceeded: {reason} uses {used} of {limit}."

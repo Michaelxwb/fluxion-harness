@@ -38,6 +38,7 @@ from muad_contracts.skill_invocation import validate_platform_keys, validate_ski
 from muad_contracts.skill_results import FrozenReviewDraft, SkillResultProfile, frozen_skill_result_contract
 from muad_contracts.snapshot import task_execution_timeout
 from muad_logging import get_logger
+from muad_logging.redaction import redact_text
 from muad_platform_sdk.platform_transport import PlatformBudgetScope
 from muad_platform_sdk.shared_redis import MeteringUnavailable, SharedLimitExceeded
 from muad_platform_sdk.skill_access import SkillPlatformContext
@@ -563,7 +564,7 @@ class SkillTaskExecutor:
             # 就把 `"{}"` 当成文本结果覆盖掉它（"空对象优先于 stdout"这条保证会失效）。
             "result": dict(result.result) if result.result is not None else None,
             "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stderr": redact_text(result.stderr),
             "duration_ms": result.duration_ms,
             "exit_code": result.exit_code,
             "outputs": [item.as_payload() for item in registered],

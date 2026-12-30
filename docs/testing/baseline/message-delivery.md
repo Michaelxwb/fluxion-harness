@@ -291,6 +291,9 @@
 1. 每次都等上一轮结束。先将小文件和 **P-15** 放在同一输入框，点一次发送。再单发一份 16 MiB 文件，核对收件和登记。
 2. 准备三份首行各异的 16 MiB 文件。每份与 **P-15** 同次发送，逐次记录文字到达、文件到达、下载完成时间和运行编号。
 3. 对照当次附件校验值、读取结果和聊天回复。若真机没有明显延迟，另用 WS 探针让文件晚到 1.28 秒、取件再耗时 3.82 秒，单列结果。
+4. 改用“本条消息中的附件”“本条消息里的附件”“这份附件”等直接读取指令复验。未声明件数且整个等待期未收到媒体时，原文只处理一次。另用历史、引用示例、否定、帮助和生成请求确认普通文字不额外等待。
+
+复核超时时，分别记录文字登记至首个文件帧登记、文件登记至取件完成或超时的耗时，对照当批生效的每阶段时限。另记 Run 创建时间。审计中的接收字节数只统计成功接收的附件，不能用来判断网络传输了多少字节。
 
 **应该看到**　单发件登记完整。每组同发只有一次运行，输入包含当次文字和附件，文件校验一致，唯一业务回复答出当次短码。单独的接收回执可以存在。
 
@@ -303,6 +306,7 @@
 1. 绑定一个离线测试 Skill，每次生成新内容的 `report-批次号.txt`，大小为 16 MiB。记录源文件摘要。向测试机器人发 `生成本批次的 16 MiB 测试文件并把原文件发给我，只发一次。`
 2. 核对平台登记的大小、SHA-256、附件回执与终态回执。在企微点本次文件卡下载，另存后核对字节数和摘要。
 3. 重开会话再数文件卡。若客户端复用了同内容缓存，单列缓存命中，用新内容重测下载。
+4. 回执未知时，分别核对文件和终态消息的 Connector 最终回执、Gateway 记录和 Runtime 投递尝试。按租户、目标、尝试、命令及指纹核实迟到回执，记录是否有更新尝试。将下载结果与回执核实结果分开记录，禁止通过重发验证。
 
 **应该看到**　一次生成、一张可下载文件卡、一次业务答复，源文件、登记文件、下载文件三者一致。
 
@@ -313,8 +317,10 @@
 **优先级：P1**
 
 1. 按部署的单文件和单批附件上限备样。默认分别测 50 MiB、50 MiB 加 1 字节，以及同批 5 个和 6 个小文件。各文件写不同短码。
-2. 在独立请求中先做两组上限内测试，再做超限测试。确认多文件确实进了同一批。最后重发一组合法小文件。
-3. 客户端提前拦截或拆批时记录实际表现，用 WS 探针另测网关收到完整样本后的行为。
+2. 在独立请求中先做两组上限内测试，再做超限测试。先输入文字再添加文件。发送前同屏核对文字和每张文件卡，发送后核对本人发出的文件名，再与 Connector 批次成员逐一比对。最后重发一组合法小文件。
+3. 客户端提前拦截或拆批时，保留实发记录。用 WS 探针分别发送文字和文件的独立回调、文字和文件同处一个 `mixed` 回调。数量和大小超限都要核对提示、审计件数、Run 数、业务答复和结果文件。
+4. 用相同的小文件延迟发送后续文件帧，分别用未声明件数和明确声明件数的文字对照，记录每批收到的件数与实际进入 Run 的件数。
+5. 调低、调高再恢复件数上限 N。两种回调均复核 N、N+1 和 N+2 件。分别让文字先到和首件先到，逐件指令与后续件在同一有效窗口内登记。超限尾件与重复回调均不得另起执行。批次中途调高或调低配置，核对回执仍显示当批上限。第二条文字、命令或截止点之后的独立发送另计。
 
 **应该看到**　等于上限可以读取。单文件超限明确提示大小问题，拒绝登记超限文件。数量超限时明确提示数量问题，整批没有业务执行和结果文件。下一批仍能处理。
 
@@ -588,6 +594,13 @@
 
 | 日期 | 构建/镜像 | 数据库版本 | 跑了哪些场景 | 结果 | 证据 |
 |---|---|---|---|---|---|
+| 2026-12-30 | 工作区当前修复代码（本地 dev 栈，非隔离）；企微桌面 `fluxion测试 02 BOT`、真实模型 | 0075 dev 共享库 | BL-DEL-26 修后真机复验（离线技能生成 16 MiB、企微文件卡下载、迟到回执核实） | **通过**：临时技能 `bldel26-report-v2-20261230` 在成功轮 `3d1a0544…` 生成 `report-20261230-02.txt` 一次（16,777,216 B，sha256 `6c664327…4ef20`），`deliver_artifact` 1 次；平台 artifact 文件与客户端右键“另存为”下载文件 SHA-256 均与源生成内容一致，重开会话仅 1 张文件卡。Gateway 在 13:26:58/13:27:12 记录 `delivery_stream_result_timeout` 后，Runtime `message_delivery` 的 ARTIFACT 与 TERMINAL 于 05:27:46 均更新为 `DELIVERED`（`delivered_at` 已写，`attempt_count=1`，attempt 行各 1），无重发、无重复卡；`control.artifact_delivery_audit` 1 行 `DELIVERED`。测试操作中首次真实模型 60 秒超时失败（未生成文件）及误发路径消息属测试污染，不改变成功轮一次生成/一张卡/一次业务答复核对。 | `.data/acceptance/testing-baseline-20261229/bldel26-recheck-device-20261230.json`、`screenshots/local-bldel26-*.png` |
+| 2026-12-30 | 工作区当前修复代码（本地 dev 栈，非隔离）；企微桌面 `fluxion测试 02 BOT`、真实模型 | 0075 dev 共享库 | BL-DEL-25 修后真机复验（16 MiB + P-15 单发、233 B 小文件 + P-15）；BL-DEL-27 客户端 5 件实发补记 | **BL-DEL-25 通过（真机主路径）**：16 MiB 文件与 P-15 一次发送，audit `RECEIVED` 1/1 16,777,216 B，`USER_MESSAGE` 含当次附件 artifact；Run `a50c2b03…` COMPLETED（约 8.9 s），仅 `read_attachment(limit=64)` 一次并读回首行 `B25S-7Q2-20261230 single 16MiB first line`，源文件/平台存储 SHA-256 均 `07cb9657…`，答复给出文件名/大小/首行，无取件超时或拆轮；233 B 小文件 + P-15 同样一次通过（Run `4eafa585…`，audit 1/1 233 B，首行短码一致）。**BL-DEL-27 客户端实发记录**：文件选择器多选 5 件与逐件附加 5 件各测一次，发送前输入区可见 5 张文件卡，发送后 Connector 均只收到 4 件（分别缺第 4、第 2 件），audit `RECEIVED` 4/4；当前企微桌面客户端会丢弃 1 件，平台只能处理实际收到的文件；平台 5 件可读/6 件整批拒绝仍以 WS 隔离探针记录为准。三份不同首行 16 MiB 与普通文字分支本轮未重跑。 | `.data/acceptance/testing-baseline-20261229/bldel25-recheck-device-20261230.json`、`bldel27-device-client-limit-20261230.json`、`screenshots/local-bldel25-*.png`、`screenshots/local-bldel27-five-*.png` |
+| 2026-12-30 | `94fbe2b5b` 加工作区未提交修复；隔离库 0075，真实 Console/Runtime 子进程、受控模型与故障注入 | 0075 隔离库 | BL-DEL-54（此前未执行的剩余 P1） | **通过**。步骤 1–2：旧 `report.txt`（4096 B）已发布可用并记录摘要；新运行生成同名 16 MiB 不同内容文件，在收集完成、登记预检被表锁阻塞时以等长不同内容原子替换工作区文件，登记以 `ARTIFACT_WRITE_FAILED`/“产物文件已变化”拒绝，无新 OUTPUT 产物与 outbound 文件，旧版摘要不变；另一次在复制阶段由故障注入暂停，真实 `POST /v1/runs/{id}/cancel` 后运行 `CANCELLED`，无新产物、无暂存残留、旧版仍可用。步骤 3（`bldel54-step3-evidence.json`）：真实 PG 0075 与真实产物目录，登记 commit 成功后调用方确认丢失（CancelledError），行与完整文件保留；全新 writer 以相同请求身份（同 run/相对路径/校验和）重新登记复用原 artifact id，仅 1 行 1 文件，内容逐字节等于新版，旧版保持不变。 | `.data/acceptance/testing-baseline-20261229/bldel54-evidence.json`、`bldel54-step3-evidence.json`；脚本与日志在 `remaining_20261230/` |
+| 2026-12-30 | `94fbe2b5b` 加工作区修改，企微协议探针、HTTP 媒体源、PostgreSQL 和 Redis | 0075 隔离库 | BL-DEL-25、27，另回归 BL-DEL-26 投递逻辑 | **自动化专项通过**。隔离验收 11 项通过。上限为 5 时，文字或首件先到、间隔 1.102 秒再送余件，7 件均整批拒绝。重复推送后审计仍记 7 件且无 Run。另以自动化测试核对同帧及分帧、配置上调及下调时的回执、迟到回执处理。未重测企微客户端实发和下载。 | `.data/acceptance/testing-baseline-20261229/baseline-regression-fixes-20261230.json` |
+| 2026-12-30 | `94fbe2b5b` 加工作区修复，企微协议 WS 探针、HTTP 媒体源、受控模型 | 0075 隔离库 | BL-DEL-25、26、27 修后复测 | **隔离验证通过，真机待复验**。16 MiB 单发可读，文字先到 12.732 秒、再等待取件 6 秒仍只执行一次。回发 16 MiB 时暂扣上传确认，文件与终态均由 UNKNOWN 核实为 DELIVERED，各尝试一次，32 个分片重组后与原件一致。5 件和 50 MiB 通过，6 件或多 1 字节均无 Run，随后 2 件正常。间隔 1.102 秒的 5 件合为一批。 | `.data/acceptance/testing-baseline-20261229/bldel25-26-27-fix-20261230.json` |
+| 2026-12-30 | `65b495d3e`、`94fbe2b5b`，独立容器、真实 WS 与 HTTP 媒体探针、受控模型 | 0073、0074 隔离库 | BL-DEL-27 数量、字节边界、恢复及跨帧延迟 | **失败**。50 MiB 单发可读，多 1 字节单发明确拒绝。连续分帧 5 件完整、6 件拒绝且无 Run，后续 2 件正常。同一 `mixed` 回调携带文字和 6 件或文字和超大件时，均先报拒绝再执行了一个无附件 Run，回复了业务结果。6 件审计只计 1 件。首件落盘后间隔 550 ms，未声明件数的 5 件拆成 1+4，后批遇到忙碌，明确写出 5 件则收齐。真机发送截图里第二张卡的位置变成了文字，疑似粘贴时覆盖，仍待复验。 | `.data/acceptance/testing-baseline-20261229/bldel22-25-26-27-recheck-20261230.json` |
+| 2026-12-30 | 真机原记录复核，另用 `65b495d3e`、`94fbe2b5b` 回放 | 0073 共享库只读，0073、0074 隔离库 | BL-DEL-22、25、26 | **22 通过**。重开后仅一条助手消息。**25 失败**。三份文件较文字晚登记约 10.2 至 12.7 秒，超过每阶段 5 秒的设置。含单发共四次取件到期。隔离回放首帧延迟 12.732 秒、取件延迟 6 秒，原设置复现，单独调整为每阶段 15 秒时同一 Run 读取成功。**26 下载通过，迟到回执未核实**。文件和终态在 Connector 均有匹配的最终送达回执，Gateway 与 Runtime 仍为 UNKNOWN，均只尝试一次。 | `.data/acceptance/testing-baseline-20261229/bldel22-25-26-27-recheck-20261230.json` |
 | 2026-12-30 | 当前工作区 HEAD `f81a6b5fc` + 未提交修改（本地 dev 栈，非隔离；01:07 重启加载 `scripts/dev.sh` 修正） | 0073（dev 共享库） | 企微真机补验：BL-DEL-22 重开、BL-DEL-25 16 MiB 同发/单发、BL-DEL-26 16 MiB 生成下载、BL-DEL-27 5/6 小文件边界尝试 | **BL-DEL-22 通过**：会话 `421726b1…` P-10 Run `d639c15c…` COMPLETED（约 22.6s），等待中仅 1 个进度气泡，完成后同一气泡显示“STREAM-P-10 完成”；切到智能机器人再切回后内容不变，canonical 仅 1 条 USER_MESSAGE + 1 条 ASSISTANT_MESSAGE。**BL-DEL-25 失败（P1）**：198 B 小文件+P-15 通过；单发 16 MiB 文件 UI 提示“附件取回超时，请稍后重发”，audit `FAILED/ATTACHMENT_FETCH_TIMEOUT`；三份 16 MiB 分别与 P-15 同发，文字均先建 Run 且 `attachments=[]`，约 10 秒后文件才到达并各自 `ATTACHMENT_FETCH_TIMEOUT`，模型答无附件（复现 F-01；校验值对照与 WS 探针未做）。**BL-DEL-26 主路径通过、回执 UNKNOWN**：临时技能生成 `report-20261230-01.txt` 16,777,216 B，源/平台 artifact/企微另存文件 SHA-256 均 `f30d322f…e0e3b5`；Run COMPLETED，UI 1 条业务答复+1 张文件卡，重开仍 1 张；ARTIFACT/TERMINAL delivery 因 `delivery_stream_result_timeout` 为 `UNKNOWN/DELIVERY_OUTCOME_UNKNOWN` attempt=1，无重试/重复卡。**BL-DEL-27 部分验证/未完成**：WeCom 桌面选择 5 个只推送 4 个（多次、含等 12/50s），一次拆成 1+3 两批；选择 6 个只推送 5 个（两次）；audit 均 RECEIVED，未到达平台超 5 整批拒绝路径；50 MiB/50 MiB+1、WS 探针与合法小文件恢复组未执行 | `.data/acceptance/testing-baseline-20261229/`（`bldel22-wecom-reopen-evidence-20261230.json`、`bldel25-evidence.json`、`bldel26-evidence.json`、`bldel27-evidence.json`、`screenshots/bldel2[2567]-*20261230.png`、`downloads/report-20261230-01.txt`） |
 | 2026-12-30 | `f81a6b5fc` 加工作区修改，双 Worker | 0073 隔离库 | BL-DEL-35 步骤 3，按实际时钟触发计划，受控模型、本机 OCR 与 WebChat HTTP | **专项通过**。计划仅执行一次，生成原图并用 `view_image` 读取。四片与原图对应区域逐像素一致，顺序去重后得到 TOP-A7K2、MID-Q9P4、BOT-Z3M8。禁图模型收到图片请求时返回 MODEL_IMAGE_UNSUPPORTED 和可读提示，未向模型发图。独立文字会话正常完成。未使用外部视觉模型或浏览器。 | `.data/acceptance/testing-baseline-20261229/bldel35-isolated-recheck.json` |
 | 2026-12-29 | 当前工作区 `f81a6b5fc` 加本地修复，旧 Worker 和依赖包来自 `3cc7ea459` | 0073 隔离库 | BL-DEL-15 第 4 步。Chrome 生产构建、双 Worker、受控模型、每分钟一次的智能计划，等待实际时钟 | **恢复通过**。23:30 首次执行成功。新增无默认值的可选声明后，23:31 旧 Worker 将 `schema/properties/api_key` 误判为禁用赋值，无执行。换回当前 Worker，点击恢复并刷新，原修订、配置版本、正文和时区未变，历史保留，无补跑。23:32 和 23:33 各完成一次，快照保留声明，无推送。仅切换 Worker 和相关包，计划由夹具创建。 | `.data/acceptance/testing-baseline-20261229/bldel15-isolated-recheck.json`、`screenshots/bldel15-isolated-history.png` |
@@ -617,6 +630,11 @@
 | 2026-12-29 | 当前工作区（本地 dev 栈，非隔离） | 0073 | BL-DEL-35 长图首次查看/重看（WebChat HTTP API + 真实模型，640×6000 PNG，步骤1–2；步骤3未执行） | **步骤 1–2 列表顺序与原图通过**：640×6000 PNG（48,938 B，sha256 `304653d2…`，顶/中/底码 TOP-A7K2/MID-Q9P4/BOT-Z3M8）上传后首次 Run `7f7f48d6` COMPLETED，正序列表每码一次，列表后的重叠说明再次提及 MID-Q9P4，整段回复未满足严格的各码一次；新客户端重开同会话发送“用 view_image 重看原图，按从下到上…”，Run `229db4ad` COMPLETED，工具审计 `view_image OK`，反向列出 BOT-Z3M8/MID-Q9P4/TOP-A7K2，附件下载 200/48,938 B/SHA-256 一致。**未执行**：智能计划用测试技能生成同图并 view_image 读取；禁用图片模型分支（需重启配置 MODEL_IMAGES）；未用浏览器 UI | `.data/acceptance/testing-baseline-20261229/bldel35-evidence.json` |
 
 ## 八、变更记录
+
+- 2026-12-30 补验 BL-DEL-54（步骤 1–2 隔离栈表锁篡改与暂停复制取消、步骤 3 真实 PG/产物目录 ACK 丢失与同身份恢复）；此前未执行的剩余 P1 全部补测。
+
+- 2026-12-30 补充未声明件数、两种到达顺序、超限尾件去重与批次中途变更上限的检查。
+- 2026-12-30 补充 BL-DEL-25 分阶段计时、BL-DEL-26 迟到回执核对，以及 BL-DEL-27 发送前检查、同帧与分帧对照。原始实发记录保留，平台超限路径以隔离复测记录为准。
 
 - 2026-12-30 企微真机补验：BL-DEL-22 重开确认通过；BL-DEL-25 单发与三份 16 MiB+P-15 均出现文字先到/文件迟到并 `ATTACHMENT_FETCH_TIMEOUT`，判失败；BL-DEL-26 生成/下载/摘要一致且重开仅一卡，但投递回执 `UNKNOWN`；BL-DEL-27 客户端选择 5/6 文件只送出 4/5 个并有拆批，平台超限整批拒绝未触达。证据 `.data/acceptance/testing-baseline-20261229/bldel22-wecom-reopen-evidence-20261230.json`、`bldel25-evidence.json`、`bldel26-evidence.json`、`bldel27-evidence.json`。
 

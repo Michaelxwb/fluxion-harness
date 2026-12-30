@@ -30,6 +30,7 @@ __all__ = [
     "STOP_RETENTION_SEC",
     "INBOUND_GROUP",
     "command_result_key",
+    "delivery_receipt_key",
     "inbound_batch_key",
     "inbound_batch_member_key",
     "inbound_batch_pending_key",
@@ -275,6 +276,14 @@ def outbound_dead_seen_key(identity: str) -> str:
 
 def command_result_key(command_id: UUID | str) -> str:
     return f"muad:im:outbound:result:{command_id}"
+
+
+def delivery_receipt_key(tenant_id: str, delivery_key: str, target_key: str | None = None) -> str:
+    """Connector 仲裁和 Gateway 核实必须指向同一租户、同一目标的回执。"""
+    identity = f"{tenant_id}:{delivery_key}"
+    if target_key is not None:
+        identity = f"{identity}:{target_key}"
+    return f"muad:im:delivery:{{{identity}}}"
 
 
 def outbound_cursor_key(tenant_id: str, bot_id: str) -> str:

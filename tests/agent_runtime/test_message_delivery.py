@@ -1183,3 +1183,106 @@ async def test_late_ack_after_expiry_cannot_overwrite_unknown(
     assert exc.value.code == ErrorCode.DELIVERY_LEASE_LOST
     row = await _row(delivery_runtime, enqueued.id)
     assert row.status == MESSAGE_UNKNOWN
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_unknown_reconciles_only_the_original_attempt_after_pump_restart(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant, expired: bool,
+) -> None:
+    row = await _enqueue(delivery_runtime, tenant)
+    service = MessageDeliveryService(lambda: delivery_runtime, _policy())
+    attempt = uuid.uuid4()
+    lease = await service.reserve(
+        tenant_id=tenant.tenant_id, message_key=row.message_key, target_key=row.target_key,
+        attempt_id=attempt,
+    )
+    if expired:
+        async with delivery_runtime.begin() as session:
+            await session.execute(sa.update(MessageDelivery).where(MessageDelivery.id == row.id)
+                                  .values(lease_until=datetime.now(UTC) - timedelta(seconds=1)))
+    else:
+        await service.ack(
+            tenant_id=tenant.tenant_id, delivery_id=row.id, message_key=row.message_key,
+            target_key=row.target_key, attempt_id=attempt, epoch=lease.lease_epoch,
+            outcome=MESSAGE_UNKNOWN, result={"reason": "timeout"},
+        )
+    requests: list[httpx.Request] = []
+
+    def receipt(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"code": "0", "data": {
+            "accepted": True, "delivered": True, "deduplicated": True, "outcome": "DELIVERED",
+        }})
+
+    client = GatewayDeliveryClient("http://gateway.test", transport=httpx.MockTransport(receipt))
+    pump = MessageDeliveryPump(
+        lambda: delivery_runtime, service, GatewayMessageDeliverySender(client), _pump_policy(),
+    )
+    try:
+        assert await pump.run_once() == 0
+        await pump.drain()
+    finally:
+        await pump.close()
+        await client.aclose()
+    assert [req.url.path for req in requests] == ["/internal/deliveries/receipt"]
+    body = DeliveryRequest.model_validate_json(requests[0].content)
+    assert (body.delivery_attempt_id, body.delivery_epoch) == (attempt, lease.lease_epoch)
+    assert (body.tenant_id, body.delivery_key, body.target_key) == (
+        tenant.tenant_id, row.message_key, row.target_key,
+    )
+    stored = await _row(delivery_runtime, row.id)
+    assert stored.status == MESSAGE_DELIVERED and stored.delivered_at and stored.attempt_count == 1
+    assert stored.delivery_result and stored.delivery_result["outcome"] == MESSAGE_DELIVERED
+    [original] = await _attempts(delivery_runtime, row.id)
+    assert original.status == MESSAGE_DELIVERED and original.error_code is None
+    assert original.result_json and original.result_json["initial_receipt"]["outcome"] == MESSAGE_UNKNOWN
+
+
+async def test_unverified_receipts_do_not_overwrite_newer_evidence_or_block_next_page(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant,
+) -> None:
+    service = MessageDeliveryService(lambda: delivery_runtime, _policy())
+    rows = [await _enqueue(delivery_runtime, tenant, attachments=files)
+            for files in ((), (_attachment(),), (), ())]
+    for row in rows:
+        attempt = uuid.uuid4()
+        lease = await service.reserve(
+            tenant_id=tenant.tenant_id, message_key=row.message_key, target_key=row.target_key,
+            attempt_id=attempt,
+        )
+        await service.ack(
+            tenant_id=tenant.tenant_id, delivery_id=row.id, message_key=row.message_key,
+            target_key=row.target_key, attempt_id=attempt, epoch=lease.lease_epoch,
+            outcome=MESSAGE_UNKNOWN, result={"reason": "timeout"},
+        )
+    calls: list[str] = []
+
+    async def receipt(request: httpx.Request) -> httpx.Response:
+        body = DeliveryRequest.model_validate_json(request.content)
+        calls.append(body.delivery_key)
+        if body.delivery_key == rows[0].message_key:
+            async with delivery_runtime.begin() as session:
+                await session.execute(sa.update(MessageDeliveryAttempt).where(
+                    MessageDeliveryAttempt.delivery_id == rows[0].id,
+                ).values(result_json={"reason": "newer evidence"}))
+        if body.delivery_key == rows[2].message_key:
+            raise httpx.ConnectError("unavailable")
+        return httpx.Response(200, json={"code": "0", "data": {
+            "accepted": True, "delivered": True, "deduplicated": True, "outcome": "DELIVERED",
+        }})
+
+    client = GatewayDeliveryClient("http://gateway.test", transport=httpx.MockTransport(receipt))
+    pump = MessageDeliveryPump(
+        lambda: delivery_runtime, service, GatewayMessageDeliverySender(client), _pump_policy(),
+    )
+    try:
+        for _ in rows:
+            assert await pump.run_once() == 0
+            await pump.drain()
+    finally:
+        await pump.close()
+        await client.aclose()
+    assert calls == [row.message_key for row in rows]
+    stored = [await _row(delivery_runtime, row.id) for row in rows]
+    assert [item.status for item in stored] == [MESSAGE_UNKNOWN] * 3 + [MESSAGE_DELIVERED]
+    assert all(item.attempt_count == 1 for item in stored)

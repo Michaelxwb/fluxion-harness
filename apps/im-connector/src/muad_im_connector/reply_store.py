@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
 from muad_contracts import DeliveryPart
-from muad_contracts.im import DeliveryCommand, reply_handoff_index_key
+from muad_contracts.im import DeliveryCommand, delivery_receipt_key, reply_handoff_index_key
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
@@ -104,6 +104,7 @@ redis.call('HSET', KEYS[1],
   'delivery_epoch', ARGV[2],
   'delivery_owner', ARGV[1],
   'delivery_command_id', ARGV[3],
+  'delivery_attempt_id', ARGV[10],
   'status', 'UNKNOWN',
   'bot_lease_epoch', ARGV[8],
   'intent_deadline_ms', tostring(now_ms + tonumber(ARGV[4]) * 1000))
@@ -542,18 +543,7 @@ class ReplyStore:
         )
         return _text(value) if value is not None else None
 
-    @staticmethod
-    def delivery_key(
-        tenant_id: str, delivery_key: str, target_key: str | None = None
-    ) -> str:
-        """投递回执键：同一逻辑投递键对**不同目标**必须各自仲裁。
-
-        单个 key 同时承载占位、续租、释放与确认；Hash tag 让所有操作落在同一 Redis Cluster slot。
-        """
-        identity = f"{tenant_id}:{delivery_key}"
-        if target_key is not None:
-            identity = f"{identity}:{target_key}"
-        return f"muad:im:delivery:{{{identity}}}"
+    delivery_key = staticmethod(delivery_receipt_key)
 
     async def delivery_receipt(
         self, *, tenant_id: str, delivery_key: str, target_key: str | None = None
@@ -579,6 +569,7 @@ class ReplyStore:
         delivery_epoch: int,
         command_id: str,
         bot_lease_epoch: int,
+        delivery_attempt_id: str = "",
         expected_epoch: str | None = None,
         expected_command_id: str | None = None,
         receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
@@ -599,6 +590,7 @@ class ReplyStore:
                 expected_command_id or "",
                 str(bot_lease_epoch),
                 fingerprint,
+                delivery_attempt_id,
             ],
         ) == 1
 

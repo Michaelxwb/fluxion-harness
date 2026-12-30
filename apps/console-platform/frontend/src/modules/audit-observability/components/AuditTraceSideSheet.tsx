@@ -18,7 +18,7 @@ import { PaginationFooter } from '../../../components/common/PaginationFooter';
 import { StatusTag } from '../../../components/common/StatusTag';
 import { auditActionLabel, auditStatusOptions } from '../auditLabels';
 import { useAuditList } from '../hooks/useAuditList';
-import type { AuditListQuery } from '../types';
+import { AUDIT_PAGE_SIZE_MAX, type AuditListItem, type AuditListQuery } from '../types';
 
 export interface AuditTraceSideSheetProps {
   /** 为 null 时不渲染。 */
@@ -26,9 +26,6 @@ export interface AuditTraceSideSheetProps {
   egressQuery?: AuditListQuery;
   onClose(): void;
 }
-
-/** 单条 Trace 的记录上限取列表 page_size 上限；超出时 footer 文案仍是真实总数。 */
-const TRACE_PAGE_SIZE = 100;
 
 export function AuditTraceSideSheet({ traceId, egressQuery, onClose }: AuditTraceSideSheetProps): JSX.Element | null {
   const { t } = useTranslation();
@@ -38,13 +35,12 @@ export function AuditTraceSideSheet({ traceId, egressQuery, onClose }: AuditTrac
     () => egressQuery ? { ...egressQuery, page } : ({
       view: 'detail',
       traceId: traceId ?? undefined,
-      page: 1,
-      pageSize: TRACE_PAGE_SIZE
+      page,
+      pageSize: AUDIT_PAGE_SIZE_MAX
     }),
     [egressQuery, page, traceId]
   );
-  const { items, total, loading, failed, reload } = useAuditList(query);
-  const statusOptions = auditStatusOptions(t);
+  const { items, page: loadedPage, pageSize, total, loading, failed, reload } = useAuditList(query);
 
   if (traceId === null && !egressQuery) {
     return null;
@@ -65,42 +61,48 @@ export function AuditTraceSideSheet({ traceId, egressQuery, onClose }: AuditTrac
         {!loading && !failed && items.length === 0 ? (
           <EmptyState title={t('audit.trace.empty')} />
         ) : null}
-        {items.length > 0 ? (
-          <ul className="audit-trace-list">
-            <li className="audit-trace-row audit-trace-head" aria-hidden="true">
-              <span>{t('audit.columns.time')}</span>
-              <span>{t('audit.columns.auditType')}</span>
-              <span>{t('audit.columns.action')}</span>
-              <span>{t('audit.columns.result')}</span>
-            </li>
-            {items.map((item) => (
-              <li key={item.auditId} className="audit-trace-row" data-testid={`audit-trace-row-${item.auditId}`}>
-                <DateTimeText value={item.occurredAt} />
-                <span className="audit-trace-type">
-                  <span className="audit-type-dot" data-kind={item.auditType} />
-                  {t(`audit.auditType.${item.auditType}`)}
-                </span>
-                <div className="audit-trace-action-cell">
-                  <div className="audit-trace-action" title={egressQuery ? item.target : auditActionLabel(t, item)}>
-                    {auditActionLabel(t, item)}
-                  </div>
-                  {item.businessTraceId && (
-                    <div className="audit-trace-business-id">
-                      <span>{t('run.egress.businessTraceId')}</span>
-                      <code>{item.businessTraceId}</code>
-                      <CopyButton value={item.businessTraceId} />
-                    </div>
-                  )}
-                </div>
-                <StatusTag status={item.resultStatus} options={statusOptions} />
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        {egressQuery && total > query.pageSize && (
-          <PaginationFooter page={page} pageSize={query.pageSize} total={total} onPageChange={setPage} />
+        {items.length > 0 && <TraceRows items={items} egress={Boolean(egressQuery)} />}
+        {total > pageSize && (
+          <PaginationFooter page={loadedPage} pageSize={pageSize} total={total} onPageChange={setPage} />
         )}
       </Tabs.TabPane>
     </DetailSideSheet>
+  );
+}
+
+function TraceRows({ items, egress }: { items: AuditListItem[]; egress: boolean }) {
+  const { t } = useTranslation();
+  const statusOptions = auditStatusOptions(t);
+  return (
+    <ul className="audit-trace-list">
+      <li className="audit-trace-row audit-trace-head" aria-hidden="true">
+        <span>{t('audit.columns.time')}</span>
+        <span>{t('audit.columns.auditType')}</span>
+        <span>{t('audit.columns.action')}</span>
+        <span>{t('audit.columns.result')}</span>
+      </li>
+      {items.map((item) => (
+        <li key={item.auditId} className="audit-trace-row" data-testid={`audit-trace-row-${item.auditId}`}>
+          <DateTimeText value={item.occurredAt} />
+          <span className="audit-trace-type">
+            <span className="audit-type-dot" data-kind={item.auditType} />
+            {t(`audit.auditType.${item.auditType}`)}
+          </span>
+          <div className="audit-trace-action-cell">
+            <div className="audit-trace-action" title={egress ? item.target : auditActionLabel(t, item)}>
+              {auditActionLabel(t, item)}
+            </div>
+            {item.businessTraceId && (
+              <div className="audit-trace-business-id">
+                <span>{t('run.egress.businessTraceId')}</span>
+                <code>{item.businessTraceId}</code>
+                <CopyButton value={item.businessTraceId} />
+              </div>
+            )}
+          </div>
+          <StatusTag status={item.resultStatus} options={statusOptions} />
+        </li>
+      ))}
+    </ul>
   );
 }

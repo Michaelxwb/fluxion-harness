@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -92,7 +93,7 @@ BACKGROUND_DELIVERY_METRIC = "im_background_delivery_total"
 DELIVERY_IN_FLIGHT_POLL_SEC = 0.1
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Reservation:
     """本次投递的占位：键 + **所有者 token**。
 
@@ -102,6 +103,7 @@ class _Reservation:
 
     key: str
     owner: str
+    command_id: UUID | None = None
 
 
 #: 占位句柄：存储 + 占位本身。发送路径只在持有它时才允许改这个键。
@@ -185,6 +187,60 @@ async def deliver(
     return ok(catalog, _result(outcome))
 
 
+@router.post("/receipt")
+async def delivery_receipt(
+    body: DeliveryRequest,
+    request: Request,
+    dedupe: DedupeStoreDep,
+    streams: DeliveryStreamsDep,
+    console: ConsoleClientDep,
+    gateway_tenant: GatewayTenantDep,
+    _internal: InternalServiceDep,
+) -> ApiResponse[Any]:
+    """只核实原尝试，禁止取得发送占位或发布新命令。"""
+    _require_gateway_tenant(body, gateway_tenant)
+    if not body.target_key or not body.delivery_attempt_id or (body.delivery_epoch or 0) <= 0:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    try:
+        record = await streams.delivery_receipt(body.tenant_id, body.delivery_key, body.target_key)
+        outcome = await _confirm_receipt(body, record, dedupe, console)
+    except (DeliveryStreamsError, DedupeStoreError, ValueError) as exc:
+        logger.warning("delivery_receipt_unverified error=%s", type(exc).__name__)
+        outcome = _UNKNOWN
+    return ok(request.app.state.message_catalog, _result(outcome))
+
+
+async def _confirm_receipt(
+    body: DeliveryRequest, record: Mapping[str, str], dedupe: DedupeStore, console: ConsoleClientDep,
+) -> DeliveryResponse:
+    if (
+        record.get("phase") != "final" or record.get("status") not in {"DELIVERED", "DEGRADED"}
+        or record.get("dispatched") != "1" or record.get("blocking") != "1"
+        or not record.get("delivery_owner")
+        or record.get("delivery_epoch") != str(body.delivery_epoch)
+        or record.get("delivery_attempt_id") != str(body.delivery_attempt_id)
+        or record.get("ordered_fingerprint") != delivery_fingerprint(body)
+    ):
+        return _UNKNOWN
+    command_id = UUID(record.get("delivery_command_id", ""))
+    parts = json.loads(record.get("parts", ""))
+    if not isinstance(parts, list) or (delivery_evidence(body)[0] and not parts):
+        return _UNKNOWN
+    outcome = _stream_envelope(body, {**record, "parts": parts})
+    if not outcome.delivered:
+        return _UNKNOWN
+    await _check_receiver(body, console)
+    key, fingerprint = _dedupe_key(body), _fingerprint(body)
+    expected = _cached_result(_UNKNOWN, fingerprint, command_id)
+    confirmed = _cached_result(outcome, fingerprint, command_id)
+    if not await dedupe.confirm(key, expected, confirmed, DELIVERY_DEDUPE_TTL_SEC):
+        return outcome if await dedupe.get_value(key) == confirmed else _UNKNOWN
+    await _audit_delivery(
+        console, body, outcome, route_key=record.get("route_key"), trace_id=current_trace_id() or "",
+    )
+    return outcome
+
+
 async def _check_receiver(body: DeliveryRequest, console: ConsoleClientDep) -> None:
     if body.route.channel in OUTBOUND_CHANNELS and not await ConsoleDeliveryPermission(
         console
@@ -196,15 +252,22 @@ async def _check_receiver(body: DeliveryRequest, console: ConsoleClientDep) -> N
         raise AppError(ErrorCode.FORBIDDEN)
 
 
+def _cached_result(outcome: DeliveryResponse, fingerprint: str, command_id: UUID | None) -> str:
+    record = outcome.model_dump(mode="json", exclude={"duplicate", "deduplicated"})
+    record["ordered_fingerprint"] = fingerprint
+    if command_id is not None:
+        record["command_id"] = str(command_id)
+    return delivered_value(record)
+
+
 async def _remember(
     held: _Held, delivery_key: str, fingerprint: str, outcome: DeliveryResponse
 ) -> None:
     dedupe, reservation = held
-    record = outcome.model_dump(mode="json", exclude={"duplicate", "deduplicated"})
-    record["ordered_fingerprint"] = fingerprint
+    value = _cached_result(outcome, fingerprint, reservation.command_id)
     try:
         if not await dedupe.mark(
-            reservation.key, reservation.owner, delivered_value(record), DELIVERY_DEDUPE_TTL_SEC
+            reservation.key, reservation.owner, value, DELIVERY_DEDUPE_TTL_SEC
         ):
             logger.warning("delivery_dedupe_mark_lost_ownership delivery_key=%s", delivery_key)
     except DedupeStoreError as exc:
@@ -332,6 +395,8 @@ async def _deliver_via_stream(
     command = await _build_command(body, catalog, settings_client)
     if not await _still_owned(held, body):
         return _UNKNOWN
+    _, reservation = held
+    reservation.command_id = command.command_id
     result = await _enqueue_and_wait(streams, command, wait_sec)
     if isinstance(result, DeliveryResponse):
         return result
@@ -635,6 +700,7 @@ async def _replay(
             raise ValueError("missing or unverified ordered receipt")
         if record.pop("ordered_fingerprint") != fingerprint:
             raise AppError(ErrorCode.IDEMPOTENCY_MISMATCH)
+        record.pop("command_id", None)
         outcome = _stored_outcome(record, body)
     except (DedupeStoreError, ValueError) as exc:
         logger.warning("delivery_replay_unverified key=%s error=%s", key, type(exc).__name__)

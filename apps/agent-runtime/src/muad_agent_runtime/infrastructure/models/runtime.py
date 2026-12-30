@@ -295,6 +295,11 @@ class MessageDelivery(StandardColumnsMixin, Base):
             postgresql_where=sa.text("status = 'PENDING'"),
         ),
         sa.Index(
+            "ix_message_delivery_unknown",
+            "update_time", "id",
+            postgresql_where=sa.text("status = 'UNKNOWN' AND is_deleted IS FALSE"),
+        ),
+        sa.Index(
             "ix_message_delivery_lease",
             "tenant_id",
             "lease_until",
@@ -356,7 +361,7 @@ class MessageDelivery(StandardColumnsMixin, Base):
     last_error_code: Mapped[str | None] = mapped_column(sa.String(64))
     last_error_message: Mapped[str | None] = mapped_column(sa.Text())
     fallback_url: Mapped[str | None] = mapped_column(sa.Text())
-    #: 首次 ack 回执：重放读取它，不重发、不重写。
+    #: 重放读取已核实的回执。UNKNOWN 核实成功时，尝试记录同时保留首次回执。
     delivery_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     delivered_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 

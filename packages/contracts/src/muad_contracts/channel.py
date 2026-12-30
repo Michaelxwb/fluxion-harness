@@ -73,7 +73,7 @@ class AttachmentRef(ContractModel):
 
 
 class AttachmentFailure(ContractModel):
-    """一个**没取到**的入站附件：不透明计数键 + 渠道中立原因码。
+    """未取到的入站附件：不透明计数键 + 渠道中立原因码。
 
     字节与原因码都在持有渠道连接的进程里产生（Connector）；上游拿到的仍是渠道中立词汇，
     不需要认识 URL/aes_key，也不能凭它重试取件（键只是 `message_id#index` 的计数标识）。
@@ -82,6 +82,10 @@ class AttachmentFailure(ContractModel):
     key: str = Field(min_length=1)
     code: str = Field(min_length=1)
     media_type: str | None = None
+    #: 整帧拒绝时按实际件数审计，避免按超限数量展开。单件省略以保持已封存快照不变。
+    count: int = Field(default=1, ge=1, exclude_if=lambda value: value == 1)
+    #: 仅数量超限时携带裁决当时的上限。未知值不写入已封存快照。
+    count_limit: int | None = Field(default=None, strict=True, ge=1, exclude_if=lambda value: value is None)
 
 
 class ChannelEnvelope(ContractModel):

@@ -64,6 +64,7 @@ from muad_contracts import (
 from muad_contracts.egress_identity import egress_operation_key
 from muad_contracts.skill_invocation import validate_skill_argv
 from muad_logging import get_logger
+from muad_logging.redaction import redact_text
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.shared_redis import MeteringUnavailable, SharedLimitExceeded
 from muad_platform_sdk.skill_access import SkillPlatformContext
@@ -739,7 +740,7 @@ def _result_text(
             "status": result.status.value,
             **skill_result_facts(result),
             "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stderr": redact_text(result.stderr),
             "result": result.result,
             "output_notice": result.output_notice,
             "output_truncated": result.output_truncated,

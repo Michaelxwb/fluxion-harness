@@ -99,6 +99,7 @@ from muad_contracts.skill_invocation import (
 )
 from muad_contracts.skill_results import SkillResultProfile, frozen_skill_result_contract
 from muad_logging import get_logger
+from muad_logging.redaction import redact_text
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.egress_attempt_audit import AttemptObserver
 from muad_platform_sdk.egress_ipc import InvocationEgressBroker, PlatformBaseURLLoader
@@ -750,7 +751,7 @@ class SkillToolSet:
                 error_payload["error"]["retryable"] = True
             if exc.result is not None:
                 error_payload["stdout"] = exc.result.stdout
-                error_payload["stderr"] = exc.result.stderr
+                error_payload["stderr"] = redact_text(exc.result.stderr)
                 error_payload["exit_code"] = exc.result.exit_code
                 error_payload["output_truncated"] = exc.result.output_truncated
             if exc.platform_sessions:
@@ -765,7 +766,7 @@ class SkillToolSet:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
         payload: dict[str, Any] = {
             "stdout": result.stdout,
-            "stderr": result.stderr,
+            "stderr": redact_text(result.stderr),
             "exit_code": result.exit_code,
             "duration_ms": result.duration_ms,
             "changed_files": list(result.changed_files),
@@ -1867,7 +1868,7 @@ def _execution_payload(
     payload: dict[str, Any] = {
         "status": result.status.value,
         "stdout": result.stdout,
-        "stderr": result.stderr,
+        "stderr": redact_text(result.stderr),
         "result": result.result,
         "duration_ms": result.duration_ms,
         "exit_code": result.exit_code,

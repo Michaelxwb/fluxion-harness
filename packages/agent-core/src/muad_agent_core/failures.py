@@ -119,6 +119,8 @@ def _common_hint(code: str, tool: str | None = None) -> _Hint | None:
         return _Hint("failure.COMMON_VALIDATION_ERROR", action_owner="USER")
     if code == "SKILL_RESOURCE_NOT_FOUND":
         return _Hint("failure.SKILL_RESOURCE_NOT_FOUND")
+    if code == "ATTACHMENT_PATH_INVALID":
+        return _Hint("failure.ATTACHMENT_PATH_INVALID", action_owner="USER")
     if code == "FORBIDDEN":
         return _Hint("failure.FORBIDDEN", action_owner="ADMIN")
     if code == "COMMON_NOT_FOUND":

@@ -18,6 +18,19 @@ def test_platform_auth_is_actionable_in_both_locales() -> None:
     assert "credential" in en.next_step
 
 
+@pytest.mark.parametrize(
+    "locale,action", [("zh-CN", "可访问的文件"), ("en-US", "file you can access")]
+)
+def test_invalid_attachment_path_has_safe_guidance(locale: str, action: str) -> None:
+    restricted = "draft-tests/private/data/companies.json"
+    hint = failure_hint(
+        "ATTACHMENT_PATH_INVALID", locale=locale, tool="deliver_artifact", detail={"path": restricted}
+    )
+    assert hint.known and hint.action_owner == "USER"
+    assert action in hint.next_step
+    assert restricted not in hint.title + hint.next_step
+
+
 def test_platform_configuration_codes_are_distinct() -> None:
     session = failure_hint("PLATFORM_SESSION_REQUIRED", locale="zh-CN")
     credential = failure_hint("CREDENTIAL_MISSING", locale="zh-CN")

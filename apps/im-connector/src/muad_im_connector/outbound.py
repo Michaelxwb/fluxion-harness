@@ -424,6 +424,7 @@ class _DeliveryAttempt(_SendFence):
             owner=self.owner,
             delivery_epoch=command.delivery_epoch or 0,
             command_id=str(command.command_id),
+            delivery_attempt_id=str(command.delivery_attempt_id or ""),
             bot_lease_epoch=self.lease.epoch,
             fingerprint=self.fingerprint,
             expected_epoch=retry.epoch if retry else None,

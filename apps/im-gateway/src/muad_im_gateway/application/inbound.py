@@ -1332,7 +1332,7 @@ class InboundPipeline:
                     media_type=next((graded[r.index][1].media_type for r in decision.rejected
                                      if r.code == ATTACHMENT_TYPE_NOT_ALLOWED), None),
                     require_complete=envelope.require_complete_attachments,
-                    limit=self._reply.inbound_batch_max_attachments,
+                    limit=MAX_ATTACHMENTS_PER_MESSAGE,
                 ),
             )
         if failures:
@@ -1377,7 +1377,8 @@ class InboundPipeline:
                     media_type=next((f.media_type for f in envelope.attachment_failures
                                      if f.code == ATTACHMENT_TYPE_NOT_ALLOWED), None),
                     require_complete=envelope.require_complete_attachments,
-                    limit=self._reply.inbound_batch_max_attachments,
+                    limit=next((f.count_limit for f in envelope.attachment_failures
+                                if f.code == ATTACHMENT_COUNT_EXCEEDED), None),
                 ),
             )
         if codes:
@@ -1390,7 +1391,7 @@ class InboundPipeline:
         await self._audit(
             envelope,
             outcome=outcome,
-            count=len(refs) + len(codes),
+            count=len(refs) + sum(failure.count for failure in envelope.attachment_failures),
             accepted=len(refs),
             total_bytes=total_bytes,
             reason_code=reason,
@@ -1422,7 +1423,9 @@ class InboundPipeline:
         elif code == ATTACHMENT_TOO_LARGE:
             args["limit"] = MAX_ATTACHMENT_BYTES
         elif code == ATTACHMENT_COUNT_EXCEEDED:
-            args["limit"] = limit or MAX_ATTACHMENTS_PER_MESSAGE
+            if limit is None:
+                return self._fixed("attachment_count_unspecified")
+            args["limit"] = limit
         return self._catalog.message(code, self._locale, args or None)
 
     def _receipt_text(

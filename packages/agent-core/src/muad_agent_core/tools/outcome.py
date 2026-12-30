@@ -678,6 +678,9 @@ def _last_json_object(text: str) -> dict[str, Any] | None:
     for line in reversed([line.strip() for line in text.splitlines() if line.strip()]):
         try:
             payload = json.loads(line)
+        except RecursionError:
+            # A diagnostic beyond the decoder limit cannot prove a successful or retryable result.
+            return None
         except ValueError:
             continue
         if isinstance(payload, dict):
@@ -914,7 +917,7 @@ def skill_result_outcome(
                     "(code/message/retryable) as the last stderr line; "
                     "the result cannot be verified."
                     if missing_envelope
-                    else message or stderr.strip()[:500]
+                    else redact_text(message) if message else redact_text(stderr.strip())[:500]
                 )
             ),
             exit_code=exit_code,

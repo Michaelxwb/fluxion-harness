@@ -5,14 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from muad_agent_core.tools import ToolRegistry
+from muad_agent_core.tools import ToolCall, ToolRegistry
+from muad_agent_runtime.application.attachments.output_service import (
+    OutputArtifactWriter,
+    OutputScope,
+    SkillOutputArtifactRegistrar,
+)
 from muad_agent_runtime.application.attachments.tools import AttachmentToolSet, resolve_workspace_file
-from muad_agent_tools.runtime.attachments import DELIVER_ARTIFACT_TOOL
+from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_tools.runtime.attachments import DELIVER_ARTIFACT_TOOL, READ_WORKSPACE_FILE_TOOL
 from muad_agent_tools.shared.attachments import (
     ATTACHMENT_NOT_FOUND,
     ATTACHMENT_PATH_INVALID,
     AttachmentToolError,
 )
+from muad_contracts import DeliveryRouteInput
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -59,6 +66,36 @@ def test_rejects_symlink_target_inside_protected_draft_entry(tmp_path: Path) -> 
     with pytest.raises(AttachmentToolError) as caught:
         resolve_workspace_file(workspace, "data/alias.md")
     assert caught.value.code == ATTACHMENT_PATH_INVALID
+
+
+@pytest.mark.parametrize("tool", [READ_WORKSPACE_FILE_TOOL, DELIVER_ARTIFACT_TOOL])
+async def test_live_draft_data_cannot_be_read_or_delivered(tmp_path: Path, tool: str) -> None:
+    workspace = _workspace(tmp_path)
+    draft = workspace / "draft-tests" / "second" / "data" / "companies.json"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("draft-only")
+    alias = workspace / "data" / "alias.json"
+    alias.symlink_to(draft)
+    assert alias.is_file()
+    store = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=store, session_factory=get_session_factory, scope=OutputScope("tenant-a", None, None)
+    )
+    registry = ToolRegistry()
+    AttachmentToolSet(
+        session_factory=get_session_factory, tenant_id="tenant-a", artifact_root=str(store),
+        workspace_dir=workspace, output_registrar=SkillOutputArtifactRegistrar(writer),
+        delivery_route=DeliveryRouteInput(channel="WEBCHAT", bot_id="webchat", external_user_id="user"),
+    ).register(registry)
+    handler = registry.get(tool).handler
+    assert handler is not None
+    for path in (draft, alias):
+        args = {"path": path.relative_to(workspace).as_posix()}
+        with pytest.raises(AttachmentToolError) as caught:
+            await handler(args, call=ToolCall(call_id="inspect", name=tool, arguments=args))
+        assert caught.value.code == ATTACHMENT_PATH_INVALID
+        assert "draft-only" not in str(caught.value)
+    assert not any(path.is_file() for path in store.rglob("*"))
 
 
 def test_raw_draft_prefix_is_rejected_even_if_symlink_points_to_data(tmp_path: Path) -> None:

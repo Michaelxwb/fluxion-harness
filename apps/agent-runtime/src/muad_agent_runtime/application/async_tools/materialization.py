@@ -8,6 +8,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
+from muad_agent_core.tools.result import redact_tool_diagnostics
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
@@ -575,7 +576,8 @@ async def _existing_results(
         if checksum != "sha256:" + hashlib.sha256(data).hexdigest() or size != len(data):
             raise ValueError("local result checksum mismatch")
         refs[key] = reference_payload(dict(
-            artifact_id=str(artifact_id), checksum=checksum, size=size, preview=preview or "",
+            artifact_id=str(artifact_id), checksum=checksum, size=size,
+            preview=redact_tool_diagnostics(preview or ""),
         ))
     return refs
 
@@ -613,9 +615,9 @@ async def materialize_local_round(
     factory: SessionFactory, run: RunRecord, events: dict[UUID, dict[str, Any]],
     writer: ArtifactResultWriter, budget: ToolResultBudget, inline_limit: int,
 ) -> dict[str, str]:
-    contents = {str(key): item["content"] for key, item in events.items()}
+    contents = {str(key): redact_tool_diagnostics(item["content"]) for key, item in events.items()}
     candidates = [
-        RoundCandidate(str(key), len(item["content"].encode()))
+        RoundCandidate(str(key), len(contents[str(key)].encode()))
         for key, item in events.items() if not item.get("inline_only")
     ]
     chosen = set(select_round_persists(
@@ -623,8 +625,8 @@ async def materialize_local_round(
         round_budget_bytes=budget.round_budget_bytes,
     ))
     selected = {
-        str(key): (item["tool_name"], item["content"]) for key, item in events.items()
-        if str(key) in chosen or len(item["content"].encode()) > inline_limit
+        str(key): (item["tool_name"], contents[str(key)]) for key, item in events.items()
+        if str(key) in chosen or len(contents[str(key)].encode()) > inline_limit
     }
     if not selected:
         return contents

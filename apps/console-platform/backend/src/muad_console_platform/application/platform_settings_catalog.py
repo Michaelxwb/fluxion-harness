@@ -104,24 +104,11 @@ _FIELD_META: dict[str, dict[str, Any]] = {
         "enum": sorted(code for code in holidays.list_supported_countries() if len(code) == 2),
         "effect_key": "settings.effect.schedule_workday_calendar",
     },
-    "im.progress_interval_sec": {"min": 1.0, "unit_key": "settings.unit.seconds"},
-    "im.inbound_batch_quiet_ms": {
-        "min": 100,
-        "max": 2000,
-        "unit_key": "settings.unit.ms",
-        "effect_key": "settings.effect.new_message",
-    },
-    "im.inbound_batch_max_wait_ms": {
-        "min": 500,
-        "max": 30000,
-        "unit_key": "settings.unit.ms",
-        "effect_key": "settings.effect.attachment_batch_wait",
-    },
-    "im.inbound_batch_max_attachments": {
-        "min": 1,
-        "max": 20,
-        "effect_key": "settings.effect.new_message",
-    },
+    "im.inbound_batch_quiet_ms": {"effect_key": "settings.effect.new_message"},
+    "im.inbound_batch_max_wait_ms": {"effect_key": "settings.effect.attachment_hint_wait"},
+    "im.inbound_batch_media_wait_ms": {"effect_key": "settings.effect.attachment_batch_wait"},
+    "im.inbound_batch_multi_quiet_ms": {"effect_key": "settings.effect.attachment_multi_quiet"},
+    "im.inbound_batch_max_attachments": {"effect_key": "settings.effect.new_message"},
     "mcp.max_tools_per_server": {"min": 1},
     "capacity.max_open_runs_per_tenant": {"effect_key": "settings.effect.new_admission"},
     "capacity.max_open_runs_per_user": {"effect_key": "settings.effect.new_admission"},
@@ -289,7 +276,7 @@ def _bounded_schema_metadata(
     upload_hard_cap: int | None,
 ) -> dict[str, dict[str, object]]:
     result: dict[str, dict[str, object]] = {}
-    for group_key in ("capacity", "model_pool", "webchat", "task", "schedule"):
+    for group_key in ("capacity", "model_pool", "webchat", "task", "schedule", "im"):
         for item in fields(getattr(defaults, group_key)):
             if "minimum" not in item.metadata:
                 continue

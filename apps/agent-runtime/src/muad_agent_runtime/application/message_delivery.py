@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal
 
@@ -43,6 +43,7 @@ from .delivery_lease import (
     DeliveryStates,
     LeaseGrant,
     LeaseSnapshot,
+    validate_delivery_result,
 )
 from .message_delivery_wake import notify_message_delivery_on_commit
 
@@ -593,44 +594,72 @@ async def settle_expired_deliveries(
     )
     if not rows:
         return 0
-    ids = [row.id for row in rows]
-    settled = list(
-        await session.scalars(
-            sa.update(MessageDelivery)
-            .where(
-                MessageDelivery.id.in_(ids),
-                MessageDelivery.status == MESSAGE_DELIVERING,
-                MessageDelivery.lease_until < now_expr,
-            )
-            .values(
-                status=MESSAGE_UNKNOWN,
-                last_error_code=DELIVERY_LEASE_EXPIRED,
-                last_error_message="delivery lease expired without a trusted receipt",
-                lease_owner=None,
-                lease_until=None,
-                update_time=now_expr,
-            )
-            .returning(MessageDelivery.id)
-            .execution_options(synchronize_session=False)
+    settled_at = now or await database_now(session)
+    reason = "delivery lease expired without a trusted receipt"
+    result = {"code": DELIVERY_LEASE_EXPIRED, "reason": reason}
+    for row in rows:
+        # 清租约前保留本次身份，尤其不能沿用上次 NOT_SENT 的回执。
+        row.delivery_result = {
+            "outcome": MESSAGE_UNKNOWN, "attempt": row.attempt_count, "attempt_id": row.lease_owner,
+            "lease_epoch": row.lease_epoch, "acked_at": settled_at.isoformat(),
+            "result": result,
+        } if row.lease_owner else None
+        row.status = MESSAGE_UNKNOWN
+        row.last_error_code, row.last_error_message = DELIVERY_LEASE_EXPIRED, reason
+        row.lease_owner, row.lease_until = None, None
+        row.update_time = settled_at
+    await session.execute(
+        sa.update(MessageDeliveryAttempt)
+        .where(
+            MessageDeliveryAttempt.delivery_id.in_([row.id for row in rows]),
+            MessageDeliveryAttempt.status == MESSAGE_DELIVERING,
         )
+        .values(
+            status=MESSAGE_UNKNOWN, error_code=DELIVERY_LEASE_EXPIRED, error_message=reason,
+            result_json=result, finished_at=settled_at, update_time=settled_at,
+        )
+        .execution_options(synchronize_session=False)
     )
-    if settled:
-        await session.execute(
-            sa.update(MessageDeliveryAttempt)
-            .where(
-                MessageDeliveryAttempt.delivery_id.in_(settled),
-                MessageDeliveryAttempt.status == MESSAGE_DELIVERING,
-            )
-            .values(
-                status=MESSAGE_UNKNOWN,
-                error_code=DELIVERY_LEASE_EXPIRED,
-                error_message="delivery lease expired without a trusted receipt",
-                finished_at=now_expr,
-                update_time=now_expr,
-            )
-            .execution_options(synchronize_session=False)
-        )
-    return len(settled)
+    return len(rows)
+
+
+async def confirm_unknown_delivery(
+    session: AsyncSession, original: MessageDelivery, receipt: DeliveryReceipt,
+    *, outcome: Literal["DELIVERED", "DEGRADED"], result: Mapping[str, JsonValue] | None,
+) -> bool:
+    """核实期间不持锁。只推进查询前的同一份 UNKNOWN 和同一尝试，保留首次回执。"""
+    row = await _lock_by_id(
+        session, tenant_id=original.tenant_id, delivery_id=original.id,
+        message_key=original.message_key, target_key=original.target_key,
+    )
+    if (
+        outcome not in (MESSAGE_DELIVERED, MESSAGE_DEGRADED)
+        or row.status != MESSAGE_UNKNOWN or row.is_deleted or row.delivered_at is not None
+        or row.lease_owner is not None or row.lease_until is not None
+        or row.update_time != original.update_time or row.delivery_result != original.delivery_result
+        or row.route_json != original.route_json or row.payload_json != original.payload_json
+        or row.attempt_count != receipt.attempt or row.lease_epoch != receipt.lease_epoch
+        or receipt.outcome != MESSAGE_UNKNOWN or _snapshot(row).receipt != receipt
+    ):
+        return False
+    attempt = await session.scalar(
+        sa.select(MessageDeliveryAttempt).where(
+            MessageDeliveryAttempt.tenant_id == row.tenant_id,
+            MessageDeliveryAttempt.delivery_id == row.id,
+            MessageDeliveryAttempt.attempt_no == receipt.attempt,
+            MessageDeliveryAttempt.lease_epoch == receipt.lease_epoch,
+            MessageDeliveryAttempt.status == MESSAGE_UNKNOWN,
+            MessageDeliveryAttempt.is_deleted.is_(False),
+        ).with_for_update()
+    )
+    if attempt is None or attempt.result_json != (receipt.result or {}):
+        return False
+    now = await database_now(session)
+    confirmed = replace(receipt, outcome=outcome, acked_at=now, result=validate_delivery_result(result))
+    _apply_ack(row, outcome, receipt=confirmed, now=now, next_attempt_at=None)
+    _finish_attempt(attempt, receipt=confirmed, now=now, state=outcome)
+    attempt.result_json = {**(confirmed.result or {}), "initial_receipt": receipt.to_json()}
+    return True
 
 
 def delivery_payload_of(row: MessageDelivery) -> MessageDeliveryPayload:
@@ -729,6 +758,7 @@ def _apply_ack(
         fallback = result.get("fallback_url")
         row.fallback_url = fallback if isinstance(fallback, str) else None
         row.last_error_code = "DEGRADED"
+        row.last_error_message = None
     elif state == MESSAGE_PENDING:
         row.last_error_code = _error_code(result, "NOT_SENT")
         row.last_error_message = _error_message(result)
@@ -791,23 +821,20 @@ async def _close_attempt(
         )
         .with_for_update()
     )
-    result = receipt.result or {}
     if attempt is None:
-        session.add(
-            MessageDeliveryAttempt(
-                tenant_id=row.tenant_id,
-                delivery_id=row.id,
-                attempt_no=receipt.attempt,
-                lease_epoch=receipt.lease_epoch,
-                status=state,
-                error_code=_error_code(result, state) if state != MESSAGE_DELIVERED else None,
-                error_message=_error_message(result),
-                result_json=dict(result),
-                started_at=receipt.acked_at,
-                finished_at=now,
-            )
+        attempt = MessageDeliveryAttempt(
+            tenant_id=row.tenant_id, delivery_id=row.id, attempt_no=receipt.attempt,
+            lease_epoch=receipt.lease_epoch, started_at=receipt.acked_at,
         )
-        return
+        session.add(attempt)
+    _finish_attempt(attempt, receipt=receipt, now=now, state=state)
+
+
+def _finish_attempt(
+    attempt: MessageDeliveryAttempt, *, receipt: DeliveryReceipt, now: datetime, state: str,
+) -> None:
+    result = receipt.result or {}
+    attempt.update_time = now
     attempt.status = state
     attempt.result_json = dict(result)
     attempt.error_code = _error_code(result, state) if state != MESSAGE_DELIVERED else None

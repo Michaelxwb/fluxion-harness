@@ -70,15 +70,34 @@ class _Batch:
 
     @property
     def media_count(self) -> int:
-        return sum(m.frame.media_count for m in self.members.values() if m.frame.kind == FRAME_MEDIA)
+        return sum(m.failure.count if m.failure else m.frame.media_count
+                   for m in self.members.values() if m.frame.kind == FRAME_MEDIA)
+
+    @property
+    def expected(self) -> int:
+        return max(m.frame.expected_media_count for m in self.members.values())
+
+    @property
+    def over_limit(self) -> bool:
+        return self.media_count > self.settings.max_attachments
 
     def update_quiet_window(self, now: float) -> None:
-        expected = self.primary().frame.expected_media_count
-        if (self.wait_for_media or (expected and self.media_count < expected)
+        if not self.over_limit and (self.wait_for_media or self.media_count < self.expected
                 or any(m.status == "PENDING" for m in self.members.values())):
             self.quiet_until = None
         else:
-            self.quiet_until = now + self.settings.quiet_ms / 1000
+            quiet_ms = self.settings.quiet_ms
+            if any(m.frame.multiple_media for m in self.members.values()):
+                quiet_ms = max(quiet_ms, self.settings.multi_quiet_ms)
+            self.quiet_until = now + quiet_ms / 1000
+
+    def extend_overflow(self, frame: BatchFrame) -> None:
+        for member in self.members.values():
+            failure = member.failure
+            if failure and failure.code == "ATTACHMENT_COUNT_EXCEEDED":
+                member.failure = failure.model_copy(update={"count": failure.count + frame.media_count})
+                return
+        raise ValueError("overflow batch lacks its count rejection")
 
 
 class InboundBatchCoordinator:
@@ -97,6 +116,7 @@ class InboundBatchCoordinator:
         self._batches: dict[str, _Batch] = {}
         self._active: dict[str, _Batch] = {}
         self._member_index: dict[tuple[str, str, str], str] = {}
+        self._registering: set[tuple[BatchLease, tuple[str, str, str]]] = set()
         self._stopped = False
 
     @property
@@ -107,22 +127,44 @@ class InboundBatchCoordinator:
     def pending_count(self) -> int:
         return len(self._active)
 
-    def remaining(self, frame: BatchFrame) -> float | None:
+    def _open_batch(self, frame: BatchFrame) -> _Batch | None:
         batch = self._active.get(self._member_index.get(self._identity(frame), ""))
-        if batch is None or batch.sealed or not self._current(frame, batch.lease):
+        if batch is None or batch.sealed or batch.over_limit or not self._current(frame, batch.lease):
             return None
-        return max(0.0, batch.deadline - self._clock())
+        return batch
+
+    def remaining(self, frame: BatchFrame) -> float | None:
+        batch = self._open_batch(frame)
+        return max(0.0, batch.deadline - self._clock()) if batch else None
+
+    def attachment_limit(self, frame: BatchFrame) -> int | None:
+        batch = self._open_batch(frame)
+        return batch.settings.max_attachments if batch else None
 
     def _current(self, frame: BatchFrame, lease: BatchLease) -> bool:
         return self._lease(frame.tenant_id, frame.bot_id) == lease
 
     async def register(
         self, frame: BatchFrame, settings: BatchSettings, *, wait_for_media: bool = False,
-        on_retry: asyncio.Event | None = None,
+        initial_wait_ms: int | None = None, on_retry: asyncio.Event | None = None,
     ) -> bool:
         lease = self._lease(frame.tenant_id, frame.bot_id)
         if self._stopped or lease is None:
             return False
+        # 超限尾帧不驻留成员表。查询去重键至绑定成功之间，同一租约也只能登记一次。
+        registration = (lease, self._identity(frame))
+        if registration in self._registering:
+            return False
+        self._registering.add(registration)
+        try:
+            return await self._register(frame, settings, lease, wait_for_media, initial_wait_ms, on_retry)
+        finally:
+            self._registering.remove(registration)
+
+    async def _register(
+        self, frame: BatchFrame, settings: BatchSettings, lease: BatchLease, wait_for_media: bool,
+        initial_wait_ms: int | None, on_retry: asyncio.Event | None,
+    ) -> bool:
         if await self._duplicate(frame, lease):
             return False
         route = frame.route
@@ -131,7 +173,7 @@ class InboundBatchCoordinator:
             if batch is None:
                 if len(self._active) >= self._capacity:
                     raise RuntimeError("inbound batch capacity exceeded")
-                batch = self._new_batch(settings, route, lease)
+                batch = self._new_batch(settings, route, lease, initial_wait_ms)
                 batch.wait_for_media = wait_for_media and frame.kind == FRAME_TEXT
             async with batch.lock:
                 if batch.lease != lease or not self._current(frame, lease):
@@ -148,19 +190,23 @@ class InboundBatchCoordinator:
                 if batch.sealed:
                     batch.wake.set()
                 else:
-                    self._add_member(batch, frame, now)
-                    if not await self._save(batch):
+                    overflow_id = self._add_member(batch, frame, now)
+                    if not await self._save(batch, overflow_id=overflow_id):
                         return False
-                    if not batch.sealed:
-                        return not batch.suspended and self._current(frame, lease)
+                    return not batch.over_limit and not batch.suspended and self._current(frame, lease)
             # 旧批次由自己的定时器发布。释放锁后再等，下一次登记重新取当前路由。
             await batch.wait_released(on_retry)
             if batch.suspended or frame.message_id in batch.members:
                 return False
         return False
 
-    def _add_member(self, batch: _Batch, frame: BatchFrame, now: float) -> None:
-        if batch.wait_for_media and frame.kind == FRAME_MEDIA:
+    def _add_member(self, batch: _Batch, frame: BatchFrame, now: float) -> str | None:
+        if frame.kind == FRAME_MEDIA and batch.over_limit:
+            batch.extend_overflow(frame)
+            batch.update_quiet_window(now)
+            batch.wake.set()
+            return frame.message_id
+        if frame.kind == FRAME_MEDIA and batch.members and not batch.media_count:
             # 仅首个媒体可以切换一次期限。新截止点随本次登记写入 journal。
             batch.wait_for_media = False
             batch.deadline = now + batch.settings.max_wait_ms / 1000
@@ -171,21 +217,23 @@ class InboundBatchCoordinator:
         self._batches[batch.route] = batch
         self._active[batch.id] = batch
         self._member_index[self._identity(frame)] = batch.id
-        if frame.kind == FRAME_MEDIA and batch.media_count > batch.settings.max_attachments:
-            member.failure = AttachmentFailure(key=f"{frame.message_id}#overflow",
-                                               code="ATTACHMENT_COUNT_EXCEEDED")
+        if frame.kind == FRAME_MEDIA and batch.over_limit:
+            member.failure = AttachmentFailure(
+                key=f"{frame.message_id}#overflow", code="ATTACHMENT_COUNT_EXCEEDED", count=frame.media_count,
+                count_limit=batch.settings.max_attachments,
+            )
             member.status = "FAILED"
-            self._seal(batch, "count_limit")
-        else:
-            batch.update_quiet_window(now)
+        batch.update_quiet_window(now)
         self._arm(batch)
+        return None
 
     async def complete(self, event: InboundEvent) -> None:
         identity = (event.tenant_id, event.bot_id, event.external_message_id)
         await self._settle(identity, event)
 
     async def fail(self, frame: BatchFrame, code: str) -> None:
-        await self._settle(self._identity(frame), AttachmentFailure(key=f"{frame.message_id}#0", code=code))
+        failure = AttachmentFailure(key=f"{frame.message_id}#0", code=code, count=frame.media_count)
+        await self._settle(self._identity(frame), failure)
 
     async def _settle(
         self, identity: tuple[str, str, str], result: InboundEvent | AttachmentFailure,
@@ -209,7 +257,8 @@ class InboundBatchCoordinator:
             else:
                 member.event = result
                 member.status = "FAILED" if result.attachment_failures else "READY"
-            batch.update_quiet_window(now)
+            if not batch.over_limit:
+                batch.update_quiet_window(now)
             batch.wake.set()
             await self._save(batch)
 
@@ -330,10 +379,13 @@ class InboundBatchCoordinator:
             self._resume(record, lease)
         return True
 
-    def _new_batch(self, settings: BatchSettings, route: str, lease: BatchLease) -> _Batch:
+    def _new_batch(
+        self, settings: BatchSettings, route: str, lease: BatchLease, initial_wait_ms: int | None = None,
+    ) -> _Batch:
+        wait_ms = settings.max_wait_ms if initial_wait_ms is None else initial_wait_ms
         return _Batch(id=uuid.uuid4().hex, settings=settings, route=route, lease=lease,
-                      deadline=self._clock() + settings.max_wait_ms / 1000,
-                      deadline_at=datetime.now(UTC) + timedelta(milliseconds=settings.max_wait_ms))
+                      deadline=self._clock() + wait_ms / 1000,
+                      deadline_at=datetime.now(UTC) + timedelta(milliseconds=wait_ms))
 
     @staticmethod
     def _identity(frame: BatchFrame) -> tuple[str, str, str]:
@@ -354,7 +406,9 @@ class InboundBatchCoordinator:
                     # 文字已随登记持久化，接管时无需取件。
                     member.status = "READY"
                     continue
-                member.failure = AttachmentFailure(key=f"{member.frame.message_id}#0", code=code)
+                member.failure = AttachmentFailure(
+                    key=f"{member.frame.message_id}#0", code=code, count=member.frame.media_count,
+                )
                 member.status = "FAILED"
         batch.sealed, batch.reason = True, reason
         batch.event = self._merge(batch, code)
@@ -367,11 +421,12 @@ class InboundBatchCoordinator:
         failures.extend(m.failure for m in batch.members.values() if m.failure is not None)
         failures = list({f.key: f for f in failures}.values())
         attachments = tuple(ref for event in events for ref in event.attachments)
-        expected = primary.frame.expected_media_count
-        received = len(attachments) + len(failures)
+        expected = max(batch.expected, batch.media_count)
+        received = len(attachments) + sum(f.count for f in failures)
         if expected > batch.settings.max_attachments and not failures:
             failures.append(AttachmentFailure(
                 key=f"{primary.frame.message_id}#overflow", code="ATTACHMENT_COUNT_EXCEEDED",
+                count=expected - received, count_limit=batch.settings.max_attachments,
             ))
         elif received < expected <= batch.settings.max_attachments:
             failures.extend(
@@ -392,10 +447,12 @@ class InboundBatchCoordinator:
             attachment_keys=tuple(f.key for f in failures), attachment_failures=tuple(failures),
             reply_ref=primary.frame.reply_ref,
             received_at=primary.event.received_at if primary.event is not None else primary.frame.received_at,
-            require_complete_attachments=len(batch.members) > 1 or expected > 0,
+            require_complete_attachments=expected > 1 or (expected > 0 and bool(text.strip())),
         )
 
-    async def _save(self, batch: _Batch, *, published: bool = False) -> bool:
+    async def _save(
+        self, batch: _Batch, *, published: bool = False, overflow_id: str | None = None,
+    ) -> bool:
         frame = batch.primary().frame
         if batch.suspended or not self._current(frame, batch.lease):
             self._suspend(batch, "lease_changed")
@@ -405,7 +462,7 @@ class InboundBatchCoordinator:
             state="PUBLISHED" if published else ("PUBLISHING" if batch.sealed else "PENDING"),
             primary_message_id=frame.message_id, members=tuple(batch.members),
             member_states=tuple(batch.members.values()), settings=batch.settings,
-            deadline_at=batch.deadline_at, event=batch.event)
+            deadline_at=batch.deadline_at, event=batch.event, overflow_id=overflow_id)
         try:
             await self._journal.save(tenant_id=frame.tenant_id, bot_id=frame.bot_id,
                                      lease=batch.lease, payload=record)

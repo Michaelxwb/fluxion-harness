@@ -227,16 +227,26 @@ class ImSettings:
 
     #: 状态行与计时器的刷新节拍。与正文合并窗口共用「同一会话 30 条/分钟」的额度，
     #: 所以两者都取 2s（≈30 帧/分钟的上限，靠出站侧的最小时距兜底）。
-    progress_interval_sec: float = 2.0
+    progress_interval_sec: float = field(default=2.0, metadata={"minimum": 1.0, "unit": "seconds"})
     #: 同一路由成员全部就绪后的静默时间，受当前阶段剩余时间约束。
     inbound_batch_quiet_ms: int = field(
         default=300,
         metadata={"minimum": 100, "maximum": 2000, "unit": "ms"},
     )
-    #: 每阶段上限。明确要求处理随附文件时先等首帧，再限时排队与取件，总计至多两倍。
+    #: 无法确定是否指本条消息时，短暂等待可能随文字到来的首个附件。
     inbound_batch_max_wait_ms: int = field(
         default=5000,
         metadata={"minimum": 500, "maximum": 30000, "unit": "ms"},
+    )
+    #: 明确需要随附文件时用于首帧等待，首个媒体到达后另计一次排队和取件期限。
+    inbound_batch_media_wait_ms: int = field(
+        default=30000,
+        metadata={"minimum": 500, "maximum": 60000, "unit": "ms"},
+    )
+    #: “逐个读取”等没有指定数量的多件请求需要等待后续媒体帧。
+    inbound_batch_multi_quiet_ms: int = field(
+        default=1500,
+        metadata={"minimum": 100, "maximum": 5000, "unit": "ms"},
     )
     #: 单批最多附件数；达到上限后停止接收，超限整批拒绝并提示分批。
     inbound_batch_max_attachments: int = field(
@@ -824,20 +834,13 @@ def _validate_locale(locale: LocaleSettings) -> None:
 
 
 def _validate_im(im: ImSettings) -> None:
-    _at_least("im.progress_interval_sec", im.progress_interval_sec, 1.0)
-    for path, value, minimum, maximum in (
-        ("im.inbound_batch_quiet_ms", im.inbound_batch_quiet_ms, 100, 2000),
-        ("im.inbound_batch_max_wait_ms", im.inbound_batch_max_wait_ms, 500, 30000),
-        ("im.inbound_batch_max_attachments", im.inbound_batch_max_attachments, 1, 20),
-    ):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise PlatformSettingsError(f"{path} 必须是整数")
-        if not minimum <= value <= maximum:
-            raise PlatformSettingsError(f"{path} 必须是 [{minimum}, {maximum}] 内的整数")
+    _validate_bounded_settings("im", im)
     if im.inbound_batch_quiet_ms >= im.inbound_batch_max_wait_ms:
         raise PlatformSettingsError(
             "im.inbound_batch_quiet_ms 必须小于 im.inbound_batch_max_wait_ms"
         )
+    if max(im.inbound_batch_quiet_ms, im.inbound_batch_multi_quiet_ms) >= im.inbound_batch_media_wait_ms:
+        raise PlatformSettingsError("im.inbound_batch_media_wait_ms 必须大于两个静默窗口")
 
 
 def _validate_mcp(mcp: McpSettings) -> None:
@@ -846,7 +849,7 @@ def _validate_mcp(mcp: McpSettings) -> None:
 
 def _validate_bounded_settings(
     name: str,
-    settings: CapacitySettings | ModelPoolSettings | ScheduleSettings | WebchatSettings,
+    settings: CapacitySettings | ImSettings | ModelPoolSettings | ScheduleSettings | WebchatSettings,
 ) -> None:
     """同时保护解析输入和直接构造的 dataclass；有限范围也拒绝 NaN/Infinity。"""
     for item in fields(settings):

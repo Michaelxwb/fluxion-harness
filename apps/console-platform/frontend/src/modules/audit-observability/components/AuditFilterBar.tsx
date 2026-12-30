@@ -77,17 +77,18 @@ function withSelection(options: readonly string[] = [], selected?: string): stri
 }
 
 function toIsoStart(value: Date | null | undefined): string | undefined {
-  return value ? value.toISOString() : undefined;
+  if (!value) return undefined;
+  const start = new Date(value);
+  start.setHours(0, 0, 0, 0);
+  return start.toISOString();
 }
 
-/** dateRange 的结束日是当天 00:00；审计时间区间「起止含端点」须含结束日整天。 */
+/** 审计闭区间按本地日历取次日零点前一微秒。Date 只到毫秒，补齐 PostgreSQL 的剩余三位。 */
 function toIsoEndOfDay(value: Date | null | undefined): string | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const end = new Date(value);
-  end.setHours(23, 59, 59, 999);
-  return end.toISOString();
+  if (!value) return undefined;
+  const next = new Date(value);
+  next.setHours(24, 0, 0, 0);
+  return new Date(next.getTime() - 1).toISOString().replace('Z', '999Z');
 }
 
 export function AuditFilterBar(props: AuditFilterBarProps) {

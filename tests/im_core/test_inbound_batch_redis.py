@@ -164,20 +164,32 @@ async def test_restart_keeps_original_primary_and_failure_boundary(
 
 
 @pytest.mark.parametrize("already_sent", [False, True])
+@pytest.mark.parametrize("overflow", [False, True])
 async def test_takeover_replays_sealed_snapshot_without_media_count_once(
-    batch_redis: RedisClient, already_sent: bool,
+    batch_redis: RedisClient, already_sent: bool, overflow: bool,
 ) -> None:
     journal = RedisBatchJournal(batch_redis)
     frame, event = _frame("m", text="hello"), _event("m", text="hello")
+    member = BatchMember(frame=frame, status="READY")
+    if overflow:
+        failure = AttachmentFailure(key="m#overflow", code="ATTACHMENT_COUNT_EXCEEDED", count=7)
+        member = BatchMember(
+            frame=replace(frame, kind="media", media_count=7), status="FAILED", failure=failure,
+        )
+        event = event.model_copy(update={
+            "attachment_failures": (failure,), "attachment_keys": (failure.key,),
+            "require_complete_attachments": True,
+        })
     record = BatchRecord(
         batch_id="sealed", state="PUBLISHING", primary_message_id="m", members=("m",),
-        member_states=(BatchMember(frame=frame, status="READY"),), event=event,
+        member_states=(member,), event=event,
         settings=BatchSettings(1000, 2000, 5), deadline_at=frame.received_at,
     )
     await _save(journal, record)
     snapshot = record.model_dump_json(
         exclude={"member_states": {"__all__": {"frame": {"expected_media_count"}}}},
     )
+    assert "count_limit" not in snapshot
     assert await batch_redis.get(inbound_batch_key("tenant", "bot", "sealed")) == snapshot
     if already_sent:
         publisher = InboundPublisher(batch_redis, shards=1, stream_maxlen=100, lost_after_sec=60)
@@ -443,3 +455,32 @@ async def test_full_direct_publication_survives_takeover_before_later_messages(
     assert old and original == {"event": "unread"}
     assert InboundEvent.model_validate_json(published["event"]) == event
     assert not await journal.unfinished(tenant_id="tenant", bot_id="bot")
+
+
+async def test_recovery_preserves_overflow_count_and_tail_bindings(batch_redis: RedisClient) -> None:
+    first = _coordinator(batch_redis)
+    settings = BatchSettings(1000, 5000, 1)
+    await first.register(_frame("text", text="read"), settings)
+    await first.register(_frame("one", media=True), settings)
+    await first.complete(_event("one", attachments=(_ref("a.pdf"),)))
+    await first.register(_frame("two", media=True), settings)
+    tail = replace(_frame("tail", media=True), media_count=2)
+    assert not await first.register(tail, settings)
+    assert not await first.register(tail, settings)
+    await first.suspend_bot("tenant", "bot")
+    journal = RedisBatchJournal(batch_redis)
+    pending, = await journal.unfinished(tenant_id="tenant", bot_id="bot")
+    assert pending.members == ("text", "one", "two")
+    assert await journal.member_batch(tenant_id="tenant", bot_id="bot", message_id="tail") == pending.batch_id
+
+    second = _coordinator(batch_redis)
+    await second.recover("tenant", "bot")
+    await second.flush_route(tail, "command")
+    assert not await second.register(tail, settings)
+    await second.flush_all()
+    [(_, fields)] = await batch_redis.xrange(inbound_stream_key(_event("text"), shards=1))
+    event = InboundEvent.model_validate_json(fields["event"])
+    assert event.require_complete_attachments and len(event.attachments) == 1
+    failure, = event.attachment_failures
+    assert (failure.code, failure.count) == ("ATTACHMENT_COUNT_EXCEEDED", 3)
+    assert failure.count_limit == settings.max_attachments

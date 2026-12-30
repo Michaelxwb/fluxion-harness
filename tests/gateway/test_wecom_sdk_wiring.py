@@ -4,6 +4,7 @@ import asyncio
 import re
 import ssl
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,7 +17,7 @@ from muad_im_connector.channels.wecom.sdk_port import (
     WeComInboundMessage,
     WeComSdkConnectionError,
 )
-from muad_im_connector.platform_settings import ConnectorBatchSettings
+from muad_im_connector.platform_settings import ConnectorBatchSettings, default_batch_settings
 
 from tests.im_connector.test_runtime_inbound import BOT, _runtime
 from tests.im_core.test_inbound_batch import MemoryJournal, _ref
@@ -135,7 +136,15 @@ def _callback(raw: StubRawClient, mid: str, text: str | None = None) -> None:
     ("请读取这次发送的 2 个附件", True, 2),
     ("请列出几份文件中的标记", True, 0),
     ("请对比附件的 2 个字段", True, 0),
-    ("请读取一份文件", True, 0),
+    ("请读取一份文件", True, 1),
+    ("请读取本条消息中的附件", True, 0),
+    ("请读取本条消息里的附件", True, 0),
+    ("请读取这份附件", True, 0),
+    ("请不要读取本条消息里的附件", False, 0),
+    ("请说明如何读取本条消息中的附件", False, 0),
+    ("示例：“请读取本条消息中的附件”", False, 0),
+    ("“请读取这份附件”是什么意思", False, 0),
+    ("上次读取本条消息中的附件失败了", False, 0),
     ("分别汇总多个附件", True, 0),
     ("请解析这次随附的所有文件", True, 0),
     ("文件、附件", False, 0),
@@ -171,13 +180,20 @@ def test_sdk_waits_only_for_explicit_attachment_requests(text: str, wait: bool, 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("second_at", [0.621, 0.651 + 0.301, 0.651 + 0.372])
+@pytest.mark.parametrize(("text", "timings"), [
+    *(("请列出两份文件中的标记", ((0.372, 0.651), (second, second + 0.278)))
+      for second in (0.621, 0.651 + 0.301, 0.651 + 0.372)),
+    (None, ((0.0, 6.25),)),
+    ("请读取本条消息附件的前 64 个字符", ((12.732, 18.982),)),
+    ("请逐个读取本条消息的附件，列出每个文件的文件名和第一行内容",
+     ((0.372, 0.651), (1.753, 2.03), (1.85, 2.15), (2.01, 2.3), (2.35, 2.6))),
+])
 async def test_sdk_text_and_delayed_files_reach_one_connector_batch(
-    monkeypatch: pytest.MonkeyPatch, second_at: float,
+    monkeypatch: pytest.MonkeyPatch, text: str | None, timings: tuple[tuple[float, float], ...],
 ) -> None:
-    """按实际回调和下载间隔复放，保留原始文字和回复目标。"""
+    """回放媒体登记和取件完成时刻，保留原始文字、文件顺序和回复目标。"""
     now = 0.0
-    ready = {key: asyncio.Event() for key in ("a", "b")}
+    ready = {f"f{i}": asyncio.Event() for i in range(len(timings))}
     received: list[WeComInboundMessage] = []
     journal, raw = MemoryJournal(), StubRawClient()
     _AibotClientPort(raw, bot_id=BOT).on_message(received.append)
@@ -186,12 +202,10 @@ async def test_sdk_text_and_delayed_files_reach_one_connector_batch(
     assert coordinator is not None
 
     async def settings() -> ConnectorBatchSettings:
-        return ConnectorBatchSettings(
-            quiet_ms=300, max_wait_ms=5000, max_attachments=5, reply_target_ttl_sec=600,
-        )
+        return default_batch_settings()
 
     async def fetch(
-        message: WeComInboundMessage,
+        message: WeComInboundMessage, *, max_attachments: int,
     ) -> tuple[tuple[AttachmentRef, ...], tuple[AttachmentFailure, ...]]:
         await ready[message.message_id].wait()
         return (_ref(f"{message.message_id}.pdf"),), ()
@@ -199,10 +213,11 @@ async def test_sdk_text_and_delayed_files_reach_one_connector_batch(
     monkeypatch.setattr(runtime, "_platform_values", settings)
     monkeypatch.setattr(runtime, "_materialize_attachments", fetch)
     monkeypatch.setattr(coordinator, "_clock", lambda: now)
-    text = "请列出两份文件中的标记"
     try:
-        callbacks = [(0.0, "t", False), (0.372, "a", False), (second_at, "b", False)]
-        downloads = [(0.651, "a", True), (second_at + 0.278, "b", True)]
+        callbacks = [(start, f"f{i}", False) for i, (start, _) in enumerate(timings)]
+        if text:
+            callbacks.append((0.0, "t", False))
+        downloads = [(end, f"f{i}", True) for i, (_, end) in enumerate(timings)]
         for elapsed, mid, done in sorted(callbacks + downloads):
             now = elapsed
             if done:
@@ -214,11 +229,12 @@ async def test_sdk_text_and_delayed_files_reach_one_connector_batch(
             await runtime._publish_inbound(received.pop())
         await coordinator.flush_all()
         event, = publisher.events
-        assert event.external_message_id == "t" and event.reply_ref == "reply-t"
-        assert event.text == text and event.require_complete_attachments
-        assert event.attachments == (_ref("a.pdf"), _ref("b.pdf"))
+        primary = "t" if text else "f0"
+        assert event.external_message_id == primary and event.reply_ref == f"reply-{primary}"
+        assert event.text == (text or "") and event.require_complete_attachments == bool(text)
+        assert event.attachments == tuple(_ref(f"{mid}.pdf") for mid in ready)
         assert not event.attachment_failures
-        assert len(journal.batches) == 1 and len(journal.members) == 3
+        assert len(journal.batches) == 1 and len(journal.members) == len(ready) + bool(text)
     finally:
         await runtime._cancel_tasks(tuple(runtime._media_tasks.values()))
         await coordinator.suspend_bot("tenant", BOT)
@@ -237,7 +253,7 @@ def test_sdk_does_not_wait_for_media_on_quotes_or_mixed_messages() -> None:
 
     quoted, mixed = received
     assert not quoted.wait_for_media and not quoted.expected_media_count
-    assert mixed.media and not mixed.wait_for_media and not mixed.expected_media_count
+    assert mixed.media and not mixed.wait_for_media and mixed.expected_media_count == 2
 
 
 @pytest.mark.parametrize(
@@ -416,3 +432,81 @@ def test_build_wecom_sdk_client_uses_the_local_time_sdk_logger() -> None:
         assert isinstance(port._client._logger, LocalTimeSdkLogger)  # noqa: SLF001 - 装配契约
     finally:
         port.disconnect()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", [
+    "请读取本条消息附件的前 64 个字符",
+    "请读取本条消息中的附件",
+    "请读取本条消息里的附件",
+    "请读取这份附件",
+])
+async def test_current_attachment_without_a_count_waits_for_media_then_allows_text_only(
+    text: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    raw, received = StubRawClient(), list[WeComInboundMessage]()
+    _AibotClientPort(raw, bot_id=BOT).on_message(received.append)
+    runtime, _, publisher = _runtime(batch_journal=MemoryJournal())
+    coordinator = runtime._batch_coordinator
+    assert coordinator is not None
+
+    async def settings() -> ConnectorBatchSettings:
+        return default_batch_settings()
+
+    monkeypatch.setattr(runtime, "_platform_values", settings)
+    monkeypatch.setattr(coordinator, "_clock", lambda: now)
+    _callback(raw, "text", text)
+    message, = received
+    await runtime._publish_inbound(message)
+    frame = runtime._batch_frame(message)
+    now = 12.732
+    assert coordinator.remaining(frame) == pytest.approx(default_batch_settings().media_wait_ms / 1000 - now)
+    now = default_batch_settings().media_wait_ms / 1000
+    await coordinator.flush_route(frame, "command")
+    await coordinator.flush_all()
+    event, = publisher.events
+    assert event.text == text and not event.attachment_failures
+    assert not event.attachments and not event.require_complete_attachments
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [5, 7])
+async def test_media_first_uses_the_original_multi_window_after_a_later_instruction(
+    count: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    raw, received = StubRawClient(), list[WeComInboundMessage]()
+    _AibotClientPort(raw, bot_id=BOT).on_message(received.append)
+    runtime, _, publisher = _runtime(batch_journal=MemoryJournal())
+    coordinator = runtime._batch_coordinator
+    assert coordinator is not None
+    values = default_batch_settings()
+
+    async def settings() -> ConnectorBatchSettings:
+        return values
+
+    async def fetch(
+        message: WeComInboundMessage, *, max_attachments: int,
+    ) -> tuple[tuple[AttachmentRef, ...], tuple[AttachmentFailure, ...]]:
+        return (_ref(f"{message.message_id}.pdf"),), ()
+
+    monkeypatch.setattr(runtime, "_platform_values", settings)
+    monkeypatch.setattr(runtime, "_materialize_attachments", fetch)
+    monkeypatch.setattr(coordinator, "_clock", lambda: now)
+    for index in range(count):
+        if index == 1:
+            now = 0.1
+            values = replace(values, multi_quiet_ms=100, media_wait_ms=1000)
+            _callback(raw, "t", "请逐个读取本条消息中的附件")
+            await runtime._publish_inbound(received.pop())
+            now = 1.102
+        _callback(raw, f"f{index}")
+        await runtime._publish_inbound(received.pop())
+        if runtime._media_tasks:
+            await asyncio.gather(*runtime._media_tasks.values())
+    await coordinator.flush_all()
+    event, = publisher.events
+    assert event.external_message_id == "t" and event.require_complete_attachments
+    assert len(event.attachments) == 5
+    assert sum(f.count for f in event.attachment_failures) == count - 5

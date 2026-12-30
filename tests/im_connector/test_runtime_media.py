@@ -18,7 +18,8 @@ pytestmark = pytest.mark.unit
 class _Settings:
     async def batch(self, tenant_id: str) -> ConnectorBatchSettings:
         return ConnectorBatchSettings(
-            quiet_ms=10, max_wait_ms=300, max_attachments=5, reply_target_ttl_sec=600
+            quiet_ms=10, max_wait_ms=300, media_wait_ms=300, multi_quiet_ms=20,
+            max_attachments=5, reply_target_ttl_sec=600,
         )
 
 

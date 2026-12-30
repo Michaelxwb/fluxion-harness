@@ -98,7 +98,9 @@ class WeComInboundMessage:
     unsupported_media: UnsupportedMedia | None = None
     received_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     wait_for_media: bool = False
+    current_media: bool = False
     expected_media_count: int = 0
+    multiple_media: bool = False
 
 
 @dataclass(frozen=True, slots=True)

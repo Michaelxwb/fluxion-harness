@@ -107,11 +107,20 @@ def test_export_button_is_the_left_main_action() -> None:
 def test_export_button_disables_while_submitting() -> None:
     """[S-08] 提交中禁用并展示进度：`busy` 同时驱动 disabled/loading 与进行中文案。"""
     body = _segment(_read(BUTTON), "<Button", "</Button>")
-    assert "disabled={busy}" in body, "提交中须禁用（S-08：不重复提交）"
+    assert "disabled={busy||runOnly}" in body, "提交中或仅查看运行汇总时须禁用"
     assert "loading={busy}" in body, "提交中须展示进度"
     assert "onClick={()=>start({" in body, "点击须发起一次导出提交"
     assert "exportFormat:EXPORT_FORMAT_DEFAULT" in body, "导出格式须有显式默认值"
     assert "CSV" in _read(BUTTON), "默认导出格式取 CSV（设计 §3.3.1 未指定，交互稿只有单一导出按钮）"
+
+
+def test_run_only_filter_cannot_submit_or_retry_a_different_export() -> None:
+    """[B-02] 必须保留筛选，切换到运行汇总后也不能重试先前的明细导出。"""
+    body = _compact(_read(BUTTON))
+    assert "construnOnly=props.filters.auditType==='RUN'" in body
+    assert "runOnly?" in body and "t('audit.export.runOnly')" in body
+    assert "!runOnly&&errorCode?" in body
+    assert "filters:props.filters" in body
 
 
 def test_hook_owns_export_state_shape() -> None:

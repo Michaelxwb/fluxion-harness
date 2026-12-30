@@ -13,6 +13,7 @@ PREVIEW_CAP_BYTES = 8 * 1024
 ROUND_RESULT_SHARE = 0.5
 #: 预览头/尾各占阈值的比例。
 PREVIEW_SHARE = 4
+PREVIEW_OMISSION_PREFIX = "\n…（中间 "
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +54,7 @@ def preview_head_tail(text: str, *, head_bytes: int, tail_bytes: int) -> str:
     head = data[:head_bytes].decode("utf-8", errors="ignore")
     tail = data[len(data) - tail_bytes :].decode("utf-8", errors="ignore") if tail_bytes else ""
     omitted = len(data) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
-    return f"{head}\n…（中间 {omitted} 字节已省略）…\n{tail}"
+    return f"{head}{PREVIEW_OMISSION_PREFIX}{omitted} 字节已省略）…\n{tail}"
 
 
 def select_round_persists(
@@ -77,6 +78,7 @@ def select_round_persists(
 
 __all__ = [
     "PREVIEW_CAP_BYTES",
+    "PREVIEW_OMISSION_PREFIX",
     "PREVIEW_SHARE",
     "ROUND_RESULT_SHARE",
     "RoundCandidate",

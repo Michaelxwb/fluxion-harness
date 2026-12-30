@@ -14,9 +14,12 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
+from muad_logging.redaction import redact_text
+
 from ..model.provider import ModelMessage, ModelRole, ModelToolCall
 from ..tools.identity import ReadOperation
 from ..tools.outcome import DeliveryFact, FailureArtifactRef
+from ..tools.result import redact_tool_diagnostics
 from .failure import (
     FailureSignal,
     attempt_identity,
@@ -570,11 +573,11 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
         call_id=call_id,
         tool_name=str(payload.get("tool_name") or ""),
         status=str(payload.get("status") or "ERROR"),
-        content=content,
+        content=redact_tool_diagnostics(content),
         business_status=str(outcome_map.get("business_status") or "NOT_APPLICABLE"),
         failure_layer=str(outcome_map.get("failure_layer") or "NONE"),
         error_code=_text_field(outcome_map.get("error_code")),
-        error_message=str(_text_field(outcome_map.get("error_message")) or ""),
+        error_message=redact_text(_text_field(outcome_map.get("error_message")) or ""),
         retryable=outcome_map.get("retryable") is True,
         exit_code=outcome_map.get("exit_code") if type(outcome_map.get("exit_code")) is int else None,
         review_progress=_progress_fact(outcome_map.get("review_progress")),

@@ -64,7 +64,8 @@ class _Publisher:
 class _PlatformSettings:
     async def batch(self, tenant_id: str) -> ConnectorBatchSettings:
         return ConnectorBatchSettings(
-            quiet_ms=1, max_wait_ms=20, max_attachments=5, reply_target_ttl_sec=600
+            quiet_ms=1, max_wait_ms=20, media_wait_ms=20, multi_quiet_ms=5,
+            max_attachments=5, reply_target_ttl_sec=600,
         )
 
 

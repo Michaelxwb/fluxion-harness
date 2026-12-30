@@ -16,6 +16,7 @@ from muad_agent_core.context.plan import MessageOrigin
 from muad_agent_core.context.summary import summary_from_payload, summary_message
 from muad_agent_core.model.budget import MESSAGE_PROTOCOL_OVERHEAD_BYTES
 from muad_agent_core.model.provider import ModelMessage, ModelRole, ModelToolCall, text_of
+from muad_agent_core.tools.result import redact_tool_diagnostics
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import select, true
@@ -819,7 +820,7 @@ def _paired_tool_results(
             artifact_ref = references.get(event.artifact_id or event.id)
             results.setdefault(turn_seq, {})[call_id] = ModelMessage(
                 role=ModelRole.TOOL,
-                content=_tool_message_content(payload, artifact_ref),
+                content=redact_tool_diagnostics(_tool_message_content(payload, artifact_ref)),
                 tool_call_id=call_id,
                 source_event_id=str(event.id),
                 source_event_seq=event.seq,

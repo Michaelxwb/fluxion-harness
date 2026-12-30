@@ -49,6 +49,13 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 """
+# 迟到确认只能更新原命令的 UNKNOWN，或恢复已丢失的标记。
+_CONFIRM_SCRIPT = """
+local current = redis.call('GET', KEYS[1])
+if current and current ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+"""
 #: 比较值再续租：长发送期间把占位维持住。
 _RENEW_SCRIPT = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -96,6 +103,8 @@ class DedupeStore(Protocol):
         """条件更新自己的占位。只有未决受理使用无期限核实标记，终值必须带过期时间。"""
         ...
 
+    async def confirm(self, key: str, expected: str, value: str, ttl_sec: int) -> bool: ...
+
     async def release(self, key: str, owner: str) -> bool:
         """释放**自己的**占位；占位已不属于自己时不动并返回 `False`。"""
         ...
@@ -130,14 +139,17 @@ class RedisDedupeStore:
 
     async def mark(self, key: str, owner: str, value: str, ttl_sec: int | None) -> bool:
         if ttl_sec is None:
-            return await self._guarded(_MARK_SCRIPT, key, owner, value)
-        return await self._guarded(_MARK_SCRIPT, key, owner, value, ttl_sec)
+            return await self._guarded(_MARK_SCRIPT, key, in_flight_value(owner), value)
+        return await self._guarded(_MARK_SCRIPT, key, in_flight_value(owner), value, ttl_sec)
+
+    async def confirm(self, key: str, expected: str, value: str, ttl_sec: int) -> bool:
+        return await self._guarded(_CONFIRM_SCRIPT, key, expected, value, ttl_sec)
 
     async def release(self, key: str, owner: str) -> bool:
-        return await self._guarded(_RELEASE_SCRIPT, key, owner)
+        return await self._guarded(_RELEASE_SCRIPT, key, in_flight_value(owner))
 
     async def renew(self, key: str, owner: str, ttl_sec: int) -> bool:
-        return await self._guarded(_RENEW_SCRIPT, key, owner, ttl_sec)
+        return await self._guarded(_RENEW_SCRIPT, key, in_flight_value(owner), ttl_sec)
 
     async def get_value(self, key: str) -> str | None:
         try:
@@ -158,15 +170,14 @@ class RedisDedupeStore:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _guarded(self, script: str, key: str, owner: str, *args: object) -> bool:
-        """在 Redis 里原子地"比较值再动作"。脚本只在值等于**本所有者**的占位时才改键。"""
+    async def _guarded(self, script: str, key: str, expected: str, *args: object) -> bool:
         try:
             # `redis.asyncio.Redis.eval` 的标注是 `Awaitable[str] | str`（与同步客户端共用基类），
             # 异步客户端下**必然**是 awaitable —— 这里把它钉回 awaitable。
             pending = cast(
                 "Awaitable[Any]",
                 self._client.eval(
-                    script, 1, key, in_flight_value(owner), *[str(arg) for arg in args]
+                    script, 1, key, expected, *[str(arg) for arg in args]
                 ),
             )
             result = await pending
@@ -195,6 +206,12 @@ class InMemoryDedupeStore:
         if not self._holds(key, owner):
             return False
         self._entries[key] = (value, float("inf") if ttl_sec is None else self._clock() + ttl_sec)
+        return True
+
+    async def confirm(self, key: str, expected: str, value: str, ttl_sec: int) -> bool:
+        if await self.get_value(key) not in (None, expected):
+            return False
+        self._entries[key] = (value, self._clock() + ttl_sec)
         return True
 
     async def release(self, key: str, owner: str) -> bool:
@@ -243,6 +260,9 @@ class NullDedupeStore:
         raise DedupeStoreError("dedupe disabled")
 
     async def mark(self, key: str, owner: str, value: str, ttl_sec: int | None) -> bool:
+        return False
+
+    async def confirm(self, key: str, expected: str, value: str, ttl_sec: int) -> bool:
         return False
 
     async def release(self, key: str, owner: str) -> bool:

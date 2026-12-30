@@ -40,7 +40,7 @@ class MemoryJournal:
         batch_id = payload.batch_id
         self.writes += 1
         self.batches[batch_id] = payload.model_copy(deep=True)
-        for message_id in payload.members:
+        for message_id in payload.bindings:
             self.members[(tenant_id, bot_id, message_id)] = batch_id
 
     async def member_batch(self, *, tenant_id: str, bot_id: str, message_id: str) -> str | None:
@@ -180,7 +180,7 @@ async def test_second_text_flushes_previous_batch() -> None:
 async def test_count_limit_rejects_whole_batch() -> None:
     journal, publisher = MemoryJournal(), Publisher()
     coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher)
-    settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=1)
+    settings = BatchSettings(quiet_ms=20, max_wait_ms=2000, max_attachments=1)
     await coordinator.register(_frame("t1", text="解析"), settings)
     await coordinator.register(_frame("f1", media=True), settings)
     await coordinator.complete(_event("f1", attachments=(_ref("a.pdf"),)))
@@ -361,6 +361,32 @@ async def test_registration_decides_before_a_delayed_timer(hint: bool, cutoff: f
     assert all(not event.attachment_failures for event, _ in publisher.events)
 
 
+@pytest.mark.parametrize("hint", [False, True])
+async def test_first_media_gets_frozen_download_budget_after_short_text_window(hint: bool) -> None:
+    now = 0.0
+    publisher = Publisher()
+    coordinator = InboundBatchCoordinator(
+        lease=_lease, journal=MemoryJournal(), publish=publisher, clock=lambda: now,
+    )
+    text = _frame("t", text="读取附件" if hint else "你好")
+    settings = BatchSettings(300, 18000, 5)
+    await coordinator.register(text, settings, wait_for_media=hint, initial_wait_ms=5000)
+    assert coordinator.remaining(text) == 5.0
+    now = 4.999 if hint else 0.299
+    changed = BatchSettings(100, 1000, 5)
+    first, second = _frame("f1", media=True), _frame("f2", media=True)
+    await coordinator.register(first, changed)
+    assert coordinator.remaining(first) == pytest.approx(18.0)
+    now += 7
+    await coordinator.register(second, changed)
+    assert coordinator.remaining(second) == pytest.approx(11.0)
+    await coordinator.complete(_event("f1", attachments=(_ref("a.pdf"),)))
+    await coordinator.complete(_event("f2", attachments=(_ref("b.pdf"),)))
+    await coordinator.flush_all()
+    (event, members), = publisher.events
+    assert members == ("t", "f1", "f2") and not event.attachment_failures
+
+
 @pytest.mark.parametrize("offset", [-0.001, 0.0, 0.001])
 @pytest.mark.parametrize("success", [True, False])
 async def test_fetch_result_at_deadline_cannot_reopen_batch(offset: float, success: bool) -> None:
@@ -450,6 +476,7 @@ async def test_text_without_media_uses_bounded_wait_and_keeps_original_request()
 
 
 @pytest.mark.parametrize(("expected", "has_first", "codes"), [
+    (1, False, ["ATTACHMENT_FETCH_TIMEOUT"]),
     (2, True, ["ATTACHMENT_FETCH_TIMEOUT"]),
     (2, False, ["ATTACHMENT_FETCH_TIMEOUT"] * 2),
     (6, True, ["ATTACHMENT_COUNT_EXCEEDED"]),
@@ -461,7 +488,8 @@ async def test_expected_files_missing_at_deadline_reject_entire_batch(
     journal, publisher = MemoryJournal(), Publisher()
     coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher, clock=lambda: now)
     settings = BatchSettings(300, 5000, 5)
-    text = replace(_frame("t", text=f"请列出{expected}份文件中的标记"), expected_media_count=expected)
+    prompt = f"请列出{expected}份文件中的标记"
+    text = replace(_frame("t", text=prompt), expected_media_count=expected)
     await coordinator.register(text, settings, wait_for_media=True)
     if has_first:
         now = 0.372
@@ -477,6 +505,10 @@ async def test_expected_files_missing_at_deadline_reject_entire_batch(
     assert members == (("t", "a") if has_first else ("t",))
     assert event.require_complete_attachments and event.external_message_id == "t"
     assert [f.code for f in event.attachment_failures] == codes
+    if expected > settings.max_attachments:
+        assert event.attachment_failures[0].count_limit == settings.max_attachments
+    else:
+        assert all("count_limit" not in f.model_dump() for f in event.attachment_failures)
     assert len(set(event.attachment_keys)) == len(codes)
     await coordinator.complete(_event("late", attachments=(_ref("b.pdf"),)))
     await coordinator.flush_all()
@@ -526,3 +558,60 @@ async def test_recover_text_saved_before_media_materialization() -> None:
     ((event, members),) = publisher.events
     assert members == ("t",) and event.text == "hello"
     assert not event.attachment_failures
+
+
+@pytest.mark.parametrize("media_first", [True, False])
+async def test_overflow_is_one_bounded_rejection_until_next_text(media_first: bool) -> None:
+    now = 0.0
+    journal, publisher = MemoryJournal(), Publisher()
+    coordinator = InboundBatchCoordinator(lease=_lease, journal=journal, publish=publisher, clock=lambda: now)
+    settings = BatchSettings(300, 5000, 2)
+    text = _frame("t", text="逐个读取附件")
+    if not media_first:
+        await coordinator.register(text, settings)
+    for index in range(20):
+        now += 0.05
+        frame = _frame(f"f{index}", media=True)
+        if await coordinator.register(frame, settings):
+            await coordinator.complete(_event(frame.message_id, attachments=(_ref(f"{index}.txt"),)))
+        if not index and media_first:
+            await coordinator.register(text, settings)
+        assert not await coordinator.register(frame, settings)
+    assert not publisher.events
+    old, = journal.batches.values()
+    assert len(old.members) <= settings.max_attachments + 2
+    assert len(journal.members) == 21
+    await coordinator.register(_frame("next", text="新的一批"), settings)
+    await coordinator.register(_frame("ok", media=True), settings)
+    await coordinator.complete(_event("ok", attachments=(_ref("ok.txt"),)))
+    assert not await coordinator.register(_frame("f19", media=True), settings)
+    await coordinator.flush_all()
+    ((rejected, _), (accepted, members)) = publisher.events
+    assert rejected.require_complete_attachments
+    assert rejected.external_message_id == "t"
+    assert len(rejected.attachments) == 2
+    failure, = rejected.attachment_failures
+    assert (failure.code, failure.count) == ("ATTACHMENT_COUNT_EXCEEDED", 18)
+    assert members == ("next", "ok") and not accepted.attachment_failures
+
+
+async def test_duplicate_tail_does_not_extend_rejection_window() -> None:
+    now = 0.0
+    publisher = Publisher()
+    coordinator = InboundBatchCoordinator(
+        lease=_lease, journal=MemoryJournal(), publish=publisher, clock=lambda: now,
+    )
+    settings = BatchSettings(300, 5000, 1)
+    first = replace(_frame("f", media=True), media_count=2)
+    tail = _frame("tail", media=True)
+    assert not await coordinator.register(first, settings)
+    assert await asyncio.gather(*(coordinator.register(tail, settings) for _ in range(2))) == [False, False]
+    now = 0.299
+    assert not await coordinator.register(tail, settings)
+    now = 0.3
+    assert await coordinator.register(_frame("new", media=True), settings)
+    await coordinator.complete(_event("new", attachments=(_ref("new.txt"),)))
+    await coordinator.flush_all()
+    ((rejected, _), (accepted, members)) = publisher.events
+    assert sum(f.count for f in rejected.attachment_failures) == 3
+    assert members == ("new",) and not accepted.attachment_failures
