@@ -16,8 +16,6 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from muad_contracts.webchat import WebchatTrajectory
-
 from muad_agent_runtime.application.trajectory import build_trajectory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
@@ -25,6 +23,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     ToolCallAudit,
 )
+from muad_contracts.webchat import WebchatTrajectory
 
 pytestmark = pytest.mark.unit
 
@@ -44,7 +43,9 @@ def _ts(minute: int) -> datetime:
     return datetime(2026, 1, 1, 0, minute, 0, tzinfo=UTC)
 
 
-def _event(seq: int, *, event_type: str = "TOOL_CALL", stream_type: str | None = "tool.started") -> CanonicalEvent:
+def _event(
+    seq: int, *, event_type: str = "TOOL_CALL", stream_type: str | None = "tool.started"
+) -> CanonicalEvent:
     return CanonicalEvent(
         id=uuid.uuid4(),
         tenant_id=TENANT,
@@ -338,7 +339,9 @@ def test_no_permission_view_masks_adjudication_command_text() -> None:
     """审核对象本身含 ticket 时，对外只给掩码后的 command_text / reason。"""
     audit = _audit(1)
     audit.diagnostic_json["adjudication"]["command_text"] = f"mss-cli --ticket {TICKET} exec"
-    audit.diagnostic_json["adjudication"]["reason"] = f"操作意图 READ-CONF-STATE；执行 mss-cli --ticket {TICKET} exec"
+    audit.diagnostic_json["adjudication"]["reason"] = (
+        f"操作意图 READ-CONF-STATE；执行 mss-cli --ticket {TICKET} exec"
+    )
 
     slim = _build(tool_audits=[audit], include_internal=False)["tool_audits"][0]
     assert TICKET not in json.dumps(slim, ensure_ascii=False)

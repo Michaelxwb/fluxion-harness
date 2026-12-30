@@ -1,8 +1,8 @@
 from .base import PlatformAdapter
 from .generic_http import CREDENTIAL_SCHEMA, PLATFORM_CONFIG_SCHEMA, GenericHttpAdapter
 from .mss import MSSAdapter
-from .mss_server import MSSServerAdapter
 from .mss_config import PlatformAuthError
+from .mss_server import MSSServerAdapter
 from .registry import (
     PlatformAdapterAlreadyRegistered,
     PlatformAdapterNotFound,

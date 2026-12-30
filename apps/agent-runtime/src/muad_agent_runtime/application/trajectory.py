@@ -326,10 +326,15 @@ def build_trajectory(
         "through_seq": through_seq,
         "run_ids": run_ids,
         "events": [_event_outline(event, include_internal=include_internal) for event in ordered_events],
-        "tool_audits": [_tool_audit_view(audit, include_internal=include_internal) for audit in ordered_audits],
+        "tool_audits": [
+            _tool_audit_view(audit, include_internal=include_internal) for audit in ordered_audits
+        ],
         "interrupts": [
             _interrupt_view(interrupt, include_internal=include_internal)
             for interrupt in ordered_interrupts
         ],
-        "artifacts": [_artifact_view(artifact, include_internal=include_internal) for artifact in ordered_artifacts],
+        "artifacts": [
+            _artifact_view(artifact, include_internal=include_internal)
+            for artifact in ordered_artifacts
+        ],
     }

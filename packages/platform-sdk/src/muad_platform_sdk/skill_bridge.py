@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
@@ -353,7 +353,12 @@ async def _http_request(access: SkillPlatformAccess, request: dict[str, object])
     if any(value is not None and not isinstance(value, dict) for value in (query, body, headers)):
         return {"error": "invalid_arguments"}
     return await access.http_request(
-        key=platform, method=method, path=path, query=query, body=body, headers=headers
+        key=platform,
+        method=method,
+        path=path,
+        query=cast("dict[str, Any]", query) if query is not None else None,
+        body=cast("dict[str, Any]", body) if body is not None else None,
+        headers=cast("dict[str, Any]", headers) if headers is not None else None,
     )
 
 

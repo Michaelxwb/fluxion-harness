@@ -8,8 +8,8 @@ from .adapter import (
     PlatformAdapterRegistry,
 )
 from .adapter.mss import MSSAdapter
-from .adapter.mss_server import MSSServerAdapter
 from .adapter.mss_config import PlatformAuthError
+from .adapter.mss_server import MSSServerAdapter
 from .client import PlatformClient
 from .egress_client import EgressAccess, RuntimeEgressClient
 from .session import (

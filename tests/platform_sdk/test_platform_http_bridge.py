@@ -8,7 +8,6 @@ from __future__ import annotations
 import base64
 import json
 import uuid
-from functools import partial
 from typing import Any
 
 import httpx
@@ -63,7 +62,9 @@ def _patch_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SkillPlatformAccess, "resolve", resolve)
 
 
-def _capture_client(monkeypatch: pytest.MonkeyPatch, *, status: int = 200, body: Any = None) -> list[httpx.Request]:
+def _capture_client(
+    monkeypatch: pytest.MonkeyPatch, *, status: int = 200, body: Any = None
+) -> list[httpx.Request]:
     seen: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -169,15 +170,12 @@ async def test_http_frame_rejects_extra_fields_and_missing_platform() -> None:
         async def http_request(self, **kwargs):  # noqa: ANN003
             return {"status": 200}
 
-    assert await _http_request(_Access(), {"http": True, "platform": "mss-server", "method": "GET", "path": "/x", "extra": 1}) == {
-        "error": "invalid_arguments"
-    }
+    extra_field = {"http": True, "platform": "mss-server", "method": "GET", "path": "/x", "extra": 1}
+    assert await _http_request(_Access(), extra_field) == {"error": "invalid_arguments"}
     assert await _http_request(_Access(), {"http": True, "method": "GET", "path": "/x"}) == {
         "error": "invalid_arguments"
     }
-    assert await _http_request(_Access(), {"http": True, "platform": "mss-server", "method": "GET", "path": "/x", "body": "raw"}) == {
-        "error": "invalid_arguments"
-    }
-    assert await _http_request(_Access(), {"http": True, "platform": "mss-server", "method": "GET", "path": "/x"}) == {
-        "status": 200
-    }
+    with_body = {"http": True, "platform": "mss-server", "method": "GET", "path": "/x", "body": "raw"}
+    assert await _http_request(_Access(), with_body) == {"error": "invalid_arguments"}
+    valid = {"http": True, "platform": "mss-server", "method": "GET", "path": "/x"}
+    assert await _http_request(_Access(), valid) == {"status": 200}

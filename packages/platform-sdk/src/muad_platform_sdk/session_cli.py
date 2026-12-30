@@ -8,7 +8,6 @@ import re
 import socket
 import sys
 
-
 _MAX_FRAME_BYTES = 2 * 1024 * 1024
 _HTTP_FIELDS = frozenset({"platform", "method", "path", "query", "body", "headers"})
 

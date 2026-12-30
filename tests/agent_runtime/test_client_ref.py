@@ -27,12 +27,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import muad_agent_runtime.application.conversation_deletion as conversation_deletion
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
-
-import muad_agent_runtime.application.conversation_deletion as conversation_deletion
 from muad_agent_runtime.application.channel_conversations import (
     ConversationScope,
     create_entry_conversation,
@@ -43,6 +40,8 @@ from muad_agent_runtime.infrastructure.models.runtime import Conversation
 from muad_contracts import ChannelContext
 from muad_contracts.webchat import WebchatConversationCreate
 from muad_im_gateway.application.runtime_client import RuntimeClient
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 pytestmark = pytest.mark.unit
 

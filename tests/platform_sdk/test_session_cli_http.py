@@ -64,7 +64,9 @@ def test_http_reports_bridge_error_on_stderr(
     assert error["detail"]["platform"] == "mss-server"
 
 
-def test_http_rejects_unknown_fields(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_http_rejects_unknown_fields(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     called: list[dict[str, Any]] = []
     monkeypatch.setattr(session_cli, "_exchange", lambda request: called.append(request) or {})
     _run(monkeypatch, {"platform": "mss-server", "method": "GET", "path": "/x", "credential": "secret"})
@@ -74,7 +76,9 @@ def test_http_rejects_unknown_fields(monkeypatch: pytest.MonkeyPatch, capsys: py
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "invalid_arguments"
 
 
-def test_http_rejects_non_object_body(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_http_rejects_non_object_body(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(session_cli, "_exchange", lambda request: {"status": 200})
     _run(monkeypatch, {"platform": "mss-server", "method": "POST", "path": "/x", "body": "raw"})
 
@@ -82,7 +86,9 @@ def test_http_rejects_non_object_body(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "invalid_arguments"
 
 
-def test_http_requires_missing_platform(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_http_requires_missing_platform(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(session_cli, "_exchange", lambda request: {"status": 200})
     _run(monkeypatch, {"method": "GET", "path": "/x"})
 
@@ -90,7 +96,9 @@ def test_http_requires_missing_platform(monkeypatch: pytest.MonkeyPatch, capsys:
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "invalid_arguments"
 
 
-def test_http_reports_unavailable_bridge(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_http_reports_unavailable_bridge(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(session_cli, "_exchange", lambda request: None)
     _run(monkeypatch, {"platform": "mss-server", "method": "GET", "path": "/x"})
 

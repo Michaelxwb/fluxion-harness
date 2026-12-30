@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -484,11 +484,14 @@ class WebchatHistoryService:
         ]
         if not include_deleted:
             conditions.append(Conversation.is_deleted == sa.false())
-        return await self._session.scalar(
-            sa.select(Conversation)
-            .where(*conditions)
-            .order_by(Conversation.create_time.desc(), Conversation.id.desc())
-            .limit(1)
+        return cast(
+            "Conversation | None",
+            await self._session.scalar(
+                sa.select(Conversation)
+                .where(*conditions)
+                .order_by(Conversation.create_time.desc(), Conversation.id.desc())
+                .limit(1)
+            ),
         )
 
     async def get_conversation_scope_by_client_ref(

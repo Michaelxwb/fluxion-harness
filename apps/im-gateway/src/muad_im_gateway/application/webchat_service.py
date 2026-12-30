@@ -99,6 +99,7 @@ class WebchatOwnerPort(Protocol):
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def list_conversations(
