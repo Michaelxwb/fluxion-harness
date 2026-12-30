@@ -119,6 +119,9 @@ class PlatformAttempt:
         if self.available:
             item["available"] = True
             item["expiresAt"] = self.expires_at.isoformat() if self.expires_at else None
+            if self.reason:
+                # 可用也要带出来源：调用方据此区分「会话复用」与「凭据注入」。
+                item["reason"] = self.reason
             return item
         item["available"] = False
         error: dict[str, object] = {"code": self.code or "PLATFORM_SESSION_REQUIRED"}
