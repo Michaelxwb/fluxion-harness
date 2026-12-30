@@ -44,6 +44,28 @@ async def _complete(client: httpx.AsyncClient, messages: list[dict[str, str]]) -
     return str(response.json()["choices"][0]["message"]["content"])
 
 
+async def test_view_image_followup_stays_in_the_current_turn(client: httpx.AsyncClient) -> None:
+    await client.post("/script", json={"tool_name": "view_image", "final_text": "看到了。"})
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    review = {"role": "user", "content": [{"type": "text", "text": "[重看附件] 图.png"}, image]}
+    messages = [
+        {"role": "user", "content": "再看上次的图"},
+        {"role": "tool", "content": "已重新附上图片"},
+        review,
+    ]
+    endpoint = "/v1/chat/completions"
+    reply = await client.post(endpoint, json={"messages": messages})
+    choice = reply.json()["choices"][0]
+    assert choice["finish_reason"] == "stop" and choice["message"]["content"] == "看到了。"
+
+    for new_input in (
+        {"role": "user", "content": "[重看附件] 图.png"},
+        {"role": "user", "content": [{"type": "text", "text": "再看新图"}, image]},
+    ):
+        again = await client.post(endpoint, json={"messages": [*messages[:2], new_input]})
+        assert again.json()["choices"][0]["finish_reason"] == "tool_calls"
+
+
 async def test_tool_once_skips_the_repeated_tool_call_after_a_resumed_round(
     client: httpx.AsyncClient,
 ) -> None:

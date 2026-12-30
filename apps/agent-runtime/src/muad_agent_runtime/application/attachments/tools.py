@@ -69,11 +69,11 @@ from muad_agent_tools.shared.attachments import (
     AttachmentToolError,
     ResolvedAttachment,
     TextCursor,
-    encode_cursor,
     load_attachment_bytes,
     read_text_segment,
     read_window,
     resolve_file_attachment,
+    text_segment_result,
     validate_text_window,
 )
 from muad_artifact_store import NfsArtifactStore
@@ -119,7 +119,7 @@ from .delivery import (
     task_part_outcome,
     with_prior_delivery,
 )
-from .inbound import INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER
+from .inbound import INBOUND_ARTIFACT_TYPES
 from .output_service import (
     AGENT_OUTPUT_ARTIFACT_TYPE,
     MAX_OUTPUT_BYTES,
@@ -132,10 +132,6 @@ from .publication import PublicationError, publish_artifact_to_conversation, sou
 from .reference import artifact_kind, attachment_ref
 from .task_artifacts import task_owner_predicate, task_scope_predicate
 from .tool_results import TOOL_RESULT_ARTIFACT_TYPE
-
-#: 入站产物类型（封闭集合，定义在入站落库模块里）。方向判定按**类型**而不是按 run_id 是否存在——
-#: 后台任务的自产产物 `run_id` 为空，用"有没有 run"判方向会把它误判成入站。
-INBOUND_ARTIFACT_TYPES = (INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER)
 
 #: 交付的三种工具结果（设计 §3.6 原文）。**模型据此决定怎么跟用户说**，所以必须说清
 #: "发出去了 / 换了形态 / 没发出去且可重试"——含糊的措辞会让模型编一个"已发送"。
@@ -318,14 +314,16 @@ class AttachmentToolSet:
             resolve_path=lambda: self._attachment_path(key), offset=offset, limit=limit, cursor=cursor,
         )
 
-    def register(self, registry: ToolRegistry) -> None:
-        self._read_tools.register_read(registry)
+    def register(self, registry: ToolRegistry, *, workspace_inputs: bool = False) -> None:
+        self._read_tools.register_read(registry, workspace_inputs=workspace_inputs)
         if self._workspace_dir is not None:
             registry.register(read_workspace_file_definition(self.read_workspace_file))
             registry.register(
                 save_attachment_to_workspace_definition(self.save_attachment_to_workspace)
             )
-        registry.register(search_attachment_definition(self.search_attachment))
+        registry.register(search_attachment_definition(
+            self.search_attachment, workspace_inputs=workspace_inputs,
+        ))
         registry.register(list_attachments_definition(self.list_attachments))
         registry.register(append_artifact_definition(self.append_artifact))
         registry.register(deliver_artifact_definition(
@@ -407,14 +405,9 @@ class AttachmentToolSet:
         data, total, next_cursor = await asyncio.to_thread(
             read_text_segment, path, offset, limit, cursor
         )
-        segment = data.decode("utf-8", errors="replace")
-        start = cursor.chars if cursor is not None else offset
-        note = f"[workspace:{path.name}] 字符 {start}..{start + len(segment)}"
-        if total is not None:
-            note += f" / 共 {total} 字符"
-        if next_cursor is not None:
-            note += f"；继续读请用 cursor={encode_cursor(next_cursor)}"
-        return ToolResult("\n".join([note, segment]) if segment else note)
+        return text_segment_result(
+            f"workspace:{path.name}", data, offset, total, next_cursor, cursor=cursor,
+        )
 
     async def search_attachment(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -436,9 +429,14 @@ class AttachmentToolSet:
             hits.append(found)
             cursor = found + len(query)  # 不重叠地前进，避免同一处被反复命中
         name = _filename(row)
-        if not hits:
-            return ToolResult(f"[{name}] 未命中「{query}」 / 共 {len(text)} 字符")
-        lines = [f"[{name}] 命中 {len(hits)} 处 / 共 {len(text)} 字符"]
+        more = len(hits) == limit and text.find(query, cursor) >= 0
+        if more:
+            count = f"已展示前 {limit} 处，仍有更多结果，完整命中数未知"
+        elif hits:
+            count = f"命中 {len(hits)} 处，已全部展示，无更多结果"
+        else:
+            count = f"未命中「{query}」，共 0 处，无更多结果"
+        lines = [f"[{name}] 抽取文本中{count} / 共 {len(text)} 字符"]
         for hit in hits:
             start = max(0, hit - SEARCH_CONTEXT_CHARS)
             end = min(len(text), hit + len(query) + SEARCH_CONTEXT_CHARS)
@@ -455,7 +453,7 @@ class AttachmentToolSet:
         stmt = (
             sa.select(Artifact)
             .where(Artifact.tenant_id == self._tenant_id, Artifact.is_deleted.is_(False))
-            .order_by(Artifact.create_time.desc())
+            .order_by(Artifact.create_time.desc(), Artifact.id.desc())
             .limit(limit)
             .offset(offset)
         )

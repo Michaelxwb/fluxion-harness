@@ -34,6 +34,7 @@ SANDBOX_FORBIDDEN_ENV_PARTS: tuple[str, ...] = (
 SANDBOX_DEFAULT_PATH = "/opt/python3.12/bin:/usr/local/bin:/usr/bin:/bin"
 SANDBOX_TMPFS_BYTES = 16 * 1024 * 1024
 SANDBOX_OUTPUT_LIMIT_BYTES = 64 * 1024
+WORKSPACE_INPUT_MOUNT = "/inputs"
 TERMINATE_GRACE_SEC = 2.0
 
 #: 整个 READY 缓存根、Pod 的敏感挂载与容器运行时 socket 不得成为 mount source/target。

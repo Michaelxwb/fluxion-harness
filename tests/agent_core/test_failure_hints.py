@@ -31,6 +31,50 @@ def test_invalid_attachment_path_has_safe_guidance(locale: str, action: str) -> 
     assert restricted not in hint.title + hint.next_step
 
 
+@pytest.mark.parametrize(
+    ("locale", "title", "scope"),
+    [
+        ("zh-CN", "所需附件不可用。", "当前会话"),
+        ("en-US", "The required attachment is unavailable.", "this conversation"),
+    ],
+)
+def test_missing_and_inaccessible_attachment_have_identical_guidance(
+    locale: str, title: str, scope: str,
+) -> None:
+    missing = failure_hint("ATTACHMENT_NOT_FOUND", locale=locale, tool="execute")
+    restricted = failure_hint(
+        "ATTACHMENT_NOT_FOUND", locale=locale, tool="execute",
+        detail={"reason": "FORBIDDEN", "owner": "another-user", "path": "/private/hidden.csv"},
+    )
+    assert restricted == missing
+    assert missing.known and missing.action_owner == "USER"
+    assert missing.title == title and scope in missing.next_step
+
+
+@pytest.mark.parametrize(
+    ("code", "owner", "zh_title", "zh_step", "en_title", "en_step"),
+    [
+        ("ATTACHMENT_TYPE_UNSUPPORTED", "USER", "附件格式", "单独上传", "attachment format", "upload"),
+        ("ATTACHMENT_TOO_LARGE", "USER", "附件数量、单个文件大小或总大小", "分批",
+         "number of attachments, individual file size, or total size", "batches"),
+        ("ATTACHMENT_READ_UNAVAILABLE", "ADMIN", "暂时无法读取", "存储", "temporarily", "storage"),
+        ("SANDBOX_UNAVAILABLE", "ADMIN", "安全执行环境", "核实", "secure execution environment", "Verify"),
+    ],
+)
+def test_attachment_and_sandbox_hints_cover_limits_and_safe_recovery(
+    code: str, owner: str, zh_title: str, zh_step: str, en_title: str, en_step: str,
+) -> None:
+    zh = failure_hint(code, locale="zh-CN", tool="execute")
+    en = failure_hint(code, locale="en-US", tool="execute")
+
+    assert zh.known and en.known
+    assert zh.action_owner == en.action_owner == owner
+    assert zh_title in zh.title and zh_step in zh.next_step
+    assert en_title in en.title and en_step in en.next_step
+    assert "重试" not in zh.next_step and "retry" not in en.next_step.lower()
+    assert "已执行" not in zh.title and "was executed" not in en.title.lower()
+
+
 def test_platform_configuration_codes_are_distinct() -> None:
     session = failure_hint("PLATFORM_SESSION_REQUIRED", locale="zh-CN")
     credential = failure_hint("CREDENTIAL_MISSING", locale="zh-CN")

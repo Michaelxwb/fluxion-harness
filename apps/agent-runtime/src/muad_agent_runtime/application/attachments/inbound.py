@@ -37,6 +37,7 @@ logger = get_logger(__name__)
 INBOUND_IMAGE = "INBOUND_IMAGE"
 INBOUND_DOCUMENT = "INBOUND_DOCUMENT"
 INBOUND_OTHER = "INBOUND_OTHER"
+INBOUND_ARTIFACT_TYPES = (INBOUND_DOCUMENT, INBOUND_IMAGE, INBOUND_OTHER)
 
 _ARTIFACT_TYPE_BY_KIND = {
     "IMAGE": INBOUND_IMAGE,
@@ -327,7 +328,7 @@ def render_attachment_reference(attachments: Sequence[PersistedAttachment]) -> s
         f"{item.filename or '(未命名)'}（{item.media_type}，{item.size} 字节，附件 ID {item.artifact_id}）"
         for item in attachments
     )
-    return f"[用户发来的附件] {items}（内容未直接展示，如需查看请调用附件读取工具）"
+    return f"[用户发来的附件] {items}"
 
 
 def build_current_content(
@@ -336,7 +337,7 @@ def build_current_content(
     attachments: Sequence[PersistedAttachment] = (),
     read_bytes: Callable[[str], bytes] | None = None,
 ) -> ModelContent:
-    """把**当前消息**渲染成模型内容：图片内联为图像块，其余追加文本引用。
+    """保留当前消息全部附件的有序引用，可内联的图片另附图像块。
 
     没有可用的字节读取器（`read_bytes is None`）时**不假装没有附件**——仍保留文本引用，
     让模型知道"用户发过东西"，而不是把它当作纯文本消息。读取失败同样退回引用，
@@ -344,13 +345,12 @@ def build_current_content(
     """
     max_images = process_settings().model_images.max_inline_images
     inline: list[ImagePart] = []
-    referenced: list[PersistedAttachment] = []
     for item in attachments:
         if read_bytes is not None and item.kind == "IMAGE" and len(inline) < max_images:
             try:
                 data = read_bytes(item.storage_key)
-            except OSError:
-                referenced.append(item)
+            except OSError as exc:
+                logger.warning("inline_image_unavailable", extra={"error_type": type(exc).__name__})
                 continue
             inline.append(
                 ImagePart(
@@ -358,15 +358,11 @@ def build_current_content(
                     data_base64=base64.b64encode(data).decode("ascii"),
                 )
             )
-        else:
-            referenced.append(item)
-
-    reference = render_attachment_reference(referenced)
-    head = text.strip()
+    reference = render_attachment_reference(attachments)
+    lead = "\n".join(part for part in (text.strip(), reference) if part)
     if not inline:
-        return "\n".join(part for part in (head, reference) if part)
+        return lead
 
-    lead = "\n".join(part for part in (head, reference) if part)
     parts: list[str | ImagePart] = [lead] if lead else []
     parts.extend(inline)
     return tuple(parts)

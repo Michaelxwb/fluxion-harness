@@ -54,7 +54,6 @@ TEXT_MEMBER_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_TEXT_LABEL = "text"
 _BINARY_LABEL = "二进制（不读取）"
 _NESTED_LABEL = "嵌套压缩包（不展开）"
 _PATH_LABEL = "路径不合法（不读取）"
@@ -187,13 +186,16 @@ def _render(members: tuple[_Member, ...]) -> str:
     total_bytes = sum(member.size for member in readable)
     header = (
         f"[压缩包] 共 {len(members)} 个成员（可读文本 {len(readable)} 个，"
-        f"解压内容 {_human_size(total_bytes)}）"
+        f"文本合计 {_human_size(total_bytes)}）"
     )
     if not members:
         return f"{header}\n压缩包内没有可读文件"
     lines = [header]
     for member in members:
-        label = _TEXT_LABEL if member.readable else member.note or _BINARY_LABEL
+        label = (
+            f"text · 正文 {len(member.text)} 字符"
+            if member.text is not None else member.note or _BINARY_LABEL
+        )
         lines.append(f"- {member.path} · {_human_size(member.size)} · {label}")
     for member in readable:
         lines.append(f"--- {member.path} ---")

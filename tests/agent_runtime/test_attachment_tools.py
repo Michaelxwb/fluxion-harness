@@ -659,6 +659,135 @@ async def test_e01_rejection_paths_are_explicit_and_labelled(
     assert "共 3 字符" in beyond, "空段也要注明全文总长，模型才知道确实是读完了"
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_only_capable_hosts_recommend_workspace_inputs(tmp_path: Path, enabled: bool) -> None:
+    registry = ToolRegistry()
+    tools = AttachmentToolSet(session_factory=get_session_factory, artifact_root=str(tmp_path), tenant_id="t")
+    tools.register(registry, workspace_inputs=enabled)
+    for name in (READ_ATTACHMENT_TOOL, SEARCH_ATTACHMENT_TOOL):
+        assert ("attachment_ids" in registry.get(name).description) == enabled
+    read = registry.get(READ_ATTACHMENT_TOOL).description
+    assert "cursor" in read and "offset" in read
+    if enabled:
+        assert "read_attachment" in read and "search_attachment" in read
+    search = registry.get(SEARCH_ATTACHMENT_TOOL).description
+    assert "limit" in search and "exact even when it equals limit" in search
+    listing = registry.get(LIST_ATTACHMENTS_TOOL).description
+    assert "direction=inbound" in listing and "ambiguous" in listing
+
+
+@pytest.mark.parametrize(
+    ("csv_text", "physical_lines"),
+    [
+        ('编号,客户,备注\r\n001,甲,"上午,下午\r\n同一条"\r\n002,甲,次日\r\n003,乙,本周\r\n', 5),
+        ('编号,备注\r1,"甲\r乙"\r2,丙', 4),
+        ("首列\n\n尾行\u2028同一行", 3),
+        ("", 0),
+    ],
+)
+async def test_whole_csv_counts_physical_lines_without_inventing_a_record_count(
+    tenant: TenantContext, artifact_root: Path, csv_text: str, physical_lines: int,
+) -> None:
+    key = await _seed_artifact(
+        tenant, artifact_root, data=csv_text.encode(), kind="DOCUMENT",
+        media_type="text/csv", filename="数据.csv",
+    )
+    result = await _call(_tool_set(tenant, artifact_root), READ_ATTACHMENT_TOOL, {"artifact_id": str(key)})
+    header = result.partition("\n")[0]
+    assert f"整份 CSV 共 {physical_lines} 个物理行" in header
+    assert "表头" in header and "引号内换行" in header and "业务记录数须按 CSV 解析" in header
+    assert _segment_of(result) == csv_text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+async def test_csv_exact_last_page_reports_eof_with_multibyte_and_crlf(
+    tenant: TenantContext, artifact_root: Path,
+) -> None:
+    key = await _seed_artifact(
+        tenant, artifact_root, data="甲,🍊\r\n乙,🫐\r\n".encode(), kind="DOCUMENT",
+        media_type="text/csv", filename="明细.csv",
+    )
+    tools = _tool_set(tenant, artifact_root)
+    args = {"artifact_id": str(key), "limit": 4}
+    first = await _call(tools, READ_ATTACHMENT_TOOL, args)
+    cursor = re.search(r"cursor=([^；\s]+)", first)
+    assert cursor is not None and _segment_of(first) == "甲,🍊\n"
+    assert "总字符数未知" in first and "游标仅用于续读" in first and "已到末尾" not in first
+    last = await _call(tools, READ_ATTACHMENT_TOOL, {**args, "cursor": cursor[1]})
+    assert _segment_of(last) == "乙,🫐\n" and "cursor=" not in last
+    assert "字符 4..8 / 共 8 字符" in last
+    assert "已到末尾" in last and "总字符数未知" not in last
+    found = await _call(tools, SEARCH_ATTACHMENT_TOOL, {**args, "query": "乙"})
+    assert "共 8 字符" in found and "offset=4：" in found
+    assert await _call(tools, READ_ATTACHMENT_TOOL, {**args, "offset": 4}) == last
+    beyond = await _call(tools, READ_ATTACHMENT_TOOL, {**args, "offset": 99})
+    assert "字符 8..8 / 共 8 字符" in beyond and _segment_of(beyond) == ""
+    for page in (first, last, beyond):
+        assert "无法确定整份 CSV 的物理行数" in page and "整份 CSV 共" not in page
+    # A caller-supplied character count of zero cannot turn a resumed page into a full read.
+    reset = cursor[1].rsplit(":", 1)[0] + ":0"
+    resumed = await _call(tools, READ_ATTACHMENT_TOOL, {**args, "cursor": reset})
+    assert _segment_of(resumed) == "乙,🫐\n" and "整份 CSV 共" not in resumed
+
+
+async def test_xlsx_uses_extracted_offsets_across_long_cells_and_sheets(
+    tenant: TenantContext, artifact_root: Path,
+) -> None:
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.active.title = "一"
+    long_cell = "银" * MAX_TEXT_CHARS + "杉"
+    book.active.append(["甲", long_cell])
+    book.create_sheet("二").append(["🍊", "结束"])
+    data = io.BytesIO()
+    book.save(data)
+    key = await _seed_artifact(
+        tenant, artifact_root, data=data.getvalue(), kind="DOCUMENT",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename="表.xlsx",
+    )
+    tools = _tool_set(tenant, artifact_root)
+    expected = f"[一]\n甲\t{long_cell}\n[二]\n🍊\t结束"
+    limit = MAX_TEXT_CHARS // 2
+    pages = []
+    for start in range(0, len(expected), limit):
+        args = {"artifact_id": str(key), "offset": start, "limit": limit}
+        page = await _call(tools, READ_ATTACHMENT_TOOL, args)
+        end = min(start + limit, len(expected))
+        note = _SEG_NOTE_RE.search(page)
+        assert note and tuple(map(int, note.groups())) == (start, end, len(expected))
+        assert (f"offset={end}" in page) == (end < len(expected))
+        if end < len(expected):
+            assert f"本页请求 {limit} 字符，单次上限 {MAX_TEXT_CHARS}" in page
+        assert "首尾的行或单元格可能不完整" in page
+        assert "单个 Excel 单元格内可有换行" in page and "不能认定为完整行" in page
+        assert ("已到末尾" in page) == (end == len(expected))
+        assert "cursor=" not in page
+        pages.append(_segment_of(page))
+    assert "".join(pages) == expected
+
+
+@pytest.mark.parametrize(("count", "expected"), [
+    (0, "未命中"), (2, "命中 2 处"), (3, "命中 3 处"), (4, "已展示前 3 处，仍有更多结果"),
+])
+async def test_search_reports_only_verified_nonoverlapping_literal_counts(
+    tenant: TenantContext, artifact_root: Path, count: int, expected: str,
+) -> None:
+    key = await _seed_artifact(
+        tenant, artifact_root, data=("XX" + "xx" * count + "x").encode(),
+        kind="DOCUMENT", media_type="text/plain", filename="样本.txt",
+    )
+    result = await _call(
+        _tool_set(tenant, artifact_root), SEARCH_ATTACHMENT_TOOL,
+        {"artifact_id": str(key), "query": "xx", "limit": 3},
+    )
+    assert "抽取文本中" + expected in result
+    assert ("仍有更多" in result) == (count > 3)
+    assert ("完整命中数未知" in result) == (count > 3)
+    assert ("无更多结果" in result) == (count <= 3)
+    assert ("已全部展示" in result) == (0 < count <= 3)
+    assert re.findall(r"offset=(\d+)", result) == ["2", "4", "6"][:count]
+
+
 async def test_document_search_reports_hits_with_offsets_and_misses(
     tenant: TenantContext, artifact_root
 ) -> None:
@@ -1625,8 +1754,12 @@ async def test_reads_a_zip_as_manifest_then_text_members(tenant: TenantContext, 
     )
 
     assert "bundle.zip" in result
-    assert "共 3 个成员（可读文本 2 个" in result, result
+    assert "共 3 个成员（可读文本 2 个，文本合计 23 B）" in result, result
     assert "- docs/a.md · " in result and "- data/rows.txt · " in result
+    assert "docs/a.md · 15 B · text · 正文 5 字符" in result
+    assert "data/rows.txt · 8 B · text · 正文 8 字符" in result
+    assert "整个 ZIP 预览，含清单、分隔行和可读正文" in result
+    assert f"共 {len(_segment_of(result))} 字符" in result
     assert "- logo.png · " in result and "二进制（不读取）" in result
     assert "--- docs/a.md ---" in result and "第一段正文" in result
     assert "--- data/rows.txt ---" in result and "a,b" in result
@@ -1653,11 +1786,19 @@ async def test_zip_paging_and_search_use_the_same_semantics(
         {"artifact_id": str(artifact_id), "offset": 50, "limit": 50},
     )
     assert "（片段 50–100 / 共 " in second
+    assert "整个 ZIP 预览" in first and "成员正文长度以清单为准" in second
 
     hits = await _call(
         tool_set, SEARCH_ATTACHMENT_TOOL, {"artifact_id": str(artifact_id), "query": "KEYWORD"}
     )
     assert hits.count("offset=") == 1 and "KEYWORD" in hits
+    match = re.search(r"offset=(\d+)：", hits)
+    assert match is not None
+    located = await _call(
+        tool_set, READ_ATTACHMENT_TOOL,
+        {"artifact_id": str(artifact_id), "offset": int(match[1]), "limit": len("KEYWORD")},
+    )
+    assert _segment_of(located) == "KEYWORD"
 
 
 async def test_empty_zip_is_not_an_error(tenant: TenantContext, artifact_root) -> None:
@@ -1819,7 +1960,8 @@ async def test_search_attachment_reads_off_loop_and_reuses_extracted_cache(
         SEARCH_ATTACHMENT_TOOL,
         {"artifact_id": str(artifact_id), "query": "alpha", "limit": 2},
     )
-    assert "命中" in first and second.splitlines()[0] == first.splitlines()[0]
+    assert "已展示前 2 处，仍有更多结果" in first
+    assert second.splitlines()[0] == first.splitlines()[0]
     assert len(threads) == 1, "cache hit must not resolve or re-read the document"
     assert threads and all(thread != loop_thread for thread in threads)
 

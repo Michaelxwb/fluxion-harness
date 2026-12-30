@@ -16,8 +16,10 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -28,8 +30,19 @@ if TYPE_CHECKING:
     from muad_platform_sdk.skill_access import PlatformSessionReport, SkillPlatformContext
     from muad_platform_sdk.skill_bridge import SessionMount
 
+from .bwrap import BwrapRunner
 from .runner import SandboxRunner
-from .spec import SANDBOX_OUTPUT_LIMIT_BYTES, SandboxMount, SandboxPolicy, SandboxResult, SandboxSpec
+from .spec import (
+    SANDBOX_OUTPUT_LIMIT_BYTES,
+    WORKSPACE_INPUT_MOUNT,
+    SandboxError,
+    SandboxMount,
+    SandboxPolicy,
+    SandboxResult,
+    SandboxSpec,
+    SandboxStartFailed,
+    SandboxUnavailable,
+)
 from .workspace import (
     WORKSPACE_DRAFT_ENTRIES,
     WORKSPACE_MOUNT,
@@ -64,6 +77,10 @@ class WorkspaceShellRequest:
     quota_exempt: bool = False
     task_attempt: int | None = None
     workspace_sessions: Callable[[], Awaitable[PlatformSessionReport]] | None = field(
+        default=None, repr=False,
+    )
+    #: 宿主负责授权、暂存及回收。目录仅在当前命令持有租约时可见。
+    input_directory: Callable[[], AbstractAsyncContextManager[Path]] | None = field(
         default=None, repr=False,
     )
 
@@ -118,6 +135,7 @@ class WorkspaceShellRunner:
         if request.timeout_sec <= 0:
             raise ValueError("timeout_sec must be positive")
         self._validate_cwd(request.cwd)
+        runner: SandboxRunner | None = self._input_runner() if request.input_directory is not None else None
         lease = await self._store.acquire(
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -130,12 +148,13 @@ class WorkspaceShellRunner:
         )
         try:
             spec, deliver_parts, deliver_mount = await self._prepare_command(request, lease, command)
-            result, report = await self._run_command(spec, request)
+            if runner is None:
+                runner = self._runner_factory()
+            result, report = await self._run_command(spec, request, lease, runner)
+            if request.input_directory is not None:
+                _check_input_start(result)
             changed = await asyncio.to_thread(
-                _scan_deliverables,
-                lease.workspace_dir,
-                deliver_parts,
-                self._changed_file_limit,
+                _scan_deliverables, lease.workspace_dir, deliver_parts, self._changed_file_limit,
             )
             return WorkspaceShellResult(
                 stdout=result.stdout,
@@ -161,6 +180,15 @@ class WorkspaceShellRunner:
                     request.execution_id,
                     type(exc).__name__,
                 )
+
+    def _input_runner(self) -> BwrapRunner:
+        runner = self._runner_factory()
+        if (
+            self._policy.dev_unsafe or self._sandbox_mount != WORKSPACE_MOUNT
+            or not isinstance(runner, BwrapRunner)
+        ):
+            raise SandboxUnavailable("workspace inputs require an isolated sandbox")
+        return runner
 
     async def _prepare_command(
         self, request: WorkspaceShellRequest, lease: WorkspaceLease, command: tuple[str, ...]
@@ -197,17 +225,19 @@ class WorkspaceShellRunner:
         return spec, deliver_parts, deliver_mount
 
     async def _run_command(
-        self, spec: SandboxSpec, request: WorkspaceShellRequest
+        self, spec: SandboxSpec, request: WorkspaceShellRequest, lease: WorkspaceLease, runner: SandboxRunner,
     ) -> tuple[SandboxResult, PlatformSessionReport | None]:
+        if request.input_directory is not None and lease.workspace_mount != WORKSPACE_MOUNT:
+            raise SandboxUnavailable("workspace inputs require an isolated sandbox")
         if request.platform_context is None:
-            return await self._runner_factory().run(spec), None
+            async with _with_inputs(spec, request, lease) as command:
+                return await runner.run(command), None
         from muad_platform_sdk.skill_bridge import skill_platform_environment
         from muad_platform_sdk.skill_egress import skill_egress_environment
 
         from ..skill.contracts import SkillExecutionRequest
         from ..skill.sandboxed import SESSION_SANDBOX_ROOT, _run_controlled
 
-        runner = self._runner_factory()
         dev_unsafe = self._policy.dev_unsafe
         async with skill_egress_environment(request.egress_broker, dev_unsafe=dev_unsafe) as egress:
             async with skill_platform_environment(
@@ -217,6 +247,7 @@ class WorkspaceShellRunner:
             ) as session:
                 env = {**spec.env, **session.env, **egress.env}
                 mounts = (
+                    *spec.mounts,
                     *(SandboxMount(m.source, m.target, readonly=m.readonly) for m in session.mounts),
                     *(SandboxMount(m.source, m.target, readonly=m.readonly) for m in egress.mounts),
                 )
@@ -226,9 +257,9 @@ class WorkspaceShellRunner:
                     ready_dir=spec.workspace_dir, input={}, timeout_sec=spec.timeout_sec,
                     egress_broker=request.egress_broker,
                 )
-                result = await _run_controlled(runner, controlled, execution, egress)
+                async with _with_inputs(controlled, request, lease) as command:
+                    result = await _run_controlled(runner, command, execution, egress)
                 return _redact_session_output(result, session.env, session.mounts), session.report
-
 
     def _validate_cwd(self, cwd: str) -> None:
         if not isinstance(cwd, str) or not cwd.startswith("/"):
@@ -251,6 +282,53 @@ class WorkspaceShellRunner:
                 return str(lease.workspace_dir)
             return str(lease.workspace_dir / cwd[len(WORKSPACE_MOUNT) + 1 :])
         return cwd
+
+
+def _check_input_start(result: SandboxResult) -> None:
+    if result.start_failed:
+        raise SandboxStartFailed("workspace sandbox failed before execution", reason="bwrap")
+    if result.exit_code not in (None, 0) and result.stderr.lstrip().startswith("bwrap:"):
+        raise SandboxError("workspace sandbox start is unconfirmed", started=True, result=result)
+
+
+@asynccontextmanager
+async def _with_inputs(
+    spec: SandboxSpec, request: WorkspaceShellRequest, lease: WorkspaceLease,
+) -> AsyncIterator[SandboxSpec]:
+    if request.input_directory is None:
+        yield spec
+        return
+    mounts = (*spec.policy.system_mounts, *spec.mounts)
+    target = PurePosixPath(WORKSPACE_INPUT_MOUNT)
+    for mount in mounts:
+        existing = PurePosixPath("/", mount.target.lstrip("/"))
+        if existing.is_relative_to(target) or target.is_relative_to(existing):
+            raise SandboxUnavailable("workspace input mount overlaps another mount")
+    async with request.input_directory() as path:
+        mount = await asyncio.to_thread(_input_mount, path, spec.workspace_dir, mounts)
+        remaining = (lease.record.lease_until - datetime.now(UTC)).total_seconds()
+        if remaining <= spec.timeout_sec:
+            raise WorkspaceUnavailable("insufficient workspace lease for input command")
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+        yield replace(spec, mounts=(*spec.mounts, mount))
+
+
+def _input_mount(path: Path, workspace: Path, mounts: tuple[SandboxMount, ...]) -> SandboxMount:
+    """输入目录不可通过另一个已有挂载访问，也不得连带挂入其他目录。"""
+    try:
+        if not path.is_absolute() or not stat.S_ISDIR(path.lstat().st_mode):
+            raise SandboxUnavailable("invalid workspace input directory")
+        source = path.resolve(strict=True)
+        for exposed in (workspace, *(mount.source for mount in mounts)):
+            root = exposed.resolve()
+            if source.is_relative_to(root) or root.is_relative_to(source):
+                raise SandboxUnavailable("workspace inputs must be private")
+        return SandboxMount(source, WORKSPACE_INPUT_MOUNT, readonly=True, optional=False)
+    except (OSError, RuntimeError, ValueError):
+        # 验证错误可能携带暂存路径，不能透传给日志或模型。
+        raise SandboxUnavailable("workspace input directory is unavailable") from None
 
 
 def _redact_session_output(

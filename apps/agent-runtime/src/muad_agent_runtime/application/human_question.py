@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
+from muad_agent_core.adjudication.policy import workspace_review_digest
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.suspension import SuspensionRequest
 from muad_agent_core.tools import ToolCall, ToolError, ToolResult
@@ -202,6 +203,9 @@ async def _save_command_review(
     call_id = str(review.get("tool_call_id", ""))
     interrupt_id, event_id = command_review_ids(run.id, call_id)
     prompt = command_review_prompt(command_text, reason)
+    proposal = {"command": command_text, "reason": reason, "tool_call_id": call_id}
+    if digest := workspace_review_digest(review.get("tool_name"), frozen):
+        proposal["workspace_inputs_hash"] = digest
     await session.execute(
         insert(RunInterrupt).values(
             id=interrupt_id,
@@ -212,7 +216,7 @@ async def _save_command_review(
             prompt_text=prompt,
             status="WAITING",
             options_json=[],
-            proposal_json={"command": command_text, "reason": reason, "tool_call_id": call_id},
+            proposal_json=proposal,
             expires_at=run.deadline_at,
         ).on_conflict_do_nothing(index_elements=[RunInterrupt.id])
     )

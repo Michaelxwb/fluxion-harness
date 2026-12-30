@@ -26,6 +26,7 @@ from ..shared.attachments import (
     ATTACHMENT_TYPE_UNSUPPORTED,
     DEFAULT_OFFSET,
     MAX_TEXT_CHARS,
+    WORKSPACE_INPUT_HINT,
     AttachmentToolError,
     require_int,
 )
@@ -42,23 +43,28 @@ READ_WORKSPACE_FILE_DESCRIPTION = (
     "Read a text file from the current workspace by its workspace-relative path. This is a "
     "read-only check: it never executes a command, so it is the safe way to inspect a file after "
     "an unknown write before deciding whether another operation is needed. Long files come back "
-    "one segment at a time; pass the returned cursor to continue."
+    "one segment at a time; pass the returned cursor to continue. "
+    "After interruption read this task's saved progress summary without rerunning the command. "
+    "Use only verified script counts for each verdict. If missing or inconsistent, report the "
+    "breakdown as unknown. Never tally rows by eye or infer counts from row numbers."
 )
 SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION = (
     "把本次会话里的一个附件另存到当前 agent 的 workspace 路径。"
     "只接受 workspace 相对路径；同内容已存在时直接复用，不重复写。"
 )
 SEARCH_ATTACHMENT_DESCRIPTION = (
-    "Find where a keyword occurs in a file's extracted text and return the matching fragments "
-    "with their character offsets. Use it to jump straight to the relevant part of a long "
-    "document instead of paging through it."
+    "Use for examples of a case-sensitive literal in extracted text. Matches do not overlap. "
+    "Set limit to the requested number of examples. Return snippets, character offsets and the "
+    "reported more-results status. If exhausted, the count is exact even when it equals limit. "
+    "A miss only describes this text and cannot establish a business outcome."
 )
 LIST_ATTACHMENTS_DESCRIPTION = (
     "List the files you can currently address: files the user sent, files you produced earlier, "
     "and internal tool results. Tool results are internal artifacts, not user attachments; use "
-    "direction=inbound when you need the user's attachments. The current user message's "
-    "attachment list is authoritative for that message: if it has no attachment, do not substitute "
-    "a historical one. When the user explicitly asks for files produced by a scheduled or "
+    "scope=conversation and direction=inbound to find a previous upload when the user refers "
+    "back to it or sends instructions after uploading. Prefer current attachments. Never replace "
+    "a missing current attachment with an older one. If ambiguous, ask by filename, size or "
+    "known sending order, never by ID. When the user explicitly asks for files produced by a scheduled or "
     "background task execution (for example \"send me the last run's result\"), pass scope=task "
     "with that task_id, then call deliver_artifact for the files the user asked to receive. "
     "Task outputs are normally delivered by the task delivery pipeline; deliver_artifact will "
@@ -171,10 +177,10 @@ def save_attachment_to_workspace_definition(handler: ToolHandler) -> ToolDefinit
     )
 
 
-def search_attachment_definition(handler: ToolHandler) -> ToolDefinition:
+def search_attachment_definition(handler: ToolHandler, *, workspace_inputs: bool = False) -> ToolDefinition:
     return ToolDefinition(
         name=SEARCH_ATTACHMENT_TOOL,
-        description=SEARCH_ATTACHMENT_DESCRIPTION,
+        description=SEARCH_ATTACHMENT_DESCRIPTION + (WORKSPACE_INPUT_HINT if workspace_inputs else ""),
         input_schema={
             "type": "object",
             "properties": {

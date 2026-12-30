@@ -12,6 +12,8 @@ from muad_logging import get_logger
 from .runner import _execute, _require_directory
 from .spec import (
     SANDBOX_DEFAULT_PATH,
+    WORKSPACE_INPUT_MOUNT,
+    SandboxError,
     SandboxMount,
     SandboxResult,
     SandboxSpec,
@@ -141,7 +143,13 @@ class BwrapRunner:
         argv = build_bwrap_argv(spec, self._probe.path)
         # bwrap itself only needs a minimal env; --clearenv handles the sandboxed child.
         env = {"PATH": SANDBOX_DEFAULT_PATH, "HOME": "/tmp"}
-        result = await _execute(spec, argv, cwd=None, env=env, inner_pid1=True)
+        try:
+            result = await _execute(spec, argv, cwd=None, env=env, inner_pid1=True)
+        except SandboxError as exc:
+            if exc.result is not None:
+                exc.result = _redact_mount_sources(spec, exc.result)
+            raise
+        result = _redact_mount_sources(spec, result)
         if _start_failed(result):
             head = result.stderr.lstrip().splitlines()[0][:300]
             logger.warning(
@@ -160,6 +168,19 @@ class BwrapRunner:
                 head,
             )
         return result
+
+
+def _redact_mount_sources(spec: SandboxSpec, result: SandboxResult) -> SandboxResult:
+    """bwrap 的挂载诊断含宿主路径，须在截取日志首行及返回工具结果之前替换。"""
+    if not any(mount.target == WORKSPACE_INPUT_MOUNT for mount in spec.mounts):
+        return result
+    sources = {str(mount.source): mount.target for mount in spec.mounts}
+    sources[str(spec.workspace_dir)] = "/workspace"
+    stdout, stderr = result.stdout, result.stderr
+    for source in sorted(sources, key=len, reverse=True):
+        stdout = stdout.replace(source, sources[source])
+        stderr = stderr.replace(source, sources[source])
+    return replace(result, stdout=stdout, stderr=stderr)
 
 
 def _start_failed(result: SandboxResult) -> bool:

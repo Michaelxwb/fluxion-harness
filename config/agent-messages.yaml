@@ -408,6 +408,36 @@ messages:
   failure.EXECUTION_ENVIRONMENT.next:
     zh-CN: "请缩小任务范围或稍后重试。"
     en-US: "Narrow the task or retry later."
+  failure.SANDBOX_UNAVAILABLE.title:
+    zh-CN: "安全执行环境不可用。"
+    en-US: "The secure execution environment is unavailable."
+  failure.SANDBOX_UNAVAILABLE.next:
+    zh-CN: "请联系管理员检查沙箱和运行依赖。核实已有结果前，请勿重复执行。"
+    en-US: "Ask an administrator to check the sandbox and its dependencies. Verify any existing results before repeating the operation."
+  failure.ATTACHMENT_NOT_FOUND.title:
+    zh-CN: "所需附件不可用。"
+    en-US: "The required attachment is unavailable."
+  failure.ATTACHMENT_NOT_FOUND.next:
+    zh-CN: "请核对要使用的文件。如果需要你提供的原件，请确认它已上传到当前会话。"
+    en-US: "Check which file is needed. If you are providing the original, make sure it was uploaded in this conversation."
+  failure.ATTACHMENT_TYPE_UNSUPPORTED.title:
+    zh-CN: "当前操作不支持此附件格式。"
+    en-US: "This operation does not support the attachment format."
+  failure.ATTACHMENT_TYPE_UNSUPPORTED.next:
+    zh-CN: "请使用支持的格式。如果要在工作区处理 ZIP 包中的文件，请单独上传所需文件。"
+    en-US: "Choose a supported format. To process files from a ZIP archive in the workspace, upload the files you need individually."
+  failure.ATTACHMENT_TOO_LARGE.title:
+    zh-CN: "附件数量、单个文件大小或总大小超出了本次操作的限制。"
+    en-US: "The number of attachments, individual file size, or total size exceeds the limit for this operation."
+  failure.ATTACHMENT_TOO_LARGE.next:
+    zh-CN: "请减少附件数量或缩小文件。如果可以分批处理，请说明每批的范围。"
+    en-US: "Use fewer or smaller files. If the task can be split into batches, specify what each batch should cover."
+  failure.ATTACHMENT_READ_UNAVAILABLE.title:
+    zh-CN: "暂时无法读取附件。"
+    en-US: "The attachment is temporarily unreadable."
+  failure.ATTACHMENT_READ_UNAVAILABLE.next:
+    zh-CN: "请先核对已有结果。如果问题持续，请联系管理员检查附件存储服务。"
+    en-US: "Check any existing results first. If the problem persists, ask an administrator to check the attachment storage service."
   failure.ATTACHMENT_PATH_INVALID.title:
     zh-CN: "文件路径无效或无权访问。"
     en-US: "The file path is invalid or access is restricted."

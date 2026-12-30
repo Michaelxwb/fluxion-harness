@@ -21,6 +21,9 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,14 +34,21 @@ from muad_agent_core.sandbox import (
     BwrapRunner,
     DevUnsafeRunner,
     SandboxCancelled,
+    SandboxError,
     SandboxLimits,
     SandboxMount,
     SandboxPolicy,
     SandboxProfile,
+    SandboxRunner,
     SandboxSpec,
     SandboxStartFailed,
     SandboxTimeout,
     SandboxUnavailable,
+    WorkspaceLayout,
+    WorkspaceShellRequest,
+    WorkspaceShellRunner,
+    WorkspaceStore,
+    WorkspaceUnavailable,
     build_bwrap_argv,
     build_sandbox_runner,
     probe_bwrap,
@@ -47,7 +57,11 @@ from muad_agent_core.sandbox import (
     workspace_layout_from_settings,
 )
 from muad_common import SharedSettings
+from muad_platform_sdk.egress_ipc import InvocationEgressBroker
+from muad_platform_sdk.skill_access import SkillPlatformContext
 from pydantic import ValidationError
+
+from tests.workspace_metadata import MemoryWorkspaceMetadata
 
 pytestmark = pytest.mark.unit
 
@@ -105,6 +119,44 @@ def _fake_bwrap(path: Path, version: str) -> Path:
     )
     path.chmod(0o755)
     return path
+
+
+def _bwrap_command(tmp_path: Path, script: str) -> BwrapRunner:
+    executable = tmp_path / "test-bwrap"
+    executable.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n{script}\n")
+    executable.chmod(0o755)
+    return BwrapRunner(BwrapProbe(path=str(executable), version=(0, 13, 1), raw_version="0.13.1"))
+
+
+def _input_shell(
+    tmp_path: Path, runner: SandboxRunner, *, policy: SandboxPolicy | None = None,
+) -> tuple[WorkspaceShellRunner, WorkspaceShellRequest, MemoryWorkspaceMetadata]:
+    metadata = MemoryWorkspaceMetadata()
+    layout = WorkspaceLayout(
+        root=tmp_path / "workspaces", quota_bytes=4096, user_quota_bytes=4096,
+        file_limit=10, data_ttl_seconds=60,
+    )
+    shell = WorkspaceShellRunner(
+        store=WorkspaceStore(layout=layout, metadata=metadata),
+        runner_factory=lambda: runner, policy=policy or _policy(),
+    )
+
+    @contextlib.asynccontextmanager
+    async def inputs() -> AsyncIterator[Path]:
+        assert metadata.records and not metadata.released
+        directory = tmp_path / "private-source"
+        directory.mkdir(mode=0o700)
+        try:
+            yield directory
+        finally:
+            directory.rmdir()
+            assert not metadata.released
+
+    request = WorkspaceShellRequest(
+        tenant_id="tenant", user_id="user", agent_id="agent", execution_id="exec",
+        command="true", input_directory=inputs,
+    )
+    return shell, request, metadata
 
 
 def _flag_value(argv: list[str], flag: str) -> list[str]:
@@ -182,6 +234,143 @@ async def test_bwrap_pre_exec_fork_failure_is_marked_not_started(tmp_path: Path)
     assert result.exit_code == 1
     assert result.start_failed is True
     assert "Can't fork for pid 1" in result.stderr
+
+
+async def test_workspace_inputs_coexist_with_live_session_and_egress(tmp_path: Path) -> None:
+    runner = _bwrap_command(tmp_path, """
+args = sys.argv[1:]
+def source(flag, target):
+    index = args.index(target)
+    assert args[index - 2] == flag
+    return Path(args[index - 1])
+assert source("--ro-bind", "/inputs").is_dir()
+assert (source("--bind", "/tmp/fx-session") / "session.sock").is_socket()
+assert source("--ro-bind", "/tmp/fx-session/state").is_dir()
+assert (source("--ro-bind", "/tmp/fx-egress") / "broker.sock").is_socket()
+assert "MUAD_SESSION_SOCKET" in args and "MUAD_EGRESS_SOCKET" in args
+assert "--share-net" in args
+print("ready")
+""")
+    shell, request, metadata = _input_shell(tmp_path, runner)
+    context = SkillPlatformContext(
+        tenant_id=request.tenant_id, actor_user_id=request.user_id,
+        execution_id=request.execution_id, execution_type="RUN", platform_keys=(),
+        console_url="", redis_url=None, service_token=None,
+    )
+    broker = InvocationEgressBroker(
+        meter=None, invocation=None, resolve=lambda _: None, deadline_seconds=30, cleanup_seconds=1,
+    )
+    result = await shell.run(replace(request, platform_context=context, egress_broker=broker))
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == "ready"
+    assert broker.clients_closed.is_set() and not broker.socket_path.exists()
+    assert not (tmp_path / "private-source").exists()
+    assert metadata.released == [metadata.records[0].id]
+
+
+@pytest.mark.parametrize("unsafe_policy", [True, False])
+async def test_workspace_inputs_refuse_host_before_staging(tmp_path: Path, unsafe_policy: bool) -> None:
+    shell, request, _ = _input_shell(tmp_path, DevUnsafeRunner(), policy=_policy(dev_unsafe=unsafe_policy))
+
+    def forbidden() -> contextlib.AbstractAsyncContextManager[Path]:
+        raise AssertionError("host execution must never stage input bytes")
+
+    with pytest.raises(SandboxUnavailable, match="isolated sandbox"):
+        await shell.run(replace(request, input_directory=forbidden))
+
+
+@pytest.mark.parametrize("target", ["/inputs", "/inputs/subdir"])
+async def test_workspace_inputs_reject_overlapping_mounts(tmp_path: Path, target: str) -> None:
+    policy = SandboxPolicy(system_mounts=(SandboxMount(tmp_path / "other", target),))
+    shell, request, metadata = _input_shell(tmp_path, _bwrap_command(tmp_path, "pass"), policy=policy)
+    with pytest.raises(SandboxUnavailable, match="overlaps another mount"):
+        await shell.run(request)
+    assert metadata.released == [metadata.records[0].id]
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+async def test_workspace_inputs_reject_shared_or_linked_sources(tmp_path: Path, symlink: bool) -> None:
+    shell, request, metadata = _input_shell(tmp_path, _bwrap_command(tmp_path, "pass"))
+    path = tmp_path / "workspaces" / "tenant" / "user" / "agent" / "data"
+    if symlink:
+        path = tmp_path / "linked-inputs"
+        path.symlink_to(_workspace(tmp_path), target_is_directory=True)
+    with pytest.raises(SandboxUnavailable) as excinfo:
+        await shell.run(replace(request, input_directory=lambda: contextlib.nullcontext(path)))
+    assert str(tmp_path) not in str(excinfo.value)
+    assert metadata.released == [metadata.records[0].id]
+
+
+async def test_workspace_inputs_check_remaining_lease_after_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.sandbox import workspace_shell
+
+    shell, request, metadata = _input_shell(tmp_path, _bwrap_command(tmp_path, "pass"))
+    clock = SimpleNamespace(now=lambda _: datetime.max.replace(tzinfo=UTC))
+    monkeypatch.setattr(workspace_shell, "datetime", clock)
+    with pytest.raises(WorkspaceUnavailable, match="lease"):
+        await shell.run(request)
+    assert metadata.released == [metadata.records[0].id]
+    assert not (tmp_path / "private-source").exists()
+
+
+async def test_workspace_inputs_redact_diagnostics_without_inferring_start_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    runner = _bwrap_command(tmp_path, """
+source = sys.argv[sys.argv.index("/inputs") - 1]
+print("bwrap: failed to mount", source, file=sys.stderr)
+sys.exit(1)
+""")
+    shell, request, metadata = _input_shell(tmp_path, runner)
+    with caplog.at_level(logging.WARNING), pytest.raises(SandboxError) as excinfo:
+        await shell.run(request)
+
+    result = excinfo.value.result
+    assert excinfo.value.started is True
+    assert result is not None and result.exit_code == 1 and not result.start_failed
+    assert "sandbox_start_unconfirmed" in caplog.text
+    assert "private-source" not in caplog.text + result.stderr
+    assert "/inputs" in result.stderr
+    assert metadata.released == [metadata.records[0].id]
+    assert not (tmp_path / "private-source").exists()
+
+
+async def test_workspace_inputs_released_on_pre_exec_failure(tmp_path: Path) -> None:
+    runner = _bwrap_command(tmp_path, """
+print("bwrap: Can't fork for pid 1: unavailable", file=sys.stderr)
+sys.exit(1)
+""")
+    shell, request, metadata = _input_shell(tmp_path, runner)
+    with pytest.raises(SandboxStartFailed) as excinfo:
+        await shell.run(request)
+    assert excinfo.value.started is False
+    assert metadata.released == [metadata.records[0].id]
+    assert not (tmp_path / "private-source").exists()
+
+
+async def test_workspace_input_lifetime_ends_after_cancelled_process(tmp_path: Path) -> None:
+    marker = tmp_path / "running"
+    runner = _bwrap_command(tmp_path, f"""
+import time, os
+assert Path(sys.argv[sys.argv.index("/inputs") - 1]).is_dir()
+Path({str(marker)!r}).write_text(str(os.getpid()))
+time.sleep(30)
+""")
+    shell, request, metadata = _input_shell(tmp_path, runner)
+    task = asyncio.create_task(shell.run(request))
+    try:
+        await _wait_for_file(marker)
+        assert (tmp_path / "private-source").is_dir()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not _process_alive(int(marker.read_text()))
+    assert metadata.released == [metadata.records[0].id]
+    assert not (tmp_path / "private-source").exists()
 
 
 def test_missing_bwrap_fails_closed_with_visible_event(

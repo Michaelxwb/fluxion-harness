@@ -163,9 +163,7 @@ from .async_tools.continuation_service import (
 from .async_tools.supervisor import ClaimedExecution, ExecutionSupervisor
 from .attachments.final_media import FinalMediaRegistrar
 from .attachments.inbound import (
-    INBOUND_DOCUMENT,
-    INBOUND_IMAGE,
-    INBOUND_OTHER,
+    INBOUND_ARTIFACT_TYPES,
     InboundBatch,
     PersistedAttachment,
     attachment_payload,
@@ -178,6 +176,7 @@ from .attachments.output_service import (
     SkillOutputArtifactRegistrar,
 )
 from .attachments.reference import attachment_ref
+from .attachments.workspace_inputs import WorkspaceInputPolicy
 from .channel_conversations import (
     CONVERSATION_ARCHIVED,
     ConversationScope,
@@ -248,6 +247,7 @@ from .executor import (
     RunExecutor,
     default_executor_factory,
     flushable_event_port,
+    is_workspace_cleanup_trigger,
 )
 from .finalization import (
     EvidenceStatus,
@@ -560,6 +560,8 @@ def snapshot_policy(
             "enabled": defaults.egress_enabled,
         },
     }
+    if defaults.workspace_inputs is not None:
+        policy["artifact"]["workspace_inputs"] = defaults.workspace_inputs.to_snapshot()
     frozen_pool = pool if pool is not None else resolve_pool_execution_policy(None)
     policy.update(pool_policy_payload(frozen_pool))
     if members is not None:
@@ -692,6 +694,25 @@ def _frozen_memory_policy(policy: Mapping[str, Any]) -> MemoryPolicySettings:
     return parse_platform_settings({"memory": dict(section)}).memory
 
 
+async def _conversation_has_uploads(session: AsyncSession, run: RunRecord) -> bool:
+    uploads = sa.select(Artifact.id).where(
+        Artifact.tenant_id == run.tenant_id, Artifact.conversation_id == run.conversation_id,
+        Artifact.run_id.is_not(None), Artifact.task_id.is_(None), Artifact.is_deleted.is_(False),
+        Artifact.artifact_type.in_(INBOUND_ARTIFACT_TYPES),
+    )
+    return bool(await session.scalar(sa.select(uploads.exists())))
+
+
+def _frozen_workspace_inputs(artifact: Mapping[str, object]) -> WorkspaceInputPolicy | None:
+    if "workspace_inputs" not in artifact:
+        return None
+    try:
+        return WorkspaceInputPolicy.from_snapshot(artifact["workspace_inputs"])
+    except ValueError:
+        logger.warning("invalid_frozen_workspace_inputs")
+        return None
+
+
 def execution_defaults_of(policy: Mapping[str, Any] | None) -> ExecutionDefaults:
     """Restore the frozen execution policy; incomplete memory snapshots are invalid.
 
@@ -717,6 +738,7 @@ def execution_defaults_of(policy: Mapping[str, Any] | None) -> ExecutionDefaults
             _section(policy, "task").get("execution_timeout_sec")
         ),
         learning=learning_of(policy),
+        workspace_inputs=_frozen_workspace_inputs(_section(policy, "artifact")),
         max_archive_files=_frozen_int(
             _section(policy, "artifact"),
             "max_archive_files",
@@ -3389,6 +3411,11 @@ class RunService:
         # 会话与容量错误优先。完整文档仅供本次尝试使用，修订倒退后随新材料重新校验。
         parsed = parse_platform_settings(settings.settings)
         execution, learning = _execution_and_learning(parsed)
+        if (
+            self._settings.sandbox_mode == "bwrap" and not request.unattended
+            and not is_workspace_cleanup_trigger(request.message.text or "")
+        ):
+            execution = replace(execution, workspace_inputs=WorkspaceInputPolicy())
         uploads = await self._resolve_message_uploads(request, tenant_id, parsed.webchat)
         pool = resolve_pool_execution_policy(parsed)
         resolved = materials.resolved
@@ -4330,7 +4357,7 @@ class RunService:
             Artifact.run_id == run.id,
             Artifact.tenant_id == run.tenant_id,
             Artifact.is_deleted.is_(False),
-            Artifact.artifact_type.in_((INBOUND_IMAGE, INBOUND_DOCUMENT, INBOUND_OTHER)),
+            Artifact.artifact_type.in_(INBOUND_ARTIFACT_TYPES),
         )
         if ids is not None:
             query = query.where(Artifact.id.in_(ids))
@@ -4520,6 +4547,7 @@ class RunService:
 
         request = ExecutorRequest(
             agent=agent, model=model, input_text=text, input_message_id=run.input_message_id,
+            has_inbound_attachments=bool(attachments),
             freeze_reply_locale=self._reply_locale_resolver(run, submission_id), draft_action=draft_action,
             input_content=build_current_content(
                 text, attachments=attachments, read_bytes=self._read_artifact_bytes,
@@ -4588,6 +4616,7 @@ class RunService:
         grace_sec = self._settings.local_skill_pressure_grace_ms / 1000
         return replace(
             request, history=_restore_delayed_messages(messages, restored, delayed) if restored else messages,
+            has_inbound_attachments=request.has_inbound_attachments or history.has_inbound_attachments,
             active_skills=skill_context.keys, previous_attribution=previous,
             run_context=self._restored_run_context(run, request.run_context, skill_recovery),
             covered_seq=history.covered_seq, material_scan_end_seq=history.material_scan_end_seq,
@@ -4615,24 +4644,20 @@ class RunService:
         restoring: Collection[uuid.UUID],
         *, read_session: AsyncSession | None = None,
     ) -> LoadedHistory:
-        if run.execution_epoch <= 1 and history is not None:
+        if run.execution_epoch > 1 or history is None:
+            budget = compaction or default_compaction_settings()
+            history = await self._context_builder.load_history(
+                tenant_id=run.tenant_id, conversation_id=run.conversation_id, user_id=run.user_id,
+                budget_tokens=budget.history_budget_tokens, current_message_id=run.input_message_id,
+                unconsumed_run_id=run.id, consumed_event_seq=progress.consumed_event_seq,
+                restoring=restoring, read_session=read_session,
+            )
+        # A trimmed history must not re-enable host commands in a conversation with uploads.
+        if history.has_inbound_attachments or self._settings.sandbox_mode != "dev-unsafe":
             return history
-        budget_tokens = (
-            compaction.history_budget_tokens
-            if compaction is not None
-            else default_compaction_settings().history_budget_tokens
-        )
-        return await self._context_builder.load_history(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            user_id=run.user_id,
-            budget_tokens=budget_tokens,
-            current_message_id=run.input_message_id,
-            unconsumed_run_id=run.id,
-            consumed_event_seq=progress.consumed_event_seq,
-            restoring=restoring,
-            read_session=read_session,
-        )
+        if await _conversation_has_uploads(read_session or self._session, run):
+            return replace(history, has_inbound_attachments=True)
+        return history
 
     async def _stream_run(
         self,

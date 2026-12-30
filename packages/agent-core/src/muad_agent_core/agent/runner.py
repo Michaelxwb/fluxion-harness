@@ -37,6 +37,7 @@ from uuid import UUID, uuid4
 from muad_contracts.platform_settings import MAX_IDENTICAL_FAILURES, MIN_IDENTICAL_FAILURES
 from muad_logging import get_logger
 
+from ..adjudication.policy import has_workspace_inputs, valid_workspace_review, workspace_review_digest
 from ..context.compactor import ContextCompactor
 from ..context.plan import RunInput, plan_context, render_context
 from ..hooks.pipeline import HookEvent, HookPipeline
@@ -153,6 +154,12 @@ def _sha256_text(text: str) -> str:
     from hashlib import sha256
 
     return "sha256:" + sha256(text.encode("utf-8")).hexdigest()
+
+
+def _approval_key(command_hash: str, tool_name: str, arguments: Mapping[str, object]) -> str:
+    """带件执行单独绑定完整入参，保留数组顺序，避免审计脱敏合并不同的授权范围。"""
+    digest = workspace_review_digest(tool_name, arguments)
+    return f"workspace-inputs:{command_hash}:{digest}" if digest else command_hash
 
 
 def _review_content(reason: str) -> str:
@@ -407,6 +414,12 @@ def _restore_reviews(payloads: tuple[dict[str, Any], ...]) -> list[_ReviewPendin
             continue
         frozen = payload.get("frozen_args")
         raw_text = payload.get("final_command_text")
+        dispatched = payload.get("dispatched")
+        if has_workspace_inputs(payload.get("tool_name"), frozen) and (
+            dispatched is not False or payload.get("adjudication") != "review"
+        ):
+            # 未明确记录「尚未派发」时，不建立可复用批准，也不重放操作。
+            continue
         restored.append(
             _ReviewPending(
                 command_id=call_id,
@@ -417,7 +430,7 @@ def _restore_reviews(payloads: tuple[dict[str, Any], ...]) -> list[_ReviewPendin
                 final_command_hash=str(payload.get("final_command_hash", "")),
                 tool_name=str(payload.get("tool_name", "")),
                 review_outcome=str(payload.get("review_outcome", "")),
-                dispatched=bool(payload.get("dispatched", False)),
+                dispatched=bool(dispatched),
             )
         )
     return restored
@@ -465,6 +478,15 @@ class _ReviewPending:
     review_outcome: str = ""
     #: 是否已派发执行（approved 且已进入重放）；防止崩溃重启后重复执行。
     dispatched: bool = False
+
+    def approval_key(self) -> str | None:
+        """损坏的冻结参数不得给后续模型回合留下可复用的批准。"""
+        args = self.frozen_args
+        if self.review_outcome != "approved" or not self.final_command_hash or args is None:
+            return None
+        if has_workspace_inputs(self.tool_name, args) and not valid_workspace_review(self.as_payload()):
+            return None
+        return _approval_key(self.final_command_hash, self.tool_name, args)
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -1326,13 +1348,27 @@ class AgentRunner:
             )
             if "validators" not in state:
                 state["validators"] = ArgumentValidators()
+            gate = self._dispatch_gate(state)
+
+            def capture(dispatch: PreparedCall) -> ToolExecutionResult | None:
+                # 策略看到的是 PRE_TOOL_USE 之后的参数。批准快照和复用判断须使用同一份。
+                nonlocal prepared
+                if prepared.tool_name == "execute" and (
+                    "attachment_ids" in prepared.arguments or "attachment_ids" in dispatch.call.arguments
+                ):
+                    prepared = replace(
+                        prepared, arguments=dict(dispatch.call.arguments), args_hash=dispatch.args_hash
+                    )
+                return gate(dispatch)
+
             outcome = await self._tool_pipeline.prepare_execution(
-                prepared, gate=self._dispatch_gate(state), validators=state["validators"],
+                prepared, gate=capture, validators=state["validators"],
             )
         except ReviewRequired as review:
-            # 同一命令（相同 `final_command_hash`）已被人工批准过：直接执行、不再二次送审，
-            # 真实结果/错误原样回给模型（"批准后应直接执行，报错就实际返回原因"）。
-            if _sha256_text(review.final_command_text) in state["approved_command_hashes"]:
+            key = _approval_key(
+                _sha256_text(review.final_command_text), prepared.tool_name, prepared.arguments
+            )
+            if key in state["approved_command_hashes"]:
                 return await self._execute_approved(state, prepared)
             return self._review_outcome(prepared, review)
         except Exception as exc:
@@ -1357,8 +1393,22 @@ class AgentRunner:
         `skip_policy=True` 只跳过审核卡点，校验/钩子/gate 与审计照常；命令按模型这次的
         真实入参执行（不再用冻结参数），故失败原因能如实反馈给用户用于优化命令。
         """
+        gate = self._dispatch_gate(state)
+
+        def verify(dispatch: PreparedCall) -> ToolExecutionResult | None:
+            # 二次准备会再次经过钩子，不能借此换件、添件或撤件。
+            if prepared.tool_name == "execute" and (
+                "attachment_ids" in prepared.arguments or "attachment_ids" in dispatch.call.arguments
+            ) and (dispatch.args_hash != prepared.args_hash or dispatch.call.arguments != prepared.arguments):
+                return failure_result(
+                    dispatch.call,
+                    ToolError("COMMAND_BLOCKED", "approved command arguments changed", retryable=False),
+                    status="BLOCKED",
+                )
+            return gate(dispatch)
+
         outcome = await self._tool_pipeline.prepare_execution(
-            prepared, gate=self._dispatch_gate(state), skip_policy=True, validators=state["validators"],
+            prepared, gate=verify, skip_policy=True, validators=state["validators"],
         )
         if isinstance(outcome, ToolExecutionResult):
             return self._wrap_execution_result(prepared, outcome)
@@ -1647,8 +1697,7 @@ class AgentRunner:
     ) -> _CallOutcome:
         """审核待确认：收敛为 PENDING_REVIEW 终态，不调 handler，保留冻结 prepared 事实。
 
-        首次提交的命令在此挂起等人工确认；批准后其 identity 记入 Run（`approved_command_hashes`），
-        同一命令再次出现时由 `_prepare_call` 直接执行、不再送审，从根上消除"反复批准"。
+        首次提交在此挂起。批准后，同一操作可在本 Run 复用批准，带件调用还要匹配完整参数。
         """
         try:
             definition = self._registry.get(prepared.tool_name)
@@ -1840,8 +1889,7 @@ class AgentRunner:
             for review in pending
         ]
         state["approved_command_hashes"].update(
-            review.final_command_hash for review in actionable
-            if review.review_outcome == "approved" and review.final_command_hash
+            key for review in actionable if (key := review.approval_key()) is not None
         )
         if self._runtime_events is not None:
             await self._runtime_events.checkpoint(self._checkpoint(state))
