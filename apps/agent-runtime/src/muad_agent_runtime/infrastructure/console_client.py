@@ -256,7 +256,7 @@ class ConsoleExecutionExportClient:
         except httpx.RequestError as exc:
             raise PortError("COMMON_INTERNAL_ERROR", "Usage export service unavailable.") from exc
         if response.status_code >= 400:
-            code = error_code_from_payload(ConsoleResolveClient._decode(response))
+            code = nested_or_top_error_code(decode_json_or_none(response))
             detail = (
                 "Shorten the date range and retry."
                 if code == ErrorCode.ATTACHMENT_TOO_LARGE

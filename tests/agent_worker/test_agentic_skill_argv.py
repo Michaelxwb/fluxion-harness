@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from muad_agent_core.skill import SkillExecutionRequest, SkillExecutionResult, SkillExecutionStatus
-from muad_agent_core.tools import ToolCall, ToolError, ToolExecutionPipeline
+from muad_agent_core.tools import ToolCall, ToolError, ToolExecutionPipeline, ToolResult
 from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import AgenticSuspension
 from muad_agent_worker.application.agentic.tools import build_registry
@@ -236,7 +236,9 @@ async def test_sync_skill_request_passes_input_and_argv_separately(
     assert executor.request is None
     result = await tools.call(skill, "run", payload, argv, call_id="call-1")
 
-    assert result == "ok"
+    assert isinstance(result, ToolResult)
+    assert result.content == "ok"
+    assert not result.outcome.is_failure
     assert executor.request is not None
     assert executor.request.script == selected
     assert executor.request.input == payload

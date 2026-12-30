@@ -40,7 +40,7 @@ from muad_console_platform.infrastructure.skill_validator import validated_packa
 from muad_contracts.skill_results import FrozenSkillResultContract
 from muad_skill_sdk.skill_package import SkillPackage
 
-from tests.tools.mssp_support import REPORT_DATE, running_mssp
+from tests.tools.mssp_support import PATH_EVENT_TABLE, REPORT_DATE, running_mssp
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "skills" / "_templates" / "business-skill-python"
@@ -55,14 +55,22 @@ async def test_plain_text_daily_reports_do_not_leave_open_writes(tmp_path: Path)
     targets = frozenset({"skill:daily-duty-report-mssp-local", "platform:smoke_platform"})
     files: list[Path] = []
     with running_mssp() as platform:
+        # 沙箱会过滤 MSSP_BASE_URL，直接在测试包中绑定本次启动的服务。
+        ready_dir = shutil.copytree(
+            ROOT / "skills" / "daily-duty-report-mssp-local", tmp_path / "skill",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        config_path = ready_dir / "config/api_config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["base_url"] = platform.base_url
+        config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         for company, flags in (("1001", ()), ("1002", ()), ("1001", ("--events-only",))):
             assert not list(writes.unresolved())
             call_id = "events" if flags else company
             writes.start(PreparedFact(call_id, "execute", call_id, "ADMIN", write_targets=targets))
             result = await executor.execute(SkillExecutionRequest(
-                ready_dir=ROOT / "skills" / "daily-duty-report-mssp-local",
-                workspace_dir=tmp_path, execution_id=call_id, input={}, timeout_sec=30,
-                source="ADMIN", risk_level="normal", env={"MSSP_BASE_URL": platform.base_url},
+                ready_dir=ready_dir, workspace_dir=tmp_path / "workspace",
+                execution_id=call_id, input={}, timeout_sec=30, source="ADMIN", risk_level="normal",
                 argv=("--company-id", company, "--date", REPORT_DATE, *flags),
             ))
             assert result.output_complete and result.result is None
@@ -79,6 +87,7 @@ async def test_plain_text_daily_reports_do_not_leave_open_writes(tmp_path: Path)
                 assert not tool.outcome.retryable
             event = tool_event_outcome(runtime.outcome).model_dump(mode="json")
             writes.complete(call_id, {"tool_name": "execute", "handler_entered": True, "outcome": event})
+        assert platform.stats()["counts"].get(PATH_EVENT_TABLE, 0) >= 3
     assert not list(writes.unresolved())
     assert files[0].name == files[1].name == "安全事件及威胁实体封堵列表-20261118.xlsx"
     assert files[0].read_bytes() != files[1].read_bytes()

@@ -39,8 +39,6 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import httpx
 from muad_agent_core.model import ModelRequest
@@ -53,6 +51,7 @@ from muad_agent_runtime.application.executor import ExecutorRequest, _ExecutorEv
 from muad_agent_runtime.application.model_call_trace import ModelCallTrace
 from muad_agent_runtime.application.run_events import DeltaWindow
 from muad_common import SharedSettings
+from muad_contracts import ResolvedAgent, ResolvedModel
 
 #: 探针同款增量：20 chunks/s × 10s，每块 12 字节。
 DEFAULT_CHUNKS = 200
@@ -64,6 +63,12 @@ TARGET_RUNTIME_PROCESSES = 2
 CHUNK_TEXT = "容量分片{index:03d}-"
 MODEL_NAME = "capacity-probe"
 _BENCH_REQUEST = ModelRequest(model_id=MODEL_NAME, messages=())
+_EMITTER_REQUEST = ExecutorRequest(
+    agent=ResolvedAgent(id=uuid.uuid4(), key=MODEL_NAME, revision=1, instructions=""),
+    model=ResolvedModel(id=uuid.uuid4(), model_id=MODEL_NAME, revision=1, base_url="http://127.0.0.1:1"),
+    input_text="",
+    is_cancel_requested=lambda: asyncio.sleep(0, result=False),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +196,7 @@ async def _parse_emitter(
     emitter = _ExecutorEventEmitter(
         queue=queue,
         window=window,
-        request=cast(ExecutorRequest, SimpleNamespace(run_context=None)),
+        request=_EMITTER_REQUEST,
         model_trace=ModelCallTrace(audit_enabled=False),
     )
     emitter._model_trace.begin(uuid.uuid4())
