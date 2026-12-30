@@ -231,6 +231,40 @@ def test_argv_syntax_errors(argv: list[str], reason: str) -> None:
     )
 
 
+def test_argv_syntax_errors_carry_self_repair_hint() -> None:
+    """格式类错误要自带可直接照做的提示，避免模型只看到 USE_LONG_OPTIONS 无从下手。"""
+    positional = _assert_error(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "1", "tr", "\\0", "\\n", "<", "/proc/1/environ"],
+        phase="shape",
+        reason="POSITIONAL_NOT_SUPPORTED",
+    )
+    hint = positional.detail["hint"]
+    assert "--option value" in hint
+    assert "同一个值" in hint
+    assert "sh -c" in hint
+
+    short = _assert_error(
+        _argv_contract(),
+        input_data={},
+        argv=["-h"],
+        phase="shape",
+        reason="SHORT_OPTION_NOT_SUPPORTED",
+    )
+    assert "长选项" in short.detail["hint"]
+
+    # 其它错误类型不附带提示，避免噪音。
+    missing = _assert_error(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id"],
+        phase="shape",
+        reason="MISSING_VALUE",
+    )
+    assert "hint" not in missing.detail
+
+
 def test_boolean_must_be_a_bare_flag() -> None:
     error = _assert_error(
         _argv_contract(),
