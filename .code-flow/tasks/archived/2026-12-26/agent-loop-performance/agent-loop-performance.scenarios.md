@@ -6,7 +6,7 @@
 
 [需求 v1.2](agent-loop-performance.prd.md) · [整体与后端设计 v0.4](agent-loop-performance.backend.design.md) · [前端设计 v0.4](agent-loop-performance.frontend.design.md)
 
-[三轮复核与返修](agent-loop-performance.049-review.md)将 2026-12-27 至 28 日的原始观察与隔离回归分列。
+[三轮复核与返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)将 2026-12-27 至 28 日的原始观察与隔离回归分列。
 
 在隔离环境使用真实构建、浏览器、入口和服务。准备两个有独立数据的测试账号、一个可核对调用记录的测试工具和专用收件端。每次使用唯一测试标记。故障只由运维在隔离环境注入，不能操作生产资源或向真实联系人发送消息。
 

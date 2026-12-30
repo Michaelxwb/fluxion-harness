@@ -3,7 +3,7 @@
 ---
 # Tasks: AgentLoop 与 IM Gateway 的端到端效率与可靠性
 
-[PRD v1.2](agent-loop-performance.prd.md) · [整体与后端设计 v0.4](agent-loop-performance.backend.design.md) · [WebChat 前端设计 v0.4](agent-loop-performance.frontend.design.md) · [21 个人工验收场景](agent-loop-performance.scenarios.md) · [当前代码复核](agent-loop-performance.review.md)
+[PRD v1.2](agent-loop-performance.prd.md) · [整体与后端设计 v0.4](agent-loop-performance.backend.design.md) · [WebChat 前端设计 v0.4](agent-loop-performance.frontend.design.md) · [21 个人工验收场景](agent-loop-performance.scenarios.md) · [当前代码复核](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.review.md)
 
 **执行顺序与交付判定**
 
@@ -100,7 +100,7 @@ FEAT-05 · API-06。让 `ResourceProfile` 声明期望值，`DeploymentView` 复
 
 ### Verification
 
-- 2026-12-26 · 在本地 `orbstack/muad-acceptance` 对 `c51b7bd4` 做了[修正前采集](agent-loop-performance.baseline.md)。实查 Runtime 8、Worker 4、Console 2、Gateway 2、Nginx 2，已核对数据连接、进程、硬限与前后容器身份。40 个窗口中有 3 条业务失败，详见[逐轮数据](agent-loop-performance.baseline.csv)。脱敏包已离线复算。该组数据保留作对照，未冻结 A。
+- 2026-12-26 · 在本地 `orbstack/muad-acceptance` 对 `c51b7bd4` 做了[修正前采集](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.baseline.md)。实查 Runtime 8、Worker 4、Console 2、Gateway 2、Nginx 2，已核对数据连接、进程、硬限与前后容器身份。40 个窗口中有 3 条业务失败，详见[逐轮数据](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.baseline.csv)。脱敏包已离线复算。该组数据保留作对照，未冻结 A。
 
 - 2026-12-26 · 原 Kustomize 实渲染与迁移 Job 通过。内网 Helm 默认 Console/Gateway 断言缓存 3600 秒与 typed 60 秒不符，两端显式设 `externalAssertion.cacheTtlSec=60` 后按 PLAYBOOK 渲染，合并共享配置及 Redis 补丁，核对业务库唯一版本 `0073` 后通过。主池预算 680。未改部署清单。
 - 实况核对 Nginx 上游和两个就绪 Console 端点。前后 18 个容器、18 个业务进程，两组 Console 的 PID 都为 7、8，按 Pod UID 与启动代次合计 4 个。两次摘要一致。运行 `--live-namespace muad-acceptance` 比较内网目标按预期阻断，四单元资源请求、排空宽限、配置和镜像有差异。仅作本地诊断。详见 `.data/acceptance/loop-calibration/live-violations.txt`。
@@ -389,7 +389,7 @@ FEAT-05、FEAT-16 计量 · API-06、API-09、API-14 · NFR-06。把逻辑输入
 
 ### Verification
 
-- [A 组本地校准记录](agent-loop-performance.A.md)保存两组主场景、空闲突发、固定到达、同用户配额、通知及千计划首页原始样本、CPU 对账、构建摘要和失败轮。单节点资源、PG 与 Redis 拓扑均不足，**正式 A 未通过**。保留待测操作，不允许按声明回归推定正式验收通过。
+- [A 组本地校准记录](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.A.md)保存两组主场景、空闲突发、固定到达、同用户配额、通知及千计划首页原始样本、CPU 对账、构建摘要和失败轮。单节点资源、PG 与 Redis 拓扑均不足，**正式 A 未通过**。保留待测操作，不允许按声明回归推定正式验收通过。
 - 先测真实 socket 延迟释放、等池取消与超时、慢响应、控制帧与重复帧，再核对 CPU 睡眠排除、整轮复采样与均值陷阱。旧实现专项保留，执行主负载按独立口径分析。额外既有行为 133 项回归通过，无跳过。
 - 2026-12-26T15:55:31.557Z FAIL commands=0/1 executed=1 deduped=0 elapsed=128070ms tests=408ae64fe61d head=c51b7bd40b79 dirty=1
   - loop-005 FAIL exit=2
@@ -610,7 +610,7 @@ FEAT-01 · API-01。将 Runtime `TOOL_CALL_STARTED` 投影至共享折叠。按�
 
 ### Verification
 
-- 在隔离 PostgreSQL 对同会话 1 万次写入、首条无回执、16 KiB 可压缩正文及中立事件格式运行六次，首轮预热。按旧查询与单次有序聚合逐对记录客户端 CPU、耗时、执行计划节点、块数和 PG 返回行体积估计，见 [局部对照](agent-loop-performance.008.jsonl)。原查询在生产开始事件格式漏检，初版全量传输 3 万行，P95 337.836 ms，已淘汰。聚合版完整历史传 0 行，单个未决只传 1 行。提前过滤没有改变未知项检出。逻辑块减少，耗时仍高于漏检的旧路径，性能门槛未通过。保留该轮作诊断，后续重新测量。
+- 在隔离 PostgreSQL 对同会话 1 万次写入、首条无回执、16 KiB 可压缩正文及中立事件格式运行六次，首轮预热。按旧查询与单次有序聚合逐对记录客户端 CPU、耗时、执行计划节点、块数和 PG 返回行体积估计，见 [局部对照](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.008.jsonl)。原查询在生产开始事件格式漏检，初版全量传输 3 万行，P95 337.836 ms，已淘汰。聚合版完整历史传 0 行，单个未决只传 1 行。提前过滤没有改变未知项检出。逻辑块减少，耗时仍高于漏检的旧路径，性能门槛未通过。保留该轮作诊断，后续重新测量。
 - 只读清点本地 muad-acceptance 的 muad 库。按租户、Run、调用合计 2249 组，其中软删除开始 1950 行、结果 2004 行，可见记录中未见开始多于回答、同 ID 多个开始或一端已删另一端存活。计数不能证明已删操作安全。清理按候选 Run 核对，保留未决写入和被锁的关联组。
 - 2026-12-26T16:31:50.717Z FAIL commands=0/1 executed=1 deduped=0 elapsed=44547ms tests=4e9e98a28e7b head=c51b7bd40b79 dirty=1 tests-changed
   - loop-008 FAIL exit=2
@@ -700,7 +700,7 @@ FEAT-01 · API-01。在 `agent-tools.shared.execute` 共用参数规范化和目
 ### Verification
 
 - 两宿主复用 execute 的平台参数和 Skill 清单解析，Workspace 省略选择时沿用宿主实际作用域。显式越权仍由原执行端校验。两端 MCP 本已以冻结 server.key 登记作用域。新增跨入口双向改参、同键异目标、异键同目标、空来源和变参拦截验证，保留正常独立调用。
-- [本地 CPU 微测](agent-loop-performance.009.json) 在相同注册表声明 21 个写工具，旧版采用 HEAD 的 pipeline，新版复用 Hook 后已构造的 PreparedCall。每轮 1050 次，2 轮预热后交替 8 轮。每次准备中位 180.157 → 178.015 微秒，目标解析由 2 次变为 1 次，授权额外 DB/HTTP 均为 0。只覆盖准备路径，不代表完整吞吐。
+- [本地 CPU 微测](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.009.json) 在相同注册表声明 21 个写工具，旧版采用 HEAD 的 pipeline，新版复用 Hook 后已构造的 PreparedCall。每轮 1050 次，2 轮预热后交替 8 轮。每次准备中位 180.157 → 178.015 微秒，目标解析由 2 次变为 1 次，授权额外 DB/HTTP 均为 0。只覆盖准备路径，不代表完整吞吐。
 - 2026-12-26T16:41:10.363Z PASS commands=1/1 executed=1 deduped=0 elapsed=37876ms tests=93c6bffc8d9c head=c51b7bd40b79 dirty=1 tests-changed
   - loop-009 PASS exit=0
 - 2026-12-26T16:46:08.407Z PASS commands=1/1 executed=1 deduped=0 elapsed=37113ms tests=93c6bffc8d9c head=c51b7bd40b79 dirty=1 tests-changed
@@ -712,7 +712,7 @@ FEAT-01 · API-01。在 `agent-tools.shared.execute` 共用参数规范化和目
 - 2026-12-26T17:37:58.523Z PASS commands=1/1 executed=1 deduped=0 elapsed=54995ms tests=93c6bffc8d9c head=c51b7bd40b79 dirty=1 tests-changed
   - loop-009 PASS exit=0
 
-- 复查后 `code-flow task finish` 313 项通过，失败、错误、跳过均为 0。[本地线程 CPU 微测](agent-loop-performance.009.state.json) 以本次复查前源码为参照，交替顺序跑 10 对，每轮 21 个工具 × 500 次成功状态更新，核对检查点状态一致，单次中位 3.026 → 1.785 μs。此处不推算端到端收益。
+- 复查后 `code-flow task finish` 313 项通过，失败、错误、跳过均为 0。[本地线程 CPU 微测](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.009.state.json) 以本次复查前源码为参照，交替顺序跑 10 对，每轮 21 个工具 × 500 次成功状态更新，核对检查点状态一致，单次中位 3.026 → 1.785 μs。此处不推算端到端收益。
 
 ## TASK-010: 按原发送键、交付目标与产物核实附件重入
 
@@ -1179,7 +1179,7 @@ FEAT-03 · API-02。空闲轮用一次索引窄查询取 PG 时刻、最近可�
 ### Verification
 
 - 调度和领取在查询前登记各自的信号，提交后按用途合并提示。调度按 PG 最近可扫时间等待，跳锁并按原修订和指针 CAS，锁后起租。领取先按原序排候选，再逐行核实槽位，无候选时在同一语句中取未来可领时间。按租户只统计目标状态。
-- 本机九窗前后对照见 [015 报告](agent-loop-performance.015.md)、分组 CSV、两份 PG 计划 JSONL 与各轮压缩明细。through14 → after15c，8 条 24 个成功样本到期至完成 P95 为 9,474.05 → 398.60 ms，48 条 96 个成功样本 9,748.39 → 911.68 ms。192 积压 384 次成功，吞吐 32.45 → 66.63 次/秒，逻辑块 2,778.77 → 964.62 块/成功。同用户 2 成功、6 配额拒绝。计划均为 NONE，送达列留空。
+- 本机九窗前后对照见 [015 报告](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.015.md)、分组 CSV、两份 PG 计划 JSONL 与各轮压缩明细。through14 → after15c，8 条 24 个成功样本到期至完成 P95 为 9,474.05 → 398.60 ms，48 条 96 个成功样本 9,748.39 → 911.68 ms。192 积压 384 次成功，吞吐 32.45 → 66.63 次/秒，逻辑块 2,778.77 → 964.62 块/成功。同用户 2 成功、6 配额拒绝。计划均为 NONE，送达列留空。
 - 首次提示改动和后续有序预筛两版均出现积压吞吐下降，已保留。万条未来、异常或占租队首扫描局部增加逻辑块。预筛的 192 行槽位关联检查从 192 次降到 1 次。真实模型、渠道、交替对照和正式性能结论仍待核验。Worker 与压测入口严格类型检查 127 文件通过。
 - 2026-12-26T18:07:52.341Z PASS commands=1/1 executed=1 deduped=0 elapsed=222449ms tests=1ad60f0d8222 head=c51b7bd40b79 dirty=1 tests-changed
   - loop-015 PASS exit=0
@@ -1261,7 +1261,7 @@ FEAT-04 · API-03。先复核 A 已有的注册、首读与补读逻辑。保留
 | 10,000 低先 | 135.641→2.621 | 4.704→4.839 | 50→2 | 574→38 | 1394→639.5 | 97→51 | 1087→577 |
 | 10,000 高先 | 3.452→3.599 | 4.970→3.902 | 3→2 | 39→35 | 634→634.5 | 52→51 | 578→574 |
 
-- [脱敏原始样本](agent-loop-performance.016.csv)按实际顺序保留预热、计时和内存轮。页数列以 PG 语句为准。初版预热用 Hub 逻辑页数核对 SQL 时失败，旧版高位先到的空查询未计入逻辑页，剔除该轮后按 PG 重新采集。首轮尝试将两页串行读取，万条低位首条中位数 7.88 → 11.46 ms，故改用同一查询。最终万条同时接入时首读语句含两个有界页。窗外 `EXPLAIN (ANALYZE, BUFFERS)` 确认会话序号唯一索引分别返回 200、1 行，计数器足够时未执行额外最大值扫描。
+- [脱敏原始样本](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.016.csv)按实际顺序保留预热、计时和内存轮。页数列以 PG 语句为准。初版预热用 Hub 逻辑页数核对 SQL 时失败，旧版高位先到的空查询未计入逻辑页，剔除该轮后按 PG 重新采集。首轮尝试将两页串行读取，万条低位首条中位数 7.88 → 11.46 ms，故改用同一查询。最终万条同时接入时首读语句含两个有界页。窗外 `EXPLAIN (ANALYZE, BUFFERS)` 确认会话序号唯一索引分别返回 200、1 行，计数器足够时未执行额外最大值扫描。
 - 万条同时接入、低位先到、高位先到三组的全程 Python 峰值依次为 1408.5 → 909、1394 → 1229、865 → 861 KiB。万条首尾同时、低位先到的低位首条及高位先到的高位首条分别上浮 0.150、0.135、0.147 ms。单页及相邻订阅的峰值变化不超过 1 KiB。不能从局部样本断言所有路径的延迟均下降，结果不代替多副本负载或人工 B-01 验收。
 - 声明回归 84 项通过、0 跳过，覆盖相同消费点取消一方、短页与空页同水位恢复、两行窗口连续淘汰后 1–8 有序各一次、软删末段、已消费终态、混合非法游标、删除会话、跨连接 Redis 提示和隔离 Hub 重放。改动文件 Ruff、Runtime 两个模块严格 mypy、`git diff --check` 通过。
 
@@ -1395,7 +1395,7 @@ FEAT-06 · API-03。保留已有首次过期过滤、EXISTS、活跃排除与共
 
 ### Verification
 
-- 在 017 集成树上保留领取原实现作对照。PG 隔离克隆按同一时间戳的不同会话生成 1、128、129 项，每形状新旧交替 8 对，前 2 对预热，记录 4 次迭代的全部样本 [v1](agent-loop-performance.018.v1.jsonl)、[v2](agent-loop-performance.018.v2.jsonl)、[v3](agent-loop-performance.018.v3.jsonl)、[v4](agent-loop-performance.018.v4.jsonl)。sql 为 SQLAlchemy 调用数，calls 为该库 pg_stat_statements 计数（含事务控制），blocks 是同窗共享块命中加读取。满槽另测每轮 250 次 run_once。age 从布置记录 update_time 到领取后计时，含灌入与 ANALYZE，仅作对照。
+- 在 017 集成树上保留领取原实现作对照。PG 隔离克隆按同一时间戳的不同会话生成 1、128、129 项，每形状新旧交替 8 对，前 2 对预热，记录 4 次迭代的全部样本 [v1](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.v1.jsonl)、[v2](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.v2.jsonl)、[v3](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.v3.jsonl)、[v4](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.v4.jsonl)。sql 为 SQLAlchemy 调用数，calls 为该库 pg_stat_statements 计数（含事务控制），blocks 是同窗共享块命中加读取。满槽另测每轮 250 次 run_once。age 从布置记录 update_time 到领取后计时，含灌入与 ANALYZE，仅作对照。
 - 首版每次构造页锁语句，正常队首 9.879 → 11.769 ms。第二版固定有序数组查询，第三版复用不含数据的资格语句并移除空排除集，第四版以上次实际尝试的位置续页。最终单候选、正常队首、锁 127、锁 128、过期 128 领取中位数分别 9.330 → 8.021、9.704 → 8.350、16.318 → 8.233、21.083 → 11.768、9.302 → 7.908 ms。逻辑块分别 50 → 50、64 → 65、716 → 190、729 → 204、64 → 64。正常队首多一块，服务端 0.269 → 0.342 ms。锁 128 时两版均两页，锁语句 3 → 2，总 SQL 9 → 8，队龄 113.250 → 102.401 ms。满槽始终无 SQL，该组 250 次进程 CPU 0.368 → 0.381 ms。以上为局部诊断，整链路另测。
 - 声明回归覆盖会话、Run 和续跑行冲突、预取后整页被抢、同时间戳、连续新增、锁后失效、人工回答与幂等、首次期限、绝对期限、异步和本地 Skill，直领需复核自己的 epoch 和提交。收件方原有阻塞锁不变。
 - 2026-12-26T18:38:12.924Z FAIL commands=0/1 executed=1 deduped=0 elapsed=120038ms tests=8ec8c405ccca head=c51b7bd40b79 dirty=1 tests-changed
@@ -1406,7 +1406,7 @@ FEAT-06 · API-03。保留已有首次过期过滤、EXISTS、活跃排除与共
   - loop-018 FAIL exit=2
 
 - 第二次 finish 的投影断言已通过。另 1/220 租户准入故障模拟超时。排查仅见两个既有模拟服务，隔离 PG 无遗留连接和克隆，未放宽超时；本轮期间另有同机不同库的批量灌数，后续单独复跑。
-- 在 [额外一万会话](agent-loop-performance.018.large.jsonl) 下发现 v4 队首可领取时 67 → 150 块，故放弃整页先联查后排序。v5 固定窄页顺序后按会话主键相关锁定，新增另一连接核实余下 127 会话都可锁。[v5 小库](agent-loop-performance.018.v5.jsonl)正常队首 64 → 64 块，9.645 → 7.550 ms，锁 128 时 729 → 457 块，18.015 → 10.248 ms。[v5 一万会话](agent-loop-performance.018.largev5.jsonl)队首 67 → 67 块，8.532 → 8.390 ms，锁 128 时 864 → 594 块，19.040 → 10.666 ms，队龄 160.643 → 150.755 ms。两版单候选、过期组都无块增，满槽 SQL 都为零。大库队首服务端中位 0.328 → 0.341 ms、队龄 149.801 → 151.306 ms，需持续观察。
+- 在 [额外一万会话](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.large.jsonl) 下发现 v4 队首可领取时 67 → 150 块，故放弃整页先联查后排序。v5 固定窄页顺序后按会话主键相关锁定，新增另一连接核实余下 127 会话都可锁。[v5 小库](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.v5.jsonl)正常队首 64 → 64 块，9.645 → 7.550 ms，锁 128 时 729 → 457 块，18.015 → 10.248 ms。[v5 一万会话](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.018.largev5.jsonl)队首 67 → 67 块，8.532 → 8.390 ms，锁 128 时 864 → 594 块，19.040 → 10.666 ms，队龄 160.643 → 150.755 ms。两版单候选、过期组都无块增，满槽 SQL 都为零。大库队首服务端中位 0.328 → 0.341 ms、队龄 149.801 → 151.306 ms，需持续观察。
 - 2026-12-26T18:43:32.633Z PASS commands=1/1 executed=1 deduped=0 elapsed=102413ms tests=8ec8c405ccca head=c51b7bd40b79 dirty=1 tests-changed
   - loop-018 PASS exit=0
 
@@ -1471,7 +1471,7 @@ FEAT-07 · API-04。在 `task_facts.py` 用窄 JOIN 一次读取未删子执行�
 ### Verification
 
 - 亲测旧版允许同租户同快照的错误调用。改用真实 JOIN 子执行夹具，首次按锁定的操作一次核对执行与终态，保留 DEADLINE_EXCEEDED → FAILED，未持久化前不应答。重复仅用已存指纹、收件归属和操作绑定，避免依赖已清理来源。RUN 仍先锁会话、Run、续跑，再锁操作。TASK 不再先读一遍同一操作。两生产文件净减 35 行，Ruff、strict mypy 通过。
-- [接收事务](agent-loop-performance.019.jsonl)在同一 PG 隔离克隆交替新旧 12 对。每次新创建父、子、操作、终态，再首送、原样重送。另建一套仅更改来源调用 ID。首两对预热，余下 10 对中位数。首送事实查询 2 → 1，事务应用 SQL 8 → 6，逻辑块 34 → 32，5.909 → 5.574 ms。重送事实查询均 0，应用 SQL 3 → 2，逻辑块 9.5 → 7，4.405 → 3.846 ms。错绑 12 次旧版全接受，新版全拒绝，块 33 → 8。calls 包含事务控制，blocks 为同库语句统计增量。仅限本地测试数据，未替代 S-02、E-03 人工检查。
+- [接收事务](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.019.jsonl)在同一 PG 隔离克隆交替新旧 12 对。每次新创建父、子、操作、终态，再首送、原样重送。另建一套仅更改来源调用 ID。首两对预热，余下 10 对中位数。首送事实查询 2 → 1，事务应用 SQL 8 → 6，逻辑块 34 → 32，5.909 → 5.574 ms。重送事实查询均 0，应用 SQL 3 → 2，逻辑块 9.5 → 7，4.405 → 3.846 ms。错绑 12 次旧版全接受，新版全拒绝，块 33 → 8。calls 包含事务控制，blocks 为同库语句统计增量。仅限本地测试数据，未替代 S-02、E-03 人工检查。
 - 2026-12-26T18:46:53.825Z PASS commands=1/1 executed=1 deduped=0 elapsed=24359ms tests=e425f869f198 head=c51b7bd40b79 dirty=1 tests-changed
   - loop-019 PASS exit=0
 
@@ -1533,10 +1533,10 @@ FEAT-07 · API-04。按租户只读核查 TASK 操作写入及隔离历史副本
 
 ### Verification
 
-- [历史可用性和绑定反例](agent-loop-performance.020-bindings.json)。验收库 0073 按租户只读检查，TASK 操作 0 行，历史差异无法估计。当前 `receive_result` 首次写入会同事务绑定事件，但唯一索引只约束同租户未删事件，无法证明存量指针完备。采用设计允许的按页批取最新有效收件，不依赖指针，不双读、补写或建索引。只复用三种参数化语句结构，租户、父执行和页边界每次绑定。
+- [历史可用性和绑定反例](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.020-bindings.json)。验收库 0073 按租户只读检查，TASK 操作 0 行，历史差异无法估计。当前 `receive_result` 首次写入会同事务绑定事件，但唯一索引只约束同租户未删事件，无法证明存量指针完备。采用设计允许的按页批取最新有效收件，不依赖指针，不双读、补写或建索引。只复用三种参数化语句结构，租户、父执行和页边界每次绑定。
 - 隔离 PG 刻意构造 11 个操作，软删 1 个，10 个可见项中 5 个 DTO 差异。旧读法让操作 1 取到误挂的收件 7，按子任务核对后取回收件 1。父执行错误、子任务错误、RUN_EVENT、空子任务各一条误判为就绪，现均无结果，就绪数 6 → 2。两份有效结果分别带空、错误指针，按事件指针查询都会漏。相同创建时间取较大收件 ID，迟到结果保留取消事实。单查与列表逐项一致，单查 SQL 有子任务 3 → 3，无子任务 3 → 2。新建小表未分析时有子任务的单查共享块 5 → 6，等量夹具执行 `ANALYZE` 后为 3 → 3，无子任务为 3 → 2。
-- [方案比较](agent-loop-performance.020-strategies.json)。同租户 21,061 条收件下，逐项 LATERAL 在百项页仍扫收件 100 遍。先关联整个父项再分页在 2 万项父任务下出现临时块写入。无筛选先取操作页再 LEFT JOIN 并按操作 DISTINCT ON 取最新，空页不扫收件。有筛选按同一有效关联计数、过滤、去重后分页。两条路径都只投影工具名，未返回冻结参数。
-- [本地成本](agent-loop-performance.020-cost.json)。同一隔离 PG 中以 `464b0789` 为原版，目标父执行 101 项，同租户另有 20,960 份无关收件。预热后交替 5 对，32 父项批读为 3 对。每次按库 OID 取整事务 `pg_stat_statements` 增量，SQL 列不含事务控制，块为共享命中加读取。常规夹具的总数、排序及 DTO 差异为 0，WAL 增量均为 0。表内为中位数，局部测量不代替 S-02 人工验收。
+- [方案比较](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.020-strategies.json)。同租户 21,061 条收件下，逐项 LATERAL 在百项页仍扫收件 100 遍。先关联整个父项再分页在 2 万项父任务下出现临时块写入。无筛选先取操作页再 LEFT JOIN 并按操作 DISTINCT ON 取最新，空页不扫收件。有筛选按同一有效关联计数、过滤、去重后分页。两条路径都只投影工具名，未返回冻结参数。
+- [本地成本](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.020-cost.json)。同一隔离 PG 中以 `464b0789` 为原版，目标父执行 101 项，同租户另有 20,960 份无关收件。预热后交替 5 对，32 父项批读为 3 对。每次按库 OID 取整事务 `pg_stat_statements` 增量，SQL 列不含事务控制，块为共享命中加读取。常规夹具的总数、排序及 DTO 差异为 0，WAL 增量均为 0。表内为中位数，局部测量不代替 S-02 人工验收。
 
 | 查询 | 应用 SQL | 共享块 | 耗时 ms | Python CPU ms |
 |---|---:|---:|---:|---:|
@@ -1550,7 +1550,7 @@ FEAT-07 · API-04。按租户只读核查 TASK 操作写入及隔离历史副本
 | 未就绪 100 项 | 103 → 3 | 115,407 → 2,277 | 177.145 → 7.879 | 42.062 → 3.234 |
 | 32 个父项各 30 项 | 1,056 → 96 | 1,137,888 → 36,266 | 1,839.810 → 146.465 | 459.025 → 55.681 |
 
-- [窗外执行计划](agent-loop-performance.020-plans.json)。百项页 `EXPLAIN (ANALYZE, BUFFERS)` 逐 SQL 汇总，收件扫描 100 → 1 遍，2,106,100 → 21,061 行，排序 101 → 2 次，输出均 200 行，未写临时块。执行时间 102.762 → 2.851 ms。收件仍需一次顺序扫描，带就绪筛选时计数与取页各一次，尚不能推论任意表规模下的绝对耗时。
+- [窗外执行计划](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.020-plans.json)。百项页 `EXPLAIN (ANALYZE, BUFFERS)` 逐 SQL 汇总，收件扫描 100 → 1 遍，2,106,100 → 21,061 行，排序 101 → 2 次，输出均 200 行，未写临时块。执行时间 102.762 → 2.851 ms。收件仍需一次顺序扫描，带就绪筛选时计数与取页各一次，尚不能推论任意表规模下的绝对耗时。
 - 2026-12-26T19:00:38.308Z PASS commands=1/1 executed=1 deduped=0 elapsed=21700ms tests=2a36fe0b79eb head=464b07891939 dirty=1
   - loop-020 PASS exit=0
 - 声明回归 59 项通过、0 跳过，含真实子执行及终态事件首次回执后的单查与列表比对。改动 Python 文件 Ruff、Runtime 模块严格 mypy 和 `git diff --check` 通过。
@@ -1692,7 +1692,7 @@ FEAT-07 · API-04。等待前检查、恢复和补扫共用 `read_operations`。
 ### Verification
 
 - 第 101 项按历史、早到与补扫三种路径验收，故障页覆盖错页、页长、总量、断页、重复调用、重复操作、错属与丢响应。等待只保留原集合，完整恢复读全。Runtime 负责稳定排序，Worker 核对页形、归属和跨页唯一性。每页总时限与读超时共用预算。轮初取 PG 语句时间，候选多读一个排序位置判断回绕，缺件仍只联查本批。仅发现推进才锁后合并，迟到审计只锁终态，按原回执去重。
-- [五版 70 个窗口](agent-loop-performance.022.csv) 使用独立 PG 克隆和真实 TCP。每版空扫 3、无变化 7、连续四次每轮新增 1 个缺件，首轮保留但不计中位数。A / 019 / 020 / 021 / 022 分别为 A、before、list、prior、after。32×30 每轮 HTTP 32 页 960 项，022 监督进展 64 次。无变化时 A → 021 → 022，Worker SQL 66 → 66 → 1，Runtime 1056 → 96 → 96，总逻辑块 3508 → 1003 → 659，行锁和更新各 32 → 32 → 0，WAL 6150 → 6244 → 0 字节，耗时 423.934 → 212.065 → 121.021 ms。空扫块 2 持平，耗时 1.947 → 5.251 → 5.343 ms，样本少，不据此认定零回退。缺件场景 022 每轮 717 块、两次加锁、父项零更新。四个子执行终态已有四条发件，未请求渠道交付，不能算实际送达。
+- [五版 70 个窗口](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.022.csv) 使用独立 PG 克隆和真实 TCP。每版空扫 3、无变化 7、连续四次每轮新增 1 个缺件，首轮保留但不计中位数。A / 019 / 020 / 021 / 022 分别为 A、before、list、prior、after。32×30 每轮 HTTP 32 页 960 项，022 监督进展 64 次。无变化时 A → 021 → 022，Worker SQL 66 → 66 → 1，Runtime 1056 → 96 → 96，总逻辑块 3508 → 1003 → 659，行锁和更新各 32 → 32 → 0，WAL 6150 → 6244 → 0 字节，耗时 423.934 → 212.065 → 121.021 ms。空扫块 2 持平，耗时 1.947 → 5.251 → 5.343 ms，样本少，不据此认定零回退。缺件场景 022 每轮 717 块、两次加锁、父项零更新。四个子执行终态已有四条发件，未请求渠道交付，不能算实际送达。
 - 2026-12-26T19:18:26.551Z PASS commands=1/1 executed=1 deduped=0 elapsed=31335ms tests=b9e95995dc35 head=c51b7bd40b79 dirty=1 tests-changed
   - loop-022 PASS exit=0
 ## TASK-023: 提供只读模型尝试核实接口和可信容量拒因
@@ -1757,7 +1757,7 @@ FEAT-08 · API-05。先交付 Task 容量 HTTP 契约。复用 `ModelCallEvidenc
 ### Verification
 
 - 异常恢复通过现有内部服务身份鉴权，按 Execution、actor 与租户校验，整批按尝试主键查证，模型、原期限（Redis 毫秒精度）、归属、留存期或结算状态不合一律不可核实。管理端可把 UNKNOWN 人工结算为 NOT_SENT，故同条读取按审计资源索引排除有管理授权的终态。API 不回传资源或正文。未切执行者，先在隔离服务验证。
-- [117 个真实 HTTP 窗口](agent-loop-performance.023.csv)，前后各 9 轮，PG 克隆、Redis Cluster，首轮保留不计中位。原重复预占 9/9 仍给授权，现 9/9 为 409，均只产生一个名额。首次、重入、忙、续租、结算的 SQL/逻辑块分别保持 5/17、5/14、4/12、0/0、1/7。预占 21.532 → 21.175 ms，重入 19.642 → 20.632、忙 19.526 → 20.061、续租 14.896 → 14.999、结算 20.084 → 20.637 ms，保留慢项。只读核实 1 与 32 项各 2 SQL，7 与 37 块，17.233 与 18.310 ms，零 WAL。错误 actor 403、1 SQL。Lua 真实单机和集群拒因、时间窗口、恢复与份额另列入声明回归。
+- [117 个真实 HTTP 窗口](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.023.csv)，前后各 9 轮，PG 克隆、Redis Cluster，首轮保留不计中位。原重复预占 9/9 仍给授权，现 9/9 为 409，均只产生一个名额。首次、重入、忙、续租、结算的 SQL/逻辑块分别保持 5/17、5/14、4/12、0/0、1/7。预占 21.532 → 21.175 ms，重入 19.642 → 20.632、忙 19.526 → 20.061、续租 14.896 → 14.999、结算 20.084 → 20.637 ms，保留慢项。只读核实 1 与 32 项各 2 SQL，7 与 37 块，17.233 与 18.310 ms，零 WAL。错误 actor 403、1 SQL。Lua 真实单机和集群拒因、时间窗口、恢复与份额另列入声明回归。
 - 2026-12-26T19:24:22.637Z PASS commands=1/1 executed=1 deduped=0 elapsed=25616ms tests=65294fe1cfb1 head=c51b7bd40b79 dirty=1
   - loop-023 PASS exit=0
 ## TASK-024: 关联模型逻辑调用和实际尝试，阻止接管后重发
@@ -1927,9 +1927,9 @@ FEAT-08 · API-05。两端共用 `input_tokens_for_reservation` 计文本、图�
 ### Verification
 
 - 共用完整计量，取消可唤醒，等待与重选不刷新预算。同目标未获配在当前尝试内重试，确认 NOT_SENT 才能换尝试。API-05 内部预占一次提交现有冻结成员，R 在原授权和配置事务内核对部署、当前凭据版本、计量身份与额度组，复用原子选路。W 只解析获配下标，版本错、超时及取消归还未发预占。新旧内部协议禁止混跑。
-- [四版样本](agent-loop-performance.025.csv) 含原实现、撤回的逐成员解析、批量版及最终复核各 90 窗。隔离 PG、Redis Cluster、双服务真实 HTTP 与模型探针。每形状 9 轮，去首后中位，P95 为其余 8 轮最大。固定输出 512，短文、21 工具、带历史参数分别从 543、543、602 改为 556、3192、4814。单组 TPM 3000 下后两种零发送，3191 拒绝，3192 成功。最终共 54 成功、36 超限无预占、无 Console 读取，不按拒绝计收益。
+- [四版样本](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.025.csv) 含原实现、撤回的逐成员解析、批量版及最终复核各 90 窗。隔离 PG、Redis Cluster、双服务真实 HTTP 与模型探针。每形状 9 轮，去首后中位，P95 为其余 8 轮最大。固定输出 512，短文、21 工具、带历史参数分别从 543、543、602 改为 556、3192、4814。单组 TPM 3000 下后两种零发送，3191 拒绝，3192 成功。最终共 54 成功、36 超限无预占、无 Console 读取，不按拒绝计收益。
 - 三成员同组超限，逐项方案 3 次 Console、51 块，最终 0 次、19 块。末成员属独立组时最终 9/9 核实结算选中下标 2。原版、逐项、最终 Console 1/3/1 次、全链路 PG 调用 21/42/21、共享块 39/78/44、WAL 1444/1686/1686 B、中位 20.81/37.13/21.18 ms、P95 25.22/46.07/30.72 ms，串行成功 45.79/25.54/44.63 次每秒。原版按低估量发给首成员。拒绝逐项方案，保留批量校验的必要成本。无组 21 工具 32→32 块，47.92→42.03 次每秒。短样本尾部和吞吐有回退，不能据此判零回退。未用生产配额。
-- [控制复核](agent-loop-performance.025-control.csv) 72 窗，授权外 403、重复 409，预占/续租/结算 SQL 5/0/1、块 17/0/7。核实 1/32 项均两条只读 SQL。[中断重启](agent-loop-performance.025-kill.jsonl) 四窗各受理一次，UNKNOWN 保留，无重发。
+- [控制复核](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.025-control.csv) 72 窗，授权外 403、重复 409，预占/续租/结算 SQL 5/0/1、块 17/0/7。核实 1/32 项均两条只读 SQL。[中断重启](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.025-kill.jsonl) 四窗各受理一次，UNKNOWN 保留，无重发。
 - 2026-12-26T20:18:53.754Z FAIL commands=0/1 executed=1 deduped=0 elapsed=81626ms tests=fdd54b15b431 head=c51b7bd40b79 dirty=1 tests-changed
   - loop-025 FAIL exit=2
 
@@ -1998,7 +1998,7 @@ FEAT-08 · API-01。按 005 清单回归已有写入路径。受理事务先 `in
 ### Verification
 
 - 基于 `60339b14`。补充真实 PG 同快照阻塞后提交与回滚、同键丢回执重投、首次事件写入后失败撤销发布文件并复用暂存上传，以及终态更新后和通知入库后中止事务再重试。重放不取序号时不刷新活动，已发布正文不重复写，复核取消和同哈希冲突。
-- [本机原始样本](agent-loop-performance.026-pressure.jsonl)与[统计摘要](agent-loop-performance.026-summary.json)。隔离 PG 与 Redis，单进程 Runtime 64 槽、直连 HTTP 受理及 SSE，零工具、模型首块 10 ms。短答 1 段，长流 48 段间隔 25 ms。对照现行策略和临时副本中仅合并队首已排好、跨会话连续首字单事件的方案，遇其他组即止，不增加等待。交换方案和负载顺序各测两轮。两次预热失败，第二次确认模型容量不可用，按验收种子初始化隔离租户后通过。一次反序统计窗因 PG 语句统计缺侧、重置或淘汰失效，该窗未取得完整时延，保留错误并重测反序对。
+- [本机原始样本](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.026-pressure.jsonl)与[统计摘要](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.026-summary.json)。隔离 PG 与 Redis，单进程 Runtime 64 槽、直连 HTTP 受理及 SSE，零工具、模型首块 10 ms。短答 1 段，长流 48 段间隔 25 ms。对照现行策略和临时副本中仅合并队首已排好、跨会话连续首字单事件的方案，遇其他组即止，不增加等待。交换方案和负载顺序各测两轮。两次预热失败，第二次确认模型容量不可用，按验收种子初始化隔离租户后通过。一次反序统计窗因 PG 语句统计缺侧、重置或淘汰失效，该窗未取得完整时延，保留错误并重测反序对。
 - 8 个有效窗口各 64/64 成功，分别 64 个会话共享一份快照。每成功 1 次 Run 插入、0 次快照回填、1 次会话分序和活动时间联合更新、1 份提交记录和通知，计数全部释放。两版写入上限相同，既有合并新增节省为零。
 - 现行→临时并批，每成功 Runtime CPU、PG 提交、SQL 调用、逻辑块、实例 WAL 字节分别为短答 66.09→62.11 ms、13.45→12.34、234.41→227.20、5597→5140、30495→30479，长流 70.78→67.11 ms、14.78→13.01、256.43→237.77、5229→5523、36161→36552。短答与长流采样等待锁峰值分别 1→2、3→1，均无死锁。实例 WAL 含同实例其他活动。
 - 合并每形状每版 128 个原始时延取最近秩。首字 P95/P99 短答 3925/4125→3457/3541 ms、长流 3527/3550→3203/3211 ms。长流受理 P95 1816→1872 ms、终态 P95 5152→5210 ms，且两轮长流逻辑块均上升。保留现行刷写策略，未改生产代码。本机定向对照不判集群通过。
@@ -2068,7 +2068,7 @@ FEAT-08 · API-01。复用现有恢复先读进度与延迟结果、首次可复
 ### Verification
 
 - 同一次历史装配按会话序号复用 UTF-8 成本，头锚、上一轮与分页共享估算。尾页能证明完整时复用上一轮，边界不全、有过滤歧义或需数据库转换标量时保留原查询。按真实附件配对一次，仅缺失的调用补读终态。原有凭据并读、空历史复用、drain 合并不计新增收益。
-- [改前探针](agent-loop-performance.027-base.jsonl)、[15 轮初测](agent-loop-performance.027-trial.jsonl)、[60 轮复核](agent-loop-performance.027-comparison.jsonl)。初测首段万条 P95 44.10→56.40 ms，15 轮最近秩为最大值，保留原样本。增加完整空历史短路后，隔离 PG 克隆中逐轮交替 `60339b149a30` 与当前实现。每版本每形状首段和恢复各跳过 1 轮预热、计时 60 轮、另跟踪 1 轮。表中为中位，P95 取第 57 项。块为 PG 共享命中加读取，行数来自 pg_stat_statements，JSON 仅计客户端解码前字节，峰值为 tracemalloc 单次跟踪的 Python 分配，CPU 为进程时间。未覆盖生产并发、全链路或人工场景。
+- [改前探针](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.027-base.jsonl)、[15 轮初测](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.027-trial.jsonl)、[60 轮复核](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.027-comparison.jsonl)。初测首段万条 P95 44.10→56.40 ms，15 轮最近秩为最大值，保留原样本。增加完整空历史短路后，隔离 PG 克隆中逐轮交替 `60339b149a30` 与当前实现。每版本每形状首段和恢复各跳过 1 轮预热、计时 60 轮、另跟踪 1 轮。表中为中位，P95 取第 57 项。块为 PG 共享命中加读取，行数来自 pg_stat_statements，JSON 仅计客户端解码前字节，峰值为 tracemalloc 单次跟踪的 Python 分配，CPU 为进程时间。未覆盖生产并发、全链路或人工场景。
 
 | 样本 | SQL | 块 | 返回行 | JSON B | 峰值 B | CPU ms | P50 ms | P95 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -2222,7 +2222,7 @@ FEAT-08 · API-01。以现有 `_argument_validator`、`_validate_arguments` 和 
 
 ### Verification
 
-- [逐场景对照](agent-loop-performance.029.md) 在实际两端注册 21 个 Skill，脚本模型驱动 Runner。稳定工具调用 21 次构造 21→1，实例校验 42，授权、审计、处理各 21。计入定义比较与私有快照，六组重复调用线程 CPU 中位节省 35.9% 至 58.2%，吞吐和 P95 均改善，保留执行内按需复用。零调用不新建状态，单次峰值多 4.4–6.3 KiB，扩样后单次 CPU 差 −0.003 至 +0.008 ms，不能声称所有小样本零回退。
+- [逐场景对照](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.029.md) 在实际两端注册 21 个 Skill，脚本模型驱动 Runner。稳定工具调用 21 次构造 21→1，实例校验 42，授权、审计、处理各 21。计入定义比较与私有快照，六组重复调用线程 CPU 中位节省 35.9% 至 58.2%，吞吐和 P95 均改善，保留执行内按需复用。零调用不新建状态，单次峰值多 4.4–6.3 KiB，扩样后单次 CPU 差 −0.003 至 +0.008 ms，不能声称所有小样本零回退。
 - 回归覆盖交错调用、跨执行重建、嵌套修改、不可比较、方言变更、拒绝与放行、Hook 和非法实例。私有快照仅用于定义，参数、权限、审计、处理器仍逐调用生效。局部实验替代模型与有副作用的执行，不涉及外网、数据库和真实凭据。
 - 2026-12-26T20:33:27.035Z PASS commands=1/1 executed=1 deduped=0 elapsed=21269ms tests=032d26c29382 head=60339b149a30 dirty=1 tests-changed
   - loop-029 PASS exit=0
@@ -2296,7 +2296,7 @@ FEAT-01 至 FEAT-08 · API-01 至 API-06。汇总 001–029 每批定向结果�
 
 ### Verification
 
-- [原入口复测与判定](agent-loop-performance.B.md) 汇总 001–029、构建归属、排空与四轮交替，含[首轮](agent-loop-performance.AB-manifest.json)、[修正后原始索引](agent-loop-performance.AB2-manifest.json)、[故障清单](agent-loop-performance.AB2-faults.json)和[复算](agent-loop-performance.replay.md)。本机 `pair.sh A B AB calibration-A`、`pair.sh A B2 AB2 AB-4` 各 124 窗，独立库、无交叉接管。三次非预期 502 的原始失败及排空留存，未用成功窗口覆盖。修正证据完整性检查，拒绝漏发、重复、短墙钟、缺内存与背压。
+- [原入口复测与判定](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.B.md) 汇总 001–029、构建归属、排空与四轮交替，含[首轮](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.AB-manifest.json)、[修正后原始索引](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.AB2-manifest.json)、[故障清单](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.AB2-faults.json)和[复算](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.replay.md)。本机 `pair.sh A B AB calibration-A`、`pair.sh A B2 AB2 AB-4` 各 124 窗，独立库、无交叉接管。三次非预期 502 的原始失败及排空留存，未用成功窗口覆盖。修正证据完整性检查，拒绝漏发、重复、短墙钟、缺内存与背压。
 - 附加真实故障最初 13 项 6 失败，隔离断流后 4 项 1 失败。已确认 PG 成功后 Redis 未释放时保留完整回复，未确认仍阻止重发。超时保留最后容量拒因。复跑 13 项全过，无跳过。扩展声明回归覆盖提交前后、恢复、旧计量边界。类型检查 448 个源文件通过。
 - 后续执行候选为 B2。64 会话 1.011 倍、每成功块下降 3.6%，两版各 1 次 502，P95 上升。192 条积压 2.054 倍、每成功块下降 38.3%。8 条到期 P95 为原值的 8.0%。固定到达每成功块增加 12.4%。本机诊断完成，正式性能与发布未通过，048 独立复查。
 - 2026-12-26T22:09:29.406Z FAIL commands=0/1 executed=1 deduped=0 elapsed=91192ms tests=9ecf6f2c1c4f head=c51b7bd40b79 dirty=1 tests-changed
@@ -2473,8 +2473,8 @@ FEAT-09、FEAT-16 · API-07、API-14。在原 inbound_stream_key 和 InboundPubl
 ### Verification
 
 - 共享停止身份、发布、租约、重领、受理、Runtime 提交和真实调用方已一起更新。普通来源沿原散列，读、重领与确认有界。同一原消息的停止裁决在持锁后按租户与确定主键查重，软删后仍有证据，不走全表扫描。原业务提交不与停止行关联。单条普通入站无新增 PG 排序请求。
-- 已补真实 Redis 单/双 G、慢解析、接管、停机、普通满载、过期和错租户，PG 同键并发、冲突、撤权、原目标与重投，以及一万来源弱引用回收回归。Cluster 实测见 [三节点](agent-loop-performance.032-cluster.json)。Redis 6.2.20 三片同槽测试中 36 条 PEL 分 3 页，含 12 条年轻前项，满流拒绝两次，确认后继续写。失权扣次和确认均为 0。
-- 双 G 使用真实发布、Redis、受控 Runtime 和渠道。原始轮见 [A](agent-loop-performance.032-before.jsonl)、[B2](agent-loop-performance.032-mid.jsonl)、[第一轮候选](agent-loop-performance.032-first.jsonl) 和 [改进后](agent-loop-performance.032-after.jsonl)。最初试验一副本先占全部分片导致满载超时，现先注册再取片。单片保序、饱和与空闲分别采集，停止开始和受控取消调用不能代替真实渠道取消时延。第一轮普通吞吐 1113.3/s，低于 A 的 1291.0/s，增加合并读校验后复测，保留原轮。
+- 已补真实 Redis 单/双 G、慢解析、接管、停机、普通满载、过期和错租户，PG 同键并发、冲突、撤权、原目标与重投，以及一万来源弱引用回收回归。Cluster 实测见 [三节点](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.032-cluster.json)。Redis 6.2.20 三片同槽测试中 36 条 PEL 分 3 页，含 12 条年轻前项，满流拒绝两次，确认后继续写。失权扣次和确认均为 0。
+- 双 G 使用真实发布、Redis、受控 Runtime 和渠道。原始轮见 [A](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.032-before.jsonl)、[B2](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.032-mid.jsonl)、[第一轮候选](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.032-first.jsonl) 和 [改进后](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.032-after.jsonl)。最初试验一副本先占全部分片导致满载超时，现先注册再取片。单片保序、饱和与空闲分别采集，停止开始和受控取消调用不能代替真实渠道取消时延。第一轮普通吞吐 1113.3/s，低于 A 的 1291.0/s，增加合并读校验后复测，保留原轮。
 - 2026-12-26T23:46:52.800Z FAIL commands=0/1 executed=1 deduped=0 elapsed=154642ms tests=6245da169134 head=0fda5fb19b67 dirty=1
   - loop-032 FAIL exit=2
 
@@ -2987,7 +2987,7 @@ FEAT-13 · API-11。仅让 Routed 适配器的普通 update_status 在有序入�
 
 ### Verification
 
-- [原始轮](agent-loop-performance.039-paired.jsonl) 对照→候选→候选→对照，Redis 6.2.20，实际出站流、Connector 执行器与结果写入，受控回复目标和渠道接收端。每组每场景 12 轮另附预热。两进度、一正文、一终态按序，节流实际发送一进度、终帧正文一次，关闭后无迟到进度。
+- [原始轮](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.039-paired.jsonl) 对照→候选→候选→对照，Redis 6.2.20，实际出站流、Connector 执行器与结果写入，受控回复目标和渠道接收端。每组每场景 12 轮另附预热。两进度、一正文、一终态按序，节流实际发送一进度、终帧正文一次，关闭后无迟到进度。
 - 快、慢、丢进度回执三组，进度 GET 中位数 4/4/8→0/0/0，终帧 GET 2/2/2→2/3/2，含观测 Redis 命令 25/25/25→21/22/17。正文入队中位 ms 206.50/206.26/615.27→1.24/1.24/1.26，接收端终帧 207.36/227.83/616.55→3.52/155.02/2.89，终帧确认 309.12/309.20/718.25→104.18/205.37/104.45。慢组每个进度延迟 61 ms，受控回执期限 250 ms。
 - 进度处理后尚未读取命令峰值从 0 增到 2/3/2，终帧后均排空。沿用单在途状态任务、原节流与同步等待入队，无新增后台队列。有限轮次不能证明持续超载的积压上界，未实测外部企微。
 - 2026-12-26T23:59:19.419Z PASS commands=1/1 executed=1 deduped=0 elapsed=22750ms tests=8ab3b7139be3 head=d81167219988 dirty=1 tests-changed
@@ -3493,13 +3493,13 @@ FEAT-16 · API-14。Console 在同一数据库快照内获取每次响应的摘�
 
 ### Verification
 
-- [原始 240 次刷新](agent-loop-performance.046-page.jsonl) 按对照、候选、候选、对照顺序，分别用空集合、单机器人和 81 个机器人，含凭据和不含凭据各一组。独立 PG15 克隆上用真实 ChannelService 与共享缓存，逐次核对所有生效路由和凭据，未计网络及外部 SDK。分组排除预热。稳定五页刷新每次请求 5→1，SQL 10→1，平均块 45→5，P50 11.94→1.71 ms。非首页凭据轮换时均读五页，SQL 10→5，块 45→25，P50 11.99→6.45 ms。稳定空、单页 SQL 2→1，块 2→1、4→2，P50 2.61→1.52、2.67→1.51 ms。
+- [原始 240 次刷新](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.046-page.jsonl) 按对照、候选、候选、对照顺序，分别用空集合、单机器人和 81 个机器人，含凭据和不含凭据各一组。独立 PG15 克隆上用真实 ChannelService 与共享缓存，逐次核对所有生效路由和凭据，未计网络及外部 SDK。分组排除预热。稳定五页刷新每次请求 5→1，SQL 10→1，平均块 45→5，P50 11.94→1.71 ms。非首页凭据轮换时均读五页，SQL 10→5，块 45→25，P50 11.99→6.45 ms。稳定空、单页 SQL 2→1，块 2→1、4→2，P50 2.61→1.52、2.67→1.51 ms。
 - 两种 SQL 只复用结构，租户、凭据可见性和渠道等值按请求绑定。空渠道显式传空，不与管理口径省略渠道合并。缓存作用域在构造时固定。每个响应一条语句，摘要、总数与有序页同一快照，未授权明文不离开 PG。无新版本服务。
 - 2026-12-27T00:19:53.485Z PASS commands=1/1 executed=1 deduped=0 elapsed=22335ms tests=5bfe36ceac52 head=21944380e88f dirty=1 tests-changed
   - loop-046 PASS exit=0
 
 - task finish 51/51 通过，0 跳过。含双连接轮换凭据、真实 Console HTTP、首轮成功等待与失败立即重试、同版本不同凭据范围、错页、重复账户与路由、混合版本、回调失败、Connector 租约和实际适配器应用。扩充适配器测试导致 tests_changed，Ruff、5 文件 mypy、变更函数长度、差异检查通过。
-- [真实跨页漂移](agent-loop-performance.046-drift.jsonl) 两个角色分别用 41 个机器人，首页读取后另一连接提交尾页路由和凭据变化。当轮在第二页发现版本不同，继续沿用原路由。下一轮 3 页一起应用，稳定后只取首页。没有外部企微 SDK 实网或人工验收。
+- [真实跨页漂移](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.046-drift.jsonl) 两个角色分别用 41 个机器人，首页读取后另一连接提交尾页路由和凭据变化。当轮在第二页发现版本不同，继续沿用原路由。下一轮 3 页一起应用，稳定后只取首页。没有外部企微 SDK 实网或人工验收。
 
 ## TASK-047: 按声明渠道管理入站消费与 Webhook 连接生命周期
 
@@ -3561,8 +3561,8 @@ FEAT-16 · API-14。在原装配根按远程渠道或 Webhook 声明决定是否
 ### Verification
 
 - 复用网关已有的渠道声明判定，纯 WebChat 不启动入站消费，不释放从未领取的分片。Redis 鉴权、通知、配置快照与健康检查原样运行。每个有回调地址的适配器独占生命周期客户端，拒绝响应 Cookie，不重试结果未知的发送。回调身份由当次路由指定。
-- [空闲与真实回调](agent-loop-performance.047-roles.jsonl) 用原、改、改、原顺序，每种角色每版独立 Redis 6.2.20，空机器人，真实 Gateway、HTTP 和会话，Console 与收件服务为本机替身。每版 6 个 4 秒窗，剔除观测命令，进程 CPU 含本地驱动。纯 WebChat 读流 40→0，Redis 约 6→0 命令/秒，连接 10→3，CPU 每秒 2.78→1.73 ms。远程声明读流 40→40，连接 10→10，CPU 每秒 2.77→2.74 ms。停机后无残余连接。每版两轮各 24 次回调全部送达，每轮 24→1 条连接，发送中位 4.65→1.13 ms，含启停每轮 139/141→48/50 ms。
-- [双 Gateway 复跑](agent-loop-performance.032-C3.jsonl) 用 032 相同驱动和真实 Redis，Runtime 与渠道用受控替身。4/32 分片释放前处理停止 96/96、32/32，P95 6.06、3.13 ms。同源抢跑 0/12，其他来源 12/12 继续，待确认全排空。普通 480×4 为 1,267.6/s，仍低于 032 原版 1,291/s，含脚本内部 14.3 命令/条和空闲 8.2 命令/秒仍高于原版 9.1、2.2。[额外对照](agent-loop-performance.047-redis.md) 与[计数](agent-loop-performance.047-redis.jsonl)保留，未采纳不足以证明净收益的两个备选写法，不能用纯 WebChat 的降幅抵销。
+- [空闲与真实回调](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.047-roles.jsonl) 用原、改、改、原顺序，每种角色每版独立 Redis 6.2.20，空机器人，真实 Gateway、HTTP 和会话，Console 与收件服务为本机替身。每版 6 个 4 秒窗，剔除观测命令，进程 CPU 含本地驱动。纯 WebChat 读流 40→0，Redis 约 6→0 命令/秒，连接 10→3，CPU 每秒 2.78→1.73 ms。远程声明读流 40→40，连接 10→10，CPU 每秒 2.77→2.74 ms。停机后无残余连接。每版两轮各 24 次回调全部送达，每轮 24→1 条连接，发送中位 4.65→1.13 ms，含启停每轮 139/141→48/50 ms。
+- [双 Gateway 复跑](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.032-C3.jsonl) 用 032 相同驱动和真实 Redis，Runtime 与渠道用受控替身。4/32 分片释放前处理停止 96/96、32/32，P95 6.06、3.13 ms。同源抢跑 0/12，其他来源 12/12 继续，待确认全排空。普通 480×4 为 1,267.6/s，仍低于 032 原版 1,291/s，含脚本内部 14.3 命令/条和空闲 8.2 命令/秒仍高于原版 9.1、2.2。[额外对照](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.047-redis.md) 与[计数](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.047-redis.jsonl)保留，未采纳不足以证明净收益的两个备选写法，不能用纯 WebChat 的降幅抵销。
 - 2026-12-27T00:48:42.026Z FAIL commands=0/1 executed=1 deduped=0 elapsed=26170ms tests=d92192172257 head=4664226f6542 dirty=1 tests-changed
   - loop-047 FAIL exit=2
 
@@ -3742,7 +3742,7 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
 
 ### Checklist
 
-- [x] 联合返修覆盖 4 项 P1、8 项 P2 和 3 项性能验收缺陷。新增真实 HTTP、Redis、PostgreSQL 故障测试及页面控制器并发回归。保留独立的仓外、人工和整版性能验收。参见[联合返修与复核](agent-loop-performance.048-review.md)。
+- [x] 联合返修覆盖 4 项 P1、8 项 P2 和 3 项性能验收缺陷。新增真实 HTTP、Redis、PostgreSQL 故障测试及页面控制器并发回归。保留独立的仓外、人工和整版性能验收。参见[联合返修与复核](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.048-review.md)。
 
 - [x] 对照外部接入指南核对 MSSWWEB 的 v1 路由和认证、幂等、断线续读、详情与历史水位、标读、跨用户拒绝及 Web 入口隔离。用本机签发的测试断言走真实服务，与仓外 BFF 联调分列。
 
@@ -3788,7 +3788,7 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
 
 - MSSWWEB 43/43，容量、网关与 Runtime 等 176/176，合计 219 例，无跳过。此前两条私有函数测试调用了旧签名，已改为核对内部 HTTP 列表的默认和显式范围、详情及历史的空与非空授权集合。入口授权列表早于路由快照导致停用用例误得 404。以 A、C 两个冻结包独立回放，快照可读后两版停用均立即拒绝，保留原 403 断言。普通回复两版均有 delta 和终态，独立助手消息投影另验。两种续流游标得到同序列，历史和两次标读匹配。第一次复跑中独立测试实例约 4.8 万条语句统计来自已释放临时库，发生淘汰，采集正确拒绝该窗。确认零活跃连接后只重置专用回归实例的语句统计并复跑，压测库和原始结果未改。
 - 另跑 13 项故障，全部通过。独立 Redis 停写交接，两流同编号仅重领一条，旧持有者无权确认或增加尝试，空闲键自然过期。5 项 TCP 窗核对原请求只读重放、原 Run 续读及锁释放。内部池与服务端同时到期的额外实验复现读取错误 22/64，客户端提前回收时 0/64，不断言单次 500 已定位或在冻结版已修复。
-- 详见 [整版报告](agent-loop-performance.comparison.md)、[声明记录](agent-loop-performance.048-declared.json)、[场景](agent-loop-performance.scenarios.md)。人工渠道与完整回退仍需验证。未归档或发布。
+- 详见 [整版报告](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.comparison.md)、[声明记录](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.048-declared.json)、[场景](agent-loop-performance.scenarios.md)。人工渠道与完整回退仍需验证。未归档或发布。
 - 2026-12-27T10:40:35.560Z FAIL commands=2/6 executed=3 deduped=0 elapsed=191957ms tests=5ee8d47fd443 head=690bc2d2da8e dirty=1 tests-changed
   - loop-048-msswweb PASS exit=0
   - loop-048 PASS exit=0
@@ -3916,8 +3916,8 @@ FEAT-01 至 FEAT-16 · API-01 至 API-14 · NFR-01 至 NFR-06。复用 005 固�
 
 ### Verification
 
-- 修正任务附件交接、助手撤权和运行中删除后的追尾边界。最终隔离回归 641 项通过、0 跳过，Chromium 联跑 10 项通过。详见[复验分项和未覆盖范围](agent-loop-performance.049-review.md)。
-- 原失败、复现范围、跨窗口与分页边界及隔离验收分项见[三轮场景复核记录](agent-loop-performance.049-review.md)。
+- 修正任务附件交接、助手撤权和运行中删除后的追尾边界。最终隔离回归 641 项通过、0 跳过，Chromium 联跑 10 项通过。详见[复验分项和未覆盖范围](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)。
+- 原失败、复现范围、跨窗口与分页边界及隔离验收分项见[三轮场景复核记录](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)。
 - 2026-12-27T23:32:58.703Z FAIL commands=0/1 executed=1 deduped=0 elapsed=66566ms tests=910bf56f50be head=bdbfcee1459a dirty=1 tests-changed
   - loop-049 FAIL exit=2
 - 2026-12-27T23:34:34.251Z PASS commands=1/1 executed=1 deduped=0 elapsed=65902ms tests=910bf56f50be head=bdbfcee1459a dirty=1 tests-changed

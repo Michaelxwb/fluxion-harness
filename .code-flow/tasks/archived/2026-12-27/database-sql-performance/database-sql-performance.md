@@ -3,9 +3,9 @@
 ---
 # Tasks: 数据库 SQL 性能优化
 
-[PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](database-sql-performance.baseline.md) · [原始证据](database-sql-performance.baseline.zip) · [修复版初测](database-sql-performance.004-control.md) · [四组冻结对照](database-sql-performance.004-clones.md)
+[PRD](database-sql-performance.prd.md) · [后端设计](database-sql-performance.backend.design.md) · [人工场景](database-sql-performance.scenarios.md) · [E 版专项采集](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.baseline.md) · [原始证据](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.baseline.zip) · [修复版初测](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-control.md) · [四组冻结对照](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-clones.md)
 
-以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的业务代码为起点。001～021 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](database-sql-performance.005-capacity.md)和[006 回执](database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。[018 Worker](database-sql-performance.018-worker.md) 672 条全部核账，固定放行 B 两序都慢，保留风险。[019 合版判定](database-sql-performance.019-combined.md) 已复算 114 对新样本与 54 对历史同版，15 项防退未过，停止放量。[020 回退](database-sql-performance.020-rollback.md) 七阶段核验通过。[021 返修复验](database-sql-performance.scenarios.md#task-021-返修复验)已核对管理端并列分页和 WebChat 跨窗口建会话重试。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
+以[三轮场景返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)后的业务代码为起点。001～021 已通过声明测试。两处首次提交错误已在真实 HTTP 竞争下修复并复验。004 已冻结本机对照。[005 容量](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.005-capacity.md)和[006 回执](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.006-submission.md)已有单项结果，006 的首段和完成尾延迟未达线。[007 回执](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.007-worker.md)已按小样本核账，首次平均时延略升。[008 执行查重](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.008-worker.md)的命中与未命中逻辑块均下降，命中平均时延略升。[009 联验](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.009-combined.md)的 178 项回归通过，大租户 Run 重放平均耗时上升。[010 操作审计](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.010-audit.md)的首页逻辑块下降 45.78%，受限内存时应用 CPU 上升。[011 出网候选](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.011-egress.md)在小租户首页回退，保留 010。[012 三个任务列表](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.012-lists.md)三项必降入口的逻辑块均下降，部分应用 CPU 上升。[013 共享快照](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.013-snapshot.md)仅纳入冲突回读谓词，内容多样时逻辑块下降。[014 控制提交失败](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.014-control.md)缺少实际频率，保留原查询。[015 到期扫描](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.015-deadline.md)四种负载逻辑块均降低，保留通用计划无收益的限制。[016 学习周期](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.016-learning.md) 两种分布枚举均未降块，保留原查询。[017 发布核验](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.017-publication.md) 长会话拒绝显著降块，正常下载未见稳定整链路收益，保留原查询。[018 Worker](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.018-worker.md) 672 条全部核账，固定放行 B 两序都慢，保留风险。[019 合版判定](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-combined.md) 已复算 114 对新样本与 54 对历史同版，15 项防退未过，停止放量。[020 回退](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.020-rollback.md) 七阶段核验通过。[021 返修复验](database-sql-performance.scenarios.md#task-021-返修复验)已核对管理端并列分页和 WebChat 跨窗口建会话重试。文中三位编号均对应同号 TASK。进度与测试以各项 Verification 为准。
 
 ### 顺序与追溯
 
@@ -36,7 +36,7 @@
 2026-12-28 调整。保留 004 冻结结果及 005、006 已执行的对照，不追加同类采集。此后单项默认只做声明测试、实际 SQL 计划和相关入口的一对小样本。正确性、租户边界、并发与副作用仍须逐条核对。单项完成表示具备合版复核的证据。正式性能结论统一由 018、019 给出。
 
 - 普通请求按同一输入、种子和预热条件分别运行基准 A、候选 B，各类每侧 32 条。只选实际受影响的入口及其必要前置条件，不默认启动其他服务的无关用例。真实周期、锁与故障仍按业务条件执行。低频按实际时长计量。
-- 已准备双版本工作区时运行 `uv run python scripts/capacity/sql_sample.py <工作区> <采集组>`。工作区提供 `plan.json`、`jobs/one.py` 和各版本 `build/{A,B}/env.sh`、`isolated.sh`，见 [006 采集包](database-sql-performance.006-submission.zip)。清单须绑定版本、环境、种子与采集器。入口核对实际加载内容、采样数与各窗，check 将版本、组别、环境、实例标识和逐窗正确数与排除项作为 JSON 输出。缺失或有排除项时不得复用。输出放在独立的 `samples/`，不得放入正式 `results/`。复用前离线复查两侧及内容摘要。保留中断目录，补采只重做受影响的整对。校验失败时先排查，保留旧目录另名存档，禁止混用单侧。
+- 已准备双版本工作区时运行 `uv run python scripts/capacity/sql_sample.py <工作区> <采集组>`。工作区提供 `plan.json`、`jobs/one.py` 和各版本 `build/{A,B}/env.sh`、`isolated.sh`，见 [006 采集包](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.006-submission.zip)。清单须绑定版本、环境、种子与采集器。入口核对实际加载内容、采样数与各窗，check 将版本、组别、环境、实例标识和逐窗正确数与排除项作为 JSON 输出。缺失或有排除项时不得复用。输出放在独立的 `samples/`，不得放入正式 `results/`。复用前离线复查两侧及内容摘要。保留中断目录，补采只重做受影响的整对。校验失败时先排查，保留旧目录另名存档，禁止混用单侧。
 - 记录正确数、调用与总成本、首段和完成、异常和副作用。单项只报观察值和风险，不计算尾部达标、置信下界或发布结论。发现错误、漏发、身份或核账不符立即阻断。疑似回退保留样本并列入合版核查，不重复抽样择优。
 - 007、008 只核 Worker 的首次、重放、拒绝及已有执行无回执。009 验组合与真实链路。010～012 分入口验证改动。013～017 先按原要求核频率、锁、完整成本和等价性，未采用时记录依据。018、019 对同一最终版本正式采集，020 仍做回退。禁止用小样本替代正式配对或人工验收。
 
@@ -104,7 +104,7 @@ FEAT-02 · API-02。让 `POST /v1/conversations` 的 `_create_conversation` 在�
 
 ### Verification
 
-- 双连接 HTTP 与错误注入已验证。常规新建及串行重放的 SQL 总次数分别保持 7 和 19，含夹具开销。见[会话竞争记录](database-sql-performance.001-runtime.md)。
+- 双连接 HTTP 与错误注入已验证。常规新建及串行重放的 SQL 总次数分别保持 7 和 19，含夹具开销。见[会话竞争记录](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.001-runtime.md)。
 - 2026-12-27T23:43:23.170Z PASS commands=1/1 executed=1 deduped=0 elapsed=20427ms tests=4b64c2ef9a22 head=bdbfcee1459a dirty=1
   - sql-001 PASS exit=0
 ## TASK-002: 修复 Worker 并发创建误返执行现态和重复唤醒
@@ -170,7 +170,7 @@ FEAT-02 · API-02。让 `POST /internal/tasks` 创建路径共用提交服务的
 ### Verification
 
 - 对已有执行无回执的存量路径追加 5 项回归，保护原路由和首次生效快照。独立库 93 项通过，0 跳过。
-- 原始 trace 在独立库复跑两轮，同体均返回首次 QUEUED，Redis 发布从 2 次降为 1 次，异体仍为 409。见[任务竞争记录](database-sql-performance.002-worker.md)。
+- 原始 trace 在独立库复跑两轮，同体均返回首次 QUEUED，Redis 发布从 2 次降为 1 次，异体仍为 409。见[任务竞争记录](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.002-worker.md)。
 - 2026-12-27T23:44:12.403Z PASS commands=1/1 executed=1 deduped=0 elapsed=33976ms tests=c97f66c694fd head=bdbfcee1459a dirty=1
   - sql-002 PASS exit=0
 - 2026-12-28T00:02:25.175Z PASS commands=1/1 executed=1 deduped=0 elapsed=36011ms tests=c97f66c694fd head=bdbfcee1459a dirty=1
@@ -232,7 +232,7 @@ NFR-01、02、04 · TC-10。复用 PG 监测、`verify_operations`、`completed_
 
 ### Verification
 
-- PG 双向负载、空窗及逐连接刷新核账通过，22 个基线模块用例通过。见[可独立重放的核账、顺序偏差、计量缺口与尾部样本](database-sql-performance.003-pairs.md)。
+- PG 双向负载、空窗及逐连接刷新核账通过，22 个基线模块用例通过。见[可独立重放的核账、顺序偏差、计量缺口与尾部样本](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.003-pairs.md)。
 - 2026-12-27T23:47:40.670Z PASS commands=1/1 executed=1 deduped=0 elapsed=57026ms tests=30ef93ca1d18 head=bdbfcee1459a dirty=1
   - sql-003 PASS exit=0
 ## TASK-004: 复核两项修复并冻结 SQL 对照版与同版噪声
@@ -304,11 +304,11 @@ FEAT-02 · I2 · NFR-01、02。分别保留 E 版 `bdbfcee14`、TASK-049 后和�
 
 ### Verification
 
-- 2026-12-28 进行中。隔离预跑 117 项通过，0 跳过。两处竞争复测、三版成本与四组入口诊断、同版容量及离线复算见[复核与剩余门禁](database-sql-performance.004-control.md)。写入差额、噪声稳定性和四组正式配对仍待完成，未执行 finish。
-- 2026-12-28 [本机同版采集及复算](database-sql-performance.004-aa.md) 已完成。容量、审计、列表分别有 4、11、6 类达到 6 对。提交与重放 10 类中仅 5 类达到 6 对，两类 Task 补采再次出现新增连接和计数异常。9 份报告独立复算一致。首次写入与竞争的块差、计划波动、正式构建和剩余负载仍阻塞冻结。TASK-004 保持进行中，未执行 finish。
-- 2026-12-28 [提交与重放同版复测](database-sql-performance.004-submit.md)及[证据包](database-sql-performance.004-submit.zip)。按新计划独立运行 12 个实例，40,320 个输入、120 个业务窗和 240 个相邻空窗全部核对。10 类各 6 对，每侧每类 2,016 个正确输入。34 项离线测试通过，5 份报告解压复算一致。连接归还、批量语句计数和主文件增长均已核实，无旧样本替换。Run 首次和同键会话竞争的块数噪声仍为 32.30% 和 20.25%，另两次诊断确认相同查询在原连接上可沿用不同的执行计划，未将诊断并入配对。正式构建、噪声稳定性及剩余负载尚未满足冻结条件。未执行 finish，未开始 005。
-- 2026-12-28 [完整历史预热复测](database-sql-performance.004-steady.md)及[证据包](database-sql-performance.004-steady.zip)。独立生成 2,500 个已完成的 Run 后再克隆、预热。12 个实例、6 类各 6 对、24,192 个计时输入均核对通过。Run 首次与同键会话竞争的逻辑块噪声分别为 0.722% 和 0.367%，两张目标表在上述窗口均无顺扫。回执查找仍顺扫，竞争窗口 P95 时延噪声为 29.514%。90 个构建输入及宿主机 SDK 加载文件已复核，50 项离线测试通过，9 份报告解压复算一致。保留旧批增长风险。正式构建、计时稳定性及剩余负载仍待核验，未执行 finish。
-- 2026-12-28 [纯修复版和四组同版对照冻结](database-sql-performance.004-clones.md)。纯修复提交 `97383f868`、测量提交 `bd5b8ae11`、验证镜像和 SDK 已核对。审计列表两档 80,640 次，详情与导出 8,064 次，全部业务窗、空窗和预热间隔严格核账。列表两批各 72,576 次，块数和并列位置一致。每类 6 对，下限、成对顺序和排除理由见报告。2,165 个文件、18 份报告、128 项离线测试和 222 次计划解压复算通过。小租户的分页计划与列表计时噪声单列，不用作候选收益。
+- 2026-12-28 进行中。隔离预跑 117 项通过，0 跳过。两处竞争复测、三版成本与四组入口诊断、同版容量及离线复算见[复核与剩余门禁](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-control.md)。写入差额、噪声稳定性和四组正式配对仍待完成，未执行 finish。
+- 2026-12-28 [本机同版采集及复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-aa.md) 已完成。容量、审计、列表分别有 4、11、6 类达到 6 对。提交与重放 10 类中仅 5 类达到 6 对，两类 Task 补采再次出现新增连接和计数异常。9 份报告独立复算一致。首次写入与竞争的块差、计划波动、正式构建和剩余负载仍阻塞冻结。TASK-004 保持进行中，未执行 finish。
+- 2026-12-28 [提交与重放同版复测](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-submit.md)及[证据包](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.004-submit.zip)。按新计划独立运行 12 个实例，40,320 个输入、120 个业务窗和 240 个相邻空窗全部核对。10 类各 6 对，每侧每类 2,016 个正确输入。34 项离线测试通过，5 份报告解压复算一致。连接归还、批量语句计数和主文件增长均已核实，无旧样本替换。Run 首次和同键会话竞争的块数噪声仍为 32.30% 和 20.25%，另两次诊断确认相同查询在原连接上可沿用不同的执行计划，未将诊断并入配对。正式构建、噪声稳定性及剩余负载尚未满足冻结条件。未执行 finish，未开始 005。
+- 2026-12-28 [完整历史预热复测](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-steady.md)及[证据包](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.004-steady.zip)。独立生成 2,500 个已完成的 Run 后再克隆、预热。12 个实例、6 类各 6 对、24,192 个计时输入均核对通过。Run 首次与同键会话竞争的逻辑块噪声分别为 0.722% 和 0.367%，两张目标表在上述窗口均无顺扫。回执查找仍顺扫，竞争窗口 P95 时延噪声为 29.514%。90 个构建输入及宿主机 SDK 加载文件已复核，50 项离线测试通过，9 份报告解压复算一致。保留旧批增长风险。正式构建、计时稳定性及剩余负载仍待核验，未执行 finish。
+- 2026-12-28 [纯修复版和四组同版对照冻结](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-clones.md)。纯修复提交 `97383f868`、测量提交 `bd5b8ae11`、验证镜像和 SDK 已核对。审计列表两档 80,640 次，详情与导出 8,064 次，全部业务窗、空窗和预热间隔严格核账。列表两批各 72,576 次，块数和并列位置一致。每类 6 对，下限、成对顺序和排除理由见报告。2,165 个文件、18 份报告、128 项离线测试和 222 次计划解压复算通过。小租户的分页计划与列表计时噪声单列，不用作候选收益。
 - 2026-12-28T10:15:42.008Z PASS commands=1/1 executed=1 deduped=0 elapsed=29132ms tests=b1fb2f1b3b27 head=bdbfcee1459a dirty=1
   - sql-004 PASS exit=0
 ## TASK-005: 缩小 Runtime 容量统计的活跃行范围
@@ -366,7 +366,7 @@ FEAT-01 · API-01。在 `_read_gauges_row` 保留一会话、一条 SELECT、一
 
 ### Verification
 
-- 2026-12-28 [容量对照与复算](database-sql-performance.005-capacity.md)。隔离库验证实际 SQL、空集与跨租户、两段等待、读与发布失败后恢复，新增用例通过。连续三批 72,576 次、真实周期 96 拍全部核对正确。大历史空闲每周期 280 → 100 块，每秒 9.33309 → 3.33323 块。前两批小租户 P95 超线，独立复核和全部 18 对合算达到原防退线。保留顺序差异与小集合规划开销，合版须重核。解压复算 242 个文件、6 项自测、256 次计划和 6 份报告通过。
+- 2026-12-28 [容量对照与复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.005-capacity.md)。隔离库验证实际 SQL、空集与跨租户、两段等待、读与发布失败后恢复，新增用例通过。连续三批 72,576 次、真实周期 96 拍全部核对正确。大历史空闲每周期 280 → 100 块，每秒 9.33309 → 3.33323 块。前两批小租户 P95 超线，独立复核和全部 18 对合算达到原防退线。保留顺序差异与小集合规划开销，合版须重核。解压复算 242 个文件、6 项自测、256 次计划和 6 份报告通过。
 - 2026-12-28T11:27:56.639Z PASS commands=1/1 executed=1 deduped=0 elapsed=6294ms tests=13bfc54f0573 head=bdbfcee1459a dirty=1
   - sql-005 PASS exit=0
 ## TASK-006: 优化 Runtime 普通提交回执查重并保护停止决定
@@ -428,7 +428,7 @@ FEAT-02 · API-02。仅将 `RunSubmissionService.find_replay_in` 普通分支未
 
 ### Verification
 
-- 2026-12-28 [普通回执、对照和复算](database-sql-performance.006-submission.md)。同快照 10 组、560 次计划和 36 个独立实例共 80,640 个计时输入核账通过。解压复算 810 个文件、8 项自测和三组报告一致。首次与重放完整逻辑块降低 21.51% 和 86.31%。首次的首段与完成 P95、P99 两序均变慢。首次建会话、小租户 Task 首次、无目标和软删停止也有指标未达线。保留全部样本交 019 复查，未通过正式性能验收。
+- 2026-12-28 [普通回执、对照和复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.006-submission.md)。同快照 10 组、560 次计划和 36 个独立实例共 80,640 个计时输入核账通过。解压复算 810 个文件、8 项自测和三组报告一致。首次与重放完整逻辑块降低 21.51% 和 86.31%。首次的首段与完成 P95、P99 两序均变慢。首次建会话、小租户 Task 首次、无目标和软删停止也有指标未达线。保留全部样本交 019 复查，未通过正式性能验收。
 - 2026-12-28T12:08:30.435Z PASS commands=1/1 executed=1 deduped=0 elapsed=50221ms tests=474bccab95ad head=dc5617dcf063 dirty=1 tests-changed
   - sql-006 PASS exit=0
 ## TASK-007: 优化 Worker 按端点读取首次回执
@@ -490,7 +490,7 @@ FEAT-02 · API-02。仅调整 `TaskSubmissionService._find_row` 的未删谓词�
 
 ### Verification
 
-- 2026-12-28 [Worker 回执对照与复算](database-sql-performance.007-worker.md)。六组结果逐列相同。两侧各 168 次计划，A 全部顺扫，B 全部使用部分唯一索引。单对 512 个计时输入核对通过，重放与拒绝均零执行查重、零提示。大租户重放 94 → 3 块，首次 455.69 → 365.09 块，首次平均时延略升。解压复验 62 份文件与 17 项自测通过。019 复核。
+- 2026-12-28 [Worker 回执对照与复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.007-worker.md)。六组结果逐列相同。两侧各 168 次计划，A 全部顺扫，B 全部使用部分唯一索引。单对 512 个计时输入核对通过，重放与拒绝均零执行查重、零提示。大租户重放 94 → 3 块，首次 455.69 → 365.09 块，首次平均时延略升。解压复验 62 份文件与 17 项自测通过。019 复核。
 - 2026-12-28T12:20:06.851Z PASS commands=1/1 executed=1 deduped=0 elapsed=47538ms tests=6d29da8451b7 head=e80d8c9907b7 dirty=1
   - sql-007 PASS exit=0
 ## TASK-008: 优化 Worker 执行查重并区分已有执行无回执
@@ -553,7 +553,7 @@ FEAT-02 · API-02。仅调整 `TaskService._find_by_idempotency_key` 的未删�
 ### Verification
 
 - 2026-12-28 首次声明测试中，模拟执行器的高风险技能因本机 dev-unsafe 配置被拒。仅为测试进程指定项目默认 SANDBOX_MODE=bwrap 后 92 项通过。该用例只记录执行身份，未启动沙箱子进程。
-- 2026-12-28 [Worker 执行查重对照与复算](database-sql-performance.008-worker.md)。336 次计划，512 个计时输入全部核对。大租户首次未命中和已有执行命中分别由 455.69、403.94 降至 169.13、113.84 块，重放未查执行。命中均时升至 9.18 毫秒，交 009 和 019 复核。
+- 2026-12-28 [Worker 执行查重对照与复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.008-worker.md)。336 次计划，512 个计时输入全部核对。大租户首次未命中和已有执行命中分别由 455.69、403.94 降至 169.13、113.84 块，重放未查执行。命中均时升至 9.18 毫秒，交 009 和 019 复核。
 - 2026-12-28T12:26:27.534Z FAIL commands=0/1 executed=1 deduped=0 elapsed=35955ms tests=a6f8bf9f28ae head=dcce91728fa1 dirty=1
   - sql-008 FAIL exit=2
 - 2026-12-28T12:27:47.378Z PASS commands=1/1 executed=1 deduped=0 elapsed=36482ms tests=a6f8bf9f28ae head=dcce91728fa1 dirty=1
@@ -630,7 +630,7 @@ FEAT-02 · API-02 · NFR-04。经真实 Gateway、Runtime、Worker、Redis 核�
 
 ### Verification
 
-- 2026-12-28 [提交组合对照与复算](database-sql-performance.009-combined.md)。仅将 006、007、008 合到 004 对照树，四组八实例 1,792 个计时输入均已核对，20 项离线自检通过。大租户 Run 首次和重放均耗时上升，交 019 复核。172 项回归与 6 项真实 HTTP 验收通过。WebChat 经回环代理丢弃受理后响应，两种附件流程都只保留一个 Run 及一批文件。断流追尾、指定停止、重试旧停止、撤权 403、无效登录 401 和双登录删除都已核对。Worker 收到响应头后模拟读取失败，在正常和单次提示失败下均可经 PG 领取，领取后重放仍返回首次 QUEUED，仅尝试发布一次。未运行后台常驻轮询循环。合版后另做五项浏览器人工验收。
+- 2026-12-28 [提交组合对照与复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.009-combined.md)。仅将 006、007、008 合到 004 对照树，四组八实例 1,792 个计时输入均已核对，20 项离线自检通过。大租户 Run 首次和重放均耗时上升，交 019 复核。172 项回归与 6 项真实 HTTP 验收通过。WebChat 经回环代理丢弃受理后响应，两种附件流程都只保留一个 Run 及一批文件。断流追尾、指定停止、重试旧停止、撤权 403、无效登录 401 和双登录删除都已核对。Worker 收到响应头后模拟读取失败，在正常和单次提示失败下均可经 PG 领取，领取后重放仍返回首次 QUEUED，仅尝试发布一次。未运行后台常驻轮询循环。合版后另做五项浏览器人工验收。
 - 2026-12-28T12:36:55.950Z PASS commands=2/2 executed=2 deduped=0 elapsed=131616ms tests=d832933c9a3a head=c2f7c4266bde dirty=1
   - sql-009 PASS exit=0
   - sql-009-http PASS exit=0
@@ -701,7 +701,7 @@ FEAT-03 · API-03。沿用仓储的 _where、_list_source、_operation_source �
 
 ### Verification
 
-- 2026-12-28 [操作审计对照与复算](database-sql-performance.010-audit.md)。两档各 75 对语句等价，512 个 HTTP 输入全数核对。大租户首页每次请求 49,201 → 26,677 块，1 MiB 下应用 CPU 增加，交 019。出网剩余成本见 011。
+- 2026-12-28 [操作审计对照与复算](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.010-audit.md)。两档各 75 对语句等价，512 个 HTTP 输入全数核对。大租户首页每次请求 49,201 → 26,677 块，1 MiB 下应用 CPU 增加，交 019。出网剩余成本见 011。
 - 2026-12-28T12:48:50.708Z PASS commands=2/2 executed=2 deduped=0 elapsed=25612ms tests=a585190489bd head=f7769f598824 dirty=1
   - sql-010 PASS exit=0
   - sql-010-http PASS exit=0
@@ -765,7 +765,7 @@ FEAT-03 · API-03。先在 010 的实现复现 128 个无直接追踪号的 Task
 
 ### Verification
 
-- 2026-12-28 [出网回查裁决](database-sql-performance.011-egress.md)。候选在两档各 75 对语句、512 个 HTTP 输入及 37 项查询回归通过。小租户含选项首页 532 → 1,286 块，两档均回退且缺真实频率。保留 010 的出网逻辑，仅合入回归与证据。
+- 2026-12-28 [出网回查裁决](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.011-egress.md)。候选在两档各 75 对语句、512 个 HTTP 输入及 37 项查询回归通过。小租户含选项首页 532 → 1,286 块，两档均回退且缺真实频率。保留 010 的出网逻辑，仅合入回归与证据。
 - 2026-12-28T12:54:41.557Z PASS commands=1/1 executed=1 deduped=0 elapsed=16656ms tests=f333b81bdf1e head=f54a1d96b3b9 dirty=1
   - sql-011 PASS exit=0
 - 保留版在隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 49 项，未跳过。证据包 55 个文件校验和离线复算通过。未运行人工浏览器验收。
@@ -831,7 +831,7 @@ FEAT-04 · API-04。在 `TaskService.list` 复用同一 conditions 与 _LIST_COL
 
 ### Verification
 
-- 2026-12-28 [三个任务列表与复核](database-sql-performance.012-lists.md)。首个候选有语句构造开销，已改为固定投影与每次绑定筛选。两版各 1,152 个输入全数核对，最终版管理首页 15,582 → 486 块、本人深页 13,719 → 519、WebChat 深页 13,734 → 504。保留应用 CPU 及空授权、拒绝耗时风险至 019。
+- 2026-12-28 [三个任务列表与复核](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.012-lists.md)。首个候选有语句构造开销，已改为固定投影与每次绑定筛选。两版各 1,152 个输入全数核对，最终版管理首页 15,582 → 486 块、本人深页 13,719 → 519、WebChat 深页 13,734 → 504。保留应用 CPU 及空授权、拒绝耗时风险至 019。
 - 2026-12-28T13:09:35.085Z PASS commands=1/1 executed=1 deduped=0 elapsed=23719ms tests=fb14c19f94a8 head=71f97773a437 dirty=1
   - sql-012 PASS exit=0
 - 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 84 项，未跳过。两包离线核账通过。未运行人工浏览器验收。
@@ -891,7 +891,7 @@ FEAT-05 · API-05。在 insert_shared 统计真实插入、同内容竞争、冲
 
 ### Verification
 
-- 2026-12-28 [共享快照冲突](database-sql-performance.013-snapshot.md)。两组各 64 个计时请求逐项核完。原种子回读 5.5 → 5.5 块，增加不同内容后 631.53 → 8.53 块，完整请求 1,628.25 → 1,004.75 块。仅纳入冲突回读谓词，正常表无额外收益，持锁与 CPU 在 019 复核。
+- 2026-12-28 [共享快照冲突](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.013-snapshot.md)。两组各 64 个计时请求逐项核完。原种子回读 5.5 → 5.5 块，增加不同内容后 631.53 → 8.53 块，完整请求 1,628.25 → 1,004.75 块。仅纳入冲突回读谓词，正常表无额外收益，持锁与 CPU 在 019 复核。
 - 2026-12-28T13:19:27.387Z PASS commands=1/1 executed=1 deduped=0 elapsed=7511ms tests=b2e6ad0b8c7c head=a16d1abe0176 dirty=1
   - sql-013 PASS exit=0
 - 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 16 项，未跳过。两种分布、四个克隆的窗口与引用均核对通过，生产并发竞争率未知。
@@ -952,7 +952,7 @@ FEAT-05 · API-05。分别计量真实拒绝与提交结果未知，只评估 _f
 
 ### Verification
 
-- 2026-12-28 [提交失败与续跑](database-sql-performance.014-control.md)。两类各 64 个计时输入全部核对。另验证真实 Worker 提交后丢响应、拒绝、租约失效、续跑范围及回滚恢复。历史缺少两类失败的业务频率，未知分支均时上升，保留原实现。
+- 2026-12-28 [提交失败与续跑](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.014-control.md)。两类各 64 个计时输入全部核对。另验证真实 Worker 提交后丢响应、拒绝、租约失效、续跑范围及回滚恢复。历史缺少两类失败的业务频率，未知分支均时上升，保留原实现。
 - 2026-12-28T13:24:37.227Z PASS commands=1/1 executed=1 deduped=0 elapsed=13899ms tests=edeef3988d8e head=069a46f8e7ae dirty=1
   - sql-014 PASS exit=0
 - 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 28 项，未跳过。另单跑新增 6 项通过。核账包离线复算通过。
@@ -1013,7 +1013,7 @@ FEAT-05 · API-05。仅评估 expire_runs 维护扫描的未删谓词，对照�
 
 ### Verification
 
-- 2026-12-28 [到期扫描与失败隔离](database-sql-performance.015-deadline.md)。实测四个克隆各两拍，原批量下 132 条含一条事务失败，首轮完成 127 条，下一轮完成余下 5 条。空扫库级块 197 → 60，积压首轮 23,854 → 23,742，均核实唯一终态和释放。仅纳入候选扫描未删谓词，保留通用计划无收益和空扫耗时风险。
+- 2026-12-28 [到期扫描与失败隔离](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.015-deadline.md)。实测四个克隆各两拍，原批量下 132 条含一条事务失败，首轮完成 127 条，下一轮完成余下 5 条。空扫库级块 197 → 60，积压首轮 23,854 → 23,742，均核实唯一终态和释放。仅纳入候选扫描未删谓词，保留通用计划无收益和空扫耗时风险。
 - 2026-12-28T13:31:10.078Z PASS commands=1/1 executed=1 deduped=0 elapsed=11600ms tests=2fe7072bc120 head=2967a984957f dirty=1
   - sql-015 PASS exit=0
 - 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 19 项，未跳过。另单跑故障与并发套件 5 项通过，四个克隆离线核账通过。
@@ -1074,7 +1074,7 @@ FEAT-05 · API-05。仅评估 LearningSupervisor._tenants 读取未删 Run 的�
 
 ### Verification
 
-- 2026-12-28 [学习周期](database-sql-performance.016-learning.md) 两组独立克隆各跑两拍。3 与 123 租户均按序核对，开关、提取、两次选主检查一致。次拍扫描均 227 块，完整周期无稳定收益，保留原查询。
+- 2026-12-28 [学习周期](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.016-learning.md) 两组独立克隆各跑两拍。3 与 123 租户均按序核对，开关、提取、两次选主检查一致。次拍扫描均 227 块，完整周期无稳定收益，保留原查询。
 - 2026-12-28T13:39:08.217Z PASS commands=1/1 executed=1 deduped=0 elapsed=6246ms tests=8ccc92d1fe09 head=636949d67012 dirty=1
   - sql-016 PASS exit=0
 - 隔离 PostgreSQL 15 与 Redis 6.2.20 下 task finish 通过 7 项，未跳过。核实失去领导权、枚举与设置失败、逐租户故障隔离和恢复去重。
@@ -1135,7 +1135,7 @@ FEAT-06 · API-06。只评估 _assert_published。先测未删条件，通用计
 
 ### Verification
 
-- 2026-12-28 [跨会话文件核验](database-sql-performance.017-publication.md) 两组各 7 类，合计 896 次计时。固定内部事件类型可减少长会话拒绝开销，正常命中耗时和 CPU 未稳定改善，跨会话频率未知。保留原实现，S-06、E-04 按用户要求额外验证。
+- 2026-12-28 [跨会话文件核验](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.017-publication.md) 两组各 7 类，合计 896 次计时。固定内部事件类型可减少长会话拒绝开销，正常命中耗时和 CPU 未稳定改善，跨会话频率未知。保留原实现，S-06、E-04 按用户要求额外验证。
 - 2026-12-28T13:43:16.487Z FAIL commands=0/1 executed=1 deduped=0 elapsed=9353ms tests=23ea1fb98441 head=e8686c5c3afd dirty=1
   - sql-017 FAIL exit=2
 - 2026-12-28T13:44:12.651Z PASS commands=1/1 executed=1 deduped=0 elapsed=9172ms tests=23ea1fb98441 head=e8686c5c3afd dirty=1
@@ -1176,7 +1176,7 @@ FEAT-06 · API-06。只评估 _assert_published。先测未删条件，通用计
 
 ### Description
 
-NFR-01、02 · TC-10。使用与 019 相同的合版清单，复用 [Worker 回归方法与原始窗口](../../2026-12-26/codebase-simplification/codebase-simplification.worker-baseline.zip)，核 PRD §2.2 的 E3、E6。隔离克隆，4 个 Worker 各 1 核、2 GiB、8 槽，自然竞争到期任务。
+NFR-01、02 · TC-10。使用与 019 相同的合版清单，复用 [Worker 回归方法与原始窗口](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.worker-baseline.zip)，核 PRD §2.2 的 E3、E6。隔离克隆，4 个 Worker 各 1 核、2 GiB、8 槽，自然竞争到期任务。
 
 - **Invariants / Failure cases**: I2、I4 · RISK-02。预置到期放行，无 HTTP 创建和 Redis 提交唤醒。按任务核计划、一次领取、一次完成、输出、工作区及零剩余有效租约。缺任务、重领、残留、异常和重启均留样，不截短排空。
 - **Verification**: TC-10。依次预热 8 条、空闲 10 秒、16 条每秒 0.65 条、32 条同时、48 条每秒 8 条、64 条同时。统计领取分布、末 8 条与整轮排空、CPU、PG 块、吞吐及到期至完成耗时。空闲独立按秒，合并原始延迟样本。
@@ -1200,7 +1200,7 @@ NFR-01、02 · TC-10。使用与 019 相同的合版清单，复用 [Worker 回�
 
 ### Verification
 
-- 2026-12-28 [Worker 四轮回归](database-sql-performance.018-worker.md) 按 004 修复树和 63d7f0c3 合版做 AB、BA 两对，672 条任务和各轮租约、工作区核账相符。固定放行两序排空均变慢，保留风险，调度结果不充当提交入口验收。
+- 2026-12-28 [Worker 四轮回归](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.018-worker.md) 按 004 修复树和 63d7f0c3 合版做 AB、BA 两对，672 条任务和各轮租约、工作区核账相符。固定放行两序排空均变慢，保留风险，调度结果不充当提交入口验收。
 - 2026-12-28T14:01:30.448Z PASS commands=1/1 executed=1 deduped=0 elapsed=33090ms tests=b40112881db6 head=63d7f0c30723 dirty=1
   - sql-018 PASS exit=0
 - task finish 隔离回归 58 项通过、无跳过。四轮调度及历史 E3/E6 已由解压脚本复算，未将其作为正式尾延迟达标证据。
@@ -1262,10 +1262,10 @@ NFR-01、02、03 · TC-10。汇总各项采纳与保留记录，按 004 清单�
 
 ### Verification
 
-- 2026-12-29 同一冻结组合新增 114 对，复用 54 对同版，4 包解压复算通过。四组 P0 必降达标，15 个防退指标未达标，保留两次排除首侧，暂停放量。详见 [019 合版判定](database-sql-performance.019-combined.md)。
+- 2026-12-29 同一冻结组合新增 114 对，复用 54 对同版，4 包解压复算通过。四组 P0 必降达标，15 个防退指标未达标，保留两次排除首侧，暂停放量。详见 [019 合版判定](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-combined.md)。
 - 2026-12-28T19:50:16.340Z PASS commands=1/1 executed=1 deduped=0 elapsed=56307ms tests=88dfddcad1a2 head=c59a055c9f23 dirty=1
   - sql-019 PASS exit=0
-- task finish 通过 62 项声明测试。三组分项见 [提交](database-sql-performance.019-submission.md)、[查询](database-sql-performance.019-queries.md)、[Runtime](database-sql-performance.019-runtime.md)。性能判定不通过，保留 B 用于 020 回退与浏览器验收。
+- task finish 通过 62 项声明测试。三组分项见 [提交](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-submission.md)、[查询](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-queries.md)、[Runtime](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-runtime.md)。性能判定不通过，保留 B 用于 020 回退与浏览器验收。
 
 
 ## TASK-020: 演练保留并发修复的分服务回退并交接人工验收
@@ -1332,7 +1332,7 @@ NFR-03、04 · 设计 §4.2。用最终组合在隔离栈按服务演练纯修�
 
 ### Verification
 
-- 2026-12-29 同一清单完成七段真实服务切换与业务快照核验，另库七组双连接 49 例、补充契约 27 项均通过。证据包离线校验通过。[逐段撤回与交接](database-sql-performance.020-rollback.md) 已交付，13 项必验和另 2 项均交接浏览器执行。019 性能未通过。
+- 2026-12-29 同一清单完成七段真实服务切换与业务快照核验，另库七组双连接 49 例、补充契约 27 项均通过。证据包离线校验通过。[逐段撤回与交接](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.020-rollback.md) 已交付，13 项必验和另 2 项均交接浏览器执行。019 性能未通过。
 - 2026-12-28T19:55:57.655Z PASS commands=1/1 executed=1 deduped=0 elapsed=39240ms tests=059df540e7d3 head=3099e6d95d91 dirty=1
   - sql-020 PASS exit=0
 - task finish 通过 173 项声明测试。仅代表声明回归与本项演练完成。保留 018、019 性能阻断，未归档、未发布。

@@ -1,3 +1,0 @@
-{"round": 0, "duration": 15.00210041704122, "values": {"blks_hit": 7997, "blks_read": 0, "xact_commit": 412, "xact_rollback": 1465}}
-{"round": 1, "duration": 15.001069459016435, "values": {"blks_hit": 7852, "blks_read": 0, "xact_commit": 417, "xact_rollback": 1446}}
-{"round": 2, "duration": 15.000899874954484, "values": {"blks_hit": 6436, "blks_read": 0, "xact_commit": 414, "xact_rollback": 1422}}

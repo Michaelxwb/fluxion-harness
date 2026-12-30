@@ -1,5 +1,0 @@
-{"scenario": "lost_headers", "post": 2, "replay_only": 1, "distinct_inputs": 1, "original_run_get": 0, "initial_pending": 1, "final_pending": 0, "dead": 0, "charged": 0, "messages": 0, "slot_and_route_free": true}
-{"scenario": "bad_header", "post": 2, "replay_only": 1, "distinct_inputs": 1, "original_run_get": 0, "initial_pending": 1, "final_pending": 0, "dead": 0, "charged": 0, "messages": 0, "slot_and_route_free": true}
-{"scenario": "timeout", "post": 1, "replay_only": 0, "distinct_inputs": 1, "original_run_get": 1, "initial_pending": 0, "final_pending": 0, "dead": 0, "charged": 0, "messages": 0, "slot_and_route_free": true}
-{"scenario": "empty", "post": 1, "replay_only": 0, "distinct_inputs": 1, "original_run_get": 1, "initial_pending": 0, "final_pending": 0, "dead": 0, "charged": 0, "messages": 0, "slot_and_route_free": true}
-{"scenario": "busy", "post": 1, "replay_only": 0, "distinct_inputs": 1, "original_run_get": 0, "initial_pending": 0, "final_pending": 0, "dead": 0, "charged": 0, "messages": 1, "slot_and_route_free": true}

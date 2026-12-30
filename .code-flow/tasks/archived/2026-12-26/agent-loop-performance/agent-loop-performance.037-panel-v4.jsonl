@@ -1,7 +1,0 @@
-{"stage":"detail","browser":"153.0.8010.12","ready":1,"active":1,"opened":1,"writes":[],"details":2,"messages":0,"lists":1,"errors":0,"visible":"visible","task":false,"thread":true}
-{"stage":"history","browser":"153.0.8010.12","ready":1,"active":1,"opened":1,"writes":[],"details":2,"messages":1,"lists":1,"errors":0,"visible":"visible","task":false,"thread":true}
-{"stage":"hidden","browser":"153.0.8010.12","ready":1,"active":1,"opened":1,"writes":[],"details":2,"messages":1,"lists":1,"errors":0,"visible":"visible","task":true,"thread":true}
-{"stage":"shown","browser":"153.0.8010.12","ready":2,"active":1,"opened":2,"writes":[1],"details":2,"messages":1,"lists":2,"errors":0,"visible":"visible","task":false,"thread":true}
-{"stage":"hidden-live","browser":"153.0.8010.12","ready":2,"active":1,"opened":2,"writes":[1],"details":2,"messages":1,"lists":2,"errors":0,"visible":"visible","task":true,"thread":true}
-{"stage":"shown-live","browser":"153.0.8010.12","ready":3,"active":1,"opened":3,"writes":[1,3],"details":2,"messages":1,"lists":3,"errors":0,"visible":"visible","task":false,"thread":true}
-{"stage":"failed","browser":"153.0.8010.12","ready":3,"active":1,"opened":3,"writes":[1,3],"details":4,"messages":2,"lists":3,"errors":0,"visible":"visible","task":false,"thread":true}

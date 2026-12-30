@@ -4,7 +4,7 @@
 
 PRD-20261227-01 · 2026-12-29 · v0.5 · 明确任务并列顺序与会话创建回执
 
-历史诊断基线为 **E 版 `bdbfcee1459ae5d5987cadff12e24d5cda262767`**，包含 [AgentLoop 48 项](../../2026-12-26/agent-loop-performance/agent-loop-performance.md)、[全仓精简 36 项](../../2026-12-26/codebase-simplification/codebase-simplification.md)及[联合返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.048-review.md)。该版本的原任务已完成，[旧版性能对照](../../2026-12-26/codebase-simplification/codebase-simplification.comparison.md)仍有未通过项。§2.2 沿用 Worker 调度回归数据，§2.3 记录本次四组入口采集。两处并发重放缺陷已独立修复，复测结果与成本分列，详见[修复版复测与未决项](database-sql-performance.004-control.md)。004 已冻结[本机同版对照](database-sql-performance.004-clones.md)，[合版对照](database-sql-performance.019-combined.md)的四组必降项达标，15 项防退未通过。[浏览器验收](database-sql-performance.scenarios.md#2026-12-29-浏览器验收结果)发现的管理端分页遗漏与跨窗口建会话重试失败已通过[专项复验](database-sql-performance.scenarios.md#task-021-返修复验)。合版性能仍未达标，暂停放量。
+历史诊断基线为 **E 版 `bdbfcee1459ae5d5987cadff12e24d5cda262767`**，包含 [AgentLoop 48 项](../../2026-12-26/agent-loop-performance/agent-loop-performance.md)、[全仓精简 36 项](../../2026-12-26/codebase-simplification/codebase-simplification.md)及[联合返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.048-review.md)。该版本的原任务已完成，[旧版性能对照](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.comparison.md)仍有未通过项。§2.2 沿用 Worker 调度回归数据，§2.3 记录本次四组入口采集。两处并发重放缺陷已独立修复，复测结果与成本分列，详见[修复版复测与未决项](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-control.md)。004 已冻结[本机同版对照](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-clones.md)，[合版对照](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-combined.md)的四组必降项达标，15 项防退未通过。[浏览器验收](database-sql-performance.scenarios.md#2026-12-29-浏览器验收结果)发现的管理端分页遗漏与跨窗口建会话重试失败已通过[专项复验](database-sql-performance.scenarios.md#task-021-返修复验)。合版性能仍未达标，暂停放量。
 
 ## 2. 背景与目标
 
@@ -25,11 +25,11 @@ PRD-20261227-01 · 2026-12-29 · v0.5 · 明确任务并列顺序与会话创建
 
 审计初版候选曾测得 4,353 / 14,629 块，页外历史任务的技能字段类型异常时会改变原有报错行为。保留摘要处理后继续合并计数，在低内存对照中又增加了临时写入。两种方案均排除，依据见[后端设计 §3.2](database-sql-performance.backend.design.md#32-方案选型)。表中修订版仅延后 Task 执行投影中不参与筛选的历史追踪号回查。出网分支仍有回查成本。17 组分页对照与默认首页 12 轮配对复测的总数、行值、顺序和选项一致。
 
-任务页 38 组样本逐列、逐序一致。容量候选在同参自动规划中 10 次均使用定制计划，仍要验证混合参数和长连接。开发库共享读入块中位数为零。[基线证据包](database-sql-performance.baseline.zip)保留选用、排除和待验证方案的脱敏明细。用户可见行为见[人工验收场景](database-sql-performance.scenarios.md)。
+任务页 38 组样本逐列、逐序一致。容量候选在同参自动规划中 10 次均使用定制计划，仍要验证混合参数和长连接。开发库共享读入块中位数为零。[基线证据包](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.baseline.zip)保留选用、排除和待验证方案的脱敏明细。用户可见行为见[人工验收场景](database-sql-performance.scenarios.md)。
 
 ### 2.2 已采集的 E 版 Worker 回归基线
 
-采用 2026-12-27 [工作区重测报告](../../2026-12-26/codebase-simplification/codebase-simplification.worker-baseline.md)的 E3、E6 两轮。[原始记录与复算脚本](../../2026-12-26/codebase-simplification/codebase-simplification.worker-baseline.zip)中 `summary.csv` 的 E 行为合并值，`windows.csv` 保留逐轮结果。两轮共 336 条任务，含 16 条预热，全部一次领取、一次完成，剩余有效租约为零。
+采用 2026-12-27 [工作区重测报告](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.worker-baseline.md)的 E3、E6 两轮。[原始记录与复算脚本](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.worker-baseline.zip)中 `summary.csv` 的 E 行为合并值，`windows.csv` 保留逐轮结果。两轮共 336 条任务，含 16 条预热，全部一次领取、一次完成，剩余有效租约为零。
 
 | 每轮负载 | 两轮成功/计划 | 吞吐（条/秒） | 完成 P95（秒） | PG 逻辑块/成功 | Worker CPU（ms/成功） |
 |---|---:|---:|---:|---:|---:|
@@ -44,7 +44,7 @@ PRD-20261227-01 · 2026-12-29 · v0.5 · 明确任务并列顺序与会话创建
 
 ### 2.3 E 版专项采集与正式对照
 
-[专项基线与复算说明](database-sql-performance.baseline.md)记录隔离数据、样本量、排除轮和未覆盖项。Task 新建每次访问 452.04 块，其中两项查重合计 392.54 块。WebChat 后台任务在 2,360 个可见结果中，首页每次 324 块，第 148 页 13,719 块，深页单独验降耗。下表在候选实现前区分必降与防退场景。各入口单独核算，语句级计划、单边采集、Worker 调度数据分别保留。
+[专项基线与复算说明](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.baseline.md)记录隔离数据、样本量、排除轮和未覆盖项。Task 新建每次访问 452.04 块，其中两项查重合计 392.54 块。WebChat 后台任务在 2,360 个可见结果中，首页每次 324 块，第 148 页 13,719 块，深页单独验降耗。下表在候选实现前区分必降与防退场景。各入口单独核算，语句级计划、单边采集、Worker 调度数据分别保留。
 
 | 范围 | 必须降低 PG 总逻辑块 | 必须保持正确且无可重复回退 |
 |---|---|---|
@@ -53,7 +53,7 @@ PRD-20261227-01 · 2026-12-29 · v0.5 · 明确任务并列顺序与会话创建
 | FEAT-03 审计 | 大租户默认操作首页含选项，以及独立的选项查询 | 小租户、历史出网密集、关闭选项、关键词、精确追踪、深页、空页、详情与导出 |
 | FEAT-04 任务 | 管理首页、本人深页、WebChat 后台大样本深页 | 本人首页、管理深页、WebChat 后台首页与末页、并列、空授权与拒绝 |
 
-本期分开记录三层结果。E 版只解释原始数据。[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的版本包含 WebChat 草稿和授权助手、Console 名称与选择器、入站聚合和分件去重、模型历史及终止帧处理。先在此版本复验两个并发反例。再加入 TASK-001、002 的首次决定修复，单独核对成本，冻结为 SQL 对照。四组入口均需在新对照上采集，不沿用 E 版空窗、时延或噪声。单项先跑相关回归、SQL 核对及受影响入口的一对小样本。合版再统一执行正式压测，按上表逐项决定能否采纳。环境、种子、仪器或口径有变时同步重跑两侧。任何一侧结果错误，均不得作为提速证据。
+本期分开记录三层结果。E 版只解释原始数据。[三轮场景返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)后的版本包含 WebChat 草稿和授权助手、Console 名称与选择器、入站聚合和分件去重、模型历史及终止帧处理。先在此版本复验两个并发反例。再加入 TASK-001、002 的首次决定修复，单独核对成本，冻结为 SQL 对照。四组入口均需在新对照上采集，不沿用 E 版空窗、时延或噪声。单项先跑相关回归、SQL 核对及受影响入口的一对小样本。合版再统一执行正式压测，按上表逐项决定能否采纳。环境、种子、仪器或口径有变时同步重跑两侧。任何一侧结果错误，均不得作为提速证据。
 
 ### 2.4 返修后的验收条件
 

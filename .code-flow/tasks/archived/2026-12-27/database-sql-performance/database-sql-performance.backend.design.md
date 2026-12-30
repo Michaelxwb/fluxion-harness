@@ -7,7 +7,7 @@
 
 MOD-DB-SQL · 2026-12-29 · v0.4 浏览器复验后修订稿 · [需求](database-sql-performance.prd.md) · [人工验收](database-sql-performance.scenarios.md)
 
-2026-12-28 实施复核见[修复版复测与未决项](database-sql-performance.004-control.md)。001、002 已修复并发重放问题，003 已实现测量与复算。004 已核查首次写入差额与同版计时波动并[冻结对照](database-sql-performance.004-clones.md)。E 版数据保留，未用于替代正式对照。
+2026-12-28 实施复核见[修复版复测与未决项](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-control.md)。001、002 已修复并发重放问题，003 已实现测量与复算。004 已核查首次写入差额与同版计时波动并[冻结对照](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.004-clones.md)。E 版数据保留，未用于替代正式对照。
 
 ### 1.1 责任人
 
@@ -15,11 +15,11 @@ Runtime 负责容量、提交、恢复及发布核验，Worker 负责提交与�
 
 ### 1.2 修订历史
 
-2026-12-27 首稿。按 `bdbfcee14` 核查 [两项已完需求的联合返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.048-review.md) 后的实际入口。文中首稿的“现状”指该版本，“候选”指本地只读实验或拟议改动。未改生产路径。
+2026-12-27 首稿。按 `bdbfcee14` 核查 [两项已完需求的联合返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.048-review.md) 后的实际入口。文中首稿的“现状”指该版本，“候选”指本地只读实验或拟议改动。未改生产路径。
 
-2026-12-27 修订。根据[实测基线](database-sql-performance.baseline.md)加入两处并发修复、审计出网分支、按场景计量和 WebChat 主验。并发修复独立验证后才冻结 SQL 对照。
+2026-12-27 修订。根据[实测基线](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.baseline.md)加入两处并发修复、审计出网分支、按场景计量和 WebChat 主验。并发修复独立验证后才冻结 SQL 对照。
 
-2026-12-28 修订。执行入口以[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)后的代码为准。历史计划和反例仍对应 E 版。SQL 回退按服务还原到包含场景返修和两项并发修复的版本，不回到 E 版。
+2026-12-28 修订。执行入口以[三轮场景返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)后的代码为准。历史计划和反例仍对应 E 版。SQL 回退按服务还原到包含场景返修和两项并发修复的版本，不回到 E 版。
 
 2026-12-29 根据 [TASK-021 专项复验](database-sql-performance.scenarios.md#task-021-返修复验)补充了 API-02 的会话创建回执与 API-04 的同时间分页规则。
 
@@ -42,7 +42,7 @@ Runtime 负责容量、提交、恢复及发布核验，Worker 负责提交与�
 | 本人首页 / 偏移 2,200 | 595 → 595 / 19,201 → 2,035 | 2,078 → 2,078 / 20,678 → 3,512 | 首页持平，深页有效。 |
 | WebChat 后台任务首页 | 1,126 → 952 | 2,210 → 2,210 | 通用计划持平。 |
 
-只读实验范围见 PRD §2 和本文 §3.7。[原始证据包](database-sql-performance.baseline.zip)的 `plans/` 保留既有只读实验明细，另列隔离栈 HTTP 采集。表中合计不含鉴权、跨服务请求、名称补全、传输和序列化，这些均纳入正式复测。
+只读实验范围见 PRD §2 和本文 §3.7。[原始证据包](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.baseline.zip)的 `plans/` 保留既有只读实验明细，另列隔离栈 HTTP 采集。表中合计不含鉴权、跨服务请求、名称补全、传输和序列化，这些均纳入正式复测。
 
 ### 2.3 功能方案
 
@@ -323,7 +323,7 @@ uv run python -m pytest -q tests/agent_runtime/test_capacity_webchat_artifact_re
 
 **合版验收。** TASK-018 负责 Worker 真实调度，TASK-019 使用同一组合核全部 P0 和纳入的 P1，执行以下完整流程。保留 004 同版噪声，条件变化的入口重新校准。独立复算只读已采样本。同一计划下已经核实且两侧版本、种子、环境、仪器、顺序和输入完全一致的整对可复用。中断或缺失只补受影响的整对，保留旧记录。业务失败和回退不得通过补跑替换。
 
-**测量阶段。** PRD §2.3 和[基线报告](database-sql-performance.baseline.md)保留 E 版单边诊断。先按 E 版、场景返修后、并发修复后三个版本分别复核受影响入口，冻结最后一个版本。报告分别标注客户端、Gateway、Runtime、Worker 和 Console 的实际变更。每一项 SQL 使用该版作为共同对照。环境、镜像、依赖或口径变化时同步重测对照和候选。本文 AB 表示先基线后候选，BA 表示反向，与前期版本代号分开。
+**测量阶段。** PRD §2.3 和[基线报告](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.baseline.md)保留 E 版单边诊断。先按 E 版、场景返修后、并发修复后三个版本分别复核受影响入口，冻结最后一个版本。报告分别标注客户端、Gateway、Runtime、Worker 和 Console 的实际变更。每一项 SQL 使用该版作为共同对照。环境、镜像、依赖或口径变化时同步重测对照和候选。本文 AB 表示先基线后候选，BA 表示反向，与前期版本代号分开。
 
 | 入口 | 需要独立保留的完整计量窗口 |
 |---|---|
@@ -340,7 +340,7 @@ uv run python -m pytest -q tests/agent_runtime/test_capacity_webchat_artifact_re
 6. **合版正式样本与顺序。** 下列为本次拟定的正式验收下限，采样前写入清单，不按候选结果追调。先做至少 6 对相同版本、独立克隆的 A/A，按场景与指标记录成对相对差绝对值的 P95 作为噪声，零基数用原单位。随后至少 6 对独立 AB/BA，两个顺序各至少 3 对。空闲、低速、小批、固定放行和突发积压按相同节奏分窗，计至最后一条完成。新建写入按批次同位置比较，禁止把持续增长的前后窗口当成版本差。保留预热、异常及排除理由。
 7. **尾部与判定。** 每个入口、负载和版本分别累计正确样本，P50、P95、P99 最少分别为 100、400、2,000，按最近秩计算，首段和完成分开。后台低频按周期和秒，不以两拍推断尾部。样本不足只报观测值。以每对完整轮次为重采样单位，按顺序分层、有放回抽样 10,000 次，固定并记录种子。每次重算单位成本、吞吐及合并分位数的改善比例，耗时和成本取基准减候选，吞吐取候选减基准，均除以基准。以改善分布第 5 百分位作单侧 95% 下界。必降与防退场景按 PRD §2.3 执行。大样本 WebChat 后台任务按第 148 页、偏移 2,205 与首页分别核算。必降项须两序均降且下界高于同版噪声。防退项两序均无重复下降且下界不低于负噪声。成功率和正确性不可放宽。噪声不稳定、顺序敏感、分项不足或成本转移时不得宣称通过，定位后重做对照或放弃候选。撤回单项后重测合版，不加运行时 SQL 切换。
 
-**Worker 独立回归。** 沿用[重测报告](../../2026-12-26/codebase-simplification/codebase-simplification.worker-baseline.md)和[原始窗口](../../2026-12-26/codebase-simplification/codebase-simplification.worker-baseline.zip)的 E3、E6。4 个 Worker 各 1 核、2 GiB、8 槽，克隆 0073。依次 8 条预热、10 秒空闲、16 条低速、32 条满槽、48 条固定放行、64 条积压。逐窗按 PRD §2.2 对照，计至最后完成，核对一次领取、一次完成、输出、工作区与零残留有效租约。固定放行为 738.46 块/成功、1.385 条/秒、完成 P95 29.22 秒。空闲为 1,357.11 块/秒。该实验预置任务由到期时间放行，未经过 HTTP 创建及提交唤醒。两轮只用于回归对照。前期 C 与 E 的差异单列，不给本期查重或列表归因。
+**Worker 独立回归。** 沿用[重测报告](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.worker-baseline.md)和[原始窗口](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.worker-baseline.zip)的 E3、E6。4 个 Worker 各 1 核、2 GiB、8 槽，克隆 0073。依次 8 条预热、10 秒空闲、16 条低速、32 条满槽、48 条固定放行、64 条积压。逐窗按 PRD §2.2 对照，计至最后完成，核对一次领取、一次完成、输出、工作区与零残留有效租约。固定放行为 738.46 块/成功、1.385 条/秒、完成 P95 29.22 秒。空闲为 1,357.11 块/秒。该实验预置任务由到期时间放行，未经过 HTTP 创建及提交唤醒。两轮只用于回归对照。前期 C 与 E 的差异单列，不给本期查重或列表归因。
 
 #### 可靠性、安全性与可观测性
 

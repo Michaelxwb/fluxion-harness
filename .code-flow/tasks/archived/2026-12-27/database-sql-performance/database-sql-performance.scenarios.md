@@ -3,7 +3,7 @@
 ---
 # 数据库 SQL 性能优化人工验收场景
 
-对应[需求](database-sql-performance.prd.md)和[后端设计 §6](database-sql-performance.backend.design.md#6-需求追溯矩阵)。共 15 项，13 项必验，FEAT-06 纳入后另验 2 项。已在合版后执行全部 15 项，含保留原查询的两项文件场景。单项小样本不替代人工步骤，正式性能结果见 TASK-018、019。E 版补测仅覆盖子集，原始问题见[三轮场景返修](../../2026-12-26/agent-loop-performance/agent-loop-performance.049-review.md)。测试消息使用自然语言，除产品明确支持的控制命令外，不向助手发送测试编号、脚本或结构化请求。使用隔离测试环境、真实构建、真实服务和浏览器。对照版与候选版使用相同测试数据、账号权限、时区和页面大小。只在测试入口触发断网、撤权和文件下载。
+对应[需求](database-sql-performance.prd.md)和[后端设计 §6](database-sql-performance.backend.design.md#6-需求追溯矩阵)。共 15 项，13 项必验，FEAT-06 纳入后另验 2 项。已在合版后执行全部 15 项，含保留原查询的两项文件场景。单项小样本不替代人工步骤，正式性能结果见 TASK-018、019。E 版补测仅覆盖子集，原始问题见[三轮场景返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)。测试消息使用自然语言，除产品明确支持的控制命令外，不向助手发送测试编号、脚本或结构化请求。使用隔离测试环境、真实构建、真实服务和浏览器。对照版与候选版使用相同测试数据、账号权限、时区和页面大小。只在测试入口触发断网、撤权和文件下载。
 
 准备两位普通用户、两位可区分的助手、两个租户的管理账号和一份脱敏样本清单。清单列明样本标题、归属、时间、预期总数、请求分组、子项进度及可见文件内容。执行时记录版本、场景、实际观察、通过或失败及脱敏截图。样本不齐标为未执行。记录明显变慢、长时间空白或重复加载，正式性能结论以受控对照为准。
 
@@ -25,13 +25,13 @@ MSSWWEB 是外部 IM。共享路由的间接覆盖只限于会话、消息、任
 
 共享任务列表小样本对照共 18 组、1,152 次计量，SQL 次数与 Worker 响应体字节数不变。15 组逻辑块不变，WebChat 上限页多 1 块，同刻首页与末页分别多 4 块和 1 块。本人和 WebChat 首页均时分别增加 1.09 和 1.07 毫秒。仅做一轮先 A 后 B，不能据此判定正式性能。
 
-[返修脱敏证据](database-sql-performance.021-repair.zip) SHA-256 为 `fe0f80822e6a53697d40839f3b835740f60f0fcfe5621ef21bb4dde7a479eefa`。解压后运行 `shasum -a 256 -c SHA256SUMS`。分页见 `console/README.md`，首次与最终构建的重试见 `chat/observations.md`、`chat2/observations.md`，小样本见 `cost/report.md`。保留下方返修前的失败记录及原始证据包。
+[返修脱敏证据](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.021-repair.zip) SHA-256 为 `fe0f80822e6a53697d40839f3b835740f60f0fcfe5621ef21bb4dde7a479eefa`。解压后运行 `shasum -a 256 -c SHA256SUMS`。分页见 `console/README.md`，首次与最终构建的重试见 `chat/observations.md`、`chat2/observations.md`，小样本见 `cost/report.md`。保留下方返修前的失败记录及原始证据包。
 
 ## 2026-12-29 浏览器验收结果
 
 以下为 TASK-021 返修前记录。
 
-**暂不放量。** 按下方既定步骤，13 项通过、1 项部分通过、1 项失败。通过项中的 E-05 在追加的跨窗口重试中另有失败。B-02 和 E-05 的问题均在 A、B 复现。另有 [TASK-019 合版性能](database-sql-performance.019-combined.md) 的 15 项防退未达标。TASK 的声明测试通过不代表发布验收通过。
+**暂不放量。** 按下方既定步骤，13 项通过、1 项部分通过、1 项失败。通过项中的 E-05 在追加的跨窗口重试中另有失败。B-02 和 E-05 的问题均在 A、B 复现。另有 [TASK-019 合版性能](../../../../../.data/acceptance/database-sql-performance/archived-test-reports/database-sql-performance.019-combined.md) 的 15 项防退未达标。TASK 的声明测试通过不代表发布验收通过。
 
 A 为保留首次决定修复的 Git 树 `be7adde51`，B 为 `63d7f0c3` 对应树 `59de187e1`。两版使用同一前端构建、同一份初始样本和上海时区。通过 Playwright 操作 Chromium 153 真实页面，连接隔离的四服务、PostgreSQL 15、Redis 和本地文件服务。Console 双版逐项对照，WebChat 以 B 为主，A 复查列表、文件、草稿、停止和创建重试。自然语言输入由本地模型协议探针按实际工具返回组织回复。21 次探针不支持的非流式辅助调用未计入成功证据。不据此判定外部模型稳定性、企微实收或 MSSWWEB 端到端结果。
 
@@ -62,7 +62,7 @@ A 为保留首次决定修复的 Git 树 `be7adde51`，B 为 `63d7f0c3` 对应�
 
 ### 复核材料
 
-[浏览器脱敏证据](database-sql-performance.browser.zip) SHA-256 为 `300d84a0f35d43c8c65f35c89cf2fe42004dd4d6660f26d2396c6a1944a851f7`。解压后按 README 核对摘要。对话和文件见 `chat/report.md`，管理端见 `console/README.md` 和 `console/tie-proof.json`，任务中心见 `tasks/report.md`，权限恢复见 `rights/phase-1.md`、`rights/phase-2.md`。只保留合成样本、脱敏观察及截图。测试授权已恢复，两套隔离服务已关闭。
+[浏览器脱敏证据](../../../../../.data/acceptance/database-sql-performance/archived-test-data/database-sql-performance.browser.zip) SHA-256 为 `300d84a0f35d43c8c65f35c89cf2fe42004dd4d6660f26d2396c6a1944a851f7`。解压后按 README 核对摘要。对话和文件见 `chat/report.md`，管理端见 `console/README.md` 和 `console/tie-proof.json`，任务中心见 `tasks/report.md`，权限恢复见 `rights/phase-1.md`、`rights/phase-2.md`。只保留合成样本、脱敏观察及截图。测试授权已恢复，两套隔离服务已关闭。
 
 ## S-01 WebChat 首段断流后回到原会话
 

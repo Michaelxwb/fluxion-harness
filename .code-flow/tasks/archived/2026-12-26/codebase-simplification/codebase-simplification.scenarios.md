@@ -6,7 +6,7 @@
 
 v0.4 · 2026-12-27 · C 版复核 · 依据 [PRD v0.3](codebase-simplification.prd.md)
 
-2026-12-27 至 28 日的补测使用 E 版共享开发环境。以下原始观察供排障使用，隔离复验另见[三轮复核与返修](../agent-loop-performance/agent-loop-performance.049-review.md)。
+2026-12-27 至 28 日的补测使用 E 版共享开发环境。以下原始观察供排障使用，隔离复验另见[三轮复核与返修](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.049-review.md)。
 
 在隔离环境使用真实构建、浏览器和服务。基线与候选使用相同角色、授权和故障条件，分别准备等价样本。存量缺陷先记录旧行为，修复后按场景复验，再与精简后的版本对照。消息仅发给受控测试账号和测试群组。
 

@@ -96,7 +96,7 @@ Skill 子表接收 SideSheet 已归一化的 `canManage`，MCP 沿用 `isAdmin`�
 
 写入以原 API 成功封套为准。Skill 删除返回含 `deleted` 的对象，MCP 删除返回空对象，两者均为合法成功响应。模块 service 遇到缺失确认的响应不得按成功处理。离线、超时、断连及无法判定的响应均提示结果未确认，沿用中英文词条。
 
-**P1 复核结果。** 两域保留各自的名单读取、搜索和反馈。试用公共 Hook 后，请求、状态、渲染和清理轨迹一致，MCP 翻页 P99 两轮均升高，撤回抽取。[配对采集](codebase-simplification.025-paired.json)和[还原后复测](codebase-simplification.025-rollback-summary.json)显示同一源码也有较大波动，无法确认零回退。Skill 授权后保留产物重读，同版本的待审产物可能在授权期间被驳回。保留列、权限来源、确认、写入、空态和父级回调的领域差异。
+**P1 复核结果。** 两域保留各自的名单读取、搜索和反馈。试用公共 Hook 后，请求、状态、渲染和清理轨迹一致，MCP 翻页 P99 两轮均升高，撤回抽取。[配对采集](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.025-paired.json)和[还原后复测](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.025-rollback-summary.json)显示同一源码也有较大波动，无法确认零回退。Skill 授权后保留产物重读，同版本的待审产物可能在授权期间被驳回。保留列、权限来源、确认、写入、空态和父级回调的领域差异。
 
 #### CMP-02 任务分页
 
@@ -110,7 +110,7 @@ Skill 子表接收 SideSheet 已归一化的 `canManage`，MCP 沿用 `isAdmin`�
 
 `BackgroundTaskListPanel`、`ScheduleListPanel` 目前按非首次加载且无行显示空态，普通失败也会命中。仅在 READY、无列表错误且无行时显示成功空态。不可见提示沿用 `isNotFoundCode`，其他读取错误保留重试。V4 同时检查订阅的每次快照和面板渲染。
 
-**P1 只共享等价计算。** 两张列表和 `listFires` 从已有的 `taskCenterState.ts` 复用 `pageQuery`，列表和历史各自保留首屏大小与页码归一化。见[抽取前](codebase-simplification.027-before.json)与[抽取后](codebase-simplification.027-after.json)的参数及订阅帧。筛选、徽标、订阅与子请求归原控制器。单行重复无需另加包装。
+**P1 只共享等价计算。** 两张列表和 `listFires` 从已有的 `taskCenterState.ts` 复用 `pageQuery`，列表和历史各自保留首屏大小与页码归一化。见[抽取前](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.027-before.json)与[抽取后](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.027-after.json)的参数及订阅帧。筛选、徽标、订阅与子请求归原控制器。单行重复无需另加包装。
 
 #### CMP-03 下载反馈
 
@@ -134,7 +134,7 @@ Skill 子表接收 SideSheet 已归一化的 `canManage`，MCP 沿用 `isAdmin`�
 
 提取检查、打包与编译。按 U13，原先部分 Python 调用在解析坏 JSON 时丢弃 stderr，补核同形 Node 子进程的失败诊断，只有参数、输出、错误处理与清理等价时才复用。失败保留退出码与经脱敏的诊断，不把原始输出写入日志。跳过原因按原文验证，编译、运行或断言失败必须失败。保留每例 `tmp_path`、工作目录、原始文件名、退出码和 stderr，JS 驱动、替身内容及业务断言留在原文件。`test_capacity_webchat_frontend_wiring.py` 和 `test_capacity_webchat_settings_ui.py` 的独立打包签名不随环境检查一起合并。浏览器机检使用 esbuild 包，不能用可执行文件存在代替包检查。
 
-实施核对的 43 个 Node 入口中，29 个使用默认环境并返回 JSON 对象，可共用执行与解析。其他 14 个保留独立参数或诊断。另有 16 个浏览器替身打包入口共用相同调用。逐条比对 464 个原测试、子进程参数、目录和链接，见[前后对照](codebase-simplification.023-comparison.json)。
+实施核对的 43 个 Node 入口中，29 个使用默认环境并返回 JSON 对象，可共用执行与解析。其他 14 个保留独立参数或诊断。另有 16 个浏览器替身打包入口共用相同调用。逐条比对 464 个原测试、子进程参数、目录和链接，见[前后对照](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.023-comparison.json)。
 
 #### F03 浏览器配置
 

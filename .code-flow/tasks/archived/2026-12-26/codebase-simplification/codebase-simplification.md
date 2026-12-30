@@ -21,7 +21,7 @@
 
 **依赖与责任**　按表中批次整合，Depends 只列前置交付。独立任务可分别取证，共用文件按调用段顺序合并。后端 §5.3 的采集和归属由 001–002 核实，租约、提交、截断、外置由 003–006 核实，客户端、清理竞争、触发反转和仓外使用分别落到 019、014、031、034。前端 §4.2 的九入口、产物刷新、版本并存和动态引用分别落到 024、025、028、035。证据不足仅阻止相应变更或结论，P1 保留原实现也要交付反例、测量和决定。
 
-**改动归属**　以[第一阶段报告](../agent-loop-performance/agent-loop-performance.comparison.md)中的 C 为独立复测起点。先校验在测业务树，再从干净种子重新采集 C，完成后用 D 与 C 双向对照。旧报告只用于发现问题，禁止把 A、B2 至 C 的收益计入本需求。 保留 001–005 采集、015 Fire、026 受理、038 上传、040–044 任务中心与归属、045–047 连接池和入口、048 外部协议与探针。已交付的读取和分桶逻辑不重复开发。
+**改动归属**　以[第一阶段报告](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.comparison.md)中的 C 为独立复测起点。先校验在测业务树，再从干净种子重新采集 C，完成后用 D 与 C 双向对照。旧报告只用于发现问题，禁止把 A、B2 至 C 的收益计入本需求。 保留 001–005 采集、015 Fire、026 受理、038 上传、040–044 任务中心与归属、045–047 连接池和入口、048 外部协议与探针。已交付的读取和分桶逻辑不重复开发。
 
 **共同边界**　按 NFR-01 对照行为、NFR-02 核复用边界、NFR-03 核可维护性、NFR-04 核安全、NFR-05 核验证与回滚。先补能检出错误实现的测试。独立修复单独提交和验收，以修复版作为随后等价对照。每批同步切换共享包、直接调用、导出、夹具、依赖、锁文件和装配，删除原副本。Paths 中的模式仅限定相应消费点。新增辅助文件是建议落点，能用原模块就不新增，未采用的候选不建空文件。保留业务锁序、租户过滤、审计、脱敏、原错误与取消语义，存在性按租户计数。强类型，单函数单一职责且不超过 50 行，SQL 参数化，无硬编码凭据、静默吞错或密集循环内网络请求。
 
@@ -166,7 +166,7 @@ FEAT-01、FEAT-07 · NFR-07、NFR-08。按 T6 固定 policy_check 包字节和�
 
 ### Verification
 
-- [精简前基线](codebase-simplification.baseline.md)与[复核命令](codebase-simplification.replay.md)已按窗口复算。提交 b69a5b2a 与冻结清单 2,765 个代码文件全部一致。6 个工作区窗口共 448/448，一次领取、唯一成功终态、回显与租约结算已核。早期 90 秒试跑保留 32/64 及排空后的 64/64，实际对照统一 600 秒。
+- [精简前基线](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.baseline.md)与[复核命令](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.replay.md)已按窗口复算。提交 b69a5b2a 与冻结清单 2,765 个代码文件全部一致。6 个工作区窗口共 448/448，一次领取、唯一成功终态、回显与租约结算已核。早期 90 秒试跑保留 32/64 及排空后的 64/64，实际对照统一 600 秒。
 - 独立 CD-1 共 31 窗 2,528 个业务成功，6 次配额跳过、4 次主动断流。另有读取窗口及真实 Chromium 55 次操作。快测使用真实数据库、任务循环、带配额存储和本机开发沙箱子进程，正式工作区基线用四副本 bwrap。
 - 本机与生产等价条件仍有差异。未核实主备、独占磁盘、渠道和仓外客户端、全程锁与连接持有、内存峰值及人工场景。上述生产门槛未通过，无发布结论。
 - 2026-12-27T03:33:39.828Z PASS commands=1/1 executed=1 deduped=0 elapsed=67466ms tests=70e71aea5f0b head=b69a5b2a5b89 dirty=1
@@ -251,7 +251,7 @@ FEAT-07 · F07、G06、G11、G12、G15、G16、G17。Core 记录和句柄传递�
 
 ### Verification
 
-- [跨版本实测](codebase-simplification.003-lease.json)在隔离 PostgreSQL 复现相同执行续租后旧持有者仍可写入并释放。两宿主原版写入 7 且误释，修正后保留 0 和新租约。只共享参数化持权条件，事务和映射归各宿主，Core 不导入 ORM，清理仍归 Worker。
+- [跨版本实测](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.003-lease.json)在隔离 PostgreSQL 复现相同执行续租后旧持有者仍可写入并释放。两宿主原版写入 7 且误释，修正后保留 0 和新租约。只共享参数化持权条件，事务和映射归各宿主，Core 不导入 ORM，清理仍归 Worker。
 - 同时核对终态、逆序同值、重复冲突、失权、失败回滚、准备时重复取消、配额豁免、Shell 和真实目录。移除分离的写用量接口、按 ID 释放和动态回退。保留原获取次数供 013 验证。新增 E-05 壳进程隔离探针。
 - 2026-12-27T03:43:34.440Z PASS commands=2/2 executed=2 deduped=0 elapsed=59120ms tests=195d9b98cc0e head=418788137ca7 dirty=1 tests-changed
   - simplify-003-1 PASS exit=0
@@ -536,7 +536,7 @@ C 版内部控制池与服务端同时回收连接的本地实验证明存在读
 
 ### Verification
 
-- [受理与连接对照](codebase-simplification.007-admission.json)。每例一次 POST。原版误放行的 7 类非法外形已全部拒绝，零修订空文档仍有效。三宿主快照统一，压缩分组在原消费点显式检查映射。读取装配另见 TASK-019。
+- [受理与连接对照](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.007-admission.json)。每例一次 POST。原版误放行的 7 类非法外形已全部拒绝，零修订空文档仍有效。三宿主快照统一，压缩分组在原消费点显式检查映射。读取装配另见 TASK-019。
 - Runtime 控制池本机 TCP 第 1、4 轮用实际默认值。原版 5 秒临界 64 次有 22 次读取失败，修正后 64 次均新建成功，短空闲 16 次复用，超期 16 次新建。第 2、3 轮为显式设置对照。未加重试，外部池与超时不动。真实链路另验。
 - 2026-12-27T03:59:52.158Z PASS commands=2/2 executed=2 deduped=0 elapsed=92386ms tests=551b5ee9ebe4 head=735152c6d10a dirty=1 tests-changed
   - simplify-007-1 PASS exit=0
@@ -918,7 +918,7 @@ FEAT-02 · F16、G05。platform-sdk 的 skill_access 接收可空映射，按 pl
 - 将旧夹具启动后只改 Console 租户的操作移除。原有 Redis 会话管理器、平台与工具改为从创建时使用同一个隔离测试租户，按平台与租户索引核退出清理，回收失败时也关闭客户端和监听器。Worker 三处真实会话装配共用。Runtime 校验当前目录仍沿用两条入口原来的校验顺序。
 - Ruff、受影响生产代码及独立报告、Worker 装配和会话夹具的严格类型检查通过。声明测试覆盖 SDK 投影、两宿主实际授权与拒绝、技术细节、主文案、事件、历史 Skill 和集成入口。
 
-- [两宿主与 SDK 交替计时](codebase-simplification.012-sessions.json) 从 32 至 1,024 条按倍增重放，每轮 65,536 条。每条 CPU 中位数区间 Runtime 97.3–110.0 ns、Worker 96.8–109.2 ns、SDK 94.5–108.8 ns。个别短列表有微小波动，报告解析无新增凭据或数据库读取。
+- [两宿主与 SDK 交替计时](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.012-sessions.json) 从 32 至 1,024 条按倍增重放，每轮 65,536 条。每条 CPU 中位数区间 Runtime 97.3–110.0 ns、Worker 96.8–109.2 ns、SDK 94.5–108.8 ns。个别短列表有微小波动，报告解析无新增凭据或数据库读取。
 - 2026-12-27T05:28:52.898Z PASS commands=1/1 executed=1 deduped=0 elapsed=39839ms tests=2813073d2a42 head=b69a5b2a5b89 dirty=1 tests-changed
   - simplify-012 PASS exit=0
 ## TASK-013: 用两次有序写入减少工作区获取和配额查询
@@ -995,8 +995,8 @@ FEAT-07 · F07、G09、G13、G14。复用未删除行唯一索引。工作区 UP
 ### Verification
 
 - 两宿主共享 Core 中的绑定、版本及 SQL 投影，事务与 ORM 各自管理。改用双会话阻塞、清理抢先、同执行续租、配额拒绝回滚和跨租户、用户、软删行隔离断言。精确计数覆盖正常、豁免和无配额。Ruff 与三个生产模块的 mypy 检查通过。
-- T6 存储级以 C、仅修持权、再改获取、再改获取、仅修持权、C 顺序各开独立 PG 库。每宿主、版本、场景 60 次，含新建、变化和拒绝。见 [逐次计数](codebase-simplification.013-pg.json) 和 [汇总](codebase-simplification.013-pg.csv)。Worker 普通获取 7→7→3 条，豁免 5→5→2 条。正常获取连同结算的共享块 43→44→37，P95 为 9.51→10.29→6.22 ms，WAL 1,241→1,295→1,295 字节。Runtime 普通 5→5→3 条，豁免 4→4→2 条，用量变化组共享块 64→76.32→64.22。锁与写入成本照实计入。
-- 此处计数为真实短事务中的业务语句，存储级块数按目标库语句统计。[四副本 Guard 与 Acquire 对照](codebase-simplification.013-comparison.md)含冲突重扫和维护成本。四轮 1,792/1,792 通过业务对账，积压块/成功 1,222.52 → 1,195.24。吞吐 0.5407 → 0.5302，固定到达每秒块 686.34 → 703.08，性能未通过。持权与获取改动分别保留可回退快照，不能在旧持有者活跃时切换。
+- T6 存储级以 C、仅修持权、再改获取、再改获取、仅修持权、C 顺序各开独立 PG 库。每宿主、版本、场景 60 次，含新建、变化和拒绝。见 [逐次计数](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.013-pg.json) 和 [汇总](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.013-pg.csv)。Worker 普通获取 7→7→3 条，豁免 5→5→2 条。正常获取连同结算的共享块 43→44→37，P95 为 9.51→10.29→6.22 ms，WAL 1,241→1,295→1,295 字节。Runtime 普通 5→5→3 条，豁免 4→4→2 条，用量变化组共享块 64→76.32→64.22。锁与写入成本照实计入。
+- 此处计数为真实短事务中的业务语句，存储级块数按目标库语句统计。[四副本 Guard 与 Acquire 对照](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.013-comparison.md)含冲突重扫和维护成本。四轮 1,792/1,792 通过业务对账，积压块/成功 1,222.52 → 1,195.24。吞吐 0.5407 → 0.5302，固定到达每秒块 686.34 → 703.08，性能未通过。持权与获取改动分别保留可回退快照，不能在旧持有者活跃时切换。
 - 2026-12-27T04:28:53.419Z PASS commands=2/2 executed=2 deduped=0 elapsed=30724ms tests=ce2399bee91d head=9efb68ed82fd dirty=1 tests-changed
   - simplify-013-1 PASS exit=0
   - simplify-013-2 PASS exit=0
@@ -1204,7 +1204,7 @@ FEAT-03 · G18、G19。api-kit 在模块初始化时预计算固定边界的不�
 - 原样本及合并后各宿主的 15 个桶上下邻值、边界、零、负值、超界及非有限值共 51 例，逐个比对真实 Registry 输出、零流量目录。预期表用独立字面值。DB 连接计时与主循环记录失败继续在实际引用处注入。业务延迟单列到整版对照。
 - 同批复核 C 版触及的 ModelControlService.reserve。显式目标的查询与核验放入同一函数，保留任务授权在前、原会话、行锁与 Redis 时序。分配器已传入冻结的 MemberRef，成员列表在查询前取元组快照。补错凭据、版本变化均不留授权证据的检查。集群初始化、密钥轮换后的资源及审计各自验证。
 
-- 两个独立进程聚合后的渲染逐行一致。[逐桶输出及 CPU 原始样本](codebase-simplification.016-metrics.json) 每轮计 6,300 条，交换先后各测 12 轮。单次 CPU 中位数 Runtime 5,578 → 4,754 ns，Worker 5,555 → 4,755 ns。改动没有数据库访问，整版吞吐与延迟另测。
+- 两个独立进程聚合后的渲染逐行一致。[逐桶输出及 CPU 原始样本](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.016-metrics.json) 每轮计 6,300 条，交换先后各测 12 轮。单次 CPU 中位数 Runtime 5,578 → 4,754 ns，Worker 5,555 → 4,755 ns。改动没有数据库访问，整版吞吐与延迟另测。
 - 2026-12-27T05:28:12.840Z FAIL commands=0/1 executed=1 deduped=0 elapsed=77067ms tests=5e6a389aa018 head=b69a5b2a5b89 dirty=1 tests-changed
   - simplify-016 FAIL exit=2
 
@@ -2163,7 +2163,7 @@ FEAT-06 · P1 · F14、CMP-02。对照修复后的两控制器，等价且有收
 ### Verification
 
 - 在 TASK-009 修复后的两份控制器中核对三处调用。仅导出 taskCenterState.ts 已有的 pageQuery，后台控制器复用已有依赖。入口各自截断小数并限定从首页开始。首屏列表和触发历史沿用各自的页大小，后续省略非正值。筛选、徽标、在途请求归属、详情、子任务与聊天互不接管。
-- [改前](codebase-simplification.027-before.json)与[改后](codebase-simplification.027-after.json)经 esbuild 打包真实控制器，以内存端口及 Toast 替身执行。每份计算核 77 组输入和返回对象隔离。后台、定时含徽标、触发含详情依次为 13、26、6 次调用，23、34、11 帧订阅，参数和快照逐一相同。含末页、越界、空页大小、失败重试、旧 Agent 迟到与退订。独立探针包 279,244 → 279,209 字节，不能外推生产包或耗时。
+- [改前](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.027-before.json)与[改后](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.027-after.json)经 esbuild 打包真实控制器，以内存端口及 Toast 替身执行。每份计算核 77 组输入和返回对象隔离。后台、定时含徽标、触发含详情依次为 13、26、6 次调用，23、34、11 帧订阅，参数和快照逐一相同。含末页、越界、空页大小、失败重试、旧 Agent 迟到与退订。独立探针包 279,244 → 279,209 字节，不能外推生产包或耗时。
 - 两列表补负小数页码，触发记录补零页码与服务端页大小。声明回归包含真实 React 挂载、卸载、两列表、渲染与服务请求。生产净减 8 行，测试净增 4 行。真实用户返回对话和页面交互仍需按 S-03、B-02 人工验收。
 - 2026-12-27T05:57:11.311Z PASS commands=1/1 executed=1 deduped=0 elapsed=23837ms tests=e8e555744ef1 head=ab93d1fba8c5 dirty=1 tests-changed
   - simplify-027 PASS exit=0
@@ -2307,7 +2307,7 @@ FEAT-07 · P1 · F06。在现有 Console 仓储范围仅复用 SkillImportIdempo
 ### Verification
 
 - 复核 Console 两个创建入口、服务、读回执与写入顺序。ModelCreateReceipt 用当前 session 和端点指纹，先事务锁再读取，业务写、审计、回执在同一事务内。重放返回当前行，已软删报缺失。两端各自构造指纹、执行业务校验。生产物理净减 32 行。声明增加两端真实锁等待和凭据 API，并用其他租户已建账号的场景验证默认租户启动告警。
-- [PG 对照](codebase-simplification.029-pg.json) 每类每版 200 次。额度组创建、重放与冲突的应用语句 6、3、2，逻辑块 13.52、4、2。凭据 7、3、2 与 18.36、6、4。两版顺序、访问块和 WAL 一致。创建 P95（毫秒）额度组 6.413 → 3.079、凭据 6.286 → 3.689。首个基线窗较慢，样本保留，不能将全部波动归因于复用。本项只计净减，不计降 IO。
+- [PG 对照](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.029-pg.json) 每类每版 200 次。额度组创建、重放与冲突的应用语句 6、3、2，逻辑块 13.52、4、2。凭据 7、3、2 与 18.36、6、4。两版顺序、访问块和 WAL 一致。创建 P95（毫秒）额度组 6.413 → 3.079、凭据 6.286 → 3.689。首个基线窗较慢，样本保留，不能将全部波动归因于复用。本项只计净减，不计降 IO。
 - 两版分别在业务、审计、回执写后注入异常并回读，三表均零新增。模拟提交成功后丢确认、同键跨租户与端点、资源改值和软删、冲突、软删回执重新写入，逐组核回执仅存 ID。Ruff、严格类型检查通过。声明测试通过数据库阻塞关系校验同键等待，启动自检走两次真实服务。
 - 2026-12-27T05:35:03.013Z PASS commands=2/2 executed=2 deduped=0 elapsed=31414ms tests=39808b16a50c head=b69a5b2a5b89 dirty=1 tests-changed
   - simplify-029-1 PASS exit=0
@@ -2699,7 +2699,7 @@ FEAT-02、FEAT-08 · G03。复核当前工具包抽取归属。两处 resolve_de
 ### Verification
 
 - G03 两端原闭包均仅处理注册表原名缺失。直接传 `ToolRegistry.find`，严格 `get`、供应商别名、冻结白名单和审批回放各走原路径。查字典和恢复状态均纯内存，未增网络、SQL 或任务。SO 和内置后端只装配一种，MCP 仍由各宿主解析。四处把空对象或 None 充当注册表的测试换为真实实例。
-- [首次测量](codebase-simplification.033-initial.json)中空、带内容快照的中位 CPU 约上升 3.7%、2.5%。空快照直接使用默认状态，按现有集合与操作映射过滤来源，取消二次构造操作键集合。[复测](codebase-simplification.033-probe.json)用原闭包与同进程新实现交替 20 对，每组 20,000 次。命中 33.58 → 23.15 ns，未命中 272.98 → 23.70 ns，供应商别名 272.32 → 22.10 ns，不可哈希输入仍抛类型错误。空与带内容快照恢复 2.01 → 0.84、6.16 → 6.12 μs，后者差值小，不外推整链收益。
+- [首次测量](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.033-initial.json)中空、带内容快照的中位 CPU 约上升 3.7%、2.5%。空快照直接使用默认状态，按现有集合与操作映射过滤来源，取消二次构造操作键集合。[复测](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.033-probe.json)用原闭包与同进程新实现交替 20 对，每组 20,000 次。命中 33.58 → 23.15 ns，未命中 272.98 → 23.70 ns，供应商别名 272.32 → 22.10 ns，不可哈希输入仍抛类型错误。空与带内容快照恢复 2.01 → 0.84、6.16 → 6.12 μs，后者差值小，不外推整链收益。
 - 2,050 组快照重编码与 1,152 次状态推进逐项相同。保留首个失败来源、交付顺序、过期来源过滤、审核摘要和未决状态。Worker 同一事件入口复用准备、拒绝、重放事实，保留 Hook 改写前后的参数差异。改动的四个测试文件原有 74 个测试函数和 311 个 assert 全部保留，新增原名与供应商名隔离断言。
 - 2026-12-27T06:23:28.328Z PASS commands=1/1 executed=1 deduped=0 elapsed=26553ms tests=042056294e85 head=f8906070f87a dirty=1 tests-changed
   - simplify-033 PASS exit=0
@@ -2814,9 +2814,9 @@ FEAT-08 · F17、NFR-02、NFR-03。按 C-F17.json 核实第一需求已移除的
   - simplify-034 PASS exit=0
 
 - 第二轮声明测试 44 文件、908 例全部通过，无跳过。变更的 9 个生产文件严格类型检查通过。测试额外按严格模式单独检查，旧诊断 513 → 462，无新增，仍有遗留，不作全仓类型通过结论。
-- [逐项引用](codebase-simplification.034-refs.json)覆盖 3,149 个文本文件。F17 前四项在 C 已不存在，未计本次收益。其余四个候选各仅命中定义，未发现直接调用、静态导出、固定反射名、配置注册或公开发布入口。不能排除动态拼接与仓外消费，全部保留。page_schedules、fire_history、_degrade_to_fetch_link_to_target、list_due_tombstones 分别命中 3、5、3、6 处，保留读接口、企微降级与清理路径。各宿主关闭、数据库时钟、会话、引擎、构造和空迭代也保留，理由见 G04、G09、G20、G21、G23、G25。
-- F16 在现有 Core termination 统一注册失败、产物引用及必需件数，恢复与检查点复用，工具诊断保留脱敏和限长。Runtime 记忆行投影和 Worker 平台摘要各由两个调用方复用。[原版](codebase-simplification.034-before.json)与[候选](codebase-simplification.034-after.json)对照 577 组，含注册 32、引用 53、记忆 162、摘要 105、恢复 225。返回及异常签名一致。Worker 与 Core 摘要 13 组不同，保留空报告前缀和 dict 限制。
-- 21 份测试复用 tests/sql_capture.py 监听及异常卸载。[覆盖映射](codebase-simplification.034-scope.json)中顶层测试 483 → 486，断言 2,575 → 2,583，两个消费者的非空断言共用后仍逐例执行。38 文件的生产与测试分别净减 111 和 294 行。先前的临时构建缺 Python 版本文件，离线缓存无法满足默认解释器。固定项目 3.12 后[七包隔离安装](codebase-simplification.034-install.json)、依赖和导入通过，[五进程](codebase-simplification.034-lifecycle.json)健康、就绪及指标均返回 200，逆序停止。均未调用真实仓外 IM。
+- [逐项引用](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.034-refs.json)覆盖 3,149 个文本文件。F17 前四项在 C 已不存在，未计本次收益。其余四个候选各仅命中定义，未发现直接调用、静态导出、固定反射名、配置注册或公开发布入口。不能排除动态拼接与仓外消费，全部保留。page_schedules、fire_history、_degrade_to_fetch_link_to_target、list_due_tombstones 分别命中 3、5、3、6 处，保留读接口、企微降级与清理路径。各宿主关闭、数据库时钟、会话、引擎、构造和空迭代也保留，理由见 G04、G09、G20、G21、G23、G25。
+- F16 在现有 Core termination 统一注册失败、产物引用及必需件数，恢复与检查点复用，工具诊断保留脱敏和限长。Runtime 记忆行投影和 Worker 平台摘要各由两个调用方复用。[原版](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.034-before.json)与[候选](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.034-after.json)对照 577 组，含注册 32、引用 53、记忆 162、摘要 105、恢复 225。返回及异常签名一致。Worker 与 Core 摘要 13 组不同，保留空报告前缀和 dict 限制。
+- 21 份测试复用 tests/sql_capture.py 监听及异常卸载。[覆盖映射](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.034-scope.json)中顶层测试 483 → 486，断言 2,575 → 2,583，两个消费者的非空断言共用后仍逐例执行。38 文件的生产与测试分别净减 111 和 294 行。先前的临时构建缺 Python 版本文件，离线缓存无法满足默认解释器。固定项目 3.12 后[七包隔离安装](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.034-install.json)、依赖和导入通过，[五进程](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.034-lifecycle.json)健康、就绪及指标均返回 200，逆序停止。均未调用真实仓外 IM。
 
 ## TASK-035: 先迁移样式契约再裁决占位页和双语词条
 
@@ -2970,7 +2970,7 @@ C、D 分别从同一数据和工作区种子准备，按两种顺序复算。�
 ### Checklist
 
 - [x] 对照主路径实降、其余零回退与全期正净减，列出 50% 目标差值和剩余风险。
-- [x] 提交原始样本、失败轮、撤回后复测、隔离安装、切换与回退演练的[脱敏位置](codebase-simplification.evidence.csv)。
+- [x] 提交原始样本、失败轮、撤回后复测、隔离安装、切换与回退演练的[脱敏位置](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.evidence.csv)。
 - **未通过**　工作区固定放行每成功逻辑块上升，部分场景性能回退。15 项[人工记录](codebase-simplification.scenarios.md)及仓外渠道联调待验，不满足合入、发布和归档条件。
 
 ### Spec Delta
@@ -2986,15 +2986,15 @@ C、D 分别从同一数据和工作区种子准备，按两种顺序复算。�
 
 ### Verification
 
-- 实施前依赖已全部通过。启动提示此前批次的四个前端测试在主工作区已有变更，按用户要求保留第二需求未提交状态。追加 028 的六份界面回归，MSSWWEB 仍单独校验。按 T1～T11 和 V1～V5 核对 [102 条声明映射](codebase-simplification.036-coverage.csv)，涉及 100 个不同测试文件。
-- 两份容量用例共用真实建数、会话交换与现有探针助手。保留不同限额、记忆策略、入口、模型配置与输入，凭据回填异常也拆栈。报告拆分工作量、执行和 PG 事实。相对 C，两测试减 323 行，共用助手新增 175 行。[纯报告输入和断言](codebase-simplification.036-fixtures.json)中 24 个调用点展开 26 组，逐字段摘要相同。两个文件各 13 个测试函数、装饰器和测试函数内断言表达式相同。此检查不代替真实服务。
-- [C](codebase-simplification.routes-C.json) 与 [D](codebase-simplification.routes-D.json) 分别启动路由探针。两种开关状态下的 OpenAPI 摘要相同，14 条聊天路由、11 条任务和草稿路由、12 个模型一致。BFF 指南、14 个处理器、四处挂载和 active_run 字段未变。所核 10 模块仅 webchat_config 中两种设置类型的导入归属发生变化，移除此导入后语法树一致，见[逐模块摘要](codebase-simplification.CD-contract.json)。仓外消费端尚未联调。
+- 实施前依赖已全部通过。启动提示此前批次的四个前端测试在主工作区已有变更，按用户要求保留第二需求未提交状态。追加 028 的六份界面回归，MSSWWEB 仍单独校验。按 T1～T11 和 V1～V5 核对 [102 条声明映射](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.036-coverage.csv)，涉及 100 个不同测试文件。
+- 两份容量用例共用真实建数、会话交换与现有探针助手。保留不同限额、记忆策略、入口、模型配置与输入，凭据回填异常也拆栈。报告拆分工作量、执行和 PG 事实。相对 C，两测试减 323 行，共用助手新增 175 行。[纯报告输入和断言](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.036-fixtures.json)中 24 个调用点展开 26 组，逐字段摘要相同。两个文件各 13 个测试函数、装饰器和测试函数内断言表达式相同。此检查不代替真实服务。
+- [C](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.routes-C.json) 与 [D](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.routes-D.json) 分别启动路由探针。两种开关状态下的 OpenAPI 摘要相同，14 条聊天路由、11 条任务和草稿路由、12 个模型一致。BFF 指南、14 个处理器、四处挂载和 active_run 字段未变。所核 10 模块仅 webchat_config 中两种设置类型的导入归属发生变化，移除此导入后语法树一致，见[逐模块摘要](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.CD-contract.json)。仓外消费端尚未联调。
 - 2026-12-27T09:27:56.781Z PASS commands=2/2 executed=2 deduped=0 elapsed=168336ms tests=5b0713ef42d7 head=b69a5b2a5b89 dirty=1 tests-changed
   - simplify-036 PASS exit=0
   - simplify-036-msswweb PASS exit=0
 
-- 两条声明分别通过 306、43 例，失败、报错和跳过均为零。36 项共 46 条命令、8,341 次测试执行，含重复用例。11 批另有集成验证。见[逐项状态](codebase-simplification.verified.csv)、[命令计数](codebase-simplification.test-counts.csv)和[整版对比](codebase-simplification.comparison.md)。D 的 2,778 个计量文件与最终工作区逐个比对，摘要一致。
-- [代码量](codebase-simplification.D-size-C.csv)从 779,282 行到 777,614 行，物理净减 1,668 行，可计净减 878 行，距 50% 目标还差 388,763 行。跨服务同形实现由 26 组降至 9 组。生产可计减 1,478 行，测试可计增加 605 行，其他可计减 5 行。
-- [工作区](codebase-simplification.WS-pairs.csv)两版共 1,792 个任务完成业务对账。固定放行每成功逻辑块增加 8.40%，吞吐下降 8.94%，P95 上升 12.39%。[聊天与调度](codebase-simplification.CD-audit.md)四轮保留所有样本。64 并发聊天每版成功 2,048/2,048，流结束 P95 从 2,672.19 降至 2,461.43 毫秒，逻辑块增加 0.92%。16 并发、空闲与浏览器直达、刷新等仍有回退或波动。独立 TASK-013 和整版均未达放行要求。
-- 前两次切换分别出现[会话读取 500](codebase-simplification.036-rollback-failure1.json)和[交换超时](codebase-simplification.036-rollback-failure2.json)。核对 Pod 与实际服务可达性后，[C → D → C](codebase-simplification.CD-rollback.json)三次重放无额外模型调用，回退后读到六条消息和三份原附件。两方向均曾短暂不可达，保留风险。已将[本地验收环境](codebase-simplification.036-restored.json)恢复为第一需求 C 版和原数据库配置。
-- [复算](codebase-simplification.replay.md)与[证据索引](codebase-simplification.evidence.csv)归入本需求。未执行 15 项人工场景和仓外 BFF 联调，未确认真实终端的送达次数。声明测试通过仅代表所列命令，整版验收未通过，等待功能验收与代码审查。
+- 两条声明分别通过 306、43 例，失败、报错和跳过均为零。36 项共 46 条命令、8,341 次测试执行，含重复用例。11 批另有集成验证。见[逐项状态](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.verified.csv)、[命令计数](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.test-counts.csv)和[整版对比](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.comparison.md)。D 的 2,778 个计量文件与最终工作区逐个比对，摘要一致。
+- [代码量](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.D-size-C.csv)从 779,282 行到 777,614 行，物理净减 1,668 行，可计净减 878 行，距 50% 目标还差 388,763 行。跨服务同形实现由 26 组降至 9 组。生产可计减 1,478 行，测试可计增加 605 行，其他可计减 5 行。
+- [工作区](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.WS-pairs.csv)两版共 1,792 个任务完成业务对账。固定放行每成功逻辑块增加 8.40%，吞吐下降 8.94%，P95 上升 12.39%。[聊天与调度](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.CD-audit.md)四轮保留所有样本。64 并发聊天每版成功 2,048/2,048，流结束 P95 从 2,672.19 降至 2,461.43 毫秒，逻辑块增加 0.92%。16 并发、空闲与浏览器直达、刷新等仍有回退或波动。独立 TASK-013 和整版均未达放行要求。
+- 前两次切换分别出现[会话读取 500](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.036-rollback-failure1.json)和[交换超时](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.036-rollback-failure2.json)。核对 Pod 与实际服务可达性后，[C → D → C](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.CD-rollback.json)三次重放无额外模型调用，回退后读到六条消息和三份原附件。两方向均曾短暂不可达，保留风险。已将[本地验收环境](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.036-restored.json)恢复为第一需求 C 版和原数据库配置。
+- [复算](../../../../../.data/acceptance/codebase-simplification/archived-test-reports/codebase-simplification.replay.md)与[证据索引](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.evidence.csv)归入本需求。未执行 15 项人工场景和仓外 BFF 联调，未确认真实终端的送达次数。声明测试通过仅代表所列命令，整版验收未通过，等待功能验收与代码审查。

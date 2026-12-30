@@ -1,8 +1,0 @@
-{"lap": 0, "credentials": false, "calls": 9.0, "blocks": 12.0, "wal": 0.0, "database_ms": 0.1938, "elapsed_ms": 6.5889, "cpu_ms": 4.308, "sql": 3, "pages": [1, 2, 3], "applied": 1, "matched": true}
-{"lap": 1, "credentials": false, "calls": 9.0, "blocks": 19.0, "wal": 497.0, "database_ms": 0.2638, "elapsed_ms": 6.426, "cpu_ms": 3.52, "sql": 3, "pages": [1, 2], "applied": 1, "matched": true}
-{"lap": 2, "credentials": false, "calls": 9.0, "blocks": 6.0, "wal": 0.0, "database_ms": 0.3442, "elapsed_ms": 4.5681, "cpu_ms": 2.781, "sql": 3, "pages": [1, 2, 3], "applied": 2, "matched": true}
-{"lap": 3, "credentials": false, "calls": 3.0, "blocks": 2.0, "wal": 0.0, "database_ms": 0.1133, "elapsed_ms": 1.7454, "cpu_ms": 1.143, "sql": 1, "pages": [1], "applied": 2, "matched": true}
-{"lap": 0, "credentials": true, "calls": 9.0, "blocks": 9.0, "wal": 56.0, "database_ms": 0.2061, "elapsed_ms": 3.8353, "cpu_ms": 2.45, "sql": 3, "pages": [1, 2, 3], "applied": 1, "matched": true}
-{"lap": 1, "credentials": true, "calls": 9.0, "blocks": 21.0, "wal": 489.0, "database_ms": 0.297, "elapsed_ms": 6.1247, "cpu_ms": 3.201, "sql": 3, "pages": [1, 2], "applied": 1, "matched": true}
-{"lap": 2, "credentials": true, "calls": 9.0, "blocks": 9.0, "wal": 0.0, "database_ms": 0.3145, "elapsed_ms": 3.9457, "cpu_ms": 2.402, "sql": 3, "pages": [1, 2, 3], "applied": 2, "matched": true}
-{"lap": 3, "credentials": true, "calls": 3.0, "blocks": 3.0, "wal": 0.0, "database_ms": 0.121, "elapsed_ms": 1.7027, "cpu_ms": 1.124, "sql": 1, "pages": [1], "applied": 2, "matched": true}

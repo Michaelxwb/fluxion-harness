@@ -6,7 +6,7 @@ PRD-20261226-01 · 2026-12-26 · v1.2 · 二次评审修订稿
 
 保留 v1.0 已确认的执行目标、资源和验收门槛，以及 v1.1 的企微、WebChat 和任务中心范围。v1.2 补充跨副本顺序、停止与交付重放、通知交接、撤权及查询一致性，明确已落地优化的收益归属。需求负责人复核第 2–8 节增量，Runtime、Worker、IM 和 Console 负责人核对边界，容量负责人复核采样和构建差异。
 
-[整体与后端设计](agent-loop-performance.backend.design.md) · [WebChat 前端设计](agent-loop-performance.frontend.design.md) · [任务与测试](agent-loop-performance.md) · [人工验收](agent-loop-performance.scenarios.md) · [当前代码复核](agent-loop-performance.review.md)
+[整体与后端设计](agent-loop-performance.backend.design.md) · [WebChat 前端设计](agent-loop-performance.frontend.design.md) · [任务与测试](agent-loop-performance.md) · [人工验收](agent-loop-performance.scenarios.md) · [当前代码复核](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.review.md)
 
 ## 2. 背景与目标
 
@@ -16,7 +16,7 @@ PRD-20261226-01 · 2026-12-26 · v1.2 · 二次评审修订稿
 
 ### 2.1 已观察到的问题
 
-**2026-12-26 补充复核。** 在 `c51b7bd4` 的隔离测试中，Runtime 单连接串行和并发取还各 8 次均完整计数。万条历史只补末条时，单游标读 1 页，与从头读取的游标同时接入时读 50 页。工具准备失败后继续派发后续调用、恢复漏认开始记录、旧执行回收误取消新片段和通知漏补均有受控反例。具体条件和局限见[当前代码复核](agent-loop-performance.review.md)。下列早期样本保留作历史诊断，正式基线按 §5.3 重新冻结。
+**2026-12-26 补充复核。** 在 `c51b7bd4` 的隔离测试中，Runtime 单连接串行和并发取还各 8 次均完整计数。万条历史只补末条时，单游标读 1 页，与从头读取的游标同时接入时读 50 页。工具准备失败后继续派发后续调用、恢复漏认开始记录、旧执行回收误取消新片段和通知漏补均有受控反例。具体条件和局限见[当前代码复核](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.review.md)。下列早期样本保留作历史诊断，正式基线按 §5.3 重新冻结。
 
 2026-12-26 在 `1f2ba84d` 工作区做了本地诊断。Runtime、Worker 各一个独立容器，各硬限 1 核、2 GiB，默认对照各 8 槽。使用真实服务、PostgreSQL 15.18、单机 Redis 6.2.20 和仅返回一段文本的 HTTP 模型探针。共完成 676 次对话、104 个定时执行。以下为代表性分组。
 

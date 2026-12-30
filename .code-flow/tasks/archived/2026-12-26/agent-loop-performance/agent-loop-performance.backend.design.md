@@ -64,7 +64,7 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 | R `execution_checkpoint.py`、C `agent/recovery.py`、W `agentic/events.py` | Runtime 写 `TOOL_CALL_STARTED`，恢复却找 `TOOL_CALL` 的开始状态。Worker 预写前清空缓冲。Runner 将预写异常降成普通失败，`_dispatch_gate` 也未使用已有未核实写判定。`fold_events` 只按调用 ID 覆盖，新的开始不能清掉旧审批占位 |
 | W `worker/service.py`、`worker/supervision.py`、`results/dispatcher.py`、`main.py` | 积压时 `run_pending` 长时间不返回，监督取消会关闭复用槽池和心跳。整批回执串行发送，持续翻页可漏领已到重试期的早期项。`terminal_tasks.py` 子任务取消缺错误码时，保存点可丢失必需回传 |
 | W `scheduler/service.py` → `worker/claimer.py` | 定时扫描按固定间隔休眠，建执行后缺少即时领取提示。预筛只看队首，等 Schedule 锁前取时。执行器启动前未用原租约完整重验 |
-| R `event_tail_hub.py`、`run_service.py` | 冷读从最低游标起步，邻近游标可共享一页。`_rebuild` 重查窗口下界，`_terminal_tail_stop` 已在同一语句核对 Run 与可见序号。远距离游标仍相互等待，空页仍可能抬高消费点。见[实测对照](agent-loop-performance.review.md) |
+| R `event_tail_hub.py`、`run_service.py` | 冷读从最低游标起步，邻近游标可共享一页。`_rebuild` 重查窗口下界，`_terminal_tail_stop` 已在同一语句核对 Run 与可见序号。远距离游标仍相互等待，空页仍可能抬高消费点。见[实测对照](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.review.md) |
 | R `async_tools/continuation_{pump,service}.py`、`supervisor.py` | 已有首次排队过期过滤、跨页续查、会话跳锁和压力让位。领取仍会等 Run 与续跑行锁。受控延迟旧监督查询时，按 Run ID 回收可误取消同 Run 的新片段 |
 | R `async_tools/task_operations.py` → W `agentic/async_results.py`、`worker/async_sweep.py` | 一页 N 项产生 N+3 次查询。Worker 仅读第一页，无进展也锁行、更新业务时间以轮转 |
 | R `run_service.py`、`run_events.py`、`context_builder.py`、`async_tools/materialization.py`，W `task_events.py`，C `tools/pipeline.py` | 工作区已先登记快照、合并活动时间、按页累计预算、合并空 drain。复核恢复装配次数与 W 已锁执行行的重复读取。C 通过 `_schema_snapshot` 在 Hook 前后复用稳定定义的校验器 |
@@ -155,7 +155,7 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 
 **先验证关联，再决定查询。** R `tool_result_receipts.receive_result` 同事务写 `ToolOperation.terminal_event_id = ToolResultInbox.event_id`，不同终态 ID 会被拒绝。该值与 Inbox 主键、`receipt_event_id` 和物化结果 ID 各自独立。`uq_tool_result_inbox_event` 只保证未删的 `(tenant_id,event_id)` 唯一，不能证明每个操作的指针完整或总指向最新结果。
 
-1. **列表。** 验收库 0073 按租户核查时没有 TASK 操作，缺少历史指针完备性证据。隔离夹具的空指针、错指针和多条收件也表明按终态指针直接关联会漏项。R 对单查和列表统一按租户、operation、父 Execution、子任务、TASK_EVENT 与未删条件取最新有效收件，按 `create_time DESC,id DESC` 裁决。保留无结果操作，排除错绑结果。列表固定三条语句，依次核属、计数和读取有序页。无筛选时先限定窄操作页，再通过 LEFT JOIN 与 DISTINCT ON 在每项内按原顺序取最新一条。按 ready 筛选时先按同一关联条件过滤再分页。操作排序始终按创建时间和主键升序。没有额外索引，普通非空页可能扫描一次收件表，筛选页的计数与取页可能各扫描一次。见 [绑定验证](agent-loop-performance.020-bindings.json)与[计划对照](agent-loop-performance.020-strategies.json)。
+1. **列表。** 验收库 0073 按租户核查时没有 TASK 操作，缺少历史指针完备性证据。隔离夹具的空指针、错指针和多条收件也表明按终态指针直接关联会漏项。R 对单查和列表统一按租户、operation、父 Execution、子任务、TASK_EVENT 与未删条件取最新有效收件，按 `create_time DESC,id DESC` 裁决。保留无结果操作，排除错绑结果。列表固定三条语句，依次核属、计数和读取有序页。无筛选时先限定窄操作页，再通过 LEFT JOIN 与 DISTINCT ON 在每项内按原顺序取最新一条。按 ready 筛选时先按同一关联条件过滤再分页。操作排序始终按创建时间和主键升序。没有额外索引，普通非空页可能扫描一次收件表，筛选页的计数与取页可能各扫描一次。见 [绑定验证](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.020-bindings.json)与[计划对照](../../../../../.data/acceptance/agent-loop-performance/archived-test-data/agent-loop-performance.020-strategies.json)。
 2. **首次回执。** `_verify_task_receipt` 由 `async_tools/task_facts.py` 一次窄字段联查未删 Execution 与 TaskEvent，替换两次查询。即使 operation 尚无 task_id，也要核对 tenant、actor、子 ID、父 ID、来源 operation 与调用、无来源 Run、JOIN、冻结快照哈希、执行终态、事件实体类型、实体 ID 和序号。终态类型须相符，超期事件可对应 FAILED。以真实事件主键写 receipt_event_id。错绑拒绝且不推进操作。同一事件重送沿用已存指纹与归属核对，不因来源已清理丢失合法 ACK。
 3. **跨页。** W `read_operations` 为等待前检查、恢复和补扫共用。以首页总数限定页数，已知等待集合全部命中可停，完整恢复遍历全部。保留未就绪记录，核对页号、总数、身份、排序和去重。断页、漂移或归属冲突放弃不完整结论，不能据此补建。HTTP 在锁外，每个有效页和每项完成均报告进展，错误单列。单页总超时须落在监督预算内。
 4. **唯一水位合并规则。** `agentic/async_results.py` 供 `watermark_of`、`advance_watermarks`、`load_resume_state` 和补扫共用。按调用与 operation 双重绑定，回执序号不倒退、同序冲突拒绝。可信 CANCELLED 即使 result、task_id 都为空也结束该项等待，从 pending 移除并仅对原声明替换一次取消结论。保留原消费证据，不造事件、不等虚构回执。取消请求阻止新派发，单独的请求不证明已停止。迟到结果只留证，不覆盖既有取消或解除未知写。R 已记录 LATE 且携带取消事实时，同样维持父侧取消结论。等待检查读取全部相关状态，不能只查有收件的 ready 页。
@@ -173,7 +173,7 @@ R、W 业务模块默认相对各自的 `application/`。下文 P 指 `tests/cap
 | R `async_tools/event_port.py`、`materialization.py` | 已将游标后事件 `EXISTS` 合入原执行权、快照和收件查询。非空沿用原物化与分页 | 空 drain 保持一条查询，禁止省掉租约校验，不跨模型等待复用空结论。等待或完成前锁内复检，保留来源去重、产物回滚及迟到结果处理 |
 | W `terminal_tasks.lock_task_tree`、`task_events.py` | 根行探查只取锁序要用的身份。领取、终态在同事务已锁执行行处复用受锁行的 trace 与身份，事件共用原分序和写入逻辑 | 每处可少一次重锁及大字段解码。只接受当前事务实际获取的行，不加跳锁开关。已有实体仍在锁后新语句读序号，不能冒充新实体 |
 | W `agentic/events.py`、`agentic/checkpoints.py` | 将同一完整回合末尚未提交的完成事件与该回合检查点放入同一事务，复用已有事件校验、分序和来源锁。无待写组沿用单检查点路径。恢复用一条语句按序读取必要事件列和最新检查点，确保同一快照 | 每次合并可省一个事务。模型开始、工具准备仍独立先提交。挂起仍由 WorkerLoop 原子写等待、问题及释放租约。失败须整组回滚，已准备且结果不明按 INV-02 处理 |
-| C `tools/pipeline.py` | 首次调用按执行创建验证器表，按工具实名保存一份私有定义、方言和校验器。Hook 前后逐次校验实例，保留 `best_match`。定义变化或不可比较就重建 | 稳定定义重复调用实测构造从 k 次降到 1 次，单次无构造收益。零调用不创建。执行之间隔离，权限、参数和审计不得缓存，见 [029 实测](agent-loop-performance.029.md) |
+| C `tools/pipeline.py` | 首次调用按执行创建验证器表，按工具实名保存一份私有定义、方言和校验器。Hook 前后逐次校验实例，保留 `best_match`。定义变化或不可比较就重建 | 稳定定义重复调用实测构造从 k 次降到 1 次，单次无构造收益。零调用不创建。执行之间隔离，权限、参数和审计不得缓存，见 [029 实测](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.029.md) |
 | R `event_batcher.py` | 保留原首字刷写、批上限和有序来源锁 | 不加等待窗口，不跨强制刷写边界。026 试验的立即并批增加了长流逻辑块与终态 P95，撤回试验实现 |
 
 **模型发送与接管。** C `agent/runner.py` 在一次逻辑请求外层生成 `logical_call_id`，`_retry_model` 中各次真实尝试分配独立 `call_attempt_id`。直接进入 `_invoke_model` 的窗口收尾也经过同一入口。重写请求或新回合是新逻辑调用。通过内部请求上下文与回调传递身份，不写进供应商参数。两端对外请求及恢复执行同一顺序。

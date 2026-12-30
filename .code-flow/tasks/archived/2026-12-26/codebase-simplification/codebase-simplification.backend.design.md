@@ -18,9 +18,9 @@ MOD-SIMPLIFY-01 · v0.4 · 2026-12-27 · C 版复核
 
 ### 2.2 收益边界
 
-以 Agent Loop Performance 完整候选 C 的业务代码和最新测试为起点。冻结时工作区基于 `c51b7bd40b79`，含未提交改动。第一需求已独立提交至 `b69a5b2a5b89`，与冻结清单中的代码逐文件一致，见[提交核对](codebase-simplification.C-revision.json)。复核 2,765 个文件，共 779,282 行，其中生产 270,156 行、测试及验收 461,357 行、其余 47,769 行。50% 挑战目标需要可归属净减 389,641 行。按原口径实测 26 组相同函数体、67 个定义，额外跨度合计 307 行。
+以 Agent Loop Performance 完整候选 C 的业务代码和最新测试为起点。冻结时工作区基于 `c51b7bd40b79`，含未提交改动。第一需求已独立提交至 `b69a5b2a5b89`，与冻结清单中的代码逐文件一致，见[提交核对](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.C-revision.json)。复核 2,765 个文件，共 779,282 行，其中生产 270,156 行、测试及验收 461,357 行、其余 47,769 行。50% 挑战目标需要可归属净减 389,641 行。按原口径实测 26 组相同函数体、67 个定义，额外跨度合计 307 行。
 
-以[第一阶段报告](../agent-loop-performance/agent-loop-performance.comparison.md)中的 C 为独立复测起点。先校验在测业务树，再从干净种子重新采集 C，完成后用 D 与 C 双向对照。旧报告只用于发现问题，禁止把 A、B2 至 C 的收益计入本需求。 自动验收和真实硬件、人工渠道结论分列。
+以[第一阶段报告](../../../../../.data/acceptance/agent-loop-performance/archived-test-reports/agent-loop-performance.comparison.md)中的 C 为独立复测起点。先校验在测业务树，再从干净种子重新采集 C，完成后用 D 与 C 双向对照。旧报告只用于发现问题，禁止把 A、B2 至 C 的收益计入本需求。 自动验收和真实硬件、人工渠道结论分列。
 
 | 已做的局部试验 | 观测结果 | 不能推断的部分 |
 |---|---|---|
@@ -131,9 +131,9 @@ MOD-SIMPLIFY-01 · v0.4 · 2026-12-27 · C 版复核
 
 **C 版核对**
 
-[跨需求路径核对](codebase-simplification.C-overlap.csv)将第一需求提交实际改动且仍在 C 计量范围的文件，与精简任务声明的路径取交集。复核时命中 200 个文件，其中生产 51、测试 147、其余 2。包含测试通配范围。用于检查遗漏，实际修改与净减按最终逐文件差异计算。
+[跨需求路径核对](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.C-overlap.csv)将第一需求提交实际改动且仍在 C 计量范围的文件，与精简任务声明的路径取交集。复核时命中 200 个文件，其中生产 51、测试 147、其余 2。包含测试通配范围。用于检查遗漏，实际修改与净减按最终逐文件差异计算。
 
-[实际交集与初查对照](codebase-simplification.CD-overlap.csv)以第一需求的独立提交与本期 D 逐文件相交。双方实际都改了 118 个文件，其中 106 个在初查清单内，另有 8 个生产文件和 4 个测试文件随实施补入。初查的另 94 个文件未在本期改动。下表单列补入部分，原清单保留当时口径。
+[实际交集与初查对照](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.CD-overlap.csv)以第一需求的独立提交与本期 D 逐文件相交。双方实际都改了 118 个文件，其中 106 个在初查清单内，另有 8 个生产文件和 4 个测试文件随实施补入。初查的另 94 个文件未在本期改动。下表单列补入部分，原清单保留当时口径。
 
 | 本期 TASK | 清单外的实际交集 | 本次变更与复核 |
 |---|---|---|
@@ -258,7 +258,7 @@ MOD-SIMPLIFY-01 · v0.4 · 2026-12-27 · C 版复核
 
 - G01 直接导入 `tools/result_budget.py`。Runtime 的 `attachments/tool_results.py`、`executor.py`、`skill_tools.py`、`async_tools/local_skill_wait.py`，Worker 的 `agentic/artifacts.py` 与 `worker/service.py` 一起替换。移除旧定义与转出，预览测试从公共包导入，宿主测试对照实时、恢复、内联和外置消息。
 - G18、G19 只删除 Worker 中与 api-kit 相同的计数副本。两端各自验证时长，独立固定桶清单。保留 Runtime 的 db_timing 和 main 注入异常测试、独立注册表、零样本与多进程聚合。
-- Redis 共用拆分覆盖五个服务的 `main.py`（Runtime 三处）、Runtime `notification_publisher.py`、`event_tail_hub.py`、`model_capacity_service.py`，Console `api/deps.py`、`model_control_drain_reader.py` 和平台 SDK 的 `configured_egress.py`、`skill_access.py`。两端模型控制缓存键仍用原始 seeds 文本和当前事件循环，创建客户端时才切分。单机限流池归创建它的 Redis 客户端管理，退出时回收当前循环自建的连接，借入连接和会话恢复原有归属。装配失败按逆序回收，见[连接对照](codebase-simplification.017-redis.json)。同步调整 Console 的连接夹具，保留独立样例。渠道清单、路由字段不参与替换。
+- Redis 共用拆分覆盖五个服务的 `main.py`（Runtime 三处）、Runtime `notification_publisher.py`、`event_tail_hub.py`、`model_capacity_service.py`，Console `api/deps.py`、`model_control_drain_reader.py` 和平台 SDK 的 `configured_egress.py`、`skill_access.py`。两端模型控制缓存键仍用原始 seeds 文本和当前事件循环，创建客户端时才切分。单机限流池归创建它的 Redis 客户端管理，退出时回收当前循环自建的连接，借入连接和会话恢复原有归属。装配失败按逆序回收，见[连接对照](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.017-redis.json)。同步调整 Console 的连接夹具，保留独立样例。渠道清单、路由字段不参与替换。
 
 **G01 与 M08 的职责分离**　两端预览在含中文、表情、空串与负预算的 1,620 组离线输入中，结果和异常一致，可以直接共用。Worker `TaskArtifactRoundWriter` 逐项外置，模拟三件中第一件成功、第二件失败时发出两次请求，整轮回退内联，出现一次告警，未见失败指标增量，模拟上游错误值进入日志。该探针不能证明真实远端是否残留文件。
 
@@ -271,7 +271,7 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 1. 三份 `application/ports.py` 的读侧 `PlatformSettingsSnapshot` 统一到 `muad_contracts.platform_settings`，保留冻结、slots、独立空映射默认值和 `revision`。`PlatformSettingsClient.fetch_snapshot(*, tenant_id, trace_id="")` 保持异步。三份 `NullPlatformSettingsClient` 随读取协议统一，限现有显式无设置源的场合，返回修订 0 和空文档，禁止 HTTP 失败时切换到空对象。
 2. `muad_api` 中一份 `ConsolePlatformSettingsClient` 要求显式传 `caller`。Runtime `main.py` 和 `api/deps.py` 用 `runtime`，Worker、Gateway、Connector 各自 `main.py` 分别用 `worker`、`gateway`、`connector`。Connector `main.py` 与 `platform_settings.py` 删除从 Gateway 借入的客户端和协议。Worker `scheduler/service.py` 从同一客户端模块取设置超时，保持控制池读取超时、设置超时与写锁余量的原关系。同步迁移路径常量、直接构造、类型、夹具、模拟替换目标和包导出。TASK-019 实施前复扫测试与负载驱动，共 9 个文件 33 处直接构造，另有 1 个探针子类。计入 TASK-007 的 Runtime 反例和 Worker 负载驱动，同步核对本地导入、协议消费者、空对象及快照构造。用独立字面样本核请求路径与响应，避免旧新共用错误常量。
 
-   [地址边界](codebase-simplification.019-boundary.json)中，非法端口和控制字符在 Runtime 自建池的构造阶段即报错，其他身份和借入池在发起请求时报错。保留该差异，防止缓存无效客户端。独立安装时补上 Runtime 的上传解析、Gateway 的 IM Core 和 Console 的外部断言直接依赖。见[调用清单](codebase-simplification.019-map.json)、[隔离安装](codebase-simplification.019-install.json)与[启停记录](codebase-simplification.019-lifecycle.json)。
+   [地址边界](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.019-boundary.json)中，非法端口和控制字符在 Runtime 自建池的构造阶段即报错，其他身份和借入池在发起请求时报错。保留该差异，防止缓存无效客户端。独立安装时补上 Runtime 的上传解析、Gateway 的 IM Core 和 Console 的外部断言直接依赖。见[调用清单](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.019-map.json)、[隔离安装](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.019-install.json)与[启停记录](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.019-lifecycle.json)。
 3. 以原 `base_url.rstrip("/")` 和固定路径构成绝对 URL，GET `/internal/v1/platform-settings`。始终传 `X-Tenant-Id`、`X-Caller-Service`，有值才传 `X-Internal-Service`、`X-Trace-Id`。请求头按次构造。借入客户端沿用超时、传输和关闭责任。自建池使用原超时与 transport，由创建方关闭。Runtime 还设置了池的 base_url，对照带路径前缀、尾斜线和无 base_url 的共享池，不能只测根路径。
 4. 独立 GET 的 HTTPError 转原内部错误并保留异常链。状态至少 400 时走内层优先策略。其他状态仍按 `data.settings`、`data.revision` 校验，拒绝缺项、数组、布尔修订和浮点修订。GET 每次失败由调用侧计一次，成功不记失败。完整设置解析、Connector 每租户缓存和过期失败使用上次值或默认值并告警、Gateway 语言兜底、Worker 投递预算留在各自调用侧。
 5. **观测差异已有证据。** Console `api/internal_platform_settings.py` 的 `CALLERS` 仅列 runtime、worker、gateway。Connector 发 `connector`，服务端 `_caller` 当前归到 `runtime`，客户端失败仍标 `connector`。Connector `metrics.py` 的预注册目录也未列此项。分别保存无流量、成功、认证拒绝、服务端异常、网络失败时两侧的实际样本。需要纠正归类时单独交付。
@@ -291,8 +291,8 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 - Runtime `test_capacity_webchat_*` 的 `_serve` 分两组复用。admission 的 create、policy、release 均先取空闲端口，再由 uvicorn 监听并按单调期限等就绪。reply_generations、provider_pool、background_pool 则传入已监听的 socket，按原次数等就绪并关闭该 socket。两组均保持 `lifespan="off"`、真实 HTTP、各自超时和诊断，分别用同域异步上下文管理器收尾。启动失败、用例抛错及等待退出超时均核无残留。租户造数、设置脚本和引擎重置仍归原夹具。
 - Gateway 的 bind_command、commands_integration、message_routing_integration 共享 `console_server` 夹具，继续逐例创建 `fakes.ConsoleProcess`，使用各自临时目录，在 finally 停止。`test_stop_integration.py` 有独立环境处理，`StubConsole` 属于另一种监听和处理器，保留差异。
 - Runtime、Worker、Console channel 与 platform 的四份 schema parity 用例中，`_column_diffs`、`_primary_key_diffs`、`_foreign_key_diffs` 分别有相同语法树。只共享这三项纯比较，保持差异顺序和完整诊断。反射、表集合、索引、默认值和额外的同 schema 外键断言各归原域。分别注入缺列、可空性、主键顺序及外键目标差异，原用例和新用例必须同时报出对应差异。
-- 容量报告与负载驱动的真实 PG 种子、Token 交换由 `tests/capacity/webchat_seed.py` 统一。各场景仍独立指定凭据并发额度、记忆策略、入口、虚拟用户规模和探针行为。一个事务建种子，入口快照加载前提交，实际 HTTP 回填探针，交换后核用户与会话。复用原验收模块的凭据回填和行为设定，回填失败也要拆栈。纯逻辑报告输入与真实证据分开构造。[改前与改后核对](codebase-simplification.036-fixtures.json)。
-- SkillPackage 原设计列出七对，按最新代码逐项核对 fixture、异常、资源集合、调用契约与导出身份后，实际等价八对，覆盖九项输入。另有三对近似用例保留，见[节点映射](codebase-simplification.022-mapping.json)。SDK 持有公共解析断言，Agent Core 保留 `test_agent_core_reexports_skill_sdk_names`、独有集成和未覆盖用例。不同部署常量、租户、角色、状态的测试全部保留。
+- 容量报告与负载驱动的真实 PG 种子、Token 交换由 `tests/capacity/webchat_seed.py` 统一。各场景仍独立指定凭据并发额度、记忆策略、入口、虚拟用户规模和探针行为。一个事务建种子，入口快照加载前提交，实际 HTTP 回填探针，交换后核用户与会话。复用原验收模块的凭据回填和行为设定，回填失败也要拆栈。纯逻辑报告输入与真实证据分开构造。[改前与改后核对](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.036-fixtures.json)。
+- SkillPackage 原设计列出七对，按最新代码逐项核对 fixture、异常、资源集合、调用契约与导出身份后，实际等价八对，覆盖九项输入。另有三对近似用例保留，见[节点映射](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.022-mapping.json)。SDK 持有公共解析断言，Agent Core 保留 `test_agent_core_reexports_skill_sdk_names`、独有集成和未覆盖用例。不同部署常量、租户、角色、状态的测试全部保留。
 
 ### 3.7 质量实现方案
 
@@ -378,7 +378,7 @@ Core `AgentRunner._round_results_or_inline` 只接收完整替换结果。任一
 - 固定实施前 commit、已暂存和未暂存差异、未跟踪文件内容摘要及工具版本。`git ls-files -co --exclude-standard -z` 去重，仅保留存在的文件。按 UTF-8-sig 解码后用 `splitlines()` 数含空行、注释的物理行。扩展名为 `.py .ts .tsx .js .cjs .css .html .sh .sql .tpl`，另含 `Makefile` 和文件名以 `Dockerfile` 开头的文件。先分 `tests/`、`e2e/` 和路径含 `/tests/` 的测试，再分 `apps/`、`packages/` 下含 `/src/` 的生产，其余单列。文档正文、锁文件及 JSON、YAML、TOML 均在口径外。
 - 同一基线复制两份，只给候选应用本批差异。逐类列基线、候选、新增、删除、物理净减、剔除理由、可计净减、净减率、距目标差值。物理净减 = 基线 − 候选。剔除纯格式压缩、删注释、移往未统计文件等虚减，新增导入、共享实现、测试一并扣除。全期以同一基线重放本需求全部差异复算，禁止加总百分比或重叠函数跨度。目标差值 = max(0, 向上取整的基线一半 − 可计净减)。并行 AgentLoop 改动单独归属，无法分离则暂停该项核算。
 - 每批记录输入与版本、调用边界、测试映射、旧新输出、数据库和事件差异、测量数据、回退复验与未解风险。只对生成 ID 和时间作有依据的一一映射，保留顺序、相对时差、租户边界、错误码、次数和校验值。使用无敏感内容的样本及脱敏记录。
-- F17 按[两次提交的定义核对](codebase-simplification.C-F17.json)分组。第一需求已移除 `_fire_payload`、`page_fires`、`_visible_ids`、`_completed_content`，不重复删除或计收益。仅反查 `_route_input`、`_degrade_to_fetch_link`、`_tool_error_code`、`list_settled_tombstones`。覆盖导入、重导出、路由注册、反射、配置、部署、脚本、夹具及仓外调用证明。保留 `page_schedules`、`fire_history`、`_degrade_to_fetch_link_to_target`、`list_due_tombstones` 的真实调用和测试。未能排除仓外调用则保留原项，不记收益。
+- F17 按[两次提交的定义核对](../../../../../.data/acceptance/codebase-simplification/archived-test-data/codebase-simplification.C-F17.json)分组。第一需求已移除 `_fire_payload`、`page_fires`、`_visible_ids`、`_completed_content`，不重复删除或计收益。仅反查 `_route_input`、`_degrade_to_fetch_link`、`_tool_error_code`、`list_settled_tombstones`。覆盖导入、重导出、路由注册、反射、配置、部署、脚本、夹具及仓外调用证明。保留 `page_schedules`、`fire_history`、`_degrade_to_fetch_link_to_target`、`list_due_tombstones` 的真实调用和测试。未能排除仓外调用则保留原项，不记收益。
 
 ## 4. 部署与运维
 
