@@ -10,7 +10,7 @@ import asyncio
 import socket
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
@@ -83,10 +83,17 @@ class _OnceRuntime:
         self.text = text
 
     async def create_run(
-        self, request: Any, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None
+        self, request: Any, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None,
+        on_admitted: Callable[[str], Awaitable[None]] | None = None,
+        replay_only: bool = False,
+        on_sending: Callable[[], None] | None = None,
     ) -> AsyncIterator[SseEvent]:
+        if on_sending is not None:
+            on_sending()
         if self.error is not None:
             raise self.error
+        if on_admitted is not None:
+            await on_admitted("run-b119")
         yield SseEvent(type="run.created", data={"run_id": "run-b119"})
         yield SseEvent(type="message.delta", data={"delta": self.text})
         yield SseEvent(type="run.completed", data={"status": "COMPLETED", "final_text": self.text})

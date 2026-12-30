@@ -121,7 +121,11 @@ export function webchatErrorCode(error: unknown): string {
 }
 
 export function isWebchatAuthError(error: unknown): boolean {
-  return AUTH_ERROR_CODES.has(webchatErrorCode(error));
+  return isWebchatAuthCode(webchatErrorCode(error));
+}
+
+export function isWebchatAuthCode(code: string): boolean {
+  return AUTH_ERROR_CODES.has(code);
 }
 
 export function isWebchatRetryableError(error: unknown): boolean {

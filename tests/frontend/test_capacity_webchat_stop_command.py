@@ -6,22 +6,15 @@
 
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
+from tests.frontend.toolchain import FRONTEND, build_esm, run_harness, toolchain_problem
+
 MODULE = FRONTEND / "src" / "modules" / "webchat"
 STOP_COMMAND_TS = MODULE / "stopCommand.ts"
 CHAT_PAGE_TSX = MODULE / "ChatPage.tsx"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 ENTRY = "export { composerPrimaryAction, isStopCommand, STOP_COMMAND } from '__STOP__';\n"
 
@@ -42,45 +35,21 @@ console.log(JSON.stringify({
 """
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "缺少 node"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci"
-    return None
-
-
 @pytest.fixture(scope="module")
 def stop_command(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem(short=True)) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("stop-command")
     entry = tmp_path / "entry.ts"
     entry.write_text(ENTRY.replace("__STOP__", str(STOP_COMMAND_TS)), encoding="utf-8")
-    bundled = subprocess.run(
-        [
-            str(ESBUILD),
-            str(entry),
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            f"--outfile={tmp_path / 'stop.mjs'}",
-            "--log-level=warning",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        entry,
+        "--platform=node",
+        f"--outfile={tmp_path / 'stop.mjs'}",
+        "--log-level=warning",
     )
-    assert bundled.returncode == 0, f"esbuild 转译失败：{bundled.stderr}"
     (tmp_path / "harness.mjs").write_text(HARNESS, encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def test_stop_command_is_exact_and_only_wins_while_a_run_is_active(

@@ -22,7 +22,7 @@ function copyWithoutClipboardApi(value: string): void {
   }
 }
 
-export function CopyButton({ value, label }: { value: string; label?: string }) {
+export function CopyButton({ value, label, testId }: { value: string; label?: string; testId?: string }) {
   const { t } = useTranslation();
   const copy = async (): Promise<void> => {
     try {
@@ -41,6 +41,7 @@ export function CopyButton({ value, label }: { value: string; label?: string }) 
     <Tooltip content={title}>
       <Button
         className="copy-button"
+        data-testid={testId}
         theme="borderless"
         size="small"
         icon={<IconCopy />}

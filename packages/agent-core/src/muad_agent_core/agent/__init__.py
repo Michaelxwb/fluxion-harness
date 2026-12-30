@@ -1,14 +1,14 @@
+from ..runner_errors import RunnerCancelled, RunnerError
 from .runner import (
     AgentPolicy,
     AgentRunner,
     AgentRunRequest,
     AgentRunResult,
     AgentRunStatus,
-    RunnerCancelled,
     RunnerDeadlineExceeded,
     RunnerEmptyReply,
-    RunnerError,
     RunnerModelError,
+    RunnerPersistenceError,
     RunnerShutdown,
     RunnerVerificationExhausted,
 )
@@ -45,6 +45,7 @@ __all__ = [
     "RunnerDeadlineExceeded",
     "RunnerEmptyReply",
     "RunnerError",
+    "RunnerPersistenceError",
     "RunnerModelError",
     "RunnerShutdown",
     "RunnerVerificationExhausted",

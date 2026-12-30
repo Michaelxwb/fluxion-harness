@@ -34,6 +34,7 @@ function exportErrorKey(errorCode: string): string {
 export function AuditExportButton(props: AuditExportButtonProps) {
   const { t } = useTranslation();
   const { errorCode, busy, start, retry } = useAuditExport();
+  const runOnly = props.filters.auditType === 'RUN';
 
   return (
     <>
@@ -42,12 +43,13 @@ export function AuditExportButton(props: AuditExportButtonProps) {
         theme="solid"
         type="primary"
         loading={busy}
-        disabled={busy}
+        disabled={busy || runOnly}
         onClick={() => start({ exportFormat: EXPORT_FORMAT_DEFAULT, filters: props.filters })}
       >
         {busy ? t('audit.export.busy') : t('audit.export.action')}
       </Button>
-      {errorCode ? (
+      {runOnly ? <span role="status">{t('audit.export.runOnly')}</span> : null}
+      {!runOnly && errorCode ? (
         <div
           data-testid="audit-export-error"
           style={{ display: 'flex', alignItems: 'center', gap: 8, maxWidth: 420 }}

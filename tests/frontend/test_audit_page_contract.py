@@ -17,6 +17,10 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
+from tests.frontend.toolchain import bundle, run_harness, toolchain_problem
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "apps/console-platform/frontend/src"
 MODULE = SRC / "modules/audit-observability"
@@ -239,6 +243,51 @@ def test_filter_change_resets_page_to_one() -> None:
     assert source.count("emit({") >= len(FILTER_FIELDS), "合并后的筛选控件都须经统一 emit 出口上抛"
     assert source.count("props.onChange(") == 1, "只允许一个筛选上抛出口"
     assert "...patch" in _compact(_read(PAGE)), "页面须合并筛选补丁而非整体替换"
+
+
+def test_trace_and_egress_use_independent_paging_with_the_last_successful_page() -> None:
+    """[S-04/E-03] 请求页和已展示页分开，翻页失败时继续展示原页和重试入口。"""
+    sheet = _compact(_read(MODULE / "components/AuditTraceSideSheet.tsx"))
+    page = _compact(_read(PAGE))
+    assert "egressQuery?{...egressQuery,page}" in sheet
+    assert "traceId:traceId??undefined,page,pageSize:AUDIT_PAGE_SIZE_MAX" in sheet
+    assert "{total>pageSize&&(<PaginationFooterpage={loadedPage}pageSize={pageSize}" in sheet
+    assert "onPageChange={setPage}" in sheet and "onRetry={()=>voidreload()}" in sheet
+    assert "key={traceId}" in page
+    assert "key={egressQuery.taskId?`task-${egressQuery.taskId}`:`run-${egressQuery.runId}`}" in page
+
+
+def test_audit_picker_emits_whole_local_days_across_dst(tmp_path: Path) -> None:
+    """[B-02] 编译实际筛选栏，验证日期回调、日历日界和清空操作。"""
+    if problem := toolchain_problem():
+        pytest.skip(problem)
+    entry = tmp_path / "entry.tsx"
+    entry.write_text("""
+import { renderToStaticMarkup } from 'react-dom/server';
+import { AuditFilterBar } from '__FILTER__';
+const observed = {};
+function Probe() {
+  const bar = AuditFilterBar({value: {page: 3}, onChange: patch => observed[which] = patch});
+  const picker = bar.props.children.find(child => child?.props.testId === 'audit-filter-time');
+  let which;
+  for (const day of [new Date(2026, 2, 8, 12), new Date(2026, 10, 1, 12), null]) {
+    which = day?.getMonth() ?? 'clear';
+    picker.props.onChange(day ? [day, day] : []);
+  }
+  return null;
+}
+renderToStaticMarkup(<Probe />);
+console.log(JSON.stringify(observed));
+""".replace("__FILTER__", str(FILTER_BAR)), encoding="utf-8")
+    bundle(tmp_path, entry, "picker.mjs", aliases=("--jsx=automatic",))
+    (tmp_path / "harness.mjs").write_text(
+        "process.env.TZ = 'America/New_York'; await import('./picker.mjs');", encoding="utf-8",
+    )
+    assert run_harness(tmp_path) == {
+        "2": {"startTime": "2026-03-08T05:00:00.000Z", "endTime": "2026-03-09T03:59:59.999999Z", "page": 1},
+        "10": {"startTime": "2026-11-01T04:00:00.000Z", "endTime": "2026-11-02T04:59:59.999999Z", "page": 1},
+        "clear": {"page": 1},
+    }
 
 
 def test_reset_clears_filters_and_refresh_requeries() -> None:

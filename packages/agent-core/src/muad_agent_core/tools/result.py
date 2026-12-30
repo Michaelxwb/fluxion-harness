@@ -20,6 +20,7 @@ from muad_contracts.tool_events import (
 from muad_contracts.tool_events import (
     ToolEventArtifact as ContractToolEventArtifact,
 )
+from muad_logging.redaction import REDACTED, redact_text, redact_value
 
 from .identity import ToolCall
 from .outcome import (
@@ -31,6 +32,7 @@ from .outcome import (
     tool_event_outcome,
     tool_exception_outcome,
 )
+from .result_budget import PREVIEW_OMISSION_PREFIX
 
 if TYPE_CHECKING:
     from ..model.provider import ModelMessage
@@ -41,6 +43,34 @@ REFERENCE_READ_HINT = (
     "需要原文/完整内容时调用 read_attachment(artifact_id, offset, limit)；"
     "每页最多 20000 字符，可用 cursor/offset 分段续读"
 )
+
+
+def redact_tool_diagnostics(content: str) -> str:
+    """Protect historic stderr on replay without editing stored facts, stdout or business results."""
+    # The omitted middle can contain the stderr key while leaving its value in the tail.
+    if PREVIEW_OMISSION_PREFIX in content:
+        return redact_text(content)
+    if not any(key in content for key in ('"stderr"', '"diagnostic"', '"error"', '"artifact"', r'\"')):
+        return content
+    try:
+        payload = json.loads(content)
+        if not isinstance(payload, dict):
+            return content
+        fields = {key: payload[key] for key in ("stderr", "diagnostic", "error") if key in payload}
+        safe = redact_value(fields)
+        artifact = payload.get("artifact")
+        if isinstance(artifact, dict) and isinstance(artifact.get("preview"), str):
+            preview = redact_tool_diagnostics(artifact["preview"])
+            if preview != artifact["preview"]:
+                safe["artifact"] = {**artifact, "preview": preview}
+        if safe == fields:
+            return content
+        return json.dumps({**payload, **safe}, ensure_ascii=False)
+    except ValueError:
+        # Head/tail previews can be partial JSON with escaped diagnostic fields.
+        return redact_text(content)
+    except RecursionError:
+        return REDACTED
 
 
 def reference_payload(
@@ -77,6 +107,7 @@ class ArtifactRef:
     checksum: str | None = None
     size: int | None = None
     role: ArtifactRole | None = None
+    version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

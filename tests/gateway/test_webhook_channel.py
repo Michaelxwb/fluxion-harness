@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import time
+from uuid import uuid4
 
+import httpx
 import pytest
+from fakes import StubConsole
+from fastapi import Request, Response
 from muad_common import SharedSettings
+from muad_contracts import DeliveryMessage, DeliveryRouteInput
+from muad_im_gateway.channels.base import ChannelAdapterUnavailable, ChannelRegistry
 from muad_im_gateway.channels.registry import build_channel_registry
 from muad_im_gateway.channels.webhook import (
     SIGNATURE_HEADER,
@@ -138,3 +145,116 @@ def test_webhook_channel_config_parsing_rejects_bad_input() -> None:
     ):
         with pytest.raises(ValueError):
             parse_webhook_channels(raw)
+
+
+def _outbound(target: str) -> WebhookChannelAdapter:
+    return WebhookChannelAdapter(WebhookChannelConfig(CHANNEL, SECRET, reply_url=target))
+
+
+def _route(user: str) -> DeliveryRouteInput:
+    return DeliveryRouteInput(channel=CHANNEL, bot_id="bot", external_user_id=user)
+
+
+@pytest.mark.integration
+async def test_callback_reuses_connection_without_carrying_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(key, "127.0.0.1")
+    server = StubConsole()
+    received: list[tuple[int, str, str, bool, bool]] = []
+
+    async def record(request: Request) -> Response:
+        assert request.client is not None
+        body = await request.json()
+        received.append((
+            request.client.port, request.url.path, body["external_user_id"],
+            "authorization" in request.headers, "cookie" in request.headers,
+        ))
+        status = 503 if body["external_user_id"] == "d" else 204
+        return Response(status_code=status, headers={"Set-Cookie": "echo=value; Path=/"})
+
+    server.handlers.update({"/one": record, "/two": record})
+    server.start()
+    auth = server.url.replace("://", f"://{uuid4().hex}@")
+    first, second = _outbound(auth + "/one"), _outbound(server.url + "/two")
+    try:
+        await first.start()
+        await second.start()
+        await first.send(_route("a"), DeliveryMessage(text="first"))
+        await first.start()
+        await first.send(_route("b"), DeliveryMessage(text="second"))
+        await second.send(_route("c"), DeliveryMessage(text="third"))
+        with pytest.raises(ChannelAdapterUnavailable, match="503"):
+            await second.send(_route("d"), DeliveryMessage(text="reject"))
+    finally:
+        await first.stop()
+        await second.stop()
+        server.stop()
+    assert received[0][0] == received[1][0]
+    assert [r[1:] for r in received] == [
+        ("/one", "a", True, False), ("/one", "b", True, False),
+        ("/two", "c", False, False), ("/two", "d", False, False),
+    ]
+
+
+async def test_callback_unknown_failure_cancel_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[httpx.AsyncClient] = []
+    closed: list[httpx.AsyncClient] = []
+    entered = asyncio.Event()
+    close = httpx.AsyncClient.aclose
+
+    async def post(self: httpx.AsyncClient, url: str, *, json: object) -> httpx.Response:
+        calls.append(self)
+        if len(calls) == 1:
+            raise httpx.ReadError("lost reply")
+        if len(calls) == 2:
+            return httpx.Response(503)
+        entered.set()
+        await asyncio.Future[None]()
+        raise AssertionError("request was not cancelled")
+
+    async def count(self: httpx.AsyncClient) -> None:
+        closed.append(self)
+        await close(self)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", count)
+    adapter = _outbound("https://receiver.invalid/callback")
+    await adapter.start()
+    for cause in ("unreachable", "503"):
+        with pytest.raises(ChannelAdapterUnavailable, match=cause):
+            await adapter.send(_route("a"), DeliveryMessage(text="once"))
+    pending = asyncio.create_task(adapter.send(_route("b"), DeliveryMessage(text="cancel")))
+    await asyncio.wait_for(entered.wait(), 2)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert len(calls) == 3 and len(set(calls)) == 1 and not closed
+    await adapter.stop()
+    await adapter.stop()
+    assert closed == calls[:1] and closed[0].is_closed
+    with pytest.raises(ChannelAdapterUnavailable, match="not started"):
+        await adapter.send(_route("b"), DeliveryMessage(text="after stop"))
+
+
+async def test_callback_closed_when_next_adapter_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = ChannelRegistry()
+    first = _outbound("https://receiver.invalid/callback")
+    second = WebhookChannelAdapter(WebhookChannelConfig("NEXT", SECRET))
+
+    async def fail() -> None:
+        raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(second, "start", fail)
+    registry.register(first)
+    registry.register(second)
+    with pytest.raises(RuntimeError, match="startup failed"):
+        await registry.start_all()
+    client = first._client
+    assert client and not client.is_closed
+    await registry.stop_all()
+    assert client.is_closed
+    await first.start()
+    assert first._client is not client
+    await first.stop()

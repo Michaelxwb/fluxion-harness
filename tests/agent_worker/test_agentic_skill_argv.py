@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from muad_agent_core.skill import SkillExecutionRequest, SkillExecutionResult, SkillExecutionStatus
-from muad_agent_core.tools import ToolCall, ToolError
+from muad_agent_core.tools import ToolCall, ToolError, ToolExecutionPipeline, ToolResult
 from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
 from muad_agent_worker.application.agentic.suspension import AgenticSuspension
 from muad_agent_worker.application.agentic.tools import build_registry
@@ -66,6 +66,8 @@ def _skill(channel: str, *, execution_mode: str = "SYNC") -> SnapshotSkill:
 
 
 class _RecordingRunner:
+    args_hash: str | None = None
+
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any], tuple[str, ...], str]] = []
 
@@ -79,6 +81,7 @@ class _RecordingRunner:
         call_id: str,
         args_hash: str | None = None,
     ) -> str:
+        self.args_hash = args_hash
         self.calls.append((tool_name, dict(input), tuple(argv), call_id))
         return "ok"
 
@@ -233,7 +236,9 @@ async def test_sync_skill_request_passes_input_and_argv_separately(
     assert executor.request is None
     result = await tools.call(skill, "run", payload, argv, call_id="call-1")
 
-    assert result == "ok"
+    assert isinstance(result, ToolResult)
+    assert result.content == "ok"
+    assert not result.outcome.is_failure
     assert executor.request is not None
     assert executor.request.script == selected
     assert executor.request.input == payload
@@ -325,3 +330,59 @@ async def test_async_child_task_keeps_input_in_stdin_and_argv_in_snapshot(
     assert child.task_type == "SKILL"
     assert child.input_json == payload
     assert child.execution_snapshot_json["argv"] == list(argv)
+
+
+@pytest.mark.parametrize("loss", ["cancel_requested", "lease_epoch", "deadline_at", "lease_until"])
+async def test_async_child_creation_and_batch_fanout_require_original_live_parent(
+    tenant: TenantContext, tmp_path: Path, loss: str,
+) -> None:
+    from datetime import timedelta
+
+    from muad_agent_worker.application.batch_fanout import BatchFanoutService, BatchFanoutStaleError
+    from muad_agent_worker.application.execution_lease import AgenticLeaseLost
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
+    from sqlalchemy import func, select, update
+
+    from agent_worker.test_batch_fanout import _plan
+
+    task = await insert_task(tenant, agentic_snapshot())
+    skill = _skill("stdin", execution_mode="ASYNC")
+    tools = AgenticSkillTools(
+        task=task, resolver=_Resolver(tmp_path), executor=_CapturingExecutor(),
+        settings=tenant.settings, sessions=tenant.session_factory, operations=None,
+        suspension=AgenticSuspension(execution_id=task.id), skills={skill.skill_id: skill},
+    )
+    async with tenant.session_factory() as session, session.begin():
+        past = func.statement_timestamp() - timedelta(seconds=1)
+        changed = {
+            "cancel_requested": True, "lease_epoch": task.lease_epoch + 1,
+            "deadline_at": past, "lease_until": past,
+        }
+        await session.execute(update(TaskExecution).where(TaskExecution.id == task.id).values(
+            {loss: changed[loss]}
+        ))
+    with pytest.raises(AgenticLeaseLost):
+        await tools.ensure_child(
+            call_id="call-1", operation_id=uuid.uuid4(), tool_name=f"skill::{skill.skill_id}::run",
+            arguments={"input": {"date": "2026-12-27"}},
+        )
+    with pytest.raises(BatchFanoutStaleError):
+        await BatchFanoutService(tenant.session_factory, tenant.settings).fan_out(task, _plan())
+    async with tenant.session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(TaskExecution).where(
+            TaskExecution.tenant_id == tenant.tenant_id, TaskExecution.parent_id == task.id,
+        )) == 0
+
+
+async def test_execute_skill_keeps_prepared_hash_when_routing_strips_spaces(tenant: TenantContext) -> None:
+    task = await insert_task(tenant, agentic_snapshot())
+    runner = _RecordingRunner()
+    tools = build_registry(load_frozen_execution(task), mcp=None, skills=runner)
+    pipeline = ToolExecutionPipeline(registry=tools.registry)
+    prepared = pipeline.prepare(
+        call_id="call-1", tool_name="execute",
+        arguments={"target": "skill", "skill_key": " deliver ", "input": {"q": "report"}},
+    )
+    result = await pipeline.execute(prepared)
+    assert result.status == "SUCCEEDED"
+    assert runner.args_hash == prepared.args_hash

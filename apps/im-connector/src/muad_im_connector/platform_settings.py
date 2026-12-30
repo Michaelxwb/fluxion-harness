@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from muad_api import AppError
 from muad_contracts.platform_settings import (
     PlatformSettings,
+    PlatformSettingsClient,
     PlatformSettingsError,
     default_platform_settings,
     parse_platform_settings,
 )
-from muad_im_gateway.application.ports import PlatformSettingsClient
 from muad_logging import get_logger
 
 logger = get_logger(__name__)
@@ -32,6 +32,8 @@ REPLY_TARGET_TTL_MARGIN_SEC = 300
 class ConnectorBatchSettings:
     quiet_ms: int
     max_wait_ms: int
+    media_wait_ms: int
+    multi_quiet_ms: int
     max_attachments: int
     reply_target_ttl_sec: int
 
@@ -40,6 +42,8 @@ class ConnectorBatchSettings:
         return cls(
             quiet_ms=settings.im.inbound_batch_quiet_ms,
             max_wait_ms=settings.im.inbound_batch_max_wait_ms,
+            media_wait_ms=settings.im.inbound_batch_media_wait_ms,
+            multi_quiet_ms=settings.im.inbound_batch_multi_quiet_ms,
             max_attachments=settings.im.inbound_batch_max_attachments,
             reply_target_ttl_sec=reply_target_ttl_sec(settings),
         )
@@ -60,7 +64,7 @@ def default_batch_settings() -> ConnectorBatchSettings:
 
 
 class ConnectorPlatformSettings:
-    """按租户缓存平台设置；只投影批次需要的三个值。"""
+    """按租户缓存平台设置，只投影批次需要的值。"""
 
     def __init__(
         self,

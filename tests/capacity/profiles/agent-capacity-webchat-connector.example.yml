@@ -57,6 +57,7 @@ resources:
     im-gateway: {cpu_request_millicores: 1000, cpu_limit_millicores: 2000, memory_request_mb: 1024, memory_limit_mb: 2048}
     connector: {cpu_request_millicores: 250, cpu_limit_millicores: 1000, memory_request_mb: 512, memory_limit_mb: 1024}
   # 每 Pod 进程数：>1 时连接/FD/SSE 缓冲预算按 进程数 × 最大副本数 求和。
+  slots_per_process: {agent-runtime: 256, agent-worker: 8}
   process_counts: {console-platform: 4, agent-runtime: 1, agent-worker: 1, im-gateway: 1, connector: 1}
   replica_counts: {console-platform: 1, agent-runtime: 8, agent-worker: 4, im-gateway: 2, connector: 2}
   # Console 仍是单 Pod（HA 不在本设计）；Gateway 允许 N 副本。

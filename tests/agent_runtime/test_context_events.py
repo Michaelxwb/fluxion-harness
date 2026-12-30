@@ -134,7 +134,10 @@ async def test_e03_summary_event_carries_the_authoritative_history(
     assert rows[1].payload_json["summary_event_seq"] == 1, "压缩事件指回它的摘要事件"
 
     async with get_session_factory()() as session:
-        latest = await latest_summary(session, tenant.tenant_id, conversation.id)
+        allowed, latest = await latest_summary(
+            session, tenant.tenant_id, conversation.id, user_id=tenant.platform_user_id,
+        )
+    assert allowed
     assert latest is not None
     assert latest.seq == 1
     assert latest.payload_json["covers_up_to_seq"] == 7

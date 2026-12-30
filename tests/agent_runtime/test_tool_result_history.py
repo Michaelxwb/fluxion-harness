@@ -45,6 +45,7 @@ from muad_agent_runtime.application.executor import (
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, CanonicalEvent
 from muad_agent_runtime.main import app
+from sqlalchemy.dialects.postgresql import JSONB
 
 from agent_runtime.conftest import TenantContext, parse_sse
 
@@ -295,5 +296,12 @@ async def test_small_tool_result_survives_across_runs_via_preview(
                 )
             )
         ).scalars().one()
+        stored = await session.scalar(
+            sa.select(sa.type_coerce(CanonicalEvent.payload_json, JSONB)).where(
+                CanonicalEvent.tenant_id == tenant.tenant_id, CanonicalEvent.id == row.id,
+            )
+        )
     assert row.artifact_id is None, "没外置 ⇒ 列留空，重建走预览那条腿"
-    assert (row.payload_json or {}).get("preview") == SMALL_RESULT_TEXT
+    assert row.payload_json["content"] == row.payload_json["preview"] == SMALL_RESULT_TEXT
+    assert stored["content_is_preview"] is True and "content" not in stored
+    assert stored["preview"] == SMALL_RESULT_TEXT and "content_is_preview" not in row.payload_json

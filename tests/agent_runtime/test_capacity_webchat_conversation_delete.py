@@ -210,7 +210,7 @@ async def _delete(
 
 
 async def test_delete_soft_deletes_conversation_and_its_notifications(
-    tenant: TenantContext,
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """删除会话 = 会话行与它的通知一起软删；其它会话的通知与未读数不受影响。"""
     target = await _seed_conversation(tenant)
@@ -221,8 +221,14 @@ async def test_delete_soft_deletes_conversation_and_its_notifications(
     await _write_completed_notification(tenant, other_run)
     assert await _unread_count(tenant) == 2
 
-    receipt = await _delete(tenant, target, _FakeCancel())
+    from muad_agent_runtime.application import channel_notifications
 
+    notices: list[tuple[str, uuid.UUID]] = []
+    monkeypatch.setattr(channel_notifications, "invalidate_notifications",
+                        lambda tenant_id, user_id: notices.append((tenant_id, user_id)))
+    receipt = await _delete(tenant, target, _FakeCancel())
+    await _delete(tenant, target, _FakeCancel())
+    assert notices == [(tenant.tenant_id, tenant.platform_user_id)]
     assert receipt == {"conversation_id": str(target), "deleted": True}
     conversation = await _load_conversation(target)
     assert conversation is not None and conversation.is_deleted is True
@@ -357,8 +363,7 @@ async def test_api_delete_hides_conversation_from_history_detail_and_messages(
     await _append_user_message(tenant, conversation_id)
     read_scope = {
         "user_id": str(tenant.platform_user_id),
-        "agent_id": str(tenant.agent_id),
-        "entry_id": str(ENTRY),
+        "agent_ids": str(tenant.agent_id),
     }
     detail_path = f"/internal/webchat/conversations/{conversation_id}"
     before = await client.get(detail_path, headers=_headers(tenant), params=read_scope)

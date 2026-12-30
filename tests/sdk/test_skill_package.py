@@ -3,7 +3,14 @@ from pathlib import Path
 
 import pytest
 from muad_contracts import SkillExecutionMode
-from muad_skill_sdk import SkillManifest, SkillPackage, SkillPackageError
+from muad_skill_sdk import SkillManifest, SkillPackage, SkillPackageError, skill_package
+
+
+@pytest.mark.unit
+def test_sdk_reexports_skill_package_types() -> None:
+    assert SkillPackage is skill_package.SkillPackage
+    assert SkillManifest is skill_package.SkillManifest
+    assert SkillPackageError is skill_package.SkillPackageError
 
 
 def _write(root: Path, frontmatter: str, body: str = "# Skill") -> Path:

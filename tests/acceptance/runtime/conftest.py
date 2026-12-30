@@ -6,6 +6,7 @@ resolve-credentials）与 LLM/MCP 探针；数据落真实 PostgreSQL。
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import threading
@@ -423,12 +424,26 @@ def live_services(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveServ
         yield services
 
 
+async def _wait_for_model_control(tenant_id: str) -> None:
+    from muad_agent_runtime.infrastructure.model_control_store import ModelControlRedisStore
+    from muad_common.redis_client import create_redis_client
+
+    settings = SharedSettings()
+    async with create_redis_client(settings.require_redis_url(), mode=settings.redis_mode) as client:
+        store = ModelControlRedisStore(client)
+        async with asyncio.timeout(30):
+            while await store.control_needs_recovery(tenant_id):
+                await asyncio.sleep(0.1)
+
+
 @pytest.fixture(scope="module")
 def live_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveStack]:
     with _live_services(tmp_path_factory) as services:
         runtime_server = _Server(_runtime_app())
         runtime_url = runtime_server.start()
         try:
+            # Server startup precedes the recovery leader's first tenant pass.
+            run_async(lambda: _wait_for_model_control(services.tenant_id))
             yield LiveStack(
                 runtime_url=runtime_url,
                 console_url=services.console_url,
@@ -477,7 +492,6 @@ def http() -> Iterator[httpx.Client]:
 
 def run_async(factory: Any) -> Any:
     """在独立线程/事件循环执行 async 工作，避免污染 pytest-asyncio 的主循环。"""
-    import asyncio
 
     outcome: dict[str, Any] = {}
 

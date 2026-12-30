@@ -9,12 +9,12 @@ from types import SimpleNamespace
 import pytest
 from muad_agent_core.tools import ToolCall, ToolRegistry
 from muad_agent_runtime.application.task_tools import (
-    ANSWER_TASK_TOOL,
     BackgroundTaskToolSet,
     TaskToolError,
     _task_detail,
     _task_summary,
 )
+from muad_agent_tools.runtime.tasks import ANSWER_TASK_TOOL
 from muad_api.activity_messages import activity_messages
 from muad_contracts import ResolvedAgent
 

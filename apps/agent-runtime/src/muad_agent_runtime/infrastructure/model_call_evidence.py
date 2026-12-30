@@ -13,7 +13,11 @@ from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
-from muad_contracts.model_control import ModelControlRetention
+from muad_contracts.model_control import (
+    ADMIN_SETTLE_AUTHORIZE_ACTION,
+    ADMIN_SETTLE_RESOURCE_TYPE,
+    ModelControlRetention,
+)
 from muad_contracts.model_pool import ModelTokenUsage, RemoteCompletionProof
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -467,14 +471,26 @@ class ModelCallEvidenceStore:
             return {}
         if any(not _is_uuid(item) for item in ids):
             raise EvidenceRejected(REASON_INVALID, "call_attempt_ids must be UUIDs")
-        rows = await session.scalars(
-            sa.select(ModelCallEvidence).where(
-                ModelCallEvidence.tenant_id == tenant_id,
-                ModelCallEvidence.id.in_(ids),
-                ModelCallEvidence.is_deleted.is_(False),
-            )
+        # Administrative NOT_SENT can release capacity but cannot authorize another send.
+        audit = sa.table(
+            "config_audit_log", sa.column("tenant_id"), sa.column("resource_type"),
+            sa.column("resource_id"), sa.column("action"), schema="control",
         )
-        return {row.id: _row_to_record(row) for row in rows}
+        row = ModelCallEvidence
+        managed = sa.select(1).select_from(audit).where(
+            audit.c.tenant_id == row.tenant_id, audit.c.resource_id == row.id,
+            audit.c.resource_type == ADMIN_SETTLE_RESOURCE_TYPE,
+            audit.c.action == ADMIN_SETTLE_AUTHORIZE_ACTION,
+        ).exists()
+        rows = await session.scalars(sa.select(row).where(
+            row.tenant_id == tenant_id, row.id.in_(ids), row.is_deleted.is_(False),
+            sa.or_(
+                sa.and_(row.state != "SETTLED", row.outcome.is_(None)),
+                sa.and_(row.state == "SETTLED", row.outcome != "ADMIN_SETTLED",
+                        row.retention_until > sa.func.statement_timestamp(), ~managed),
+            ),
+        ))
+        return {item.id: _row_to_record(item) for item in rows}
 
     async def finalize(self, session: AsyncSession, request: EvidenceFinalization) -> EvidenceResult:
         _validate_finalization(request)

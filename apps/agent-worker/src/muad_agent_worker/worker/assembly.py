@@ -21,6 +21,7 @@ from muad_agent_core.sandbox import (
 )
 from muad_agent_core.skill import build_sandboxed_skill_executor
 from muad_common import SharedSettings
+from muad_contracts.platform_settings import PlatformSettingsClient
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -28,7 +29,6 @@ from ..application.agentic.run import AgenticDependencies
 from ..application.agentic.session_context import DbSessionContextReader
 from ..application.agentic.snapshot import FrozenAgenticExecution
 from ..application.agentic.suspension import AgenticSuspension
-from ..application.ports import PlatformSettingsClient
 from ..infrastructure.console_credentials import ConsoleCredentialClient
 from ..infrastructure.http_clients import WorkerHttpPools
 from ..infrastructure.task_artifact_client import TaskArtifactClient
@@ -53,7 +53,6 @@ def build_workspace_store(
         # dev-unsafe 在宿主执行：挂载路径必须是宿主可见的真实路径。
         sandbox_mount=None if dev_unsafe else WORKSPACE_MOUNT,
         quota=WorkspaceQuotaPolicy.from_layout(layout),
-        usage=metadata,
         on_quota_rejected=record_workspace_quota_rejected,
     )
 

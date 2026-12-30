@@ -129,35 +129,7 @@ class WorkspaceShellRunner:
             quota_exempt=request.quota_exempt,
         )
         try:
-            cwd = self._resolve_cwd(request.cwd, lease)
-            deliver_parts: tuple[str, ...] = (WORKSPACE_DELIVER_ROOT, lease.execution_id)
-            if request.task_attempt is not None:
-                deliver_parts = (*deliver_parts, task_attempt_directory(request.task_attempt))
-            try:
-                fd = await asyncio.to_thread(
-                    _open_dir_no_follow, lease.workspace_dir, deliver_parts, create=True
-                )
-            except (OSError, _UnsafePath) as exc:
-                raise WorkspaceUnavailable("workspace deliver directory is unsafe") from exc
-            else:
-                os.close(fd)
-            deliver_mount = f"{lease.workspace_mount}/{'/'.join(deliver_parts)}"
-            env = {
-                **{str(key): str(value) for key, value in request.env.items()},
-                "SKILL_DATA_DIR": lease.data_mount,
-                "SKILL_OUTPUT_DIR": deliver_mount,
-            }
-            spec = SandboxSpec(
-                policy=self._policy,
-                command=command,
-                workspace_dir=lease.workspace_dir,
-                hidden_workspace_entries=WORKSPACE_DRAFT_ENTRIES,
-                env=env,
-                timeout_sec=request.timeout_sec,
-                output_limit_bytes=self._output_limit_bytes,
-                cwd=cwd,
-                name="workspace_shell",
-            )
+            spec, deliver_parts, deliver_mount = await self._prepare_command(request, lease, command)
             result, report = await self._run_command(spec, request)
             changed = await asyncio.to_thread(
                 _scan_deliverables,
@@ -189,6 +161,40 @@ class WorkspaceShellRunner:
                     request.execution_id,
                     type(exc).__name__,
                 )
+
+    async def _prepare_command(
+        self, request: WorkspaceShellRequest, lease: WorkspaceLease, command: tuple[str, ...]
+    ) -> tuple[SandboxSpec, tuple[str, ...], str]:
+        cwd = self._resolve_cwd(request.cwd, lease)
+        deliver_parts: tuple[str, ...] = (WORKSPACE_DELIVER_ROOT, lease.record.execution_id)
+        if request.task_attempt is not None:
+            deliver_parts = (*deliver_parts, task_attempt_directory(request.task_attempt))
+        try:
+            fd = await asyncio.to_thread(
+                _open_dir_no_follow, lease.workspace_dir, deliver_parts, create=True
+            )
+        except (OSError, _UnsafePath) as exc:
+            raise WorkspaceUnavailable("workspace deliver directory is unsafe") from exc
+        else:
+            os.close(fd)
+        deliver_mount = f"{lease.workspace_mount}/{'/'.join(deliver_parts)}"
+        env = {
+            **{str(key): str(value) for key, value in request.env.items()},
+            "SKILL_DATA_DIR": lease.data_mount,
+            "SKILL_OUTPUT_DIR": deliver_mount,
+        }
+        spec = SandboxSpec(
+            policy=self._policy,
+            command=command,
+            workspace_dir=lease.workspace_dir,
+            hidden_workspace_entries=WORKSPACE_DRAFT_ENTRIES,
+            env=env,
+            timeout_sec=request.timeout_sec,
+            output_limit_bytes=self._output_limit_bytes,
+            cwd=cwd,
+            name="workspace_shell",
+        )
+        return spec, deliver_parts, deliver_mount
 
     async def _run_command(
         self, spec: SandboxSpec, request: WorkspaceShellRequest

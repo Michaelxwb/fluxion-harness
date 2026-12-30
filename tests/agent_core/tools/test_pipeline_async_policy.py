@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from muad_agent_core.tools import (
+    PreparedCall,
     PreparedToolCall,
     ToolCall,
     ToolDefinition,
@@ -95,7 +96,7 @@ async def test_gate_runs_before_policy_and_can_short_circuit() -> None:
         ORDER.append("policy")
         return ToolPolicyDecision(allowed=True)
 
-    def gate(prepared: PreparedToolCall, definition: ToolDefinition) -> ToolResult | None:
+    def gate(prepared: PreparedCall) -> None:
         ORDER.append("gate")
         return None
 

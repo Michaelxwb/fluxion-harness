@@ -35,13 +35,13 @@ from muad_agent_runtime.application.conversation_policy import (
     assert_conversation_live,
     conversation_policy_from_settings,
 )
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
 from muad_contracts import RunStatus
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
 
@@ -251,13 +251,12 @@ async def test_expired_conversation_is_hidden_and_unreadable(
     headers = _headers(tenant)
     scope = {
         "user_id": str(tenant.platform_user_id),
-        "agent_id": str(tenant.agent_id),
-        "entry_id": str(ENTRY),
+        "agent_ids": str(tenant.agent_id),
     }
     listing = await client.get(
         f"/internal/webchat/entries/{ENTRY}/conversations",
         headers=headers,
-        params={"user_id": scope["user_id"], "agent_id": scope["agent_id"]},
+        params={"user_id": scope["user_id"], "agent_id": str(tenant.agent_id)},
     )
     assert listing.status_code == 200, listing.text
     ids = {item["conversation_id"] for item in listing.json()["data"]["items"]}

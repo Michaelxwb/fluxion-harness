@@ -28,6 +28,7 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { Tips } from '../../../components/common/Tips';
 import { newRequestId } from '../../../api/client';
 
+import type { ConversationCreationResult } from '../conversationState';
 import { ClientConfigError, acceptedExtensions } from '../clientConfig';
 import { webchatErrorCode } from '../services/webchatApi';
 import type {
@@ -165,6 +166,7 @@ export interface PendingSendActions {
   addFiles(files: readonly File[]): void;
   removeAttachment(localId: string): void;
   /** 发送当前输入：存在未完成尝试时沿用同一消息号（绝不换号）。 */
+  sendDraft(create: () => Promise<ConversationCreationResult>): Promise<PendingSendSnapshot>;
   send(options?: WebchatRequestOptions): Promise<PendingSendSnapshot>;
   /** 重放未完成尝试：同一消息号/幂等键/附件身份（响应未知时的唯一正确动作）。 */
   retry(options?: WebchatRequestOptions): Promise<PendingSendSnapshot>;
@@ -172,6 +174,8 @@ export interface PendingSendActions {
   cancel(): void;
   /** 显式放弃未完成尝试（输入保留可继续编辑，下一次发送用新消息号）。 */
   discard(): void;
+  /** 只在确认删除后释放该会话的输入和发送，普通切换保留原消息身份。 */
+  forgetDeleted(conversationId: string): void;
   reset(): void;
 }
 
@@ -306,8 +310,12 @@ const REJECTED_MESSAGE_CODES = new Set([
   'HUMAN_INPUT_CLOSED'
 ]);
 
-function isRejectedMessage(error: unknown, aborted: boolean): boolean {
-  return !aborted && REJECTED_MESSAGE_CODES.has(webchatErrorCode(error));
+function isRejectedMessage(error: unknown, aborted: boolean, attempt: PendingSendAttempt): boolean {
+  if (aborted) return false;
+  const code = webchatErrorCode(error);
+  const status = (error as { response?: { status?: number } } | null)?.response?.status;
+  return REJECTED_MESSAGE_CODES.has(code) ||
+    (status === 422 && code === 'COMMON_VALIDATION_ERROR' && attempt.uploadIds.length > 0);
 }
 
 /** 稳定错误码：本地显式错误原样上抛，其余（服务端/传输）交给模块 service 收敛。 */
@@ -634,10 +642,12 @@ async function uploadAttachment(
       replyLocale: runtime.deps.replyLocale,
       signal: state.controller.signal
     });
+    if (runtime.dispatch !== state) return 'SEND_ABORTED';
     applyUpload(attachment, uploaded);
     emit(runtime);
     return null;
   } catch (error) {
+    if (runtime.dispatch !== state) return 'SEND_ABORTED';
     const code = dispatchFailureCode(error, state);
     attachment.status = 'FAILED';
     attachment.uploadId = null;
@@ -655,6 +665,7 @@ async function stageAttachments(
   state: DispatchState
 ): Promise<string | null> {
   for (const attachment of pending) {
+    if (runtime.dispatch !== state) return 'SEND_ABORTED';
     const code = await uploadAttachment(runtime, attachment, state);
     if (code !== null) return code;
   }
@@ -729,7 +740,7 @@ async function submitAttempt(
     if (runtime.epoch === epoch) applyAccepted(runtime, attempt, accepted);
   } catch (error) {
     if (runtime.epoch === epoch) {
-      if (isRejectedMessage(error, state.controller.signal.aborted)) {
+      if (isRejectedMessage(error, state.controller.signal.aborted, attempt)) {
         // 退回可编辑输入，在当前输入区展示原因；用户修改后可按新消息发送。
         discard(runtime);
         runtime.inputErrorCode = stableErrorCode(error);
@@ -780,6 +791,24 @@ async function runAttempt(
   }
 }
 
+// 只有发起建会话的这份草稿能跟随创建结果。普通切换会话仍隔离输入和文件。
+async function sendDraft(
+  runtime: PendingSendRuntime,
+  create: () => Promise<ConversationCreationResult>
+): Promise<PendingSendSnapshot> {
+  const { input, epoch } = runtime;
+  if (currentConversationId(runtime) !== null || input.conversationId !== null) {
+    return currentSnapshot(runtime);
+  }
+  const result = await create();
+  if (!result.created || epoch !== runtime.epoch || input !== runtime.input ||
+      input.conversationId !== null || result.conversation.conversation_id !== currentConversationId(runtime)) {
+    return currentSnapshot(runtime);
+  }
+  input.conversationId = result.conversation.conversation_id;
+  return dispatch(runtime, {});
+}
+
 /** 发送与重试共用同一入口：存在未完成尝试就沿用同一消息号（按钮怎么点都不换号）。 */
 function dispatch(
   runtime: PendingSendRuntime,
@@ -801,36 +830,52 @@ function dispatch(
   return settled;
 }
 
-/** 显式放弃尝试：输入保留（可继续编辑），下一次发送用新消息号。 */
-function discard(runtime: PendingSendRuntime): void {
+function releaseAttempt(runtime: PendingSendRuntime): void {
   runtime.epoch += 1;
   runtime.dispatch?.cancel();
+  runtime.dispatch = null;
+  runtime.inFlight = null;
+  runtime.attempt = null;
+  runtime.phase = 'IDLE';
+  runtime.errorCode = null;
+  runtime.errorMessage = null;
+  runtime.outcomeUnknown = false;
+  runtime.expiredUploadIds = [];
+}
+
+/** 显式放弃尝试：输入保留（可继续编辑），下一次发送用新消息号。 */
+function discard(runtime: PendingSendRuntime): void {
   const attempt = runtime.attempt;
   if (attempt !== null) {
     const scope = ensureInputScope(runtime, attempt.conversationId);
     scope.text = attempt.text;
     scope.attachments = attempt.attachments;
   }
-  runtime.attempt = null;
-  runtime.phase = 'IDLE';
-  runtime.errorCode = null;
-  runtime.errorMessage = null;
-  runtime.outcomeUnknown = false;
-  runtime.expiredUploadIds = [];
+  releaseAttempt(runtime);
+  emit(runtime);
+}
+
+function forgetDeleted(runtime: PendingSendRuntime, id: string): void {
+  const { input, attempt, accepted } = runtime;
+  if (input.conversationId !== id && attempt?.conversationId !== id && accepted?.conversation_id !== id) return;
+  if (attempt?.conversationId === id) {
+    releaseAttempt(runtime);
+    for (const file of attempt.attachments) runtime.blobs.delete(file.localId);
+    if (runtime.inputErrorCode === 'SEND_VIEW_CHANGED') runtime.inputErrorCode = null;
+  }
+  if (input.conversationId === id) {
+    for (const file of input.attachments) runtime.blobs.delete(file.localId);
+    runtime.input = { conversationId: null, text: '', attachments: [] };
+    runtime.inputErrorCode = null;
+  }
+  if (accepted?.conversation_id === id) runtime.accepted = null;
   emit(runtime);
 }
 
 function reset(runtime: PendingSendRuntime): void {
-  runtime.epoch += 1;
-  runtime.dispatch?.cancel();
+  releaseAttempt(runtime);
   runtime.input = { conversationId: null, text: '', attachments: [] };
-  runtime.attempt = null;
-  runtime.phase = 'IDLE';
-  runtime.errorCode = null;
-  runtime.errorMessage = null;
   runtime.inputErrorCode = null;
-  runtime.outcomeUnknown = false;
-  runtime.expiredUploadIds = [];
   runtime.accepted = null;
   runtime.blobs.clear();
   emit(runtime);
@@ -850,12 +895,14 @@ export function createPendingSend(deps: PendingSendDeps): PendingSendService {
     setText: (text) => setText(runtime, text),
     addFiles: (files) => addFiles(runtime, files),
     removeAttachment: (localId) => removeAttachment(runtime, localId),
+    sendDraft: (create) => sendDraft(runtime, create),
     send: (options = {}) => dispatch(runtime, options),
     retry: (options = {}) => dispatch(runtime, options),
     cancel() {
       runtime.dispatch?.cancel();
     },
     discard: () => discard(runtime),
+    forgetDeleted: (id) => forgetDeleted(runtime, id),
     reset: () => reset(runtime),
     dispose() {
       runtime.listeners.clear();
@@ -888,10 +935,12 @@ export function usePendingSend(deps: PendingSendDeps): PendingSendHookResult {
       setText: (text: string) => service.setText(text),
       addFiles: (files: readonly File[]) => service.addFiles(files),
       removeAttachment: (localId: string) => service.removeAttachment(localId),
+      sendDraft: service.sendDraft,
       send: (options?: WebchatRequestOptions) => service.send(options),
       retry: (options?: WebchatRequestOptions) => service.retry(options),
       cancel: () => service.cancel(),
       discard: () => service.discard(),
+      forgetDeleted: service.forgetDeleted,
       reset: () => service.reset()
     }),
     [service]

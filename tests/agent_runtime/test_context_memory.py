@@ -835,3 +835,21 @@ async def test_e07_platform_secrets_never_reach_the_model_request_through_memory
     assert text.count("blue") == 1
     assert '"content":{"value":"blue"}' in text
     assert "source_quote" not in text  # 只有受控字段，不整行外带
+
+
+
+def test_a_new_start_invalidates_the_pending_review_result() -> None:
+    from muad_agent_runtime.application.context_builder import _paired_tool_results
+
+    def event(seq: int, kind: str, **data: object) -> CanonicalEvent:
+        return CanonicalEvent(run_id=RUN_ID, seq=seq, event_type=kind, id=uuid.uuid4(), payload_json=data)
+
+    events = [
+        event(1, "ASSISTANT_TURN", tool_calls=[{"id": "a", "name": "execute", "arguments": {}}]),
+        event(2, "TOOL_CALL", tool_call_id="a", outcome={"error_code": "COMMAND_REVIEW_PENDING"},
+              content="pending"),
+        event(3, "TOOL_CALL_STARTED", tool_call_id="a", state="STARTED"),
+    ]
+    assert not _paired_tool_results(events, {}).get(1)
+    events.append(event(4, "TOOL_CALL", tool_call_id="a", preview="approved result"))
+    assert _paired_tool_results(events, {})[1]["a"].content == "approved result"

@@ -20,6 +20,7 @@ from typing import Final, Literal
 
 from fastapi import FastAPI, Request, Response
 from muad_api import AppError, declare_metric, inc_counter, install_metrics
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 API_REQUESTS_METRIC: Final = "console_api_requests_total"
@@ -30,7 +31,6 @@ RESOLVE_DEFINITION_METRIC: Final = "runtime_definition_resolve_total"
 BIND_METRIC: Final = "bind_total"
 # 平台设置（design §3.5 可观测性）：保存结局 + 内部取设置结局。
 PLATFORM_SETTINGS_SAVE_METRIC: Final = "platform_settings_save_total"
-PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
 # CHAT 公开认证（TASK-099）：按 operation（exchange/me/logout）与结局码计数。
 CHAT_AUTH_METRIC: Final = "chat_auth_total"
 # 模型探针（TASK-099）：结论 + 封闭失败原因（池等待与模型失败分开）。

@@ -21,9 +21,9 @@ UnsupportedMedia = Literal["VOICE", "VIDEO", "OTHER"]
 #: 入站审计的三种结局（设计 API-10）。
 InboundAuditOutcome = Literal["RECEIVED", "REJECTED", "FAILED"]
 
-#: 交付审计的三种结局（设计 API-03）。`DELIVERED` 是**终态**：同一产物对同一路由一旦交付成功，
+#: 逐件交付审计结局（设计 API-03）。`DELIVERED` 是**终态**：同一产物对同一路由一旦交付成功，
 #: 该行不再被后续写覆盖（失败重试成功是把同一行从 FAILED 更新成 DELIVERED，不是新增一行）。
-DeliveryAuditOutcome = Literal["DELIVERED", "FAILED", "DEGRADED"]
+DeliveryAuditOutcome = Literal["DELIVERED", "DEGRADED", "FAILED", "UNKNOWN", "CANCELLED"]
 
 
 class PageMeta(ContractModel):
@@ -69,10 +69,11 @@ class AttachmentRef(ContractModel):
     source_channel: ChannelName | None = Field(default=None, min_length=1)
     #: 出站方向必填；入站方向拿不到（AD-1-B）
     artifact_id: UUID | None = None
+    version: int | None = Field(default=None, ge=1)
 
 
 class AttachmentFailure(ContractModel):
-    """一个**没取到**的入站附件：不透明计数键 + 渠道中立原因码。
+    """未取到的入站附件：不透明计数键 + 渠道中立原因码。
 
     字节与原因码都在持有渠道连接的进程里产生（Connector）；上游拿到的仍是渠道中立词汇，
     不需要认识 URL/aes_key，也不能凭它重试取件（键只是 `message_id#index` 的计数标识）。
@@ -81,6 +82,10 @@ class AttachmentFailure(ContractModel):
     key: str = Field(min_length=1)
     code: str = Field(min_length=1)
     media_type: str | None = None
+    #: 整帧拒绝时按实际件数审计，避免按超限数量展开。单件省略以保持已封存快照不变。
+    count: int = Field(default=1, ge=1, exclude_if=lambda value: value == 1)
+    #: 仅数量超限时携带裁决当时的上限。未知值不写入已封存快照。
+    count_limit: int | None = Field(default=None, strict=True, ge=1, exclude_if=lambda value: value is None)
 
 
 class ChannelEnvelope(ContractModel):

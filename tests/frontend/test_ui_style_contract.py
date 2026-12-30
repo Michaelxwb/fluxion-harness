@@ -55,12 +55,13 @@ def test_pages_use_console_page_shell_and_no_raw_colors() -> None:
     assert offenders == [], "颜色必须走 styles/app.css 的 token: " + ", ".join(offenders)
 
     for name in (
-        "pages/PlaceholderPage.tsx",
+        "modules/skill-management/SkillPage.tsx",
         "modules/agent-management/AgentPage.tsx",
         "modules/user-identity/UserPage.tsx",
     ):
         source = _read(SRC / name)
-        assert "PageHeader" in source and "PageSection" in source, f"{name} 必须使用 ConsolePage 骨架"
+        for component in ("PageHeader", "PageSection"):
+            assert re.search(rf"<{component}\b", source), f"{name} 必须使用 ConsolePage 的 {component}"
         assert "PageCard" not in source
 
     remote_table = _read(SRC / "components/common/RemoteTable.tsx")

@@ -8,7 +8,7 @@
 
 import { IconCopy } from '@douyinfe/semi-icons';
 import { Banner, Button, Empty, Skeleton, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { DateTimeText } from '../../../components/common/DateTimeText';
@@ -42,7 +42,8 @@ import {
   type ScheduleDetailState
 } from './taskCenterState';
 import { ScheduleActionsBar } from './ScheduleActionsBar';
-import { formatBytes } from './TaskArtifactList';
+import { ExecutionFailure } from './ExecutionFailure';
+import { deliverySummary, formatBytes } from './TaskArtifactList';
 import { TaskInfoButton, TaskInfoPopover } from './TaskInfoPopover';
 import { formatResult } from './taskResult';
 
@@ -115,37 +116,20 @@ function fileKind(artifact: TaskArtifact): FileKind {
   return 'other';
 }
 
-type DeliveryAggregate = 'delivered' | 'failed' | 'partial' | 'pending' | null;
-
-function deliveryAggregate(artifact: TaskArtifact): DeliveryAggregate {
-  const deliveries = artifact.deliveries;
-  if (deliveries === undefined || deliveries.length === 0) return null;
-  if (deliveries.some((item) => item.status === 'FAILED')) return 'failed';
-  if (deliveries.some((item) => item.status === 'DEGRADED')) return 'partial';
-  if (deliveries.every((item) => item.status === 'DELIVERED')) return 'delivered';
-  return 'pending';
-}
-
-function deliveryAggregateLabel(t: Translate, aggregate: DeliveryAggregate): string | null {
-  if (aggregate === null) return null;
-  if (aggregate === 'delivered') return t('chat.taskCenter.artifact.delivered');
-  if (aggregate === 'failed') return t('chat.taskCenter.artifact.deliveryFailed');
-  if (aggregate === 'partial') return t('chat.taskCenter.artifact.partiallyDelivered');
-  return t('chat.taskCenter.artifact.pending');
-}
-
-function uniqueDeliveries(artifacts: readonly TaskArtifact[]): TaskArtifactDelivery[] {
-  const map = new Map<string, TaskArtifactDelivery>();
+function uniqueDeliveries(artifacts: readonly TaskArtifact[]) {
+  const targets = new Map<string, TaskArtifactDelivery[]>();
   for (const artifact of artifacts) {
     for (const delivery of artifact.deliveries ?? []) {
-      map.set(delivery.target_key, delivery);
+      const group = targets.get(delivery.target_key);
+      if (group) group.push(delivery);
+      else targets.set(delivery.target_key, [delivery]);
     }
   }
-  return [...map.values()];
-}
-
-function deliveryTargetLabel(delivery: TaskArtifactDelivery): string {
-  return delivery.target_label ?? '—';
+  return Array.from(targets, ([key, group]) => ({
+    key,
+    label: group[0].target_label,
+    summary: deliverySummary(group)
+  }));
 }
 
 function RunFileList(props: {
@@ -160,8 +144,7 @@ function RunFileList(props: {
   return (
     <ul className="chat-task-run-files" data-testid="chat-task-artifacts">
       {props.artifacts.map((artifact) => {
-        const aggregate = deliveryAggregate(artifact);
-        const aggregateLabel = deliveryAggregateLabel(t, aggregate);
+        const delivery = deliverySummary(artifact.deliveries);
         const entry = props.downloads.entries[artifact.artifact_id] ?? IDLE_ARTIFACT_DOWNLOAD;
         const kind = t(FILE_KIND_KEYS[fileKind(artifact)]);
         return (
@@ -178,12 +161,12 @@ function RunFileList(props: {
               <strong title={artifact.name}>{artifact.name}</strong>
               <span className="chat-task-run-file-meta">
                 {kind} · {formatBytes(artifact.size)}
-                {aggregateLabel === null ? null : (
+                {delivery === null ? null : (
                   <span
-                    className={`chat-task-run-file-delivery is-${aggregate ?? 'none'}`}
+                    className={`chat-task-run-file-delivery is-${delivery.tone}`}
                     data-testid="chat-task-artifact-delivery"
                   >
-                    {aggregateLabel}
+                    {t(delivery.key)}
                   </span>
                 )}
               </span>
@@ -303,6 +286,25 @@ function executionAsFire(execution: ExecutionState): FireItem | null {
   };
 }
 
+function ExecutionFeedback(props: { execution: ExecutionState; onRetry(): void }) {
+  const { t } = useTranslation();
+  if (props.execution.phase === 'LOADING') {
+    return <Skeleton placeholder={<Skeleton.Paragraph rows={4} />} loading />;
+  }
+  if (props.execution.phase !== 'ERROR') return null;
+  return (
+    <div className="chat-task-center-error" data-testid="chat-task-execution-load-error">
+      <Banner type="danger" closeIcon={null} description={t('chat.taskCenter.execution.loadFailed')} />
+      <Button size="small" data-testid="chat-task-execution-retry" onClick={props.onRetry}>
+        {t('chat.taskCenter.list.retry')}
+      </Button>
+      <span className="chat-task-center-error-code">
+        {t('chat.taskCenter.error.codeSuffix', { code: props.execution.errorCode })}
+      </span>
+    </div>
+  );
+}
+
 function RunDetail(props: {
   fire: FireItem | null;
   execution: ExecutionState;
@@ -312,11 +314,12 @@ function RunDetail(props: {
 }) {
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const fire = props.fire ?? executionAsFire(props.execution);
-  if (fire === null) {
-    return <Empty description={t('chat.taskCenter.detail.selectRun')} />;
-  }
   const execution = props.execution;
+  const feedback = <ExecutionFeedback execution={execution} onRetry={props.onRetry} />;
+  const fire = props.fire ?? executionAsFire(execution);
+  if (fire === null) {
+    return execution.executionId ? feedback : <Empty description={t('chat.taskCenter.detail.selectRun')} />;
+  }
   const waiting = execution.detail;
   const result = waiting === null ? '' : resultText(waiting.result);
   const copyResult = async () => {
@@ -340,24 +343,7 @@ function RunDetail(props: {
         <RunStatusTag fire={fire} />
       </header>
 
-      {execution.phase === 'LOADING' ? (
-        <Skeleton placeholder={<Skeleton.Paragraph rows={4} />} loading />
-      ) : null}
-      {execution.phase === 'ERROR' ? (
-        <div className="chat-task-center-error" data-testid="chat-task-execution-load-error">
-          <Banner
-            type="danger"
-            closeIcon={null}
-            description={t('chat.taskCenter.execution.loadFailed')}
-          />
-          <Button size="small" data-testid="chat-task-execution-retry" onClick={props.onRetry}>
-            {t('chat.taskCenter.list.retry')}
-          </Button>
-          <span className="chat-task-center-error-code">
-            {t('chat.taskCenter.error.codeSuffix', { code: execution.errorCode })}
-          </span>
-        </div>
-      ) : null}
+      {feedback}
       {execution.phase === 'READY' && waiting !== null ? (
         <>
           <div
@@ -388,12 +374,9 @@ function RunDetail(props: {
             </p>
             <ExecutionWait detail={waiting} />
           </div>
-          {waiting.error_code === null ? null : (
-            <div className="chat-task-execution-error" data-testid="chat-task-execution-error" role="alert">
-              {t('chat.taskCenter.execution.failure', {
-                code: waiting.error_code,
-                message: waiting.error_message ?? ''
-              })}
+          {waiting.status === 'FAILED' ? (
+            <div className="chat-task-execution-error" data-testid="chat-task-execution-error">
+              <ExecutionFailure detail={waiting} />
               {waiting.failure_class === null ? null : (
                 <span className="chat-task-execution-failure-class">
                   {t('chat.taskCenter.execution.failureClass', {
@@ -402,7 +385,7 @@ function RunDetail(props: {
                 </span>
               )}
             </div>
-          )}
+          ) : null}
           <h3 className="chat-task-run-section-title">{t('chat.taskCenter.detail.runFiles')}</h3>
           <RunFileList
             artifacts={waiting.result_artifacts}
@@ -448,26 +431,10 @@ function RunDeliveryList(props: { artifacts: readonly TaskArtifact[] }) {
     <section className="chat-task-run-delivery" data-testid="chat-task-run-delivery">
       <h3 className="chat-task-run-section-title">{t('chat.taskCenter.detail.runDelivery')}</h3>
       <ul>
-        {deliveries.slice(0, 3).map((delivery) => (
-          <li key={delivery.target_key}>
-            <span>{deliveryTargetLabel(delivery)}</span>
-            <span
-              className={
-                delivery.status === 'DELIVERED'
-                  ? 'is-delivered'
-                  : delivery.status === 'FAILED'
-                    ? 'is-failed'
-                    : 'is-pending'
-              }
-            >
-              {delivery.status === 'DELIVERED'
-                ? t('chat.taskCenter.artifact.delivered')
-                : delivery.status === 'FAILED'
-                  ? t('chat.taskCenter.artifact.deliveryFailed')
-                  : delivery.status === 'DEGRADED'
-                    ? t('chat.taskCenter.artifact.partiallyDelivered')
-                    : t('chat.taskCenter.artifact.pending')}
-            </span>
+        {deliveries.slice(0, 3).map(({ key, label, summary }) => (
+          <li key={key}>
+            <span>{label ?? '—'}</span>
+            {summary && <span className={`is-${summary.tone}`}>{t(summary.key)}</span>}
           </li>
         ))}
       </ul>
@@ -497,19 +464,19 @@ function ScheduleMetrics(props: { state: ScheduleDetailState }) {
   const last = detail.last_fire;
   const execution = props.state.execution.detail;
   const deliveries = execution === null ? [] : uniqueDeliveries(execution.result_artifacts);
-  const delivered = deliveries.filter((item) => item.status === 'DELIVERED').length;
+  const delivery = deliverySummary(execution?.result_artifacts.flatMap((file) => file.deliveries ?? []));
   const deliveryValue =
     deliveries.length > 0
-      ? `${deliveries[0].target_label ?? t('chat.taskCenter.detail.deliveryTargets')} · ${deliveries.length}`
+      ? `${deliveries[0].label ?? t('chat.taskCenter.detail.deliveryTargets')} · ${deliveries.length}`
       : detail.delivery_intent === 'PUSH'
         ? t('chat.taskCenter.detail.delivery.PUSH')
         : t('chat.taskCenter.detail.keepInTask');
   const deliveryNote =
-    deliveries.length === 0
+    delivery === null
       ? null
-      : delivered === deliveries.length
+      : delivery.tone === 'delivered'
         ? t('chat.taskCenter.detail.allDelivered')
-        : t('chat.taskCenter.detail.partialDelivered');
+        : t(delivery.key);
   const recent = props.state.fires.items;
   const abnormal = recent.filter((fire) => runDisplayStatus(fire) !== 'SUCCESS').length;
   const runNote =
@@ -822,37 +789,11 @@ export function ScheduleDetailPanel(props: ScheduleDetailPanelProps) {
   const [techOpen, setTechOpen] = useState(false);
   const notFound = isNotFoundCode(state.errorCode) && state.detail === null;
   const firstLoad = state.phase === 'LOADING' && state.detail === null;
-  const selectedFire =
-    state.fires.items.find((fire) => fire.fire_id === selectedFireId) ?? null;
-
-  useEffect(() => {
-    const items = state.fires.items;
-    if (items.length === 0) {
-      if (selectedFireId !== null) setSelectedFireId(null);
-      return;
-    }
-    if (selectedFireId !== null && items.some((fire) => fire.fire_id === selectedFireId)) {
-      return;
-    }
-    const byExecution =
-      state.execution.executionId === null
-        ? undefined
-        : items.find((fire) => fire.execution_id === state.execution.executionId);
-    const next =
-      byExecution ?? items.find((fire) => fire.execution_id !== null) ?? items[0];
-    setSelectedFireId(next.fire_id);
-    if (next.execution_id !== null && state.execution.executionId !== next.execution_id) {
-      props.onOpenExecution(next.execution_id);
-    } else if (next.execution_id === null && state.execution.executionId !== null) {
-      props.onCloseExecution();
-    }
-  }, [
-    state.fires.items,
-    state.execution.executionId,
-    selectedFireId,
-    props.onOpenExecution,
-    props.onCloseExecution
-  ]);
+  const { items } = state.fires;
+  const selectedFire = state.execution.executionId === null
+    ? items.find((fire) => fire.fire_id === selectedFireId && fire.execution_id === null) ??
+      items.find((fire) => fire.execution_id === null)
+    : items.find((fire) => fire.execution_id === state.execution.executionId);
 
   return (
     <section
@@ -971,7 +912,7 @@ export function ScheduleDetailPanel(props: ScheduleDetailPanelProps) {
           <div className="chat-task-detail-split">
             <FireHistory
               fires={state.fires}
-              selectedFireId={selectedFireId}
+              selectedFireId={selectedFire?.fire_id ?? null}
               onSelect={(fire) => {
                 setSelectedFireId(fire.fire_id);
                 if (fire.execution_id === null) {
@@ -988,7 +929,7 @@ export function ScheduleDetailPanel(props: ScheduleDetailPanelProps) {
                 <Skeleton placeholder={<Skeleton.Paragraph rows={6} />} loading />
               ) : (
                 <RunDetail
-                  fire={selectedFire}
+                  fire={selectedFire ?? null}
                   execution={state.execution}
                   downloads={props.downloads}
                   onDownloadArtifact={props.onDownloadArtifact}

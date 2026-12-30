@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from muad_api import ApiResponse, AppError, inc_counter, ok
 from muad_api.context import current_locale
 from muad_api.error_codes import ErrorCode
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 from muad_contracts import (
     AdmissionMaterialsRequest,
     ResolveCredentialsRequest,
@@ -33,7 +34,6 @@ from ..application.usage_export import ROW_LIMIT, export_window, make_usage_work
 from ..infrastructure.db import get_session
 from ..infrastructure.repositories.usage_query import export_rows
 from ..metrics import (
-    PLATFORM_SETTINGS_FETCH_METRIC,
     RESOLVE_DEFINITION_METRIC,
     count_outcome,
 )

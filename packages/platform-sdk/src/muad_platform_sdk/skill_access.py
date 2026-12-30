@@ -12,7 +12,7 @@ from enum import StrEnum
 from typing import Any, cast
 
 import httpx
-from muad_common.redis_client import create_redis_client
+from muad_common.redis_client import create_redis_client, split_cluster_seeds
 from redis.exceptions import RedisClusterException, RedisError
 
 from .adapter import MSSAdapter, PlatformAdapterRegistry
@@ -142,6 +142,20 @@ class PlatformSessionReport:
         )
 
 
+def failed_platform_keys(report: Mapping[str, object] | None) -> tuple[str, ...]:
+    """按报告顺序返回明确失败的平台，未检查和部分缺失都不推定为失败。"""
+    platforms = report.get("platforms") if isinstance(report, Mapping) else None
+    if not isinstance(platforms, list):
+        return ()
+    failed: dict[str, None] = {}
+    for item in platforms:
+        if isinstance(item, Mapping) and item.get("available") is False:
+            key = item.get("key")
+            if isinstance(key, str) and key:
+                failed[key] = None
+    return tuple(failed)
+
+
 class PlatformScope(StrEnum):
     SELECTED = "SELECTED"
     NONE = "NONE"
@@ -184,9 +198,7 @@ class SkillPlatformAccess:
             create_redis_client(
                 context.redis_url,
                 mode=context.redis_mode,
-                seeds=[
-                    item.strip() for item in (context.redis_cluster_seeds or "").split(",") if item.strip()
-                ],
+                seeds=split_cluster_seeds(context.redis_cluster_seeds),
             )
             if context.redis_url
             else None

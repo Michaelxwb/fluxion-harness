@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.model import ModelMessage, ModelRole
 from muad_agent_worker.application.agentic.run import ResumeState
@@ -29,11 +29,13 @@ from muad_agent_worker.application.human_interactions import (
 )
 from muad_agent_worker.application.schedule_lifecycle import ExecutionService, ScheduleService
 from muad_agent_worker.application.task_events import EntityType
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import (
     TaskExecution,
     TaskExecutionCheckpoint,
     TaskHumanInteraction,
 )
+from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
 from muad_agent_worker.worker.agentic_executor import _with_human_answer
 from muad_agent_worker.worker.claimer import TaskClaimer
 from muad_agent_worker.worker.human_timeouts import (
@@ -43,7 +45,7 @@ from muad_agent_worker.worker.human_timeouts import (
 )
 from muad_contracts import CancelScope, HumanRespondRequest
 
-from agent_worker.conftest import TenantContext
+from agent_worker.conftest import RecordingNotifier, TenantContext
 from agent_worker.helpers import fetch_events, fetch_task, internal_service_headers, persist_task
 from agent_worker.test_scheduled_v2_lifecycle import (
     AGENT,
@@ -152,7 +154,7 @@ def respond_headers(
     tenant: TenantContext,
     *,
     actor: uuid.UUID = OWNER,
-    agent: uuid.UUID | None = None,
+    agent: uuid.UUID | None = AGENT,
     key: str | None = None,
 ) -> dict[str, str]:
     extra = {"X-Actor-User-Id": str(actor), "Idempotency-Key": key or f"answer-{uuid.uuid4()}"}
@@ -224,7 +226,8 @@ async def test_answer_closes_both_sides_in_one_transaction(
 
 
 async def test_same_answer_replays_first_result_and_changed_answer_conflicts(
-    client: AsyncClient, tenant: TenantContext
+    client: AsyncClient, tenant: TenantContext,
+    notifier: RecordingNotifier,
 ) -> None:
     seed = await seed_human(tenant)
     first = await answer(client, tenant, seed)
@@ -241,6 +244,7 @@ async def test_same_answer_replays_first_result_and_changed_answer_conflicts(
     execution = await read_execution(tenant, seed.execution_id)
     assert execution.lease_epoch == epoch, "重放/冲突都不推进 epoch"
     assert (await read_interaction(tenant, seed.interaction_id)).response_json == ANSWER
+    assert notifier.calls == ["claim"]
 
 
 async def test_answer_rejects_expected_task_mismatch_before_resuming(
@@ -273,7 +277,8 @@ async def test_answer_requires_owner_and_agent(client: AsyncClient, tenant: Tena
         json={"response": ANSWER},
         headers=internal_service_headers(
             f"{tenant.tenant_id}-other",
-            **{"X-Actor-User-Id": str(OWNER), "Idempotency-Key": f"answer-{uuid.uuid4()}"},
+            **{"X-Actor-User-Id": str(OWNER), "X-Agent-Id": str(AGENT),
+               "Idempotency-Key": f"answer-{uuid.uuid4()}"},
         ),
     )
     assert other_tenant.status_code == 404, "跨租户与不存在同形"
@@ -642,3 +647,108 @@ def test_respond_fingerprint_action_ignores_absent_default_task_id() -> None:
         HumanRespondRequest(response=ANSWER, expected_task_id=expected)
     )
     assert current == {"response": ANSWER, "expected_task_id": str(expected)}
+
+
+async def test_revoke_one_of_three_blocks_new_and_replayed_answers(
+    client: AsyncClient, tenant: TenantContext, notifier: RecordingNotifier,
+) -> None:
+    unanswered, answered = await seed_human(tenant), await seed_human(tenant)
+    other = f"{uuid.uuid4()},{uuid.uuid4()}"
+    original = f"{AGENT},{other}"
+
+    async def submit(seed: HumanSeed, grants: str) -> Response:
+        auth = respond_headers(tenant, key=f"answer-{seed.interaction_id}", agent=None)
+        auth["X-Caller-Service"] = "muad-im-gateway"
+        return await client.post(
+            f"/internal/human-interactions/{seed.interaction_id}/respond",
+            headers=auth, params={"agent_ids": grants}, json={"response": ANSWER},
+        )
+
+    first = await submit(answered, original)
+    assert first.status_code == 200
+    for question in (unanswered, answered):
+        denied = await submit(question, other)
+        assert denied.status_code == 403 and denied.json()["code"] == "TASK_ACCESS_DENIED"
+        assert "execution_id" not in denied.text and "interaction_id" not in denied.text
+    restored = await submit(answered, str(AGENT))
+    assert restored.status_code == 200 and restored.json()["data"] == first.json()["data"]
+    assert (await read_execution(tenant, unanswered.execution_id)).status == WAITING_HUMAN
+    assert (await read_interaction(tenant, unanswered.interaction_id)).status == OPEN
+    assert (await read_execution(tenant, answered.execution_id)).resume_count == 1
+    assert await human_events(tenant, unanswered.interaction_id) == []
+    assert len(await human_events(tenant, answered.interaction_id)) == 1
+    assert notifier.calls == ["claim"]
+    async with tenant.session_factory() as session:
+        assert list(await session.scalars(
+            sa.select(TaskSubmission.task_id).where(TaskSubmission.tenant_id == tenant.tenant_id)
+        )) == [answered.execution_id]
+
+
+async def test_answer_requires_explicit_scope_and_honors_single_agent_restriction(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    seed = await seed_human(tenant)
+    path = f"/internal/human-interactions/{seed.interaction_id}/respond"
+    missing = await answer(client, tenant, seed, agent=None)
+    assert missing.status_code == 403
+    auth = {**respond_headers(tenant), "X-Caller-Service": "muad-im-gateway"}
+    for grants in (None, "", "invalid", str(uuid.uuid4())):
+        result = await client.post(
+            path, headers=auth, params={"agent_ids": grants} if grants is not None else {},
+            json={"response": ANSWER},
+        )
+        assert result.status_code in {403, 422}
+    assert (await read_interaction(tenant, seed.interaction_id)).status == OPEN
+    assert (await read_execution(tenant, seed.execution_id)).resume_count == 0
+
+
+@pytest.mark.parametrize("change", ["deleted", "owner", "agent"])
+async def test_replay_checks_current_interaction_after_single_initial_read(
+    client: AsyncClient, tenant: TenantContext, change: str
+) -> None:
+    seed = await seed_human(tenant)
+    key = f"answer-{seed.interaction_id}"
+    reads: list[tuple[bool, bool]] = []
+
+    def capture(_conn: sa.Connection, _cur: object, sql: str, *_args: object) -> None:
+        if sql.startswith("SELECT") and "FROM task.task_human_interaction" in sql:
+            reads.append(("FOR UPDATE" in sql, "owner_user_id" in sql))
+
+    engine = get_engine().sync_engine
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        first = await answer(client, tenant, seed, key=key)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+    assert first.status_code == 200
+    # 首读、任务树锁后的复核、事件分配序号的 ID 锁。核属复用前两条查询。
+    assert reads == [(False, True), (True, True), (True, False)]
+    update = sa.update(TaskHumanInteraction).where(TaskHumanInteraction.id == seed.interaction_id)
+    async with tenant.session_factory.begin() as db:
+        await db.execute({
+            "deleted": update.values(is_deleted=True),
+            "owner": update.values(owner_user_id=uuid.uuid4()),
+            "agent": update.values(agent_id=uuid.uuid4()),
+        }[change])
+    replay = await answer(client, tenant, seed, key=key)
+    assert replay.status_code == (404 if change == "deleted" else 403)
+    assert "execution_id" not in replay.text
+    assert (await read_execution(tenant, seed.execution_id)).resume_count == 1
+
+
+@pytest.mark.parametrize("change", ["owner", "agent"])
+async def test_answer_cannot_requeue_a_mismatched_execution(
+    client: AsyncClient, tenant: TenantContext, notifier: RecordingNotifier, change: str,
+) -> None:
+    seed = await seed_human(tenant)
+    update = sa.update(TaskExecution).where(TaskExecution.id == seed.execution_id)
+    async with tenant.session_factory.begin() as session:
+        await session.execute(
+            update.values(actor_user_id=uuid.uuid4()) if change == "owner"
+            else update.values(agent_id=uuid.uuid4())
+        )
+    rejected = await answer(client, tenant, seed)
+    assert rejected.status_code == 404
+    assert (await read_interaction(tenant, seed.interaction_id)).status == OPEN
+    assert (await read_execution(tenant, seed.execution_id)).resume_count == 0
+    assert not notifier.calls

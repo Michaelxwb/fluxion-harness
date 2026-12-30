@@ -1,26 +1,8 @@
-"""Task-owned 异步结果的水位：**按 `call_id` 逐条推进**，补扫与恢复共用同一份事实。
-
-五条口径（design §3.1.5「ASYNC 竞态协议」、§3.2.4 工具级挂起）：
-
-- **每个调用一条水位**：`wait_payload_json.operations[]` 的每一项只描述一个 `call_id`，
-  `status`/`receipt_seq`/`consumed_event_id` 各自独立。没有全局水位，所以一个乱序早到的
-  结果不会把别的调用一起跳过；一个还没到的结果也不会被别人的终态掩盖。
-- **就绪以 Task-owned 收件箱为准**：`view.result` 存在就是结果已到。operation 行的状态列
-  可能停在 `RESULT_RECEIVED`/`MATERIALIZED`（结果到达与物化是两件事），拿它判"未就绪"
-  会让执行永远等下去。
-- **重复结果按 `event_id` 幂等**：同一个 `event_id` 推进多少次都得到同一水位；
-  `receipt_seq` 只增不减，迟到的旧结果不会把水位推回去。
-- **调用身份唯一**：崩后按 `source_tool_call_id` 找回 operation（重提交由 Runtime 幂等返回
-  同一行），`input_hash` 由 Runtime 比对——换参数是显式 `TOOL_OPERATION_INPUT_MISMATCH`，
-  绝不静默开第二个业务调用。
-- **只计算、不写行**：写水位的是 Worker 自己的事务（`WorkerLoop._wait` 的等待状态、
-  `AsyncResultSweeper` 的补扫推进），本模块只做有界读与纯计算。
-"""
+"""Worker 异步操作的消费水位。初读、等待前检查、补扫与恢复共用同一合并规则。"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -30,10 +12,9 @@ from muad_contracts import (
     TaskToolOperationList,
     TaskToolOperationRecoveryView,
     TaskToolOperationView,
-    TerminalStatus,
 )
 
-from ...infrastructure.task_operation_client import PAGE_SIZE
+from ...infrastructure.task_operation_client import PAGE_SIZE, TaskOperationError, operation_result_content
 from .suspension import TERMINAL_OPERATION_VALUES, pending_payload
 
 
@@ -65,37 +46,6 @@ class OperationReader(Protocol):
     ) -> TaskToolOperationList: ...
 
 
-def operation_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    """把模型 `execute` 参数收敛为操作执行参数：只保留 `input`/`argv`。"""
-    raw_input = arguments.get("input")
-    raw_argv = arguments.get("argv")
-    return {
-        "input": dict(raw_input) if isinstance(raw_input, Mapping) else {},
-        "argv": (
-            list(raw_argv)
-            if isinstance(raw_argv, Sequence) and not isinstance(raw_argv, (str, bytes))
-            else []
-        ),
-    }
-
-
-@dataclass(frozen=True, slots=True)
-class DeclaredCall:
-    """模型回合里声明过的一次工具调用（`task_event.ASSISTANT_TURN.tool_calls[]` 的一条）。
-
-    `completed` 为假说明这一回合**没有**对应的 tool 结果事件——提交后、回合收口前就崩了，
-    调用是否已经落到 Runtime 未知。这条路径必须按调用身份重提交（幂等 + `input_hash` 复检），
-    绝不能假定"没记录就是没发生"。
-    """
-
-    call_id: str
-    tool_name: str
-    arguments: Mapping[str, Any]
-    completed: bool = False
-    prepared: bool = False
-    prepared_args_hash: str | None = None
-
-
 def watermarks_from_payload(payload: Mapping[str, Any] | None) -> tuple[OperationWatermark, ...]:
     """从落库的 `wait_payload_json` 读回每个调用自己的水位。
 
@@ -118,7 +68,7 @@ def payload_from_watermarks(watermarks: Sequence[OperationWatermark]) -> dict[st
 
 
 def settled(watermark: OperationWatermark) -> bool:
-    """这一条调用是否已经拿到终态（`LATE` 也算终态：执行已收口，只登记不恢复）。"""
+    """调用已收到有效结果或确认取消。"""
     return watermark.status.value in TERMINAL_OPERATION_VALUES
 
 
@@ -127,59 +77,98 @@ def all_settled(watermarks: Sequence[OperationWatermark]) -> bool:
     return bool(watermarks) and all(settled(item) for item in watermarks)
 
 
-def watermark_of(view: TaskToolOperationView) -> OperationWatermark:
-    """operation 读模型 → 该调用自己的水位（结果没到就是 operation 当前状态）。"""
+def _conflict(reason: str) -> TaskOperationError:
+    return TaskOperationError(reason, code="TOOL_RESULT_BINDING_MISMATCH")
+
+
+def merge_watermark(previous: OperationWatermark, incoming: OperationWatermark) -> OperationWatermark:
+    """对账持久水位与新事实。墓碑可以没有收件，不能抹去已经消费的证据。"""
+    if previous.call_id != incoming.call_id or previous.operation_id != incoming.operation_id:
+        raise _conflict("operation identity changed")
+    if incoming.receipt_seq and incoming.receipt_seq == previous.receipt_seq:
+        if (incoming.consumed_event_id, incoming.status) != (previous.consumed_event_id, previous.status):
+            raise _conflict("conflicting operation receipt")
+        return previous
+    if previous.status is OperationStatus.CANCELLED:
+        return previous
+    if incoming.status is OperationStatus.CANCELLED and not incoming.receipt_seq:
+        return previous.model_copy(update={"status": OperationStatus.CANCELLED})
+    if incoming.receipt_seq <= previous.receipt_seq:
+        return previous
+    if previous.consumed_event_id is not None and incoming.consumed_event_id == previous.consumed_event_id:
+        raise _conflict("operation event sequence changed")
+    return incoming
+
+
+def watermark_of(
+    view: TaskToolOperationView, previous: OperationWatermark | None = None,
+) -> OperationWatermark:
+    """只有实际收件或已确认取消才能结束等待。迟到回执只留在 Runtime 收件箱。"""
     result = view.result
-    if result is None:
-        return OperationWatermark(
-            operation_id=view.operation_id,
-            call_id=view.source_tool_call_id,
-            status=view.status,
-        )
-    return OperationWatermark(
-        operation_id=view.operation_id,
-        call_id=view.source_tool_call_id,
-        status=_settled_status(result.late, result.terminal_status),
-        receipt_seq=result.task_event_seq,
-        consumed_event_id=result.event_id,
+    late = view.status is OperationStatus.LATE or (result is not None and result.late)
+    status, sequence, event = view.status, 0, None
+    if late:
+        if view.cancel_requested:
+            status = OperationStatus.CANCELLED
+        elif status is not OperationStatus.CANCELLED:
+            status = OperationStatus.LATE
+    elif result is not None:
+        if status is OperationStatus.CANCELLED and result.terminal_status.value != status.value:
+            raise _conflict("result contradicts cancellation")
+        status = OperationStatus(result.terminal_status.value)
+        sequence, event = result.task_event_seq, result.event_id
+    elif status in (OperationStatus.COMPLETED, OperationStatus.FAILED):
+        raise _conflict("terminal operation has no receipt")
+    current = OperationWatermark(
+        operation_id=view.operation_id, call_id=view.source_tool_call_id, status=status,
+        receipt_seq=sequence, consumed_event_id=event,
     )
+    return current if previous is None else merge_watermark(previous, current)
 
 
-def _settled_status(late: bool, terminal: TerminalStatus) -> OperationStatus:
-    """结果事实 → 水位状态：迟到一律记 `LATE`，否则取结果自身的终态。"""
-    return OperationStatus.LATE if late else OperationStatus(terminal.value)
+def result_content(view: TaskToolOperationView, mark: OperationWatermark) -> str | None:
+    """按已接受事件取正文。取消墓碑使用稳定错误码，不合成事件或确认未知写入。"""
+    if mark.status is OperationStatus.CANCELLED:
+        return '{"error": {"code": "TASK_CANCELLED", "message": "异步任务已取消"}}'
+    if not settled(mark):
+        return None
+    if view.result is None or view.result.late or view.result.event_id != mark.consumed_event_id:
+        raise _conflict("missing accepted operation receipt")
+    return operation_result_content(view.result)
+
+
+def verify_bindings(
+    watermarks: Sequence[OperationWatermark], views: Mapping[str, TaskToolOperationView],
+) -> None:
+    """在任何补建或推进之前，按调用和操作两个方向校验。"""
+    by_id = {mark.operation_id: mark.call_id for mark in watermarks}
+    if len(by_id) != len(watermarks) or len({mark.call_id for mark in watermarks}) != len(watermarks):
+        raise _conflict("duplicate operation watermark")
+    for key, view in views.items():
+        if key != view.source_tool_call_id or by_id.get(view.operation_id, key) != key:
+            raise _conflict("operation call changed")
+    for mark in watermarks:
+        current = views.get(mark.call_id)
+        if current is not None and mark.operation_id != current.operation_id:
+            raise _conflict("call operation changed")
 
 
 def advance_watermarks(
-    watermarks: Sequence[OperationWatermark],
-    views: Mapping[str, TaskToolOperationView],
+    watermarks: Sequence[OperationWatermark], views: Mapping[str, TaskToolOperationView],
 ) -> tuple[OperationWatermark, ...]:
-    """按 `call_id` 逐条推进水位；缺失/未就绪的调用原地不动，`receipt_seq` 只增不减。"""
-    advanced: list[OperationWatermark] = []
-    for watermark in watermarks:
-        view = views.get(watermark.call_id)
-        if view is None or view.result is None:
-            advanced.append(watermark)
-            continue
-        candidate = watermark_of(view)
-        if candidate.receipt_seq < watermark.receipt_seq:
-            advanced.append(watermark)
-            continue
-        advanced.append(
-            watermark.model_copy(
-                update={
-                    "status": candidate.status,
-                    "receipt_seq": candidate.receipt_seq,
-                    "consumed_event_id": candidate.consumed_event_id,
-                }
-            )
-        )
-    return tuple(advanced)
+    """只推进本次等待的集合，不扩大到历史操作。"""
+    verify_bindings(watermarks, views)
+    return tuple(
+        watermark_of(found, mark) if (found := views.get(mark.call_id)) is not None else mark
+        for mark in watermarks
+    )
 
 
 def views_by_call(views: Sequence[TaskToolOperationView]) -> dict[str, TaskToolOperationView]:
-    """按调用身份索引：`call_id` 是水位与恢复的共同键（design §3.5.3 末条）。"""
-    return {view.source_tool_call_id: view for view in views}
+    indexed = {view.source_tool_call_id: view for view in views}
+    if len(indexed) != len(views) or len({view.operation_id for view in views}) != len(views):
+        raise _conflict("duplicate operation or call")
+    return indexed
 
 
 async def read_operations(
@@ -188,26 +177,60 @@ async def read_operations(
     tenant_id: str,
     actor_user_id: UUID,
     execution_id: UUID,
+    waiting: Sequence[OperationWatermark] = (),
+    on_page: Callable[[], None] | None = None,
 ) -> dict[str, TaskToolOperationView]:
-    """按 owner 读该执行的全部 operation（一页有界；读不全按未就绪处理，保守正确）。"""
-    listing: TaskToolOperationList = await operations.list_operations(
-        tenant_id=tenant_id,
-        actor_user_id=actor_user_id,
-        execution_id=execution_id,
-        page=1,
-        page_size=PAGE_SIZE,
-    )
-    return views_by_call(listing.items)
+    """恢复读取全部。等待前检查和补扫只保留原集合，仍验证每个已读页的身份与连续性。"""
+    wanted = {mark.call_id: mark.operation_id for mark in waiting}
+    ids = set(wanted.values())
+    if len(wanted) != len(waiting) or len(ids) != len(waiting):
+        raise _conflict("duplicate operation watermark")
+    calls: set[str] = set()
+    seen: set[UUID] = set()
+    found: dict[str, TaskToolOperationView] = {}
+    total = None
+    page = 1
+    while True:
+        listing = await operations.list_operations(
+            tenant_id=tenant_id, actor_user_id=actor_user_id, execution_id=execution_id,
+            page=page, page_size=PAGE_SIZE,
+        )
+        if total is None:
+            total = listing.total
+        if (
+            listing.page != page or listing.page_size != PAGE_SIZE or listing.total != total
+            or len(listing.items) != min(PAGE_SIZE, total - len(seen))
+        ):
+            raise _conflict("inconsistent operation page")
+        for call, view in views_by_call(listing.items).items():
+            key = view.operation_id
+            if view.owner.task_execution_id != execution_id:
+                raise _conflict("operation owner changed")
+            if call in calls or key in seen:
+                raise _conflict("duplicate operation or call")
+            calls.add(call)
+            seen.add(key)
+            if wanted and (call in wanted or key in ids) and wanted.get(call) != key:
+                raise _conflict("operation identity changed")
+            if not wanted or call in wanted:
+                found[call] = view
+        if on_page is not None:
+            on_page()
+        if len(seen) == total or (wanted and len(found) == len(wanted)):
+            return found
+        page += 1
 
 
 __all__ = [
-    "DeclaredCall",
     "OperationReader",
     "advance_watermarks",
     "all_settled",
+    "merge_watermark",
     "payload_from_watermarks",
+    "result_content",
     "read_operations",
     "settled",
+    "verify_bindings",
     "views_by_call",
     "watermark_of",
     "watermarks_from_payload",

@@ -25,7 +25,6 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from muad_agent_runtime.api.deps import get_platform_settings_client, get_resolve_client
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.main import app as runtime_app
 from muad_api import AppError
 from muad_api.security import INTERNAL_SERVICE_HEADER
@@ -40,6 +39,7 @@ from muad_contracts import (
     ResolvedModel,
     RunRequest,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
     ADMISSION_EXECUTION_STATUS_HEADER,
@@ -48,6 +48,8 @@ from muad_contracts.webchat import (
     ADMISSION_RUN_STATUS_HEADER,
 )
 from muad_im_gateway.application.runtime_client import RuntimeClient
+
+from tests.stop_command import stop_command
 
 pytestmark = pytest.mark.integration
 
@@ -230,11 +232,34 @@ def _sse_response(admission: dict[str, str] | None = None) -> httpx.Response:
     )
 
 
+def _assert_v1_identity(captured: list[httpx.Request]) -> None:
+    paths = [request.url.path for request in captured]
+    assert len(paths) == 9, paths
+    assert paths.count("/v1/runs") == 2, paths
+    assert "/v1/conversations" in paths
+    assert sum(path.endswith("/events") for path in paths) == 2, paths
+    assert sum(path.endswith("/cancel") for path in paths) == 1, paths
+    assert all(request.headers.get(INTERNAL_SERVICE_HEADER) == TOKEN for request in captured), [
+        (request.url.path, request.headers.get(INTERNAL_SERVICE_HEADER)) for request in captured
+    ]
+    # RuntimeClient 的公开方法不接受 headers，浏览器头没有进入出站请求的入口。
+    for name in (
+        "create_run",
+        "submit_run",
+        "open_events",
+        "open_event_stream",
+        "get_run",
+        "cancel_run",
+        "cancel_active",
+        "create_conversation",
+    ):
+        assert "headers" not in inspect.signature(getattr(RuntimeClient, name)).parameters
+
+
 async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
     """[E-04] Gateway 的真实 `RuntimeClient` 对 9 个 `/v1` 调用统一按请求注入服务身份。
 
-    共享连接池默认头里预置浏览器伪造值；每个请求的受信头必须覆盖它（按目标请求注入，
-    不把 Token 放进可能访问多个目标的池默认 headers）。
+    每个请求都要覆盖池中的浏览器伪造值，服务身份只随目标请求发出。
     """
     captured: list[httpx.Request] = []
     admission = {
@@ -271,7 +296,7 @@ async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
         await client.get_run(uuid.uuid4(), tenant_id=TENANT)
         await client.cancel_run(uuid.uuid4(), tenant_id=TENANT)
         await client.cancel_active(
-            uuid.uuid4(), uuid.uuid4(), tenant_id=TENANT, source=_cancel_source()
+            uuid.uuid4(), uuid.uuid4(), tenant_id=TENANT, command=stop_command(), source=_cancel_source()
         )
         await client.create_conversation(
             uuid.uuid4(), uuid.uuid4(), tenant_id=TENANT, channel=_channel()
@@ -280,27 +305,7 @@ async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
     finally:
         await client.aclose()
 
-    paths = [request.url.path for request in captured]
-    assert len(paths) == 9, paths
-    assert paths.count("/v1/runs") == 2, paths
-    assert "/v1/conversations" in paths
-    assert sum(path.endswith("/events") for path in paths) == 2, paths
-    assert sum(path.endswith("/cancel") for path in paths) == 1, paths
-    assert all(request.headers.get(INTERNAL_SERVICE_HEADER) == TOKEN for request in captured), [
-        (request.url.path, request.headers.get(INTERNAL_SERVICE_HEADER)) for request in captured
-    ]
-    # RuntimeClient 的公开方法不接受 headers，浏览器头没有进入出站请求的入口。
-    for name in (
-        "create_run",
-        "submit_run",
-        "open_events",
-        "open_event_stream",
-        "get_run",
-        "cancel_run",
-        "cancel_active",
-        "create_conversation",
-    ):
-        assert "headers" not in inspect.signature(getattr(RuntimeClient, name)).parameters
+    _assert_v1_identity(captured)
 
 
 async def test_e04_gateway_identity_reaches_real_runtime_gate() -> None:

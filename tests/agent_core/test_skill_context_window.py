@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 from muad_skill_sdk.skill_package import SkillPackage
 from muad_skill_sdk.skill_resources import (
+    MAX_CONTEXT_LINES,
     MAX_INSTRUCTION_BYTES,
+    MAX_SEARCH_HITS,
     RESOURCE_PAGE_LINES,
     line_page,
     line_page_text,
@@ -193,3 +195,62 @@ def test_resource_index_does_not_follow_file_symlinks(tmp_path: Path) -> None:
     index, _ = resource_index(root)
 
     assert [item["path"] for item in index] == ["references/real.txt"]
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_literal_search_requires_an_extra_match_to_truncate(tmp_path: Path, extra: bool) -> None:
+    path = tmp_path / "notes.md"
+    text = "开头\r\nStraße.a\r\nSTRASSE.A\r\nstrasseXa\r\n"
+    path.write_bytes((text + ("straße.a" if extra else "")).encode())
+    hits, truncated = search_literal(path, "strasse.a", max_hits=2, context_lines=2)
+    assert hits == [
+        {"line": 2, "text": "Straße.a", "before": ["开头"]},
+        {"line": 3, "text": "STRASSE.A", "before": ["开头", "Straße.a"]},
+    ]
+    assert truncated is extra
+
+
+@pytest.mark.parametrize("value", [True, False, 1.0, 1.5, "1", None])
+@pytest.mark.parametrize("parameter", ["max_hits", "context_lines"])
+def test_literal_search_rejects_non_integer_limits_before_open(
+    tmp_path: Path, parameter: str, value: object,
+) -> None:
+    with pytest.raises(ValueError, match=parameter):
+        search_literal(tmp_path / "missing", "hit", **{parameter: value})
+
+
+@pytest.mark.parametrize(
+    ("parameter", "value"),
+    [
+        ("max_hits", 0),
+        ("max_hits", MAX_SEARCH_HITS + 1),
+        ("context_lines", -1),
+        ("context_lines", MAX_CONTEXT_LINES + 1),
+    ],
+)
+def test_literal_search_rejects_out_of_range_limits(
+    tmp_path: Path, parameter: str, value: int,
+) -> None:
+    with pytest.raises(ValueError, match=parameter):
+        search_literal(tmp_path / "missing", "hit", **{parameter: value})
+
+
+@pytest.mark.parametrize(("limit", "context"), [(1, 0), (MAX_SEARCH_HITS, MAX_CONTEXT_LINES)])
+def test_literal_search_accepts_integer_boundaries(tmp_path: Path, limit: int, context: int) -> None:
+    path = tmp_path / "hits.txt"
+    path.write_text("context\n" * context + "hit\n" * (limit + 1), encoding="utf-8")
+    hits, truncated = search_literal(path, "hit", max_hits=limit, context_lines=context)
+    assert truncated and len(hits) == limit
+    assert hits[0]["before"] == ["context"] * context
+
+
+def test_literal_search_still_decodes_after_truncation(tmp_path: Path) -> None:
+    from muad_skill_sdk.skill_resources import ResourceNotTextError
+
+    path = tmp_path / "bad.txt"
+    path.write_bytes(b"hit\nhit\n" + b"tail\n" * 2000 + b"\xff")
+    with pytest.raises(ResourceNotTextError) as caught:
+        search_literal(path, "hit", max_hits=1)
+    assert isinstance(caught.value.__cause__, UnicodeDecodeError)
+    with pytest.raises(FileNotFoundError):
+        search_literal(tmp_path / "missing", "hit")

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from muad_agent_core.sandbox import WorkspaceQuotaWarning, WorkspaceShellResult, quota_warning_text
@@ -17,7 +17,7 @@ from muad_agent_core.tools import (
     shell_outcome,
 )
 from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
-from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
+from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS, validate_platform_keys
 
 SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
 _CAPS = {"skill": ToolCapability.SKILL_EXECUTE, "workspace": ToolCapability.WORKSPACE,
@@ -57,10 +57,33 @@ def _schema(targets: Mapping[str, set[str]], multi_tool: bool) -> dict[str, obje
             "properties": {k: v for k, v in props.items() if k in keys}}
 
 
+def platform_keys(raw: object, *, skill: bool) -> tuple[str, ...]:
+    try:
+        return validate_platform_keys(raw, allow_empty=skill)
+    except ValueError as exc:
+        if skill:
+            raise ToolError("SKILL_PLATFORMS_INVALID", "Invalid Skill platforms", retryable=False) from exc
+        raise ToolError("COMMON_VALIDATION_ERROR", "platforms must be a non-empty list of keys") from exc
+
+
+def skill_platform_keys(frontmatter: Mapping[str, object]) -> tuple[str, ...]:
+    return platform_keys(frontmatter.get("platforms", []), skill=True)
+
+
+def _normalized(arguments: Mapping[str, object]) -> dict[str, object]:
+    args = dict(arguments)
+    if "platforms" in args:
+        args["platforms"] = list(platform_keys(args["platforms"], skill=False))
+    if isinstance(key := args.get("skill_key"), str):
+        args["skill_key"] = key.strip()
+    return args
+
+
 def execute_definition(
     *, skill: ToolHandler | None, workspace: ToolHandler | None, draft: ToolHandler | None = None,
     platforms: bool, multi_tool: bool = False,
-    write_targets: Callable[[Mapping[str, Any]], frozenset[str]],
+    workspace_target: str, manifests: Mapping[str, Mapping[str, object]],
+    workspace_platforms: tuple[str, ...] = (),
     retry_safety: ToolRetrySafety = DEFAULT_TOOL_RETRY_SAFETY,
 ) -> ToolDefinition:
     handlers = {k: h for k, h in (("skill", skill), ("draft", draft), ("workspace", workspace))
@@ -81,15 +104,23 @@ def execute_definition(
                 f"parameters do not match execution target: target={target} cannot use "
                 f"{', '.join(extra)}; accepted: {', '.join(sorted(targets[target]))}",
             )
-        args = dict(arguments)
-        if "platforms" in args:
-            keys = args["platforms"]
-            if not isinstance(keys, list) or not keys or any(
-                not isinstance(k, str) or not k.strip() for k in keys
-            ):
-                raise ToolError("COMMON_VALIDATION_ERROR", "platforms must be a non-empty list of keys")
-            args["platforms"] = list(dict.fromkeys(k.strip() for k in keys))
-        return await handlers[target](args, call=call)
+        return await handlers[target](_normalized(arguments), call=call)
+
+    def write_targets(arguments: Mapping[str, object]) -> frozenset[str]:
+        args = _normalized(arguments)
+        target = args.get("target")
+        if target == "workspace":
+            selected = args.get("platforms")
+            keys = selected if platforms and isinstance(selected, list) else workspace_platforms
+            return frozenset({workspace_target, *(f"platform:{key}" for key in keys)})
+        if target == "draft":
+            draft = args.get("draft_id")
+            name = draft.strip() if isinstance(draft, str) else ""
+            return frozenset({f"draft:{name}" if name else "draft"})
+        if target == "skill" and isinstance(key := args.get("skill_key"), str) and key:
+            keys = skill_platform_keys(manifests.get(key, {}))
+            return frozenset({f"skill:{key}", *(f"platform:{name}" for name in keys)})
+        return frozenset({"execute"})
 
     return ToolDefinition(
         name="execute", input_schema=_schema(targets, multi_tool), effect=ToolEffect.EXTERNAL,

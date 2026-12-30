@@ -252,15 +252,35 @@ SELECT
    AND r.is_deleted = false
 """
 
-# 后台执行与对话运行共用 RUN 审计类型，owner 仍保持独立。
-_TASK_PROJECTION_SQL = """
+
+def _task_trace_join(*, page: bool) -> str:
+    if page:
+        tenant, task = ":tenant_id", "p.task_id"
+        missing = "p.audit_type = 'RUN' AND p.task_id IS NOT NULL AND p.trace_id IS NULL"
+    else:
+        tenant, task, missing = "tx.tenant_id", "tx.id", "tx.trace_id IS NULL"
+    return f"""  LEFT JOIN LATERAL (
+      SELECT e.trace_id FROM task.task_event e
+       WHERE e.tenant_id = {tenant} AND e.entity_type = 'EXECUTION'
+         AND e.entity_id = {task} AND e.is_deleted = false
+         AND NULLIF(e.trace_id, '') IS NOT NULL AND {missing}
+       ORDER BY e.seq LIMIT 1
+  ) ev ON true
+"""
+
+
+def _task_projection(*, defer_trace: bool) -> str:
+    # 冻结技能仍在分页前读取，避免掩盖页外的非法快照。
+    trace = "tx.trace_id" if defer_trace else "COALESCE(tx.trace_id, ev.trace_id)"
+    history = "" if defer_trace else _task_trace_join(page=False)
+    return f"""
 SELECT
     tx.id AS audit_id, 'RUN' AS audit_type, 'TASK' AS resource_type,
     tx.id::text AS resource_id, tx.actor_user_id AS actor_user_id,
     pu.display_name AS actor_name, tx.agent_id AS agent_id, ad.name AS agent_name,
     'BACKGROUND_TASK' AS action,
     CASE tx.status WHEN 'COMPLETED' THEN 'SUCCESS' ELSE tx.status END AS result_status,
-    COALESCE(tx.trace_id, ev.trace_id) AS trace_id, 'TASK/' || tx.id::text AS target,
+    {trace} AS trace_id, 'TASK/' || tx.id::text AS target,
     COALESCE(tx.started_at, tx.create_time) AS occurred_at,
     tx.started_at AS started_at, tx.finished_at AS finished_at,
     CASE WHEN tx.started_at IS NOT NULL AND tx.finished_at IS NOT NULL
@@ -273,14 +293,7 @@ SELECT
   FROM task.task_execution tx
   LEFT JOIN control.platform_user pu ON pu.id = tx.actor_user_id AND pu.tenant_id = tx.tenant_id
   LEFT JOIN control.agent_definition ad ON ad.id = tx.agent_id AND ad.tenant_id = tx.tenant_id
-  LEFT JOIN LATERAL (
-      SELECT e.trace_id FROM task.task_event e
-       WHERE e.tenant_id = tx.tenant_id AND e.entity_type = 'EXECUTION'
-         AND e.entity_id = tx.id AND e.is_deleted = false
-         AND NULLIF(e.trace_id, '') IS NOT NULL AND tx.trace_id IS NULL
-       ORDER BY e.seq LIMIT 1
-  ) ev ON true
-  LEFT JOIN LATERAL (
+{history}  LEFT JOIN LATERAL (
       SELECT skill->>'key' AS skill_key
         FROM jsonb_array_elements(tx.execution_snapshot_json->'skills') skill
        WHERE skill->>'skill_id' = tx.skill_id::text LIMIT 1
@@ -288,11 +301,12 @@ SELECT
  WHERE tx.tenant_id = :tenant_id AND tx.is_deleted = false
 """
 
-# 列表投影：事件行 + 操作行；导出与详情固定只用上面的四表事件投影。
-_PROJECTION_SQL = (
-    f"{_EVENT_PROJECTION_SQL}\n\nUNION ALL\n{_RUN_PROJECTION_SQL}"
-    f"\n\nUNION ALL\n{_TASK_PROJECTION_SQL}"
-)
+
+def _projection(*, defer_trace: bool) -> str:
+    return "\n\nUNION ALL\n".join((
+        _EVENT_PROJECTION_SQL, _RUN_PROJECTION_SQL, _task_projection(defer_trace=defer_trace),
+    ))
+
 
 # 详情按 `audit_type` 定位来源表：4 张表的 UUID 不互通，来源表必须显式指定，不猜表。
 # 每类只取该来源表独有字段 + 原始 run_id/task_id（关联可读性判定用，config 无关联）。
@@ -438,10 +452,18 @@ def _where(filters: AuditQueryFilters, *, view: str = "detail") -> tuple[str, di
     return " WHERE " + " AND ".join(clauses), params
 
 
-def _list_source(view: str, where: str, *, audit_type: str | None) -> str:
+def _defer_task_trace(view: str, params: dict[str, Any]) -> bool:
+    # 空关键词没有绑定参数，空追踪号仍是精确筛选。
+    return (
+        view == "operation" and params.get("audit_type") in (None, "RUN")
+        and "keyword" not in params and "trace_id" not in params
+    )
+
+
+def _list_source(view: str, where: str, *, audit_type: str | None, defer_trace: bool) -> str:
     if view == "operation" and audit_type in (None, "RUN"):
-        return _operation_source(where, run_only=audit_type == "RUN")
-    filtered = f"SELECT * FROM ({_PROJECTION_SQL}) u{where}"
+        return _operation_source(where, run_only=audit_type == "RUN", defer_trace=defer_trace)
+    filtered = f"SELECT * FROM ({_projection(defer_trace=False)}) u{where}"
     if view != "operation":
         return (
             "SELECT filtered.*, NULL::bigint AS egress_count, NULL::text AS egress_status, "
@@ -481,7 +503,7 @@ def _group_egress(filtered: str) -> str:
     """
 
 
-def _operation_source(where: str, *, run_only: bool) -> str:
+def _operation_source(where: str, *, run_only: bool, defer_trace: bool) -> str:
     columns = ", ".join(LIST_COLUMNS)
     run_egress = (
         "runtime.egress_audit WHERE tenant_id = :tenant_id AND is_deleted = false"
@@ -492,7 +514,7 @@ def _operation_source(where: str, *, run_only: bool) -> str:
         WITH matched_runs AS (
             SELECT * FROM ({_RUN_PROJECTION_SQL}) r{where}
         ), matched_tasks AS (
-            SELECT * FROM ({_TASK_PROJECTION_SQL}) t{where}
+            SELECT * FROM ({_task_projection(defer_trace=defer_trace)}) t{where}
         ), matched_egress AS (
             SELECT * FROM ({_EVENT_PROJECTION_SQL}) e{where} AND audit_type = 'EGRESS'
         ), run_counts AS (
@@ -531,6 +553,24 @@ def _operation_source(where: str, *, run_only: bool) -> str:
     """
 
 
+def _page_sql(source: str, *, defer_trace: bool) -> str:
+    columns = (*LIST_COLUMNS, "egress_count", "egress_status", "egress_blocked_count")
+    page = (
+        f"SELECT {', '.join(columns)} FROM ({source}) listed "
+        "ORDER BY occurred_at DESC, audit_id DESC OFFSET :offset LIMIT :limit"
+    )
+    if not defer_trace:
+        return page
+    projected = ", ".join(
+        "COALESCE(p.trace_id, ev.trace_id) AS trace_id" if column == "trace_id" else f"p.{column}"
+        for column in columns
+    )
+    return (
+        f"SELECT {projected} FROM ({page}) p {_task_trace_join(page=True)}"
+        "ORDER BY p.occurred_at DESC, p.audit_id DESC"
+    )
+
+
 class AuditQueryRepository:
     """只读聚合读取；count 与分页各一次往返，行数不产生额外查询。"""
 
@@ -542,6 +582,7 @@ class AuditQueryRepository:
     ) -> tuple[list[str], list[str]]:
         scope = replace(filters, resource_type=None, result_status=None)
         where, params = _where(scope, view=view)
+        projection = _projection(defer_trace=_defer_task_trace(view, params))
         row = (await self._session.execute(
             text(f"""
                 SELECT array_agg(DISTINCT resource_type ORDER BY resource_type) FILTER
@@ -550,7 +591,7 @@ class AuditQueryRepository:
                        array_agg(DISTINCT result_status ORDER BY result_status) FILTER
                            (WHERE result_status IS NOT NULL
                               AND (:active_resource IS NULL OR resource_type = :active_resource)) AS results
-                  FROM ({_PROJECTION_SQL}) u{where}
+                  FROM ({projection}) u{where}
             """).bindparams(
                 bindparam("active_result", type_=String()),
                 bindparam("active_resource", type_=String()),
@@ -564,7 +605,8 @@ class AuditQueryRepository:
         self, tenant_id: str, filters: AuditQueryFilters, *, view: str = "detail"
     ) -> int:
         where, params = _where(filters, view=view)
-        source = _list_source(view, where, audit_type=filters.audit_type)
+        defer_trace = _defer_task_trace(view, params)
+        source = _list_source(view, where, audit_type=filters.audit_type, defer_trace=defer_trace)
         total = await self._session.scalar(
             text(f"SELECT count(*) FROM ({source}) listed"),
             {"tenant_id": tenant_id, **params},
@@ -581,14 +623,10 @@ class AuditQueryRepository:
         view: str = "detail",
     ) -> list[dict[str, Any]]:
         where, params = _where(filters, view=view)
-        source = _list_source(view, where, audit_type=filters.audit_type)
-        columns = ", ".join((*LIST_COLUMNS, "egress_count", "egress_status", "egress_blocked_count"))
+        defer_trace = _defer_task_trace(view, params)
+        source = _list_source(view, where, audit_type=filters.audit_type, defer_trace=defer_trace)
         rows = await self._session.execute(
-            text(
-                f"SELECT {columns} FROM ({source}) listed "
-                "ORDER BY occurred_at DESC, audit_id DESC "
-                "OFFSET :offset LIMIT :limit"
-            ),
+            text(_page_sql(source, defer_trace=defer_trace)),
             {
                 "tenant_id": tenant_id,
                 **params,

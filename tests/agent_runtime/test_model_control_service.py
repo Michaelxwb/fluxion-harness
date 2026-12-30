@@ -120,6 +120,21 @@ async def test_reserve_commits_evidence_and_reuses_attempt_without_capacity() ->
     assert changed.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
 
 
+async def test_reserve_checks_frozen_target_before_granting_capacity() -> None:
+    seed = await _seed()
+    await ready_control(TENANT)
+    service = _service()
+    for update, code in (
+        ({"credential_id": uuid.uuid4()}, ErrorCode.COMMON_NOT_FOUND),
+        ({"credential_revision": 2}, ErrorCode.MODEL_CREDENTIAL_CHANGED),
+    ):
+        request = (await _request(seed)).model_copy(update=update)
+        with pytest.raises(AppError) as error:
+            await service.reserve(tenant_id=TENANT, lease_owner="rt-1", request=request)
+        assert error.value.code == code
+        assert await _evidence(request.call_attempt_id) is None
+
+
 async def test_reserve_rejects_disabled_and_expired_without_evidence() -> None:
     seed = await _seed(key_max=1)
     await ready_control(TENANT)

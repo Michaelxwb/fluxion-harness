@@ -1,8 +1,11 @@
 import re
+from collections.abc import Mapping
 from typing import Any
 
+import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
+from muad_console_platform.application.channel_service import ChannelService
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.channel import BotAccount
 
@@ -136,3 +139,62 @@ async def test_include_secret_false_never_sends_bot_secrets(
     assert response.status_code == 200
     items = response.json()["data"]["items"]
     assert items and all(entry["secret"] is None for entry in items)
+
+
+async def test_snapshot_rotation_after_select_cannot_mix_version_and_page(
+    channel: ChannelContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = get_session_factory()
+    async with factory() as reader, factory() as writer:
+        service = ChannelService(reader)
+        first = await service.bots(channel.tenant_id)
+        execute = reader.execute
+        calls = 0
+
+        async def interleave(
+            query: sa.Executable, params: Mapping[str, object] | None = None
+        ) -> sa.Result[tuple[object, ...]]:
+            nonlocal calls
+            result = await execute(query, params)
+            calls += 1
+            if calls == 1:
+                await writer.execute(
+                    sa.update(BotAccount).where(
+                        BotAccount.tenant_id == channel.tenant_id,
+                        BotAccount.id == channel.bot_account_id,
+                    ).values(secret="second-snapshot")
+                )
+                await writer.commit()
+            return result
+
+        monkeypatch.setattr(reader, "execute", interleave)
+        during = await service.bots(channel.tenant_id)
+        assert during == first
+        assert calls == 1
+        after = await service.bots(channel.tenant_id)
+        assert after.revision != first.revision
+        assert after.items[0].secret == "second-snapshot"
+        assert calls == 2
+
+
+async def test_snapshot_digest_tracks_other_pages_and_empty_page_metadata(channel: ChannelContext) -> None:
+    async with get_session_factory()() as reader:
+        reader.add(BotAccount(
+            tenant_id=channel.tenant_id, agent_id=channel.agent_id, channel=CHANNEL,
+            bot_id=channel.bot_id + "-last", name="last", enabled=True,
+        ))
+        await reader.commit()
+        service = ChannelService(reader)
+        first = await service.bots(channel.tenant_id, page_size=1)
+        await reader.execute(
+            sa.update(BotAccount).where(
+                BotAccount.tenant_id == channel.tenant_id, BotAccount.bot_id == channel.bot_id + "-last",
+            ).values(channel="WEBCHAT")
+        )
+        await reader.commit()
+        changed = await service.bots(channel.tenant_id, page_size=1)
+        empty = await service.bots(channel.tenant_id, page=3, page_size=1)
+        assert first.items == changed.items
+        assert first.revision != changed.revision == empty.revision
+        assert empty.total == changed.total == 2
+        assert not empty.items

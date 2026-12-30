@@ -11,7 +11,6 @@ from muad_api import AppError, validate_page
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
     DEFAULT_PAGE_SIZE,
-    BotSnapshotItem,
     BotSnapshotResponse,
     ChannelBindRequest,
     ChannelBindResponse,
@@ -30,7 +29,6 @@ from ..infrastructure.models.channel import (
     ChannelIdentity,
 )
 from ..infrastructure.models.control import SkillImportIdempotency
-from ..infrastructure.repositories.agent_access_grant_repository import AgentAccessGrantRepository
 from ..infrastructure.repositories.bind_code_repository import BindCodeRepository
 from ..infrastructure.repositories.bot_account_repository import BotAccountRepository
 from ..infrastructure.repositories.channel_identity_repository import ChannelIdentityRepository
@@ -38,7 +36,6 @@ from ..infrastructure.repositories.platform_user_repository import PlatformUserR
 from .audit_service import AuditActor, AuditService
 
 HASH_PREFIX = "sha256:"
-PLATFORM_USER_STATUS_ACTIVE = "ACTIVE"
 BIND_CODE_TTL = timedelta(minutes=10)
 BIND_CODE_ALPHABET = string.ascii_uppercase + string.digits
 BIND_CODE_LENGTH = 12
@@ -89,7 +86,6 @@ class ChannelService:
         self._identities = ChannelIdentityRepository(session)
         self._bind_codes = BindCodeRepository(session)
         self._users = PlatformUserRepository(session)
-        self._grants = AgentAccessGrantRepository(session)
         self._audit = AuditService(session)
 
     async def resolve(
@@ -97,35 +93,18 @@ class ChannelService:
         tenant_id: str,
         payload: ChannelResolveRequest,
     ) -> ChannelResolveResponse:
-        bot = await self._bots.find_enabled(tenant_id, payload.bot_id)
-        if bot is None:
+        resolution = await self._identities.resolve(
+            tenant_id, payload.channel, payload.bot_id, payload.external_user_id
+        )
+        if resolution is None:
             # 未知/禁用/已删除 bot 不是“未绑定用户”，按设计 E-01 返回 BOT_NOT_FOUND
             raise AppError(ErrorCode.BOT_NOT_FOUND)
-        identity = await self._identities.find(
-            tenant_id,
-            payload.channel,
-            bot.id,
-            payload.external_user_id,
-        )
-        if identity is None:
-            return ChannelResolveResponse(
-                bound=False,
-                entry_id=bot.id,
-                agent_id=bot.agent_id,
-                platform_user_id=None,
-                authorized=False,
-            )
-        authorized = await self._is_authorized(
-            tenant_id,
-            identity.platform_user_id,
-            bot.agent_id,
-        )
         return ChannelResolveResponse(
-            bound=True,
-            entry_id=bot.id,
-            agent_id=bot.agent_id,
-            platform_user_id=identity.platform_user_id,
-            authorized=authorized,
+            bound=resolution.platform_user_id is not None,
+            entry_id=resolution.entry_id,
+            agent_id=resolution.agent_id,
+            platform_user_id=resolution.platform_user_id,
+            authorized=resolution.authorized,
         )
 
     async def bind(
@@ -347,26 +326,10 @@ class ChannelService:
         只缩小范围，secret 是否下发必须单独表达（NFR-SEC-01）。
         """
         valid = validate_page(page, page_size)
-        digest, total = await self._bots.enabled_snapshot_digest(
-            tenant_id, channels=channels
+        digest, total, items = await self._bots.enabled_snapshot(
+            tenant_id, channels=channels, include_secret=include_secret,
+            limit=valid.page_size, offset=(valid.page - 1) * valid.page_size,
         )
-        accounts = await self._bots.list_enabled_page(
-            tenant_id,
-            limit=valid.page_size,
-            offset=(valid.page - 1) * valid.page_size,
-            channels=channels,
-        )
-        items = [
-            BotSnapshotItem(
-                bot_account_id=account.id,
-                bot_id=account.bot_id,
-                channel=account.channel,
-                secret=account.secret if include_secret else None,
-                agent_id=account.agent_id,
-                enabled=account.enabled,
-            )
-            for account in accounts
-        ]
         return BotSnapshotResponse(
             revision=f"{HASH_PREFIX}{digest}",
             items=items,
@@ -374,14 +337,3 @@ class ChannelService:
             page_size=valid.page_size,
             total=total,
         )
-
-    async def _is_authorized(
-        self,
-        tenant_id: str,
-        user_id: uuid.UUID,
-        agent_id: uuid.UUID,
-    ) -> bool:
-        status = await self._users.get_status(tenant_id, user_id)
-        if status != PLATFORM_USER_STATUS_ACTIVE:
-            return False
-        return await self._grants.has_active_grant(tenant_id, user_id, agent_id)

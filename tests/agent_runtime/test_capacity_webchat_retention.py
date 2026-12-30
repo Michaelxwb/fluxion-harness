@@ -11,8 +11,7 @@
   `ArtifactCleanupService` 都是被测对象本体；后者用真实 `task.task_execution` 行表达"仍在跑的 job"。
 - **真实 API 边界**：保留边界经真实 Runtime 路由（`GET /v1/runs/{id}/events`）与真实
   `EventTailHub.check_cursor` 观测；"已清理字节的读取一律 404" 经真实内部产物解析路由（HTTP）。
-- **真实投递协议**：通知的 `DELIVERED`/`UNKNOWN` 由真实 `ChannelDeliveryService` 的 reserve/ack
-  产生（不是手写状态字段）。
+- 通知经真实入箱流程创建，再单独写入 `DELIVERED`/`UNKNOWN`，验证存量回执的清理行为。
 
 关键断言（契约逐项）：
 
@@ -34,8 +33,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import hashlib
 import os
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -47,6 +49,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
+from muad_agent_runtime.application import channel_retention as retention
 from muad_agent_runtime.application.attachments.publication import (
     PUBLISH_EVENT_TYPE,
     PUBLISH_STREAM_TYPE,
@@ -83,7 +86,7 @@ from muad_agent_runtime.application.channel_uploads import (
 from muad_agent_runtime.application.context_events import CONTEXT_SUMMARY_EVENT, record_summary
 from muad_agent_runtime.application.event_tail_hub import EventTailHub
 from muad_agent_runtime.application.run_events import EventWriter
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
@@ -98,6 +101,7 @@ from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
+from muad_artifact_store.webchat_staging import UploadPublication
 from muad_common import SharedSettings
 from muad_console_platform.application.artifact_cleanup_service import (
     ACTION_REMOVED,
@@ -107,8 +111,10 @@ from muad_console_platform.application.artifact_cleanup_service import (
 from muad_console_platform.infrastructure.db import get_session_factory as console_session_factory
 from muad_contracts.enums import RunStatus
 from muad_contracts.platform_settings import PlatformSettingsError, ScheduleSettings
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
+from tests.sql_capture import capture_sql
 
 pytestmark = pytest.mark.integration
 
@@ -904,118 +910,80 @@ async def test_b269_expired_cursor_is_explicit_and_the_boundary_is_observable(
         await hub.aclose()
 
 
-async def test_b269_notification_retention_keeps_pending_receipts_and_feed_watermark(
-    retention_ctx: RetentionContext,
-) -> None:
-    """通知保留：只隐藏终态回执且超期的行；待投递/待核实/重放期内的回执与 feed 水位不动。
-
-    真实证据：`DELIVERED`/`UNKNOWN` 由真实 reserve/ack 产生；隐藏行仍保唯一回执（同键 reserve
-    命中回执而不是新投递）；真实收件箱读取只少掉被隐藏的行；feed `last_seq` 不回退。
-    """
-    tenant = retention_ctx.tenant
-    scope = NotificationScope(tenant_id=tenant.tenant_id, user_id=tenant.platform_user_id)
-    keys = {
-        name: f"run:{uuid.uuid4()}:terminal"
-        for name in ("delivered", "inbox", "pending", "unknown", "recent")
-    }
-    async with get_session_factory()() as session:
+async def _seed_receipts(tenant: TenantContext) -> dict[str, ChannelNotification]:
+    rows: dict[str, ChannelNotification] = {}
+    async with get_session_factory().begin() as session:
         conversation = await _seed_conversation(session, tenant)
         run = await _seed_run(session, tenant, conversation)
-        delivered = await _seed_notification(
-            session,
-            tenant,
-            conversation,
-            run,
-            delivery_key=keys["delivered"],
-            delivery_state=DELIVERY_PENDING,
-        )
-        inbox = await _seed_notification(
-            session,
-            tenant,
-            conversation,
-            run,
-            delivery_key=keys["inbox"],
-            delivery_state=DELIVERY_NOT_REQUIRED,
-        )
-        pending = await _seed_notification(
-            session, tenant, conversation, run, delivery_key=keys["pending"], delivery_state=DELIVERY_PENDING
-        )
-        unknown = await _seed_notification(
-            session, tenant, conversation, run, delivery_key=keys["unknown"], delivery_state=DELIVERY_PENDING
-        )
-        recent = await _seed_notification(
-            session, tenant, conversation, run, delivery_key=keys["recent"], delivery_state=DELIVERY_PENDING,
-            age=timedelta(hours=1),
-        )
-        await session.commit()
-    await _mark_delivered(tenant.tenant_id, keys["delivered"], outcome="DELIVERED")
-    await _mark_delivered(tenant.tenant_id, keys["unknown"], outcome="UNKNOWN")
-    await _mark_delivered(tenant.tenant_id, keys["recent"], outcome="DELIVERED")
-
-    async with get_session_factory()() as session:
-        feed_before = await session.scalar(
-            sa.select(ChannelNotificationFeed.last_seq).where(
-                ChannelNotificationFeed.tenant_id == tenant.tenant_id,
-                ChannelNotificationFeed.user_id == tenant.platform_user_id,
+        for name in ("delivered", "inbox", "pending", "unknown", "recent"):
+            rows[name] = await _seed_notification(
+                session, tenant, conversation, run, delivery_key=f"run:{uuid.uuid4()}:terminal",
+                delivery_state=DELIVERY_NOT_REQUIRED if name == "inbox" else DELIVERY_PENDING,
+                age=timedelta(hours=1) if name == "recent" else OLD_DAYS,
             )
-        )
-        removed = await cleanup_notifications(
-            session, policy=_policy(), tenant_id=tenant.tenant_id
-        )
-        await session.commit()
+    await _mark_delivered(tenant.tenant_id, rows["delivered"].delivery_key, outcome="DELIVERED")
+    await _mark_delivered(tenant.tenant_id, rows["unknown"].delivery_key, outcome="UNKNOWN")
+    await _mark_delivered(tenant.tenant_id, rows["recent"].delivery_key, outcome="DELIVERED")
+    return rows
+
+
+async def _feed_watermark(session: AsyncSession, scope: NotificationScope) -> int:
+    last_seq = await session.scalar(sa.select(ChannelNotificationFeed.last_seq).where(
+        ChannelNotificationFeed.tenant_id == scope.tenant_id,
+        ChannelNotificationFeed.user_id == scope.user_id,
+    ))
+    assert last_seq is not None
+    return last_seq
+
+
+async def test_b269_notification_retention_keeps_pending_receipts_and_feed_watermark(
+    retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只隐藏超期的终态通知，保留回执和 feed 水位，提交后只发一次失效通知。"""
+    from muad_agent_runtime.application import channel_notifications
+
+    tenant = retention_ctx.tenant
+    scope = NotificationScope(tenant_id=tenant.tenant_id, user_id=tenant.platform_user_id)
+    rows = await _seed_receipts(tenant)
+    notices: list[tuple[str, uuid.UUID]] = []
+    monkeypatch.setattr(channel_notifications, "invalidate_notifications",
+                        lambda tenant_id, user_id: notices.append((tenant_id, user_id)))
+    async with get_session_factory().begin() as session:
+        feed_before = await _feed_watermark(session, scope)
+        removed = await cleanup_notifications(session, policy=_policy(), tenant_id=scope.tenant_id)
+        assert notices == []
+    assert notices == [(scope.tenant_id, scope.user_id)]
     assert feed_before == 5
-
     assert removed == 2, "只有「超期 + 终态回执」的两行可隐藏"
-    async with get_session_factory()() as session:
-        states = {
-            row.id: bool(row.is_deleted)
-            for row in (
-                await session.scalars(
-                    sa.select(ChannelNotification).where(
-                        ChannelNotification.tenant_id == tenant.tenant_id
-                    )
-                )
-            ).all()
-        }
-        assert states[delivered.id] is True
-        assert states[inbox.id] is True
-        assert states[pending.id] is False, "仍待投递（PENDING）的通知不得被隐藏"
-        assert states[unknown.id] is False, "仍待核实（UNKNOWN）的回执不得被隐藏"
-        assert states[recent.id] is False, "重放保留期内的回执不得被隐藏"
-        feed_after = await session.scalar(
-            sa.select(ChannelNotificationFeed.last_seq).where(
-                ChannelNotificationFeed.tenant_id == tenant.tenant_id,
-                ChannelNotificationFeed.user_id == tenant.platform_user_id,
-            )
-        )
-        assert feed_after == feed_before, "feed 水位不因清理重置"
 
-        page = await ChannelNotificationQueryService(session).list_notifications(
-            scope, after_seq=0, page=1, page_size=10
-        )
+    async with get_session_factory()() as session:
+        facts = await session.scalars(sa.select(ChannelNotification).where(
+            ChannelNotification.tenant_id == scope.tenant_id, ChannelNotification.user_id == scope.user_id,
+        ))
+        states = {row.id: row.is_deleted for row in facts}
+        assert states[rows["delivered"].id] is True
+        assert states[rows["inbox"].id] is True
+        assert states[rows["pending"].id] is False, "仍待投递（PENDING）的通知不得被隐藏"
+        assert states[rows["unknown"].id] is False, "仍待核实（UNKNOWN）的回执不得被隐藏"
+        assert states[rows["recent"].id] is False, "重放保留期内的回执不得被隐藏"
+        assert await _feed_watermark(session, scope) == feed_before, "feed 水位不因清理重置"
+        inbox = ChannelNotificationQueryService(session)
+        page = await inbox.list_notifications(scope, after_seq=0, page=1, page_size=10)
         assert page.through_seq == feed_before, "feed 水位仍是权威提交序号"
-        assert {item.id for item in page.items} == {pending.id, unknown.id, recent.id}
+        visible = {rows[name].id for name in ("pending", "unknown", "recent")}
+        assert {item.id for item in page.items} == visible
         with pytest.raises(AppError) as ahead:
-            await ChannelNotificationQueryService(session).list_notifications(
-                scope, after_seq=feed_before + 1, page=1, page_size=10
-            )
+            await inbox.list_notifications(scope, after_seq=feed_before + 1, page=1, page_size=10)
         assert ahead.value.code == ErrorCode.CURSOR_AHEAD
 
-    # 隐藏行仍保留唯一投递事实：直接读存量，不重新发送。
     async with get_session_factory()() as session:
-        replay_rows = {
-            row.delivery_key: row
-            for row in await session.scalars(
-                sa.select(ChannelNotification).where(
-                    ChannelNotification.tenant_id == tenant.tenant_id,
-                    ChannelNotification.delivery_key.in_(
-                        [keys["delivered"], keys["unknown"]]
-                    ),
-                )
-            )
-        }
-    assert replay_rows[keys["delivered"]].delivery_state == "DELIVERED"
-    assert replay_rows[keys["unknown"]].delivery_state == "UNKNOWN"
+        delivered, unknown = rows["delivered"].delivery_key, rows["unknown"].delivery_key
+        replay = await session.scalars(sa.select(ChannelNotification).where(
+            ChannelNotification.tenant_id == scope.tenant_id,
+            ChannelNotification.delivery_key.in_([delivered, unknown]),
+        ))
+        outcomes = {row.delivery_key: row.delivery_state for row in replay}
+        assert outcomes == {delivered: "DELIVERED", unknown: "UNKNOWN"}
 
 
 # --------------------------------------------------------------------------------------
@@ -1423,3 +1391,306 @@ async def test_b269_stream_replay_cleanup_drains_20k_backlog(
             )
         )
     assert int(waiting or 0) == 0
+
+
+def _publication(ctx: RetentionContext) -> UploadPublication:
+    item = UploadPublication(
+        NfsArtifactStore(ctx.root), ctx.tenant.tenant_id, f"webchat/staging/{uuid.uuid4().hex}"
+    )
+    item.create_directory()
+    return item
+
+
+async def test_retention_reaps_only_abandoned_uploads_after_grace(retention_ctx: RetentionContext) -> None:
+    ctx = retention_ctx
+    empty, partial, renamed, replaced, extra, unsafe = [_publication(ctx) for _ in range(6)]
+    writing = partial.directory / ".writing"
+    writing.write_bytes(PAYLOAD)
+    digest = "sha256:" + hashlib.sha256(PAYLOAD).hexdigest()
+    for item in (renamed, replaced):
+        marker = item.marker(ctx.tenant.platform_user_id, ENTRY, digest)
+        marker.write_bytes(PAYLOAD if item == renamed else b"changed")
+    extra.target.write_bytes(PAYLOAD)
+    os.link(extra.target, extra.directory / ".writing")
+    (unsafe.directory / ".writing").symlink_to(extra.target)
+
+    async def sweep(grace: float) -> int:
+        async with get_session_factory().begin() as session:
+            return (await cleanup_staging_uploads(
+                session, tenant_id=ctx.tenant.tenant_id, artifact_root=ctx.root, grace_seconds=grace,
+            )).removed
+
+    assert await sweep(3600) == 0
+    with writing.open("rb") as live:
+        fcntl.flock(live, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert await sweep(0) == 2
+        assert not empty.directory.exists() and not renamed.directory.exists()
+        assert writing.read_bytes() == PAYLOAD
+    assert await sweep(0) == 1
+    assert not partial.directory.exists()
+    assert await sweep(0) == 0
+    assert all(item.directory.is_dir() for item in (replaced, extra, unsafe))
+    assert extra.target.read_bytes() == PAYLOAD
+
+
+async def test_cancelled_reconciliation_holds_registration_lock_until_io_stops(
+    retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = retention_ctx
+    item = _publication(ctx)
+    marker = item.marker(ctx.tenant.platform_user_id, ENTRY, "sha256:" + hashlib.sha256(PAYLOAD).hexdigest())
+    marker.write_bytes(PAYLOAD)
+    os.link(marker, item.target)
+    entered, release = threading.Event(), threading.Event()
+    verify = UploadPublication.verified_checksum
+
+    def check(publication: UploadPublication, path: Path) -> str:
+        entered.set()
+        assert release.wait(5)
+        return verify(publication, path)
+
+    async def sweep() -> None:
+        async with get_session_factory().begin() as session:
+            await cleanup_staging_uploads(
+                session, tenant_id=ctx.tenant.tenant_id, artifact_root=ctx.root, grace_seconds=0,
+            )
+
+    monkeypatch.setattr(UploadPublication, "verified_checksum", check)
+    task = asyncio.create_task(sweep())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        async with get_session_factory().begin() as other:
+            assert not await retention._locked_keys(other, item.tenant_id, [item.storage_key])
+            assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not item.target.exists()
+
+
+async def test_retention_commits_before_rechecking_leadership(retention_ctx: RetentionContext) -> None:
+    ctx = retention_ctx
+    async with get_session_factory().begin() as setup:
+        conversation = await _seed_conversation(setup, ctx.tenant)
+        run = await _seed_run(setup, ctx.tenant, conversation)
+        seq = await _append_event(
+            setup, ctx.tenant, conversation, run, event_type="ASSISTANT_DELTA", stream_type="message.delta",
+        )
+    pending = _publication(ctx)
+    async with get_session_factory()() as session:
+        checks = 0
+
+        async def confirm() -> bool:
+            nonlocal checks
+            checks += 1
+            assert not session.in_transaction()
+            return checks == 1
+
+        await run_retention_sweep(
+            session, tenant_id=ctx.tenant.tenant_id, policy=_policy(), artifact_root=ctx.root,
+            grace_seconds=0, leader_check=confirm,
+        )
+        assert checks > 1 and pending.directory.exists()
+    async with get_session_factory()() as observer:
+        assert await _event_deleted(observer, conversation_id=conversation.id, seq=seq)
+
+
+async def test_retention_progresses_past_protected_uploads(
+    retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = retention_ctx
+    monkeypatch.setattr(retention, "RETENTION_BATCH_SIZE", 2)
+    items = {item.directory: item for item in (_publication(ctx) for _ in range(3))}
+    first, second, last = list(next(iter(items)).parent.iterdir())
+    for blocked in (first, second):
+        (blocked / "unknown").write_bytes(PAYLOAD)
+    item = items[last]
+    marker = item.marker(ctx.tenant.platform_user_id, ENTRY, "sha256:" + hashlib.sha256(PAYLOAD).hexdigest())
+    marker.write_bytes(PAYLOAD)
+    os.link(marker, item.target)
+    async with get_session_factory().begin() as session:
+        protected = await _seed_staged_upload(session, ctx, ctx.tenant, age=OLD_DAYS, file_age=None)
+        expired = await _seed_staged_upload(session, ctx, ctx.tenant, age=OLD_HOURS, file_age=OLD_DAYS)
+    old = (datetime.now(UTC) - OLD_HOURS).timestamp()
+    os.utime(marker, (old, old))
+    cursor = retention.RetentionCursor()
+    for _ in range(2):
+        async with get_session_factory().begin() as session:
+            await cleanup_staging_uploads(
+                session, tenant_id=ctx.tenant.tenant_id, artifact_root=ctx.root, batch_size=1, cursor=cursor,
+            )
+    cursor.close()
+    assert not item.target.exists() and not last.exists()
+    assert not (ctx.root / expired.storage_key).exists()
+    assert (ctx.root / protected.storage_key).is_file()
+    assert first.is_dir() and second.is_dir()
+
+
+async def test_retention_scan_can_use_tenant_time_cursor_indexes(
+    retention_ctx: RetentionContext,
+) -> None:
+    """小表允许顺扫，这里仅验证实际候选 SQL 符合已有局部索引的谓词。"""
+    queries: list[tuple[str, tuple[object, ...]]] = []
+
+    def capture(
+        _conn: object, _cursor: object, statement: str, parameters: tuple[object, ...], *_: object,
+    ) -> None:
+        if "FOR UPDATE SKIP LOCKED" in statement:
+            queries.append((statement, parameters))
+
+    tenant = retention_ctx.tenant.tenant_id
+    async with get_session_factory().begin() as session:
+        connection = await session.connection()
+        sa.event.listen(connection.sync_connection, "before_cursor_execute", capture)
+        try:
+            await cleanup_stream_replay(session, policy=_policy(), tenant_id=tenant)
+            await cleanup_staging_uploads(session, artifact_root=retention_ctx.root, tenant_id=tenant)
+        finally:
+            sa.event.remove(connection.sync_connection, "before_cursor_execute", capture)
+        await session.execute(sa.text("SET LOCAL enable_seqscan = off"))
+        indexes = ("ix_canonical_event_stream_retention", "ix_channel_upload_expiry")
+        for (statement, parameters), index in zip(queries, indexes, strict=True):
+            plan = await connection.exec_driver_sql("EXPLAIN " + statement, parameters)
+            assert index in "\n".join(plan.scalars())
+
+
+async def test_retention_active_and_locked_rows_count_against_scan_window(
+    retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = retention_ctx.tenant
+    monkeypatch.setattr(retention, "RETENTION_BATCH_SIZE", 2)
+    cursor = retention.RetentionCursor()
+    async with get_session_factory().begin() as session:
+        conversation = await _seed_conversation(session, tenant)
+        active = await _seed_run(session, tenant, conversation, status=RunStatus.RUNNING)
+        done = await _seed_run(session, tenant, conversation)
+        for index, run in enumerate((active, done, done)):
+            await _append_event(
+                session, tenant, conversation, run, age=OLD_DAYS - timedelta(hours=index),
+                event_type="ASSISTANT_DELTA", stream_type="message.delta",
+            )
+
+    async def sweep() -> int:
+        async with get_session_factory().begin() as session:
+            return await cleanup_stream_replay(
+                session, policy=_policy(), tenant_id=tenant.tenant_id, cursor=cursor,
+            )
+
+    async with get_session_factory().begin() as holder:
+        await holder.execute(sa.select(CanonicalEvent.id).where(
+            CanonicalEvent.conversation_id == conversation.id, CanonicalEvent.seq == 2,
+        ).with_for_update())
+        assert await sweep() == 0
+        assert await sweep() == 1
+        assert {seq for seq, row in (await _event_rows(holder, conversation)).items() if row[2]} == {3}
+    assert await sweep() == 1
+
+
+async def test_retention_bounds_evidence_queries_and_progresses_across_transactions(
+    retention_ctx: RetentionContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = retention_ctx.tenant
+    monkeypatch.setattr(retention, "RETENTION_BATCH_SIZE", 3)
+    async with get_session_factory().begin() as session:
+        conversation = await _seed_conversation(session, tenant)
+        for _ in range(7):
+            run = await _seed_run(session, tenant, conversation)
+            await _append_event(
+                session, tenant, conversation, run,
+                event_type="TOOL_CALL_STARTED", stream_type="tool.started",
+                payload={"tool_call_id": "x", "state": "STARTED", "effect": "WRITE", "name": "write"},
+            )
+        run = await _seed_run(session, tenant, conversation)
+        start = await _append_event(
+            session, tenant, conversation, run, event_type="TOOL_CALL_STARTED", stream_type="tool.started",
+            payload={"tool_call_id": "x", "state": "STARTED"},
+        )
+        end = await _append_event(
+            session, tenant, conversation, run, event_type="TOOL_CALL", stream_type="tool.completed",
+            payload={"tool_call_id": "x", "state": "COMPLETED", "handler_entered": False, "outcome": {}},
+        )
+    cursor = retention.RetentionCursor()
+    for _ in range(8):
+        async with get_session_factory().begin() as session:
+            with capture_sql(get_engine(), "jsonb_to_record") as evidence:
+                count = await cleanup_stream_replay(
+                    session, policy=_policy(), batch_size=1, tenant_id=tenant.tenant_id, cursor=cursor,
+                )
+            assert len(evidence) <= 1 and count <= 1
+            rows = await _event_rows(session, conversation)
+            assert not rows[end][2] or rows[start][2]
+    assert {seq for seq, row in rows.items() if row[2]} == {start, end}
+
+
+async def test_retention_skips_unverified_writes_and_never_tears_a_completed_pair(
+    retention_ctx: RetentionContext,
+) -> None:
+    tenant = retention_ctx.tenant
+    async with get_session_factory()() as session:
+        conversation = await _seed_conversation(session, tenant)
+        run = await _seed_run(session, tenant, conversation)
+        for key in ("pending", "known"):
+            await _append_event(
+                session, tenant, conversation, run,
+                event_type="TOOL_CALL_STARTED", stream_type="tool.started",
+                payload={"tool_call_id": key, "name": "write", "state": "STARTED", "effect": "WRITE"},
+            )
+        await _append_event(
+            session, tenant, conversation, run, event_type="TOOL_CALL", stream_type="tool.completed",
+            payload={"tool_call_id": "known", "state": "COMPLETED", "handler_entered": True,
+                     "outcome": {"outcome_known": True}},
+        )
+        last = await _append_event(session, tenant, conversation, run,
+                                   event_type="ASSISTANT_DELTA", stream_type="message.delta")
+        await session.commit()
+    async with get_session_factory()() as session:
+        assert await cleanup_stream_replay(
+            session, policy=_policy(), batch_size=1, tenant_id=tenant.tenant_id
+        ) == 1
+        await session.commit()
+        assert await _event_deleted(session, conversation_id=conversation.id, seq=last)
+        for seq in (last-1, last-2, last-3):
+            assert not await _event_deleted(session, conversation_id=conversation.id, seq=seq)
+
+        assert await cleanup_stream_replay(session, policy=_policy(), tenant_id=tenant.tenant_id) == 0
+        async with get_session_factory()() as other:
+            other_run = await _seed_run(other, tenant, conversation)
+            await _append_event(
+                other, tenant, conversation, other_run, event_type="TOOL_CALL_STARTED",
+                stream_type="tool.started", payload={"tool_call_id": "x", "state": "STARTED"},
+            )
+            await _append_event(
+                other, tenant, conversation, other_run, event_type="TOOL_CALL", stream_type="tool.completed",
+                payload={"tool_call_id": "x", "state": "COMPLETED", "handler_entered": False, "outcome": {}},
+            )
+            await other.commit()
+        async with get_session_factory()() as cleaner:
+            assert await cleanup_stream_replay(cleaner, policy=_policy(), tenant_id=tenant.tenant_id) == 2
+            await cleaner.commit()
+
+
+async def test_retention_starts_before_declarations_even_with_a_one_row_limit(
+    retention_ctx: RetentionContext,
+) -> None:
+    tenant = retention_ctx.tenant
+    async with get_session_factory()() as session:
+        conversation = await _seed_conversation(session, tenant)
+        run = await _seed_run(session, tenant, conversation)
+        for key in ("one", "two"):
+            for kind, stream, data in (
+                ("ASSISTANT_TURN", "assistant.turn", {"tool_calls": [{"id": key, "name": "write"}]}),
+                ("TOOL_CALL", "tool.started", {"tool_call_id": key, "state": "STARTED", "name": "write"}),
+                ("TOOL_CALL", "tool.completed", {"tool_call_id": key, "state": "COMPLETED",
+                                                 "handler_entered": False, "outcome": {}}),
+            ):
+                await _append_event(session, tenant, conversation, run,
+                                    event_type=kind, stream_type=stream, payload=data)
+        await session.commit()
+        for _ in range(6):
+            assert await cleanup_stream_replay(
+                session, policy=_policy(), batch_size=1, tenant_id=tenant.tenant_id,
+            ) == 1
+            await session.commit()
+        assert await cleanup_stream_replay(session, policy=_policy(), tenant_id=tenant.tenant_id) == 0

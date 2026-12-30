@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import logging
@@ -9,10 +10,11 @@ import uuid
 import zipfile
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from muad_console_platform.application.auth_service import hash_password
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.auth import ROLE_BUILDER, ConsoleAccount
+from muad_console_platform.infrastructure.repositories import execution_export_repository
 from muad_console_platform.main import app
 from sqlalchemy import text
 
@@ -22,6 +24,7 @@ from console_platform.conftest import (
     CSRF_HEADER,
     TenantContext,
 )
+from tests.agent_runtime.memory_confirmation_resume_support import serve
 from tests.console_platform.execution_export_fixtures import (
     _run,
     _seed_task,
@@ -242,3 +245,90 @@ def test_export_filename_status_marks_partial_when_succeeded_has_failures() -> N
     assert export_filename_status(clean) == "succeeded"
     assert export_filename_status(partial) == "partial"
     assert export_filename_status(failed) == "failed"
+
+
+async def _seed_task_export(tenant: TenantContext, roots: int, sources: int) -> uuid.UUID:
+    seed = await _run(tenant)
+    async with repo_session().begin() as session:
+        task = await _seed_task(session, tenant, seed, status="COMPLETED")
+        for seq in range(1, roots + 1):
+            await seed_task_event(
+                session, tenant, task_id=task, seq=seq, event_type="QUEUED", payload="{}"
+            )
+        for seq in range(1, sources + 1):
+            await seed_event_payload(
+                session, tenant, seed, seq=seq, event_type="TOOL_CALL",
+                payload=json.dumps({"task_id": str(task)}),
+            )
+    return task
+
+
+def _check_task_export(
+    response: Response, task_id: uuid.UUID, retained: int, total: int | None,
+    source_truncated: bool, source_failed: bool,
+) -> None:
+    assert response.status_code == 200
+    omitted = None if total is None else total - retained
+    truncated = source_truncated or omitted != 0
+    complete = not (truncated or source_failed)
+    assert response.headers["x-export-truncated"] == str(truncated).lower()
+    assert response.headers["x-export-complete"] == str(complete).lower()
+    assert response.headers["x-export-event-count"] == str(retained)
+    assert response.headers["x-export-total-events"] == ("unknown" if total is None else str(total))
+    assert response.headers["x-export-omitted-events"] == ("unknown" if omitted is None else str(omitted))
+    sequences = list(range(1, retained + 1))
+    if response.headers["content-type"] == "application/zip":
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            report = json.loads(archive.read("report.json"))
+            markdown = archive.read("report.md").decode()
+            rows = csv.DictReader(io.StringIO(archive.read("events.csv").decode()))
+            assert [(int(row["seq"]), row["task_id"]) for row in rows] == [
+                (seq, str(task_id)) for seq in sequences
+            ]
+            assert f"导出包截断: {truncated}" in markdown
+            assert ("omitted_events_lower_bound" in markdown) == source_truncated
+    else:
+        report = response.json()
+    assert "SELECT 1 / 0" not in json.dumps(report)
+    assert report["summary"]["event_count"] == retained
+    assert [row["seq"] for row in report["timeline"]] == sequences
+    assert [row["seq"] for row in report["tasks"][0]["events"]] == sequences
+    counts, quality = report["truncation"], report["data_quality"]
+    assert counts["truncated"] is quality["export_truncated"] is truncated
+    assert counts["total_task_events"] == total
+    assert counts["omitted_task_events"] == omitted
+    assert counts.get("omitted_events_lower_bound") == (1 if source_truncated else None)
+    if total is None:
+        assert counts["omitted_task_events_lower_bound"] == 2
+    assert quality["complete"] is complete
+    assert quality["db_complete"] is not source_failed
+    assert [w["section"] for w in quality["warnings"]] == (
+        ["runtime.canonical_event"] if source_failed else []
+    )
+    assert quality["section_status"]["runtime.canonical_event"] == ("error" if source_failed else "ok")
+
+
+@pytest.mark.parametrize(("sources", "limit", "failure"), [
+    (0, 2, None), (2, 2, None), (3, 2, None), (3, 1, None), (3, 1, "count"), (3, 2, "source"),
+])
+async def test_task_export_root_counts_are_independent_of_source_events(
+    client: AsyncClient, tenant: TenantContext, monkeypatch: pytest.MonkeyPatch,
+    sources: int, limit: int, failure: str | None,
+) -> None:
+    monkeypatch.setenv("EXECUTION_EXPORT_MAX_EVENTS", str(limit))
+    monkeypatch.setenv("EXECUTION_EXPORT_MAX_TASK_EVENTS", "2")
+    if failure:
+        query = "_TASK_EVENT_COUNT_SQL" if failure == "count" else "_TASK_SOURCE_EVENT_SQL"
+        monkeypatch.setattr(execution_export_repository, query, text("SELECT 1 / 0"))
+    task = await _seed_task_export(tenant, 4 if failure == "count" else 2, sources)
+    path = f"/api/v1/tasks/{task}/export"
+    async with serve(app) as url, AsyncClient(base_url=url, cookies=dict(client.cookies)) as http:
+        raw = await http.get(path, params={"format": "json"})
+        zipped = await http.get(path, params={"format": "zip"})
+    assert raw.headers["content-type"] == "application/json"
+    assert zipped.headers["content-type"] == "application/zip"
+    for response in (raw, zipped):
+        _check_task_export(
+            response, task, limit, None if failure == "count" else 2,
+            sources > limit and failure != "source", failure == "source",
+        )

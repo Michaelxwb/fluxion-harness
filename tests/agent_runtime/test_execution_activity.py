@@ -4,7 +4,8 @@ import uuid
 import pytest
 from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest, RunnerModelError
 from muad_agent_core.hooks import HookPipeline
-from muad_agent_core.model import ModelResponse, ModelToolCall, ModelUnavailableError
+from muad_agent_core.model import ModelNotSentError, ModelResponse, ModelToolCall
+from muad_agent_core.model.attempts import ModelAttempt
 from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolRegistry
 from muad_agent_runtime.application.executor import AgentRunnerExecutor, ExecutorRequest
 from muad_agent_runtime.application.run_service import STREAM_BUSINESS_TYPES
@@ -63,10 +64,10 @@ async def test_s402_model_and_tool_lifecycle_wrap_real_calls():
     runner = AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline())
     events = []
 
-    async def started():
+    async def started(_attempt: ModelAttempt):
         events.append("model.started")
 
-    async def completed():
+    async def completed(_attempt: ModelAttempt):
         events.append("model.completed")
 
     async def tool_started(prepared):
@@ -124,13 +125,13 @@ async def _not_cancelled():
 async def test_s402_model_events_wrap_every_retry_and_failure():
     events = []
 
-    async def started():
+    async def started(_attempt: ModelAttempt):
         events.append("started")
 
-    async def completed():
+    async def completed(_attempt: ModelAttempt):
         events.append("completed")
 
-    provider = ScriptedModelProvider([ModelUnavailableError("down"), ModelUnavailableError("down")])
+    provider = ScriptedModelProvider([ModelNotSentError("down"), ModelNotSentError("down")])
     runner = AgentRunner(provider=provider, registry=ToolRegistry())
     with pytest.raises(RunnerModelError):
         await runner.run(
@@ -150,7 +151,7 @@ async def test_s402_cancelled_model_still_closes_lifecycle():
             entered.set()
             await asyncio.Event().wait()
 
-    async def completed():
+    async def completed(_attempt: ModelAttempt):
         closed.set()
 
     runner = AgentRunner(provider=SlowProvider(), registry=ToolRegistry())

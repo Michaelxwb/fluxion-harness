@@ -44,9 +44,13 @@ from muad_agent_worker.infrastructure.task_capacity_client import (
     CapacityLeaseLost,
     CapacityUnavailable,
     TaskCapacityClient,
+    TaskCapacityError,
 )
 from muad_common import SharedSettings
 from muad_contracts import (
+    FrozenMember,
+    ModelAttemptRef,
+    TaskAttemptCheck,
     TaskCallSettlement,
     TaskCapacityOwner,
     TaskCapacityReservationRequest,
@@ -306,6 +310,7 @@ async def _seed_task_tenant(*, key_max_inflight: int = 2) -> TaskTenant:
 async def _cleanup_tenant(tenant_id: str) -> None:
     async with get_session_factory()() as session:
         for statement in (
+            "DELETE FROM control.config_audit_log WHERE tenant_id = :tenant_id",
             "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
             "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
             "DELETE FROM task.task_execution WHERE tenant_id = :tenant_id",
@@ -439,11 +444,9 @@ def _reservation_request(
     payload: dict[str, Any] = {
         "call_attempt_id": attempt_id or uuid.uuid4(),
         "model_id": model_id or tenant.model_id,
-        "deployment_id": member.deployment_id,
-        "credential_id": member.credential_id,
-        "credential_revision": member.revision,
-        "key_resource_id": member.key_resource_id(tenant.tenant_id),
-        "quota_group_id": member.quota_group_id,
+        "members": (FrozenMember(
+            deployment_id=member.deployment_id, credential_id=member.credential_id, revision=member.revision,
+        ),),
         "owner": TaskCapacityOwner(
             task_execution_id=task_execution_id or tenant.task_execution_id
         ),
@@ -534,7 +537,8 @@ async def test_reserve_lands_task_owner_in_four_way_constraint_as_background(
     payload = response.json()
     assert payload["code"] == "0"
     grant = payload["data"]
-    assert set(grant) == {"reservation_id", "epoch", "lease_until"}
+    assert set(grant) == {"reservation_id", "epoch", "lease_until", "member_index"}
+    assert grant["member_index"] == 0
     for internal in ("api_key", "key_resource_id", "quota_group_id", "provider_key", "base_url"):
         assert internal not in response.text
     assert tenant.member.api_key not in response.text
@@ -615,29 +619,31 @@ async def test_reserve_requires_frozen_identity_to_still_match_current_facts(
 ) -> None:
     """[Checklist 3/5] 冻结成员/版本/计量身份与当前控制面不符 ⇒ MODEL_CREDENTIAL_CHANGED。"""
     tenant = await seed_task_tenant()
-    rotated = _reservation_request(tenant, credential_revision=2)
+    member = _reservation_request(tenant).members[0]
+    rotated = _reservation_request(tenant, members=(member.model_copy(update={"revision": 2}),))
     response = await _reserve(capacity_client, tenant, rotated)
     assert response.status_code == 409, response.text
     assert _error_code(response) == "MODEL_CREDENTIAL_CHANGED"
 
-    other_key = _reservation_request(tenant, key_resource_id=uuid.uuid4())
-    response = await _reserve(capacity_client, tenant, other_key)
-    assert response.status_code == 409, response.text
-    assert _error_code(response) == "MODEL_CREDENTIAL_CHANGED"
+    body = _reservation_request(tenant).model_dump(mode="json")
+    body["key_resource_id"] = str(uuid.uuid4())
+    response = await capacity_client.post(TASK_RESERVATIONS, headers=_headers(tenant), json=body)
+    assert response.status_code in (400, 422)
     assert await _lease_count(tenant.tenant_id) == 0
 
 
-async def test_reserve_is_idempotent_per_call_attempt(
+async def test_reserve_never_authorizes_a_second_send_for_the_same_attempt(
     capacity_client: httpx.AsyncClient,
     seed_task_tenant: Callable[..., Awaitable[TaskTenant]],
 ) -> None:
-    """重试同一 attempt 复用同一租约：不重复占名额，owner 仍一致。"""
+    """同一尝试不重复占名额，也不为第二个发送者签发授权。"""
     tenant = await seed_task_tenant(key_max_inflight=1)
     attempt_id = uuid.uuid4()
     body = _reservation_request(tenant, attempt_id=attempt_id)
     first = await _granted(capacity_client, tenant, body)
-    replay = await _granted(capacity_client, tenant, body)
-    assert replay["reservation_id"] == first["reservation_id"]
+    replay = await _reserve(capacity_client, tenant, body)
+    assert replay.status_code == 409 and _error_code(replay) == "MODEL_CALL_OUTCOME_UNKNOWN"
+    assert first["reservation_id"] not in replay.text
     assert await _lease_count(tenant.tenant_id) == 1
     assert await _inflight(tenant.tenant_id, tenant.member.key_resource_id(tenant.tenant_id)) == 1
 
@@ -653,6 +659,7 @@ async def test_reserve_rejects_when_concurrency_limit_is_reached(
     blocked = await _reserve(capacity_client, tenant, _reservation_request(tenant))
     assert blocked.status_code == 503, blocked.text
     assert _error_code(blocked) == "MODEL_CAPACITY_UNAVAILABLE"
+    assert blocked.json()["data"] == {"reason": "KEY_BUSY"}
     assert await _lease_count(tenant.tenant_id) == 1
 
 
@@ -861,12 +868,13 @@ async def test_worker_client_reserves_and_stops_on_lost_lease(
             request=_reservation_request(tenant, attempt_id=uuid.uuid4()),
         )
         assert grant.epoch == 1
-        with pytest.raises(CapacityUnavailable):
+        with pytest.raises(CapacityUnavailable) as busy:
             await client.reserve(
                 tenant_id=tenant.tenant_id,
                 actor_user_id=tenant.actor_user_id,
                 request=_reservation_request(tenant, attempt_id=uuid.uuid4()),
             )
+        assert busy.value.reason == "KEY_BUSY"
         with pytest.raises(CapacityLeaseLost):
             await client.renew(
                 tenant_id=tenant.tenant_id,
@@ -964,3 +972,136 @@ async def test_run_and_memory_job_owners_are_unchanged(
     )
     assert rejected.status_code == 404, rejected.text
     assert (await _lease_row(tenant.tenant_id, str(reservation.reservation_id)))["state"] == "ACTIVE"
+
+
+def _check_body(req: TaskCapacityReservationRequest) -> TaskAttemptCheck:
+    item = ModelAttemptRef(
+        call_attempt_id=req.call_attempt_id, model_id=req.model_id, deadline_at=req.deadline_at,
+    )
+    return TaskAttemptCheck(owner=req.owner, attempts=(item,))
+
+
+async def _verify(
+    http: httpx.AsyncClient, tenant: TaskTenant, body: TaskAttemptCheck, **headers: str | uuid.UUID,
+) -> httpx.Response:
+    return await http.post(
+        f"{TASK_RESERVATIONS}/verify", headers=_headers(tenant, **headers), json=body.model_dump(mode="json"),
+    )
+
+
+async def test_verify_batch_is_read_only_tenant_bound_and_has_no_grant(
+    capacity_client: httpx.AsyncClient, seed_task_tenant: Callable[..., Awaitable[TaskTenant]],
+) -> None:
+    tenant, other = await seed_task_tenant(), await seed_task_tenant()
+    first, foreign = _reservation_request(tenant), _reservation_request(other)
+    check = _check_body(first)
+    missing = {"state": "UNVERIFIED", "outcome": None}
+    key = str(first.call_attempt_id)
+    assert (await _verify(capacity_client, tenant, check)).json()["data"] == {key: missing}
+    grant = await _granted(capacity_client, tenant, first)
+    await _granted(capacity_client, other, foreign)
+    mix = (
+        check.attempts[0], _check_body(foreign).attempts[0],
+        _check_body(_reservation_request(tenant)).attempts[0],
+    )
+    batch = TaskAttemptCheck(owner=check.owner, attempts=mix)
+    before = await _redis_cap(tenant.tenant_id, tenant.member.key_resource_id(tenant.tenant_id))
+    verified = await _verify(capacity_client, tenant, batch)
+    assert verified.json()["data"] == {
+        key: {"state": "ACTIVE", "outcome": None}, str(foreign.call_attempt_id): missing,
+        str(mix[-1].call_attempt_id): missing,
+    }
+    assert grant["reservation_id"] not in verified.text and tenant.member.api_key not in verified.text
+    for patch in ({"model_id": uuid.uuid4()}, {"deadline_at": first.deadline_at + timedelta(seconds=1)}):
+        mismatch = _check_body(first.model_copy(update=patch))
+        assert (await _verify(capacity_client, tenant, mismatch)).json()["data"] == {key: missing}
+    for extra in ({"actor": tenant.other_actor_user_id}, {"token": "wrong"}, {"tenant_id": other.tenant_id}):
+        denied = await _verify(capacity_client, tenant, batch, **extra)
+        assert 400 <= denied.status_code < 500 and key not in denied.text
+    assert await _lease_count(tenant.tenant_id) == 1
+    assert before == await _redis_cap(tenant.tenant_id, tenant.member.key_resource_id(tenant.tenant_id))
+
+
+async def test_verify_rejects_another_execution_and_untrusted_settlement(
+    capacity_client: httpx.AsyncClient, seed_task_tenant: Callable[..., Awaitable[TaskTenant]],
+) -> None:
+    tenant = await seed_task_tenant()
+    req = _reservation_request(tenant)
+    grant = await _granted(capacity_client, tenant, req)
+    check = _check_body(req)
+    key = str(req.call_attempt_id)
+    async with get_session_factory()() as session, session.begin():
+        other = await _insert_execution(
+            session, tenant.tenant_id, tenant.model_id, tenant.actor_user_id, tenant.agent_id,
+        )
+    wrong = check.model_copy(update={"owner": TaskCapacityOwner(task_execution_id=other)})
+    assert (await _verify(capacity_client, tenant, wrong)).json()["data"][key]["state"] == "UNVERIFIED"
+    settled = await _settle(
+        capacity_client, tenant, grant["reservation_id"], {"epoch": 1, "outcome": "NOT_SENT"},
+    )
+    assert settled.status_code == 200
+    response = await _verify(capacity_client, tenant, check)
+    assert response.json()["data"][key] == {"state": "SETTLED", "outcome": "NOT_SENT"}
+    async with get_session_factory()() as session, session.begin():
+        await session.execute(sa.text(
+            "INSERT INTO control.config_audit_log "
+            "(id,tenant_id,actor_user_id,action,resource_type,resource_id) "
+            "VALUES (:id,:tenant,:actor,'MODEL_CALL_ADMIN_SETTLE_AUTHORIZE','MODEL_CALL',:attempt)"
+        ), {"id": uuid.uuid4(), "tenant": tenant.tenant_id, "actor": tenant.actor_user_id,
+            "attempt": req.call_attempt_id})
+    response = await _verify(capacity_client, tenant, check)
+    assert response.json()["data"][key] == {"state": "UNVERIFIED", "outcome": None}
+
+
+@pytest.mark.parametrize("data", [None, {}, {"reason": "spoof"}, {"reason": "CONTROL_RECOVERING"}])
+async def test_worker_never_treats_unproven_denial_as_a_busy_key(
+    data: dict[str, str] | None, seed_task_tenant: Callable[..., Awaitable[TaskTenant]],
+) -> None:
+    tenant = await seed_task_tenant()
+    response = httpx.Response(503, json={"code": "MODEL_CAPACITY_UNAVAILABLE", "data": data})
+    client = TaskCapacityClient("http://test", transport=httpx.MockTransport(lambda _: response))
+    try:
+        with pytest.raises(TaskCapacityError) as error:
+            await client.reserve(
+                tenant_id=tenant.tenant_id, actor_user_id=tenant.actor_user_id,
+                request=_reservation_request(tenant),
+            )
+        assert not isinstance(error.value, CapacityUnavailable)
+        assert "spoof" not in str(error.value)
+    finally:
+        await client.aclose()
+
+
+async def test_verify_only_returns_committed_unexpired_evidence(
+    capacity_url: str, seed_task_tenant: Callable[..., Awaitable[TaskTenant]],
+) -> None:
+    tenant = await seed_task_tenant()
+    body = _reservation_request(tenant)
+    client = TaskCapacityClient(capacity_url, service_token=_service_token())
+
+    async def read() -> str:
+        facts = await client.verify(
+            tenant_id=tenant.tenant_id, actor_user_id=tenant.actor_user_id, request=_check_body(body),
+        )
+        return facts[body.call_attempt_id].state
+
+    try:
+        grant = await client.reserve(
+            tenant_id=tenant.tenant_id, actor_user_id=tenant.actor_user_id, request=body,
+        )
+        async with get_session_factory()() as session, session.begin():
+            await session.execute(sa.text(
+                "UPDATE runtime.model_call_evidence SET state='UNKNOWN' "
+                "WHERE tenant_id=:tenant AND id=:attempt"
+            ), {"tenant": tenant.tenant_id, "attempt": body.call_attempt_id})
+            assert await read() == "ACTIVE"
+        assert await read() == "UNKNOWN"
+        async with get_session_factory()() as session, session.begin():
+            await session.execute(sa.text(
+                "UPDATE runtime.model_call_evidence SET state='SETTLED',outcome='FAILED',"
+                "settled_at=now()-interval '1 day',retention_until=now()-interval '1 hour' "
+                "WHERE tenant_id=:tenant AND reservation_id=:reservation"
+            ), {"tenant": tenant.tenant_id, "reservation": grant.reservation_id})
+        assert await read() == "UNVERIFIED"
+    finally:
+        await client.aclose()

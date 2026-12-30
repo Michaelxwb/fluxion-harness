@@ -95,7 +95,7 @@ export interface WebchatShellConversationsPort extends ConversationSidebarAction
 }
 
 export interface WebchatShellProps {
-  stoppedRunId?: string | null;
+  completedRuns?: ReadonlySet<string>;
   entry: WebchatEntry;
   conversations: WebchatShellConversationsPort;
   /** 消息区渲染接缝（TASK-080/081/082 装配；缺省显示切换骨架或新对话空态）。 */
@@ -307,7 +307,7 @@ export function WebchatShell(props: WebchatShellProps) {
       <ChatPanel
         entry={entry}
         title={shellConversationTitle(selection)}
-        runStatus={activeRun?.id === props.stoppedRunId ? null : activeRun?.status ?? null}
+        runStatus={activeRun && !props.completedRuns?.has(activeRun.id) ? activeRun.status : null}
         selectionLoading={selection.loading}
         drawerOpen={drawer.open}
         onToggleSidebar={() => dispatch({ type: 'toggle' })}

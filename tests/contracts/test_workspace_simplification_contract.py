@@ -110,5 +110,9 @@ def test_quota_catalog_points_to_dialogue_cleanup_only() -> None:
 def test_workspace_shell_and_quota_reads_still_exist() -> None:
     workspace_store = ROOT / "packages/agent-core/src/muad_agent_core/sandbox/workspace.py"
     workspace_shell = ROOT / "packages/agent-core/src/muad_agent_core/sandbox/workspace_shell.py"
-    assert "_ensure_quota" in workspace_store.read_text(encoding="utf-8")
+    from muad_agent_core.sandbox import WorkspaceQuotaExceeded, WorkspaceQuotaPolicy, WorkspaceUsage
+
+    assert "self._metadata.acquire_with_quota(" in workspace_store.read_text(encoding="utf-8")
+    with pytest.raises(WorkspaceQuotaExceeded):
+        WorkspaceQuotaPolicy(10, 10, 2).ensure_allowed(WorkspaceUsage(1), WorkspaceUsage(11))
     assert "WorkspaceShellRunner" in workspace_shell.read_text(encoding="utf-8")

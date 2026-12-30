@@ -14,25 +14,130 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from muad_agent_core.agent.recovery import OpenWrites, PreparedFact
 from muad_agent_core.failures import failure_hint
-from muad_agent_core.skill import SkillExecutionRequest, SkillExecutionResult, SkillExecutionStatus
+from muad_agent_core.sandbox import DevUnsafeRunner
+from muad_agent_core.skill import (
+    SandboxedSkillExecutor,
+    SkillExecutionRequest,
+    SkillExecutionResult,
+    SkillExecutionStatus,
+)
 from muad_agent_core.skill.result_profiles import review_target_fingerprint, validate_result_profile
 from muad_agent_core.tools import BusinessStatus, ToolResult, skill_result_outcome
+from muad_agent_core.tools.outcome import tool_event_outcome
 from muad_agent_runtime.application.skill_tools import _skill_tool_result
+from muad_agent_worker.application.agentic.outputs import RegisteredSkillOutput
 from muad_agent_worker.worker.agentic_skills import _result_text
 from muad_console_platform.infrastructure.skill_validator import validated_package
 from muad_contracts.skill_results import FrozenSkillResultContract
 from muad_skill_sdk.skill_package import SkillPackage
 
+from tests.tools.mssp_support import PATH_EVENT_TABLE, REPORT_DATE, running_mssp
+
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "skills" / "_templates" / "business-skill-python"
 CREATOR = ROOT / "skills" / "self-skill-creator"
 REVIEW = ROOT / "skills" / "self-skill-review" / "scripts" / "check.py"
+
+
+@pytest.mark.integration
+async def test_plain_text_daily_reports_do_not_leave_open_writes(tmp_path: Path) -> None:
+    executor = SandboxedSkillExecutor(runner=DevUnsafeRunner(), dev_unsafe=True)
+    writes = OpenWrites()
+    targets = frozenset({"skill:daily-duty-report-mssp-local", "platform:smoke_platform"})
+    files: list[Path] = []
+    with running_mssp() as platform:
+        # 沙箱会过滤 MSSP_BASE_URL，直接在测试包中绑定本次启动的服务。
+        ready_dir = shutil.copytree(
+            ROOT / "skills" / "daily-duty-report-mssp-local", tmp_path / "skill",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        config_path = ready_dir / "config/api_config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["base_url"] = platform.base_url
+        config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        for company, flags in (("1001", ()), ("1002", ()), ("1001", ("--events-only",))):
+            assert not list(writes.unresolved())
+            call_id = "events" if flags else company
+            writes.start(PreparedFact(call_id, "execute", call_id, "ADMIN", write_targets=targets))
+            result = await executor.execute(SkillExecutionRequest(
+                ready_dir=ready_dir, workspace_dir=tmp_path / "workspace",
+                execution_id=call_id, input={}, timeout_sec=30, source="ADMIN", risk_level="normal",
+                argv=("--company-id", company, "--date", REPORT_DATE, *flags),
+            ))
+            assert result.output_complete and result.result is None
+            registered = _registered_report(result, files) if not flags else ()
+            assert len(result.outputs) == len(registered)
+            runtime = _skill_tool_result(result, [item.as_payload() for item in registered], call_id=call_id)
+            worker = _result_text(result, outputs=registered, call_id=call_id)
+            assert json.loads(runtime.content)["stdout"] == result.stdout
+            assert (json.loads(worker.content)["stdout"] if registered else worker.content) == result.stdout
+            for tool in (runtime, worker):
+                assert isinstance(tool, ToolResult) and tool.outcome is not None
+                assert tool.outcome.business_status is BusinessStatus.UNKNOWN
+                assert tool.outcome.control.outcome_known
+                assert not tool.outcome.retryable
+            event = tool_event_outcome(runtime.outcome).model_dump(mode="json")
+            writes.complete(call_id, {"tool_name": "execute", "handler_entered": True, "outcome": event})
+        assert platform.stats()["counts"].get(PATH_EVENT_TABLE, 0) >= 3
+    assert not list(writes.unresolved())
+    assert files[0].name == files[1].name == "安全事件及威胁实体封堵列表-20261118.xlsx"
+    assert files[0].read_bytes() != files[1].read_bytes()
+
+
+def _registered_report(result: SkillExecutionResult, files: list[Path]) -> tuple[RegisteredSkillOutput, ...]:
+    assert "未获取到企业微信群" in result.stdout
+    output, = result.outputs
+    files.append(output.path)
+    assert not _skill_tool_result(result, ()).outcome.control.outcome_known
+    registered = RegisteredSkillOutput(
+        artifact_id=uuid.uuid4(), relative_path=output.relative_path, filename=output.path.name,
+        media_type="application/octet-stream", size=output.size, checksum=output.checksum,
+    )
+    stale = replace(registered, checksum="sha256:" + "0" * 64)
+    assert not _result_text(result, outputs=(stale,)).outcome.control.outcome_known
+    return (registered,)
+
+
+def test_only_host_verified_plain_text_closes_a_dispatch() -> None:
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.SUCCEEDED, exit_code=0, execution_started=True,
+        stdout="plain text", stderr="warning", process_completed=True,
+    )
+    for sample in (
+        replace(result, process_completed=False),
+        replace(result, terminated_by_host=True),
+        replace(result, exit_code=1),
+        replace(result, execution_started=False),
+        replace(result, platform_sessions={"attempts": [{"available": False}]}),
+        replace(result, stderr='{"ok":false,"error":"failed"}'),
+        replace(result, stderr='{"error":{"code":"ERROR"}}'),
+        replace(result, stdout='log\n{"ok":false,'),
+        replace(result, stderr='{"ok":false,'),
+        replace(result, stderr='{"error":' + '[' * 2000),
+        replace(result, stderr='{"ok":false,"error":{"code":"ERROR","message":"failed","retryable":false}}'),
+        replace(result, output_truncated=True),
+        replace(result, stdout="  "),
+        replace(result, result={"ok": False}),
+        replace(result, result={"error": "unknown"}),
+        replace(result, status=SkillExecutionStatus.TIMED_OUT),
+        replace(result, status=SkillExecutionStatus.CANCELLED),
+    ):
+        for tool in (_skill_tool_result(sample, ()), _result_text(sample)):
+            assert isinstance(tool, ToolResult) and tool.outcome is not None
+            assert not tool.outcome.control.outcome_known
+    for tool in (_skill_tool_result(result, ()), _result_text(result)):
+        assert isinstance(tool, ToolResult) and tool.outcome is not None
+        assert tool.outcome.business_status is BusinessStatus.UNKNOWN
+        assert tool.outcome.control.outcome_known
 
 
 def _zip_directory(directory: Path) -> bytes:

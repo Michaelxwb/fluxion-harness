@@ -28,6 +28,7 @@ notification UUID、投递键、正文与凭据。
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Final, Literal
 
@@ -35,6 +36,8 @@ from fastapi import FastAPI
 from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
 from muad_agent_core.model.model_images import ModelImageOutcome
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
+from muad_api.metrics import record_duration
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 
 AGENT_RUNS_METRIC: Final = "agent_runs_total"
 MODEL_INVOCATIONS_METRIC: Final = "model_invocations_total"
@@ -101,8 +104,6 @@ CONTEXT_SUMMARY_METRIC: Final = "context_summary_total"
 CONTEXT_SUMMARY_TOKENS_METRIC: Final = "context_summary_tokens_total"
 #: 失败文案遇到未登记的码族：通用描述仍会输出，但这条降级必须可见。
 FINALIZATION_FAILURE_HINT_MISSING_METRIC: Final = "finalization_failure_hint_missing_total"
-# 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
-PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
 #: 审核降级可见性指标名由共享包定义（同一份语义供 runtime/worker 使用）。
 
 # --- 模型调用与容量（TASK-022/023；TASK-098 归口） ---------------------------------------
@@ -179,9 +180,10 @@ WEBCHAT_RETENTION_METRIC: Final = "webchat_retention_total"
 WEBCHAT_RETENTION_REMOVED_METRIC: Final = "webchat_retention_removed_total"
 
 # --- 诊断分段计时（1000 用户容量瓶颈定位） -----------------------------------------------
-#: 从连接池取连接的等待时长。SQLAlchemy 公开的 `checkout` 事件在连接**已取到**之后才触发，
-#: 排队时长只能在池的取连接处测（`db_timing.TimedAsyncAdaptedQueuePool`）。
+#: Pool.connect 从调用到返回或抛错的耗时，含排队、建连、探活和池内重试。
 DB_POOL_CHECKOUT_SECONDS: Final = "db_pool_checkout_seconds"
+DB_POOL_CHECKOUT_TOTAL: Final = "db_pool_checkout_total"
+INVALID_LATENCY_TOTAL: Final = "runtime_invalid_latency_total"
 #: 连接从 checkout 到 checkin 的持有时间（事务 + 事务间空闲都在内）。
 DB_CONNECTION_HOLD_SECONDS: Final = "db_connection_hold_seconds"
 #: SQLAlchemy 会话 commit 的墙钟（含 flush；用于拆分 select/capacity 的 commit 尾巴）。
@@ -207,9 +209,11 @@ RUN_FINALIZE_SECONDS: Final = "run_finalize_seconds"
 RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL: Final = "run_post_commit_notice_failures_total"
 #: 终态事务分段：lock/cancel/run_cas/release/events/submission/notification/activity/memory/commit。
 RUN_FINALIZE_STAGE_SECONDS: Final = "run_finalize_stage_seconds"
-#: 事件批量化：flush 时长、从 submit 到 commit 的等待、最近一批大小、累计提交事件数。
+#: 每批一次 flush，每组一次入队和提交方等待，每次实际通知一次唤醒。
 EVENT_BATCH_FLUSH_SECONDS: Final = "event_batch_flush_seconds"
+EVENT_BATCH_ENQUEUE_SECONDS: Final = "event_batch_enqueue_seconds"
 EVENT_BATCH_WAIT_SECONDS: Final = "event_batch_wait_seconds"
+EVENT_BATCH_WAKE_SECONDS: Final = "event_batch_wake_seconds"
 EVENT_BATCH_SIZE: Final = "event_batch_size"
 MODEL_IMAGES_TOTAL: Final = "model_images_total"
 NUL_REPLACEMENTS_TOTAL: Final = "nul_replacements_total"
@@ -242,30 +246,11 @@ RUN_ADMISSION_CREATE_STAGE_SECONDS: Final = "run_admission_create_stage_seconds"
 #: 模型调用分段：`stage=candidates|reserve|credentials|upstream|total`（预留/凭据/上游分开）。
 MODEL_CALL_SECONDS: Final = "model_call_seconds"
 
-#: 时长桶上界（秒）。桶按累计语义记录：样本 `<=` 上界即计入该桶。
-LATENCY_BUCKETS_SECONDS: Final = (
-    0.0005,
-    0.001,
-    0.002,
-    0.005,
-    0.01,
-    0.02,
-    0.05,
-    0.1,
-    0.25,
-    0.5,
-    1.0,
-    2.0,
-    5.0,
-    10.0,
-    30.0,
-)
-
 #: 分段计时族：(族名, label 名, help)。每个族导出**累计桶** `<族名>_le_<上界>`（上界编在
 #: 指标名里，如 `..._le_50ms`）+ `<族名>_sum` + `<族名>_count`。桶上界不进 label：label 名
 #: 是跨单元的封闭白名单（`tests/architecture/...` 机检），把上界编进名字同样可枚举、可复算。
 _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
-    (DB_POOL_CHECKOUT_SECONDS, (), "Time spent waiting for a pooled database connection"),
+    (DB_POOL_CHECKOUT_SECONDS, (), "Pool connection acquisition duration including retries and failures"),
     (DB_CONNECTION_HOLD_SECONDS, (), "Time a pooled database connection was checked out"),
     (DB_COMMIT_SECONDS, (), "SQLAlchemy session commit duration (incl. flush)"),
     (DB_PROBE_SECONDS, (), "Per-process SELECT 1 probe latency"),
@@ -289,11 +274,9 @@ _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
         (),
         "Event batcher flush duration (lock + insert + commit)",
     ),
-    (
-        EVENT_BATCH_WAIT_SECONDS,
-        (),
-        "Event batcher time from submit to committed",
-    ),
+    (EVENT_BATCH_ENQUEUE_SECONDS, (), "Time spent entering the bounded event group queue"),
+    (EVENT_BATCH_WAIT_SECONDS, ("status",), "Event group caller wait including enqueue and result delivery"),
+    (EVENT_BATCH_WAKE_SECONDS, ("status",), "Post-commit notification duration per conversation callback"),
     (EVENT_BATCH_LOCK_SECONDS, (), "Event batcher source lock wait (total)"),
     (EVENT_BATCH_CONVERSATION_LOCK_SECONDS, (), "Event batcher conversation row lock wait"),
     (EVENT_BATCH_RUN_LOCK_SECONDS, (), "Event batcher run row lock wait"),
@@ -302,7 +285,7 @@ _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
     (EVENT_BATCH_SEQ_SECONDS, (), "Event batcher sequence allocation"),
     (EVENT_BATCH_INSERT_SECONDS, (), "Event batcher INSERT/flush"),
     (EVENT_BATCH_COMMIT_SECONDS, (), "Event batcher COMMIT"),
-    (EVENT_BATCH_QUEUE_SECONDS, (), "Event batcher queue wait before flush"),
+    (EVENT_BATCH_QUEUE_SECONDS, (), "Event group time in the queue after admission"),
     (RUN_LEASE_RENEW_SECONDS, (), "Execution lease renew duration"),
     (
         RUN_ADMISSION_STAGE_SECONDS,
@@ -382,6 +365,8 @@ _LATENCY_CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = tup
 CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (AGENT_RUNS_METRIC, COUNTER, ("agent", "status"), "Agent runs by agent key and outcome"),
     (GC_COLLECTIONS_TOTAL, COUNTER, ("generation",), "GC collections by generation"),
+    (DB_POOL_CHECKOUT_TOTAL, COUNTER, ("status",), "Pool attempts by ok/timeout/cancelled/failed"),
+    (INVALID_LATENCY_TOTAL, COUNTER, ("stage",), "Invalid durations excluded from latency histograms"),
     (EVENT_BATCH_SIZE, GAUGE, (), "Last event batch size (events per flush)"),
     (MODEL_IMAGES_TOTAL, COUNTER, ("outcome",), "Model image processing by outcome"),
     (NUL_REPLACEMENTS_TOTAL, COUNTER, ("layer",), "NUL characters replaced in runtime text"),
@@ -776,29 +761,20 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
 ) + _LATENCY_CATALOG
 
 
-def _bound_suffix(bound: float) -> str:
-    """桶上界 → 指标名后缀（只能含字母数字下划线：`500us`/`50ms`/`1s`）。"""
-    if bound < 1.0:
-        micros = round(bound * 1_000_000)
-        return f"{micros // 1000}ms" if micros % 1000 == 0 else f"{micros}us"
-    return f"{bound:g}s"
-
-
 def record_latency(
     name: str, seconds: float, labels: Mapping[str, str] | None = None
 ) -> None:
     """记一次时长：累计桶 `<name>_le_<上界>` + `<name>_sum` + `<name>_count`。
 
     桶只在上界 `>=` 本次样本时累加（累计语义），因此任一枚举维度的分位数都可从桶差复算。
-    时长按非负值截断：负样本只可能来自时钟回拨，不能让它污染桶。
+    非法时长单独计数，保留真实零耗时，指标族以目录为限。
     """
-    value = max(0.0, float(seconds))
-    base = dict(labels or {})
-    for bound in LATENCY_BUCKETS_SECONDS:
-        if value <= bound:
-            inc_counter(f"{name}_le_{_bound_suffix(bound)}", 1, base)
-    inc_counter(f"{name}_sum", value, base)
-    inc_counter(f"{name}_count", 1, base)
+    value = float(seconds)
+    if value < 0 or not math.isfinite(value):
+        stage = next((family for family, _, _ in _LATENCY_FAMILIES if family == name), "unknown")
+        inc_counter(INVALID_LATENCY_TOTAL, 1, {"stage": stage})
+        return
+    record_duration(name, value, labels)
 
 
 def record_counter(name: str, amount: float = 1.0, labels: Mapping[str, str] | None = None) -> None:

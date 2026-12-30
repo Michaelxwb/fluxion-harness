@@ -19,6 +19,15 @@ RESERVED_ARGV_OPTIONS = frozenset({"help", "version"})
 ARGV_SCALAR_TYPES = frozenset({"string", "integer", "number", "boolean"})
 
 
+def validate_platform_keys(raw: object, *, allow_empty: bool) -> tuple[str, ...]:
+    """Validate the declaration and preserve first occurrence order."""
+    if not isinstance(raw, list) or (not allow_empty and not raw):
+        raise ValueError("invalid platform list")
+    if any(not isinstance(key, str) or not key.strip() for key in raw):
+        raise ValueError("invalid platform key")
+    return tuple(dict.fromkeys(key.strip() for key in raw))
+
+
 def validate_skill_argv(value: object) -> tuple[str, ...]:
     """Preserve argument boundaries; reject invalid OS arguments before execution."""
     if not isinstance(value, (list, tuple)):

@@ -4,9 +4,11 @@ from typing import Any
 
 import sqlalchemy as sa
 from muad_contracts.enums import RunStatus
+from muad_contracts.tool_events import restore_tool_content
 from pydantic import JsonValue
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql.operators import OperatorType
 
 from .base import Base, StandardColumnsMixin
 
@@ -293,6 +295,11 @@ class MessageDelivery(StandardColumnsMixin, Base):
             postgresql_where=sa.text("status = 'PENDING'"),
         ),
         sa.Index(
+            "ix_message_delivery_unknown",
+            "update_time", "id",
+            postgresql_where=sa.text("status = 'UNKNOWN' AND is_deleted IS FALSE"),
+        ),
+        sa.Index(
             "ix_message_delivery_lease",
             "tenant_id",
             "lease_until",
@@ -354,7 +361,7 @@ class MessageDelivery(StandardColumnsMixin, Base):
     last_error_code: Mapped[str | None] = mapped_column(sa.String(64))
     last_error_message: Mapped[str | None] = mapped_column(sa.Text())
     fallback_url: Mapped[str | None] = mapped_column(sa.Text())
-    #: 首次 ack 回执：重放读取它，不重发、不重写。
+    #: 重放读取已核实的回执。UNKNOWN 核实成功时，尝试记录同时保留首次回执。
     delivery_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     delivered_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
@@ -536,6 +543,20 @@ class RuntimeSnapshot(StandardColumnsMixin, Base):
     content_hash: Mapped[str] = mapped_column(sa.String(128), nullable=False)
 
 
+class _EventPayload(sa.TypeDecorator[JsonValue]):
+    """Expand compact results for both entity loads and projected replay rows."""
+
+    impl = JSONB
+    cache_ok = True
+
+    def coerce_compared_value(self, op: OperatorType | None, value: object) -> sa.types.TypeEngine[object]:
+        # Keep JSONB key/index parameters typed by the underlying PostgreSQL dialect.
+        return self.impl_instance.coerce_compared_value(op, value)
+
+    def process_result_value(self, value: JsonValue, dialect: sa.engine.Dialect) -> JsonValue:
+        return restore_tool_content(value) if isinstance(value, dict) else value
+
+
 class CanonicalEvent(StandardColumnsMixin, Base):
     __tablename__ = "canonical_event"
     __table_args__ = (
@@ -550,7 +571,7 @@ class CanonicalEvent(StandardColumnsMixin, Base):
                 "is_deleted = false AND event_type IN ("
                 "'USER_MESSAGE','ASSISTANT_MESSAGE','MEMORY_CONFIRMATION_RESOLVED',"
                 "'HUMAN_INPUT_RESOLVED','TOOL_CALL','ASSISTANT_TURN','TOOL_TASK_ACCEPTED',"
-                "'BACKGROUND_RESULT','TOOL_SUBMISSION_FAILED')"
+                "'BACKGROUND_RESULT','TOOL_SUBMISSION_FAILED','TOOL_CALL_STARTED','CANCEL','RUN_FAILED')"
             ),
         ),
         sa.Index(
@@ -641,7 +662,7 @@ class CanonicalEvent(StandardColumnsMixin, Base):
     )
     stream_type: Mapped[str | None] = mapped_column(sa.String(64))
     event_type: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    payload_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_EventPayload, nullable=False)
     artifact_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
 
 
@@ -695,13 +716,16 @@ class RunInterrupt(StandardColumnsMixin, Base):
     proposal_json: Mapped[dict[str, JsonValue] | None] = mapped_column(JSONB)
 
 
+UNIQUE_RUN_SUBMISSION_INDEX = "uq_run_submission_tenant_key_endpoint"
+
+
 class RunSubmission(StandardColumnsMixin, Base):
     """Run 创建/续跑的持久化幂等记录（B-01/RULE-api-002）。"""
 
     __tablename__ = "run_submission"
     __table_args__ = (
         sa.Index(
-            "uq_run_submission_tenant_key_endpoint",
+            UNIQUE_RUN_SUBMISSION_INDEX,
             "tenant_id",
             "idempotency_key",
             "endpoint",

@@ -21,6 +21,7 @@ from muad_agent_core.sandbox import (
     WorkspaceUnavailable,
     workspace_layout_from_settings,
 )
+from muad_agent_core.sandbox import WorkspaceLease as WorkspaceLeaseHandle
 from muad_agent_runtime.infrastructure.models.workspace import Workspace, WorkspaceLease
 from muad_agent_runtime.infrastructure.workspace_store import SqlWorkspaceMetadataStore
 from sqlalchemy import delete, select
@@ -56,6 +57,17 @@ async def _cleanup(session: AsyncSession, tenant_id: str) -> None:
     await session.commit()
 
 
+def _assert_shared_directory(first: WorkspaceLeaseHandle, second: WorkspaceLeaseHandle) -> None:
+    assert first.record.workspace_id == second.record.workspace_id
+    assert first.data_dir == second.data_dir == first.workspace_dir / "data"
+    assert first.output_dir == first.workspace_dir / "outputs" / "exec-1"
+    assert second.output_dir == first.workspace_dir / "outputs" / "exec-2"
+    assert first.output_dir != second.output_dir
+    assert first.data_dir.is_dir() and first.output_dir.is_dir()
+    assert first.data_mount == "/workspace/data"
+    assert first.output_mount == "/workspace/outputs/exec-1"
+
+
 @pytest.mark.asyncio
 async def test_workspace_store_acquire_reuses_workspace_and_leases_per_execution(
     tmp_path, session: AsyncSession, session_factory: async_sessionmaker[AsyncSession]
@@ -82,14 +94,7 @@ async def test_workspace_store_acquire_reuses_workspace_and_leases_per_execution
             lease_sec=60,
         )
 
-        assert first.workspace_id == second.workspace_id
-        assert first.data_dir == second.data_dir == first.workspace_dir / "data"
-        assert first.output_dir == first.workspace_dir / "outputs" / "exec-1"
-        assert second.output_dir == first.workspace_dir / "outputs" / "exec-2"
-        assert first.output_dir != second.output_dir
-        assert first.data_dir.is_dir() and first.output_dir.is_dir()
-        assert first.data_mount == "/workspace/data"
-        assert first.output_mount == "/workspace/outputs/exec-1"
+        _assert_shared_directory(first, second)
 
         workspace = await session.scalar(
             select(Workspace).where(Workspace.tenant_id == tenant)
@@ -167,7 +172,7 @@ async def test_workspace_store_rejects_deleting_workspace(
             tenant_id=tenant, user_id=str(user), agent_id=str(agent), execution_id="before"
         )
         await store.release(leased)
-        workspace = await session.scalar(select(Workspace).where(Workspace.id == leased.workspace_id))
+        workspace = await session.scalar(select(Workspace).where(Workspace.id == leased.record.workspace_id))
         assert workspace is not None
         workspace.state = "DELETING"
         await session.commit()
@@ -272,6 +277,9 @@ async def test_prepare_cancellation_holds_lease_until_filesystem_work_finishes(
         await asyncio.wait_for(started.wait(), timeout=3)
         task.cancel()
         await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
         lease = await session.scalar(select(WorkspaceLease).where(
             WorkspaceLease.execution_id == execution,
         ))

@@ -297,11 +297,10 @@ def _hint_total(stack: CapacityStack, status: str) -> float:
 
 
 def _assert_hint_recovery(
-    harness: ChaosHarness, proxy: FaultProxy, ok_before: float
+    harness: ChaosHarness, ok_before: float
 ) -> None:
     """恢复直通后新 Run 正常完成，提示路径重新可见（降级不是永久状态）。"""
     stack, seeded, session = harness.stack, harness.seeded, harness.session
-    proxy.set_fault(FaultProxyMode.PASS_THROUGH)
     conversation_id = create_conversation(stack.proxy.url, session, seeded.entry_id)
     run_id = submit_message(stack.proxy.url, session, seeded.entry_id, conversation_id, "恢复直通")
     recovered = read_public_stream(
@@ -317,33 +316,28 @@ def _assert_hint_recovery(
     )
 
 
-def _submit_and_drop_redis(
-    harness: ChaosHarness, conversation_id: str, proxy: FaultProxy
+def _submit_streaming_run(
+    harness: ChaosHarness, conversation_id: str
 ) -> tuple[str, PublicStreamRead]:
-    """提交真实 Run，在它仍在执行时切断 Redis（真实 TCP DROP），返回首个订阅的观测。"""
+    """提交真实 Run，等到模型实际返回增量后再切断 Redis。"""
     stack, seeded, session = harness.stack, harness.seeded, harness.session
     run_id = submit_message(
         stack.proxy.url, session, seeded.entry_id, conversation_id, "Redis 抖动"
     )
-    first, thread = _start_read(harness, run_id, min_frames=3)
-    _wait_for_frames(first, min_frames=3)
+    first = read_public_stream(
+        stack.proxy.url, session, run_id, until=lambda item: bool(item.delta_frames)
+        or _public_terminal_status(item) is not None,
+        timeout_sec=WAIT_TIMEOUT_SEC,
+    )
+    assert first.delta_frames, first.error
     assert run_row(stack.database_url, run_id)["status"] == "RUNNING", (
         "Redis 抖动必须作用在执行中的 Run 上"
     )
-    proxy.set_fault(FaultProxyMode.DROP)
-    assert proxy.mode is FaultProxyMode.DROP
-    thread.join(timeout=30.0)
     return run_id, first
 
 
 def test_e08_redis_jitter_degrades_to_pg_and_recovers(chaos_harness: ChaosHarness) -> None:
-    """[E-08] Redis 抖动：在飞 Run 不丢，SSE 退化为 PG 有界补查后可恢复，降级可见。
-
-    断言位置：① 故障注入时 Run 确实在 RUNNING（不是赛跑）；② 切断真实 Redis 连接后
-    公开 SSE 仍读到 COMPLETED 且正文逐字一致；③ 按游标重连严格向前、终态恰一帧；
-    ④ `/metrics` 的 `event_stream_hint_total{status="degraded"}` 真实增长；⑤ 恢复直通后
-    新 Run 正常完成且 `status="ok"` 重新可见。
-    """
+    """[E-08] 首个增量后断 Redis，核对单次调用、PG 结算、完整续读与提示恢复。"""
     stack, seeded, session, proxy = (
         chaos_harness.stack,
         chaos_harness.seeded,
@@ -358,15 +352,29 @@ def test_e08_redis_jitter_degrades_to_pg_and_recovers(chaos_harness: ChaosHarnes
         deltas=REDIS_JITTER_DELTAS,
     )
     conversation_id = create_conversation(stack.proxy.url, session, seeded.entry_id)
-    run_id, first = _submit_and_drop_redis(chaos_harness, conversation_id, proxy)
-
-    second = read_public_stream(
-        stack.proxy.url, session, run_id, after_seq=first.last_seq, timeout_sec=WAIT_TIMEOUT_SEC
+    calls = int(probe_state(stack.model_probe.url)["call_count"])
+    run_id, first = _submit_streaming_run(chaos_harness, conversation_id)
+    try:
+        proxy.set_fault(FaultProxyMode.DROP)
+        assert proxy.mode is FaultProxyMode.DROP
+        second = read_public_stream(
+            stack.proxy.url, session, run_id, after_seq=first.last_seq, timeout_sec=WAIT_TIMEOUT_SEC
+        )
+        ok_before = _hint_total(stack, "ok")
+        terminal = _wait_terminal(stack.database_url, run_id)
+    finally:
+        proxy.set_fault(FaultProxyMode.PASS_THROUGH)
+    assert int(probe_state(stack.model_probe.url)["call_count"]) == calls + 1
+    evidence = db_rows(
+        stack.database_url,
+        "SELECT state, outcome FROM runtime.model_call_evidence"
+        " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
+        seeded.tenant_id, uuid.UUID(run_id),
     )
-    assert second.terminal == "COMPLETED", second.error or "Redis 抖动后未读到终态"
+    assert [tuple(row) for row in evidence] == [("SETTLED", "SUCCEEDED")]
+    assert second.terminal == "COMPLETED", second.error or terminal["error_code"]
     _assert_cursor_continuity(first, second, run_id)
     assert apply_public_frames((*first.frames, *second.frames)) == "".join(REDIS_JITTER_DELTAS)
-    terminal = _wait_terminal(stack.database_url, run_id)
     assert terminal["status"] == "COMPLETED"
     _assert_single_terminal_and_delivery(stack.database_url, run_id)
     assert _hint_total(stack, "degraded") > degraded_before, (
@@ -374,7 +382,7 @@ def test_e08_redis_jitter_degrades_to_pg_and_recovers(chaos_harness: ChaosHarnes
     )
     assert proxy.dropped_connections >= 1, "代理确实切断过连接（真实故障）"
 
-    _assert_hint_recovery(chaos_harness, proxy, _hint_total(stack, "ok"))
+    _assert_hint_recovery(chaos_harness, ok_before)
 
 
 def _kill_gateway_and_assert_outage(

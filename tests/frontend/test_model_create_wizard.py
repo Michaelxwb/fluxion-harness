@@ -19,16 +19,19 @@ credentials）、真实共享传输（`src/api/client.ts` 的 axios 实例与拦
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    SRC,
+    bundle_with_semi_stub,
+    compile_tsx,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/model-management"
 SERVICE_TS = MODULE / "services/modelOnboarding.ts"
 CLIENT_TS = SRC / "api/client.ts"
@@ -37,9 +40,6 @@ MODEL_FIELDS_TSX = MODULE / "ModelFields.tsx"
 CREDENTIAL_FIELDS_TSX = MODULE / "CredentialFields.tsx"
 PAGE_TSX = MODULE / "ModelPage.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 MODEL_ID = "44444444-4444-4444-8444-444444444444"
 CREDENTIAL_ID = "55555555-5555-4555-8555-555555555555"
@@ -240,17 +240,8 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "entry.ts").write_text(
@@ -265,52 +256,9 @@ def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
     )
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'onboarding.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "onboarding.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
-
-
-def _compile_tsx(source: Path, outfile: Path) -> str:
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(source),
-            "--bundle",
-            "--format=esm",
-            "--loader:.tsx=tsx",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-i18next",
-            "--external:react-router-dom",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-ui/lib/es/form",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"编译失败 {source.name}：{completed.stderr}"
-    return outfile.read_text(encoding="utf-8")
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -439,21 +387,20 @@ def test_page_mounts_the_wizard_for_admin_and_keeps_edit_modal() -> None:
 
 def test_wizard_and_field_components_compile(tmp_path: Path) -> None:
     """真实 TSX 编译产物：两步向导、共享字段面与自动绑定链路都在模块图里。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
-    wizard = _compile_tsx(WIZARD_TSX, tmp_path / "wizard.mjs")
+    wizard = compile_tsx(WIZARD_TSX, tmp_path / "wizard.mjs")
     assert '"create-model-wizard"' in wizard
     assert "createModelWithMember" in wizard and "bindFirstMember" in wizard
     assert "createCredential" in wizard
     assert "ModelFields" in wizard and "CredentialFields" in wizard
 
-    model_fields = _compile_tsx(MODEL_FIELDS_TSX, tmp_path / "model-fields.mjs")
+    model_fields = compile_tsx(MODEL_FIELDS_TSX, tmp_path / "model-fields.mjs")
     assert "max_tokens" in model_fields and "provider_key" in model_fields
     assert "base_url" not in model_fields and "api_key" not in model_fields
 
-    credential_fields = _compile_tsx(CREDENTIAL_FIELDS_TSX, tmp_path / "credential-fields.mjs")
+    credential_fields = compile_tsx(CREDENTIAL_FIELDS_TSX, tmp_path / "credential-fields.mjs")
     assert "base_url" in credential_fields and "api_key" in credential_fields
     assert "max_inflight" in credential_fields
 

@@ -1,7 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
@@ -18,8 +18,8 @@ from muad_common import SharedSettings
 from muad_common.auth_cache import AuthCacheStore
 from muad_common.db_counters import db_stage, publish_db_counters
 from muad_common.redis_client import (
+    RedisClient,
     RedisTopologyMismatch,
-    create_redis_client,
     verify_redis_topology,
 )
 from muad_common.session_store import RedisSessionStore
@@ -28,7 +28,7 @@ from redis.exceptions import RedisError as RedisErrorType
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from .api.deps import ConsoleRoleResolver, ConsoleSessionVerifier
+from .api.deps import ConsoleRoleResolver, ConsoleSessionVerifier, build_console_redis_client
 from .api.router import router
 from .api.session_renewal import SessionRenewalMiddleware
 from .application.auth_cache_invalidator import AuthCacheDirectory
@@ -42,6 +42,7 @@ from .infrastructure.http_clients import (
     build_probe_http_client,
     probe_budget,
 )
+from .infrastructure.model_control_drain_reader import close_drain_readers
 from .infrastructure.models.control import AuthCacheSyncState
 from .infrastructure.settings import process_settings
 from .metrics import CONFIG_FAILURE_METRIC, install_console_metrics, record_reason
@@ -118,20 +119,26 @@ def _install_probe_clients(fastapi_app: FastAPI, settings: SharedSettings) -> No
         record_reason(
             CONFIG_FAILURE_METRIC, "missing_service_identity", {"component": "probe_capacity"}
         )
-    http_client = build_probe_http_client(settings)
     fastapi_app.state.probe_budget = budget
-    fastapi_app.state.probe_http_client = http_client
     fastapi_app.state.probe_capacity_client = capacity_client
+    fastapi_app.state.probe_http_client = build_probe_http_client(settings)
     if missing:
         logger.warning("probe_capacity_client_unconfigured missing=%s", ",".join(missing))
 
 
-async def _close_probe_clients(fastapi_app: FastAPI) -> None:
-    """探针出站池随进程关闭（装配根建、装配根关）；未注入的实例不凭空创建。"""
-    for name in ("probe_capacity_client", "probe_http_client"):
-        client = getattr(fastapi_app.state, name, None)
-        if client is not None:
-            await client.aclose()
+async def _close_clients(app: FastAPI) -> None:
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(close_drain_readers)
+        for key in (
+            "probe_capacity_client", "probe_http_client", "platform_sessions_client",
+            "mcp_catalog_cache_client", "artifact_fetch_tokens_client", "artifact_fetch_service",
+        ):
+            client = getattr(app.state, key, None)
+            if client is not None:
+                stack.push_async_callback(client.aclose)
+                setattr(app.state, key, None)
+        for key in ("platform_sessions", "mcp_catalog_cache", "artifact_fetch_tokens"):
+            setattr(app.state, key, None)
 
 
 async def _db_counters_loop() -> None:
@@ -141,85 +148,58 @@ async def _db_counters_loop() -> None:
 
 
 @asynccontextmanager
-async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
-    settings = SharedSettings()
-    # 启动预算是每进程一份、重启生效：请求路径复用这一份，不再逐请求重建（构造一次要读
-    # 环境与 .env，实测 ~1.5ms；单 Console 进程在 800 并发下它直接吃掉可观的事件循环时间）。
-    fastapi_app.state.settings = settings
-    redis_client = None
-    if settings.redis_url:
-        seeds = [
-            item.strip()
-            for item in (settings.redis_cluster_seeds or "").split(",")
-            if item.strip()
-        ]
-        redis_client = create_redis_client(
-            settings.redis_url,
-            mode=settings.redis_mode,
-            seeds=seeds,
-            decode_responses=True,
-        )
+async def _session_redis(settings: SharedSettings) -> AsyncIterator[RedisClient | None]:
+    if not settings.redis_url:
+        yield None
+        return
+    client = build_console_redis_client(settings)
+    try:
         try:
-            await verify_redis_topology(redis_client, mode=settings.redis_mode)
+            await verify_redis_topology(client, mode=settings.redis_mode)
         except RedisTopologyMismatch:
-            await redis_client.aclose()
             raise
         except (RedisErrorType, OSError) as exc:
-            # 不可达属于可用性问题：session 读写失败由调用方降级，不阻断进程启动。
             logger.warning(
                 "console_redis_topology_unverified mode=%s error=%s",
-                settings.redis_mode,
-                type(exc).__name__,
+                settings.redis_mode, type(exc).__name__,
             )
-    fastapi_app.state.session_store = (
-        RedisSessionStore(redis_client) if redis_client is not None else None
-    )
-    # 分层认证缓存（凭证层/权限层/状态层）：与 session_store 共用同一 Redis 客户端；
-    # 未配 Redis 时为 None，管理变更的同步失效降级为空操作（不阻断启动）。
-    fastapi_app.state.auth_cache = (
-        AuthCacheStore(
-            redis_client, ttl_sec=settings.external_assertion_cache_ttl_sec
-        )
-        if redis_client is not None
-        else None
-    )
-    db_counters_task = asyncio.create_task(
-        _db_counters_loop(), name="console.db_counters"
-    )
-    try:
-        _install_probe_clients(fastapi_app, settings)
-        await validate_startup(
-            settings,
-            get_engine(),
-            NfsArtifactStore(settings.artifact_root),
-            migrations_dir=settings.migrations_dir,
-        )
-        await _warn_if_no_accounts()
-        await _recover_auth_cache_sync(fastapi_app.state.auth_cache)
-        yield
+        yield client
     finally:
-        db_counters_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await db_counters_task
-        if redis_client is not None:
-            await redis_client.aclose()
-        # 启动失败也要收尾：装配根建的池不留在进程里（下一次启动会重建，不靠 GC）。
-        await _close_probe_clients(fastapi_app)
-        sessions_client = getattr(fastapi_app.state, "platform_sessions_client", None)
-        if sessions_client is not None:
-            await sessions_client.aclose()
-        catalog_client = getattr(fastapi_app.state, "mcp_catalog_cache_client", None)
-        if catalog_client is not None:
-            await catalog_client.aclose()
-        fetch_tokens_client = getattr(
-            fastapi_app.state, "artifact_fetch_tokens_client", None
+        await client.aclose()
+
+
+@asynccontextmanager
+async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+    settings = SharedSettings()
+    state = fastapi_app.state
+    async with AsyncExitStack() as stack:
+        # 同进程再次进入时，借入的会话和配置随本轮退出恢复。
+        for name in ("settings", "session_store", "auth_cache", "probe_budget"):
+            stack.callback(setattr, state, name, getattr(state, name, None))
+        state.settings = settings
+        redis = await stack.enter_async_context(_session_redis(settings))
+        # 会话和分层认证共用同一个客户端，缺少 Redis 时按原语义降级。
+        state.session_store = RedisSessionStore(redis) if redis is not None else None
+        state.auth_cache = (
+            AuthCacheStore(redis, ttl_sec=settings.external_assertion_cache_ttl_sec)
+            if redis is not None else None
         )
-        if fetch_tokens_client is not None:
-            await fetch_tokens_client.aclose()
-        fetch_service = getattr(fastapi_app.state, "artifact_fetch_service", None)
-        if fetch_service is not None:
-            await fetch_service.aclose()
-        await dispose_engine()
+        stack.push_async_callback(dispose_engine)
+        stack.push_async_callback(_close_clients, fastapi_app)
+        counters = asyncio.create_task(_db_counters_loop(), name="console.db_counters")
+        try:
+            _install_probe_clients(fastapi_app, settings)
+            await validate_startup(
+                settings, get_engine(), NfsArtifactStore(settings.artifact_root),
+                migrations_dir=settings.migrations_dir,
+            )
+            await _warn_if_no_accounts()
+            await _recover_auth_cache_sync(state.auth_cache)
+            yield
+        finally:
+            counters.cancel()
+            with suppress(asyncio.CancelledError):
+                await counters
 
 
 def create_app(*, static_dir: Path | None = None) -> FastAPI:

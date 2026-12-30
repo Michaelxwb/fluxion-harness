@@ -20,24 +20,25 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    PANEL_EXTERNALS,
+    SRC,
+    bundle_with_semi_stub,
+    compile_tsx,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/model-management"
 SERVICE_TS = MODULE / "services/modelQuotas.ts"
 PANEL_TSX = MODULE / "ModelQuotaPanel.tsx"
 CLIENT_TS = SRC / "api/client.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 GROUP_ID = "22222222-2222-4222-8222-222222222222"
 
@@ -304,18 +305,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包真实 service（含共享传输）并驱动真实 axios 拦截器。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -326,28 +318,9 @@ def _run_service_harness(tmp_path: Path) -> dict[str, Any]:
         HARNESS_JS.replace("__GROUP_ID__", GROUP_ID), encoding="utf-8"
     )
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'quotas.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "quotas.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -510,28 +483,10 @@ def test_panel_uses_shared_components_guards_and_i18n() -> None:
 
 def test_panel_compiles_to_a_real_typescript_artifact(tmp_path: Path) -> None:
     """TypeScript 编译产物：真实 TSX（含模块内 service 依赖）经 esbuild 编译成 ESM。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     outfile = tmp_path / "panel.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(PANEL_TSX),
-            "--bundle",
-            "--format=esm",
-            "--loader:.tsx=tsx",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:react-i18next",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"面板编译失败：{completed.stderr}"
-    artifact = outfile.read_text(encoding="utf-8")
+    artifact = compile_tsx(PANEL_TSX, outfile, externals=PANEL_EXTERNALS, failure="面板编译失败")
     assert "quota-panel" in artifact, "编译产物必须包含面板本身（不是空转）"
     assert "model.quota.limit.unlimited" in artifact
 

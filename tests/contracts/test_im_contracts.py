@@ -321,3 +321,13 @@ def test_package_root_does_not_export_ambiguous_lease_key() -> None:
     assert not hasattr(muad_contracts, "lease_key")
     assert im_lease_key("tenant", "bot") == "muad:connector:bot:{tenant:bot}:lease"
     assert control_lease_key("tenant", uuid.uuid4()).startswith("muad:modelctl:{tenant}:lease:")
+
+
+def test_only_exact_stop_is_routed_to_a_separate_same_slot_stream() -> None:
+    ordinary = inbound_stream_key(_event(text="hello"))
+    shard = int(ordinary.rsplit(":", 1)[1])
+    stop = inbound_stream_key_for_shard(shard, stop=True)
+    assert stop != ordinary and key_slot(stop.encode()) == key_slot(ordinary.encode())
+    assert inbound_stream_key(_event(text=" \n/stop\t")) == stop
+    for text in ("/stop now", "/stopper", "stop", "/STOP", "/new", "/bind key", "/skills"):
+        assert inbound_stream_key(_event(text=text)) == ordinary

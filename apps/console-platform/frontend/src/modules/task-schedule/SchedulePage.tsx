@@ -17,6 +17,7 @@ import { EntityLink } from '../../components/common/EntityLink';
 import { StatusTag } from '../../components/common/StatusTag';
 import { ScheduleDetailSideSheet } from './ScheduleDetailSideSheet';
 import { EntityNameText } from './EntityNameText';
+import { usePickerOptions } from './usePickerOptions';
 import { TaskDetailSideSheet } from './TaskDetailSideSheet';
 import { listAgentsForPicker, listUsers } from '../user-identity/services/users';
 import {
@@ -30,35 +31,6 @@ import {
 import { listSchedules, type ScheduleListItem, type ScheduleListParams } from './services/schedules';
 
 const DEFAULT_PARAMS: ScheduleListParams = { page: 1, page_size: 15 };
-/** 下拉可选项一次取够（后端 page_size 上限 100），超出部分无法在此选择。 */
-const PICKER_PAGE_SIZE = 100;
-
-interface PickerOption {
-  value: string;
-  label: string;
-}
-
-/**
- * 筛选下拉的可选项**首次展开时才取**：与任务列表同口径，避免进页面就多发请求；
- * 失败由共享 ApiClient 拦截器提示，下拉留空、下次展开可重试，不升级成页面级失败。
- */
-function usePickerOptions(load: () => Promise<PickerOption[]>): {
-  options: PickerOption[];
-  onDropdownVisibleChange(visible: boolean): void;
-} {
-  const [options, setOptions] = useState<PickerOption[]>([]);
-  const loaded = useRef(false);
-  const loadRef = useRef(load);
-  loadRef.current = load;
-  const onDropdownVisibleChange = useCallback((visible: boolean) => {
-    if (!visible || loaded.current) return;
-    loaded.current = true;
-    void loadRef.current().then(setOptions, () => {
-      loaded.current = false;
-    });
-  }, []);
-  return { options, onDropdownVisibleChange };
-}
 
 /** 待处理徽标：等待回答（pending_human）与需关注（needs_attention）是两类不同事实。 */
 function AttentionBadge(props: { record: ScheduleListItem; t: Translate }) {
@@ -101,27 +73,8 @@ export function SchedulePage() {
   const [searchParams] = useSearchParams();
   const deepLinkScheduleId = searchParams.get('scheduleId');
 
-  const agentPicker = usePickerOptions(
-    useCallback(
-      () =>
-        listAgentsForPicker({ errorTip: 'always' }).then((page) =>
-          page.items.map((agent) => ({ value: agent.id, label: `${agent.name} (${agent.key})` }))
-        ),
-      []
-    )
-  );
-  const actorPicker = usePickerOptions(
-    useCallback(
-      () =>
-        listUsers({ page: 1, page_size: PICKER_PAGE_SIZE }, { errorTip: 'always' }).then((page) =>
-          page.items.map((user) => ({
-            value: user.id,
-            label: `${user.display_name} (${user.user_code})`
-          }))
-        ),
-      []
-    )
-  );
+  const agentPicker = usePickerOptions(query => listAgentsForPicker({ errorTip: 'always' }, query));
+  const actorPicker = usePickerOptions(query => listUsers(query, { errorTip: 'always' }));
 
   useEffect(() => {
     if (deepLinkScheduleId) {
@@ -196,10 +149,8 @@ export function SchedulePage() {
                 value={params.agent_id ?? undefined}
                 style={{ width: 160 }}
                 showClear
-                filter
+                {...agentPicker}
                 placeholder={t('schedule.filter.agent')}
-                optionList={agentPicker.options}
-                onDropdownVisibleChange={agentPicker.onDropdownVisibleChange}
                 onChange={(value) =>
                   setParams((prev) => ({
                     ...prev,
@@ -213,10 +164,8 @@ export function SchedulePage() {
                 value={params.actor_user_id ?? undefined}
                 style={{ width: 160 }}
                 showClear
-                filter
+                {...actorPicker}
                 placeholder={t('schedule.filter.user')}
-                optionList={actorPicker.options}
-                onDropdownVisibleChange={actorPicker.onDropdownVisibleChange}
                 onChange={(value) =>
                   setParams((prev) => ({
                     ...prev,

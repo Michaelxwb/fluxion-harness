@@ -69,8 +69,12 @@ Runtime `/metrics` 里的分段计时（`apps/agent-runtime/src/muad_agent_runti
 
 | 族 | label | 含义 | 判读 |
 |---|---|---|---|
-| `db_pool_checkout_seconds` | — | 从池取连接的等待 | P95 ≫1ms 才是连接池排队 |
-| `db_connection_hold_seconds` | — | checkout→checkin 持有时间 | 远大于语句时间 ⇒ 连接在手但没跑 SQL |
+| `db_pool_checkout_seconds` | — | 每次取连接的总耗时，含排队、建连、探活和内部重试 | 结合连接持有时长和池占用判断排队 |
+| `db_connection_hold_seconds` | — | 取连接成功到归还或分离的持有时间 | 远大于语句时间 ⇒ 连接在手但没跑 SQL |
+| `db_pool_checkout_total` | `status` | 取连接的成功、超时、取消和失败次数 | 区分建连失败和池超时 |
+| `event_batch_wait_seconds` | `status` | 每组从尝试入队到返回结果、失败或取消 | 含入队阻塞及排队，按组计数 |
+| `event_batch_enqueue_seconds` / `event_batch_queue_seconds` | — | 尝试入队耗时 / 成功入队到开始处理 | 取消时可能未入队 |
+| `event_batch_flush_seconds` / `event_batch_wake_seconds` | — / `status` | 每批写入耗时 / 提交后每次通知耗时 | 一批可能含多组、多个会话 |
 | `run_persist_event_seconds` | — | 单条 canonical 事件写入（含 commit） | 单个事件 P95 与均值 |
 | `run_checkpoint_seconds` | — | 完整回合 checkpoint | |
 | `run_finalize_seconds` | — | 终态收尾事务 | |
@@ -274,7 +278,7 @@ rm .venv/lib/python3.12/site-packages/sitecustomize.py   # 每次采完必须删
 1. **每进程 CPU** 是否在负载窗口内贴近 100%？
    - 是 ⇒ 先做 CPU 归因（§7），再谈其他；此时 DB 指标基本没有解释力。
    - 否 ⇒ 进入 2。
-2. **`db_pool_checkout_seconds` P95** 是否 ≫1ms（或出现 pool timeout）？是 ⇒ 连接预算/闸门问题。
+2. **取连接耗时升高时**，先查建连、探活及超时，再对照连接池占用和持有时间判断是否排队。
 3. **`synchronous_commit=off` A/B** 是否有差异？有 ⇒ 提交/fsync 才值得优化。
 4. 以上都排除后，再看 `run_persist_event_seconds`、`run_admission_stage_seconds`、
    `model_call_seconds` 的分段占比，决定改哪一段。
@@ -403,8 +407,8 @@ uv run python scripts/capacity/diag.py cpu --interval 1 --duration 180 --out /tm
 - 1000×1：功能/错误率/acceptance admission 达标，**first-delta 1.61s 仍超 1.2s SLO**。
 - 1000×8：宿主 13.43/15，runtime 稳态墙是 `persist ~2s + event_batch_wait ~0.5s +
   upstream ~1.5s`；**不得写成生产容量结论**。
-- 该轮 SSE 已是「建流前 REST 快照 + `snapshot=1`」：1000 条流不再逐流回填；driver 的初始
-  `GET /notifications` 与前端 `startWithStream` 同形。
+- 该历史轮使用建流前 REST 快照和 `snapshot=1`。表内通知数据包含快照耗时和帧间隔，
+  不可用来评估当前浏览器通知送达速度。
 - `MUAD_MODEL_SLOTS=2000` 会被 `p1_1000_steady.py` 同步到测试常量；因此最后一条
   “凭据 `max_inflight` 必须等于 `MODEL_MAX_INFLIGHT`”断言在诊断口径下会红（实际 2000 vs
   seed 16）。这是**插件的诊断覆盖**，不是产品失败；正式 E-09 不加载该插件、保持 16 槽。
@@ -496,7 +500,8 @@ CPU 只有 31%；Runtime 创建 Run 用了 130s，602 个 `RUN_QUEUE_TIMEOUT`。
 - [x] 本地 1000 SSE 复现固化：`local-macbook-1000x{1,8}-sse.yml` + `scripts/capacity/p1_1000_steady.py`（§10.4）
 - [x] 企微单 bot 1000 私聊基座：`local-macbook-1000x1-wecom.yml` +
   `tests/acceptance/capacity/test_wecom_capacity.py` + `make capacity-wecom`（§10.5）
-- [x] SSE 通知传输接入驱动：`MUAD_NOTIFICATION_TRANSPORT=sse`（driver 建流前 REST 快照 + `snapshot=1`）
+- [x] `MUAD_NOTIFICATION_TRANSPORT=sse` 先用 `live=1` 订阅，收到 `ready` 后再请求 REST 校准。
+  [通知与聊天核账](REPORTING.md#通知与聊天核账)列出各项独立计时。
 - [ ] `scripts/capacity/loadgen.py` 在 staging 实跑一次并把数字写进 §10 基线
 - [ ] E-06 真机企微：确认单 bot 的真实频率/窗口配额，并与 §10.5 本地结果对照
 - [ ] 真实平台 1000 用户：当前只有单用户真机 E2E，无 1000 个真实账号；在有真实测试租户/成员前
@@ -505,3 +510,32 @@ CPU 只有 31%；Runtime 创建 Run 用了 130s，602 个 `RUN_QUEUE_TIMEOUT`。
 - [ ] 把“极简模型”做成正式场景 `test_capacity_minimal_model.py`
 - [ ] run timeline 事件（submit/admission/claim/first_chunk/first_sse/finalize）常驻化
 - [ ] 副本负载不均的根因（网关连接复用 / 驱动分配 / 长连接粘滞）
+
+### AgentLoop 对照前的副本与进程核验
+
+✅ 原 `agent-capacity-webchat.example.yml` 校验 Console 1×4。内网 `agent-loop-intranet.yml` 校验 2×2。二者均固定副本。Nginx 单独核对，启用渠道时还须在 profile 与清单中一起声明 Connector。
+
+两套 Console 模板都将 `PROMETHEUS_MULTIPROC_DIR` 指向本 Pod 内可写的内存型 `emptyDir`。
+每个 Pod 中的服务进程共享该目录。禁止将指标目录放入跨 Pod 共享的 PVC 或通用 ConfigMap。
+待快照写入后，逐 Pod 检查 `/metrics` 的 `muad_process_up`，其 PID 集合须与容器内的服务进程相同。
+
+❌ 从同一 Service 地址抓四次不能证明覆盖四进程。进程按 Pod UID、容器、PID 与启动代次识别。每个容器的 cgroup 计数只取一份。
+
+1. 运行 `uv run python scripts/check_agent_capacity_deployment.py` 核对原 Kustomize 和迁移 Job。
+2. 将各服务和 Nginx 的 `helm template` 输出与 PVC、已按内网手册 §1.3 合并 Redis 补丁的共享 ConfigMap 放入权限受限的多文档 YAML，排除 Secret。Console 显式设置 `autoscaling.minReplicas=2,autoscaling.maxReplicas=2,console.workers=2`。两个执行服务按目标覆盖硬限。Console 和 Gateway 的 `externalAssertion.cacheTtlSec` 必须一致，核对 typed 配置。手动迁移从目标库查询全部版本，每行传一次 `--migration-version`，不得只取首行。
+3. 运行 `uv run python scripts/check_agent_capacity_deployment.py --profile tests/capacity/profiles/agent-loop-intranet.yml --helm-rendered "$manifest" --migration-version "$version" --live-namespace "$namespace"`。先核对 kubectl 当前上下文。实况采集需要读取工作负载、ConfigMap、PVC，并可在服务容器执行 Python。
+4. 使用 loadgen 时在受限配置中提供 `live_namespace`、`helm_rendered`、`migration_versions`，压测前后与窗内比对成员和配置。不得把入口负载均衡地址当作单独 Pod 的 metrics 地址。资源不足、重启、漏采、配置漂移的轮次仅供诊断。
+
+### 仅用于独立的 CPU 诊断
+
+在临时诊断镜像的 Python 搜索路径放入本目录的 `profile_hook.py`，文件名用 `sitecustomize.py`。
+设置 `MUAD_PROFILE_ENGINE=cpu`、服务模块、独立输出目录和 `MUAD_PROFILE_DUMP_SEC=0`。
+确认每个目标 PID 有采样器启动记录，再在窗口两端向该 PID 发送 SIGALRM。用第二份文件，
+首份含启动。临时镜像同时包含原镜像的业务源码，证据中保留两者摘要。性能对照切回无钩子的镜像。
+
+SIGPROF 由进程 CPU 时钟触发，只计 Python 主线程栈顶。每个采样的权重至多为一个间隔，
+累计不得超过该线程 CPU 增量。采样数不能解释为函数调用次数。按 Pod、PID 与进程启动代次
+分别加总，容器增量减去可归因部分后单列其他线程、子进程和未采到的部分。独立启动的 Python
+子进程按其进程校验，未加载目标模块的子进程保留未覆盖标记。出现负数或超容器总量要作废。
+`cprofile` 与 `pyinstrument` 的默认输出只用于定位调用和等待。数据库、模型、工具和队列等待
+分别由对应真实边界计时，不能加进 CPU。

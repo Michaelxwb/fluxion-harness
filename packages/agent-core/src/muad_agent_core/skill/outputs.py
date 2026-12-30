@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
-from ..tools.outcome import ExecutionOutcome, FailureArtifactRef
+from ..tools.outcome import EvidenceStatus, ExecutionOutcome, FailureArtifactRef, skill_result_outcome
 from .contracts import (
     SANDBOX_OUTPUT_LIMIT,
     SKILL_OUTPUT_PATH_INVALID,
@@ -19,6 +19,7 @@ from .contracts import (
     SkillExecutionStatus,
     SkillResultContractState,
 )
+from .executor import parse_result
 
 OutputAssessmentReason = Literal[
     "OK",
@@ -189,6 +190,63 @@ def output_registration_report(
     )
 
 
+def _completed_text_output(result: SkillExecutionResult, report: OutputRegistrationReport) -> bool:
+    """仅宿主和登记事实能确认调用结束，纯文本不能证明外部业务成功。"""
+    if result.status is not SkillExecutionStatus.SUCCEEDED or result.execution_started is not True:
+        return False
+    if not result.output_complete or result.exit_code != 0 or result.output_truncated:
+        return False
+    if result.platform_window_limited or result.platform_sessions or result.output_notice is not None:
+        return False
+    if result.result is not None or result.contract_state is not None or not result.stdout.strip():
+        return False
+    if result.execution_status is not None or result.business_conclusion is not None:
+        return False
+    if result.result_error_code is not None or result.profile_failure_cause is not None:
+        return False
+    if report.required_count and not report.all_required_registered:
+        return False
+    if tuple(ref.checksum for ref in report.artifact_refs) != tuple(file.checksum for file in result.outputs):
+        return False
+    # 无法解析的对象不能按普通文本放行，旧包的错误信封也可能缺少必填字段。
+    if any(line.lstrip().startswith("{") for line in result.stdout.splitlines()):
+        return False
+    if not any(line.lstrip().startswith("{") for line in result.stderr.splitlines()):
+        return True
+    try:
+        envelope = parse_result(result.stderr)
+    except RecursionError:
+        # JSON 嵌套超出解码上限时，仍须保留未知写保护。
+        return False
+    return envelope is not None and envelope.get("ok") is not False and "error" not in envelope
+
+
+def skill_tool_outcome(result: SkillExecutionResult, report: OutputRegistrationReport) -> ExecutionOutcome:
+    """Runtime 和 Worker 只从宿主执行结果与本次登记记录提取完成事实。"""
+    outcome = skill_result_outcome(
+        status=str(result.status),
+        stdout=result.stdout,
+        stderr=result.stderr,
+        result=result.result,
+        exit_code=result.exit_code,
+        output_truncated=result.output_truncated,
+        execution_status=result.execution_status,
+        business_conclusion=result.business_conclusion,
+        result_error_code=result.result_error_code,
+        execution_started=result.execution_started,
+        output_notice=result.output_notice,
+        profile_failure_cause=(
+            result.profile_failure_cause.value
+            if result.profile_failure_cause is not None
+            else None
+        ),
+    )
+    if _completed_text_output(result, report):
+        control = replace(outcome.control, outcome_known=True, evidence_status=EvidenceStatus.CONFIRMED)
+        outcome = replace(outcome, control=control)
+    return apply_output_report(outcome, report)
+
+
 def apply_output_report(
     outcome: ExecutionOutcome, report: OutputRegistrationReport
 ) -> ExecutionOutcome:
@@ -218,4 +276,5 @@ __all__ = [
     "apply_output_report",
     "assess_skill_outputs",
     "output_registration_report",
+    "skill_tool_outcome",
 ]

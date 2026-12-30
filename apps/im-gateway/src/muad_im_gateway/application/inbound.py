@@ -8,6 +8,7 @@ from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from math import ceil
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from muad_api import AppError, metrics
 from muad_api.catalog import MessageCatalog
@@ -23,7 +24,6 @@ from muad_contracts import (
     ChannelContext,
     ChannelEnvelope,
     ChannelResolveRequest,
-    ChannelResolveResponse,
     ChannelSkillItem,
     DeliveryMessage,
     DeliveryRouteInput,
@@ -33,6 +33,8 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_contracts.im import InboundEvent, StopCommand, is_stop_command
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from muad_logging import get_logger
 
 from ..channels.base import (
@@ -49,7 +51,14 @@ from ..channels.base import (
     StreamFinalizer,
 )
 from ..channels.routed import OutboundReplySession, ReplyWindowSession
-from ..infrastructure.dedupe import DEDUPE_VALUE, DedupeStore, DedupeStoreError, NullDedupeStore
+from ..infrastructure.dedupe import (
+    DEDUPE_VALUE,
+    IN_FLIGHT_PREFIX,
+    DedupeStore,
+    DedupeStoreError,
+    NullDedupeStore,
+    in_flight_value,
+)
 from .attachment_gate import (
     ATTACHMENT_BATCH_INCOMPLETE,
     ATTACHMENT_COUNT_EXCEEDED,
@@ -65,7 +74,6 @@ from .attachment_gate import (
 from .console_client import ConsoleClientPort
 from .inbound_attachments import AttachmentConflictError, InboundAttachmentStore
 from .platform_settings import ReplySettings, resolve_reply_settings
-from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .progress import (
     ActivityMessages,
     ExecutionProgress,
@@ -73,7 +81,7 @@ from .progress import (
     iter_with_ticks,
 )
 from .reply_locale import ReplyLocaleSettings
-from .runtime_client import RuntimeClientPort, SseEvent
+from .runtime_client import AdmissionUnknown, RuntimeClientPort, SseEvent
 from .stream_renderer import (
     DELTA_FLUSH_INTERVAL_SEC,
     FINALIZE_KIND,
@@ -87,6 +95,7 @@ logger = get_logger(__name__)
 
 DEDUPE_PREFIX = "muad:im:dedupe"
 DEDUPE_TTL_SEC = 600
+_REPLAY_PREFIX = "replay:"
 
 #: 计时状态节流的容差。读取循环的醒来节拍**就等于** `im.progress_interval_sec`，所以
 #: 不留容差时每一拍都会「差一点不到」而被跳过，实际变成两倍间隔（实测 `00:00 → 00:04`）。
@@ -153,19 +162,16 @@ _BIND_REJECTION_CODES = frozenset(
     {ErrorCode.BIND_CODE_INVALID, ErrorCode.BIND_CODE_EXPIRED, ErrorCode.IDENTITY_ALREADY_BOUND}
 )
 NEW_COMMAND = "/new"
-STOP_COMMAND = "/stop"
 SKILLS_COMMAND = "/skills"
 
 SKILLS_MAX_PAGES = 20
 SKILLS_PAGE_INTERVAL_SEC = 0.05  # 页间节流：有界读取不形成紧循环
 
-COMMAND_PREFIXES = ("/bind", "/new", "/stop", "/skills", "/memory")
-
-
 def _is_command(text: str) -> bool:
     stripped = text.strip()
-    return any(
-        stripped == prefix or stripped.startswith(f"{prefix} ") for prefix in COMMAND_PREFIXES
+    return (
+        is_stop_command(stripped) or stripped in (NEW_COMMAND, SKILLS_COMMAND, BIND_COMMAND, "/memory")
+        or stripped.startswith((f"{BIND_COMMAND} ", "/memory "))
     )
 
 
@@ -202,9 +208,14 @@ def route_from_envelope(envelope: ChannelEnvelope) -> DeliveryRouteInput:
     )
 
 
-def channel_context_of(
-    envelope: ChannelEnvelope, resolved: ChannelResolveResponse
-) -> ChannelContext:
+@dataclass(frozen=True, slots=True)
+class _AuthorizedSender:
+    entry_id: UUID
+    agent_id: UUID
+    platform_user_id: UUID
+
+
+def channel_context_of(envelope: ChannelEnvelope, resolved: _AuthorizedSender) -> ChannelContext:
     """入站渠道身份：入口 UUID 来自解析结论，`bot_id` 保留平台原值（只做路由）。"""
     return ChannelContext(
         type=envelope.channel,
@@ -219,7 +230,7 @@ def channel_context_of(
 RouteKey = tuple[str, str, str, str]
 
 
-def _route_key(envelope: ChannelEnvelope) -> RouteKey:
+def _route_key(envelope: ChannelEnvelope | InboundEvent) -> RouteKey:
     """按**精确来源**串行：渠道 + 入口 + 用户 + 会话。
 
     会话是来源的一部分（RULE-10）：同一用户的两条网页会话、或两个入口，各自成路由——互不阻塞、
@@ -302,6 +313,10 @@ class _BacklogLimits:
     max_per_route: int = MAX_PENDING_PER_ROUTE
     max_commands: int = MAX_PENDING_COMMANDS
 
+    def __post_init__(self) -> None:
+        if min(self.max_pending, self.max_per_route, self.max_commands) < 1:
+            raise ValueError("pending handler, route and command limits must be at least one")
+
 
 @dataclass(slots=True)
 class _Backlog:
@@ -354,8 +369,18 @@ class _SeenReservation:
 
     key: str
     owner: str | None
+    replay_only: bool = False
     undecided: bool = False
     accepted: bool = False
+    command: StopCommand | None = None
+    owns: Callable[[], Awaitable[bool]] | None = None
+    sending: bool = False
+
+    def mark_sending(self) -> None:
+        self.sending = True
+
+    async def authorized_reader(self) -> bool:
+        return self.owns is None or await self.owns()
 
 
 def _attachment_count(adapter: ChannelAdapter, envelope: ChannelEnvelope) -> int:
@@ -530,13 +555,6 @@ class InboundPipeline:
     ) -> None:
         if max_concurrent_handlers < 1:
             raise ValueError("handler concurrency must be at least one")
-        for name, value in (
-            ("max_pending_handlers", max_pending_handlers),
-            ("max_pending_per_route", max_pending_per_route),
-            ("max_pending_commands", max_pending_commands),
-        ):
-            if value < 1:
-                raise ValueError(f"{name} must be at least one")
         self._activity_catalogs: dict[str, ActivityMessages] = {}
         self._delta_flush_interval_sec = delta_flush_interval_sec
         self._dedupe = dedupe
@@ -551,7 +569,7 @@ class InboundPipeline:
             settings_client if isinstance(settings_client, ReplyLocaleSettings)
             else ReplyLocaleSettings(settings_client or NullPlatformSettingsClient())
         )
-        self._route_locks: dict[RouteKey, asyncio.Lock] = {}
+        self._route_locks: WeakValueDictionary[RouteKey, asyncio.Lock] = WeakValueDictionary()
         #: **在飞受理**的并发闸（排队等锁的不算）：封顶同时进行的入站处理。**只覆盖受理**——
         #: 长流（SSE 订阅/正文渲染）在受理裁决处归还名额，不占它（设计 §3.2 / §1.3）。
         self._handlers = asyncio.Semaphore(max_concurrent_handlers)
@@ -561,9 +579,6 @@ class InboundPipeline:
             max_per_route=max_pending_per_route,
             max_commands=max_pending_commands,
         )
-        #: Run 终态交付：活跃会话收尾与兜底主动交付共用同一稳定键（设计 §3.6；TASK-067）。
-        #: 默认**没有 API-18 协调端口**（直构调用点/单测）：终态文本按原语义直接发送，不因此丢消息。
-        #: 断流重连：有界尝试；重试窗口由 delay × attempts 决定（读超时保活由 heartbeat 兜底）。
         self._reconnect_attempts = max(0, runtime_reconnect_attempts)
         self._reconnect_delay_sec = max(0.0, runtime_reconnect_delay_sec)
 
@@ -619,64 +634,47 @@ class InboundPipeline:
             if active:
                 await asyncio.gather(*active, return_exceptions=True)
 
+    @property
+    def tenant_id(self) -> str:
+        return self._tenant_id
+
+    def stream_backlog(self, limit: int) -> _Backlog:
+        limits = self._backlog_limits
+        return _Backlog(
+            _BacklogLimits(min(limit, limits.max_pending), limits.max_per_route, limits.max_commands)
+        )
+
     async def handle_stream_event(
-        self, adapter: ChannelAdapter, envelope: ChannelEnvelope
+        self, adapter: ChannelAdapter, envelope: ChannelEnvelope, *,
+        reclaimed: bool = False,
+        on_admitted: Callable[[], None] | None = None,
+        owns: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool | None:
-        """Stream 消费入口的一条事件：与 `consume` 同样的**按来源串行 + 受理名额**。
-
-        `consume` 绑定在某个适配器的 `iter_events()` 上；经过 `im.inbound` 的事件由消费组
-        统一下发（可能属于不同适配器），所以需要一个按事件选适配器的入口。语义与
-        `_consume_one` 一致：命令不排队，普通消息按精确来源串行，受理名额只包住受理阶段。
-
-        True 才能 ACK；False 消耗一次受理重试；None 表示等待占位/回执恢复，不消耗受理重试。
-        """
+        """True 确认，False 扣次，None 留待核实。受理即归还来源锁。"""
         if _is_command(envelope.text):
-            return await self.handle(adapter, envelope)
+            return await self.handle(adapter, envelope, reclaimed=reclaimed, owns=owns)
         lock = self._route_lock(envelope)
         await lock.acquire()
         lease = _RouteLockLease(lock)
         slot = _AdmissionSlot(self._handlers)
+
+        def admitted() -> None:
+            lease.release()
+            if on_admitted is not None:
+                on_admitted()
+
         try:
             await slot.acquire()
-            try:
-                return await self.handle(
-                    adapter, envelope, slot=slot, on_admitted=lease.release
-                )
-            finally:
-                slot.release()
+            return await self.handle(adapter, envelope, slot=slot, on_admitted=admitted, owns=owns)
         finally:
+            slot.release()
             lease.release()
 
     async def _consume_one(
-        self,
-        adapter: ChannelAdapter,
-        envelope: ChannelEnvelope,
-        backlog: _Backlog,
-        key: RouteKey,
+        self, adapter: ChannelAdapter, envelope: ChannelEnvelope, backlog: _Backlog, key: RouteKey,
     ) -> None:
-        """一条消息一个任务；**排队等锁在任务里**，不占读循环。
-
-        受理名额只包住 `handle` 的**受理阶段**：`_consume_run` 在受理裁决处就把它还回去，
-        所以这里的 `finally` 只是异常/早退路径的兜底（`release` 幂等）。
-        """
         try:
-            if _is_command(envelope.text):
-                await self.handle(adapter, envelope)
-                return
-            lock = self._route_lock(envelope)
-            await lock.acquire()
-            lease = _RouteLockLease(lock)
-            slot = _AdmissionSlot(self._handlers)
-            try:
-                await slot.acquire()
-                try:
-                    await self.handle(
-                        adapter, envelope, slot=slot, on_admitted=lease.release
-                    )
-                finally:
-                    slot.release()
-            finally:
-                lease.release()
+            await self.handle_stream_event(adapter, envelope)
         except Exception:
             self._record_unexpected(envelope)
         finally:
@@ -729,37 +727,20 @@ class InboundPipeline:
         *,
         slot: _AdmissionSlot | None = None,
         on_admitted: Callable[[], None] | None = None,
+        reclaimed: bool = False,
+        owns: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool | None:
-        """处理一条入站消息，返回**是否已受理**。
-
-        **受理与订阅解耦**（设计 §3.2 / §1.3）：`slot`（受理名额）只覆盖到**受理裁决**——Runtime
-        明确受理（首帧/流已结束）或明确拒绝为止；此后的长流（SSE 订阅、状态与正文渲染）不再占
-        名额。未显式传入名额（直接调用本方法的路径）时不受上限约束，与改造前语义一致。
-
-        **去重的时机**（2026-10-06 修）：占位在入口占，终值只在**受理之后**写。此前是"看一眼
-        就写 10 分钟去重键"，于是受理前的故障（平台设置拉取失败、授权解析失败、附件落盘失败）
-        会把这条消息永久标成"处理过"：平台重投被去重跳过，用户既没有 Run、也收不到任何反馈
-        （实测 `runtime_submissions=0, user_feedback=0`，键的 TTL 还剩 600 秒）。
-
-        未受理即释放占位，让重投能真正重试；受理之后的重复由下游幂等键兜底（`message_id` 作为
-        `Idempotency-Key` 沿链路透传到 Console 与 Runtime）。
-        """
+        """合法受理头释放来源锁。未发出可重试，结果未知只核实原提交。"""
         admission = slot if slot is not None else _AdmissionSlot()
-        seen = await self._reserve_seen(envelope)
+        seen = await self._reserve_seen(envelope, reclaimed)
         if seen is None:
             return True
-        if seen.undecided:
+        seen.owns = owns
+        if seen.undecided or (seen.replay_only and seen.command is None and _is_command(envelope.text)):
             metrics.inc_counter(
-                MESSAGE_FAILURES_METRIC,
-                1,
-                {"reason": "in_flight_unknown"},
-                help="IM message failures",
+                MESSAGE_FAILURES_METRIC, 1, {"reason": "in_flight_unknown"}, help="IM message failures"
             )
-            logger.warning(
-                "duplicate_message_in_flight_unknown channel=%s message_id=%s",
-                envelope.channel,
-                envelope.message_id,
-            )
+            logger.warning("duplicate_message_in_flight_unknown channel=%s", envelope.channel)
             return None
         marked = False
 
@@ -776,18 +757,17 @@ class InboundPipeline:
         session = self._open_reply_session(adapter, envelope)
         session_token = _REPLY_SESSION.set(session)
         try:
-            result = await self._dispatch(
-                adapter, envelope, admission, seen, on_admitted=mark_admitted
-            )
+            result = await self._dispatch(adapter, envelope, admission, seen, on_admitted=mark_admitted)
         except BaseException:
-            await self._release_seen(seen, envelope)
+            if not marked and not seen.replay_only and not seen.accepted:
+                await self._release_seen(seen, envelope)
             raise
         finally:
             _REPLY_SESSION.reset(session_token)
             await self._close_reply_session(session, envelope)
         if result and not seen.accepted:
             await mark_admitted()
-        elif not result:
+        elif result is False and not seen.replay_only:
             await self._release_seen(seen, envelope)
         return result
 
@@ -801,9 +781,8 @@ class InboundPipeline:
         on_admitted: Callable[[], Awaitable[None]] | None = None,
     ) -> bool | None:
         if _carries_no_payload(adapter, envelope):
-            # 既无文本也无附件、渠道也说没有待取件的内容 ⇒ 没有可运行的东西：**不**建 Run、
-            # **不**回复（用户没发任何可回应的内容）。带载荷的消息不会走到这里：它的取件、
-            # 反馈与审计在 `_collect_attachments` 里闭环。
+            if seen.replay_only:
+                return None
             logger.warning(
                 "inbound_envelope_without_payload message_id=%s channel=%s",
                 envelope.message_id,
@@ -818,13 +797,12 @@ class InboundPipeline:
             help="Inbound IM messages by type",
         )
         route = route_from_envelope(envelope)
-        # 回复生命周期开始时**只此一处**取一次快照并固定（ADR-04）：整个回复期间（含 tick）
-        # 都用它，下一条入站消息重新取。
         try:
             settings = await self._resolve_reply_settings()
         except AppError as exc:
-            # 设置读取失败也要**让用户看见**：此前它发生在业务异常处理之外，只落一条 unexpected
-            # 日志（用户既不建 Run 也收不到任何提示），而消息却已被去重键标记成处理过。
+            if seen.replay_only:
+                logger.warning("admission_verification_settings_unavailable code=%s", exc.code)
+                return None
             locale = await self._settings_client.fallback(self._tenant_id, self._catalog.default_locale)
             await self._reply_error(adapter, route, exc, locale=locale)
             return False
@@ -832,15 +810,7 @@ class InboundPipeline:
         try:
             if text == BIND_COMMAND or text.startswith(f"{BIND_COMMAND} "):
                 return await self._handle_bind(adapter, route, envelope, text, seen)
-            if text == NEW_COMMAND:
-                return await self._handle_new(adapter, route, envelope)
-            if text == STOP_COMMAND:
-                return await self._handle_stop(adapter, route, envelope)
-            if text == SKILLS_COMMAND:
-                return await self._handle_skills(adapter, route, envelope)
-            return await self._handle_message(
-                adapter, route, envelope, slot, on_admitted=on_admitted
-            )
+            return await self._dispatch_sender(adapter, route, envelope, text, slot, seen, on_admitted)
         finally:
             _REPLY_SETTINGS.reset(token)
 
@@ -946,12 +916,27 @@ class InboundPipeline:
             return self._catalog.message(str(ErrorCode.HUMAN_INPUT_CLOSED), self._locale)
         return self._fixed("human_input_closed", reason=self._fixed(key))
 
-    async def _reserve_seen(self, envelope: ChannelEnvelope) -> _SeenReservation | None:
-        """占位；只有读取到明确终值才直接确认重复入站。
+    async def _reserve_seen(self, envelope: ChannelEnvelope, reclaimed: bool) -> _SeenReservation | None:
+        command = None
+        if is_stop_command(envelope.text):
+            received = envelope.received_at
+            if received is not None and received.utcoffset() is None:
+                received = None
+            command = StopCommand(
+                channel=envelope.channel, bot_id=envelope.bot_id, message_id=envelope.message_id,
+                received_at=received, verify_only=reclaimed or received is None,
+            )
+            key = f"{DEDUPE_PREFIX}:{command.key(self._tenant_id)}"
+        else:
+            key = f"{DEDUPE_PREFIX}:{envelope.channel}:{envelope.message_id}"
+        seen = await self._reserve_key(key, envelope)
+        if seen is not None and command is not None:
+            if seen.replay_only:
+                command = command.model_copy(update={"verify_only": True})
+            seen.command = command
+        return seen
 
-        只占位、不写终值：终值（"已受理"）由 `_mark_accepted` 在真正受理之后写。见 `handle`。
-        """
-        key = f"{DEDUPE_PREFIX}:{envelope.channel}:{envelope.message_id}"
+    async def _reserve_key(self, key: str, envelope: ChannelEnvelope) -> _SeenReservation | None:
         try:
             owner = await self._dedupe.reserve(key, DEDUPE_TTL_SEC)
         except DedupeStoreError as exc:
@@ -970,11 +955,28 @@ class InboundPipeline:
                     "dedupe_value_read_failed message_id=%s error=%s", envelope.message_id, exc
                 )
                 return _SeenReservation(key=key, owner=None, undecided=True)
+            if value and value.startswith(in_flight_value(_REPLAY_PREFIX)):
+                return _SeenReservation(key, value.removeprefix(IN_FLIGHT_PREFIX), replay_only=True)
             if value != DEDUPE_VALUE:
                 return _SeenReservation(key=key, owner=None, undecided=True)
             logger.debug("duplicate_message_ignored message_id=%s", envelope.message_id)
             return None
         return _SeenReservation(key=key, owner=owner)
+
+    async def _defer_admission(self, seen: _SeenReservation) -> None:
+        """保留核实标记，直至同租户原提交可重放。占位过期不能把未知变成未发送。"""
+        if seen.replay_only:
+            return
+        seen.replay_only = True
+        if seen.owner is None:
+            logger.warning("admission_verification_no_owner")
+            return
+        try:
+            marker = in_flight_value(_REPLAY_PREFIX + seen.owner)
+            if not await self._dedupe.mark(seen.key, seen.owner, marker, None):
+                logger.warning("admission_verification_ownership_lost")
+        except DedupeStoreError as exc:
+            logger.warning("admission_verification_store_failed error=%s", type(exc).__name__)
 
     async def _mark_accepted(self, seen: _SeenReservation, envelope: ChannelEnvelope) -> bool:
         """确认共享去重终态已写入，同一消息的重投可据此跳过处理。"""
@@ -1000,12 +1002,16 @@ class InboundPipeline:
         except DedupeStoreError as exc:
             logger.warning("dedupe_release_failed message_id=%s error=%s", envelope.message_id, exc)
 
-    async def _resolve(
+    async def _dispatch_sender(
         self,
         adapter: ChannelAdapter,
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
-    ) -> ChannelResolveResponse | None:
+        text: str,
+        slot: _AdmissionSlot,
+        seen: _SeenReservation,
+        on_admitted: Callable[[], Awaitable[None]] | None,
+    ) -> bool | None:
         request = ChannelResolveRequest(
             channel=envelope.channel,
             bot_id=envelope.bot_id,
@@ -1013,10 +1019,32 @@ class InboundPipeline:
             external_conversation_id=envelope.external_conversation_id,
         )
         try:
-            return await self._console.resolve(request, self._tenant_id)
+            resolved = await self._console.resolve(request, self._tenant_id)
         except AppError as exc:
+            if seen.replay_only or (seen.command is not None and seen.command.verify_only):
+                logger.warning("admission_verification_resolve_failed code=%s", exc.code)
+                return None
             await self._reply_error(adapter, route, exc)
-            return None
+            return False
+
+        user_id, agent_id = resolved.platform_user_id, resolved.agent_id
+        if user_id is None or agent_id is None or not resolved.authorized:
+            # 普通消息核实失败时保留占位。停止命令仍需向原会话回执。
+            if seen.replay_only and seen.command is None:
+                logger.warning("admission_verification_owner_unavailable")
+                return None
+            key = "unbound" if user_id is None or agent_id is None else "no_permission"
+            await self._send_text(adapter, route, self._fixed(key))
+            return True
+
+        sender = _AuthorizedSender(resolved.entry_id, agent_id, user_id)
+        if text == NEW_COMMAND:
+            return await self._handle_new(adapter, route, envelope, seen, sender)
+        if seen.command is not None:
+            return await self._handle_stop(adapter, route, envelope, seen, sender)
+        if text == SKILLS_COMMAND:
+            return await self._handle_skills(adapter, route, sender)
+        return await self._handle_message(adapter, route, envelope, slot, seen, sender, on_admitted)
 
     async def _handle_bind(
         self,
@@ -1036,6 +1064,8 @@ class InboundPipeline:
             external_user_id=envelope.external_user_id,
             bind_code=code,
         )
+        if not await seen.authorized_reader():
+            return False
         try:
             await self._console.bind(
                 request,
@@ -1072,16 +1102,11 @@ class InboundPipeline:
         adapter: ChannelAdapter,
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
+        seen: _SeenReservation,
+        resolved: _AuthorizedSender,
     ) -> bool:
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
+        if not await seen.authorized_reader():
             return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
         try:
             await self._runtime.create_conversation(
                 resolved.agent_id,
@@ -1102,63 +1127,44 @@ class InboundPipeline:
         adapter: ChannelAdapter,
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
-    ) -> bool:
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
-            return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
+        seen: _SeenReservation,
+        resolved: _AuthorizedSender,
+    ) -> bool | None:
+        command = seen.command
+        assert command is not None
         channel = channel_context_of(envelope, resolved)
+        if not await seen.authorized_reader():
+            return False
         try:
             result = await self._runtime.cancel_active(
-                resolved.agent_id,
-                resolved.platform_user_id,
-                tenant_id=self._tenant_id,
-                source=CancelSource(
-                    entry_id=channel.entry_id,
-                    external_thread_id=channel.external_thread_id,
-                ),
+                resolved.agent_id, resolved.platform_user_id, tenant_id=self._tenant_id, command=command,
+                source=CancelSource(entry_id=channel.entry_id, external_thread_id=channel.external_thread_id),
             )
+        except asyncio.CancelledError:
+            await self._defer_admission(seen)
+            raise
         except AppError as exc:
-            if exc.code == str(ErrorCode.NO_ACTIVE_RUN):
-                await self._send_text(
-                    adapter,
-                    route,
-                    self._catalog.message(exc.code, self._locale),
-                )
-                return True
-            await self._reply_error(adapter, route, exc)
-            return False
-        # 设计 §3.4.2：WAITING_INPUT 已被 Runtime 直接 CAS 为 CANCELLED（立即"已停止"），
-        # CREATED/RUNNING 只受理；Gateway 不猜测也不缓存活跃 Run
-        await self._send_text(
-            adapter,
-            route,
-            self._fixed("stop_cancelled")
-            if str(result.get("status") or "") == str(RunStatus.CANCELLED)
-            else self._fixed("stop_accepted"),
-        )
+            if exc.code not in (str(ErrorCode.NO_ACTIVE_RUN), str(ErrorCode.IDEMPOTENCY_MISMATCH)):
+                logger.warning("stop_decision_unknown code=%s", exc.code)
+                await self._defer_admission(seen)
+                return None
+            message = self._catalog.message(exc.code, self._locale)
+        else:
+            cancelled = str(result.get("status")) == str(RunStatus.CANCELLED)
+            message = self._fixed("stop_cancelled" if cancelled else "stop_accepted")
+        # Only one owner replies. A broken reply cannot release an accepted stop.
+        if seen.owner is not None and not await self._mark_accepted(seen, envelope):
+            return None
+        if not await self._send_text(adapter, route, message):
+            logger.warning("stop_reply_unavailable")
         return True
 
     async def _handle_skills(
         self,
         adapter: ChannelAdapter,
         route: DeliveryRouteInput,
-        envelope: ChannelEnvelope,
+        resolved: _AuthorizedSender,
     ) -> bool:
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
-            return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
         try:
             catalog = await fetch_skill_catalog(
                 self._console,
@@ -1183,35 +1189,18 @@ class InboundPipeline:
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
         slot: _AdmissionSlot,
-        *,
-        on_admitted: Callable[[], Awaitable[None]] | None = None,
+        seen: _SeenReservation,
+        resolved: _AuthorizedSender,
+        on_admitted: Callable[[], Awaitable[None]] | None,
     ) -> bool | None:
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
-            return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
-        # 附件链路放在**授权之后**：未绑定/无权限那两条早退路径不会取件，"能收才去拉"，
-        # 把 AD-1-B 下（字节先于 Run 落盘）的无主产物压到最小（设计 §3.2.1）。
         collected = await self._collect_attachments(adapter, route, envelope)
-        if envelope.require_complete_attachments and collected.audit_outcome == "FAILED":
-            # 批次要求完整附件：失败回执/审计已在 `_collect_attachments` 闭环，
-            # 不创建只含部分附件或纯文字的误导性 Run。
-            return True
-        if not collected.refs and not envelope.text.strip():
-            # 没有可跑的内容（附件全部被拒/取件失败，且文本为空）：反馈与审计已由
-            # `_collect_attachments` 闭环，这里只是**不**把空消息当用户输入发给模型。
-            return True
+        if (envelope.require_complete_attachments and collected.audit_outcome == "FAILED") or (
+            not collected.refs and not envelope.text.strip()
+        ):
+            return None if seen.replay_only else True
         request = RunRequest(
             agent_id=resolved.agent_id,
             platform_user_id=resolved.platform_user_id,
-            # 带显式会话的入口（Webchat）**必须**显式指定会话：不然 Runtime 只能按隐式"最新
-            # 会话"指针选，同用户的多条历史会话就会串写（RULE-10 / RISK-09）。企微没有这个
-            # 能力 ⇒ None ⇒ 按原入口指针（`channel_conversation`）选会话。
             conversation_id=_explicit_conversation(adapter, envelope),
             channel=channel_context_of(envelope, resolved),
             message=MessageInput(
@@ -1222,14 +1211,7 @@ class InboundPipeline:
                 attachments=list(collected.refs),
             ),
         )
-        return await self._consume_run(
-            adapter,
-            route,
-            request,
-            resolved.platform_user_id,
-            slot,
-            on_admitted=on_admitted,
-        )
+        return await self._consume_run(adapter, route, request, slot, seen, on_admitted)
 
     async def _collect_attachments(
         self, adapter: ChannelAdapter, route: DeliveryRouteInput, envelope: ChannelEnvelope
@@ -1350,7 +1332,7 @@ class InboundPipeline:
                     media_type=next((graded[r.index][1].media_type for r in decision.rejected
                                      if r.code == ATTACHMENT_TYPE_NOT_ALLOWED), None),
                     require_complete=envelope.require_complete_attachments,
-                    limit=self._reply.inbound_batch_max_attachments,
+                    limit=MAX_ATTACHMENTS_PER_MESSAGE,
                 ),
             )
         if failures:
@@ -1395,7 +1377,8 @@ class InboundPipeline:
                     media_type=next((f.media_type for f in envelope.attachment_failures
                                      if f.code == ATTACHMENT_TYPE_NOT_ALLOWED), None),
                     require_complete=envelope.require_complete_attachments,
-                    limit=self._reply.inbound_batch_max_attachments,
+                    limit=next((f.count_limit for f in envelope.attachment_failures
+                                if f.code == ATTACHMENT_COUNT_EXCEEDED), None),
                 ),
             )
         if codes:
@@ -1408,7 +1391,7 @@ class InboundPipeline:
         await self._audit(
             envelope,
             outcome=outcome,
-            count=len(refs) + len(codes),
+            count=len(refs) + sum(failure.count for failure in envelope.attachment_failures),
             accepted=len(refs),
             total_bytes=total_bytes,
             reason_code=reason,
@@ -1440,7 +1423,9 @@ class InboundPipeline:
         elif code == ATTACHMENT_TOO_LARGE:
             args["limit"] = MAX_ATTACHMENT_BYTES
         elif code == ATTACHMENT_COUNT_EXCEEDED:
-            args["limit"] = limit or MAX_ATTACHMENTS_PER_MESSAGE
+            if limit is None:
+                return self._fixed("attachment_count_unspecified")
+            args["limit"] = limit
         return self._catalog.message(code, self._locale, args or None)
 
     def _receipt_text(
@@ -1521,144 +1506,108 @@ class InboundPipeline:
             )
 
     async def _consume_run(
-        self,
-        adapter: ChannelAdapter,
-        route: DeliveryRouteInput,
-        request: RunRequest,
-        platform_user_id: UUID,
-        slot: _AdmissionSlot,
-        *,
-        on_admitted: Callable[[], Awaitable[None]] | None = None,
+        self, adapter: ChannelAdapter, route: DeliveryRouteInput, request: RunRequest,
+        slot: _AdmissionSlot, seen: _SeenReservation,
+        on_admitted: Callable[[], Awaitable[None]] | None,
     ) -> bool | None:
-        """跑完一次 Run 的 SSE 流；返回 **Run 是否已被 Runtime 受理**（见 `handle` 的去重口径）。
-
-        "受理"的判据是**提交没被拒**：`create_run` 抛 `AppError`（连不上、4xx/5xx）才算没受理，
-        此时放行平台重投去真正重试；流开出来之后无论跑成什么样，Runtime 那边都已经有这条 Run
-        （幂等键就是 `message_id`），重投只会被它按幂等重放——所以那时该去重，不该重来一遍。
-
-        **受理与订阅解耦**：提交之后先等**受理裁决**（首帧到达 / 流已结束 / 明确拒绝），裁决一到
-        就归还受理名额，随后整段长流（订阅、状态、正文）都不占它。
-        """
-        # 会话由 `handle` 在入站那一刻固定（`_REPLY_SESSION`）：本条消息的所有回复——回执、错误、
-        # 状态、正文——都回到**它自己的**回调上，不受同会话后续消息影响。
         state = _RunStreamState(
-            reply=_REPLY_SESSION.get(),
-            entry_locale=self._locale,
-            activity_messages=self._activity_messages(self._locale),
-            catalog=self._catalog,
+            reply=_REPLY_SESSION.get(), entry_locale=self._locale,
+            activity_messages=self._activity_messages(self._locale), catalog=self._catalog,
             flush_interval_sec=self._delta_flush_interval_sec,
         )
-        #: 交付时的接收权限复核要与受理时的 Agent 身份比对（设计 §3.6）。
         state.agent_id = request.agent_id
-        # 渠道声明了回复会话能力却打不开（回调过期）：这条回复已经失联，终态文本改走主动投递。
         state.reply_lost = state.reply is None and isinstance(adapter, ReplySessionFactory)
-        finalized = False
+
+        async def accepted(run_id: str) -> None:
+            state.run_id = run_id
+            slot.release()
+            if on_admitted is not None:
+                await on_admitted()
+
         try:
             await self._update_progress(route, state, force=True)
-            # 幂等身份**就是原 message id**（HTTP 重投沿用同一身份，Runtime 按它回放原 Run）。
+            if not await seen.authorized_reader():
+                return False
             stream = self._runtime.create_run(
-                request, tenant_id=self._tenant_id, idempotency_key=request.message.id
+                request, tenant_id=self._tenant_id, idempotency_key=request.message.id,
+                on_admitted=accepted, replay_only=seen.replay_only, on_sending=seen.mark_sending,
             )
-            first = await self._await_admission(stream, slot)
-            if on_admitted is not None:
-                # 受理裁决已落地：同来源锁与去重终值只包住受理，长流不再挡住后续消息（E-05）。
-                await on_admitted()
-                on_admitted = None
-            try:
-                await self._consume_stream(
-                    adapter, route, platform_user_id, state, stream, first=first
-                )
-            except AppError:
-                if state.run_id is None:
-                    raise
-                # Run 已受理（拿到了 run_id）：流内错误按断流处理，交给重连，不当作提交失败。
-                logger.warning("run_stream_error_will_reconnect run_id=%s", state.run_id)
-            await self._reconnect_until_terminal(adapter, route, platform_user_id, state)
-            if not state.terminal and not state.awaiting_input:
-                state.progress.apply(SseEvent("run.failed", {}))
-                await self._update_progress(route, state, force=True)
-                if state.reply is None:
-                    # 非状态能力渠道：正文尾段先落、流先收尾，错误文案在后（与提交错误同序）。
-                    await self._run_actions(adapter, route, state, state.renderer.finalize())
-                    finalized = True
-                await self._send_run_text(
-                    adapter,
-                    route,
-                    state,
-                    state.activity_messages.fixed("broken_stream"),
-                )
+            await self._consume_stream(adapter, route, request.platform_user_id, state, stream)
+        except asyncio.CancelledError:
+            if seen.sending and state.run_id is None:
+                await self._defer_admission(seen)
+            raise
         except AppError as exc:
-            state.progress.apply(SseEvent("run.failed", {}))
-            await self._update_progress(route, state, force=True)
-            if state.reply is None:
-                # 非状态能力渠道**保留原回复路径**（设计 §3.2）：正文尾段先落，错误文案在后。
-                # 有回复会话的渠道相反——错误要并进那条还没收尾的流里，所以先发再 finalize。
-                await self._run_actions(adapter, route, state, state.renderer.finalize())
-                finalized = True
-            consumed = exc.code in TERMINAL_RUN_ADMISSION_ERRORS
-            delivered = await self._reply_error(
-                adapter,
-                route,
-                exc,
-                reply=state.reply,
-                activity_key=(
-                    "run_busy_new_message"
-                    if exc.code == str(ErrorCode.RUN_BUSY)
-                    else None
-                ),
-                receipt_key=(
-                    f"gateway:error:{request.message.id}" if consumed else None
-                ),
-            )
-            if consumed:
-                # 拒绝结论可重放时由 Runtime 持久化；入站重投用同一个键回放裁决，
-                # 再补发原交付键的回执。
-                return True if delivered else None
-            return False
+            if state.run_id is None:
+                slot.release()
+                return await self._admission_error(adapter, route, request.message.id, state, seen, exc)
+            logger.warning("run_stream_error_will_reconnect run_id=%s", state.run_id)
         finally:
-            if not finalized:
-                question_owns_finish = state.awaiting_input and isinstance(
-                    state.reply, OutboundReplySession
-                )
-                if (state.terminal or question_owns_finish) and route.channel in OUTBOUND_CHANNELS:
-                    # 机器人终态/待回答：先冲出已缓冲的增量（实时内容），然后**放弃本地收尾**——
-                    # 终态正文或问题正文由持久投递链写回同一条流，替换临时状态气泡；
-                    # 这里若先 finish，持久投递会看到“流已结束”而无法再发送问题。
-                    await self._run_actions(adapter, route, state, state.renderer.flush())
-                    reply = state.reply
-                    flush_now = getattr(reply, "flush_now", None)
-                    if flush_now is not None:
-                        try:
-                            await flush_now()
-                        except ChannelAdapterUnavailable:
-                            logger.warning("channel_reply_flush_failed channel=%s", route.channel)
-                    abort = getattr(reply, "abort", None)
-                    if abort is not None:
-                        abort()
-                else:
-                    await self._run_actions(adapter, route, state, state.renderer.finalize())
+            slot.release()
+        await self._reconnect_until_terminal(adapter, route, request.platform_user_id, state)
+        await self._finish_run(adapter, route, state)
         metrics.set_gauge(
-            STREAM_LATENCY_METRIC,
-            _elapsed_ms(state.started_at),
+            STREAM_LATENCY_METRIC, _elapsed_ms(state.started_at),
             help="Whole-stream latency until finalize (ms)",
         )
         return True
 
-    async def _await_admission(
-        self, stream: AsyncIterator[SseEvent], slot: _AdmissionSlot
-    ) -> SseEvent | None:
-        """等到**受理裁决**：Runtime 已受理（首帧到达 / 流已结束）或明确拒绝（抛 `AppError`）。
+    async def _admission_error(
+        self, adapter: ChannelAdapter, route: DeliveryRouteInput, message_id: str,
+        state: _RunStreamState, seen: _SeenReservation, exc: AppError,
+    ) -> bool | None:
+        rejected = exc.code in TERMINAL_RUN_ADMISSION_ERRORS
+        if isinstance(exc, AdmissionUnknown) or (seen.replay_only and not rejected):
+            logger.warning("inbound_admission_pending code=%s", exc.code)
+            await self._defer_admission(seen)
+            if isinstance(state.reply, OutboundReplySession):
+                state.reply.abort()
+            return None
+        await self._fail_stream(adapter, route, state)
+        delivered = await self._reply_error(
+            adapter, route, exc, reply=state.reply,
+            activity_key="run_busy_new_message" if exc.code == str(ErrorCode.RUN_BUSY) else None,
+            receipt_key=f"gateway:error:{message_id}" if rejected else None,
+        )
+        if state.reply is not None:
+            await self._run_actions(adapter, route, state, state.renderer.finalize())
+        if rejected and not delivered:
+            await self._defer_admission(seen)
+            return None
+        return rejected
 
-        这是"受理槽"与"长流"的分界点——裁决一落地就归还名额，后面的订阅不占它（设计 §3.2）。
-        首帧原样交回订阅循环，事件顺序不变（不重放、不丢帧）。
-        """
-        try:
-            first = await anext(aiter(stream))
-        except StopAsyncIteration:
-            first = None
-        finally:
-            slot.release()
-        return first
+    async def _fail_stream(
+        self, adapter: ChannelAdapter, route: DeliveryRouteInput, state: _RunStreamState,
+    ) -> None:
+        state.progress.apply(SseEvent("run.failed", {}))
+        await self._update_progress(route, state, force=True)
+        if state.reply is None:
+            await self._run_actions(adapter, route, state, state.renderer.finalize())
+
+    async def _finish_run(
+        self, adapter: ChannelAdapter, route: DeliveryRouteInput, state: _RunStreamState,
+    ) -> None:
+        if not state.terminal and not state.awaiting_input:
+            await self._fail_stream(adapter, route, state)
+            await self._send_run_text(adapter, route, state, state.activity_messages.fixed("broken_stream"))
+            if state.reply is None:
+                return
+        question_owns_finish = state.awaiting_input and isinstance(state.reply, OutboundReplySession)
+        if (state.terminal or question_owns_finish) and route.channel in OUTBOUND_CHANNELS:
+            # 最终内容由持久投递链收尾，不能在此先关闭渠道回复窗口。
+            await self._run_actions(adapter, route, state, state.renderer.flush())
+            reply = state.reply
+            flush_now = getattr(reply, "flush_now", None)
+            if flush_now is not None:
+                try:
+                    await flush_now()
+                except ChannelAdapterUnavailable:
+                    logger.warning("channel_reply_flush_failed channel=%s", route.channel)
+            abort = getattr(reply, "abort", None)
+            if abort is not None:
+                abort()
+        else:
+            await self._run_actions(adapter, route, state, state.renderer.finalize())
 
     async def _consume_stream(
         self,
@@ -1667,19 +1616,9 @@ class InboundPipeline:
         platform_user_id: UUID,
         state: _RunStreamState,
         stream: AsyncIterator[SseEvent],
-        *,
-        first: SseEvent | None = None,
     ) -> None:
-        """消费一段 SSE：计时拍里顺带冲正文；终态到达即停止读流。
-
-        `first` 是受理裁决时已经读出的首帧（见 `_await_admission`）：先按序处理它，再接着读
-        **同一段**流。
-        """
+        """按序消费，不在合法受理头前预读或丢弃首帧。"""
         async with aclosing(iter_with_ticks(stream, interval=self._tick_interval_sec)) as events:
-            if first is not None:
-                await self._apply_run_event(adapter, route, platform_user_id, state, first)
-                if state.terminal or state.awaiting_input:
-                    return
             async for event in events:
                 if event is None:
                     # 计时拍：**同一拍里也要把到点的正文缓冲发出去**。正文此前只在下一条
@@ -1814,11 +1753,7 @@ class InboundPipeline:
             logger.warning("channel_status_update_failed channel=%s", route.channel, exc_info=True)
 
     async def _drain_status(self, state: _RunStreamState) -> None:
-        """等掉在飞的 tick，保证随后写入的是**唯一写者**。
-
-        只等不取消：状态帧与正文帧同走一条官方流，中途取消可能留下半个 WS 帧；而两者共用
-        同一条传输，等它的代价也就是这条传输本来要花的代价。上限由会话自己的状态超时兜底。
-        """
+        """正文前等在途进度完成入队。直连适配器须等当前帧发完。"""
         task, state.status_task = state.status_task, None
         if task is None:
             return

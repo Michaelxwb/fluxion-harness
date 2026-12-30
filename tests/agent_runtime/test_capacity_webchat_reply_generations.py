@@ -36,7 +36,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -46,17 +45,18 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from muad_agent_core.agent import AgentRunner
 from muad_agent_core.model import (
+    ModelOutcomeUnknown,
     ModelProvider,
     ModelRequest,
     ModelResponse,
     ModelUnavailableError,
 )
 from muad_agent_core.tools import ToolRegistry
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     AuditedModelProvider,
@@ -91,6 +91,7 @@ from muad_contracts.webchat_events import (
 
 from agent_runtime.conftest import FakeResolveClient
 from agent_runtime.model_control_support import ready_control
+from tests.agent_runtime.http_server import serve_bound
 from tests.async_tool_submissions import FIXTURE_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
@@ -188,7 +189,7 @@ class OkRound:
 
 @dataclass(frozen=True, slots=True)
 class CutRound:
-    """已外发部分正文后**真实切断连接**：没有收尾信号，传输层断流（可重试失败）。"""
+    """已外发部分正文后**真实切断连接**：没有收尾信号，传输层断流，远端结论未知。"""
 
     chunks: tuple[str, ...]
 
@@ -202,24 +203,28 @@ class ToolCallRound:
     input_data: dict[str, Any]
 
 
+class LimitedRound:
+    """明确拒绝，没有任何内容。"""
+
+
 class ReplyProbe:
     """真实模型探针：按脚本决定每个回合的响应形态，并记录真实请求。"""
 
     def __init__(self) -> None:
-        self.script: list[OkRound | CutRound | ToolCallRound] = []
+        self.script: list[OkRound | CutRound | ToolCallRound | LimitedRound] = []
         self.calls: list[ProbeCall] = []
         #: 超过 `hold_after_calls` 个请求后先等闸门再响应（给测试读取中途事实的窗口）。
         self.hold_after_calls: int | None = None
         self.hold_gate = asyncio.Event()
 
-    def expect(self, *rounds: OkRound | CutRound | ToolCallRound) -> None:
+    def expect(self, *rounds: OkRound | CutRound | ToolCallRound | LimitedRound) -> None:
         self.script.extend(rounds)
 
     @property
     def authorization_keys(self) -> list[str]:
         return [call.authorization.removeprefix("Bearer ") for call in self.calls]
 
-    async def _next_round(self) -> OkRound | CutRound | ToolCallRound:
+    async def _next_round(self) -> OkRound | CutRound | ToolCallRound | LimitedRound:
         if self.hold_after_calls is not None and len(self.calls) > self.hold_after_calls:
             await self.hold_gate.wait()
         return self.script.pop(0) if self.script else OkRound(chunks=("probe-default",))
@@ -274,7 +279,7 @@ def _probe_app(probe: ReplyProbe) -> FastAPI:
     app = FastAPI()
 
     @app.post("/v1/chat/completions")
-    async def completions(request: Request) -> StreamingResponse:
+    async def completions(request: Request) -> Response:
         body = await request.json()
         probe.calls.append(
             ProbeCall(
@@ -284,41 +289,12 @@ def _probe_app(probe: ReplyProbe) -> FastAPI:
                 tools=list(body.get("tools") or []),
             )
         )
-        return StreamingResponse(
-            _round_frames(await probe._next_round()), media_type="text/event-stream"
-        )
+        entry = await probe._next_round()
+        if isinstance(entry, LimitedRound):
+            return Response(status_code=429, headers={"Retry-After": "0"})
+        return StreamingResponse(_round_frames(entry), media_type="text/event-stream")
 
     return app
-
-
-@asynccontextmanager
-async def _serve(app: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口（真实 socket，非 ASGI 内存传输）。"""
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            await asyncio.sleep(0.01)
-        assert server.started
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=10)
-        listener.close()
-
-
-@pytest.fixture
-async def console_url() -> AsyncIterator[str]:
-    """真实 Console 应用（真实 API-09 路由 + 真实服务身份门控 + 隔离 PG）。"""
-    from muad_console_platform.main import app as console_app
-
-    async with _serve(console_app) as url:
-        yield url
 
 
 @pytest.fixture
@@ -426,10 +402,10 @@ class _PgSettingsClient:
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
         from dataclasses import asdict
 
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
         from muad_console_platform.application.platform_settings_service import (
             PlatformSettingsService,
         )
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         async with get_session_factory()() as session:
             current = await PlatformSettingsService(session).read_current(tenant_id)
@@ -486,7 +462,7 @@ async def _start_run(
     *,
     model_base_url: str,
     credentials: ConsoleCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
     agent: AgentSettings,
 ) -> tuple[uuid.UUID, list[ExecutorEvent]]:
     """真实 RunService.start：真实快照/受理/池化执行装配，跑完整个执行片段。"""
@@ -511,17 +487,6 @@ async def _start_run(
         start: RunStart = await service.start(request, tenant.tenant_id)
         events = [event async for event in start.events]
     return start.run_id, events
-
-
-@pytest.fixture
-async def supervisor() -> AsyncIterator[Any]:
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-
-    instance = ExecutionSupervisor()
-    try:
-        yield instance
-    finally:
-        await instance.close()
 
 
 # --------------------------------------------------------------------------------------
@@ -642,72 +607,36 @@ async def _wait_until(
 
 
 # --------------------------------------------------------------------------------------
-# 场景 1：部分正文失败 → 重试显式分代（持久 snapshot 替换），不同 Key 不拼正文
-# --------------------------------------------------------------------------------------
+# 场景 1：明确拒绝才可重试，重试不产生虚假分代
 
 
-async def test_b262_partial_output_failure_retries_as_new_generation_with_snapshot(
-    reply_tenant: ReplyTenant,
-    credentials: ConsoleCredentialsClient,
-    supervisor: Any,
+async def test_confirmed_rate_limit_retries_with_distinct_audit_and_same_logical_id(
+    reply_tenant: ReplyTenant, credentials: ConsoleCredentialsClient, supervisor: ExecutionSupervisor,
 ) -> None:
-    """第一回合外发部分正文后断流 ⇒ 重试回合换 Key 并以持久 snapshot 开启新代。"""
     probe = ReplyProbe()
-    probe.expect(CutRound(chunks=(OLD_PARTIAL_TEXT,)), OkRound(chunks=(NEW_GENERATION_TEXT,)))
-    async with _serve(_probe_app(probe)) as model_url:
+    probe.expect(LimitedRound(), OkRound(chunks=(NEW_GENERATION_TEXT,)))
+    async with serve_bound(_probe_app(probe)) as model_url:
         tenant = await _seed_members(reply_tenant, model_url)
         run_id, _events = await _start_run(
-            tenant,
-            model_base_url=model_url,
-            credentials=credentials,
-            supervisor=supervisor,
+            tenant, model_base_url=model_url, credentials=credentials, supervisor=supervisor,
             agent=AgentSettings(max_model_retries=2),
         )
-
     rows = await _canonical_rows(run_id)
-    deltas = _rows_of(rows, DELTA_STREAM_TYPE)
-    snapshots = _rows_of(rows, SNAPSHOT_STREAM_TYPE)
-    terminals = [row for row in rows if row.stream_type in TERMINAL_STREAM_TYPES]
-
-    # ① 旧代正文只落一份（已确认字节不重复、不重放），新代正文只落新代
-    assert _delta_text(rows, 0) == OLD_PARTIAL_TEXT, "已外发的部分正文必须唯一落库"
-    assert _delta_text(rows, 1) == NEW_GENERATION_TEXT
-    assert all(_payload(row).get("reply_generation") in (0, 1) for row in deltas), (
-        "每行增量都显式携带生成代号"
-    )
-    assert all(isinstance(_payload(row).get("delta"), str) for row in deltas)
-
-    # ② 新代以**持久 snapshot** 开启：整组替换语义，正文从此代重建
-    assert len(snapshots) == 1, "显式分代必须在持久层留下唯一一条替换边界"
-    snapshot = snapshots[0]
-    assert _payload(snapshot) == {"reply_generation": 1, "text": ""}, (
-        "替换边界属于新代：先以空正文整组替换旧代，再由 delta 继续构建"
-    )
-    first_new_delta = next(row for row in deltas if _payload(row).get("reply_generation") == 1)
-    last_old_delta = next(
-        row for row in reversed(deltas) if _payload(row).get("reply_generation") == 0
-    )
-    assert last_old_delta.seq < snapshot.seq < first_new_delta.seq, (
-        "顺序：旧代正文 → 新代替换边界 → 新代正文"
-    )
-
-    # ③ 终态排在全部正文之后；终态正文与新代一致
-    assert len(terminals) == 1 and terminals[0].stream_type == "run.completed"
-    assert _payload(terminals[0]).get("status") == "COMPLETED"
-    assert _payload(terminals[0]).get("final_text") == NEW_GENERATION_TEXT
-    assert terminals[0].seq > max(row.seq for row in [*deltas, *snapshots])
-    run = await _run_row(run_id)
-    assert run is not None and run.status == RunStatus.COMPLETED
-
-    # ④ 公开投影按代替换：可见正文只等于新代，旧代被 fence
     assert _visible_body(rows) == NEW_GENERATION_TEXT
-    assert OLD_PARTIAL_TEXT not in _visible_body(rows)
-    snapshot_event = project_public_stream_event(snapshot, {})
-    assert isinstance(snapshot_event, WebchatSnapshotEvent)
-    assert snapshot_event.data.reply_generation == 1 and snapshot_event.data.text == ""
-    assert snapshot_event.seq == snapshot.seq
-
-    # ⑤ 不同 Key/attempt：两次尝试各用一名成员（另一把 Key），型号与上下文一致
+    assert not _rows_of(rows, SNAPSHOT_STREAM_TYPE)
+    starts = [_payload(row) for row in rows if row.event_type == "MODEL_CALL_STARTED"]
+    ends = [_payload(row) for row in rows if row.event_type == "MODEL_CALL_COMPLETED"]
+    assert [item["attempt_no"] for item in starts] == [1, 2]
+    assert len({item["logical_call_id"] for item in starts + ends}) == 1
+    assert len({item["call_attempt_id"] for item in starts}) == 2
+    assert [item["outcome"] for item in ends] == ["RATE_LIMITED", "SUCCEEDED"]
+    reply = next(row for row in rows if row.event_type == "ASSISTANT_MESSAGE")
+    assert _payload(reply)["call_attempt_id"] == ends[-1]["call_attempt_id"]
+    assert all("call_attempt_id" not in str(project_public_stream_event(row, {})) for row in rows)
+    for start, end in zip(starts, ends, strict=True):
+        assert start["model_audit_id"] == start["call_attempt_id"] == end["call_attempt_id"]
+        assert end["settled"] is True
+    # 不同 Key/attempt：两次尝试各用一名成员（另一把 Key），型号与上下文一致
     assert len(probe.calls) == 2, "重试必须真的再发一次上游调用"
     sent_keys = probe.authorization_keys
     assert sent_keys[0] != sent_keys[1], "重试回合必须换到另一名成员（另一把 Key）"
@@ -718,13 +647,13 @@ async def test_b262_partial_output_failure_retries_as_new_generation_with_snapsh
     )
     assert probe.calls[0].tools == probe.calls[1].tools
 
-    # ⑥ 租约与逐 attempt 审计：两次尝试各自结算，失败尝试保留 UNKNOWN 占用
+    # 结算和审计都明确区分两次尝试
     leases = await _lease_rows(tenant.tenant_id, run_id)
-    assert [lease["state"] for lease in leases] == ["UNKNOWN", "SETTLED"]
+    assert [lease["state"] for lease in leases] == ["SETTLED", "SETTLED"]
     assert leases[0]["key_resource_id"] != leases[1]["key_resource_id"], "两次尝试用了不同的 Key 身份"
     audits = await _audit_rows(tenant.tenant_id, run_id)
     assert [(audit["attempt"], audit["status"], audit["retry_reason"]) for audit in audits] == [
-        (0, "RETRY", "UNAVAILABLE"),
+        (0, "RETRY", "RATE_LIMITED"),
         (1, "OK", None),
     ]
 
@@ -734,22 +663,24 @@ async def test_b262_partial_output_failure_retries_as_new_generation_with_snapsh
 # --------------------------------------------------------------------------------------
 
 
-async def test_b262_exhausted_retry_budget_terminates_without_new_generation(
+@pytest.mark.parametrize("retries", [0, 2])
+async def test_partial_output_does_not_authorize_a_new_generation(
+    retries: int,
     reply_tenant: ReplyTenant,
     credentials: ConsoleCredentialsClient,
-    supervisor: Any,
+    supervisor: ExecutionSupervisor,
 ) -> None:
-    """`agent.max_model_retries=0`：已产生正文后的可重试失败直接终止，不开启新代。"""
+    """断流后只保留已确认的正文，剩余预算不能授权重发。"""
     probe = ReplyProbe()
     probe.expect(CutRound(chunks=(OLD_PARTIAL_TEXT,)))
-    async with _serve(_probe_app(probe)) as model_url:
+    async with serve_bound(_probe_app(probe)) as model_url:
         tenant = await _seed_members(reply_tenant, model_url)
         run_id, _events = await _start_run(
             tenant,
             model_base_url=model_url,
             credentials=credentials,
             supervisor=supervisor,
-            agent=AgentSettings(max_model_retries=0),
+            agent=AgentSettings(max_model_retries=retries),
         )
 
     rows = await _canonical_rows(run_id)
@@ -761,11 +692,14 @@ async def test_b262_exhausted_retry_budget_terminates_without_new_generation(
     assert body.count(OLD_PARTIAL_TEXT) == 1, "终止前已确认正文保持唯一一份"
     assert all(_payload(row).get("reply_generation") == 0 for row in deltas)
     assert len(terminals) == 1 and terminals[0].stream_type == "run.failed"
-    assert _payload(terminals[0]).get("error_code") == "MODEL_UNAVAILABLE"
+    assert _payload(terminals[0]).get("error_code") == "MODEL_CALL_OUTCOME_UNKNOWN"
     assert terminals[0].seq > max(row.seq for row in deltas)
     run = await _run_row(run_id)
     assert run is not None and run.status == RunStatus.FAILED
-    assert len(probe.calls) == 1, "重试预算耗尽不得再发上游调用"
+    assert len(probe.calls) == 1
+    assert [row["state"] for row in await _lease_rows(tenant.tenant_id, run_id)] == ["UNKNOWN"]
+    audits = await _audit_rows(tenant.tenant_id, run_id)
+    assert [(a["status"], a["retry_reason"]) for a in audits] == [("ERROR", "UNAVAILABLE")]
     assert _visible_body(rows) == _payload(terminals[0])["final_text"] == body
 
 
@@ -778,7 +712,7 @@ def test_b262_ledger_opens_new_generation_only_after_partial_output_failure() ->
     """只在"已产生正文后失败"时递增；未产生正文的失败与正常回合都不分代。"""
     trace = ModelCallTrace(audit_enabled=False)
     assert trace.reply_generation == 0
-    first = trace.begin()
+    first = trace.begin(uuid.uuid4())
     assert (first.generation, first.supersedes) == (0, False)
     assert trace.accepts_output() is True, "回合内接受正文输出"
     trace.note_delta()
@@ -786,20 +720,20 @@ def test_b262_ledger_opens_new_generation_only_after_partial_output_failure() ->
     assert trace.accepts_output() is False, "回合结束后的迟到输出被 fence"
 
     trace.note_failure_after_output()
-    second = trace.begin()
+    second = trace.begin(uuid.uuid4())
     assert (second.generation, second.supersedes) == (1, True), "已产生正文后失败 ⇒ 显式分代"
     trace.close_round()
 
-    third = trace.begin()
+    third = trace.begin(uuid.uuid4())
     assert (third.generation, third.supersedes) == (1, False), "无正文失败的后续回合不再分代"
     trace.close_round()
     trace.note_failure_after_output()
-    fourth = trace.begin()
+    fourth = trace.begin(uuid.uuid4())
     assert (fourth.generation, fourth.supersedes) == (1, False), "未产生正文的失败不分代"
 
     audit_trace = ModelCallTrace()
-    assert "model_audit_id" in audit_trace.begin().event_fields
-    assert ModelCallTrace(audit_enabled=False).begin().event_fields == {}, (
+    assert "model_audit_id" in audit_trace.begin(uuid.uuid4()).event_fields
+    assert ModelCallTrace(audit_enabled=False).begin(uuid.uuid4()).event_fields == {}, (
         "无审计关联的调用点不得在事件里冒充审计身份"
     )
 
@@ -924,10 +858,10 @@ async def test_b262_late_output_after_round_close_is_fenced(
     assert "reply_delta_fenced" in caplog.text, "围栏必须可见（warning），不是静默吞掉"
 
 
-async def test_b262_abandoned_attempt_output_is_fenced_across_retry(
+async def test_b262_abandoned_attempt_output_is_fenced_without_resend(
     reply_tenant: ReplyTenant,
 ) -> None:
-    """被放弃尝试的迟到输出在新回合进行中到达时同样被 fence；新代以 snapshot 开启。"""
+    """断流不能证明远端停止。旧尝试回调仍须拒绝，不能新发模型。"""
     late_gate, late_done = asyncio.Event(), asyncio.Event()
     provider = _AbandoningProvider(
         late_text="旧尝试迟到输出。", late_gate=late_gate, late_done=late_done
@@ -946,24 +880,12 @@ async def test_b262_abandoned_attempt_output_is_fenced_across_retry(
         model="probe",
         model_trace=trace,
     )
-    events: list[ExecutorEvent] = []
-
-    async def drain() -> None:
-        events.extend(await _drive_executor(audited, trace=trace))
-
-    task = asyncio.create_task(drain())
-    await _wait_until(lambda: provider.attempts == 2, what="重试回合已开始")
-    late_gate.set()  # 迟到输出在新回合进行中到达（回合开着，只有尝试围栏能挡它）
+    with pytest.raises(ModelOutcomeUnknown):
+        await _drive_executor(audited, trace=trace)
+    late_gate.set()
     await asyncio.wait_for(late_done.wait(), timeout=5)
-    await asyncio.wait_for(task, timeout=WAIT_TIMEOUT_SEC)
-
-    deltas = [event for event in events if event.type == DELTA_STREAM_TYPE]
-    assert [event.data["delta"] for event in deltas] == ["第一尝试正文。", "第二尝试正文。"]
-    assert [event.data["reply_generation"] for event in deltas] == [0, 1]
-    snapshots = [event for event in events if event.type == SNAPSHOT_STREAM_TYPE]
-    assert [event.data for event in snapshots] == [{"reply_generation": 1, "text": ""}]
-    assert all("迟到" not in json.dumps(event.data, ensure_ascii=False) for event in events)
-    assert trace.reply_generation == 1
+    assert provider.attempts == 1 and not trace.accepts_output()
+    assert trace.reply_generation == 0
 
 
 # --------------------------------------------------------------------------------------
@@ -990,14 +912,8 @@ def _operation_identity(row: dict[str, Any]) -> _OperationIdentity:
     )
 
 
-@pytest.mark.parametrize("confirmed", [True, False], ids=["worker-rejection", "unknown-response"])
-async def test_b262_committed_tool_operation_business_key_survives_model_retry(
-    reply_tenant: ReplyTenant,
-    credentials: ConsoleCredentialsClient,
-    supervisor: Any,
-    confirmed: bool,
-) -> None:
-    """控制面失败仍可继续回复，模型重试不改变已提交操作的身份。"""
+@asynccontextmanager
+async def _rejecting_worker(confirmed: bool) -> AsyncIterator[None]:
     from httpx import AsyncClient
     from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
     from muad_agent_runtime.application.async_tools.runtime import (
@@ -1005,29 +921,44 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
         set_control_dispatcher,
     )
 
+    try:
+        previous = get_control_dispatcher()
+    except RuntimeError:
+        previous = None
+    async with AsyncClient() as client:
+        try:
+            async with serve_bound(_worker_reject_app(confirmed)) as worker_url:
+                set_control_dispatcher(
+                    ControlDispatcher(get_session_factory(), client, worker_url, service_token=None)
+                )
+                yield
+        finally:
+            set_control_dispatcher(previous)
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["worker-rejection", "unknown-response"])
+async def test_b262_committed_tool_operation_business_key_survives_model_retry(
+    reply_tenant: ReplyTenant,
+    credentials: ConsoleCredentialsClient,
+    supervisor: ExecutionSupervisor,
+    confirmed: bool,
+) -> None:
+    """控制面失败仍可继续回复，模型重试不改变已提交操作的身份。"""
     skill = _async_skill()
     probe = ReplyProbe()
     tool_round = ToolCallRound(call_id="call-1", skill_key=SKILL_KEY, input_data={"x": 1})
     probe.expect(
         tool_round,
-        CutRound(chunks=(OLD_PARTIAL_TEXT,)),
+        LimitedRound(),
         tool_round,  # 重试回合重发同一个工具调用（模型重复自己）
         OkRound(chunks=(NEW_GENERATION_TEXT,)),
     )
     probe.hold_after_calls = 1  # 第二个请求（失败回合）先停住，等测试读完已提交事实
 
-    previous = get_control_dispatcher() if _dispatcher_running() else None
-    client = AsyncClient()
-    try:
-        async with (
-            _serve(_worker_reject_app(confirmed)) as worker_url,
-            _serve(_probe_app(probe)) as model_url,
-        ):
-            set_control_dispatcher(
-                ControlDispatcher(get_session_factory(), client, worker_url, service_token=None)
-            )
-            tenant = await _seed_members(reply_tenant, model_url, skill=skill)
-            running = asyncio.create_task(
+    async with _rejecting_worker(confirmed), serve_bound(_probe_app(probe)) as model_url:
+        tenant = await _seed_members(reply_tenant, model_url, skill=skill)
+        async with asyncio.TaskGroup() as group:
+            running = group.create_task(
                 _start_run(
                     tenant,
                     model_base_url=model_url,
@@ -1036,19 +967,23 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
                     agent=AgentSettings(max_model_retries=2),
                 )
             )
-            await _wait_until(
-                lambda: len(probe.calls) == 2 or running.done(),
-                what="失败回合到达探针（或整段提前结束）",
-            )
-            assert not running.done(), "失败回合应停在探针闸门，而不是整段提前结束"
-            before = await _wait_operation(tenant.tenant_id, running)
-            probe.hold_gate.set()
+            try:
+                await _wait_until(
+                    lambda: len(probe.calls) == 2 or running.done(),
+                    what="失败回合到达探针（或整段提前结束）",
+                )
+                assert not running.done(), "失败回合应停在探针闸门，而不是整段提前结束"
+                before = await _wait_operation(tenant.tenant_id, running)
+            finally:
+                probe.hold_gate.set()
             run_id, _events = await asyncio.wait_for(running, timeout=WAIT_TIMEOUT_SEC)
-    finally:
-        set_control_dispatcher(previous)
-        await client.aclose()
+    await _assert_retry_outcome(tenant.tenant_id, run_id, before, confirmed)
 
-    after = await _operation_rows(tenant.tenant_id, run_id)
+
+async def _assert_retry_outcome(
+    tenant_id: str, run_id: uuid.UUID, before: _OperationIdentity, confirmed: bool,
+) -> None:
+    after = await _operation_rows(tenant_id, run_id)
     assert len(after) == 1, "重试不得为已提交工具操作生成第二份操作/业务键"
     identity_after = _operation_identity(after[0])
     assert identity_after == before, "已提交工具操作的业务键（operation id / idempotency key）不被重试更换"
@@ -1121,7 +1056,7 @@ async def test_rejection_after_uncertain_dispatch_keeps_cancel_intent(async_tool
     context, skill, _ = await seed_submission(factory)
     op = await reserve_operation(factory, context, skill=skill, input_data={}, call_id="c1",
                                  completion_mode=CompletionMode.DETACH)
-    async with _serve(app) as url, AsyncClient() as client:
+    async with serve_bound(app) as url, AsyncClient() as client:
         dispatcher = ControlDispatcher(factory, client, url)
         await dispatcher.dispatch_operation(op.id)
         await dispatcher.run_once(now=datetime.now(UTC) + timedelta(minutes=1))
@@ -1135,17 +1070,9 @@ async def test_rejection_after_uncertain_dispatch_keeps_cancel_intent(async_tool
         assert set(commands) == {ControlCommand.SUBMIT, ControlCommand.CANCEL_OPERATION}
 
 
-def _dispatcher_running() -> bool:
-    from muad_agent_runtime.application.async_tools.runtime import get_control_dispatcher
-
-    try:
-        get_control_dispatcher()
-    except RuntimeError:
-        return False
-    return True
-
-
-async def _wait_operation(tenant_id: str, running: asyncio.Task[Any]) -> _OperationIdentity:
+async def _wait_operation(
+    tenant_id: str, running: asyncio.Task[tuple[uuid.UUID, list[ExecutorEvent]]],
+) -> _OperationIdentity:
     """等工具回合的真实操作提交；任务提前失败时把原因带进失败信息（不静默超时）。"""
     deadline = time.monotonic() + WAIT_TIMEOUT_SEC
     while time.monotonic() < deadline:

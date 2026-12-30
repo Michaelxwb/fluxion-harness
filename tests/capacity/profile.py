@@ -57,8 +57,7 @@ _KNOWN_UNITS = (*_UNITS, *_OPTIONAL_UNITS)
 #: 对外公开的单元集合（测试/预检只读这两个常量，避免各自再抄一份）。
 CORE_UNITS = _UNITS
 OPTIONAL_UNITS = _OPTIONAL_UNITS
-#: 只有 Console 仍是单 Pod 容量口径（Gateway 允许 N 副本）。
-_SINGLE_POD_UNITS = ("console-platform",)
+SLOT_KEYS = {"agent-runtime": "RUNTIME_EXECUTION_CONCURRENCY", "agent-worker": "WORKER_EXECUTION_CONCURRENCY"}
 _TOP_LEVEL_KEYS = ("workload", "model", "slo", "resources")
 _SLO_KEYS = (
     "admission_p95_ms",
@@ -200,6 +199,8 @@ class ResourceProfile:
 
     hardware: Mapping[str, HardwareSpec]
     process_counts: Mapping[str, int]
+    slots_per_process: Mapping[str, int]
+    nginx_replicas: int
     replica_counts: Mapping[str, int]
     max_replica_counts: Mapping[str, int]
     pg_connection_budget: int
@@ -375,6 +376,8 @@ def _resources_payload(resources: ResourceProfile) -> dict[str, object]:
             }
             for unit in _units_of(resources)
         },
+        "slots_per_process": dict(resources.slots_per_process),
+        "nginx_replicas": resources.nginx_replicas,
         "process_counts": {
             unit: resources.process_counts[unit] for unit in _units_of(resources)
         },
@@ -573,7 +576,7 @@ def _parse_resources(value: object) -> ResourceProfile:
         mapping,
         (
             "hardware",
-            "process_counts",
+            "slots_per_process", "nginx_replicas", "process_counts",
             "replica_counts",
             "max_replica_counts",
             "pg_connection_budget",
@@ -583,39 +586,31 @@ def _parse_resources(value: object) -> ResourceProfile:
         path,
     )
     hardware_raw = _object(f"{path}.hardware", _require(mapping, "hardware", path))
-    process_raw = _object(
-        f"{path}.process_counts", _require(mapping, "process_counts", path)
-    )
-    replica_raw = _object(
-        f"{path}.replica_counts", _require(mapping, "replica_counts", path)
-    )
-    max_raw = _object(
-        f"{path}.max_replica_counts", _require(mapping, "max_replica_counts", path)
-    )
-    units = _declared_units(path, hardware_raw, process_raw, replica_raw, max_raw)
+    counts = {
+        key: _object(f"{path}.{key}", _require(mapping, key, path))
+        for key in ("process_counts", "replica_counts", "max_replica_counts")
+    }
+    units = _declared_units(path, hardware_raw, *counts.values())
     hardware = {
         unit: _parse_hardware_spec(f"{path}.hardware.{unit}", hardware_raw[unit])
         for unit in units
     }
-    process_counts = {
-        unit: _int(f"{path}.process_counts.{unit}", process_raw[unit], minimum=1)
-        for unit in units
+    parsed = {
+        key: {unit: _int(f"{path}.{key}.{unit}", raw[unit], minimum=1) for unit in units}
+        for key, raw in counts.items()
     }
-    replica_counts = {
-        unit: _int(f"{path}.replica_counts.{unit}", replica_raw[unit], minimum=1)
-        for unit in units
-    }
-    max_replica_counts = {
-        unit: _int(f"{path}.max_replica_counts.{unit}", max_raw[unit], minimum=1)
-        for unit in units
-    }
-    _validate_replica_room(path, replica_counts, max_replica_counts)
-    _validate_single_pod_units(path, max_replica_counts)
+    _validate_replica_room(path, parsed["replica_counts"], parsed["max_replica_counts"])
+    slots = _object(f"{path}.slots_per_process", _require(mapping, "slots_per_process", path))
+    if slots.keys() != SLOT_KEYS.keys():
+        raise ProfileError(f"{path}.slots_per_process 必须且仅声明 Runtime 和 Worker")
     return ResourceProfile(
         hardware=hardware,
-        process_counts=process_counts,
-        replica_counts=replica_counts,
-        max_replica_counts=max_replica_counts,
+        process_counts=parsed["process_counts"],
+        replica_counts=parsed["replica_counts"],
+        max_replica_counts=parsed["max_replica_counts"],
+        slots_per_process={unit: _int(f"{path}.slots_per_process.{unit}", n, minimum=1)
+                           for unit, n in slots.items()},
+        nginx_replicas=_int(f"{path}.nginx_replicas", mapping.get("nginx_replicas", 0), minimum=0),
         pg_connection_budget=_int(
             f"{path}.pg_connection_budget", _require(mapping, "pg_connection_budget", path), minimum=1,
         ),
@@ -635,16 +630,8 @@ def _validate_replica_room(
                 f"{path}.replica_counts.{unit} 不得超过 "
                 f"{path}.max_replica_counts.{unit}（{max_replica_counts[unit]}）"
             )
-
-
-def _validate_single_pod_units(path: str, max_replica_counts: Mapping[str, int]) -> None:
-    """Console 仍是单 Pod 容量口径；Gateway 允许 N 副本（design §4.1）。"""
-    for unit in _SINGLE_POD_UNITS:
-        if max_replica_counts.get(unit, 1) != 1:
-            raise ProfileError(
-                f"{path}.max_replica_counts.{unit} 必须为 1（Console 是单 Pod 容量口径；"
-                "HA 不在本设计内）"
-            )
+    if replica_counts["console-platform"] != max_replica_counts["console-platform"]:
+        raise ProfileError(f"{path}.max_replica_counts.console-platform 必须等于 Console 固定副本数")
 
 
 def _declared_units(path: str, *mappings: Mapping[str, object]) -> tuple[str, ...]:

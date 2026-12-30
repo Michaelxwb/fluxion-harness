@@ -4,10 +4,12 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115",
+  "httpx>=0.28,<1",
   "pydantic>=2.9",
   "PyYAML>=6.0",
   "SQLAlchemy>=2.0",
   "muad-common",
+  "muad-contracts",
   "muad-logging",
 ]
 
@@ -23,4 +25,5 @@ where = ["src"]
 
 [tool.uv.sources]
 muad-common = { workspace = true }
+muad-contracts = { workspace = true }
 muad-logging = { workspace = true }

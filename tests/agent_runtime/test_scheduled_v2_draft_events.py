@@ -30,7 +30,7 @@ from muad_agent_runtime.application.schedule_draft_events import (
     draft_preview_source_event_id,
     publish_schedule_draft_preview,
 )
-from muad_agent_runtime.application.webchat_history import HistoryScope, WebchatHistoryService
+from muad_agent_runtime.application.webchat_history import HistoryReader, WebchatHistoryService
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -171,11 +171,10 @@ async def _rows(tenant_id: str) -> list[CanonicalEvent]:
 
 
 async def _history(tenant: TenantContext, conversation_id: uuid.UUID):
-    scope = HistoryScope(
+    scope = HistoryReader(
         tenant_id=tenant.tenant_id,
         user_id=tenant.platform_user_id,
-        agent_id=tenant.agent_id,
-        entry_id=ENTRY,
+        agent_ids=(tenant.agent_id,),
     )
     async with get_session_factory()() as session:
         return await WebchatHistoryService(session).list_messages(

@@ -67,6 +67,54 @@ class ModelControlState(StrEnum):
     AUTO_RECOVERING = "AUTO_RECOVERING"
 
 
+class CapacityReason(StrEnum):
+    REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE"
+    GROUP_WINDOW = "GROUP_WINDOW"
+    GROUP_BUSY = "GROUP_BUSY"
+    KEY_BUSY = "KEY_BUSY"
+    POOL_BUSY = "POOL_BUSY"
+    WORKLOAD_SHARE = "WORKLOAD_SHARE"
+    UNKNOWN_BACKLOG = "UNKNOWN_BACKLOG"
+    CONTROL_BACKLOG = "CONTROL_BACKLOG"
+    CONTROL_RECOVERING = "CONTROL_RECOVERING"
+    CONTROL_UNAVAILABLE = "CONTROL_UNAVAILABLE"
+    EVIDENCE_PENDING = "EVIDENCE_PENDING"
+
+    @classmethod
+    def parse(cls, value: object) -> Self:
+        if isinstance(value, str):
+            try:
+                return cls(value)
+            except ValueError:
+                return cls.CONTROL_UNAVAILABLE
+        return cls.CONTROL_UNAVAILABLE
+
+    @property
+    def denied(self) -> bool:
+        """Only these replies prove the attempt did not acquire a reservation."""
+        return self in {
+            self.REQUEST_TOO_LARGE, self.GROUP_WINDOW, self.GROUP_BUSY, self.KEY_BUSY,
+            self.POOL_BUSY, self.WORKLOAD_SHARE, self.UNKNOWN_BACKLOG, self.CONTROL_BACKLOG,
+        }
+
+
+class ModelAttemptRef(ModelControlContract):
+    call_attempt_id: UUID
+    model_id: UUID
+    deadline_at: AwareDatetime
+
+
+class ModelAttemptFact(ModelControlContract):
+    state: Literal["ACTIVE", "UNKNOWN", "SETTLED", "UNVERIFIED"]
+    outcome: Literal["NOT_SENT", "SUCCEEDED", "FAILED"] | None = None
+
+    @model_validator(mode="after")
+    def _terminal_outcome(self) -> Self:
+        if (self.state == "SETTLED") != (self.outcome is not None):
+            raise ValueError("only settled attempts have an outcome")
+        return self
+
+
 class ModelControlError(StrEnum):
     CONTROL_RECOVERING = "CONTROL_RECOVERING"
     CONTROL_UNAVAILABLE = "CONTROL_UNAVAILABLE"
@@ -724,6 +772,9 @@ __all__ = [
     "ModelControlAdminSettlement",
     "ModelControlAdminSettlementRequest",
     "ModelControlAdminSettlementResult",
+    "CapacityReason",
+    "ModelAttemptFact",
+    "ModelAttemptRef",
     "ModelControlContract",
     "ModelControlError",
     "ModelControlRetention",

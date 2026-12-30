@@ -10,7 +10,6 @@ import httpx
 import sqlalchemy as sa
 from fastapi import FastAPI
 from httpx import AsyncClient
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -21,6 +20,7 @@ from muad_api import install_api_foundation
 from muad_console_platform.api.deps import get_runtime_learning_client
 from muad_console_platform.infrastructure.runtime_learning_client import RuntimeLearningClient
 from muad_console_platform.main import app as console_app
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
 from console_platform.conftest import TenantContext
 from tests.agent_runtime.learning_wiring_support import cleanup, seed_runs

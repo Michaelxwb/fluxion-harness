@@ -13,6 +13,9 @@ export function familyLabel(t: Translate, family: string | null): string {
   if (family.startsWith('skill:')) {
     return t('learning.enum.family.skill', { key: family.slice('skill:'.length) });
   }
+  if (family.startsWith('skill-hash:')) {
+    return t('learning.enum.family.skill', { key: '#' + shortId(family.slice('skill-hash:'.length), 12) });
+  }
   if (family.startsWith('agent:')) {
     return t('learning.enum.family.agent', { id: shortId(family.slice('agent:'.length)) });
   }

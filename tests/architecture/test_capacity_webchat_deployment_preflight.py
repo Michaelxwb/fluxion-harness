@@ -865,3 +865,28 @@ def test_invalid_pool_config_blocks_preflight(base_copy: Path, key: str, raw: st
     )
     with pytest.raises(preflight.PreflightError, match=key):
         preflight.run_preflight(base_copy, PROFILE_PATH)
+
+
+@pytest.mark.parametrize("versions", [(), ("old",), ("head", "old"), ("head", "head")])
+def test_manual_migration_requires_exactly_one_current_version(
+    monkeypatch: pytest.MonkeyPatch, versions: tuple[str, ...],
+) -> None:
+    from scripts import run_required_pytest
+
+    monkeypatch.setattr(run_required_pytest, "_migration_heads", lambda: {"head"})
+    assert preflight._manual_migration(versions)
+    assert not preflight._manual_migration(("head",))
+    monkeypatch.setattr(run_required_pytest, "_migration_heads", lambda: {"head", "other"})
+    assert preflight._manual_migration(("head",))
+
+
+def test_slots_use_explicit_env_before_shared_configuration() -> None:
+    _, documents = preflight.render_manifests(BASE)
+    view = next(v for v in _units() if v.name == "agent-runtime")
+    key = "RUNTIME_EXECUTION_CONCURRENCY"
+    wrong = dataclasses.replace(view, shared_config={key: "8"})
+    assert not preflight.check_shape([wrong], documents, _resources())
+    container = {**view.container, "env": [e for e in view.container["env"] if e["name"] != key]}
+    missing = dataclasses.replace(wrong, container=container)
+    assert preflight.check_shape([missing], documents, _resources())
+    assert preflight.check_shape([dataclasses.replace(missing, shared_config={})], documents, _resources())

@@ -47,7 +47,6 @@ def _store(layout: WorkspaceLayout, metadata) -> WorkspaceStore:
         metadata=metadata,
         sandbox_mount=None,
         quota=WorkspaceQuotaPolicy.from_layout(layout),
-        usage=metadata,
     )
 
 
@@ -66,8 +65,7 @@ async def _seed_files(store: WorkspaceStore, **key: str) -> Path:
     (root / "keep.txt").write_bytes(b"keep")
     (root / "old1.zip").write_bytes(b"old1")
     (root / "old2.zip").write_bytes(b"old2")
-    await store.refresh_usage(lease)
-    await store.release(lease)
+    await store.finish(lease)
     return root
 
 

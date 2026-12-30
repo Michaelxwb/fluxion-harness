@@ -39,18 +39,14 @@ TASK-113）。
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE_BANNER, SRC, build_esm, run_harness, toolchain_problem
+
 API_DIR = SRC / "api"
 MODULE = SRC / "modules/webchat"
 RUN_STATE_TS = MODULE / "runState.ts"
@@ -63,9 +59,6 @@ TYPES_TS = MODULE / "types.ts"
 STREAM_TS = API_DIR / "stream.ts"
 CLIENT_TS = API_DIR / "client.ts"
 AUTH_SCOPE_TS = API_DIR / "authScope.ts"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CONTEXT_A = "2c2c2c2c-2c2c-4c2c-8c2c-2c2c2c2c2c2c"
 ENTRY_A = "4a4a4a4a-4a4a-4a4a-8a4a-4a4a4a4a4a4a"
@@ -1078,14 +1071,6 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _fill(source: str, values: dict[str, str]) -> str:
     for placeholder, value in values.items():
         source = source.replace(placeholder, value)
@@ -1114,8 +1099,7 @@ PLACEHOLDERS: dict[str, str] = {
 @pytest.fixture(scope="module")
 def events(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实 Run 状态机 + 真实共享流层 + 真实配置投影 + 真实会话状态，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("reply-stream-state")
     entry = tmp_path / "events.entry.ts"
@@ -1132,30 +1116,15 @@ def events(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(entry),
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            f"--outfile={tmp_path / 'events.mjs'}",
-            "--log-level=warning",
-            "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        entry,
+        "--platform=node",
+        f"--outfile={tmp_path / 'events.mjs'}",
+        "--log-level=warning",
+        NODE_BANNER,
     )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
     (tmp_path / "harness.mjs").write_text(_fill(HARNESS_JS, PLACEHOLDERS), encoding="utf-8")
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def test_cancelled_run_discards_unfinished_reply(events: dict[str, Any]) -> None:

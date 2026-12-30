@@ -25,6 +25,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from muad_agent_core.sandbox import workspace_layout_from_settings
 from muad_api import ApiResponse, AppError, ErrorCode, InternalServiceDep, ok
+from muad_api.security import parse_agent_scope
 from muad_common import process_settings
 from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
 from pydantic import ValidationError
@@ -99,7 +100,7 @@ async def resolve_task_artifact_version_endpoint(
     _guard: InternalServiceDep,
     checksum: Annotated[str, Query(min_length=1, max_length=128)],
     user_id: Annotated[uuid.UUID, Query()],
-    agent_id: Annotated[uuid.UUID, Query()],
+    agent_ids: Annotated[str, Query()],
 ) -> ApiResponse[Any]:
     """解析任务产物的**指定不可变版本**（API-25 的 Owner 侧；不要求 Conversation）。
 
@@ -113,7 +114,7 @@ async def resolve_task_artifact_version_endpoint(
         version=version,
         checksum=checksum,
         user_id=user_id,
-        agent_id=agent_id,
+        agent_ids=parse_agent_scope(request, agent_ids),
         store=store,
     )
     return ok(request.app.state.message_catalog, reference.model_dump(mode="json"))

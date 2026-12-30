@@ -56,13 +56,24 @@ def get_task_center_service(request: Request) -> TaskCenterService:
 TaskCenterServiceDep = Annotated[TaskCenterService, Depends(get_task_center_service)]
 
 
-def build_task_center_router(surface: TaskCenterSurface) -> APIRouter:
+def build_task_center_router(
+    surface: TaskCenterSurface, *, include_agent_options: bool = False
+) -> APIRouter:
     """按 ChatSurface 挂载任务中心；各 surface 复用同一组 handler 与同一份契约。"""
     router = APIRouter(
         prefix=f"/api/v1/{surface.name}",
         tags=["task-center"],
         dependencies=[Depends(no_store)],
     )
+
+    def list_page(request: Request, chat: ChatIdentityDep, data: dict[str, Any]) -> dict[str, Any]:
+        """内置筛选器复用本次核验的完整授权集，不能从当前页或聊天入口推断。"""
+        if include_agent_options and request.query_params.get("include_agents") == "1":
+            data["agents"] = [
+                {"agent_id": str(agent.agent_id), "display_name": agent.name}
+                for agent in chat.agents
+            ]
+        return data
 
     @router.get("/task-center/tasks")
     async def list_tasks(
@@ -82,7 +93,7 @@ def build_task_center_router(surface: TaskCenterSurface) -> APIRouter:
             page=page,
             page_size=page_size or DEFAULT_PAGE_SIZE,
         )
-        return ok(request.app.state.message_catalog, data)
+        return ok(request.app.state.message_catalog, list_page(request, chat, data))
 
     @router.get("/task-center/schedules")
     async def list_schedules(
@@ -104,7 +115,7 @@ def build_task_center_router(surface: TaskCenterSurface) -> APIRouter:
             page=page,
             page_size=page_size or DEFAULT_PAGE_SIZE,
         )
-        return ok(request.app.state.message_catalog, data)
+        return ok(request.app.state.message_catalog, list_page(request, chat, data))
 
     @router.get("/task-center/schedules/{schedule_id}")
     async def get_schedule(

@@ -415,6 +415,51 @@ def _make_skill(
     return target
 
 
+def test_ss_r015_checks_explicit_failure_envelopes_in_ordinary_branches(tmp_path: Path) -> None:
+    script = """import json, sys
+def main():
+    params = sys.argv[1:]
+    if not params:
+        print(json.dumps({"ok": False}), file=sys.stderr)
+        sys.exit(1)
+    if params == ["dry-run"]:
+        info = {"debug": True}
+        print(json.dumps(info), file=sys.stderr)
+        info = {"ok": False}
+        sys.exit(0)
+    if params == ["valid"]:
+        print(json.dumps({"ok": True}))
+    else:
+        error = {"ok": False}
+        sys.stderr.write(json.dumps(error) + "\\n")
+        error = {"debug": True}
+        print("done", file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+    target = _make_skill(tmp_path, script=script)
+    result = run_check(target, "--format", "json")
+    assert result.returncode == 1
+    findings = json.loads(result.stdout)["findings"]
+    assert [(item["rule"], item["line"], item["severity"]) for item in findings] == [
+        ("SS-R015", 5, "error"), ("SS-R015", 16, "error"),
+    ]
+
+    corrected = script.replace(
+        '{"ok": False}',
+        '{"ok": False, "error": {"code": "INVALID_INPUT", "message": "bad input", "retryable": False}}',
+    )
+    (target / "scripts/run.py").write_text(corrected, encoding="utf-8")
+    assert json.loads(run_check(target, "--format", "json").stdout)["findings"] == []
+
+    overwritten = corrected.replace('print("done",', 'print(json.dumps(error),')
+    (target / "scripts/run.py").write_text(overwritten, encoding="utf-8")
+    findings = json.loads(run_check(target, "--format", "json").stdout)["findings"]
+    assert [(item["rule"], item["line"]) for item in findings] == [("SS-R015", 18)]
+
+
 def test_ss_r015_requires_parseable_failure_envelope_with_wrapping_support(tmp_path: Path) -> None:
     bad = _make_skill(
         tmp_path,

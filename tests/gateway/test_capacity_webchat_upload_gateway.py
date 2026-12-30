@@ -28,6 +28,9 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -40,27 +43,28 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID
 
 import pytest
 import uvicorn
-from fakes import StubConsole
+from fakes import StubConsole, enabled_snapshot
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from httpx import ASGITransport, AsyncClient
-from muad_artifact_store import NfsArtifactStore
-from muad_contracts import BotSnapshotItem, BotSnapshotResponse
-from muad_contracts.webchat import WebchatUploadRegistration
-from muad_im_core import BotSnapshotCache
-from muad_im_gateway.api.webchat import router as webchat_router
-from muad_im_gateway.application.chat_principal import CHAT_SESSION_COOKIE
-from muad_im_gateway.application.console_client import CHAT_PRINCIPAL_PATH, ConsoleClient
-from muad_im_gateway.application.runtime_client import RuntimeClient
-from muad_im_gateway.infrastructure.platform_settings_client import (
+from muad_api.platform_settings import (
     PLATFORM_SETTINGS_PATH,
     ConsolePlatformSettingsClient,
 )
+from muad_artifact_store import NfsArtifactStore
+from muad_contracts import BotSnapshotItem
+from muad_contracts.webchat import WebchatUploadRegistration
+from muad_im_core import BotSnapshotCache
+from muad_im_gateway.api.webchat import router as webchat_router
+from muad_im_gateway.application import webchat_uploads
+from muad_im_gateway.application.chat_principal import CHAT_SESSION_COOKIE
+from muad_im_gateway.application.console_client import CHAT_PRINCIPAL_PATH, ConsoleClient
+from muad_im_gateway.application.runtime_client import RuntimeClient
 from muad_im_gateway.main import app
 
 from tests.internal_service import TOKEN as INTERNAL_TOKEN
@@ -233,11 +237,7 @@ class _ConsoleProbe:
 
     async def _bots(self, request: Request) -> Response:
         self.calls.append(("/internal/channel/bots", dict(request.headers), {}))
-        return _json(
-            BotSnapshotResponse(
-                revision="rev-b254", items=self.items, page=1, page_size=20, total=len(self.items)
-            ).model_dump(mode="json")
-        )
+        return _json(enabled_snapshot(self.items, "rev-b254").model_dump(mode="json"))
 
     async def _settings(self, request: Request) -> Response:
         self.settings_calls.append(dict(request.headers))
@@ -260,6 +260,10 @@ class _RuntimeProbe:
     def __init__(self) -> None:
         self.calls: list[_UploadCall] = []
         self.reject: tuple[int, str] | None = None
+        self.broken_receipt = False
+        self.mismatched_receipt = False
+        self.delay = 0.0
+        self.substitute_root: Path | None = None
         self.upload_id = uuid.uuid5(uuid.NAMESPACE_URL, f"muad:b254:{uuid.uuid4().hex}")
         self._app = self._build_app()
         self._server: uvicorn.Server | None = None
@@ -277,6 +281,14 @@ class _RuntimeProbe:
             self.calls.append(
                 _UploadCall(headers=dict(request.headers), body=body, registration=registration)
             )
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.substitute_root is not None:
+                target = self.substitute_root / registration.storage_key
+                target.unlink()
+                target.write_bytes(b"replacement")
+            if self.broken_receipt:
+                return _json({"upload_id": str(self.upload_id)})
             if self.reject is not None:
                 return _error(self.reject[1], self.reject[0])
             return _json(
@@ -284,7 +296,7 @@ class _RuntimeProbe:
                     "upload_id": str(self.upload_id),
                     "kind": registration.kind,
                     "media_type": registration.media_type,
-                    "size": registration.size,
+                    "size": registration.size + int(self.mismatched_receipt),
                     "filename": registration.filename,
                     "checksum": registration.checksum,
                     "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
@@ -374,7 +386,7 @@ async def _gateway_client(
     previous: dict[str, Any] = {name: getattr(app.state, name, None) for name in _STATE_NAMES}
     console = ConsoleClient(stub_console.url)
     runtime = RuntimeClient(runtime_probe.url)
-    settings = ConsolePlatformSettingsClient(stub_console.url, service_token=INTERNAL_TOKEN)
+    settings = ConsolePlatformSettingsClient(stub_console.url, caller="gateway", service_token=INTERNAL_TOKEN)
     snapshot = BotSnapshotCache(console, tenant_id=GATEWAY_TENANT)
     app.state.console_client = console
     app.state.runtime_client = runtime
@@ -719,3 +731,205 @@ def test_b254_upload_modules_hold_no_database() -> None:
                 assert all("sqlalchemy" not in alias.name for alias in node.names), relative
             elif isinstance(node, ast.ImportFrom):
                 assert "sqlalchemy" not in (node.module or ""), relative
+
+
+@dataclass
+class _FaultyVolume:
+    fault: str
+    entered: threading.Event
+    release: threading.Event
+    closed: bool = False
+    writes: int = 0
+
+    def inject(self, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+        original_open = Path.open
+
+        def open_for_write(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> BinaryIO:
+            handle = original_open(path, mode, *args, **kwargs)
+            if root not in path.parents or "b" not in mode or "r" in mode:
+                return handle
+            original_write, original_close = handle.write, handle.close
+
+            def write(data: memoryview) -> int:
+                self.writes += 1
+                if self.fault == "slow":
+                    self.entered.set()
+                    assert self.release.wait(5), "写入占住事件循环"
+                if self.fault == "full":
+                    raise OSError(errno.ENOSPC, "disk full")
+                return original_write(data[:-1] if self.fault == "short" else data)
+
+            def close() -> None:
+                self.closed = True
+                original_close()
+                if self.fault in ("close", "full"):
+                    raise OSError(errno.EIO, "close failed")
+
+            monkeypatch.setattr(handle, "write", write)
+            monkeypatch.setattr(handle, "close", close)
+            return handle
+
+        monkeypatch.setattr(Path, "open", open_for_write)
+
+
+@pytest.mark.parametrize("fault", ["short", "full", "close", "collision"])
+async def test_staging_write_failures_never_register_or_replace(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+    artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    volume = _FaultyVolume(fault, threading.Event(), threading.Event())
+    key = f"webchat/staging/{uuid.uuid4().hex}"
+    if fault == "collision":
+        NfsArtifactStore(artifact_root).write(key, b"original")
+        monkeypatch.setattr(webchat_uploads, "_staging_key", lambda: key)
+    volume.inject(monkeypatch, artifact_root)
+    async with _gateway_client(stub_console, runtime_probe, artifact_root) as client:
+        response = await client.post(
+            UPLOAD_URL, headers=_chat_headers() | _multipart_headers(), content=_upload_body()
+        )
+    assert volume.closed
+    assert runtime_probe.calls == []
+    if fault == "collision":
+        assert response.status_code == 409
+        assert _staged_paths(artifact_root) == [key]
+        assert (artifact_root / key).read_bytes() == b"original"
+    else:
+        assert response.status_code == 500
+        assert _stored_files(artifact_root) == []
+    if fault == "full":
+        assert "webchat_upload_close_failed" in caplog.text
+        assert "errno=28" in caplog.text
+
+
+async def test_shared_volume_excludes_cleanup_while_gateway_is_publishing(artifact_root: Path) -> None:
+    sink = webchat_uploads._StagingSink(
+        store=NfsArtifactStore(artifact_root), staging_key=f"webchat/staging/{uuid.uuid4().hex}",
+        tenant_id="tenant", user_id=uuid.uuid4(), entry_id=uuid.uuid4(), max_bytes=2048,
+    )
+    try:
+        await sink.write(memoryview(b"first"), final=False)
+        writing, = artifact_root.rglob(".writing")
+        with writing.open("rb+") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await sink.write(memoryview(b"second"), final=True)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await sink.publish()
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        await sink.finish("discard")
+
+
+async def test_cancel_waits_for_the_only_inflight_block_before_cleanup(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+    artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    volume = _FaultyVolume("slow", threading.Event(), threading.Event())
+    volume.inject(monkeypatch, artifact_root)
+    payload = _ChunkedBody(_upload_body(b"x" * (3 << 20)), chunk_size=4096)
+    async with _gateway_client(stub_console, runtime_probe, artifact_root) as client:
+        task = asyncio.create_task(client.post(
+            UPLOAD_URL, headers=_chat_headers() | _multipart_headers(), content=payload
+        ))
+        try:
+            assert await asyncio.to_thread(volume.entered.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            assert not task.done() and not volume.closed
+            assert 1 < payload.consumed < payload.total
+        finally:
+            volume.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert volume.writes == 1 and volume.closed
+    assert runtime_probe.calls == []
+    assert _stored_files(artifact_root) == []
+
+
+@pytest.mark.parametrize("failure", ["broken", "conflict", "unknown", "timeout", "mismatch"])
+async def test_inconclusive_receipt_keeps_the_exact_publication_for_runtime(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+    artifact_root: Path,
+    failure: str,
+) -> None:
+    if failure == "broken":
+        runtime_probe.broken_receipt = True
+    elif failure == "timeout":
+        runtime_probe.delay = 0.2
+    elif failure == "mismatch":
+        runtime_probe.mismatched_receipt = True
+    elif failure == "conflict":
+        runtime_probe.reject = (409, "COMMON_CONFLICT")
+    else:
+        runtime_probe.reject = (503, "COMMON_INTERNAL_ERROR")
+    async with _gateway_client(stub_console, runtime_probe, artifact_root) as client:
+        if failure == "timeout":
+            app.state.runtime_client._upload_client.timeout = 0.05
+        response = await client.post(
+            UPLOAD_URL, headers=_chat_headers() | _multipart_headers(), content=_upload_body(CONTENT_CANARY)
+        )
+    assert response.status_code >= 400
+    assert len(runtime_probe.calls) == 1
+    target = artifact_root / runtime_probe.calls[0].registration.storage_key
+    marker, = [file for file in _stored_files(artifact_root) if file != target]
+    assert marker.samefile(target)
+    assert target.read_bytes() == CONTENT_CANARY
+    assert all(s not in str(marker) for s in ("报告", SESSION_TOKEN, str(PLATFORM_USER_ID)))
+
+
+async def test_rejection_never_unlinks_a_replaced_publication(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+    artifact_root: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    runtime_probe.substitute_root = artifact_root
+    runtime_probe.reject = (403, "FORBIDDEN")
+    async with _gateway_client(stub_console, runtime_probe, artifact_root) as client:
+        response = await client.post(
+            UPLOAD_URL, headers=_chat_headers() | _multipart_headers(), content=_upload_body(CONTENT_CANARY)
+        )
+    assert response.status_code == 403
+    assert len(runtime_probe.calls) == 1
+    target = artifact_root / runtime_probe.calls[0].registration.storage_key
+    marker, = [f for f in _stored_files(artifact_root) if f != target]
+    assert target.read_bytes() == b"replacement"
+    assert marker.read_bytes() == CONTENT_CANARY
+    assert "webchat_upload_cleanup_failed" in caplog.text
+
+
+async def test_multi_block_upload_coalesces_fragments_and_hashes_exact_bytes(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+    artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    volume = _FaultyVolume("ok", threading.Event(), threading.Event())
+    volume.inject(monkeypatch, artifact_root)
+    content = bytes(range(256)) * 8192 + CONTENT_CANARY
+    body = _ChunkedBody(_upload_body(content), chunk_size=4093)
+    async with _gateway_client(stub_console, runtime_probe, artifact_root) as client:
+        response = await client.post(
+            UPLOAD_URL, headers=_chat_headers() | _multipart_headers(), content=body
+        )
+    assert response.status_code == 201
+    assert volume.writes == 3 and volume.closed
+    assert len(runtime_probe.calls) == 1
+    registration = runtime_probe.calls[0].registration
+    assert registration.size == len(content)
+    assert registration.checksum == "sha256:" + hashlib.sha256(content).hexdigest()
+    assert (artifact_root / registration.storage_key).read_bytes() == content

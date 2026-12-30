@@ -8,15 +8,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal, cast, get_args
 
 from muad_contracts.delivery import (
     MAX_MESSAGE_DELIVERY_PARTS,
     DeliveryPart,
     DeliveryPartKind,
     DeliveryPartStatus,
+    DeliveryRequest,
     DeliveryResponse,
 )
+from muad_contracts.im import DeliveryCommand, DeliveryKind
+from pydantic import HttpUrl
+
+from .identity import delivery_evidence, delivery_kind
 
 DeliveryOutcome = Literal[
     "DELIVERED", "DEGRADED", "NOT_SENT", "CANCELLED", "FAILED", "UNKNOWN"
@@ -75,7 +80,10 @@ def validate_parts(parts: Sequence[DeliveryPart]) -> tuple[DeliveryPart, ...]:
 
 def aggregate_parts(parts: Sequence[DeliveryPart]) -> DeliveryPartStatus | None:
     """Apply the single receipt table; ``None`` means no evidence was supplied."""
-    normalized = validate_parts(parts)
+    return _aggregate(validate_parts(parts))
+
+
+def _aggregate(normalized: tuple[DeliveryPart, ...]) -> DeliveryPartStatus | None:
     if not normalized:
         return None
     statuses = [part.status for part in normalized]
@@ -108,7 +116,7 @@ def judge_response(
         return DeliveryJudgement("UNKNOWN", parts, reason)
     if response.delivered and not response.accepted:
         return DeliveryJudgement("UNKNOWN", parts, reason)
-    aggregated = aggregate_parts(parts)
+    aggregated = _aggregate(parts)
     outcome = response.outcome
     if outcome is None and response.accepted and response.delivered:
         outcome = aggregated or "DELIVERED"
@@ -125,6 +133,109 @@ def judge_response(
             response, outcome, parts, aggregated, expected_attachments, reason
         )
     return DeliveryJudgement("UNKNOWN", parts, reason)
+
+
+def cancelled_attachments(count: int, start: int) -> list[DeliveryPart]:
+    """Fill untouched slots after dispatch stops, without relabeling attempted files."""
+    return [
+        DeliveryPart(kind="ATTACHMENT", ordinal=n, status="CANCELLED", reason_code="NOT_ATTEMPTED")
+        for n in range(start, count + 1)
+    ]
+
+
+def _unknown_part(ordinal: int) -> DeliveryPart:
+    return DeliveryPart(
+        kind="TEXT" if ordinal == 0 else "ATTACHMENT", ordinal=ordinal,
+        status="UNKNOWN", reason_code="DELIVERY_PARTS_INVALID",
+    )
+
+
+def _align_parts(
+    raw: object, count: int, text: bool, has_link: bool,
+) -> tuple[list[DeliveryPart], bool]:
+    """Retain only uniquely identifiable slots. Never infer an ordinal from array position."""
+    expected = range(0 if text else 1, count + 1)
+    if len(expected) > MAX_MESSAGE_DELIVERY_PARTS or not isinstance(raw, (list, tuple)):
+        return [], False
+    if not raw and not count:
+        return [], True
+    slots: dict[int, DeliveryPart | None] = {}
+    valid = len(raw) == len(expected)
+    for position, item in enumerate(raw, start=expected.start):
+        try:
+            part = DeliveryPart.model_validate(item, strict=True)
+        except ValueError:
+            valid = False
+            if isinstance(item, dict) and type(ordinal := item.get("ordinal")) is int:
+                slots[ordinal] = None
+            continue
+        ordinal = part.ordinal
+        if ordinal not in expected:
+            valid = False
+            continue
+        if ordinal != position:
+            valid = False
+        if (
+            ordinal in slots or (part.kind == "TEXT") != (ordinal == 0)
+            or (part.kind == "ATTACHMENT" and part.status == "DEGRADED" and not has_link)
+        ):
+            valid = False
+            slots[ordinal] = None
+        else:
+            slots[ordinal] = part
+    return [slots.get(n) or _unknown_part(n) for n in expected], valid
+
+
+def _valid_link(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        HttpUrl(value)
+    except ValueError:
+        return None
+    return value
+
+
+def judge_receipt(
+    item: DeliveryRequest | DeliveryCommand, *, status: object, parts: object,
+    code: object = None, fallback_url: object = None,
+) -> DeliveryResponse:
+    """Judge an identity-checked local, stream or stored receipt against its frozen message."""
+    count, text = delivery_evidence(item)
+    valid_status = isinstance(status, str) and status in _PART_STATUSES
+    outcome = cast(DeliveryPartStatus, status) if valid_status else "UNKNOWN"
+    reason = code if isinstance(code, str) and 0 < len(code) <= 64 else None
+    link = _valid_link(fallback_url)
+    if (
+        isinstance(parts, (list, tuple)) and not parts and count == 1
+        and delivery_kind(item) == DeliveryKind.ARTIFACT
+    ):
+        # The standalone artifact response is itself evidence for its only part.
+        parts = [DeliveryPart(kind="ATTACHMENT", ordinal=1, status=outcome, reason_code=reason)]
+    aligned, valid = _align_parts(parts, count, text, link is not None)
+    if not valid_status or (code not in (None, "") and not reason):
+        valid = False
+    if fallback_url not in (None, "") and (
+        not link or not any(p.kind == "ATTACHMENT" and p.status == "DEGRADED" for p in aligned)
+    ):
+        valid = False
+        link = None
+    success = outcome in _SUCCESS_OUTCOMES
+    response = DeliveryResponse(
+        accepted=success, delivered=success, deduplicated=False, outcome=outcome,
+        fallback_url=link, error_code=reason, parts=aligned,
+    )
+    judged = judge_response(
+        response, expected_attachments=count, expected_text=text, require_complete=True,
+    )
+    if not valid or (judged.outcome == "UNKNOWN" and outcome != "UNKNOWN"):
+        return DeliveryResponse(
+            accepted=False, delivered=False, deduplicated=False, outcome="UNKNOWN",
+            error_code="DELIVERY_PARTS_INVALID", fallback_url=link, parts=aligned,
+        )
+    if judged.outcome == outcome:
+        return response
+    return response.model_copy(update={"outcome": judged.outcome})
 
 
 def _complete_evidence_shape_ok(
@@ -229,6 +340,8 @@ __all__ = [
     "DeliveryOutcome",
     "ReceiptError",
     "aggregate_parts",
+    "cancelled_attachments",
     "judge_response",
+    "judge_receipt",
     "validate_parts",
 ]

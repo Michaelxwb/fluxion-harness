@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -32,6 +32,7 @@ from muad_agent_core.model import (
     ModelUnavailableError,
     text_of,
 )
+from muad_agent_core.model.errors import ModelNotSentError, ModelOutcomeUnknown, ProviderRateLimited
 from muad_agent_core.tools import (
     PreparedToolCall,
     ToolCall,
@@ -446,11 +447,11 @@ async def test_pre_tool_use_hook_can_block_execution() -> None:
     assert "denied by policy" in provider.requests[1].messages[-1].content
 
 
-async def test_unavailable_model_is_retried_with_backoff() -> None:
+async def test_unsubmitted_model_is_retried_with_backoff() -> None:
     provider = ScriptedModelProvider(
         [
-            ModelUnavailableError("down"),
-            ModelUnavailableError("down"),
+            ModelNotSentError("down"),
+            ModelNotSentError("down"),
             _text("ok"),
         ]
     )
@@ -459,10 +460,14 @@ async def test_unavailable_model_is_retried_with_backoff() -> None:
 
     assert result.final_text == "ok"
     assert len(provider.requests) == 3
+    attempts = [request.attempt for request in provider.requests]
+    assert [item.ordinal for item in attempts] == [1, 2, 3]
+    assert len({item.logical_call_id for item in attempts}) == 1
+    assert len({item.call_attempt_id for item in attempts}) == 3
 
 
 async def test_unavailable_model_fails_after_retry_budget() -> None:
-    provider = ScriptedModelProvider([ModelUnavailableError("down"), ModelUnavailableError("down")])
+    provider = ScriptedModelProvider([ModelNotSentError("down"), ModelNotSentError("down")])
     policy = AgentPolicy(max_model_retries=1)
 
     with pytest.raises(RunnerModelError):
@@ -473,7 +478,7 @@ async def test_unavailable_model_fails_after_retry_budget() -> None:
 
 async def test_rate_limit_honors_retry_after() -> None:
     provider = ScriptedModelProvider(
-        [ModelRateLimitedError("slow down", retry_after=0.05), _text("ok")]
+        [ProviderRateLimited("slow down", retry_after=0.05), _text("ok")]
     )
 
     started = time.monotonic()
@@ -1880,8 +1885,7 @@ async def test_repeated_host_owned_failure_stops_on_the_identical_failure_thresh
     assert result.last_failure["code"] == "PLATFORM_AUTH_REJECTED"
 
 
-async def test_write_failure_no_longer_blocks_other_effectful_targets() -> None:
-    """未验证写不再阻断执行：后续调用照常执行，失败交给阈值收口。"""
+async def test_unknown_write_blocks_an_alias_but_not_an_independent_target() -> None:
     invoked: list[str] = []
 
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
@@ -1906,7 +1910,7 @@ async def test_write_failure_no_longer_blocks_other_effectful_targets() -> None:
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
     assert result.status is AgentRunStatus.COMPLETED
-    assert invoked == ["first", "alias", "independent"]
+    assert invoked == ["first", "independent"]
 
 
 async def test_hard_tool_budget_stop_skips_failure_explanation() -> None:
@@ -1923,7 +1927,7 @@ async def test_hard_tool_budget_stop_skips_failure_explanation() -> None:
 
 @pytest.mark.parametrize("response", [
     _tool_call("c3", "echo"), _text(""), _text('<｜｜DSML｜｜invoke name="echo">'),
-    ModelUnavailableError("down"),
+    ModelNotSentError("down"),
 ])
 async def test_identical_failures_stop_before_a_fallback_response(
     response: ModelResponse | Exception,
@@ -2077,7 +2081,7 @@ async def test_frozen_memory_language_is_used_when_no_context_loader_exists() ->
 
 async def test_submission_locale_is_frozen_once_before_tools_retries_and_compaction() -> None:
     provider = ScriptedModelProvider([
-        ModelUnavailableError("retry"), _tool_call("c1", "echo", {"text": "用中文回答"}), _text("done")
+        ModelNotSentError("retry"), _tool_call("c1", "echo", {"text": "用中文回答"}), _text("done")
     ])
     calls: list[dict[str, Any]] = []
     registry = ToolRegistry()
@@ -2258,7 +2262,8 @@ async def test_window_limit_appends_notice_after_a_tool_free_answer(other_failur
         assert result.reply_append == "\n\nThe available result is 42.\n\ntry again later"
 
 
-async def test_admin_failure_is_not_completed_by_a_model_explanation() -> None:
+@pytest.mark.parametrize("stream", [False, True])
+async def test_admin_failure_is_not_completed_by_a_model_explanation(stream: bool) -> None:
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         raise ToolError(
             "PLATFORM_AUTH_REJECTED",
@@ -2275,12 +2280,29 @@ async def test_admin_failure_is_not_completed_by_a_model_explanation() -> None:
     registry.register(
         ToolDefinition("execute", "execute", {"type": "object"}, ToolEffect.READ, handler)
     )
-    provider = ScriptedModelProvider(
+
+    class StreamingProvider(ScriptedModelProvider):
+        async def stream(
+            self, request: ModelRequest, on_delta: Callable[[str], Awaitable[None]],
+        ) -> ModelResponse:
+            response = await self.complete(request)
+            if response.content:
+                await on_delta(response.content)
+            return response
+
+    provider = StreamingProvider(
         [_tool_call("c1", "execute"), _text("默认脚本缺失，已改用其他执行方式")]
     )
+    seen: list[str] = []
 
-    result = await AgentRunner(provider=provider, registry=registry).run(_request())
+    async def collect(text: str) -> None:
+        seen.append(text)
 
+    result = await AgentRunner(provider=provider, registry=registry).run(
+        _request(), on_delta=collect if stream else None,
+    )
+
+    assert seen == []
     assert result.status is AgentRunStatus.TOOL_FAILURE
     assert result.termination is not None
     assert result.termination.failure_state.last_failure is not None
@@ -2556,7 +2578,7 @@ async def test_scoped_read_denial_blocks_changed_parameters_and_allows_another_r
     assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
 
 
-async def test_unverified_write_no_longer_blocks_changed_or_other_targets() -> None:
+async def test_unverified_write_blocks_changed_parameters_on_the_same_target() -> None:
     invoked: list[tuple[str, str]] = []
     completed: list[ToolCompleted] = []
 
@@ -2596,18 +2618,18 @@ async def test_unverified_write_no_longer_blocks_changed_or_other_targets() -> N
         _request(), on_tool_completed=on_completed
     )
 
-    assert result.status is AgentRunStatus.NO_PROGRESS
-    assert invoked == [("c1", "a"), ("c2", "a")]
-    assert [item.outcome.error_code for item in completed] == [
-        "REMOTE_TIMEOUT",
-        "REMOTE_TIMEOUT",
-    ]
+    assert result.status is AgentRunStatus.COMPLETED
+    assert invoked == [("c1", "a"), ("c3", "b")]
+    assert [item.outcome.error_code for item in completed] == ["REMOTE_TIMEOUT", "TOOL_RETRY_UNSAFE", None]
+    assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
 
 
-async def test_unknown_write_retry_runs_and_stops_on_the_threshold() -> None:
+async def test_unknown_write_retry_is_blocked_and_stops_on_the_threshold() -> None:
     completed: list[ToolCompleted] = []
+    invoked: list[str] = []
 
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        invoked.append(call.call_id)
         raise ToolError("REMOTE_TIMEOUT", "write outcome unknown", sent=True, outcome_known=False)
 
     async def on_completed(item: ToolCompleted) -> None:
@@ -2639,8 +2661,9 @@ async def test_unknown_write_retry_runs_and_stops_on_the_threshold() -> None:
     assert result.status is AgentRunStatus.NO_PROGRESS
     assert [item.outcome.error_code for item in completed] == [
         "REMOTE_TIMEOUT",
-        "REMOTE_TIMEOUT",
+        "TOOL_RETRY_UNSAFE",
     ]
+    assert invoked == ["c1"] and not completed[1].handler_entered
 
 
 async def test_identical_failure_threshold_uses_the_latest_call_as_source() -> None:
@@ -2815,3 +2838,51 @@ async def test_tool_suspension_decision_continue_and_finish_are_honored() -> Non
     assert "finished before suspension" in str(cancelled.value)
     assert port_finish.suspended == 1
     assert len(provider_finish.requests) == 1
+
+
+
+@pytest.mark.parametrize("first,second", [("skill", "workspace"), ("workspace", "skill")])
+async def test_shared_platform_is_checked_after_hook(first: str, second: str) -> None:
+    from muad_agent_core.hooks import HookContext
+    from muad_agent_tools.shared.execute import execute_definition
+
+    calls: list[str] = []
+    hooks = HookPipeline()
+
+    def args(target: str, key: str) -> dict[str, object]:
+        if target == "skill":
+            return {"target": target, "skill_key": key, "input": {}}
+        return {"target": target, "command": "echo", "platforms": [key, f" {key} "]}
+
+    async def rewrite(ctx: HookContext) -> HookContext:
+        if ctx.payload["call_id"] != "c2":
+            return ctx
+        return HookContext(ctx.event, {**ctx.payload, "arguments": args(second, "a")})
+
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        calls.append(call.call_id)
+        if len(calls) == 1:
+            raise ToolError("REMOTE_TIMEOUT", "unknown", sent=True, outcome_known=False)
+        return ToolResult("ok")
+
+    hooks.register(HookEvent.PRE_TOOL_USE, rewrite)
+    registry = ToolRegistry()
+    registry.register(execute_definition(
+        skill=handler, workspace=handler, platforms=True, workspace_target="ws",
+        manifests={"a": {"platforms": ["a", "z"]}, "b": {"platforms": ["b"]}},
+    ))
+    provider = ScriptedModelProvider([
+        _tool_call("c1", "execute", args(first, "a")),
+        _tool_call("c2", "execute", args(second, "b")),
+        _tool_call("c3", "execute", args("skill", "b")), _text("done"),
+    ])
+    await AgentRunner(provider=provider, registry=registry, hooks=hooks).run(_request())
+    assert calls == ["c1", "c3"]
+
+
+@pytest.mark.parametrize("fault", [ModelUnavailableError("lost"), ModelRateLimitedError("unproven")])
+async def test_missing_transport_evidence_does_not_authorize_retry(fault: Exception) -> None:
+    provider = ScriptedModelProvider([fault, _text("duplicate")])
+    with pytest.raises(ModelOutcomeUnknown):
+        await AgentRunner(provider=provider, registry=ToolRegistry()).run(_request())
+    assert len(provider.requests) == 1

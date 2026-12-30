@@ -17,14 +17,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from muad_agent_core.sandbox import workspace_layout_from_settings
+from muad_agent_worker.infrastructure.models.workspace import Workspace, WorkspaceLease
+from muad_agent_worker.worker.assembly import build_workspace_store
 from muad_agent_worker.worker.execution_outcomes import interpret_execution
-from muad_agent_worker.worker.executor import SkillTaskExecutor, TaskExecutionError
+from muad_agent_worker.worker.executor import SkillTaskExecutor, TaskExecutionError, platform_summary
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import TaskArtifactWriteResponse
 from muad_contracts.platform_settings import TaskSettings
+from muad_contracts.snapshot import snapshot_hash
+from sqlalchemy import select
 
 from agent_worker.conftest import TenantContext
-from agent_worker.helpers import persist_task
+from agent_worker.helpers import (
+    _fill_execution_snapshot_contract,
+    fetch_events,
+    fetch_task,
+    persist_task,
+    run_worker_once,
+)
 
 SKILL_MAIN = (
     "import json, sys\n"
@@ -68,14 +79,16 @@ def _caches(tmp: Path) -> tuple[CountingStore, SkillArtifactCache]:
     return store, SkillArtifactCache(store, tmp / "cache")
 
 
-def _snapshot(checksum: str, *, storage_key: str = STORAGE_KEY) -> dict[str, object]:
+def _snapshot(
+    checksum: str, *, storage_key: str = STORAGE_KEY, skill_id: str = "skill-1"
+) -> dict[str, object]:
     return {
         "schema_version": 1,
         "agent": {"key": "agent"},
         "model": {"key": "model"},
         "skills": [
             {
-                "skill_id": "skill-1",
+                "skill_id": skill_id,
                 "artifact_id": ARTIFACT_ID,
                 "key": "policy_check",
                 "version": "1",
@@ -88,6 +101,48 @@ def _snapshot(checksum: str, *, storage_key: str = STORAGE_KEY) -> dict[str, obj
         "prompt_template_version": "v1",
         "budget": {"max_tokens": 1024, "execution_timeout_sec": TaskSettings().execution_timeout_sec},
     }
+
+
+async def test_existing_workspace_finishes_once_with_quota(
+    tenant: TenantContext, tmp_path: Path,
+) -> None:
+    settings = tenant.settings.model_copy(update={
+        "workspace_root": str(tmp_path / "workspaces"), "sandbox_mode": "dev-unsafe", "env": "dev",
+    })
+    user, agent, skill = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    data = workspace_layout_from_settings(settings).data_dir(
+        tenant_id=tenant.tenant_id, user_id=str(user), agent_id=str(agent),
+    )
+    data.mkdir(parents=True)
+    (data / "sample.bin").write_bytes(bytes(4096))
+    row = Workspace(tenant_id=tenant.tenant_id, user_id=user, agent_id=agent, size_bytes=4096, file_count=1)
+    async with tenant.session_factory() as session, session.begin():
+        session.add(row)
+
+    artifacts, cache = _caches(tmp_path)
+    snap = _snapshot(_build_skill_zip(artifacts.root), skill_id=str(skill))
+    values = dict(
+        tenant_id=tenant.tenant_id, actor_user_id=user, agent_id=agent, execution_snapshot_json=snap,
+    )
+    _fill_execution_snapshot_contract(values)
+    task = await persist_task(
+        tenant, **values, skill_id=skill, skill_artifact_id=ARTIFACT_UUID,
+        skill_execution_mode="ASYNC", snapshot_hash=snapshot_hash(snap),
+    )
+    store = build_workspace_store(settings, tenant.session_factory)
+    executor = SkillTaskExecutor(cache, workspace_store=store, settings=settings)
+    assert await run_worker_once(tenant, executor) == task.id
+    done = await fetch_task(tenant, task.id)
+    assert (done.status, done.attempt, done.lease_owner, done.lease_until) == ("COMPLETED", 1, None, None)
+    assert done.result_json == {"echo": {"customers": ["A"]}, "skill": "policy_check"}
+    assert snapshot_hash(done.execution_snapshot_json) == done.snapshot_hash
+    assert [e.event_type for e in await fetch_events(tenant, task.id)] == ["CLAIMED", "COMPLETED"]
+    async with tenant.session_factory() as session:
+        current = await session.get(Workspace, row.id)
+        assert current is not None and current.last_access_time > row.last_access_time
+        assert (current.state, current.size_bytes, current.file_count) == ("ACTIVE", 4096, 1)
+        leases = select(WorkspaceLease).filter_by(workspace_id=row.id, is_deleted=False)
+        assert await session.scalar(leases) is None
 
 
 async def test_executes_frozen_artifact_from_local_ready_cache(
@@ -458,3 +513,11 @@ async def test_skill_outputs_are_registered_as_task_artifacts(tenant: TenantCont
     assert call["checksum"].startswith("sha256:")
     assert "base_version" not in call
     assert "content" not in call
+
+
+def test_worker_platform_summary_keeps_empty_report_and_bounds_detail() -> None:
+    assert platform_summary({"platforms": [None]}) == "platform_sessions: "
+    detail = {"http_status": 409, "message": "文" * 81}
+    failed = {"key": "a", "available": False, "error": {"code": "X", "detail": detail}}
+    assert platform_summary({"platforms": [failed]}) == "platform_sessions: a=X(http=409) " + "文" * 80
+    assert len(platform_summary({"platforms": [failed] * 4})) == 300

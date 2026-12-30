@@ -14,8 +14,8 @@ from muad_agent_runtime.application.async_tools import continuation_service
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.channel_conversations import (
     ConversationScope,
-    _latest_entry_thread_conversation,
     conversation_recency_key,
+    resolve_source_conversation,
 )
 from muad_agent_runtime.application.channel_retention import (
     RetentionPolicy,
@@ -24,7 +24,6 @@ from muad_agent_runtime.application.channel_retention import (
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.execution_checkpoint import execution_checkpoint
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService, build_snapshot
 from muad_agent_runtime.application.webchat_history import HistoryScope, WebchatHistoryService
@@ -39,6 +38,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_agent_runtime.infrastructure.runtime_snapshot_store import RuntimeSnapshotStore
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
+from muad_contracts.platform_settings import NullPlatformSettingsClient
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Connection, ExecutionContext
@@ -131,6 +131,25 @@ async def _seed_run(
         session.add(run)
         await session.commit()
         return run.id
+
+
+async def test_source_event_lookup_can_use_tenant_source_index(tenant: TenantContext) -> None:
+    conversation = await _seed_conversation(tenant, entry_id=uuid.uuid4())
+    queries: list[sa.ClauseElement] = []
+    async with get_session_factory()() as session:
+        @event.listens_for(session.sync_session, "do_orm_execute")
+        def capture(state: sa.orm.ORMExecuteState) -> None:
+            if state.is_select:
+                queries.append(state.statement)
+
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id, conversation_id=conversation.id, run_id=uuid.uuid4(),
+            event_type="RUN_CREATED", payload={}, source_event_id=uuid.uuid4(),
+        )
+
+    lookup, = (q for q in queries if "FROM runtime.canonical_event" in _compiled(q))
+    plan = await _explain(lookup)
+    assert "uq_canonical_event_source" in plan, plan
 
 
 async def test_claim_continuation_uses_exists_without_outerjoin_and_index(
@@ -232,7 +251,7 @@ async def test_conversation_recency_uses_user_message_index_and_semantics(
     plan = await _explain(order)
     assert "ix_canonical_event_user_message_recency" in plan, plan
     async with get_session_factory()() as session:
-        latest = await _latest_entry_thread_conversation(
+        latest = await resolve_source_conversation(
             session,
             ConversationScope(
                 tenant_id=tenant.tenant_id,
@@ -241,6 +260,7 @@ async def test_conversation_recency_uses_user_message_index_and_semantics(
                 entry_id=entry_id,
                 external_thread_id="",
             ),
+            conversation_id=None,
         )
     assert latest is not None and latest.id == first.id
 
@@ -399,9 +419,7 @@ async def test_read_paths_project_only_needed_columns(
         assert forbidden not in memory_sql, memory_sql
 
 
-async def test_get_run_and_checkpoint_project_narrow_columns(
-    tenant: TenantContext,
-) -> None:
+async def _seed_checkpoint(tenant: TenantContext) -> tuple[RunRecord, ResolveDefinitionResponse]:
     entry = uuid.uuid4()
     conversation = await _seed_conversation(tenant, entry_id=entry)
     run_id = await _seed_run(tenant, conversation.id, status="RUNNING")
@@ -428,13 +446,16 @@ async def test_get_run_and_checkpoint_project_narrow_columns(
                 run_id=run_id,
                 snapshot_id=snapshot.id,
                 context_upto_seq=0,
-                runner_state_json={},
+                runner_state_json={"approved_command_hashes": ["reviewed"]},
             )
         )
         await session.commit()
+    return run, resolved
 
-    service_session = get_session_factory()()
-    try:
+
+async def test_get_run_and_checkpoint_project_narrow_columns(tenant: TenantContext) -> None:
+    run, resolved = await _seed_checkpoint(tenant)
+    async with get_session_factory()() as service_session:
         service = RunService(
             service_session,
             FakeResolveClient(response=resolved),
@@ -444,38 +465,30 @@ async def test_get_run_and_checkpoint_project_narrow_columns(
         )
         statements, stop = _capture_sql()
         try:
-            run_row, snap, _wait = await service.get_run(run_id, tenant.tenant_id)
+            run_row, snap, _wait = await service.get_run(run.id, tenant.tenant_id)
         finally:
             stop()
-        assert run_row.id == run_id and snap is not None
-        run_sql = next(
-            sql
-            for sql in statements
-            if "FROM runtime.run_record" in sql and "runtime.run_record.input_text" not in sql
-            and "runtime.run_record.id" in sql
-        )
-        assert "runtime.run_record.input_text" not in run_sql
-        assert "runtime.run_record.channel_json" not in run_sql
+        assert run_row.id == run.id and snap is not None
+        run_sqls = [sql for sql in statements if "FROM runtime.run_record" in sql]
+        assert run_sqls
+        for sql in run_sqls:
+            assert "runtime.run_record.id" in sql
+            assert "runtime.run_record.input_text" not in sql
+            assert "runtime.run_record.channel_json" not in sql
         continuation_sqls = [sql for sql in statements if "runtime.run_continuation" in sql]
         assert continuation_sqls
         for sql in continuation_sqls:
             assert "runner_state_json" not in sql
-    finally:
-        await service_session.close()
 
-    async with get_session_factory()() as session:
-        run = await session.get(RunRecord, run_id)
-        assert run is not None
     statements, stop = _capture_sql()
     try:
-        await execution_checkpoint(get_session_factory(), run)
+        checkpoint, _, _ = await execution_checkpoint(get_session_factory(), run)
     finally:
         stop()
-    checkpoint_sqls = [
-        sql for sql in statements if "FROM runtime.run_continuation" in sql
-    ]
-    assert checkpoint_sqls
-    for sql in checkpoint_sqls:
-        # 审核断点（pending_reviews / approved_command_hashes）落在 runner_state_json，
-        # 断点恢复必须读取该列；窄列约束只作用于 get_run 路径（见上）。
-        assert "runtime.run_continuation.run_id" in sql
+    # 恢复会与历史边界合读，必须一次读回本租户该 Run 的审核状态。
+    checkpoint_sqls = [sql for sql in statements if "runtime.run_continuation" in sql]
+    assert len(checkpoint_sqls) == 1
+    assert "runtime.run_continuation.run_id" in checkpoint_sqls[0]
+    assert "runtime.run_continuation.tenant_id" in checkpoint_sqls[0]
+    assert "runtime.run_continuation.runner_state_json" in checkpoint_sqls[0]
+    assert checkpoint.approved_command_hashes == ("reviewed",)

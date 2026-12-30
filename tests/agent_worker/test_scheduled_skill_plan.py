@@ -23,7 +23,7 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_worker.infrastructure.models.task import TaskExecution, TaskScheduleRevision
 from muad_agent_worker.worker.execution_outcomes import OutcomeKind, interpret_execution
-from muad_agent_worker.worker.executor import SkillTaskExecutor, task_platform_context
+from muad_agent_worker.worker.executor import SkillTaskExecutor, TaskExecutionError, task_platform_context
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import ScheduleMode, SkillExecutionMode
 from muad_contracts.snapshot import (
@@ -452,7 +452,16 @@ def test_scheduled_snapshot_reads_platforms_from_frontmatter(
 
     explicit = task_platform_context(
         task,
-        {"platforms": ["mssp"], "frontmatter": {"platforms": ["mssw"]}},
+        {"platforms": [" mssp ", "mssp"], "frontmatter": {"platforms": ["mssw"]}},
         settings=tenant.settings,
     )
     assert explicit.platform_keys == ("mssp",)
+    empty = task_platform_context(
+        task, {"platforms": [], "frontmatter": {"platforms": ["mssp"]}}, settings=tenant.settings,
+    )
+    assert empty.platform_keys == ()
+    for invalid in ("mssp", [" "], [None]):
+        with pytest.raises(TaskExecutionError) as error:
+            task_platform_context(task, {"platforms": invalid}, settings=tenant.settings)
+        assert error.value.code == "SKILL_PLATFORMS_INVALID"
+        assert error.value.retryable is False

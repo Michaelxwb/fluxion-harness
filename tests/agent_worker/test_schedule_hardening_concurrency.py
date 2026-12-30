@@ -22,7 +22,7 @@ from muad_agent_worker.scheduler.fire import (
 )
 from muad_agent_worker.scheduler.recurrence import build_rule, plan_occurrence
 from muad_contracts import SchedulePolicy, SkipReason
-from muad_contracts.platform_settings import default_platform_settings
+from muad_contracts.platform_settings import PlatformSettingsSnapshot, default_platform_settings
 
 from agent_worker.conftest import TenantContext
 from agent_worker.test_scheduled_v2_confirm import (
@@ -375,11 +375,69 @@ async def test_user_quota_lock_wait_does_not_block_other_user_or_pg_clock(
     assert await executions(tenant, seeded_a.schedule_id)
 
 
+class _SettingsClient:
+    def __init__(self, failed_tenant: str) -> None:
+        self.failed_tenant = failed_tenant
+        self.active = 0
+        self.max_active = 0
+        self.calls: dict[str, int] = {}
+
+    async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+        self.calls[tenant_id] = self.calls.get(tenant_id, 0) + 1
+        if tenant_id == self.failed_tenant:
+            raise RuntimeError("settings unavailable")
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0.1)
+        finally:
+            self.active -= 1
+        return PlatformSettingsSnapshot(revision=1, settings={})
+
+
+async def _remove_schedule_tenants(tenant: TenantContext, all_custom: list[str]) -> None:
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.text(
+                "UPDATE task.schedule_fire SET execution_id = NULL "
+                "WHERE tenant_id = ANY(:tenants)"
+            ),
+            {"tenants": all_custom},
+        )
+        await session.execute(
+            sa.text(
+                "UPDATE task.task_schedule SET current_revision_id = NULL "
+                "WHERE tenant_id = ANY(:tenants)"
+            ),
+            {"tenants": all_custom},
+        )
+        for table in (
+            "task_delivery_attempt",
+            "task_delivery",
+            "message_outbox",
+            "task_human_interaction",
+            "task_execution_checkpoint",
+            "runtime_result_outbox",
+            "runtime_operation",
+            "task_event",
+            "task_submission",
+            "task_execution",
+            "schedule_fire",
+            "task_schedule_revision",
+        ):
+            await session.execute(
+                sa.text(f"DELETE FROM task.{table} WHERE tenant_id = ANY(:tenants)"),
+                {"tenants": all_custom},
+            )
+        await session.execute(
+            sa.text("DELETE FROM task.task_schedule WHERE tenant_id = ANY(:tenants)"),
+            {"tenants": all_custom},
+        )
+
+
 async def test_tenant_settings_load_is_bounded_concurrent_and_isolated(
     tenant: TenantContext,
 ) -> None:
-    from muad_agent_worker.application.ports import PlatformSettingsSnapshot
-
     good_tenants = [f"{tenant.tenant_id}-good-{index}" for index in range(3)]
     for _index, tenant_id in enumerate(good_tenants):
         await seed(
@@ -401,25 +459,7 @@ async def test_tenant_settings_load_is_bounded_concurrent_and_isolated(
             owner=uuid.uuid4(),
         )
 
-    class _SettingsClient:
-        def __init__(self) -> None:
-            self.active = 0
-            self.max_active = 0
-            self.calls: dict[str, int] = {}
-
-        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
-            self.calls[tenant_id] = self.calls.get(tenant_id, 0) + 1
-            if tenant_id == failed_tenant:
-                raise RuntimeError("settings unavailable")
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-            try:
-                await asyncio.sleep(0.1)
-            finally:
-                self.active -= 1
-            return PlatformSettingsSnapshot(revision=1, settings={})
-
-    settings_client = _SettingsClient()
+    settings_client = _SettingsClient(failed_tenant)
     loop = loop_for(tenant, MaterialsClient(materials_for()), settings_client=settings_client)
     loop._settings = loop._settings.model_copy(  # noqa: SLF001
         update={"scheduler_batch_size": 10, "scheduler_admission_concurrency": 8}
@@ -432,50 +472,23 @@ async def test_tenant_settings_load_is_bounded_concurrent_and_isolated(
         assert settings_client.calls[failed_tenant] == 1
         assert all(settings_client.calls[t] == 1 for t in good_tenants)
     finally:
-        async with tenant.session_factory() as session, session.begin():
-            await session.execute(
-                sa.text(
-                    "UPDATE task.schedule_fire SET execution_id = NULL "
-                    "WHERE tenant_id = ANY(:tenants)"
-                ),
-                {"tenants": all_custom},
-            )
-            await session.execute(
-                sa.text(
-                    "UPDATE task.task_schedule SET current_revision_id = NULL "
-                    "WHERE tenant_id = ANY(:tenants)"
-                ),
-                {"tenants": all_custom},
-            )
-            for table in (
-                "task_delivery_attempt",
-                "task_delivery",
-                "message_outbox",
-                "task_human_interaction",
-                "task_execution_checkpoint",
-                "runtime_result_outbox",
-                "runtime_operation",
-                "task_event",
-                "task_submission",
-                "task_execution",
-                "schedule_fire",
-                "task_schedule_revision",
-            ):
-                await session.execute(
-                    sa.text(f"DELETE FROM task.{table} WHERE tenant_id = ANY(:tenants)"),
-                    {"tenants": all_custom},
-                )
-            await session.execute(
-                sa.text("DELETE FROM task.task_schedule WHERE tenant_id = ANY(:tenants)"),
-                {"tenants": all_custom},
-            )
+        await _remove_schedule_tenants(tenant, all_custom)
+
+
+class _FlakySettings:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("settings unavailable")
+        return PlatformSettingsSnapshot(revision=1, settings={})
 
 
 async def test_failed_tenant_settings_are_not_retried_within_same_round(
     tenant: TenantContext,
 ) -> None:
-    from muad_agent_worker.application.ports import PlatformSettingsSnapshot
-
     for _ in range(2):
         await seed(
             tenant,
@@ -484,16 +497,6 @@ async def test_failed_tenant_settings_are_not_retried_within_same_round(
             timezone="UTC",
             owner=uuid.uuid4(),
         )
-
-    class _FlakySettings:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = ""):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("settings unavailable")
-            return PlatformSettingsSnapshot(revision=1, settings={})
 
     client = _FlakySettings()
     loop = loop_for(tenant, MaterialsClient(materials_for()), settings_client=client)

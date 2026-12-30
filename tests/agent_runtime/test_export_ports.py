@@ -7,11 +7,56 @@ from uuid import uuid4
 import pytest
 from muad_agent_runtime.application.export_ports import (
     RuntimeArtifactWritePort,
+    RuntimeExecutionLookupPort,
     RuntimeSkillCatalogPort,
 )
+from muad_agent_runtime.application.run_submission import RunSubmissionService
+from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent
 from muad_agent_tools.ports import PortError
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import ResolvedSkill, SkillSource
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from tests.async_tool_continuations import running_source
+
+
+@pytest.mark.asyncio
+async def test_export_miss_recovery_uses_only_this_submissions_own_tool_outcome(
+    async_tool_database: AsyncEngine,
+) -> None:
+    factory, _, _, run, _ = await running_source(async_tool_database)
+    lookup = RuntimeExecutionLookupPort(lambda: factory)
+    async with factory() as session, session.begin():
+        submission = await RunSubmissionService(lambda: factory).record_in(
+            session, tenant_id=run.tenant_id, idempotency_key=str(uuid4()), endpoint="create-run",
+            actor_user_id=run.user_id, run_id=run.id, conversation_id=run.conversation_id,
+            request_fingerprint="sha256:" + "a" * 64,
+        )
+
+    def tool_event(seq: int, payload: dict[str, object]) -> CanonicalEvent:
+        return CanonicalEvent(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+            seq=seq, event_type="TOOL_CALL", submission_id=submission.id, payload_json=payload,
+        )
+
+    async def missed(submission_id: uuid.UUID, tenant_id: str) -> bool:
+        return await lookup.prior_target_miss(
+            tenant_id=tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+            submission_id=submission_id,
+        )
+
+    outcome = {"error_code": "EXPORT_TARGET_REQUIRED"}
+    async with factory() as session, session.begin():
+        session.add(tool_event(1, {
+            "tool_name": "export_execution_record", "content": "EXPORT_TARGET_REQUIRED",
+        }))
+        session.add(tool_event(2, {"tool_name": "other", "outcome": outcome}))
+    assert not await missed(submission.id, run.tenant_id)
+    async with factory() as session, session.begin():
+        session.add(tool_event(3, {"tool_name": "export_execution_record", "outcome": outcome}))
+    assert await missed(submission.id, run.tenant_id)
+    assert not await missed(uuid4(), run.tenant_id)
+    assert not await missed(submission.id, "other-tenant")
 
 
 class _FakeWriter:
@@ -28,6 +73,7 @@ class _FakeWriter:
             media_type=str(kwargs["media_type"]),
             metadata_json={"filename": kwargs["filename"], "source": source},
             checksum="sha256:" + "a" * 64,
+            version=2,
             size=len(data),
         )
 
@@ -53,6 +99,7 @@ async def test_artifact_write_port_maps_writer_result() -> None:
     assert record.ref.media_type == "application/zip"
     assert record.ref.filename == "run.zip"
     assert record.ref.size == 7
+    assert record.ref.version == 2
     assert record.metadata["source"] == "execution-export"
     assert writer.saved[0]["data"] == b"payload"
 
@@ -65,6 +112,7 @@ async def test_artifact_write_port_finds_artifact() -> None:
         media_type="application/zip",
         metadata_json={"filename": "run.zip", "source": "execution-export"},
         checksum="sha256:" + "a" * 64,
+        version=3,
         size=6800,
     )
     port = RuntimeArtifactWritePort(writer)  # type: ignore[arg-type]
@@ -75,6 +123,7 @@ async def test_artifact_write_port_finds_artifact() -> None:
 
     assert record is not None
     assert record.ref.artifact_id == str(uuid.UUID(int=1))
+    assert record.ref.version == 3
     assert record.ref.filename == "run.zip"
     assert record.metadata["source"] == "execution-export"
 

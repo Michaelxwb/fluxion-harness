@@ -26,6 +26,8 @@ from muad_agent_core.model import (
     OpenAICompatibleProvider,
     model_images,
 )
+from muad_agent_core.model.attempts import ModelAttempt
+from muad_agent_core.model.errors import ModelNotSentError
 from muad_agent_core.model.model_images import ImageProvider
 from muad_agent_core.tools import ToolRegistry
 from muad_common import SharedSettings
@@ -48,7 +50,7 @@ async def test_retry_reuses_tiles_and_deadline_only_within_call() -> None:
     async def send(request: ModelRequest) -> ModelResponse:
         calls.append(request)
         if len(calls) == 1:
-            raise ModelUnavailableError("retry")
+            raise ModelNotSentError("rejected before dispatch")
         return ModelResponse("ok", "stop")
 
     provider = ImageProvider(
@@ -59,6 +61,8 @@ async def test_retry_reuses_tiles_and_deadline_only_within_call() -> None:
     assert result.final_text == "ok"
     assert len(calls) == 2
     assert calls[0].messages is calls[1].messages
+    assert calls[0].attempt.call_attempt_id != calls[1].attempt.call_attempt_id
+    assert calls[0].attempt.logical_call_id == calls[1].attempt.logical_call_id
     assert calls[0].timeout_sec > calls[1].timeout_sec > 0
     assert outcomes == ["tile"]
     await provider.complete(_request())
@@ -107,7 +111,7 @@ async def test_model_started_hook_consumes_request_budget() -> None:
     async def send(request: ModelRequest) -> ModelResponse:
         raise AssertionError("late request dispatched")
 
-    async def started() -> None:
+    async def started(_attempt: ModelAttempt) -> None:
         await asyncio.sleep(0.12)
 
     provider = ImageProvider(send, "vision", "", SharedSettings, lambda *_: None, ValueError)

@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from muad_common.task_delivery import business_status, delivery_summary
+from muad_contracts.tool_events import restore_tool_content
+from muad_contracts.webchat import WebchatExecutionStatus
 
 from ..infrastructure.repositories.execution_export_repository import (
     ExecutionExportBundle,
@@ -392,6 +394,10 @@ def _timeline(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
     previous = None
     for row in rows:
         payload = _mapping(row.get("payload_json"))
+        if row.get("event_type") == "TOOL_CALL":
+            payload = restore_tool_content(payload)
+        elif row.get("event_type") == "RUN_STAGE":
+            payload = WebchatExecutionStatus.restore_fields(payload)
         current = _parse_time(row.get("create_time"))
         elapsed = None
         interval = None

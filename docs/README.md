@@ -108,8 +108,10 @@ Skill
 
 ### 测试基线
 
-- `testing/baseline/README.md`（基线门禁与执行规则）
-- `testing/baseline/message-delivery.md`（消息与产物投递功能基线）
+- [功能基线与执行规则](testing/baseline/README.md)
+- [消息与文件交付](testing/baseline/message-delivery.md)
+- [Agent 执行与管理](testing/baseline/agent-execution.md)
+- [WebChat、任务列表与运行审计](testing/baseline/webchat-and-console.md)
 
 ### 历史与规划
 

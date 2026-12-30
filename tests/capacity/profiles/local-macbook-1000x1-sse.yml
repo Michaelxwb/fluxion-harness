@@ -61,6 +61,7 @@ resources:
       cpu_limit_millicores: 2000
       memory_request_mb: 1024
       memory_limit_mb: 4096
+  slots_per_process: {agent-runtime: 256, agent-worker: 8}
   process_counts:
     console-platform: 4
     agent-runtime: 1

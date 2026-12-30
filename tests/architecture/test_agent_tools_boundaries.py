@@ -83,3 +83,25 @@ def test_attachment_parser_dependencies_have_one_source_and_no_top_level_imports
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         overlap = _top_level_imports(tree) & PARSER_IMPORTS
         assert not overlap, f"{path.relative_to(ROOT)} has top-level parser import {sorted(overlap)}"
+
+
+def test_agent_core_never_imports_host_tool_definitions() -> None:
+    for path in (ROOT / "packages/agent-core/src/muad_agent_core").rglob("*.py"):
+        assert "muad_agent_tools" not in _imported_roots(path), path.relative_to(ROOT)
+
+
+def test_host_tool_construction_is_limited_to_dynamic_mcp() -> None:
+    for host in ("agent-runtime", "agent-worker"):
+        for path in (ROOT / "apps" / host / "src").rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            if "ToolDefinition" not in text:
+                continue
+            for node in ast.walk(ast.parse(text, filename=str(path))):
+                if not isinstance(node, ast.Call):
+                    continue
+                if ast.unparse(node.func).split(".")[-1] != "ToolDefinition":
+                    continue
+                assert any(
+                    kw.arg == "capabilities" and "ToolCapability.MCP_CALL" in ast.unparse(kw.value)
+                    for kw in node.keywords
+                ), f"Move the built-in tool at {path.relative_to(ROOT)}:{node.lineno} to agent-tools"

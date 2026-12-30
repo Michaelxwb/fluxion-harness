@@ -48,7 +48,7 @@ from muad_agent_worker.infrastructure.task_capacity_client import (
     TaskCapacityClient,
 )
 from muad_common import reset_settings_cache
-from muad_contracts import TaskCapacityGrant
+from muad_contracts import TaskCapacityGrant, TaskCapacitySelection
 from muad_contracts.model_control import cap_key_resource_key
 from redis.asyncio import Redis
 
@@ -190,7 +190,9 @@ async def _drive_renewal(
             model_name="gpt-4o-mini",
             protocol="OPENAI",
             params={},
-            members=(FrozenMember(seed.deployment_id, seed.credential_id, 1),),
+            members=(FrozenMember(
+                deployment_id=seed.deployment_id, credential_id=seed.credential_id, revision=1,
+            ),),
         )
         provider = await pool.provider(target)
         request = ModelRequest(model_id=target.model_name, messages=(message,), max_tokens=32)
@@ -205,6 +207,14 @@ class _ExpiringPool:
     def __init__(self) -> None:
         self.renew_calls = 0
         self.settle_calls: list[dict[str, Any]] = []
+        member = FrozenMember(deployment_id=uuid.uuid4(), credential_id=uuid.uuid4(), revision=1)
+        self.target = ModelTarget(uuid.uuid4(), "gpt-4o-mini", "OPENAI", {}, (member,))
+
+    async def resolve(self, target: ModelTarget, member: FrozenMember) -> ResolvedCredentials:
+        return ResolvedCredentials(ResolvedModelCredential(
+            target.model_id, member.deployment_id, member.credential_id, member.revision,
+            uuid.uuid4(), None, "openai", "https://example.invalid", "test",
+        ), {})
 
     async def renew(self, grant: TaskCapacityGrant) -> TaskCapacityGrant:
         del grant
@@ -217,7 +227,7 @@ class _ExpiringPool:
 
 async def test_worker_await_with_lease_cancels_call_after_known_expiry() -> None:
     pool = _ExpiringPool()
-    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
+    provider = CapacityBoundProvider(pool=pool, target=pool.target)  # type: ignore[arg-type]
     call = asyncio.create_task(asyncio.sleep(5))
     grant = TaskCapacityGrant(
         reservation_id=uuid.uuid4(),
@@ -241,8 +251,9 @@ async def test_worker_complete_settles_unknown_when_renewal_expires() -> None:
     class _CompletingPool(_ExpiringPool):
         renew_interval_sec = 0.02
 
-        async def reserve(self, request, resolved):
-            return TaskCapacityGrant(
+        async def reserve(self, request, target, tokens):
+            return TaskCapacitySelection(
+                member_index=0,
                 reservation_id=uuid.uuid4(),
                 epoch=1,
                 lease_until=datetime.now(UTC) + timedelta(milliseconds=150),
@@ -252,9 +263,7 @@ async def test_worker_complete_settles_unknown_when_renewal_expires() -> None:
             return inner
 
     real_pool = _CompletingPool()
-    provider = CapacityBoundProvider(pool=real_pool, target=None)  # type: ignore[arg-type]
-    provider._resolved = object()  # type: ignore[assignment]  # noqa: SLF001
-    provider._inner = inner  # type: ignore[assignment]  # noqa: SLF001
+    provider = CapacityBoundProvider(pool=real_pool, target=real_pool.target)  # type: ignore[arg-type]
     request = ModelRequest(
         model_id="gpt-4o-mini",
         messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
@@ -286,7 +295,7 @@ class _HungRenewPool(_ExpiringPool):
 
 async def test_worker_await_with_lease_bounds_hung_renew() -> None:
     pool = _HungRenewPool()
-    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
+    provider = CapacityBoundProvider(pool=pool, target=pool.target)  # type: ignore[arg-type]
     call = asyncio.create_task(asyncio.sleep(5))
     grant = TaskCapacityGrant(
         reservation_id=uuid.uuid4(),
@@ -309,8 +318,9 @@ async def test_worker_complete_outer_cancel_cancels_upstream_and_settles_unknown
     class _CompletingPool(_ExpiringPool):
         renew_interval_sec = 0.02
 
-        async def reserve(self, request, resolved):
-            return TaskCapacityGrant(
+        async def reserve(self, request, target, tokens):
+            return TaskCapacitySelection(
+                member_index=0,
                 reservation_id=uuid.uuid4(),
                 epoch=1,
                 lease_until=datetime.now(UTC) + timedelta(seconds=5),
@@ -320,9 +330,7 @@ async def test_worker_complete_outer_cancel_cancels_upstream_and_settles_unknown
             return inner
 
     pool = _CompletingPool()
-    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
-    provider._resolved = object()  # type: ignore[assignment]  # noqa: SLF001
-    provider._inner = inner  # type: ignore[assignment]  # noqa: SLF001
+    provider = CapacityBoundProvider(pool=pool, target=pool.target)  # type: ignore[arg-type]
     request = ModelRequest(
         model_id="gpt-4o-mini",
         messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
@@ -345,8 +353,9 @@ async def test_worker_complete_expired_grant_settles_not_sent_without_provider_c
     inner = _SlowProvider(5.0)
 
     class _ExpiredPool(_ExpiringPool):
-        async def reserve(self, request, resolved):
-            return TaskCapacityGrant(
+        async def reserve(self, request, target, tokens):
+            return TaskCapacitySelection(
+                member_index=0,
                 reservation_id=uuid.uuid4(),
                 epoch=1,
                 lease_until=datetime.now(UTC) - timedelta(milliseconds=1),
@@ -356,9 +365,7 @@ async def test_worker_complete_expired_grant_settles_not_sent_without_provider_c
             return inner
 
     pool = _ExpiredPool()
-    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
-    provider._resolved = object()  # type: ignore[assignment]  # noqa: SLF001
-    provider._inner = inner  # type: ignore[assignment]  # noqa: SLF001
+    provider = CapacityBoundProvider(pool=pool, target=pool.target)  # type: ignore[arg-type]
     request = ModelRequest(
         model_id="gpt-4o-mini",
         messages=(ModelMessage(role=ModelRole.USER, content="hello"),),

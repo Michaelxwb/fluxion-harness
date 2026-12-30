@@ -68,7 +68,8 @@ CAS_RUN_PY = (
 )
 STATEFUL_RUN = (
     "import os, sys\nfrom pathlib import Path\n"
-    "p = Path(os.environ['SKILL_DATA_DIR']) / 'state.json'\n"
+    "name = 'companies.json' if sys.argv[1] == 'companies' else 'state.json'\n"
+    "p = Path(os.environ['SKILL_DATA_DIR']) / name\n"
     "if sys.argv[1] == 'start': p.write_text('round-one')\n"
     "print(p.read_text() if p.exists() else 'NO_STATE')\n"
 )
@@ -481,8 +482,13 @@ async def test_s02_test_data_isolated_and_reset_only_affects_current_draft(shell
     formal = workspace / "data" / "state.json"
     formal.parent.mkdir()
     formal.write_text("formal-state")
+    companies = formal.with_name("companies.json")
+    marker = uuid.uuid4().hex
+    companies.write_text(json.dumps({"code": marker}))
     toolset = _toolset(_console_store(shell_env), shell_env)
     for draft_id in (first, second):
+        shared = await _call_shell(toolset, draft_id=draft_id, command="python scripts/run.py companies")
+        assert shared["exit_code"] == 0 and shared["stdout"].strip() == "NO_STATE", shared
         before = await _call_shell(toolset, draft_id=draft_id, command="python scripts/run.py status")
         assert before["stdout"].strip() == "NO_STATE", before
         started = await _call_shell(toolset, draft_id=draft_id, command="python scripts/run.py start")
@@ -497,6 +503,7 @@ async def test_s02_test_data_isolated_and_reset_only_affects_current_draft(shell
     kept = await _call_shell(toolset, draft_id=second, command="python scripts/run.py status")
     assert kept["stdout"].strip() == "round-one", kept
     assert formal.read_text() == "formal-state"
+    assert json.loads(companies.read_text()) == {"code": marker}
     assert draft_test_data_dir(workspace, first) != draft_test_data_dir(workspace, second)
 
 

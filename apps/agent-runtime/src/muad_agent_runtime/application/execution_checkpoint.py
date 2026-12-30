@@ -1,40 +1,56 @@
 """Restore typed execution counters and event input from the frozen Run source."""
 
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
+from muad_agent_core.agent import recovery
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.failure import FailureSignal, record_unverified_write, update_failure_state
 from muad_agent_core.agent.recovery import (
-    COMMAND_REVIEW_PENDING_CODE,
     SYNTHETIC_OR_NOT_EXECUTED_CODES,
-    fold_events,
-    prepared_fact,
     replay_failure_state,
 )
-from muad_agent_core.agent.termination import FailureState
+from muad_agent_core.agent.termination import (
+    FailureState,
+    artifact_refs_from_payload,
+    registration_failures_from_payload,
+    required_artifact_count,
+)
+from muad_agent_core.model.attempt_recovery import recover_attempts
+from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_core.tools.outcome import (
     FAILURE_STATUSES,
     BusinessStatus,
     DeliveryFact,
-    FailureArtifactRef,
 )
-from muad_contracts import AsyncToolPolicy
-from sqlalchemy import and_, func, or_, select
+from muad_contracts import AsyncToolPolicy, ModelAttemptFact, ModelAttemptRef
+from muad_contracts.model_pool import RunCallOwner
+from muad_logging import get_logger
+from muad_logging.redaction import redact_text
+from pydantic import JsonValue
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
 from ..infrastructure.db import SessionFactory
-from ..infrastructure.models.async_tools import RunContinuation
+from ..infrastructure.models.async_tools import RunContinuation, ToolOperation
 from ..infrastructure.models.runtime import CanonicalEvent, RunInterrupt, RunRecord
 from ..infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
+from ..metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .adjudication.replay import APPROVED, REJECTED
-from .async_tools.continuation_service import ExecutionIdentity
+from .async_tools.continuation_service import CONSUMABLE_TYPES, ExecutionIdentity, current_execution_lifecycle
 from .async_tools.event_port import DurableRuntimeEventPort
+from .context_builder import SkillExchangeEvent, SkillRecovery, active_skill_loads
+from .dispatch_history import HANDOFFS, bound_operation, history_bounds, read_writes
+from .memory_injection_log import MEMORY_INJECTED_EVENT
+from .model_capacity_service import ModelControlService
+from .task_family import first_skill_family
 
 #: RunInterrupt 中"已人工答复"的状态；仅此状态可推出 review_outcome。
 _INTERRUPT_RESOLVED = "RESOLVED"
@@ -117,6 +133,7 @@ def _with_review_state(checkpoint: RunnerCheckpoint, raw: object) -> RunnerCheck
     )
     return replace(
         checkpoint,
+        call_attempt_id=UUID(str(state["call_attempt_id"])) if state.get("call_attempt_id") else None,
         pending_reviews=pending_reviews,
         approved_command_hashes=approved_hashes,
     )
@@ -135,6 +152,24 @@ def checkpoint_of(row: RunContinuation | None) -> RunnerCheckpoint:
         row.consumed_event_seq,
     )
     return _with_review_state(checkpoint, row.runner_state_json)
+
+
+def _window_failure(item: Mapping[str, object], outcome: Mapping[str, Any]) -> FailureSignal:
+    return FailureSignal(
+        tool=str(item["tool_name"]),
+        tool_call_id=str(item["tool_call_id"]),
+        business_status=str(outcome["business_status"]),
+        failure_layer=str(outcome.get("failure_layer", "NONE")),
+        error_code=outcome.get("error_code"),
+        message=redact_text(str(outcome.get("error_message") or ""))[:1024],
+        exit_code=outcome.get("exit_code"),
+        evidence_preview=redact_text(str(outcome.get("evidence_preview") or "")),
+        artifact_refs=artifact_refs_from_payload(outcome.get("artifact_refs")),
+        required_count=required_artifact_count(outcome.get("required_count")),
+        all_required_registered=outcome.get("all_required_registered") is True,
+        registration_failures=registration_failures_from_payload(outcome.get("registration_failures")),
+        delivery_fact=DeliveryFact.from_payload(outcome.get("delivery_fact")),
+    )
 
 
 def _recover_window_limit(
@@ -161,31 +196,7 @@ def _recover_window_limit(
         ):
             failure = update_failure_state(
                 failure,
-                FailureSignal(
-                    tool=str(item["tool_name"]),
-                    tool_call_id=str(item["tool_call_id"]),
-                    business_status=str(outcome["business_status"]),
-                    failure_layer=str(outcome.get("failure_layer", "NONE")),
-                    error_code=outcome.get("error_code"),
-                    message=str(outcome.get("error_message") or "")[:1024],
-                    exit_code=outcome.get("exit_code"),
-                    evidence_preview=str(outcome.get("evidence_preview") or ""),
-                    artifact_refs=_artifact_refs(outcome.get("artifact_refs")),
-                    required_count=(
-                        outcome["required_count"]
-                        if isinstance(outcome.get("required_count"), int)
-                        and not isinstance(outcome.get("required_count"), bool)
-                        and outcome["required_count"] >= 0
-                        else 0
-                    ),
-                    all_required_registered=(
-                        outcome.get("all_required_registered") is True
-                    ),
-                    registration_failures=_registration_failures(
-                        outcome.get("registration_failures")
-                    ),
-                    delivery_fact=DeliveryFact.from_payload(outcome.get("delivery_fact")),
-                ),
+                _window_failure(item, outcome),
                 max_identical_failures=1,
             )
             continue
@@ -209,225 +220,259 @@ def _recover_window_limit(
     )
 
 
-def _artifact_refs(raw: object) -> tuple[FailureArtifactRef, ...]:
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    return tuple(
-        ref for entry in raw if (ref := FailureArtifactRef.from_payload(entry)) is not None
-    )
+type _ReplayRow = tuple[str, dict[str, JsonValue], UUID, int, UUID | None]
 
 
-def _registration_failures(raw: object) -> tuple[dict[str, str], ...]:
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    failures: list[dict[str, str]] = []
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        relative_path, error_code = entry.get("relative_path"), entry.get("error_code")
-        if isinstance(relative_path, str) and isinstance(error_code, str):
-            failures.append(
-                {"relative_path": relative_path[:512], "error_code": error_code[:128]}
-            )
-    return tuple(failures)
-
-
-async def _latest_completed_tools(
-    session: AsyncSession, run: RunRecord,
-    delayed: dict[UUID, dict[str, Any]] | None, watermark: int,
-) -> tuple[str, list[dict[str, Any]]]:
+async def _replay_rows(
+    session: AsyncSession, run: RunRecord, previous_attribution: dict[str, object] | None,
+) -> Sequence[_ReplayRow]:
+    """One ordered projection for this execution segment, independent of history trimming."""
     event = CanonicalEvent
-    scope = (
-        event.tenant_id == run.tenant_id,
-        event.conversation_id == run.conversation_id,
-        event.run_id == run.id,
-        ((event.is_deleted) == sa.false()),
-    )
-    last_turn = select(func.max(event.seq)).where(*scope, event.event_type == "ASSISTANT_TURN")
     rows = await session.execute(
         select(event.event_type, event.payload_json, event.id, event.seq, event.artifact_id)
+        .outerjoin(ToolOperation, bound_operation())
         .where(
-            *scope,
-            or_(event.event_type == "ASSISTANT_TURN",
-                and_(event.event_type == "TOOL_CALL", event.seq > last_turn.scalar_subquery())),
+            sa.or_(event.event_type.not_in(HANDOFFS), ToolOperation.id.is_not(None)),
+            event.tenant_id == run.tenant_id,
+            event.conversation_id == run.conversation_id,
+            event.run_id == run.id,
+            event.is_deleted == sa.false(),
+            event.event_type.in_((
+                "MODEL_CALL_STARTED", "MODEL_CALL_COMPLETED",
+                "ASSISTANT_TURN", "TOOL_CALL_STARTED", "TOOL_CALL", *CONSUMABLE_TYPES, MEMORY_INJECTED_EVENT,
+            )),
         )
         .order_by(event.seq)
     )
+    # Attribution belongs to this Run, never to the replayed tool or model input.
+    replay: list[_ReplayRow] = []
+    latest = None
+    for row in rows.tuples():
+        if row[0] == MEMORY_INJECTED_EVENT:
+            latest = row[1]
+        elif row[0] == "TOOL_CALL_STARTED":
+            replay.append(("TOOL_CALL", {**row[1], "state": "STARTED"}, row[2], row[3], row[4]))
+        else:
+            replay.append(row)
+    if previous_attribution is not None and isinstance(latest, Mapping):
+        previous_attribution.update(latest)
+    return replay
+
+
+def _latest_completed_tools(
+    rows: Sequence[_ReplayRow], delayed: dict[UUID, dict[str, JsonValue]] | None, watermark: int,
+) -> tuple[str, list[dict[str, JsonValue]]]:
     text: list[str] = []
-    completed: list[dict[str, Any]] = []
-    current: dict[str, tuple[UUID, dict[str, Any]]] = {}
-    declared: list[str] = []
-    waiting = False
-    for kind, payload, event_id, seq, artifact in rows:
-        if not payload:
-            continue
+    last_turn = -1
+    for index, (kind, payload, _, _, _) in enumerate(rows):
         if kind == "ASSISTANT_TURN":
             text.append(str(payload.get("text") or ""))
-            declared = [call["id"] for call in payload.get("tool_calls", [])
-                        if isinstance(call, dict) and isinstance(call.get("id"), str)]
-        elif payload.get("state") == "COMPLETED":
-            completed.append(payload)
-            if payload.get("local_skill") and seq > watermark:
-                waiting = True
-            outcome = payload.get("outcome")
-            if isinstance(outcome, Mapping) and outcome.get("error_code") == COMMAND_REVIEW_PENDING_CODE:
-                continue
+            last_turn = index
+    if last_turn < 0:
+        return "", []
+    current: dict[str, _ReplayRow] = {}
+    for row in rows[last_turn + 1:]:
+        kind, payload, _, _, _ = row
+        key = payload.get("tool_call_id")
+        if kind != "TOOL_CALL" or not isinstance(key, str):
+            continue
+        if payload.get("state") == "STARTED":
+            current.pop(key, None)
+        elif payload.get("state") == "COMPLETED" and not recovery.synthetic_result(payload):
+            current.setdefault(key, row)
+    declared = rows[last_turn][1].get("tool_calls")
+    keys = [c.get("id") for c in declared if isinstance(c, dict)] if isinstance(declared, list) else []
+    counts = Counter(k for k in keys if isinstance(k, str))
+    known = [current[k] for k, n in counts.items() if n == 1 and k in current]
+    completed = [row[1] for row in known]
+    if delayed is not None and any(r[1].get("local_skill") and r[3] > watermark for r in known):
+        for _, payload, event_id, _, artifact in known:
             if artifact is None and isinstance(payload.get("content"), str):
-                key = payload.get("tool_call_id")
-                if isinstance(key, str):
-                    current.setdefault(key, (event_id, payload))
-    if waiting and delayed is not None:
-        delayed.update(current[key] for key in declared if key in current)
+                delayed[event_id] = payload
     return "".join(text), completed
 
 
-async def _replay_state(
-    session: AsyncSession, run: RunRecord, policy: Mapping[str, Any],
-) -> FailureState:
-    rows = await session.execute(
-        select(CanonicalEvent.event_type, CanonicalEvent.payload_json)
-        .where(
-            CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.conversation_id == run.conversation_id,
-            CanonicalEvent.run_id == run.id,
-            ((CanonicalEvent.is_deleted) == sa.false()),
-            CanonicalEvent.event_type.in_(
-                [
-                    "ASSISTANT_TURN",
-                    "TOOL_CALL",
-                    "TOOL_TASK_ACCEPTED",
-                    "BACKGROUND_RESULT",
-                    "TOOL_SUBMISSION_FAILED",
-                ]
-            ),
+def _skill_exchange_events(
+    rows: Sequence[_ReplayRow], run: RunRecord, loads: Mapping[str, tuple[str, str]],
+) -> Iterator[SkillExchangeEvent]:
+    """Retain entire active Skill turns, including late sibling results until an ID is reused."""
+    active = {call_id for call_id, _ in loads.values()}
+    pending: set[str] = set()
+    for kind, payload, event_id, seq, artifact in rows:
+        if kind == "ASSISTANT_TURN":
+            calls = payload.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            declared = {
+                key for call in calls if isinstance(call, dict) and isinstance(key := call.get("id"), str)
+            }
+            pending.difference_update(declared)
+            if active.isdisjoint(declared):
+                continue
+            pending.update(declared)
+        elif kind == "TOOL_CALL":
+            key = payload.get("tool_call_id")
+            if not isinstance(key, str) or key not in pending:
+                continue
+        else:
+            continue
+        yield SkillExchangeEvent(
+            run.tenant_id, run.conversation_id, run.id, event_id, seq, kind, payload, artifact,
         )
-        .order_by(CanonicalEvent.seq)
-    )
-    fold = fold_events([{"event_type": kind, "payload": payload} for kind, payload in rows])
+
+
+def _replay_state(
+    rows: Sequence[_ReplayRow], run: RunRecord, policy: Mapping[str, object],
+    skills: SkillRecovery | None,
+) -> tuple[FailureState, recovery.RecoveryFold]:
+    events = [{"event_type": kind, "payload": payload} for kind, payload, _, _, _ in rows]
+    fold = recovery.fold_events(events)
+    if skills is not None:
+        # A parallel turn may complete out of declaration order. Use canonical sequence order.
+        skills.first_family = first_skill_family(events)
+        skills.loads = active_skill_loads(fold)
+        if skills.loads:
+            skills.events = tuple(_skill_exchange_events(rows, run, skills.loads))
     raw_limit = policy.get("max_identical_failures")
     limit = raw_limit if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 2
-    return replay_failure_state(fold, max_identical_failures=limit)
+    state = replay_failure_state(fold, max_identical_failures=limit)
+    return state, fold
 
 
 async def _inherit_unverified_writes(
-    session: AsyncSession, run: RunRecord, state: FailureState,
+    session: AsyncSession, run: RunRecord, state: FailureState, after: int,
 ) -> FailureState:
-    event, done = CanonicalEvent, aliased(CanonicalEvent)
-    outcome = done.payload_json["outcome"]
-    prior_completed_safely = (
-        select(done.id)
-        .where(
-            done.tenant_id == event.tenant_id,
-            done.conversation_id == event.conversation_id,
-            done.run_id == event.run_id,
-            done.event_type == "TOOL_CALL",
-            ((done.is_deleted) == sa.false()),
-            done.payload_json["state"].as_string() == "COMPLETED",
-            done.payload_json["tool_call_id"].as_string() == event.payload_json["tool_call_id"].as_string(),
-            done.seq > event.seq,
-            or_(
-                done.payload_json["handler_entered"].as_boolean() == sa.false(),
-                and_(
-                    outcome["outcome_known"].as_boolean() == sa.true(),
-                    or_(
-                        done.payload_json["handler_entered"].as_boolean() == sa.true(),
-                        outcome["sent"].as_boolean() == sa.true(),
-                        outcome["business_status"].as_string() == BusinessStatus.SUCCEEDED,
-                    ),
-                ),
-            ),
-        )
-        .exists()
+    owners, _ = await read_writes(
+        session, CanonicalEvent.tenant_id == run.tenant_id,
+        CanonicalEvent.conversation_id == run.conversation_id, CanonicalEvent.run_id != run.id,
+        CanonicalEvent.seq > after,
     )
-    rows = await session.scalars(
-        select(event.payload_json).where(
-            event.tenant_id == run.tenant_id,
-            event.conversation_id == run.conversation_id,
-            event.run_id != run.id,
-            ((event.is_deleted) == sa.false()),
-            event.event_type == "TOOL_CALL",
-            event.payload_json["state"].as_string() == "STARTED",
-            or_(
-                event.payload_json["effect"].as_string().is_distinct_from("READ"),
-                event.payload_json["source"].as_string() == "MCP",
-            ),
-            event.payload_json["retry_safety"].as_string().is_distinct_from("READ_ONLY"),
-            ~prior_completed_safely,
-        )
-    )
-    for payload in rows:
-        call_id = payload.get("tool_call_id") if payload else None
-        if isinstance(call_id, str):
-            prepared = prepared_fact(call_id, payload)
+    for writes in owners.values():
+        for prepared in writes.unresolved():
             state = record_unverified_write(
-                state,
-                prepared.write_targets,
-                prepared.write_operation_key,
-                fallback_target=f"tool:{prepared.tool_name or 'unknown'}",
-                # The source belongs to another Run; its ID is local to that Run.
+                state, prepared.write_targets, prepared.write_operation_key,
+                fallback_target=f"tool:{prepared.tool_name or 'unknown'}", retry_safety=prepared.retry_safety,
             )
     return state
 
 
-async def execution_checkpoint(
-    factory: SessionFactory, run: RunRecord, *, delayed: dict[UUID, dict[str, Any]] | None = None,
-) -> tuple[RunnerCheckpoint, DurableRuntimeEventPort, AsyncToolPolicy]:
-    async with factory() as session:
-        saved_row = (
-            await session.execute(
-                select(
-                    RunContinuation.checkpoint_schema_version,
-                    RunContinuation.phase,
-                    RunContinuation.turns,
-                    RunContinuation.tool_calls,
-                    RunContinuation.input_tokens,
-                    RunContinuation.output_tokens,
-                    RunContinuation.consumed_event_seq,
-                    RunContinuation.runner_state_json,
-                    RunContinuation.context_upto_seq,
-                ).where(
-                    RunContinuation.run_id == run.id,
-                    RunContinuation.tenant_id == run.tenant_id,
-                    ((RunContinuation.is_deleted) == sa.false()),
-                )
-            )
-        ).first()
-        if run.snapshot_id is None:
-            raise RuntimeSnapshotUnavailable("checkpoint requires a frozen snapshot")
-        try:
-            policy_row = await RuntimeSnapshotStore(session).load_columns(
-                run.snapshot_id, run.tenant_id, ("policy_json",)
-            )
-        except RuntimeSnapshotUnavailable as exc:
-            raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable") from exc
-        if policy_row is None:
-            raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable")
-        policy_json = policy_row["policy_json"]
-        if saved_row is None:
-            checkpoint = RunnerCheckpoint()
-        else:
-            saved_values = tuple(saved_row)
-            checkpoint = _checkpoint_values(*saved_values[:7])
-            checkpoint = _with_review_state(checkpoint, saved_values[7])
-        # 断点 B：用已 RESOLVED 的 COMMAND_REVIEW 中断回填每条待确认命令的 review_outcome，
-        # 供 executor 装配 policy.approved_reviews（批准跳过审核、拒绝拦截）使用。
-        if checkpoint.pending_reviews:
-            checkpoint = replace(
-                checkpoint,
-                pending_reviews=await _synthesize_review_outcomes(
-                    session, run, checkpoint.pending_reviews
-                ),
-            )
-        state = (
-            await _replay_state(session, run, policy_json)
-            if run.execution_epoch > 1 else FailureState()
+async def _load_progress(
+    session: AsyncSession, run: RunRecord,
+) -> tuple[RunnerCheckpoint, int, int | None]:
+    bounds = history_bounds(run)
+    saved = (await session.execute(
+        select(
+            RunContinuation.checkpoint_schema_version,
+            RunContinuation.phase,
+            RunContinuation.turns,
+            RunContinuation.tool_calls,
+            RunContinuation.input_tokens,
+            RunContinuation.output_tokens,
+            RunContinuation.consumed_event_seq,
+            RunContinuation.runner_state_json,
+            RunContinuation.context_upto_seq,
+            bounds.c.verified, bounds.c.latest,
+        ).select_from(bounds).outerjoin(RunContinuation, sa.and_(
+            RunContinuation.run_id == run.id,
+            RunContinuation.tenant_id == run.tenant_id,
+            RunContinuation.is_deleted == sa.false(),
+        ))
+    )).one()
+    after = saved.verified if saved.latest > saved.verified else None
+    if saved.checkpoint_schema_version is None:
+        return RunnerCheckpoint(), 0, after
+    checkpoint = _checkpoint_values(
+        saved.checkpoint_schema_version, saved.phase, saved.turns, saved.tool_calls,
+        saved.input_tokens, saved.output_tokens, saved.consumed_event_seq,
+    )
+    checkpoint = _with_review_state(checkpoint, saved.runner_state_json)
+    if checkpoint.pending_reviews:
+        checkpoint = replace(
+            checkpoint,
+            pending_reviews=await _synthesize_review_outcomes(session, run, checkpoint.pending_reviews),
         )
-        state = await _inherit_unverified_writes(session, run, state)
-        checkpoint = replace(checkpoint, failure_state=state.as_payload())
-        if run.execution_epoch > 1:
-            text, completed = await _latest_completed_tools(
-                session, run, delayed, saved_row.context_upto_seq if saved_row else 0,
+    return checkpoint, saved.context_upto_seq, after
+
+
+async def _load_policy(session: AsyncSession, snapshot_id: UUID, tenant_id: str) -> Mapping[str, object]:
+    try:
+        row = await RuntimeSnapshotStore(session).load_columns(snapshot_id, tenant_id, ("policy_json",))
+    except RuntimeSnapshotUnavailable as exc:
+        raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable") from exc
+    if row is None or not isinstance(row["policy_json"], Mapping):
+        raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable")
+    return row["policy_json"]
+
+
+async def _reconcile_model(
+    session: AsyncSession, factory: SessionFactory, run: RunRecord, checkpoint: RunnerCheckpoint,
+    rows: Sequence[_ReplayRow],
+) -> RunnerCheckpoint:
+    async def verify(refs: tuple[ModelAttemptRef, ...]) -> dict[UUID, ModelAttemptFact]:
+        try:
+            return await ModelControlService(lambda: factory).verify_attempts(
+                tenant_id=run.tenant_id, owner=RunCallOwner(run_id=run.id),
+                attempts=refs, read_session=session,
             )
+        except SQLAlchemyError as exc:
+            raise ModelOutcomeUnknown() from exc
+
+    async def verify_summary(refs: tuple[ModelAttemptRef, ...]) -> dict[UUID, ModelAttemptFact]:
+        # A failed optional query must leave the surrounding history read usable.
+        async with session.begin_nested():
+            return await verify(refs)
+
+    result = await recover_attempts(
+        ((row[0], row[1]) for row in rows), verify, checkpoint=checkpoint.call_attempt_id,
+        verify_summary=verify_summary,
+    )
+    if result.skip_summary:
+        get_logger(__name__).warning("run_summary_outcome_unknown", extra={"run_id": str(run.id)})
+        record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "summary"})
+    return replace(checkpoint, model_retry=result.retry, skip_summary=result.skip_summary)
+
+
+async def execution_checkpoint(
+    factory: SessionFactory, run: RunRecord, *, delayed: dict[UUID, dict[str, JsonValue]] | None = None,
+    policy_json: Mapping[str, object] | None = None, skills: SkillRecovery | None = None,
+    read_session: AsyncSession | None = None, previous_attribution: dict[str, object] | None = None,
+) -> tuple[RunnerCheckpoint, DurableRuntimeEventPort, AsyncToolPolicy]:
+    """Reuse only the policy already read from this Run's tenant-checked frozen snapshot."""
+    if run.snapshot_id is None:
+        raise RuntimeSnapshotUnavailable("checkpoint requires a frozen snapshot")
+    if delayed is not None:
+        delayed.clear()
+    if previous_attribution is not None:
+        previous_attribution.clear()
+    if skills is not None:
+        skills.loads.clear()
+        skills.events = ()
+        skills.first_family = None
+    async with (nullcontext(read_session) if read_session is not None else factory()) as session:
+        checkpoint, watermark, after = await _load_progress(session, run)
+        if policy_json is None:
+            policy_json = await _load_policy(session, run.snapshot_id, run.tenant_id)
+        rows = await _replay_rows(session, run, previous_attribution) if run.execution_epoch > 1 else ()
+        state = FailureState()
+        if rows:
+            checkpoint = await _reconcile_model(session, factory, run, checkpoint, rows)
+            state, fold = _replay_state(rows, run, policy_json, skills)
+            seen = frozenset(call.declaration.call_id for call in fold.calls)
+            dispatched = {call.declaration.call_id for call in fold.calls if call.prepared}
+            checkpoint = replace(
+                checkpoint, used_call_ids=seen, turns=max(checkpoint.turns, len(fold.turns)),
+                tool_calls=max(checkpoint.tool_calls, fold.attempts),
+                pending_reviews=tuple(r for r in checkpoint.pending_reviews
+                                      if r.get("tool_call_id") not in dispatched),
+            )
+        if after is not None:
+            state = await _inherit_unverified_writes(session, run, state, after)
+        if lifecycle := current_execution_lifecycle():
+            clear = not state.unknown_write_targets and not state.unknown_write_operations
+            lifecycle.dispatches = recovery.OpenWrites() if clear and run.execution_epoch == 1 else None
+        checkpoint = replace(checkpoint, failure_state=state.as_payload())
+        if rows:
+            text, completed = _latest_completed_tools(rows, delayed, watermark)
             checkpoint = _recover_window_limit(checkpoint, completed, text=text)
     policy = AsyncToolPolicy.model_validate(policy_json.get("async_tools", {}))
     return (

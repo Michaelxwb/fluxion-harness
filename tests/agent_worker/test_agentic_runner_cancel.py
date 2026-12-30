@@ -18,6 +18,7 @@ from muad_agent_core.model import (
     ModelRole,
     ModelToolCall,
 )
+from muad_agent_core.model.attempts import ModelAttempt
 from muad_agent_core.tools import (
     ToolCall,
     ToolCompleted,
@@ -36,10 +37,10 @@ class _Events:
     def __init__(self) -> None:
         self.completed: list[ToolCompleted] = []
 
-    async def on_model_started(self) -> None:
+    async def on_model_started(self, _attempt: ModelAttempt) -> None:
         pass
 
-    async def on_model_completed(self) -> None:
+    async def on_model_completed(self, _attempt: ModelAttempt) -> None:
         pass
 
     async def on_assistant_turn(self, turn: Any) -> None:

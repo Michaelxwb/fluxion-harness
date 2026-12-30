@@ -15,11 +15,11 @@ import shutil
 import sys
 import tempfile
 import uuid
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT))
 for candidate in sorted((REPO_ROOT / "packages").glob("*/src")) + sorted((REPO_ROOT / "apps").glob("*/src")):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
@@ -31,41 +31,13 @@ from muad_agent_core.sandbox import (  # noqa: E402
     SandboxProfile,
     SandboxTimeout,
     WorkspaceLayout,
-    WorkspaceLeaseRecord,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
     build_sandbox_runner,
 )
 
-
-class _MemoryMetadata:
-    def __init__(self) -> None:
-        self.records: list[WorkspaceLeaseRecord] = []
-        self.released: list[uuid.UUID] = []
-
-    async def acquire(
-        self,
-        *,
-        tenant_id: str,
-        user_id: str,
-        agent_id: str,
-        execution_id: str,
-        run_id: str,
-        task_id: str,
-        lease_sec: float,
-    ) -> WorkspaceLeaseRecord:
-        record = WorkspaceLeaseRecord(
-            id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
-            execution_id=execution_id,
-            lease_until=datetime.now(UTC) + timedelta(seconds=lease_sec),
-        )
-        self.records.append(record)
-        return record
-
-    async def release(self, lease_id: uuid.UUID) -> None:
-        self.released.append(lease_id)
+from tests.workspace_metadata import MemoryWorkspaceMetadata  # noqa: E402
 
 
 def _layout(root: Path) -> WorkspaceLayout:
@@ -81,7 +53,7 @@ def _layout(root: Path) -> WorkspaceLayout:
 def _runner(
     *,
     root: Path,
-    metadata: _MemoryMetadata,
+    metadata: MemoryWorkspaceMetadata,
     output_limit_bytes: int = SANDBOX_OUTPUT_LIMIT_BYTES,
 ) -> tuple[WorkspaceShellRunner, WorkspaceStore]:
     layout = _layout(root)
@@ -121,7 +93,7 @@ def _python(script: str) -> str:
 
 
 async def _shell_mode(root: Path) -> dict[str, Any]:
-    runner, _ = _runner(root=root, metadata=_MemoryMetadata())
+    runner, _ = _runner(root=root, metadata=MemoryWorkspaceMetadata())
     ids = _ids()
     script = (
         "import json, os, tabulate\n"
@@ -154,10 +126,7 @@ async def _shell_mode(root: Path) -> dict[str, Any]:
     }
 
 
-async def _install_mode(root: Path) -> dict[str, Any]:
-    metadata = _MemoryMetadata()
-    runner, _ = _runner(root=root, metadata=metadata)
-    ids = _ids()
+def _install_fixtures(root: Path, ids: dict[str, str]) -> Path:
     layout = _layout(root)
     output_dir = layout.workspace_dir(
         tenant_id=ids["tenant_id"],
@@ -173,6 +142,14 @@ async def _install_mode(root: Path) -> dict[str, Any]:
         REPO_ROOT / "tests/acceptance/user_skill_sandbox/fixtures/s11_npm_dep",
         output_dir / "npm-src",
     )
+    return output_dir
+
+
+async def _install_mode(root: Path) -> dict[str, Any]:
+    metadata = MemoryWorkspaceMetadata()
+    runner, _ = _runner(root=root, metadata=metadata)
+    ids = _ids()
+    output_dir = _install_fixtures(root, ids)
     command = (
         "set -eu\n"
         "python -m pip install --no-index --no-build-isolation --no-deps "
@@ -210,7 +187,7 @@ async def _install_mode(root: Path) -> dict[str, Any]:
 
 
 async def _limits_mode(root: Path) -> dict[str, Any]:
-    runner, _ = _runner(root=root, metadata=_MemoryMetadata(), output_limit_bytes=4096)
+    runner, _ = _runner(root=root, metadata=MemoryWorkspaceMetadata(), output_limit_bytes=4096)
     ids = _ids()
 
     async def capture(execution_id: str, command: str, timeout_sec: float) -> dict[str, Any]:
@@ -231,7 +208,7 @@ async def _limits_mode(root: Path) -> dict[str, Any]:
 
 
 async def _no_session_mode(root: Path) -> dict[str, Any]:
-    runner, _ = _runner(root=root, metadata=_MemoryMetadata())
+    runner, _ = _runner(root=root, metadata=MemoryWorkspaceMetadata())
     ids = _ids()
     probe = (
         "import json, os, shutil\n"

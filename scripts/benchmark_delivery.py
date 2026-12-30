@@ -70,17 +70,11 @@ from muad_agent_runtime.application.message_delivery_pump import (  # noqa: E402
     GatewayMessageDeliverySender,
     MessageDeliveryPump,
 )
-from muad_agent_runtime.application.ports import (  # noqa: E402
-    NullPlatformSettingsClient as RuntimeNullSettings,
-)
 from muad_agent_runtime.infrastructure.gateway_delivery_client import (  # noqa: E402
     GatewayDeliveryClient,
 )
 from muad_agent_runtime.infrastructure.models.runtime import MessageDelivery  # noqa: E402
 from muad_agent_worker.application.delivery_routes import upsert_delivery_route  # noqa: E402
-from muad_agent_worker.application.ports import (  # noqa: E402
-    NullPlatformSettingsClient as WorkerNullSettings,
-)
 from muad_agent_worker.application.task_events import EntityType  # noqa: E402
 from muad_agent_worker.delivery.client import (  # noqa: E402
     HttpWebchatInboxClient,
@@ -110,6 +104,7 @@ from muad_contracts import (  # noqa: E402
     DeliveryRouteInput,
     delivery_target_key,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient  # noqa: E402
 from muad_message_delivery import execution_final_key  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -754,7 +749,7 @@ def _delivery_loop(
     return DeliveryLoop(
         ctx.session_factory,
         ctx.settings,
-        settings_client=WorkerNullSettings(),
+        settings_client=NullPlatformSettingsClient(),
         webchat_inbox=HttpWebchatInboxClient(ctx.receiver.url or "", client) if webchat else None,
     )
 
@@ -764,7 +759,7 @@ def _outbox_loop(ctx: ScenarioContext, client: httpx.AsyncClient) -> TaskMessage
         ctx.session_factory,
         HttpMessageOutboxClient(ctx.receiver.url or "", client),
         ctx.settings,
-        settings_client=WorkerNullSettings(),
+        settings_client=NullPlatformSettingsClient(),
         lease_owner=f"bench-outbox-{uuid.uuid4().hex[:8]}",
     )
 
@@ -805,7 +800,7 @@ async def _run_pump(ctx: ScenarioContext) -> None:
     client = GatewayDeliveryClient(ctx.receiver.url or "", timeout_sec=5.0)
     pump = MessageDeliveryPump(
         provider,
-        TenantMessageDelivery(provider, RuntimeNullSettings()),
+        TenantMessageDelivery(provider, NullPlatformSettingsClient()),
         GatewayMessageDeliverySender(client),
         DeliveryPumpPolicy.from_settings(settings),
     )

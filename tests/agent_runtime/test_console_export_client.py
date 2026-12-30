@@ -9,6 +9,7 @@ from muad_agent_runtime.infrastructure.console_client import (
     EXPORT_TIMEOUT_SEC,
     ConsoleExecutionExportClient,
 )
+from muad_agent_tools.ports import PortError
 from muad_api import AppError
 
 
@@ -116,6 +117,26 @@ async def test_export_maps_console_error_envelope() -> None:
         )
 
     assert caught.value.code == "COMMON_NOT_FOUND"
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "message"),
+    [
+        (b'{"code":"ATTACHMENT_TOO_LARGE"}', "ATTACHMENT_TOO_LARGE", "Shorten the date range"),
+        (b'{"error":{"code":"COMMON_FORBIDDEN"}}', "COMMON_FORBIDDEN", "Unable to export"),
+        (b"bad gateway", "COMMON_INTERNAL_ERROR", "Unable to export"),
+    ],
+)
+async def test_export_usage_maps_console_errors(body: bytes, code: str, message: str) -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, content=body))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = ConsoleExecutionExportClient("http://console", client=http)
+        with pytest.raises(PortError, match=message) as caught:
+            await client.export_usage(
+                tenant_id="tenant", start="2026-12-01", end="2026-12-30",
+                timezone="UTC", trace_id="trace",
+            )
+    assert caught.value.code == code
 
 
 async def test_export_requires_filename_header() -> None:

@@ -304,3 +304,65 @@ async def _revision(tenant: TenantContext, revision_id: uuid.UUID):
         row = await session.get(TaskScheduleRevision, revision_id)
     assert row is not None
     return row
+
+
+async def test_idle_delay_ignores_leased_head_and_locked_invalid_row(tenant: TenantContext) -> None:
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+    fallback = tenant.settings.scheduler_poll_interval_sec
+    assert await loop._fire_tick() == fallback
+    now = await loop._pg_clock()
+    first = await seed(tenant, next_fire_at=now - timedelta(seconds=1))
+    await seed(tenant, next_fire_at=now + timedelta(seconds=fallback / 2))
+    where = TaskSchedule.id == first.schedule_id
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(sa.update(TaskSchedule).where(where).values(
+            fire_lease_owner="busy", fire_lease_until=now + timedelta(minutes=5),
+        ))
+    assert 0 < await loop._fire_tick() <= fallback / 2
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(sa.update(TaskSchedule).where(where).values(
+            current_revision_id=None, next_fire_at=None, fire_lease_owner=None, fire_lease_until=None,
+        ))
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(sa.select(TaskSchedule.id).where(where).with_for_update())
+        async with asyncio.timeout(2):
+            assert await loop._fire_tick() == fallback
+    assert await loop._fire_tick() == 0
+    async with tenant.session_factory() as session:
+        assert await session.scalar(sa.select(TaskSchedule.status).where(where)) == "NEEDS_ATTENTION"
+
+
+async def test_schedule_hint_during_read_rechecks_without_waiting_for_poll(tenant: TenantContext) -> None:
+    from muad_agent_worker.infrastructure.wakeup_hint import NullWakeupListener, Wakeup
+
+    class DuringRead(NullWakeupListener):
+        def arm(self, purpose: Wakeup) -> asyncio.Event:
+            assert purpose is Wakeup.SCHEDULE
+            self.signal = asyncio.Event()
+            return self.signal
+
+    listener = DuringRead()
+    scanned = asyncio.Event()
+
+    class Probe(SchedulerLoop):
+        async def _fire_tick(self) -> float:
+            assert await super()._fire_tick() == tenant.settings.scheduler_poll_interval_sec
+            if listener.signal.is_set():
+                raise AssertionError("stale wake hint")
+            if self.seen:
+                scanned.set()
+            else:
+                self.seen = True
+                listener.signal.set()
+            return 60
+
+        seen = False
+
+    loop = Probe(tenant.session_factory, MaterialsClient(materials_for()), tenant.settings, wakeup=listener)
+    task = asyncio.create_task(loop.run_fire_forever())
+    try:
+        await asyncio.wait_for(scanned.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task

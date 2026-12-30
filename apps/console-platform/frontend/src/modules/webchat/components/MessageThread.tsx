@@ -31,7 +31,7 @@ import {
   IconPaperclip,
   IconUser
 } from '@douyinfe/semi-icons';
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { CopyButton } from '../../../components/common/CopyButton';
@@ -356,6 +356,8 @@ export function formatAttachmentSize(bytes: number): string {
 export interface MessageThreadProps {
   /** 当前会话的消息页（TASK-078 已按 `seq` 升序、按身份去重）。 */
   messages: readonly WebchatHistoryMessage[];
+  /** 任务结果独立于消息气泡，不参与历史分页和消息锚点计算。 */
+  taskResults?: ReadonlyMap<string, ReactNode>;
   /** 首屏消息页尚未落地（显示骨架，不显示空态）。 */
   loading: boolean;
   /** 更早页正在加载（顶部加载指示；加载中不重复触发）。 */
@@ -713,11 +715,10 @@ export function MessageThread(props: MessageThreadProps) {
       ) : null}
       <ol className="chat-message-list">
         {props.messages.map((message) => (
-          <MessageItem
-            key={message.event_id}
-            message={message}
-            onDownload={props.onDownloadAttachment}
-          />
+          <Fragment key={message.event_id}>
+            <MessageItem message={message} onDownload={props.onDownloadAttachment} />
+            {props.taskResults?.get(message.event_id)}
+          </Fragment>
         ))}
       </ol>
     </div>

@@ -237,7 +237,8 @@ def test_result_text_exposes_registered_outputs() -> None:
         SkillExecutionResult(status=SkillExecutionStatus.SUCCEEDED, stdout="ok"),
         outputs=(output,),
     )
-    payload = json.loads(rendered)  # type: ignore[arg-type]
+    assert rendered.outcome is not None and not rendered.outcome.control.outcome_known
+    payload = json.loads(rendered.content)
 
     assert payload["stdout"] == "ok"
     assert payload["outputs"][0]["artifact_id"] == str(output.artifact_id)

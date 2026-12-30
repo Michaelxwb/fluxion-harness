@@ -9,13 +9,18 @@
  * 不写状态、不排定时器、不拼文案。断流/坏帧显式 `onError`，由控制器回退有界轮询。
  */
 
-import { CHAT_CONTEXT_HEADER, chatContextForScope } from './authScope';
-import { CSRF_HEADER, csrfTokenForScope, newRequestId } from './client';
-import { createSseFrameParser } from './stream';
+import { CHAT_CONTEXT_HEADER, notifyChatUnauthorized } from './authScope';
+import {
+  createSseFrameParser,
+  eventStreamHeaders,
+  isWebchatStreamAuthError,
+  streamErrorFromResponse,
+  type SseFrame
+} from './stream';
 import type { WebchatNotification } from '../modules/webchat/types';
 
 export interface NotificationStreamHandlers {
-  onOpen?(): void;
+  onReady(): void;
   onNotification(notification: WebchatNotification, unreadCount: number): void;
   onError(error?: unknown): void;
 }
@@ -24,17 +29,8 @@ export interface NotificationStreamHandle {
   close(): void;
 }
 
-export interface NotificationStreamOpenOptions {
-  /** 建流前刚做过一次权威 REST 快照且已追平 `through_seq`；仅用于跳过回填。 */
-  snapshotReady?: boolean;
-}
-
 export interface NotificationStreamPort {
-  open(
-    afterSeq: number,
-    handlers: NotificationStreamHandlers,
-    options?: NotificationStreamOpenOptions
-  ): NotificationStreamHandle;
+  open(afterSeq: number, handlers: NotificationStreamHandlers): NotificationStreamHandle;
 }
 
 /** 只依赖配置控制器的新连接投影；测试可注入同形对象。 */
@@ -61,7 +57,12 @@ export function notificationFrame(
     typeof notification !== 'object' ||
     notification === null ||
     typeof notification.id !== 'string' ||
-    !Number.isSafeInteger(notification.seq)
+    !notification.id ||
+    !Number.isSafeInteger(notification.seq) ||
+    notification.seq <= 0 ||
+    typeof notification.conversation_id !== 'string' ||
+    typeof notification.run_id !== 'string' ||
+    !(notification.read_at === null || typeof notification.read_at === 'string')
   ) {
     throw new Error('notification frame is missing its typed DTO');
   }
@@ -71,91 +72,68 @@ export function notificationFrame(
   return { notification, unreadCount };
 }
 
-function streamHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    Accept: 'text/event-stream',
-    'X-Request-Id': newRequestId()
-  };
-  const context = chatContextForScope('CHAT');
-  if (context === null) {
-    throw new Error('CHAT context is not ready for the notification stream');
+function notificationParser(
+  handlers: NotificationStreamHandlers,
+  signal: AbortSignal,
+  maxFrameBytes: number
+) {
+  let ready = false;
+  function onFrame(frame: SseFrame): void {
+    if (signal.aborted) return;
+    if (!ready) {
+      if (frame.event !== 'ready' || frame.cursor !== null || !/^\{\s*\}$/.test(frame.data.trim())) {
+        throw new Error('invalid notification ready frame');
+      }
+      ready = true;
+      handlers.onReady();
+      return;
+    }
+    if (frame.event !== 'notification') throw new Error('unexpected notification event');
+    const { notification, unreadCount } = notificationFrame(frame.data);
+    if (notification.seq !== frame.cursor) throw new Error('notification cursor mismatch');
+    handlers.onNotification(notification, unreadCount);
   }
-  headers[CHAT_CONTEXT_HEADER] = context;
-  const csrf = csrfTokenForScope('CHAT');
-  if (csrf !== null) headers[CSRF_HEADER] = csrf;
-  return headers;
+  return createSseFrameParser({ maxFrameBytes, onFrame });
 }
 
-/** 创建通知流端口；`newConnectionConfig` 在每次建流时冻结传输预算（与回复流同口径）。 */
+async function consumeNotifications(
+  afterSeq: number,
+  handlers: NotificationStreamHandlers,
+  signal: AbortSignal,
+  config: NotificationStreamConfigPort
+): Promise<void> {
+  const parser = notificationParser(handlers, signal, config.newConnectionConfig().transport.sse_event_max_bytes);
+  const headers = eventStreamHeaders(0);
+  if (!headers[CHAT_CONTEXT_HEADER]) throw new Error('CHAT context missing');
+  const response = await fetch(`${NOTIFICATION_STREAM_PATH}?after_seq=${afterSeq}&live=1`, {
+    method: 'GET', credentials: 'same-origin', cache: 'no-store', headers, signal
+  });
+  if (!response.ok) throw await streamErrorFromResponse(response);
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('notification stream has no body');
+  while (!signal.aborted) {
+    const chunk = await reader.read();
+    if (chunk.done) {
+      parser.end();
+      throw new Error('notification stream ended');
+    }
+    parser.push(chunk.value);
+  }
+}
+
 export function createNotificationStreamPort(
   config: NotificationStreamConfigPort
 ): NotificationStreamPort {
   return {
-    open(afterSeq, handlers, options) {
+    open(afterSeq, handlers) {
       const controller = new AbortController();
-      let closed = false;
-      const close = (): void => {
-        closed = true;
-        controller.abort();
-      };
-      let maxFrameBytes: number;
-      let headers: Record<string, string>;
-      try {
-        maxFrameBytes = config.newConnectionConfig().transport.sse_event_max_bytes;
-        headers = streamHeaders();
-      } catch (error) {
+      const close = () => controller.abort();
+      void consumeNotifications(afterSeq, handlers, controller.signal, config).catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        close();
+        if (isWebchatStreamAuthError(error)) notifyChatUnauthorized();
         handlers.onError(error);
-        return { close };
-      }
-      // 只有「建流前刚做过 REST 快照且已追平 through_seq」才声明 snapshot=1；否则
-      // gateway 必须按 after_seq 回填，不能把未追平当成已追平。
-      const snapshot = options?.snapshotReady === true ? '1' : '0';
-      const url = `${NOTIFICATION_STREAM_PATH}?after_seq=${encodeURIComponent(
-        String(afterSeq)
-      )}&snapshot=${snapshot}`;
-      void (async () => {
-        try {
-          const response = await fetch(url, {
-            method: 'GET',
-            credentials: 'same-origin',
-            headers,
-            cache: 'no-store',
-            signal: controller.signal
-          });
-          if (!response.ok) {
-            throw new Error(`notification stream failed: ${response.status}`);
-          }
-          const reader = response.body?.getReader();
-          if (reader === undefined) {
-            throw new Error('notification stream has no body');
-          }
-          handlers.onOpen?.();
-          const parser = createSseFrameParser({
-            maxFrameBytes,
-            onFrame: (frame) => {
-              if (frame.event !== 'notification') return;
-              try {
-                const { notification, unreadCount } = notificationFrame(frame.data);
-                handlers.onNotification(notification, unreadCount);
-              } catch (error) {
-                handlers.onError(error);
-                close();
-              }
-            }
-          });
-          while (!closed) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            parser.push(chunk.value);
-            if (closed) break;
-          }
-          if (!closed) {
-            handlers.onError(new Error('notification stream ended'));
-          }
-        } catch (error) {
-          if (!closed) handlers.onError(error);
-        }
-      })();
+      });
       return { close };
     }
   };

@@ -69,6 +69,7 @@ SECRET_VALUE_PATTERNS = (
 
 def _document() -> dict[str, object]:
     """规范验收文档（与示例同构）；边界变异都从这份完整输入出发。"""
+    replicas = {"console-platform": 1, "agent-runtime": 8, "agent-worker": 4, "im-gateway": 2}
     return {
         "workload": {
             "users": 1000,
@@ -99,19 +100,10 @@ def _document() -> dict[str, object]:
         },
         "resources": {
             "hardware": {unit: dict(spec) for unit, spec in _HARDWARE.items()},
+            "slots_per_process": {"agent-runtime": 256, "agent-worker": 8},
             "process_counts": {**{unit: 1 for unit in UNITS}, "console-platform": 4},
-            "replica_counts": {
-                "console-platform": 1,
-                "agent-runtime": 8,
-                "agent-worker": 4,
-                "im-gateway": 2,
-            },
-            "max_replica_counts": {
-                "console-platform": 1,
-                "agent-runtime": 8,
-                "agent-worker": 4,
-                "im-gateway": 2,
-            },
+            "replica_counts": dict(replicas),
+            "max_replica_counts": dict(replicas),
             "pg_connection_budget": 800,
             "fd_budget": 16384,
             "storage_budget": {
@@ -531,3 +523,15 @@ def test_b305_load_profile_reports_missing_broken_or_non_mapping_input(tmp_path:
     sequence.write_text("- not\n- an\n- object\n", encoding="utf-8")
     with pytest.raises(ProfileError):
         load_profile(sequence)
+
+
+def test_fixed_console_target_and_slots_are_hashed() -> None:
+    document = _document()
+    for field in ("replica_counts", "max_replica_counts"):
+        _set_path(document, f"resources.{field}.console-platform", 2)
+    initial = parse_profile(document)
+    _set_path(document, "resources.slots_per_process.agent-runtime", 8)
+    assert profile_hash(initial) != profile_hash(parse_profile(document))
+    _set_path(document, "resources.slots_per_process.agent-worker", False)
+    with pytest.raises(ProfileError, match="slots_per_process"):
+        parse_profile(document)

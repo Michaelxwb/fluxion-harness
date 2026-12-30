@@ -32,16 +32,19 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    SRC,
+    build_esm,
+    bundle_with_semi_stub,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/webchat"
 CHAT_PAGE_TSX = MODULE / "ChatPage.tsx"
 AUTH_STATE_TS = MODULE / "authenticationState.ts"
@@ -54,9 +57,6 @@ APP_TSX = SRC / "App.tsx"
 MENU_TS = SRC / "config/menu.ts"
 APP_LAYOUT_TSX = SRC / "layout/AppLayout.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 TOKEN_A = "muad-ut-canary-277-a-7c1f9b30d5e2"
 TENANT_ID = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
@@ -208,6 +208,7 @@ export const Upload = () => null;
 """
 
 ENTRY = """export * from '{chat_page}';
+export {{ createConversationState }} from '{conversation_state}';
 export * from '{auth_state}';
 export * from '{config}';
 export * from '{service}';
@@ -387,14 +388,21 @@ const bootstrapOf = (snapshot) => ({
   entries: snapshot.entries.map((entry) => entry.entry_id),
   entryId: snapshot.entry ? snapshot.entry.entry_id : null,
   entryName: snapshot.entry ? snapshot.entry.display_name : null,
-  conversationPhase: snapshot.conversationPhase,
-  conversationOutcome: snapshot.conversationOutcome,
-  conversationErrorCode: snapshot.conversationErrorCode,
-  conversationId: snapshot.conversationId,
-  conversationTitle: snapshot.conversation ? snapshot.conversation.title : null,
   appliedEntry: snapshot.appliedSelection ? snapshot.appliedSelection.entryId : null,
   appliedConversation: snapshot.appliedSelection ? snapshot.appliedSelection.conversationId : null
 });
+const selectionState = new WeakMap();
+const selectionOf = (bootstrap) => selectionState.get(bootstrap)?.snapshot().selection;
+const listPage = {status:200,data:{items:[],total:0,page:1,page_size:17}};
+const messages = {status:200,data:{...listPage.data,through_seq:0}};
+async function openRoute({bootstrap,auth,config,selection}) {
+  const snapshot=await bootstrap.resolve(selection);
+  if (!selection.conversationId || !snapshot.entry) return;
+  const state = mod.createConversationState({client,limits:config,maxScopedConversations:4});
+  selectionState.set(bootstrap,state);
+  auth.registerIdentityCleanup(()=>state.reset());
+  await mod.openWorkspaceSelection(bootstrap,snapshot,state);
+}
 const freshAuth = () => {
   setChatContextId(null);
   return createChatAuthenticationService({ client });
@@ -410,7 +418,7 @@ const drivePage = async (page) => {
       selection: page.selection
     });
   for (let round = 0; round < 8 && gate(); round += 1) {
-    await page.bootstrap.resolve(page.selection);
+    await openRoute(page);
   }
   return gate();
 };
@@ -579,7 +587,7 @@ const obs = {};
     { status: 200, data: SESSION_A_INFO },
     { status: 200, data: CONFIG_A },
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 200, data: conversationDetail(CONVERSATION_A, ENTRY_A, '季度报表分析') }
+    listPage, { status: 200, data: conversationDetail(CONVERSATION_A, ENTRY_A, '季度报表分析') }, messages
   ];
   const selection = parseChatRoute(ENTRY_A, '?conversation=' + CONVERSATION_A);
   const start = requests.length;
@@ -602,8 +610,9 @@ const obs = {};
   });
   await drivePage({ auth, config, bootstrap, selection });
   const entryRequest = requests[start + 2] ?? null;
-  const conversationRequest = requests[start + 3] ?? null;
+  const conversationRequest = requests[start + 4] ?? null;
   obs.refreshRestore = {
+    selection:selectionOf(bootstrap),
     beforeResolve,
     neededBeforeResolve,
     neededAfterResolve,
@@ -656,12 +665,14 @@ const obs = {};
   await auth.restore();
   await config.load({ signal: auth.identitySignal() });
   await drivePage({ auth, config, bootstrap, selection });
+  const newView = viewOf({auth,config,bootstrap});
+  const initial = bootstrapOf(bootstrap.snapshot());
   const beforeNote = requests.length;
   bootstrap.noteConversation(CONVERSATION_A);
   const appliedAfterNote = bootstrap.snapshot().appliedSelection;
   obs.newConversation = {
-    view: viewOf({ auth, config, bootstrap }),
-    bootstrap: bootstrapOf(bootstrap.snapshot()),
+    view: newView,
+    bootstrap: initial,
     order: requestLog(start),
     conversationGets: countGets(start, '/conversations/'),
     sse: sseFetches.length,
@@ -760,7 +771,7 @@ const obs = {};
     { status: 200, data: SESSION_A_INFO },
     { status: 200, data: CONFIG_A },
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { status: 404, body: { code: 'COMMON_NOT_FOUND', msg: '资源不存在' } }
+    listPage, { status: 404, body: { code: 'COMMON_NOT_FOUND', msg: '资源不存在' } }
   ];
   await notFound.auth.restore();
   await notFound.config.load({ signal: notFound.auth.identitySignal() });
@@ -794,7 +805,7 @@ const obs = {};
     { status: 200, data: SESSION_A_INFO },
     { status: 200, data: CONFIG_A },
     { status: 200, data: entryPage([ENTRY_ITEM_A, ENTRY_ITEM_B]) },
-    { status: 200, data: conversationDetail(CONVERSATION_B, ENTRY_B, '另一入口的会话') }
+    listPage, { status: 200, data: conversationDetail(CONVERSATION_B, ENTRY_B, '另一入口的会话') }, messages
   ];
   await crossEntry.auth.restore();
   await crossEntry.config.load({ signal: crossEntry.auth.identitySignal() });
@@ -804,6 +815,7 @@ const obs = {};
 
   obs.conversationCases = {
     notFound: {
+      selection:selectionOf(notFound.bootstrap),
       view: viewOf(notFound),
       bootstrap: bootstrapOf(notFound.bootstrap.snapshot()),
       order: notFoundOrder,
@@ -817,6 +829,7 @@ const obs = {};
       conversationGets: invalidConversations
     },
     crossEntry: {
+      selection:selectionOf(crossEntry.bootstrap),
       view: viewOf(crossEntry),
       bootstrap: bootstrapOf(crossEntry.bootstrap.snapshot()),
       order: crossEntryOrder,
@@ -875,7 +888,7 @@ const obs = {};
     { status: 200, data: SESSION_A_INFO },
     { status: 200, data: CONFIG_A },
     { status: 200, data: entryPage([ENTRY_ITEM_A]) },
-    { deferred: gate, status: 200, data: conversationDetail(CONVERSATION_A, ENTRY_A, '季度报表分析') },
+    listPage, { deferred: gate, status: 200, data: conversationDetail(CONVERSATION_A, ENTRY_A, '季度报表分析') },
     { status: 200, data: { logged_out: true } }
   ];
   const start = requests.length;
@@ -886,15 +899,16 @@ const obs = {};
     boundaries.push(boundary.reason);
   });
   const signal = auth.identitySignal();
-  const pending = bootstrap.resolve(selection);
-  const inFlight = await waitForRequests(start + 4);
+  const pending = openRoute({auth,config,bootstrap,selection});
+  const inFlight = await waitForRequests(start + 5);
   if (!inFlight) throw new Error('会话核属请求未发出：' + requestLog(start).join(' | '));
-  const duringFlight = bootstrapOf(bootstrap.snapshot());
+  const duringFlight = {...bootstrapOf(bootstrap.snapshot()),selection:selectionOf(bootstrap)};
   const logout = await auth.logout();
-  const cleared = bootstrapOf(bootstrap.snapshot());
+  const cleared = {...bootstrapOf(bootstrap.snapshot()),selection:selectionOf(bootstrap)};
   const signalAborted = signal.aborted;
   gate.resolve();
-  const late = bootstrapOf(await pending);
+  await pending;
+  const late = {...bootstrapOf(bootstrap.snapshot()),selection:selectionOf(bootstrap)};
   const neededAfterLogout = chatPageResolutionNeeded({
     auth: auth.snapshot(),
     config: config.snapshot(),
@@ -937,35 +951,7 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
-def _run_chat_page_harness(tmp_path: Path) -> dict[str, Any]:
-    """真实 esbuild + node：打包页面编排模块（含认证状态机/配置消费/模块 service）并执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
-        pytest.skip(problem)
-
-    (tmp_path / "react-router-stub.mjs").write_text(REACT_ROUTER_STUB, encoding="utf-8")
-    (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
-
-    (tmp_path / "entry.ts").write_text(
-        ENTRY.format(
-            chat_page=CHAT_PAGE_TSX,
-            auth_state=AUTH_STATE_TS,
-            config=CLIENT_CONFIG_TS,
-            service=SERVICE_TS,
-            types=TYPES_TS,
-            client=CLIENT_TS,
-            auth_scope=AUTH_SCOPE_TS,
-        ),
-        encoding="utf-8",
-    )
+def _chat_page_script() -> str:
     harness = HARNESS_JS
     for placeholder, value in (
         ("__TOKEN_A__", TOKEN_A),
@@ -983,31 +969,39 @@ def _run_chat_page_harness(tmp_path: Path) -> dict[str, Any]:
         ("__CONVERSATION_MISSING__", CONVERSATION_MISSING),
     ):
         harness = harness.replace(placeholder, value)
-    (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
+    return harness
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'chat-page.mjs'}",
-            f"--alias:react-router-dom={tmp_path / 'react-router-stub.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
+def _run_chat_page_harness(tmp_path: Path) -> dict[str, Any]:
+    """真实 esbuild + node：打包页面编排模块（含认证状态机/配置消费/模块 service）并执行。"""
+    if (problem := toolchain_problem()) is not None:
+        pytest.skip(problem)
+
+    (tmp_path / "react-router-stub.mjs").write_text(REACT_ROUTER_STUB, encoding="utf-8")
+    (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
+
+    (tmp_path / "entry.ts").write_text(
+        ENTRY.format(
+            chat_page=CHAT_PAGE_TSX,
+            conversation_state=MODULE / "conversationState.ts",
+            auth_state=AUTH_STATE_TS,
+            config=CLIENT_CONFIG_TS,
+            service=SERVICE_TS,
+            types=TYPES_TS,
+            client=CLIENT_TS,
+            auth_scope=AUTH_SCOPE_TS,
+        ),
+        encoding="utf-8",
     )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    (tmp_path / "harness.mjs").write_text(_chat_page_script(), encoding="utf-8")
+
+    bundle_with_semi_stub(
+        tmp_path,
+        "chat-page.mjs",
+        aliases=(f"--alias:react-router-dom={tmp_path / 'react-router-stub.mjs'}",),
+    )
+
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -1077,35 +1071,27 @@ def test_b277_chat_route_is_registered_lazily_outside_the_console_shell() -> Non
 
 def test_b277_app_bundle_keeps_the_chat_page_in_a_lazy_chunk(tmp_path: Path) -> None:
     """真实 esbuild 分包：ChatPage 只出现在动态导入的 chunk 里，不在入口 chunk。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     outdir = tmp_path / "app-build"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(APP_TSX),
-            "--bundle",
-            "--format=esm",
-            "--splitting",
-            f"--outdir={outdir}",
-            "--entry-names=app",
-            "--chunk-names=chunk-[hash]",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-router-dom",
-            "--external:react-i18next",
-            "--external:i18next",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-icons",
-            "--external:echarts",
-            "--external:echarts-for-react",
-            "--external:axios",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        APP_TSX,
+        "--splitting",
+        f"--outdir={outdir}",
+        "--entry-names=app",
+        "--chunk-names=chunk-[hash]",
+        "--external:react",
+        "--external:react-dom",
+        "--external:react-router-dom",
+        "--external:react-i18next",
+        "--external:i18next",
+        "--external:@douyinfe/semi-ui",
+        "--external:@douyinfe/semi-icons",
+        "--external:echarts",
+        "--external:echarts-for-react",
+        "--external:axios",
+        failure="App.tsx 分包失败",
     )
-    assert completed.returncode == 0, f"App.tsx 分包失败：{completed.stderr}"
 
     entry = outdir / "app.js"
     assert entry.exists(), "入口 chunk 必须存在"
@@ -1127,36 +1113,7 @@ def test_b277_app_bundle_keeps_the_chat_page_in_a_lazy_chunk(tmp_path: Path) -> 
     )
 
 
-def test_b277_chat_page_module_compiles_and_keeps_the_chat_auth_scope(tmp_path: Path) -> None:
-    """`ChatPage.tsx` 真实 TS 编译产物 + 源码契约：只消费模块接缝，不绕 authScope/管理守卫。"""
-    problem = _toolchain_problem()
-    if problem is not None:
-        pytest.skip(problem)
-    outfile = tmp_path / "chat-page.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(CHAT_PAGE_TSX),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-router-dom",
-            "--external:react-i18next",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"ChatPage.tsx 编译失败：{completed.stderr}"
-    artifact = outfile.read_text(encoding="utf-8")
-    for marker in ("ChatPage", "chat-page", "parseChatRoute", "createChatPageBootstrap"):
-        assert marker in artifact, f"编译产物必须包含页面编排符号：{marker}"
-    for canary in CANARIES:
-        assert canary not in artifact, "编译产物不得携带任何测试凭据"
-
+def _assert_chat_page_auth_scope() -> None:
     source = _read(CHAT_PAGE_TSX)
     compact = _compact(source)
 
@@ -1202,6 +1159,31 @@ def test_b277_chat_page_module_compiles_and_keeps_the_chat_auth_scope(tmp_path: 
     assert not NUMERIC_FALLBACK.search(stripped), "页面不得用数值兜底"
     for literal in DISTINCTIVE_DEFAULTS:
         assert literal not in stripped, f"页面不得复制 schema 默认值：{literal}"
+
+
+def test_b277_chat_page_module_compiles_and_keeps_the_chat_auth_scope(tmp_path: Path) -> None:
+    """`ChatPage.tsx` 真实 TS 编译产物 + 源码契约：只消费模块接缝，不绕 authScope/管理守卫。"""
+    if (problem := toolchain_problem()) is not None:
+        pytest.skip(problem)
+    outfile = tmp_path / "chat-page.mjs"
+    build_esm(
+        CHAT_PAGE_TSX,
+        f"--outfile={outfile}",
+        "--external:react",
+        "--external:react-dom",
+        "--external:react-router-dom",
+        "--external:react-i18next",
+        "--external:@douyinfe/semi-ui",
+        "--external:@douyinfe/semi-icons",
+        failure="ChatPage.tsx 编译失败",
+    )
+    artifact = outfile.read_text(encoding="utf-8")
+    for marker in ("ChatPage", "chat-page", "parseChatRoute", "createChatPageBootstrap"):
+        assert marker in artifact, f"编译产物必须包含页面编排符号：{marker}"
+    for canary in CANARIES:
+        assert canary not in artifact, "编译产物不得携带任何测试凭据"
+
+    _assert_chat_page_auth_scope()
 
 
 def test_b277_url_parsing_and_entry_resolution_are_deterministic(
@@ -1276,7 +1258,7 @@ def test_b277_page_orchestration_gates_resolution_on_config_readiness(
         "配置失败不得继续入口解析（错误面按同一顺序收敛）"
     )
     assert observed["bootstrap"]["entryPhase"] == "idle"
-    assert observed["bootstrap"]["conversationPhase"] == "idle"
+    assert observed["bootstrap"]["appliedConversation"] is None
     assert observed["order"] == ["GET /webchat/auth/me", "GET /webchat/client-config"], (
         f"配置未就绪前只允许认证与配置请求：{observed['order']}"
     )
@@ -1322,7 +1304,7 @@ def test_b277_token_entry_then_config_then_entries_in_order(chat_route: dict[str
     assert observed["posts"] == 1, "整个编排只有一次写请求（Token 交换）"
     assert observed["contextAfterEntry"] == CONTEXT_A, "验证后的 CHAT 上下文必须写入 authScope"
     assert observed["bootstrap"]["entryOutcome"] == "resolved"
-    assert observed["bootstrap"]["conversationOutcome"] == "new"
+    assert observed["bootstrap"]["appliedConversation"] is None
     assert observed["view"]["kind"] == "workspace"
     assert observed["sse"] == 0, "页面编排阶段不得打开 SSE（回复订阅属 TASK-082）"
 
@@ -1341,11 +1323,13 @@ def test_b277_refresh_url_restores_the_authorized_conversation_without_duplicate
         "GET /webchat/auth/me",
         "GET /webchat/client-config",
         "GET /webchat/entries",
+        f"GET /webchat/entries/{ENTRY_A}/conversations",
         f"GET /webchat/conversations/{CONVERSATION_A}",
+        f"GET /webchat/conversations/{CONVERSATION_A}/messages",
     ], f"刷新恢复必须按认证→配置→入口→会话顺序：{observed['order']}"
     assert observed["neededAfterResolve"] is False, "解析成功后的渲染不得再次触发解析"
     assert observed["duplicateRequests"] == 0, "重复渲染不得重复请求"
-    assert observed["conversationGets"] == 1 and observed["posts"] == 0 and observed["sse"] == 0
+    assert observed["conversationGets"] == 2 and observed["posts"] == 0 and observed["sse"] == 0
 
     entry_request = observed["entryRequest"]
     assert entry_request["method"] == "GET" and entry_request["url"] == "/webchat/entries"
@@ -1363,17 +1347,16 @@ def test_b277_refresh_url_restores_the_authorized_conversation_without_duplicate
     bootstrap = observed["bootstrap"]
     assert bootstrap["entryPhase"] == "ready" and bootstrap["entryOutcome"] == "resolved"
     assert bootstrap["entryId"] == ENTRY_A
-    assert bootstrap["conversationPhase"] == "ready"
-    assert bootstrap["conversationOutcome"] == "restored"
-    assert bootstrap["conversationId"] == CONVERSATION_A
-    assert bootstrap["conversationTitle"] == "季度报表分析"
+    assert bootstrap["appliedConversation"] == CONVERSATION_A
+    assert observed["selection"]["conversationId"] == CONVERSATION_A
+    assert observed["selection"]["errorCode"] is None and not observed["selection"]["loading"]
     assert observed["contextAfterResolve"] == CONTEXT_A
 
     view = observed["view"]
     assert view["kind"] == "workspace", f"恢复成功后进入工作区视图：{view}"
     assert view["entry"]["entry_id"] == ENTRY_A and view["entry"]["display_name"] == "客服助手"
     assert view["conversationId"] == CONVERSATION_A
-    assert view["conversation"]["title"] == "季度报表分析"
+    assert observed["selection"]["conversation"]["title"] == "季度报表分析"
 
 
 def test_b277_missing_conversation_id_shows_the_new_conversation_state(
@@ -1389,12 +1372,10 @@ def test_b277_missing_conversation_id_shows_the_new_conversation_state(
     assert observed["conversationGets"] == 0
     bootstrap = observed["bootstrap"]
     assert bootstrap["entryId"] == ENTRY_A, "唯一授权入口必须确定性落地"
-    assert bootstrap["conversationPhase"] == "ready"
-    assert bootstrap["conversationOutcome"] == "new"
-    assert bootstrap["conversationId"] is None and bootstrap["conversationTitle"] is None
+    assert bootstrap["appliedConversation"] is None
     view = observed["view"]
     assert view["kind"] == "workspace"
-    assert view["conversationId"] is None and view["conversation"] is None, "新对话必须是空态"
+    assert view["conversationId"] is None, "新对话必须是空态"
     assert observed["sse"] == 0
     note = observed["note"]
     assert note["applied"] == {
@@ -1448,20 +1429,13 @@ def test_b277_conversation_cases_keep_explicit_failures_and_restore_cross_entry(
     observed = chat_route["conversationCases"]
 
     not_found = observed["notFound"]
-    assert not_found["bootstrap"]["conversationPhase"] == "failed"
-    assert not_found["bootstrap"]["conversationOutcome"] == "unavailable"
-    assert not_found["bootstrap"]["conversationErrorCode"] == "COMMON_NOT_FOUND"
-    assert not_found["bootstrap"]["conversationId"] is None
-    assert not_found["bootstrap"]["conversationTitle"] is None, "失败不得留下半份会话正文"
-    assert not_found["view"]["kind"] == "conversation-unavailable"
-    assert not_found["view"]["errorCode"] == "COMMON_NOT_FOUND"
+    assert not_found["selection"]["errorCode"] == "COMMON_NOT_FOUND"
+    assert not_found["selection"]["conversation"] is None
     assert not_found["view"]["entry"]["entry_id"] == ENTRY_A
     assert not_found["conversationGets"] == 1, "失败后不得自动重试（无定时器、无补拉）"
     assert not_found["requestsAfterSecondDrive"] == 0, "重复渲染不得重发失败请求"
 
     invalid = observed["invalidParam"]
-    assert invalid["bootstrap"]["conversationErrorCode"] == "CONVERSATION_ID_INVALID"
-    assert invalid["bootstrap"]["conversationPhase"] == "failed"
     assert invalid["view"] == {
         "kind": "conversation-unavailable",
         "entry": {"entry_id": ENTRY_A, "agent_id": AGENT_A, "display_name": "客服助手"},
@@ -1470,16 +1444,12 @@ def test_b277_conversation_cases_keep_explicit_failures_and_restore_cross_entry(
     assert invalid["conversationGets"] == 0, "非法标识不得发出请求"
 
     cross_entry = observed["crossEntry"]
-    assert cross_entry["bootstrap"]["conversationPhase"] == "ready"
-    assert cross_entry["bootstrap"]["conversationOutcome"] == "restored"
-    assert cross_entry["bootstrap"]["conversationErrorCode"] is None
-    assert cross_entry["bootstrap"]["conversationId"] == CONVERSATION_B, (
-        "跨入口来源不是拒绝理由：同用户+Agent 的会话必须恢复为当前选择"
-    )
-    assert cross_entry["bootstrap"]["conversationTitle"] == "另一入口的会话"
+    assert cross_entry["selection"]["errorCode"] is None
+    assert cross_entry["selection"]["conversationId"] == CONVERSATION_B
+    assert cross_entry["selection"]["conversation"]["title"] == "另一入口的会话"
     assert cross_entry["view"]["kind"] == "workspace"
     assert cross_entry["view"]["conversationId"] == CONVERSATION_B
-    assert cross_entry["conversationGets"] == 1
+    assert cross_entry["conversationGets"] == 2
 
 
 def test_b277_entry_failure_retries_independently_without_re_exchanging(
@@ -1490,11 +1460,11 @@ def test_b277_entry_failure_retries_independently_without_re_exchanging(
     assert observed["failedView"] == {"kind": "entry-failed", "errorCode": "INTERNAL_ERROR"}
     assert observed["failedState"]["entryPhase"] == "failed"
     assert observed["failedState"]["entryOutcome"] is None
-    assert observed["failedState"]["conversationPhase"] == "idle"
+    assert observed["failedState"]["entryId"] is None
     assert observed["autoRetried"] == 0, "失败后不得自动重试"
     assert observed["retriedPhase"] == "ready"
     assert observed["retryState"]["entryOutcome"] == "resolved"
-    assert observed["retryState"]["conversationOutcome"] == "new"
+    assert observed["retryState"]["appliedConversation"] is None
     assert observed["retryView"]["kind"] == "workspace"
     assert observed["entryGets"] == 2, "重试必须重新读取入口列表"
     assert observed["configGets"] == 1, "重试不得重新加载配置"
@@ -1511,7 +1481,7 @@ def test_b277_identity_boundary_resets_the_page_and_fences_late_responses(
     assert observed["inFlight"] is True, "会话核属请求必须在飞（才能验证迟到 fence）"
     during = observed["duringFlight"]
     assert during["entryPhase"] == "ready" and during["entryOutcome"] == "resolved"
-    assert during["conversationPhase"] == "loading"
+    assert during["selection"]["loading"] is True
     assert during["entryId"] == ENTRY_A
 
     assert observed["logoutState"] == "anonymous"
@@ -1519,8 +1489,8 @@ def test_b277_identity_boundary_resets_the_page_and_fences_late_responses(
     assert cleared["entryPhase"] == "idle" and cleared["entryOutcome"] is None
     assert cleared["entries"] == []
     assert cleared["entryId"] is None
-    assert cleared["conversationPhase"] == "idle" and cleared["conversationOutcome"] is None
-    assert cleared["conversationId"] is None and cleared["conversationTitle"] is None
+    assert cleared["selection"]["conversationId"] is None
+    assert cleared["selection"]["conversation"] is None
     assert cleared["appliedEntry"] is None and cleared["appliedConversation"] is None, (
         "身份边界必须清空已应用选择（不留给下一主体）"
     )
@@ -1529,13 +1499,14 @@ def test_b277_identity_boundary_resets_the_page_and_fences_late_responses(
 
     late = observed["late"]
     assert late["entryPhase"] == "idle", f"迟到的旧主体响应不得写回状态：{late}"
-    assert late["conversationId"] is None and late["conversationTitle"] is None
+    assert late["selection"]["conversationId"] is None and late["selection"]["conversation"] is None
     assert late["entryId"] is None
     assert observed["neededAfterLogout"] is False, "退出后不得再发起解析"
     assert observed["order"] == [
         "GET /webchat/auth/me",
         "GET /webchat/client-config",
         "GET /webchat/entries",
+        f"GET /webchat/entries/{ENTRY_A}/conversations",
         f"GET /webchat/conversations/{CONVERSATION_A}",
         "POST /webchat/auth/logout",
     ], f"退出只撤本 CHAT 会话，不重发私有读：{observed['order']}"

@@ -183,6 +183,14 @@ def test_b205_history_pages_allow_filtered_seq_gaps_but_fix_the_watermark_and_or
     assert _contract("WebchatHistoryQuery")(page=2, through_seq=9).through_seq == 9
 
 
+def test_history_task_results_cannot_reference_runs_outside_the_visible_page() -> None:
+    with pytest.raises(ValidationError, match="visible run"):
+        _contract("WebchatMessagePage")(
+            items=[_history(1)], page=1, page_size=1, total=1, through_seq=1,
+            task_results={uuid4(): [uuid4()]},
+        )
+
+
 @pytest.mark.parametrize("role", ["SYSTEM", "TOOL", "REASONING"])
 def test_b205_history_cannot_expose_private_model_or_tool_messages(role: str) -> None:
     with pytest.raises(ValidationError, match="role"):

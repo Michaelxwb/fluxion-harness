@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from muad_agent_core.tools import (
     PreparedToolCall,
     ToolDefinition,
     ToolEffect,
     ToolExecutionPipeline,
+    ToolNotFoundError,
     ToolPolicyDecision,
     ToolRegistry,
     ToolResult,
@@ -55,6 +57,19 @@ def _definition(name: str, effect: ToolEffect, retry: ToolRetrySafety) -> ToolDe
         retry_safety=retry,
         handler=handler,
     )
+
+
+def test_optional_lookup_only_resolves_registered_names() -> None:
+    tools = ToolRegistry()
+    definition = _definition("mcp::srv::judge", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)
+    tools.register(definition)
+    alias = tools.model_name_for(definition.name)
+    assert tools.get_by_model_name(alias) is definition
+    assert tools.find(definition.name) is definition
+    for name in (alias, "absent"):
+        assert tools.find(name) is None
+        with pytest.raises(ToolNotFoundError):
+            tools.get(name)
 
 
 def _policy(

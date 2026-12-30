@@ -6,7 +6,6 @@ import json
 import os
 import uuid
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -20,7 +19,6 @@ from muad_agent_core.sandbox import (
     SandboxTimeout,
     SandboxUnavailable,
     WorkspaceLayout,
-    WorkspaceLeaseRecord,
     WorkspaceShellRequest,
     WorkspaceShellResult,
     WorkspaceShellRunner,
@@ -44,36 +42,7 @@ from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.skill_access import SkillPlatformContext
 
-
-class _MemoryMetadata:
-    """仅用于工具层测试的租约记录；数据库/目录契约由 test_workspace_store.py 覆盖。"""
-
-    def __init__(self) -> None:
-        self.records: list[WorkspaceLeaseRecord] = []
-        self.released: list[uuid.UUID] = []
-
-    async def acquire(
-        self,
-        *,
-        tenant_id: str,
-        user_id: str,
-        agent_id: str,
-        execution_id: str,
-        run_id: str,
-        task_id: str,
-        lease_sec: float,
-    ) -> WorkspaceLeaseRecord:
-        record = WorkspaceLeaseRecord(
-            id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
-            execution_id=execution_id,
-            lease_until=datetime.now(UTC) + timedelta(seconds=lease_sec),
-        )
-        self.records.append(record)
-        return record
-
-    async def release(self, lease_id: uuid.UUID) -> None:
-        self.released.append(lease_id)
+from tests.workspace_metadata import MemoryWorkspaceMetadata
 
 
 def test_platform_shell_redacts_literal_cookies_from_output(tmp_path) -> None:
@@ -120,7 +89,7 @@ def _context() -> WorkspaceShellContext:
 
 
 def _tool_set(
-    tmp_path, metadata: _MemoryMetadata, context: WorkspaceShellContext | None = None
+    tmp_path, metadata: MemoryWorkspaceMetadata, context: WorkspaceShellContext | None = None
 ) -> tuple[SkillToolSet, WorkspaceShellContext]:
     active = context or _context()
     layout = WorkspaceLayout(
@@ -151,7 +120,7 @@ def _tool_set(
 
 def test_workspace_shell_is_registered_for_agent_without_skills(tmp_path) -> None:
     """没有 Skill 的 Agent 也拿到 workspace_shell；schema 不接受 skill_key。"""
-    tool_set, _ = _tool_set(tmp_path, _MemoryMetadata())
+    tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata())
     registry = tool_set.registry()
 
     assert [definition.name for definition in registry.list()] == [EXECUTE_TOOL]
@@ -186,7 +155,7 @@ class _CapturingRunner:
 
 async def test_workspace_shell_context_passes_maintenance_flag(tmp_path) -> None:
     context = replace(_context(), quota_exempt=True, locale="en-US")
-    tool_set, _ = _tool_set(tmp_path, _MemoryMetadata(), context)
+    tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata(), context)
     capture = _CapturingRunner()
     tool_set._workspace_shell = capture  # type: ignore[assignment]
 
@@ -208,7 +177,7 @@ async def test_workspace_shell_context_passes_maintenance_flag(tmp_path) -> None
 async def test_workspace_shell_propagates_execution_boundary_facts(
     tmp_path, error: Exception, known: bool
 ) -> None:
-    tool_set, _ = _tool_set(tmp_path, _MemoryMetadata())
+    tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata())
     tool_set._workspace_shell = _FailingRunner(error)  # type: ignore[assignment]
 
     payload = await _invoke_execute(
@@ -231,7 +200,7 @@ async def _invoke_execute(tool_set, arguments, call_id):
 
 async def test_workspace_shell_tool_runs_real_process_and_reports_output_files(tmp_path) -> None:
     """工具 → WorkspaceShellRunner → 真实子进程；租约释放且 output 文件被登记。"""
-    metadata = _MemoryMetadata()
+    metadata = MemoryWorkspaceMetadata()
     tool_set, context = _tool_set(tmp_path, metadata)
     payload = await _invoke_execute(
         tool_set, {"target": "workspace", "command": "printf 'hello'"}, "call-1"
@@ -263,7 +232,7 @@ async def test_workspace_shell_tool_runs_real_process_and_reports_output_files(t
 
 @pytest.mark.integration
 async def test_platform_prelogin_failure_keeps_the_platform_report(tmp_path) -> None:
-    tool_set, _ = _tool_set(tmp_path, _MemoryMetadata())
+    tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata())
     tool_set._workspace_shell = _RejectingPlatformRunner()
     tool_set._platform_context = SkillPlatformContext(
         tenant_id="tenant-shell",
@@ -296,12 +265,9 @@ async def test_platform_shell_reuses_workspace_and_cleans_session(tmp_path) -> N
     from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
 
     async with open_session_chain() as chain:
-        tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
-        tool_set._platform_context = replace(
-            chain.context, tenant_id=context.tenant_id, actor_user_id=context.user_id,
-        )
-        chain.console.tenant_id = context.tenant_id
-        chain.console.actor_user_id = context.user_id
+        context = replace(_context(), tenant_id=chain.tenant_id, user_id=chain.actor_user_id)
+        tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata(), context)
+        tool_set._platform_context = chain.context
         assert [item.name for item in tool_set.registry().list()] == [EXECUTE_TOOL]
         first = await _invoke_execute(
             tool_set, {"target": "workspace", "command": "printf ready > marker.txt"}, "write"
@@ -331,7 +297,7 @@ async def test_workspace_lists_authorized_sessions_with_lazy_host_transport(tmp_
 
     async with open_session_chain() as chain:
         context = replace(_context(), tenant_id=chain.tenant_id, user_id=chain.actor_user_id)
-        tool_set, _ = _tool_set(tmp_path, _MemoryMetadata(), context)
+        tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata(), context)
         tool_set._platform_context = replace(
             chain.context, execution_id=context.run_id, platform_keys=(),
         )
@@ -370,7 +336,7 @@ async def test_workspace_lists_authorized_sessions_with_lazy_host_transport(tmp_
 
 async def test_workspace_shell_tool_maps_invalid_cwd_to_validation_error(tmp_path) -> None:
     """cwd 越出 /workspace 时返回明确错误，不执行命令。"""
-    metadata = _MemoryMetadata()
+    metadata = MemoryWorkspaceMetadata()
     tool_set, _ = _tool_set(tmp_path, metadata)
     payload = await _invoke_execute(
         tool_set, {"target": "workspace", "command": "pwd", "cwd": "/etc"}, "call-cwd"
@@ -382,7 +348,7 @@ async def test_workspace_shell_tool_maps_invalid_cwd_to_validation_error(tmp_pat
 @pytest.mark.parametrize("command", ["", "   "])
 async def test_workspace_shell_tool_rejects_empty_command(tmp_path, command: str) -> None:
     """空命令在工具边界拒绝。"""
-    tool_set, _ = _tool_set(tmp_path, _MemoryMetadata())
+    tool_set, _ = _tool_set(tmp_path, MemoryWorkspaceMetadata())
     payload = await _invoke_execute(
         tool_set, {"target": "workspace", "command": command}, "call-empty"
     )
@@ -390,7 +356,7 @@ async def test_workspace_shell_tool_rejects_empty_command(tmp_path, command: str
 
 async def test_workspace_shell_does_not_register_pre_existing_output_files(tmp_path) -> None:
     """Skill 预先产出的文件不是本次命令的交付物，changed_files 只报新写入。"""
-    tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
+    tool_set, context = _tool_set(tmp_path, MemoryWorkspaceMetadata())
     execution_id = _workspace_execution_id(context.run_id, "call-existing")
     output = (
         tmp_path
@@ -413,7 +379,7 @@ async def test_workspace_shell_does_not_register_pre_existing_output_files(tmp_p
 
 async def test_workspace_shell_rejects_symlinked_deliver_directory(tmp_path) -> None:
     """扫描根 deliverables/<execution_id> 是 symlink 时必须 fail closed。"""
-    tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
+    tool_set, context = _tool_set(tmp_path, MemoryWorkspaceMetadata())
     execution_id = _workspace_execution_id(context.run_id, "call-deliver-link")
     base = (
         tmp_path

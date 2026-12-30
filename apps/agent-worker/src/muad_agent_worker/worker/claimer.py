@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -30,8 +31,7 @@ from sqlalchemy.orm import aliased
 
 from ..application.agentic.suspension import TERMINAL_OPERATION_VALUES
 from ..application.human_interactions import pending_interaction_id
-from ..application.task_events import EntityType, TaskEventType, append_event
-from ..infrastructure.db_clock import database_now
+from ..application.task_events import TaskEventType, transition_with_event
 from ..infrastructure.models.task import TaskExecution, TaskSchedule, TaskScheduleRevision
 from ..metrics import TASK_CLAIM_METRIC, TASK_QUEUE_DEPTH_METRIC, increment, record_gauge
 
@@ -46,7 +46,7 @@ SLOT_STATUSES = (
 #: 才是唯一续接入点；否则问题到期那一刻会被 claim 起跑（等于凭空回答）。
 TIMER_STATUSES = (str(TaskStatus.QUEUED),)
 #: `wait_payload_json.operations[]` 里每个 operation 的终态；**全部**终态才续接（design §3.5.6）。
-#: `LATE` 同样是终态：执行已收口、结果只登记，若把它当"未就绪"会让等待永远悬着。
+#: 单独的迟到记录只留证，带有确切取消事实的迟到记录由合并逻辑转成 CANCELLED。
 WAIT_OPERATION_TERMINAL = tuple(sorted(TERMINAL_OPERATION_VALUES))
 #: 匹配"仍有 operation 没到终态"的 jsonpath，由 `WAIT_OPERATION_TERMINAL` 生成（单一来源）。
 _NON_TERMINAL_OPERATION_PATH = (
@@ -57,6 +57,8 @@ _NON_TERMINAL_OPERATION_PATH = (
 RESUME_REASON_HUMAN = "HUMAN"
 RESUME_REASON_EXTERNAL = "EXTERNAL"
 WAITING = str(TaskStatus.WAITING_EXTERNAL)
+MAX_CLAIM_CANDIDATES = 8
+Moment = datetime | sa.ColumnElement[datetime]
 
 
 class JsonPath(sa.types.UserDefinedType[str]):
@@ -72,7 +74,7 @@ def _jsonpath(path: str) -> Any:
     return sa.cast(sa.literal(path), JsonPath())
 
 
-def _wait_dispatch(moment: datetime) -> Any:
+def _wait_dispatch(moment: Moment) -> sa.ColumnElement[bool]:
     """`WAITING_EXTERNAL` 按 `wait_kind` 分发：三种等待的唤醒源不同，claim 口径也不同。
 
     - `EXTERNAL_POLL`：到 `not_before` 后带 `wait_payload_json.external_ref` 重入，由 Skill 自己轮询；
@@ -101,7 +103,7 @@ def _wait_dispatch(moment: datetime) -> Any:
     )
 
 
-def _claimable_conditions(moment: Any) -> tuple[Any, ...]:
+def _claimable_conditions(moment: Moment) -> tuple[sa.ColumnElement[bool], ...]:
     """可 claim 条件：`task_queue_depth` 与 claim 本身共用同一口径。
 
     `deadline_at > moment` 是 2026-10-06 评审 #8 补上的一格：此前 claim 完全不看
@@ -128,7 +130,7 @@ def _claimable_conditions(moment: Any) -> tuple[Any, ...]:
 _OCCUPANT = aliased(TaskExecution)
 
 
-def _occupants() -> Any:
+def _occupants(execution: type[TaskExecution]) -> sa.sql.selectable.ScalarSelect[int]:
     """同 Schedule 的占槽执行数：正是 `SLOT_STATUSES`，排除候选自身与全部 Child。
 
     `parent_id IS NULL` 排除 Child（Child 的并发由 fan-out 的停放名额管，不占 Schedule 槽）；
@@ -138,19 +140,19 @@ def _occupants() -> Any:
         sa.select(sa.func.count())
         .select_from(_OCCUPANT)
         .where(
-            _OCCUPANT.tenant_id == TaskExecution.tenant_id,
-            _OCCUPANT.schedule_id == TaskExecution.schedule_id,
+            _OCCUPANT.tenant_id == execution.tenant_id,
+            _OCCUPANT.schedule_id == execution.schedule_id,
             _OCCUPANT.parent_id.is_(None),
-            _OCCUPANT.id != TaskExecution.id,
+            _OCCUPANT.id != execution.id,
             _OCCUPANT.status.in_(SLOT_STATUSES),
             _OCCUPANT.is_deleted.is_(False),
         )
-        .correlate(TaskExecution)
+        .correlate(execution)
         .scalar_subquery()
     )
 
 
-def _slot_limit() -> Any:
+def _slot_limit(execution: type[TaskExecution]) -> sa.ColumnElement[int]:
     """同 Schedule **当前 Revision** 的并发上限：`ALLOW_PARALLEL` 取 `max_concurrency`，其余为 1。
 
     上限只有一份来源（Revision `schedule_policy`），不写进 Execution；`ALLOW_PARALLEL` 必须真的
@@ -170,37 +172,101 @@ def _slot_limit() -> Any:
         .select_from(TaskSchedule)
         .join(TaskScheduleRevision, TaskScheduleRevision.id == TaskSchedule.current_revision_id)
         .where(
-            TaskSchedule.id == TaskExecution.schedule_id,
+            TaskSchedule.id == execution.schedule_id,
+            TaskSchedule.tenant_id == execution.tenant_id,
+            TaskScheduleRevision.tenant_id == TaskSchedule.tenant_id,
+            TaskScheduleRevision.schedule_id == TaskSchedule.id,
             TaskSchedule.is_deleted.is_(False),
             TaskScheduleRevision.is_deleted.is_(False),
         )
-        .correlate(TaskExecution)
+        .correlate(execution)
         .scalar_subquery(),
         sa.literal(1),
     )
 
 
-def _slot_available() -> Any:
+def _slot_available(execution: type[TaskExecution] = TaskExecution) -> sa.ColumnElement[bool]:
     """立即任务与 Batch Child 没有 Schedule 槽位；调度任务的占槽数必须低于策略上限。"""
-    return sa.or_(TaskExecution.schedule_id.is_(None), _occupants() < _slot_limit())
+    return sa.or_(execution.schedule_id.is_(None), _occupants(execution) < _slot_limit(execution))
 
 
-def _queue_order() -> tuple[Any, ...]:
-    """调度任务按 `(scheduled_at, create_time)` FIFO；立即任务保持 `(priority, create_time)`。
+# PG 每条语句求值，测试可以固定裁决时刻。
+_CLAIM_TIME = sa.func.coalesce(
+    sa.bindparam("claim_time", type_=sa.DateTime(timezone=True)), sa.func.statement_timestamp(),
+)
 
-    立即任务（用户当场提交、有人在等）先于排队中的调度执行。两组的序互不干扰：调度行的
-    第二键恒为 0（`priority` 不参与调度 FIFO），立即行的第三键恒为空（`scheduled_at` 不参与）。
-    """
-    scheduled = TaskExecution.scheduled_at.is_not(None)
+
+def _ordered_queue() -> sa.Subquery:
+    """先排轻量候选，PG 按序逐行验证槽位，首个可领即停。OFFSET 0 防止关联检查下推到排序前。"""
+    scheduled = TaskExecution.scheduled_at.is_not(None).label("scheduled")
+    priority = sa.case((scheduled, 0), else_=TaskExecution.priority).label("queue_priority")
+    order = scheduled, priority, TaskExecution.scheduled_at, TaskExecution.create_time, TaskExecution.id
     return (
-        scheduled.asc(),
-        sa.case((scheduled, sa.literal(0)), else_=TaskExecution.priority).asc(),
-        TaskExecution.scheduled_at.asc(),
-        TaskExecution.create_time.asc(),
+        select(TaskExecution.tenant_id, TaskExecution.schedule_id, *order)
+        .where(*_claimable_conditions(_CLAIM_TIME))
+        .order_by(*order)
+        .offset(0)
+        .subquery()
     )
 
 
-async def _claimable_depth(session: AsyncSession, moment: Any) -> int:
+_QUEUE = _ordered_queue()
+_CANDIDATE = aliased(TaskExecution, _QUEUE)
+_PREFILTER = (
+    select(_CANDIDATE.id, _CANDIDATE.tenant_id, _CANDIDATE.schedule_id)
+    .where(_slot_available(_CANDIDATE))
+    .order_by(_QUEUE.c.scheduled, _QUEUE.c.queue_priority, _CANDIDATE.scheduled_at,
+              _CANDIDATE.create_time, _CANDIDATE.id)
+    .limit(1)
+)
+_NEXT_QUEUED = (
+    select(TaskExecution.not_before)
+    .where(
+        TaskExecution.status.in_(TIMER_STATUSES),
+        TaskExecution.not_before > _CLAIM_TIME,
+        TaskExecution.deadline_at > TaskExecution.not_before,
+        TaskExecution.is_deleted.is_(False),
+        TaskExecution.cancel_requested.is_(False),
+    )
+    .order_by(TaskExecution.not_before)
+    .limit(1)
+    .scalar_subquery()
+)
+
+
+def _with_idle_delay(query: sa.Select[tuple[uuid.UUID, str, uuid.UUID | None]]) -> sa.Select[
+    tuple[uuid.UUID, str, uuid.UUID | None, float]
+]:
+    """空轮才通过已有状态、not_before 索引取最近重试或预排时间。"""
+    head = query.subquery()
+    delay = sa.case((head.c.id.is_(None), sa.extract("epoch", _NEXT_QUEUED - _CLAIM_TIME)))
+    return select(head.c.id, head.c.tenant_id, head.c.schedule_id, sa.cast(delay, sa.Float)).select_from(
+        select(1).subquery().outerjoin(head, sa.true())
+    )
+
+
+_FIRST_CLAIM = _with_idle_delay(_PREFILTER)
+_LOCK_EXECUTION = (
+    select(TaskExecution)
+    .where(
+        TaskExecution.id == sa.bindparam("execution_id"),
+        TaskExecution.tenant_id == sa.bindparam("tenant_id"),
+        TaskExecution.schedule_id.is_not_distinct_from(sa.bindparam("schedule_id", type_=sa.Uuid())),
+        *_claimable_conditions(_CLAIM_TIME),
+    ).with_for_update(skip_locked=True)
+)
+_RECHECK_SCHEDULE = (
+    select(_CLAIM_TIME).select_from(TaskExecution)
+    .where(
+        TaskExecution.id == sa.bindparam("execution_id"),
+        TaskExecution.tenant_id == sa.bindparam("tenant_id"),
+        _slot_available(),
+    )
+)
+_RECHECK_IMMEDIATE = select(_CLAIM_TIME)
+
+
+async def _claimable_depth(session: AsyncSession, moment: Moment) -> int:
     depth = await session.scalar(
         select(sa.func.count())
         .select_from(TaskExecution)
@@ -226,23 +292,30 @@ class TaskClaimer:
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or SharedSettings()
+        self._next_check: float | None = None
+
+    def idle_delay(self) -> float:
+        """仅影响本领取循环的有界等待，不作为领取资格。"""
+        fallback = self._settings.worker_poll_interval_sec
+        if self._next_check is None:
+            return fallback
+        return min(fallback, max(0.0, self._next_check - time.monotonic()))
 
     async def claim_one(self, instance_id: str, *, now: datetime | None = None) -> TaskExecution | None:
-        """领取一条可执行 Task：期限/可等待窗口按 PG 时钟判定（`now` 仅测试注入）。"""
-        async with self._session_factory() as session:
-            async with session.begin():
-                claimed_at = now if now is not None else await database_now(session)
-                candidate = await self._prefilter(session, claimed_at)
+        """抢空就结束事务，轮内跳过同一计划，立即任务只跳过被锁行。"""
+        self._next_check = None
+        skipped: list[ClaimCandidate] = []
+        for _ in range(MAX_CLAIM_CANDIDATES):
+            async with self._session_factory() as session, session.begin():
+                candidate = await self._prefilter(session, now, skipped)
                 if candidate is None:
                     return None
-                claimed = await self._claim_candidate(session, candidate, claimed_at, instance_id)
-                if claimed is None:
-                    return None
-                task, resume_reason = claimed
-                await self._append_claimed(session, task, claimed_at, instance_id, resume_reason)
-                await session.flush()
-        increment(TASK_CLAIM_METRIC)
-        return task
+                task = await self._claim_candidate(session, candidate, now, instance_id)
+            if task is not None:
+                increment(TASK_CLAIM_METRIC)
+                return task
+            skipped.append(candidate)
+        return None
 
     async def sample_queue_depth(self, *, now: datetime | None = None) -> int:
         """周期采样可领取深度；单语句合并 PG 时钟，与领取事务独立，失败不伪造零值。"""
@@ -252,129 +325,89 @@ class TaskClaimer:
         record_gauge(TASK_QUEUE_DEPTH_METRIC, float(depth))
         return depth
 
-    async def _prefilter(self, session: AsyncSession, moment: datetime) -> ClaimCandidate | None:
-        """无锁预筛（**不**是正确性保证）：只挑一条"看起来领得到"的候选。
-
-        占槽计数与等待分发都写进 SQL，被挡住的队头不会被选中——否则一个 QUEUE Schedule 的
-        排队头部会每拍都被选中、空转，把别的 Schedule 挤在后面。
-        """
-        row = (
-            await session.execute(
-                sa.select(
-                    TaskExecution.id,
-                    TaskExecution.tenant_id,
-                    TaskExecution.schedule_id,
-                )
-                .where(*_claimable_conditions(moment), _slot_available())
-                .order_by(*_queue_order())
-                .limit(1)
-            )
-        ).one_or_none()
-        if row is None:
-            return None
-        return ClaimCandidate(id=row[0], tenant_id=row[1], schedule_id=row[2])
+    async def _prefilter(
+        self, session: AsyncSession, now: datetime | None, skipped: list[ClaimCandidate],
+    ) -> ClaimCandidate | None:
+        """只取锁序所需的候选身份，随预筛语句取时。"""
+        query = _PREFILTER
+        schedules = [item.schedule_id for item in skipped if item.schedule_id is not None]
+        immediate = [item.id for item in skipped if item.schedule_id is None]
+        if schedules:
+            query = query.where(sa.or_(
+                _CANDIDATE.schedule_id.is_(None), _CANDIDATE.schedule_id.not_in(schedules),
+            ))
+        if immediate:
+            query = query.where(_CANDIDATE.id.not_in(immediate))
+        stmt = _with_idle_delay(query) if skipped else _FIRST_CLAIM
+        start = time.monotonic()
+        task_id, tenant_id, schedule_id, delay = (await session.execute(stmt, {"claim_time": now})).one()
+        if task_id is not None:
+            return ClaimCandidate(task_id, tenant_id, schedule_id)
+        if delay is not None:
+            self._next_check = start + delay
+        return None
 
     async def _claim_candidate(
-        self,
-        session: AsyncSession,
-        candidate: ClaimCandidate,
-        moment: datetime,
-        instance_id: str,
-    ) -> tuple[TaskExecution, str | None] | None:
-        """锁内复检并改状态：**先 Schedule 再 Execution**（design §3.3.12 的固定锁序）。
-
-        Schedule 行锁同时承担两件事：让同一 Schedule 的占槽计数在复检期间冻结（终态/回收/取消
-        都在这把锁下改占槽集），并让两个同时通过预筛的 Worker 串行化。取不到行或复检不过就
-        返回 None——本轮不领，候选保持原状。
-        """
+        self, session: AsyncSession, candidate: ClaimCandidate, now: datetime | None, instance_id: str,
+    ) -> TaskExecution | None:
+        """按 Schedule → Execution 跳锁，全部锁定后的新语句才可判定资格和起租。"""
         if candidate.schedule_id is not None:
-            locked = await session.scalar(
-                sa.select(TaskSchedule.id)
-                .where(
+            schedule = await session.scalar(
+                select(TaskSchedule.id).where(
                     TaskSchedule.id == candidate.schedule_id,
                     TaskSchedule.tenant_id == candidate.tenant_id,
                     TaskSchedule.is_deleted.is_(False),
-                )
-                .with_for_update()
+                ).with_for_update(skip_locked=True)
             )
-            if locked is None:
+            if schedule is None:
                 return None
-            if not await self._slot_available_for(session, candidate.id):
-                return None
-        task = (
-            await session.execute(
-                sa.select(TaskExecution)
-                .where(TaskExecution.id == candidate.id, *_claimable_conditions(moment))
-                .with_for_update(skip_locked=True)
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        params = {
+            "execution_id": candidate.id, "tenant_id": candidate.tenant_id,
+            "schedule_id": candidate.schedule_id, "claim_time": now,
+        }
+        task: TaskExecution | None = await session.scalar(_LOCK_EXECUTION, params)
         if task is None:
             return None
-        return task, self._transition(task, moment, instance_id)
-
-    async def _slot_available_for(self, session: AsyncSession, task_id: uuid.UUID) -> bool:
-        """锁内复核占槽数：`NOT EXISTS` 预筛单独挡不住两个同时通过的 Worker。"""
-        available = await session.scalar(
-            sa.select(_slot_available()).select_from(TaskExecution).where(TaskExecution.id == task_id)
-        )
-        return bool(available)
-
-    def _transition(self, task: TaskExecution, moment: datetime, instance_id: str) -> str | None:
-        """QUEUED/WAITING → RUNNING：真实重试计 attempt，Human/External 续接只计 resume_count。
-
-        Human 续接的识别靠回答事务留下的一次性标记（`wait_payload_json.human_interaction_id`）：
-        `resume_count` 已经在回答事务里加过，这里只消费标记、不重复计数，也**不消耗 attempt**。
-        标记消费后 row 回到普通 QUEUED，后续失败重试按真实重试计预算。
-        """
-        resume_reason = {WAITING: RESUME_REASON_EXTERNAL}.get(task.status)
-        human_resume = task.status == str(TaskStatus.QUEUED) and pending_interaction_id(
-            task.wait_payload_json
-        ) is not None
-        if human_resume:
-            resume_reason = RESUME_REASON_HUMAN
-            task.wait_payload_json = None
-        task.status = str(TaskStatus.RUNNING)
-        task.lease_epoch += 1
-        task.lease_owner = instance_id
-        task.lease_until = moment + timedelta(seconds=self._settings.task_lease_sec)
-        task.heartbeat_at = moment
-        # 状态不再是 WAITING_EXTERNAL；`wait_payload_json` 留着给执行器读 external_ref
-        # （轮询续接靠它找回上次的外部句柄），不再是"等待中"的标记。
-        task.wait_kind = None
-        if resume_reason is None:
-            task.attempt += 1
-        else:
-            if not human_resume:
-                task.resume_count += 1
-            task.last_resume_reason = resume_reason
-        # 只在首次开始执行时写一次；reclaim/续接都不得清空（"未开始"用 `started_at IS NULL`）。
-        if task.started_at is None:
-            task.started_at = moment
-        task.update_time = moment
-        return resume_reason
-
-    async def _append_claimed(
-        self,
-        session: AsyncSession,
-        task: TaskExecution,
-        moment: datetime,
-        instance_id: str,
-        resume_reason: str | None,
-    ) -> None:
-        await append_event(
-            session,
-            tenant_id=task.tenant_id,
-            entity_type=EntityType.EXECUTION,
-            entity_id=task.id,
-            event_type=TaskEventType.CLAIMED,
-            occurred_at=moment,
-            payload={
-                "lease_owner": instance_id,
-                "lease_epoch": task.lease_epoch,
-                "attempt": task.attempt,
+        # 锁内状态和等待水位不再变化。只有时间与并发名额要由新语句裁决。
+        check = _RECHECK_IMMEDIATE if candidate.schedule_id is None else _RECHECK_SCHEDULE
+        claimed_at: datetime | None = await session.scalar(check, params)
+        if claimed_at is None or task.deadline_at <= claimed_at or task.cancel_requested:
+            return None
+        values, reason = self._transition(task, claimed_at, instance_id)
+        event = await transition_with_event(
+            session, task, values=values, conditions=(TaskExecution.status == task.status,),
+            event_type=TaskEventType.CLAIMED, moment=claimed_at,
+            payload=lambda: {
+                "lease_owner": instance_id, "lease_epoch": task.lease_epoch, "attempt": task.attempt,
                 "resume_count": task.resume_count,
                 "lease_until": task.lease_until.isoformat() if task.lease_until else None,
-                "resume_reason": resume_reason,
+                "resume_reason": reason,
             },
         )
+        return task if event is not None else None
+
+    def _transition(
+        self, task: TaskExecution, moment: datetime, instance_id: str,
+    ) -> tuple[dict[str, object], str | None]:
+        """续接不消耗业务重试。人工回答已计续接次数，其标记只消费一次。"""
+        reason = RESUME_REASON_EXTERNAL if task.status == WAITING else None
+        values: dict[str, object] = {
+            "status": str(TaskStatus.RUNNING), "lease_epoch": task.lease_epoch + 1,
+            "lease_owner": instance_id,
+            "lease_until": moment + timedelta(seconds=self._settings.task_lease_sec),
+            "heartbeat_at": moment, "wait_kind": None, "update_time": moment,
+        }
+        if task.status == str(TaskStatus.QUEUED) and pending_interaction_id(
+            task.wait_payload_json
+        ) is not None:
+            reason = RESUME_REASON_HUMAN
+            values["wait_payload_json"] = None
+        if reason is None:
+            values["attempt"] = task.attempt + 1
+        else:
+            if reason == RESUME_REASON_EXTERNAL:
+                values["resume_count"] = task.resume_count + 1
+            values["last_resume_reason"] = reason
+        if task.started_at is None:
+            values["started_at"] = moment
+        return values, reason

@@ -6,12 +6,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from httpx import AsyncClient
 from muad_agent_worker.application.task_service import TaskService
+from muad_agent_worker.infrastructure.db import get_engine
 from muad_agent_worker.infrastructure.models.task import (
     DeliveryRoute,
     TaskDelivery,
     TaskExecution,
 )
 from muad_agent_worker.main import app
+from muad_agent_worker.worker.claimer import TaskClaimer
 from muad_api import AppError
 from muad_contracts import CompletionMode, DeliveryRouteInput, RuntimeOperationInput
 from muad_contracts.platform_settings import (
@@ -29,6 +31,7 @@ from agent_worker.helpers import (
     persist_task,
     sample_route,
 )
+from tests.sql_capture import capture_sql
 
 
 async def _delivery_row(tenant: TenantContext, task_id: uuid.UUID) -> TaskDelivery | None:
@@ -59,6 +62,33 @@ async def test_create_dedupes_by_idempotency_key(tenant: TenantContext) -> None:
     assert await _task_count(tenant, tenant.tenant_id) == 1
     events = await fetch_events(tenant, first.id)
     assert [event.event_type for event in events] == ["QUEUED"]
+
+
+@pytest.mark.parametrize("with_route", [False, True])
+async def test_execution_lookup_respects_committed_soft_delete(
+    tenant: TenantContext, with_route: bool,
+) -> None:
+    payload = create_task_payload(tenant, with_route=with_route)
+    async with tenant.session_factory() as writer, tenant.session_factory() as reader:
+        original = await TaskService(writer, tenant.settings).create(payload)
+        await writer.commit()
+        original_id = original.id
+        original.is_deleted = True
+        await writer.flush()
+        service = TaskService(reader, tenant.settings)
+        with capture_sql(get_engine(), "FROM task.task_execution") as reads:
+            visible = await service.create(payload)
+            assert visible.id == original_id
+            await writer.commit()
+            replacement = await service.create(payload)
+            assert replacement.id != original_id
+            assert (await service.create(payload)).id == replacement.id
+        lookups = [sql.lower() for sql in reads if "task_execution.idempotency_key =" in sql]
+        assert len(lookups) == 3
+        assert all("task_execution.is_deleted = false" in sql for sql in lookups)
+        await reader.commit()
+    assert await _task_count(tenant, tenant.tenant_id) == 2
+    assert [event.event_type for event in await fetch_events(tenant, replacement.id)] == ["QUEUED"]
 
 
 async def test_create_reuses_delivery_route(tenant: TenantContext) -> None:
@@ -258,6 +288,49 @@ async def test_list_filters_and_pagination(tenant: TenantContext) -> None:
         assert len(second_page) == 1
 
 
+async def test_list_scopes_both_page_and_count_before_offset(tenant: TenantContext) -> None:
+    end = datetime.now(UTC)
+    start, deadline = end - timedelta(minutes=1), end + timedelta(hours=1)
+    oldest = await persist_task(tenant, create_time=start, deadline_at=deadline)
+    await persist_task(tenant, create_time=end, deadline_at=deadline, skill_id=oldest.skill_id)
+    await persist_task(tenant, create_time=end, deadline_at=deadline)
+    await persist_task(tenant, create_time=end, deadline_at=deadline + timedelta(seconds=1),
+                       skill_id=oldest.skill_id)
+    async with tenant.session_factory() as session:
+        service = TaskService(session, tenant.settings)
+        items, total = await service.list(
+            tenant.tenant_id, skill_id=oldest.skill_id, start_time=start, end_time=end,
+            deadline_from=deadline, deadline_to=deadline, page=2, page_size=1,
+        )
+        assert total == 2 and [row.id for row in items] == [oldest.id]
+        fragment = str(oldest.id)[:13].upper()
+        with capture_sql(get_engine()) as reads:
+            found, count = await service.list(tenant.tenant_id, keyword=f"  {fragment}_%  ")
+        assert count == 1 and [row.id for row in found] == [oldest.id]
+        assert len(reads) == 2 and all("ILIKE" in sql and fragment not in sql for sql in reads)
+        assert await service.list(
+            tenant.tenant_id, agent_id=oldest.agent_id, agent_ids=(uuid.uuid4(),)
+        ) == ([], 0)
+
+
+async def test_page_template_rebinds_tenant_actor_and_grants(tenant: TenantContext) -> None:
+    first = await persist_task(tenant)
+    second = await persist_task(tenant)
+    foreign = f"other-{uuid.uuid4()}"
+    async with tenant.session_factory() as session:
+        service = TaskService(session, tenant.settings)
+        for scope, actor, agents, expected in (
+            (tenant.tenant_id, first.actor_user_id, (first.agent_id,), [first.id]),
+            (foreign, first.actor_user_id, (first.agent_id,), []),
+            (tenant.tenant_id, second.actor_user_id, (first.agent_id,), []),
+            (tenant.tenant_id, second.actor_user_id, (first.agent_id, second.agent_id), [second.id]),
+            (tenant.tenant_id, first.actor_user_id, (), []),
+            (tenant.tenant_id, first.actor_user_id, (first.agent_id,), [first.id]),
+        ):
+            items, total = await service.list(scope, actor_user_id=actor, agent_ids=agents)
+            assert total == len(expected) and [row.id for row in items] == expected
+
+
 async def test_snapshot_required_keys_are_enforced(tenant: TenantContext) -> None:
     """快照缺少必需版本键时拒绝创建（设计 §3.3.3）。"""
     payload = create_task_payload(tenant, idempotency_key="snap-missing")
@@ -326,7 +399,7 @@ async def test_snapshot_is_stored_verbatim(tenant: TenantContext) -> None:
 async def test_runtime_operation_preserves_the_frozen_egress_snapshot(
     tenant: TenantContext, egress_enabled: bool,
 ) -> None:
-    from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
     class SettingsClient:
         async def fetch_snapshot(self, **kwargs):
@@ -356,7 +429,8 @@ class _FailingNotifier:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def notify(self) -> None:
+    async def notify(self, purpose: str) -> None:
+        assert purpose == "1"
         self.calls += 1
         raise RuntimeError("redis unavailable")
 
@@ -373,7 +447,13 @@ async def test_wakeup_hint_failure_does_not_lose_task(
             "/internal/tasks", json=payload, headers=internal_service_headers(tenant.tenant_id)
         )
         assert response.status_code == 200, response.text
-        assert notifier.calls >= 1, "提交后应尝试发布 wakeup hint"
+        task = await TaskClaimer(tenant.session_factory, tenant.settings).claim_one("poller")
+        assert task is not None and str(task.id) == response.json()["data"]["task_id"]
+        replay = await client.post(
+            "/internal/tasks", json=payload, headers=internal_service_headers(tenant.tenant_id),
+        )
+        assert replay.status_code == 200 and replay.json()["data"] == response.json()["data"]
+        assert notifier.calls == 1, "提示失败也只允许首次提交尝试唤醒"
         assert await _task_count(tenant, tenant.tenant_id) == 1
     finally:
         app.state.wakeup_notifier = None
@@ -393,7 +473,7 @@ async def _task_count(tenant: TenantContext, tenant_id: str) -> int:
 
 
 async def test_task_creation_freezes_egress_activation_from_trusted_settings(tenant: TenantContext):
-    from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+    from muad_contracts.platform_settings import PlatformSettingsSnapshot
     class SettingsClient:
         calls = 0
         async def fetch_snapshot(self, **kwargs):

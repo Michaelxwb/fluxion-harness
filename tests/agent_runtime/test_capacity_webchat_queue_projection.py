@@ -63,10 +63,6 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import (
-    NullPlatformSettingsClient,
-    PlatformSettingsSnapshot,
-)
 from muad_agent_runtime.application.run_service import (
     RunService,
     RunStart,
@@ -97,6 +93,7 @@ from muad_contracts import (
     SkillExecutionMode,
 )
 from muad_contracts.model_pool import derive_model_key_resource_id
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_contracts.webchat import WebchatActiveRun, WebchatExecutionStatus
 from muad_contracts.webchat_events import WebchatStageEvent, parse_public_event
 from redis.asyncio import Redis
@@ -652,6 +649,42 @@ async def test_b236_creation_persists_waiting_runtime_stage_with_its_event_atomi
 # --------------------------------------------------------------------------------------
 
 
+async def _assert_claim_after_unlock(engine: AsyncEngine, tenant: TenantContext, run_id: uuid.UUID) -> None:
+    async def claim() -> RunRecord | None:
+        return await claim_continuation(
+            get_session_factory(), instance_id=INSTANCE_ID, lease_sec=60, run_id=run_id,
+        )
+
+    # 跳锁时不能提前清投影或写阶段事件。释放后重新领取，二者须同事务提交。
+    async with _held_row_lock(
+        engine,
+        "SELECT id FROM runtime.run_record WHERE tenant_id = :tenant AND id = :id FOR UPDATE",
+        id=run_id, tenant=tenant.tenant_id,
+    ):
+        assert await asyncio.wait_for(claim(), 3) is None
+        blocked = await _read_run(tenant.tenant_id, run_id)
+        assert blocked["status"] == "CREATED" and blocked["queue_stage"] == QUEUE_STAGE_WAITING_RUNTIME
+        assert blocked["execution_epoch"] == 0 and blocked["lease_owner"] is None
+        assert len(await _stage_events(tenant.tenant_id, run_id)) == 1
+    claimed = await claim()
+    assert claimed is not None and str(claimed.status) == "RUNNING"
+
+    row = await _read_run(tenant.tenant_id, run_id)
+    assert row["status"] == "RUNNING" and row["queue_stage"] is None
+    assert row["execution_epoch"] == 1 and row["lease_owner"] == INSTANCE_ID
+    stages = await _stage_events(tenant.tenant_id, run_id)
+    assert [event["payload_json"]["stage"] for event in stages] == [
+        QUEUE_STAGE_WAITING_RUNTIME,
+        "RUNNING",
+    ]
+    projected = await _assert_entries_agree(
+        tenant.tenant_id, run_id, expect_stage="RUNNING"
+    )
+    assert projected.started_at == row["start_time"]
+    active = WebchatActiveRun(id=run_id, status=row["status"], execution_status=projected)
+    assert active.execution_status.stage == "RUNNING"
+
+
 async def test_b236_claim_ends_the_queue_and_projects_running_in_one_transaction(
     projection_tenant: TenantContext,
     resolved: ResolveDefinitionResponse,
@@ -693,41 +726,7 @@ async def test_b236_claim_ends_the_queue_and_projects_running_in_one_transaction
             await asyncio.sleep(0.05)
         assert supervisor.free_slots == 1
 
-        # 行锁阻塞期间：Run 行仍是 CREATED、阶段事件仍只有 WAITING_RUNTIME（同一事务）。
-        async with _held_row_lock(
-            engine,
-            "SELECT id FROM runtime.run_record WHERE id = :id FOR UPDATE",
-            id=second.run_id,
-        ):
-            claim_task: asyncio.Task[RunRecord | None] = asyncio.create_task(
-                claim_continuation(
-                    get_session_factory(),
-                    instance_id=INSTANCE_ID,
-                    lease_sec=60,
-                    run_id=second.run_id,
-                )
-            )
-            await _wait_for_lock_waiters(engine, like="%runtime.run_record%")
-            blocked = await _read_run(tenant.tenant_id, second.run_id)
-            assert blocked["status"] == "CREATED" and blocked["queue_stage"] is not None
-            assert len(await _stage_events(tenant.tenant_id, second.run_id)) == 1
-        claimed = await claim_task
-        assert claimed is not None and str(claimed.status) == "RUNNING"
-
-        row = await _read_run(tenant.tenant_id, second.run_id)
-        assert row["status"] == "RUNNING" and row["queue_stage"] is None
-        assert row["execution_epoch"] == 1 and row["lease_owner"] == INSTANCE_ID
-        stages = await _stage_events(tenant.tenant_id, second.run_id)
-        assert [event["payload_json"]["stage"] for event in stages] == [
-            QUEUE_STAGE_WAITING_RUNTIME,
-            "RUNNING",
-        ]
-        projected = await _assert_entries_agree(
-            tenant.tenant_id, second.run_id, expect_stage="RUNNING"
-        )
-        assert projected.started_at == row["start_time"]
-        active = WebchatActiveRun(id=second.run_id, status=row["status"], execution_status=projected)
-        assert active.execution_status.stage == "RUNNING"
+        await _assert_claim_after_unlock(engine, tenant, second.run_id)
     finally:
         gated_executor.release()
         await supervisor.close()

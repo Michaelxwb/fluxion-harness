@@ -126,11 +126,12 @@ def test_normal_load_skill_result_clears_the_tool_failure_counter() -> None:
     assert not state.identical_failures
 
 
-def test_trusted_operation_identity_takes_precedence_over_the_target() -> None:
+def test_safe_reentry_needs_matching_contract_key_and_targets() -> None:
     targets = frozenset({"platform:a"})
     signal = FailureSignal(
         tool="write", business_status="UNKNOWN", outcome_known=False,
         external_started=True, write_targets=targets, write_operation_key="order:42",
+        retry_safety="IDEMPOTENT",
     )
 
     state = update_failure_state(FailureState(), signal, max_identical_failures=2)
@@ -140,8 +141,16 @@ def test_trusted_operation_identity_takes_precedence_over_the_target() -> None:
         restored, targets, "order:42", fallback_target="tool:write"
     )
     assert has_unverified_write(restored, targets, None, fallback_target="tool:write")
-    assert not has_unverified_write(
+    assert has_unverified_write(
         restored, targets, "order:43", fallback_target="tool:write"
+    )
+    assert has_unverified_write(
+        restored, frozenset({"platform:b"}), "order:42",
+        fallback_target="tool:write", retry_safety="IDEMPOTENT",
+    )
+    untrusted = record_unverified_write(FailureState(), targets, "order:42", fallback_target="tool:write")
+    assert has_unverified_write(
+        untrusted, targets, "order:42", fallback_target="tool:write", retry_safety="IDEMPOTENT",
     )
     assert not has_unverified_write(
         restored,
@@ -150,6 +159,21 @@ def test_trusted_operation_identity_takes_precedence_over_the_target() -> None:
         fallback_target="tool:write",
         retry_safety="IDEMPOTENT",
     )
+
+
+def test_different_write_with_same_key_cannot_clear_a_restored_operation() -> None:
+    original = record_unverified_write(
+        FailureState(), frozenset({"platform:a"}), "order:42", fallback_target="tool:write",
+        retry_safety="IDEMPOTENT",
+    )
+    restored = FailureState.from_payload(original.as_payload())
+    updated = update_failure_state(
+        restored,
+        replace(_success(), write_operation_key="order:42", write_targets=frozenset({"platform:b"})),
+        max_identical_failures=2,
+    )
+    assert updated.unknown_write_operations == original.unknown_write_operations
+    assert updated.idempotent_operations == frozenset({"order:42"})
 
 
 def test_trusted_success_clears_the_same_operation_key() -> None:
@@ -1010,3 +1034,18 @@ def test_ordinary_failure_before_output_failure_resolves_in_either_success_order
         assert state.failure_pending is False
         assert state.pending_ordinary_failure is None
         assert state.pending_output_failures == ()
+
+
+def test_unknown_mcp_source_blocks_other_entry_on_same_server_after_recovery() -> None:
+    server = frozenset({"mcp:crm"})
+    state = record_unverified_write(
+        FailureState(), server, None, fallback_target="mcp::crm::create"
+    )
+    restored = FailureState.from_payload(state.as_payload())
+    assert unverified_write_sources(
+        restored, server, "other", fallback_target="mcp::crm::update"
+    ) == frozenset()
+    assert has_unverified_write(restored, server, None, fallback_target="mcp::crm::update")
+    assert not has_unverified_write(
+        restored, frozenset({"mcp:stock"}), None, fallback_target="mcp::stock::update"
+    )

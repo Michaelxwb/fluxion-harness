@@ -104,7 +104,8 @@ def test_smoke_report_summarize_reads_load_report_without_recomputing() -> None:
         wall_seconds=lambda: 41.5,
         admission_latency=lambda: _Summary(),
         first_delta_latency=lambda: None,
-        notification_latency=lambda: None,
+        notification_metrics=lambda: {"submit_to_notification_ms": None},
+        missing_notifications=1,
         system_error_ratio=lambda: 0.0,
         failure_counts=lambda: {},
         max_connections_total=55,
@@ -124,9 +125,30 @@ def test_smoke_report_summarize_reads_load_report_without_recomputing() -> None:
         "max": 30.0,
     }
     assert payload["first_delta_ms"] is None
-    assert payload["notification_ms"] is None
+    assert payload["submit_to_notification_ms"] is None and payload["missing_notifications"] == 1
     assert payload["postgres"]["commits_per_sec"] == 91.5
     assert "unit_metrics" not in payload
 
     full = smoke_report.summarize(report, include_unit_metrics=True)
     assert full["unit_metrics"]["agent-runtime"]["run_persist_event_seconds_sum"] == 1.0
+
+
+def test_smoke_environment_marks_unavailable_sources_without_leaking_urls(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import redis
+
+    monkeypatch.setenv("DATABASE_URL", "private-db-url")
+    monkeypatch.setenv("REDIS_URL", "private-redis-url")
+    monkeypatch.setattr(smoke_report, "_pg_metadata", AsyncMock(side_effect=OSError("private-db-url")))
+    client = MagicMock()
+    client.info.return_value = None
+    monkeypatch.setattr(redis.Redis, "from_url", MagicMock(return_value=client))
+    assert smoke_report._environment_metadata() == {
+        "pg_version": "", "pg_block_size": 0, "redis_version": "", "redis_role": "",
+    }
+    client.close.assert_called_once()
+    assert "smoke_postgres_unavailable" in caplog.text and "smoke_redis_unavailable" in caplog.text
+    assert "private-" not in caplog.text

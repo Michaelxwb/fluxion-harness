@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -663,15 +664,28 @@ def _is_failure_status_test(node: ast.AST) -> bool:
     return _status_compare(node)[1] == "failure"
 
 
-def _failure_if_branches(tree) -> list[tuple[ast.If, list[ast.AST]]]:
+def _writes_failure_envelope(body: list[ast.stmt]) -> bool:
+    # Look only at direct writes. Nested handlers and conditionals own their failures.
+    for statement in body:
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+            continue
+        payload = _stderr_payload_expr(statement.value)
+        if payload is not None:
+            assignments = _local_dict_assignments(body, statement.value)
+            if _stderr_payload_kind(payload, assignments) == "envelope":
+                return True
+    return False
+
+
+def _failure_if_branches(tree: ast.AST) -> list[tuple[ast.If, list[ast.AST]]]:
     branches: list[tuple[ast.If, list[ast.AST]]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.If):
             continue
         _kind, result = _status_compare(node.test)
-        if result == "failure":
+        if result == "failure" or _writes_failure_envelope(node.body):
             branches.append((node, list(node.body)))
-        elif result == "success" and node.orelse:
+        if node.orelse and (result == "success" or _writes_failure_envelope(node.orelse)):
             branches.append((node, list(node.orelse)))
     return branches
 
@@ -1006,14 +1020,22 @@ def _stderr_payload_expr(call: ast.Call):
         if file_keyword is None or _call_name(file_keyword.value) != "sys.stderr":
             return None
         return call.args[0] if call.args else None
-    if name == "sys.stderr.write":
-        return call.args[0] if call.args else None
+    if name == "sys.stderr.write" and call.args:
+        expr = call.args[0]
+        if (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)
+                and isinstance(expr.right, ast.Constant) and expr.right.value == "\n"):
+            return expr.left
+        return expr
     return None
 
 
-def _local_dict_assignments(nodes) -> dict[str, ast.Dict]:
+def _local_dict_assignments(nodes: Iterable[ast.AST], before: ast.Call) -> dict[str, ast.Dict]:
     assignments: dict[str, ast.Dict] = {}
     for node in nodes:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        if (node.lineno, node.col_offset) >= (before.lineno, before.col_offset):
+            continue
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
             for target in node.targets:
                 if isinstance(target, ast.Name):
@@ -1294,7 +1316,7 @@ def _helper_analysis(
         if expr is None:
             delegates[name] = last.func.id
         else:
-            local_dicts = _local_dict_assignments(scopes[name])
+            local_dicts = _local_dict_assignments(scopes[name], last)
             helpers[name] = _assess_envelope_expr(expr, local_dicts)
             kinds[name] = _stderr_payload_kind(expr, local_dicts)
 
@@ -1330,6 +1352,15 @@ def _handler_only_reraises(handler: ast.ExceptHandler) -> bool:
     )
 
 
+def _plain_stderr_text(expr: ast.AST) -> bool:
+    if not isinstance(expr, ast.Constant) or not isinstance(expr.value, str):
+        return False
+    try:
+        return not isinstance(json.loads(expr.value), dict)
+    except ValueError:
+        return True
+
+
 def _failure_stderr_outputs(nodes, helpers):
     outputs = []
     for node in nodes:
@@ -1346,6 +1377,9 @@ def _failure_stderr_outputs(nodes, helpers):
                     (child.lineno, child.col_offset, "helper", child, helpers[child.func.id])
                 )
     outputs.sort(key=lambda item: (item[0], item[1]))
+    # The runtime reads the last JSON object, ignoring trailing plain log lines.
+    while len(outputs) > 1 and outputs[-1][2] == "direct" and _plain_stderr_text(outputs[-1][4]):
+        outputs.pop()
     return outputs
 
 
@@ -1412,7 +1446,7 @@ def _check_failures(path: Path, target: Path, tree: ast.AST, parents: dict) -> l
             status, detail = payload
         else:
             assignments = _local_dict_assignments(
-                [child for statement in nodes for child in ast.walk(statement)]
+                (child for statement in nodes for child in ast.walk(statement)), node,
             )
             intent = _stderr_payload_kind(payload, assignments)
             status, detail = _assess_envelope_expr(payload, assignments)

@@ -6,6 +6,7 @@ E-03 边界：Console 查询参数校验→真实 PostgreSQL。
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -15,11 +16,17 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from muad_console_platform.infrastructure.db import get_session_factory
+from muad_console_platform.infrastructure.db import get_engine, get_session_factory
+from muad_console_platform.infrastructure.repositories.audit_query_repository import (
+    AuditQueryFilters,
+    AuditQueryRepository,
+)
 from sqlalchemy import TextClause, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from console_platform.conftest import TenantContext, delete_login_audit_rows
+from tests.sql_capture import capture_sql
 
 DATE_TIME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
 
@@ -129,6 +136,8 @@ _CLEANUP_STATEMENTS = (
     "DELETE FROM runtime.tool_call_audit WHERE tenant_id = :tenant_id",
     "DELETE FROM runtime.egress_audit WHERE tenant_id = :tenant_id",
     "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
+    "DELETE FROM task.task_event WHERE tenant_id IN (:tenant_id, :foreign)",
+    "DELETE FROM task.task_execution WHERE tenant_id IN (:tenant_id, :foreign)",
     "DELETE FROM runtime.run_record WHERE tenant_id = :tenant_id",
     "DELETE FROM runtime.conversation WHERE tenant_id = :tenant_id",
     "DELETE FROM control.config_audit_log WHERE tenant_id = :tenant_id",
@@ -328,8 +337,9 @@ async def audit_seed(client: AsyncClient, tenant: TenantContext) -> AsyncIterato
         yield seed
     finally:
         async with session_factory() as session:
+            owners = {"tenant_id": tenant.tenant_id, "foreign": f"other-{seed.run_id}"}
             for statement in _CLEANUP_STATEMENTS:
-                await session.execute(text(statement), {"tenant_id": tenant.tenant_id})
+                await session.execute(text(statement), owners)
             await session.commit()
 
 
@@ -697,9 +707,6 @@ async def test_keyword_export_filters_survive_persistence_and_match_list(
         to_query_filters,
     )
     from muad_console_platform.application.dto import AuditExportCreateRequest
-    from muad_console_platform.infrastructure.repositories.audit_query_repository import (
-        AuditQueryRepository,
-    )
 
     payload = AuditExportCreateRequest(export_format="CSV", keyword="AUDIT USER")
     canonical = canonical_filters(to_query_filters(payload))
@@ -868,9 +875,10 @@ async def test_task_only_records_are_not_dropped(
 
 
 async def _seed_task_run(
-    tenant_id: str, seed: AuditSeed, *, status: str = "COMPLETED", deleted: bool = False
+    tenant_id: str, seed: AuditSeed, *, status: str = "COMPLETED", deleted: bool = False,
+    task_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    task_id = uuid.uuid4()
+    task_id = task_id or uuid.uuid4()
     async with get_session_factory()() as session:
         await session.execute(text("""
             INSERT INTO task.task_execution
@@ -925,7 +933,9 @@ async def test_task_run_without_network_uses_execution_state(
 async def test_failed_task_run_merges_requests_without_overriding_execution_result(
     client: AsyncClient, tenant: TenantContext, audit_seed: AuditSeed
 ) -> None:
-    task_id = await _seed_task_run(tenant.tenant_id, audit_seed, status="FAILED")
+    task_id = await _seed_task_run(
+        tenant.tenant_id, audit_seed, status="FAILED", task_id=audit_seed.run_id
+    )
     await _seed_task_requests(tenant.tenant_id, audit_seed, task_id)
     for filters in ({}, {"audit_type": "RUN"}, {"result_status": "FAILED"}):
         data = await _page(client, tenant, task_id=str(task_id), **filters)
@@ -948,25 +958,31 @@ async def test_task_run_filters_pagination_and_tenant_boundaries(
 ) -> None:
     ids = {await _seed_task_run(tenant.tenant_id, audit_seed) for _ in range(2)}
     deleted = await _seed_task_run(tenant.tenant_id, audit_seed, deleted=True)
-    foreign = await _seed_task_run(f"other-{uuid.uuid4()}", audit_seed)
+    foreign_tenant = f"other-{audit_seed.run_id}"
+    foreign = await _seed_task_run(foreign_tenant, audit_seed)
     first = await _page(client, tenant, audit_type="RUN", resource_type="TASK", page_size=1)
     second = await _page(client, tenant, audit_type="RUN", resource_type="TASK", page_size=1, page=2)
     assert first["total"] == second["total"] == 2
     assert {uuid.UUID(first["items"][0]["task_id"]), uuid.UUID(second["items"][0]["task_id"])} == ids
     for task_id in (deleted, foreign):
         assert (await _page(client, tenant, task_id=str(task_id)))["total"] == 0
+    request = client.build_request(
+        "GET", "/api/v1/audits", headers={"X-Tenant-Id": foreign_tenant},
+        params={"task_id": str(foreign), "include_filter_options": True},
+    )
+    data = (await client.send(request)).raise_for_status().json()["data"]
+    assert data["total"] == 0 and data["filter_options"] == {"resource_types": [], "result_statuses": []}
+    del request.headers["Cookie"]
+    with capture_sql(get_engine(), "task.task_") as queries:
+        denied = await client.send(request)
+    assert denied.status_code == 401 and denied.json()["code"] == "UNAUTHORIZED" and not queries
     assert (await _page(client, tenant, resource_type="TASK", keyword="daily audit summary"))["total"] == 2
     filtered = await _page(client, tenant, resource_type="TASK", agent_id=str(audit_seed.agent_id))
     assert filtered["total"] == 2
     # Export remains a stream of events; no synthetic RUN records are exported.
-    from muad_console_platform.infrastructure.repositories.audit_query_repository import (
-        AuditQueryFilters,
-        AuditQueryRepository,
-    )
     async with get_session_factory()() as session:
         rows = await AuditQueryRepository(session).all_rows(tenant.tenant_id, AuditQueryFilters())
     assert not any(row["audit_type"] == "RUN" for row in rows)
-
 
 
 async def test_task_trace_connects_summary_and_calls(
@@ -1006,12 +1022,19 @@ async def test_legacy_task_trace_uses_only_its_own_event_evidence(
     task_id = await _seed_task_run(tenant.tenant_id, audit_seed)
     await _seed_task_requests(tenant.tenant_id, audit_seed, task_id)
     async with get_session_factory()() as session:
-        await session.execute(text("UPDATE task.task_execution SET trace_id = NULL WHERE id = :task"),
-                              {"task": task_id})
+        params = {"task": task_id, "tenant": tenant.tenant_id}
+        await session.execute(text(
+            "UPDATE task.task_execution SET trace_id = NULL WHERE id = :task AND tenant_id = :tenant"
+        ), params)
         await session.execute(text("""
-            INSERT INTO task.task_event (tenant_id, entity_type, entity_id, seq, event_type, trace_id)
-            VALUES ('other-tenant', 'EXECUTION', :task, 1, 'QUEUED', 'foreign-trace')
-        """), {"task": task_id})
+            INSERT INTO task.task_event
+                   (tenant_id, entity_type, entity_id, seq, event_type, trace_id, is_deleted)
+            VALUES (:foreign, 'EXECUTION', :task, 1, 'QUEUED', 'foreign-trace', false),
+                   (:tenant, 'SCHEDULE', :task, 1, 'CREATED', 'other-source', false),
+                   (:tenant, 'EXECUTION', :task, 1, 'QUEUED', 'deleted', true),
+                   (:tenant, 'EXECUTION', :task, 2, 'QUEUED', '', false),
+                   (:tenant, 'EXECUTION', :task, 3, 'QUEUED', NULL, false)
+        """), {**params, "foreign": f"other-{audit_seed.run_id}"})
         await session.commit()
     summary = (await _page(client, tenant, task_id=str(task_id)))["items"][0]
     assert summary["trace_id"] is None
@@ -1020,13 +1043,135 @@ async def test_legacy_task_trace_uses_only_its_own_event_evidence(
     async with get_session_factory()() as session:
         await session.execute(text("""
             INSERT INTO task.task_event (tenant_id, entity_type, entity_id, seq, event_type, trace_id)
-            VALUES (:tenant, 'EXECUTION', :task, 1, 'QUEUED', 'legacy-task-trace')
-        """), {"task": task_id, "tenant": tenant.tenant_id})
+            VALUES (:tenant, 'EXECUTION', :task, 5, 'QUEUED', 'later-trace'),
+                   (:tenant, 'EXECUTION', :task, 4, 'QUEUED', 'legacy-task-trace')
+        """), params)
         await session.commit()
     details = await _page(client, tenant, view="detail", trace_id="legacy-task-trace")
     assert details["total"] == 3
-    summary = (await _page(client, tenant, audit_type="RUN", trace_id="legacy-task-trace"))["items"][0]
-    assert summary["task_id"] == str(task_id)
+    (summary,) = (await _page(client, tenant, task_id=str(task_id)))["items"]
+    assert summary["task_id"] == str(task_id) and summary["trace_id"] == "legacy-task-trace"
+    for search in ({"keyword": "legacy-task"}, {"trace_id": "legacy-task-trace"}):
+        page = await _page(client, tenant, audit_type="RUN", include_filter_options=True, **search)
+        assert page["total"] == 1 and page["items"] == [summary]
+        assert page["filter_options"] == {"resource_types": ["TASK"], "result_statuses": ["SUCCESS"]}
+    assert (await _page(client, tenant, trace_id="later-trace"))["total"] == 0
+
+
+async def test_operation_options_are_independent_of_page_and_preserve_empty_trace(
+    client: AsyncClient, tenant: TenantContext, audit_seed: AuditSeed
+) -> None:
+    """空 keyword 不绑定。空 trace_id 精确命中执行空串，不能误取历史追踪号。"""
+    empty = await _seed_task_run(tenant.tenant_id, audit_seed, status="FAILED")
+    other = await _seed_task_run(tenant.tenant_id, audit_seed)
+    at = datetime.now(UTC) - timedelta(minutes=10)
+    async with get_session_factory().begin() as session:
+        await session.execute(text("""
+            UPDATE task.task_execution SET started_at=:at, trace_id=CASE WHEN id=:empty THEN '' END
+             WHERE tenant_id=:tenant
+        """), {"at": at, "empty": empty, "tenant": tenant.tenant_id})
+        await session.execute(text("""
+            INSERT INTO task.task_event (tenant_id, entity_type, entity_id, seq, event_type, trace_id)
+            SELECT tenant_id, 'EXECUTION', id, 1, 'QUEUED', 'historical'
+              FROM task.task_execution WHERE tenant_id=:tenant
+        """), {"tenant": tenant.tenant_id})
+    scope = {"start_time": at.isoformat(), "end_time": at.isoformat(), "page_size": 15}
+    with capture_sql(get_engine(), "task.task_") as unfiltered:
+        page = await _page(client, tenant, keyword="", include_filter_options=True, **scope)
+    traces = {empty: "", other: "historical"}
+    rows = [(uuid.UUID(row["task_id"]), row["trace_id"]) for row in page["items"]]
+    assert page["total"] == 2 and rows == sorted(traces.items(), reverse=True)
+    with capture_sql(get_engine(), "task.task_") as exact:
+        filtered = await _page(client, tenant, trace_id="", include_filter_options=True, **scope)
+    assert filtered["total"] == 1 and filtered["items"] == [r for r in page["items"] if r["trace_id"] == ""]
+    assert filtered["filter_options"] == {"resource_types": ["TASK"], "result_statuses": ["FAILED"]}
+    assert len(unfiltered) == len(exact) == 3
+    assert unfiltered[1].rfind("task.task_event") > unfiltered[1].index("OFFSET")
+    assert exact[1].rfind("task.task_event") < exact[1].index("OFFSET")
+    for idx in (0, 2):  # 计数与选项省去执行回查，出网分支独立。
+        assert unfiltered[idx].count("task.task_event") < exact[idx].count("task.task_event")
+    with capture_sql(get_engine(), "task.task_") as disabled:
+        plain = await _page(client, tenant, **scope)
+    assert len(disabled) == 2 and "filter_options" not in plain and plain["items"] == page["items"]
+    outside = await _page(client, tenant, resource_type="TASK", result_status="SUCCESS",
+                          page=2, page_size=1, include_filter_options=True)
+    assert outside["total"] == 1 and outside["items"] == []
+    assert outside["filter_options"] == {
+        "resource_types": ["AGENT", "RUN", "TASK"], "result_statuses": ["FAILED", "SUCCESS"]
+    }
+
+
+async def test_off_page_malformed_skills_fail_both_count_and_page(
+    tenant: TenantContext, audit_seed: AuditSeed
+) -> None:
+    """首屏只含较新的对话。页外 Task 即使有 prompt，冻结数组异常也必须如实上抛。"""
+    task_id = await _seed_task_run(tenant.tenant_id, audit_seed)
+    filters = AuditQueryFilters()
+    async with get_session_factory()() as session:
+        repo = AuditQueryRepository(session)
+        first = await repo.page(tenant.tenant_id, filters, 1, 1, view="operation")
+        assert first[0]["run_id"] == audit_seed.run_id
+        for operation in ("count", "page"):
+            with pytest.raises(DBAPIError) as error:
+                async with session.begin_nested():
+                    await session.execute(text("""
+                        UPDATE task.task_execution SET execution_snapshot_json='{"skills":{}}'::jsonb,
+                               skill_id=gen_random_uuid()
+                         WHERE tenant_id=:tenant AND id=:task
+                    """), {"tenant": tenant.tenant_id, "task": task_id})
+                    if operation == "count":
+                        await repo.count(tenant.tenant_id, filters, view="operation")
+                    else:
+                        await repo.page(tenant.tenant_id, filters, 1, 1, view="operation")
+            assert getattr(error.value.orig, "sqlstate", None) == "22023"
+        assert await repo.count(tenant.tenant_id, filters, view="operation") == 3
+        assert await repo.page(tenant.tenant_id, filters, 1, 1, view="operation") == first
+
+
+async def test_task_summary_sources_match_search_and_browse(
+    tenant: TenantContext, audit_seed: AuditSeed
+) -> None:
+    task = await _seed_task_run(tenant.tenant_id, audit_seed)
+    skill = uuid.uuid4()
+    skills = [{"skill_id": str(uuid.uuid4()), "key": "wrong"}, {"skill_id": str(skill), "key": "frozen"}]
+    async with get_session_factory()() as session:
+        repo = AuditQueryRepository(session)
+        for inputs, snapshot, expected in (
+            ({"prompt": "文" * 121, "text": "alt"}, {"skills": skills}, "文" * 120),
+            ({"prompt": "", "text": "alternate"}, {"skills": skills}, "alternate"),
+            ({"text": ""}, {"skills": skills}, "frozen"),
+            ({}, {"skills": []}, None),
+            ({}, {}, None),
+        ):
+            await session.execute(text("""
+                UPDATE task.task_execution SET skill_id=:skill, input_json=CAST(:inputs AS jsonb),
+                       execution_snapshot_json=CAST(:snapshot AS jsonb) WHERE tenant_id=:tenant AND id=:task
+            """), {"skill": skill, "inputs": json.dumps(inputs), "snapshot": json.dumps(snapshot),
+                   "tenant": tenant.tenant_id, "task": task})
+            filters = AuditQueryFilters(task_id=task)
+            rows = await repo.page(tenant.tenant_id, filters, 1, 1, view="operation")
+            assert len(rows) == 1 and rows[0]["summary"] == expected
+            search = AuditQueryFilters(task_id=task, keyword=expected or "frozen")
+            found = await repo.page(tenant.tenant_id, search, 1, 1, view="operation")
+            assert found == (rows if expected else [])
+
+
+async def test_count_page_and_options_use_each_statement_snapshot(
+    tenant: TenantContext, audit_seed: AuditSeed
+) -> None:
+    """跨语句允许看到新提交，不能把 count=0 当作跳过分页或推导选项的依据。"""
+    filters = AuditQueryFilters(action="BACKGROUND_TASK")
+    async with get_session_factory()() as reader:
+        repo = AuditQueryRepository(reader)
+        assert await repo.count(tenant.tenant_id, filters, view="operation") == 0
+        task = await _seed_task_run(tenant.tenant_id, audit_seed)
+        (row,) = await repo.page(tenant.tenant_id, filters, 1, 15, view="operation")
+        assert row["task_id"] == task and row["trace_id"]
+        async with get_session_factory().begin() as writer:
+            await writer.execute(text("""
+                UPDATE task.task_execution SET is_deleted=true WHERE tenant_id=:tenant AND id=:task
+            """), {"tenant": tenant.tenant_id, "task": task})
+        assert await repo.filter_options(tenant.tenant_id, filters, view="operation") == ([], [])
 
 
 @pytest.fixture
@@ -1044,6 +1189,12 @@ async def operation_groups(tenant: TenantContext, audit_seed: AuditSeed) -> Asyn
               FROM runtime.run_record WHERE id = :run_id
         """), {"deleted_run": deleted_run, "run_id": run_id})
         await session.execute(text("""
+            INSERT INTO task.task_event (tenant_id, entity_type, entity_id, seq, event_type, trace_id)
+            VALUES (:foreign, 'EXECUTION', :task, 1, 'QUEUED', 'foreign'),
+                   (:tenant, 'EXECUTION', :task, 3, 'QUEUED', 'later'),
+                   (:tenant, 'EXECUTION', :task, 2, 'QUEUED', 'historical')
+        """), {"foreign": f"other-{run_id}", "task": run_id, "tenant": tenant.tenant_id})
+        await session.execute(text("""
             INSERT INTO runtime.egress_audit
                    (id, tenant_id, run_id, task_id, user_id, operation, result_status, is_deleted,
                     target_type, target, policy_decision, create_time)
@@ -1052,11 +1203,13 @@ async def operation_groups(tenant: TenantContext, audit_seed: AuditSeed) -> Asyn
         """), [
             {"id": audit_id, "tenant": owner, "run": run, "task": task, "user": audit_seed.user_id,
              "action": action, "status": status, "deleted": deleted, "offset": offset,
-             "decision": "DENY" if status == "BLOCKED" else "ALLOW"}
+             "decision": "DENY" if status in {"BLOCKED", "DENIED"} else "ALLOW"}
             for audit_id, owner, run, task, action, status, deleted, offset in [
                 (uuid.uuid4(), tenant.tenant_id, run_id, None, "WEBCHAT", "OK", False, 1),
                 (task_first, tenant.tenant_id, run_id, run_id, "task-blocked", "BLOCKED", False, 2),
                 (task_last, tenant.tenant_id, run_id, run_id, "task-latest", "OK", False, 2),
+                (uuid.uuid4(), tenant.tenant_id, run_id, run_id, "task-denied", "DENIED", False, 1),
+                (uuid.uuid4(), tenant.tenant_id, run_id, run_id, "task-failed", "FAILED", False, 0),
                 (uuid.uuid4(), tenant.tenant_id, deleted_run, None, "orphan", "OK", False, 3),
                 (uuid.uuid4(), tenant.tenant_id, run_id, None, "deleted", "BLOCKED", True, 4),
                 (uuid.uuid4(), other_tenant, run_id, None, "foreign", "BLOCKED", False, 4),
@@ -1079,10 +1232,12 @@ async def test_operation_group_ownership_and_page_boundaries(
     client: AsyncClient, tenant: TenantContext, operation_groups: AuditSeed
 ) -> None:
     first, second, empty = [
-        await _page(client, tenant, page=page, page_size=2) for page in (1, 2, 3)
+        await _page(client, tenant, page=page, page_size=2, include_filter_options=page == 1)
+        for page in (1, 2, 3)
     ]
     assert first["total"] == second["total"] == empty["total"] == 4
     assert empty["items"] == []
+    assert first["filter_options"]["result_statuses"] == ["BLOCKED", "DENIED", "FAILED", "SUCCESS"]
     orphan, task = first["items"]
     run, config = second["items"]
     assert (orphan["audit_type"], orphan["action"]) == ("EGRESS", "orphan")
@@ -1090,15 +1245,22 @@ async def test_operation_group_ownership_and_page_boundaries(
     assert (run["audit_type"], run["result_status"]) == ("RUN", "SUCCESS")
     assert run["audit_id"] == str(operation_groups.run_id)
     assert task["run_id"] == task["task_id"] == run["audit_id"]
+    # 归属 UUID 相同但缺失执行行时，按请求 task_id 取历史证据，不能借用对话的追踪号。
+    assert orphan["trace_id"] == run["trace_id"] == operation_groups.trace_id
+    assert task["trace_id"] == "historical"
     assert (task["audit_type"], task["action"], task["result_status"]) == ("EGRESS", "task-latest", "BLOCKED")
-    assert (task["egress_count"], task["egress_blocked_count"]) == (2, 1)
+    assert (task["egress_count"], task["egress_blocked_count"]) == (4, 2)
     assert (run["egress_count"], run["egress_blocked_count"]) == (2, 1)
+    assert (await _page(client, tenant, trace_id="historical"))["items"] == [task]
 
     detail = {"view": "detail", "audit_type": "EGRESS"}
     run_calls = await _page(client, tenant, run_id=run["audit_id"], **detail)
     task_calls = await _page(client, tenant, task_id=task["task_id"], **detail)
     assert [item["action"] for item in run_calls["items"]] == ["WEBCHAT", "mcp.tool"]
-    assert [item["action"] for item in task_calls["items"]] == ["task-latest", "task-blocked"]
+    assert [item["action"] for item in task_calls["items"]] == [
+        "task-latest", "task-blocked", "task-denied", "task-failed"
+    ]
+    assert {item["trace_id"] for item in task_calls["items"]} == {"historical"}
     assert task_calls["items"][0]["audit_id"] == task["audit_id"]
 
 
@@ -1120,4 +1282,15 @@ async def test_operation_filters_apply_before_egress_aggregation(
     blocked = await _page(client, tenant, result_status="BLOCKED")
     (task,) = blocked["items"]
     assert blocked["total"] == 1 and task["action"] == "task-blocked"
-    assert task["result_status"] == "BLOCKED" and "egress_count" not in task
+    assert task["result_status"] == "BLOCKED" and task["trace_id"] == "historical"
+    assert "egress_count" not in task
+
+    task_id = await _seed_task_run(tenant.tenant_id, operation_groups, task_id=operation_groups.run_id)
+    async with get_session_factory().begin() as session:
+        await session.execute(
+            text("UPDATE task.task_execution SET trace_id='' WHERE tenant_id=:tenant AND id=:task"),
+            {"tenant": tenant.tenant_id, "task": task_id},
+        )
+    # 仅筛受阻请求时，成功的执行未并入列表，空串仍阻止历史回退。
+    replay = await _page(client, tenant, result_status="BLOCKED")
+    assert replay["items"] == [{**task, "trace_id": ""}]

@@ -17,14 +17,22 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from muad_agent_core.model import ImagePart, ModelContent
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
 from muad_contracts import AttachmentRef
+from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...infrastructure.models.runtime import Artifact, ChannelUpload
+from ...infrastructure.db import SessionFactoryProvider
+from ...infrastructure.models.runtime import Artifact, ChannelUpload, RunRecord, RunSubmission
 from ..channel_uploads import publish_run_artifact, run_artifact_storage_key
+from ..run_submission import RunSubmissionService
+from .commit_verification import InboundCommit, VerifiedCommit, verify_inbound_commit
 from .immutable_store import discard_written
+
+logger = get_logger(__name__)
 
 INBOUND_IMAGE = "INBOUND_IMAGE"
 INBOUND_DOCUMENT = "INBOUND_DOCUMENT"
@@ -158,7 +166,6 @@ async def persist_staged_inbound_attachments(
     uploads: Sequence[ChannelUpload],
     artifact_root: str | Path,
     source: str | None = None,
-    written: list[str] | None = None,
 ) -> tuple[PersistedAttachment, ...]:
     """把**暂存上传**落成 Run 自己的不可变制品（design §3.3）：每 Run 一个独立 `storage_key`。
 
@@ -171,8 +178,7 @@ async def persist_staged_inbound_attachments(
     - 目标键已存在即 `FileExistsError`（受理层转显式冲突），绝不覆盖。
 
     **只 flush 不 commit**：与 Run/Snapshot/事件同事务（同 `persist_inbound_attachments`）。
-    本函数在失败时回滚**自己**发布的文件；调用方在后续步骤失败（提交前）时按 `written`
-    里的键删除。`written` 是出参：成功返回后调用方拿到本次发布的全部键。
+    批内失败只撤本轮已经成功发布的链接。整批成功后才把发布物交给受理事务。
     """
     store = NfsArtifactStore(artifact_root)
     published: list[str] = []
@@ -195,24 +201,77 @@ async def persist_staged_inbound_attachments(
         # 行没落成（或调用方事务注定回滚），盘上的 Run 制品也不留。
         discard_written(Path(artifact_root), published)
         raise
-    if written is not None:
-        written.extend(published)
     return tuple(persisted)
 
 
-async def commit_inbound_attachments(session: AsyncSession, written: list[str]) -> None:
-    """Keep the files when the database commits after the request was cancelled."""
-    if not written:
-        await session.commit()
-        return
-    commit = asyncio.create_task(session.commit())
+@dataclass(slots=True)
+class InboundBatch:
+    """一次受理的文件清理权。直传引用与历史附件从不进入清理集合。"""
+
+    root: Path
+    staged: tuple[PersistedAttachment, ...] = ()
+
+    async def persist(
+        self, session: AsyncSession, run: RunRecord, refs: Sequence[AttachmentRef],
+        uploads: Sequence[ChannelUpload], source: str | None,
+    ) -> tuple[PersistedAttachment, ...]:
+        direct = await persist_inbound_attachments(
+            session, tenant_id=run.tenant_id, run_id=run.id, conversation_id=run.conversation_id, refs=refs,
+        )
+        if uploads:
+            self.staged = await persist_staged_inbound_attachments(
+                session, tenant_id=run.tenant_id, run_id=run.id, conversation_id=run.conversation_id,
+                uploads=uploads, artifact_root=self.root, source=source,
+            )
+        return direct + self.staged
+
+    def discard(self) -> None:
+        discard_written(self.root, [item.storage_key for item in self.staged])
+        self.staged = ()
+
+    async def commit(
+        self, session: AsyncSession, submission: RunSubmission, submissions: RunSubmissionService,
+        factory: SessionFactoryProvider,
+    ) -> VerifiedCommit | None:
+        if not self.staged:
+            await session.commit()
+            return None
+        # 将原来 commit 隐含的 flush 前移，约束失败时仍由外层负责清理，提交异常不猜测结果。
+        await session.flush()
+        files = tuple((item.artifact_id, item.storage_key) for item in self.staged)
+        expected = InboundCommit.capture(submission, files)
+        task = asyncio.create_task(_commit_staged(session, submissions, factory, expected))
+        self.staged = ()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # 外层只等同一任务。即使再取消也不能让 Session 提前关闭或打断核实。
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled() and (failure := task.exception()) is not None:
+                logger.warning(
+                    "cancelled_inbound_commit_failed", extra={"error_type": type(failure).__name__},
+                )
+            raise
+
+
+async def _commit_staged(
+    session: AsyncSession, submissions: RunSubmissionService, factory: SessionFactoryProvider,
+    expected: InboundCommit,
+) -> VerifiedCommit | None:
     try:
-        await asyncio.shield(commit)
-    except asyncio.CancelledError:
-        await commit
-        written.clear()
-        raise
-    written.clear()
+        await session.commit()
+    except (Exception, asyncio.CancelledError) as exc:
+        verified = await verify_inbound_commit(session, submissions, factory, expected, exc)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        if verified is None:
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from None
+        return verified
+    return None
 
 
 def attachment_payload(attachments: Sequence[PersistedAttachment]) -> list[dict[str, object]]:

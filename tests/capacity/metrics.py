@@ -16,14 +16,27 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
 import asyncpg
 import httpx
 
+from scripts.probe_runtime_pg import (
+    PgDelta,
+    PgEdge,
+    PgMonitor,
+    PgSampleError,
+    PgWindow,
+    pg_connection,
+    pg_delta,
+    pg_monitor,
+    top_statements,
+)
 from tests.acceptance.capacity.stack import run_async
 
 __all__ = [
@@ -32,6 +45,8 @@ __all__ = [
     "TERMINAL_RUN_STATUSES",
     "LatencySummary",
     "MetricsError",
+    "PgActivity",
+    "PgMeasurement",
     "PostgresMetrics",
     "PostgresRate",
     "PostgresSnapshot",
@@ -304,126 +319,134 @@ class RunState:
     error_code: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class PostgresSnapshot:
-    """一次真实 PG 采样：实例级计数 + 本库 WAL/大小 + 本租户 Run 状态分布。"""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PgActivity:
+    """窗内仅由监控库采到的业务库活动，保留 PG 时钟供窗外回放。"""
 
+    server_time: datetime
     observed_at: float
     connections_total: int
     connections_active: int
     locks_granted: int
     locks_waiting: int
-    xact_commit: int
-    deadlocks: int
-    temp_bytes: int
+    connections_idle: int
+    connections_idle_in_transaction: int
+    connections_waiting: int
+    idle_in_tx_queries: tuple[tuple[str, float], ...] = ()  # 只保存 query_id 与事务年龄。
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PostgresSnapshot(PgActivity):
+    """一侧统计边界与对应窗外的租户状态、事件行数和表大小。"""
+
+    edge: PgEdge
     database_bytes: int
-    wal_lsn: str
     runs_by_status: Mapping[str, int]
     waiting_runs: int
     running_runs: int
-    event_rows: int = 0
-    event_bytes: int = 0
-    connections_idle: int = 0
-    connections_idle_in_transaction: int = 0
-    connections_waiting: int = 0
-    #: 当前处于 idle-in-transaction 的真实查询与事务年龄（容量诊断；不参与 SLO 判定）
-    idle_in_tx_queries: tuple[tuple[str, float], ...] = ()
+    event_rows: int
+    event_bytes: int
 
     @property
     def open_runs(self) -> int:
-        """非终态 Run 数（受理后仍在队列/执行/等待里的持久事实）。"""
         return sum(self.runs_by_status.get(status, 0) for status in OPEN_RUN_STATUSES)
 
     @property
     def idle_connections_outside_transaction(self) -> int:
-        """空闲且不在事务里的连接（`idle` 桶；idle-in-tx 单独计，不混入口径）。"""
         return self.connections_idle
 
     @property
     def state_buckets_total(self) -> int:
-        """互斥状态桶求和：idle + idle-in-tx + active（waiting 是 active 的子集）。"""
-        return (
-            self.connections_idle
-            + self.connections_idle_in_transaction
-            + self.connections_active
-        )
+        return self.connections_idle + self.connections_idle_in_transaction + self.connections_active
 
 
 @dataclass(frozen=True, slots=True)
 class PostgresRate:
-    """两次真实 PG 采样之间的速率（commits/s、WAL/s、事件行/s）。"""
+    """实际统计窗速率；WAL 覆盖整个实例，其他计数按目标库或租户。"""
 
     elapsed_sec: float
     commits_per_sec: float
     wal_bytes_per_sec: float
     event_rows_per_sec: float
     connections_delta: int
+    delta: PgDelta
 
 
 @dataclass(frozen=True, slots=True)
 class StatementStat:
-    """`pg_stat_statements` 的一条真实聚合（扩展不存在时整组显式返回 None）。"""
+    """单库聚合，只导出指纹。"""
 
-    query: str
+    query_id: int | None
     calls: int
     total_exec_ms: float
     mean_exec_ms: float
+    plans: int
+    total_plan_ms: float
+    shared_blks_hit: int
+    shared_blks_read: int
+    temp_blks_read: int
+    temp_blks_written: int
+    wal_bytes: int
 
 
-def postgres_rate(
-    before: PostgresSnapshot,
-    after: PostgresSnapshot,
-    *,
-    wal_growth_bytes: int,
-) -> PostgresRate:
-    """用真实采样时间差计算速率；零/负窗口与逆序计数显式失败（不静默回 0）。"""
-    elapsed = after.observed_at - before.observed_at
-    if elapsed <= 0:
-        raise MetricsError(f"PG 速率需要正的时间窗口，收到 {elapsed}")
-    if wal_growth_bytes < 0:
-        raise MetricsError(f"WAL 增长为负：{wal_growth_bytes}")
-    commits_delta = after.xact_commit - before.xact_commit
-    events_delta = after.event_rows - before.event_rows
-    if commits_delta < 0 or events_delta < 0:
-        raise MetricsError("PG 累计计数倒退：采样可能跨了实例重置")
+def postgres_rate(before: PostgresSnapshot, after: PostgresSnapshot) -> PostgresRate:
+    try:
+        delta = pg_delta(before.edge, after.edge)
+    except PgSampleError as exc:
+        raise MetricsError(str(exc)) from exc
+    elapsed = after.edge.observed_at - before.edge.observed_at
+    events = after.event_rows - before.event_rows
+    if events < 0:
+        raise MetricsError("采样期间事件行数倒退")
     return PostgresRate(
         elapsed_sec=elapsed,
-        commits_per_sec=commits_delta / elapsed,
-        wal_bytes_per_sec=wal_growth_bytes / elapsed,
-        event_rows_per_sec=events_delta / elapsed,
+        commits_per_sec=delta.counters.xact_commit / elapsed,
+        wal_bytes_per_sec=delta.counters.wal_instance_bytes / elapsed,
+        event_rows_per_sec=events / elapsed,
         connections_delta=after.connections_total - before.connections_total,
+        delta=delta,
     )
 
 
-def _dsn(url: str) -> str:
-    return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+@dataclass(frozen=True, slots=True)
+class FailedPgWindow:
+    """失败轮保留已采到的边界与脱敏原因，原异常仍向调用方传播。"""
+
+    before: PgEdge | None
+    after: PgEdge | None
+    started_at: float | None
+    finished_at: float | None
+    reason: str
 
 
-class _GaugePayload(TypedDict):
-    """实例/库级采样载荷（与 `PostgresSnapshot` 的同名字段一一对应）。"""
+@dataclass(slots=True)
+class PgMeasurement:
+    monitor: PgMonitor
+    before: PostgresSnapshot
+    started_at: float
+    finished_at: float | None = None
+    after: PostgresSnapshot | None = None
 
-    connections_total: int
-    connections_active: int
-    locks_granted: int
-    locks_waiting: int
-    xact_commit: int
-    deadlocks: int
-    temp_bytes: int
-    database_bytes: int
-    wal_lsn: str
-    event_bytes: int
-    connections_idle: int
-    connections_idle_in_transaction: int
-    connections_waiting: int
+    def window(self) -> PgWindow:
+        if self.finished_at is None or self.after is None:
+            raise MetricsError("PG 采样尚未闭窗")
+        return PgWindow(self.before.edge, self.started_at, self.finished_at, self.after.edge)
 
 
 class _RunPayload(TypedDict):
-    """本租户 Run 状态载荷（与 `PostgresSnapshot` 的同名字段一一对应）。"""
-
     runs_by_status: Mapping[str, int]
     waiting_runs: int
     running_runs: int
     event_rows: int
+    event_bytes: int
+    database_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunConcurrency:
+    admitted: int
+    waiting: int
+    running: int
 
 
 def artifact_bytes(root: Path) -> int:
@@ -434,202 +457,231 @@ def artifact_bytes(root: Path) -> int:
 
 
 class PostgresMetrics:
-    """真实 PostgreSQL 指标源：每次采样一条独立只读连接，查询全部参数化。"""
+    """业务库仅在统计窗外核验；窗内独占同实例监控连接。"""
 
-    def __init__(self, database_url: str, *, tenant_id: str, artifacts_root: Path | None = None):
+    def __init__(
+        self, database_url: str, *, tenant_id: str, artifacts_root: Path | None = None,
+        monitor_database: str = "postgres",
+    ) -> None:
         self._database_url = database_url
+        self._monitor_database = monitor_database
         self._tenant_id = tenant_id
         self._artifacts_root = artifacts_root
+        self._measuring = False
+        self.failed_windows: list[FailedPgWindow] = []
 
     @property
     def tenant_id(self) -> str:
         return self._tenant_id
 
+    def _require_outside(self) -> None:
+        if self._measuring:
+            raise MetricsError("PG 统计窗内禁止业务查询或重复开窗")
+
     def snapshot(self) -> PostgresSnapshot:
+        self._require_outside()
         return run_async(self._snapshot)
 
-    def run_state(self, run_id: str) -> RunState | None:
-        return run_async(lambda: self._run_state(run_id))
+    async def _snapshot(self) -> PostgresSnapshot:
+        """单次窗外诊断，业务查询先结束，再读监控库。"""
+        async with pg_monitor(self._database_url, self._monitor_database) as monitor:
+            return await self._opening(monitor)
 
-    def wal_growth_bytes(self, before: PostgresSnapshot, after: PostgresSnapshot) -> int:
-        """两次采样之间的 WAL 增长字节（`pg_wal_lsn_diff`，服务端计算）。"""
-        return run_async(lambda: self._wal_growth(before.wal_lsn, after.wal_lsn))
+    @asynccontextmanager
+    async def measure(
+        self, *, business_connections: Sequence[asyncpg.Connection] | None = None,
+    ) -> AsyncIterator[PgMeasurement]:
+        """SQL 对照传入两侧可核对的业务连接，或在窗口边界关池并传空序列。"""
+        self._require_outside()
+        measurement: PgMeasurement | None = None
+        closing_edge: PgEdge | None = None
+        try:
+            async with pg_monitor(self._database_url, self._monitor_database) as monitor:
+                before = await self._opening(monitor, business_connections)
+                self._measuring = True
+                measurement = PgMeasurement(monitor, before, time.monotonic())
+                try:
+                    yield measurement
+                finally:
+                    if measurement.finished_at is None:
+                        measurement.finished_at = time.monotonic()
+                    activity = await self.sample(monitor)
+                    closing_edge = await monitor.edge(business_connections=business_connections)
+            # 先释放监控连接，再为窗外对账占用一个业务连接。
+            self._measuring = False
+            runs = await self._fetch_runs(before.edge.target_oid)
+            measurement.after = PostgresSnapshot(**asdict(activity), edge=closing_edge, **runs)
+            measurement.window().delta()
+            postgres_rate(before, measurement.after)
+        except BaseException as exc:
+            self.failed_windows.append(
+                FailedPgWindow(
+                    before=measurement.before.edge if measurement else None,
+                    after=closing_edge,
+                    started_at=measurement.started_at if measurement else None,
+                    finished_at=measurement.finished_at if measurement else None,
+                    reason=str(exc) if isinstance(exc, PgSampleError) else type(exc).__name__,
+                )
+            )
+            raise
+        finally:
+            self._measuring = False
 
-    def rate(self, before: PostgresSnapshot, after: PostgresSnapshot) -> PostgresRate:
-        """两次真实采样之间的 commits/s、WAL/s、事件行/s。"""
-        return postgres_rate(
-            before,
-            after,
-            wal_growth_bytes=self.wal_growth_bytes(before, after),
+    async def _opening(
+        self, monitor: PgMonitor, business_connections: Sequence[asyncpg.Connection] | None = None,
+    ) -> PostgresSnapshot:
+        runs = await self._fetch_runs(monitor.target.oid)
+        activity = await self.sample(monitor)
+        edge = await monitor.edge(business_connections=business_connections)
+        return PostgresSnapshot(**asdict(activity), edge=edge, **runs)
+
+    async def sample(self, monitor: PgMonitor) -> PgActivity:
+        """仅查活动与锁。按后端归属过滤也能捕获 database 为空的事务 ID 等待锁。"""
+        target = monitor.target
+        row = await monitor.connection.fetchrow(
+            """
+            WITH backends AS MATERIALIZED (
+                SELECT pid, state, wait_event_type FROM pg_stat_activity
+                 WHERE datname = $1 AND datid = $2
+            ), locks AS (
+                SELECT count(*) FILTER (WHERE granted) AS granted,
+                       count(*) FILTER (WHERE NOT granted) AS waiting
+                  FROM pg_locks JOIN backends USING (pid)
+            )
+            SELECT clock_timestamp() AS server_time,
+                   count(*) AS connections_total,
+                   count(*) FILTER (WHERE state = 'active') AS connections_active,
+                   count(*) FILTER (WHERE state = 'idle') AS connections_idle,
+                   count(*) FILTER (WHERE state LIKE 'idle in transaction%')
+                       AS connections_idle_in_transaction,
+                   count(*) FILTER (WHERE wait_event_type = 'Lock') AS connections_waiting,
+                   (SELECT granted FROM locks) AS locks_granted,
+                   (SELECT waiting FROM locks) AS locks_waiting
+              FROM backends
+            """,
+            target.name, target.oid,
+        )
+        if row is None:
+            raise MetricsError("缺少 PG 连接与锁采样")
+        return PgActivity(
+            observed_at=time.monotonic(), **dict(row),
+            idle_in_tx_queries=await monitor.idle_transactions(20),
         )
 
+    async def _fetch_runs(self, oid: int) -> _RunPayload:
+        self._require_outside()
+        async with pg_connection(self._database_url) as conn:
+            runs = await conn.fetch(
+                "SELECT status::text AS status, count(*) AS total, "
+                "count(*) FILTER (WHERE queue_stage IS NOT NULL AND status IN ('CREATED','RUNNING')) "
+                "AS waiting, count(*) FILTER (WHERE queue_stage IS NULL AND status = 'RUNNING') AS running "
+                "FROM runtime.run_record WHERE tenant_id = $1 AND NOT is_deleted GROUP BY status",
+                self._tenant_id,
+            )
+            sizes = await conn.fetchrow(
+                "SELECT count(*) AS events, pg_database_size($2::oid) AS db_bytes, "
+                "pg_total_relation_size('runtime.canonical_event') AS event_bytes "
+                "FROM runtime.canonical_event WHERE tenant_id = $1 AND NOT is_deleted",
+                self._tenant_id, oid,
+            )
+        if sizes is None:
+            raise MetricsError("缺少业务库大小与租户事件计数")
+        return {
+            "runs_by_status": {str(row["status"]): int(row["total"]) for row in runs},
+            "waiting_runs": sum(int(row["waiting"]) for row in runs),
+            "running_runs": sum(int(row["running"]) for row in runs),
+            "event_rows": int(sizes["events"]),
+            "event_bytes": int(sizes["event_bytes"]),
+            "database_bytes": int(sizes["db_bytes"]),
+        }
+
+    async def replay_runs(
+        self, run_ids: Sequence[str], sample_times: Sequence[datetime],
+    ) -> tuple[RunConcurrency, ...]:
+        """闭窗后一次取租户内本轮阶段和终态，按 PG 采样时刻回放，不取事件正文。"""
+        self._require_outside()
+        if not sample_times:
+            return ()
+        async with pg_connection(self._database_url) as conn:
+            rows = await conn.fetch(
+                "SELECT run_id, create_time, CASE WHEN event_type = 'RUN_STAGE' "
+                "THEN payload_json->>'stage' ELSE 'TERMINAL' END AS stage "
+                "FROM runtime.canonical_event WHERE tenant_id = $1 AND NOT is_deleted "
+                "AND run_id = ANY($2::uuid[]) AND (event_type = 'RUN_STAGE' "
+                "OR stream_type IN ('run.completed', 'run.failed')) ORDER BY create_time, seq",
+                self._tenant_id, list(run_ids),
+            )
+        active: dict[str, str] = {}
+        values: list[RunConcurrency] = []
+        index = 0
+        for instant in sample_times:
+            while index < len(rows) and rows[index]["create_time"] <= instant:
+                row = rows[index]
+                key, stage = str(row["run_id"]), str(row["stage"])
+                if stage == "TERMINAL" or stage in TERMINAL_RUN_STATUSES:
+                    active.pop(key, None)
+                elif stage in (*OPEN_RUN_STATUSES, "WAITING_RUNTIME", "WAITING_MODEL"):
+                    active[key] = stage
+                else:
+                    raise MetricsError("PG 回放遇到未知 Run 阶段")
+                index += 1
+            values.append(RunConcurrency(
+                admitted=len(active),
+                waiting=sum(stage in ("WAITING_RUNTIME", "WAITING_MODEL") for stage in active.values()),
+                running=sum(stage == "RUNNING" for stage in active.values()),
+            ))
+        return tuple(values)
+
+    async def terminal_facts(self, run_ids: Sequence[str]) -> dict[str, tuple[str, int]]:
+        """单次闭窗对账，不查询正文。终态数独立于可见结果。"""
+        self._require_outside()
+        if not run_ids:
+            return {}
+        async with pg_connection(self._database_url) as conn:
+            rows = await conn.fetch(
+                "SELECT r.id, r.status, count(e.id) AS completed FROM runtime.run_record r "
+                "LEFT JOIN runtime.canonical_event e ON e.run_id = r.id AND e.tenant_id = r.tenant_id "
+                "AND NOT e.is_deleted AND e.event_type = 'RUN_COMPLETED' "
+                "WHERE r.tenant_id = $1 AND r.id = ANY($2::uuid[]) AND NOT r.is_deleted "
+                "GROUP BY r.id, r.status", self._tenant_id, list(run_ids),
+            )
+        return {str(row["id"]): (row["status"], row["completed"]) for row in rows}
+
+    def run_state(self, run_id: str) -> RunState | None:
+        self._require_outside()
+        return run_async(lambda: self._run_state(run_id))
+
+    async def _run_state(self, run_id: str) -> RunState | None:
+        async with pg_connection(self._database_url) as conn:
+            row = await conn.fetchrow(
+                "SELECT status::text AS status, cancel_requested, queue_stage, error_code "
+                "FROM runtime.run_record WHERE id = $1::uuid AND tenant_id = $2 AND NOT is_deleted",
+                run_id, self._tenant_id,
+            )
+        return RunState(**dict(row)) if row is not None else None
+
     def pg_stat_statements(self) -> tuple[StatementStat, ...] | None:
-        """可选 `pg_stat_statements` 聚合；扩展不存在时显式返回 None（不伪造空列表）。"""
+        self._require_outside()
         return run_async(self._pg_stat_statements)
+
+    async def _pg_stat_statements(self) -> tuple[StatementStat, ...] | None:
+        async with pg_monitor(self._database_url, self._monitor_database) as monitor:
+            rows = await top_statements(monitor, limit=20, order_by="total")
+        if rows is None:
+            return None
+        return tuple(
+            StatementStat(
+                query_id=row["queryid"], calls=int(row["calls"]),
+                total_exec_ms=float(row["total_exec_time"]), mean_exec_ms=float(row["mean_exec_time"]),
+                plans=int(row["plans"]), total_plan_ms=float(row["total_plan_time"]),
+                shared_blks_hit=int(row["shared_blks_hit"]), shared_blks_read=int(row["shared_blks_read"]),
+                temp_blks_read=int(row["temp_blks_read"]), temp_blks_written=int(row["temp_blks_written"]),
+                wal_bytes=int(row["wal_bytes"]),
+            )
+            for row in rows
+        )
 
     def artifact_bytes(self) -> int:
         if self._artifacts_root is None:
             raise MetricsError("未配置共享卷根：无法采集磁盘占用")
         return artifact_bytes(self._artifacts_root)
-
-    async def _connect(self) -> asyncpg.Connection:
-        return await asyncpg.connect(_dsn(self._database_url), timeout=10)
-
-    async def _snapshot(self) -> PostgresSnapshot:
-        connection = await self._connect()
-        try:
-            gauges = await self._fetch_gauges(connection)
-            runs = await self._fetch_runs(connection)
-        finally:
-            await connection.close()
-        return PostgresSnapshot(observed_at=time.monotonic(), **gauges, **runs)
-
-    async def _fetch_gauges(self, connection: asyncpg.Connection) -> _GaugePayload:
-        """实例/库级计数：连接、锁（含等待）、事务/死锁/临时字节、库大小与当前 WAL LSN。"""
-        counters = await connection.fetchrow(
-            "SELECT xact_commit, deadlocks, temp_bytes FROM pg_stat_database "
-            "WHERE datname = current_database()"
-        )
-        activity = await connection.fetchrow(
-            "SELECT count(*) AS total, "
-            "count(*) FILTER (WHERE state = 'active') AS active, "
-            "count(*) FILTER (WHERE state = 'idle') AS idle, "
-            "count(*) FILTER (WHERE state = 'idle in transaction') AS idle_in_transaction, "
-            "count(*) FILTER (WHERE wait_event_type = 'Lock') AS waiting "
-            "FROM pg_stat_activity WHERE datname = current_database()"
-        )
-        locks = await connection.fetchrow(
-            "SELECT count(*) FILTER (WHERE l.granted) AS granted, "
-            "count(*) FILTER (WHERE NOT l.granted) AS waiting "
-            "FROM pg_locks l JOIN pg_database d ON l.database = d.oid "
-            "WHERE d.datname = current_database()"
-        )
-        size = await connection.fetchval("SELECT pg_database_size(current_database())")
-        lsn = await connection.fetchval("SELECT pg_current_wal_lsn()::text")
-        event_bytes = await connection.fetchval(
-            "SELECT pg_total_relation_size('runtime.canonical_event')"
-        )
-        idle_in_tx = await connection.fetch(
-            "SELECT query, EXTRACT(EPOCH FROM (now() - xact_start)) AS age "
-            "FROM pg_stat_activity WHERE datname = current_database() "
-            "AND state = 'idle in transaction' AND pid <> pg_backend_pid() "
-            "ORDER BY xact_start LIMIT 20"
-        )
-        if (
-            counters is None
-            or activity is None
-            or locks is None
-            or size is None
-            or lsn is None
-            or event_bytes is None
-        ):
-            raise MetricsError("PG 采样缺少必需列（连接/锁/大小/LSN/事件表）")
-        return {
-            "connections_total": int(activity["total"]),
-            "connections_active": int(activity["active"]),
-            "locks_granted": int(locks["granted"]),
-            "locks_waiting": int(locks["waiting"]),
-            "xact_commit": int(counters["xact_commit"]),
-            "deadlocks": int(counters["deadlocks"]),
-            "temp_bytes": int(counters["temp_bytes"]),
-            "database_bytes": int(size),
-            "wal_lsn": str(lsn),
-            "event_bytes": int(event_bytes),
-            "connections_idle": int(activity["idle"]),
-            "connections_idle_in_transaction": int(activity["idle_in_transaction"]),
-            "connections_waiting": int(activity["waiting"]),
-            "idle_in_tx_queries": tuple(
-                (str(row["query"] or "")[:500], float(row["age"] or 0.0))
-                for row in idle_in_tx
-            ),
-        }
-
-    async def _fetch_runs(self, connection: asyncpg.Connection) -> _RunPayload:
-        """本租户 Run 状态分布 + 队列等待数 + 执行中数（真实持久事实，租户谓词显式）。"""
-        runs = await connection.fetch(
-            "SELECT status::text AS status, count(*) AS total FROM runtime.run_record "
-            "WHERE tenant_id = $1 AND is_deleted = false GROUP BY status",
-            self._tenant_id,
-        )
-        waiting = await connection.fetchval(
-            "SELECT count(*) FROM runtime.run_record WHERE tenant_id = $1 "
-            "AND is_deleted = false AND queue_stage IS NOT NULL "
-            "AND status IN ('CREATED', 'RUNNING')",
-            self._tenant_id,
-        )
-        running = await connection.fetchval(
-            "SELECT count(*) FROM runtime.run_record WHERE tenant_id = $1 "
-            "AND is_deleted = false AND queue_stage IS NULL AND status = 'RUNNING'",
-            self._tenant_id,
-        )
-        event_rows = await connection.fetchval(
-            "SELECT count(*) FROM runtime.canonical_event "
-            "WHERE tenant_id = $1 AND is_deleted = false",
-            self._tenant_id,
-        )
-        return {
-            "runs_by_status": {str(row["status"]): int(row["total"]) for row in runs},
-            "waiting_runs": int(waiting or 0),
-            "running_runs": int(running or 0),
-            "event_rows": int(event_rows or 0),
-        }
-
-    async def _run_state(self, run_id: str) -> RunState | None:
-        connection = await self._connect()
-        try:
-            row = await connection.fetchrow(
-                "SELECT status::text AS status, cancel_requested, queue_stage, error_code "
-                "FROM runtime.run_record WHERE id = $1::uuid AND tenant_id = $2",
-                run_id,
-                self._tenant_id,
-            )
-        finally:
-            await connection.close()
-        if row is None:
-            return None
-        return RunState(
-            status=str(row["status"]),
-            cancel_requested=bool(row["cancel_requested"]),
-            queue_stage=None if row["queue_stage"] is None else str(row["queue_stage"]),
-            error_code=None if row["error_code"] is None else str(row["error_code"]),
-        )
-
-    async def _pg_stat_statements(self) -> tuple[StatementStat, ...] | None:
-        connection = await self._connect()
-        try:
-            available = await connection.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')"
-            )
-            if not available:
-                return None
-            rows = await connection.fetch(
-                "SELECT query, calls, total_exec_time, mean_exec_time "
-                "FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 20"
-            )
-        except asyncpg.UndefinedTableError:
-            return None
-        finally:
-            await connection.close()
-        return tuple(
-            StatementStat(
-                query=str(row["query"]),
-                calls=int(row["calls"]),
-                total_exec_ms=float(row["total_exec_time"]),
-                mean_exec_ms=float(row["mean_exec_time"]),
-            )
-            for row in rows
-        )
-
-    async def _wal_growth(self, before_lsn: str, after_lsn: str) -> int:
-        connection = await self._connect()
-        try:
-            growth = await connection.fetchval(
-                "SELECT pg_wal_lsn_diff($1::text::pg_lsn, $2::text::pg_lsn)",
-                after_lsn,
-                before_lsn,
-            )
-        finally:
-            await connection.close()
-        if growth is None:
-            raise MetricsError("pg_wal_lsn_diff 返回空值")
-        return int(growth)

@@ -28,6 +28,26 @@ from muad_agent_core.model import (
 )
 from muad_contracts import OperationWatermark
 
+MODEL_PARAM_CASES: tuple[tuple[dict[str, object], float | None, int | None], ...] = (
+    ({}, None, None),
+    ({"temperature": 0.0}, 0.0, None),
+    ({"temperature": 0, "max_tokens": 0}, 0.0, 0),
+    ({"temperature": -1, "max_tokens": -3}, -1.0, -3),
+    ({"temperature": 0.25, "max_tokens": 128}, 0.25, 128),
+    ({"temperature": True, "max_tokens": False}, None, None),
+    ({"temperature": "1", "max_tokens": "7"}, None, None),
+    ({"temperature": [], "max_tokens": 7.0}, None, None),
+)
+
+
+def assert_model_params(
+    request: ModelRequest, params: dict[str, object], temperature: float | None, limit: int | None,
+) -> None:
+    assert request.params == params and request.params is not params
+    assert (request.temperature, request.max_tokens) == (temperature, limit)
+    assert type(request.temperature) is type(temperature)
+    assert type(request.max_tokens) is type(limit)
+
 
 def text_reply(text: str = "完成") -> ModelResponse:
     return ModelResponse(content=text, finish_reason="stop")

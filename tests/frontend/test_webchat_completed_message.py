@@ -6,23 +6,15 @@
 
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE_BANNER, SRC, build_esm, run_harness, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 STREAM_TS = SRC / "api/stream.ts"
 RUN_STATE_TS = MODULE / "runState.ts"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 RUN_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
@@ -90,53 +82,27 @@ console.log(JSON.stringify({
 """
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 @pytest.fixture(scope="module")
 def completed_message(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("completed-message")
     entry = tmp_path / "entry.ts"
     entry.write_text(
         ENTRY.format(stream=STREAM_TS, run_state=RUN_STATE_TS), encoding="utf-8"
     )
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(entry),
-            "--bundle",
-            "--format=esm",
-            "--platform=node",
-            f"--outfile={tmp_path / 'bundle.mjs'}",
-            "--log-level=warning",
-            "--banner:js=import { createRequire as __cr } from 'module'; "
-            "const require = __cr(import.meta.url); "
-            "globalThis.localStorage = { getItem: () => null, setItem: () => {}, "
-            "removeItem: () => {} };",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        entry,
+        "--platform=node",
+        f"--outfile={tmp_path / 'bundle.mjs'}",
+        "--log-level=warning",
+        NODE_BANNER + " globalThis.localStorage = { getItem: () => null, "
+        "setItem: () => {}, removeItem: () => {} };",
     )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
     (tmp_path / "harness.mjs").write_text(
         HARNESS_JS.replace("__RUN_ID__", RUN_ID), encoding="utf-8"
     )
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 def test_completed_message_is_a_new_bubble_and_resets_the_stream(

@@ -19,12 +19,16 @@ from muad_agent_worker.application.task_events import (
     append_event,
     append_events,
 )
-from muad_agent_worker.infrastructure.models.task import TaskEvent
-from sqlalchemy import null, select
+from muad_agent_worker.application.terminal_tasks import LeaseFence, TerminalChange, write_terminal
+from muad_agent_worker.infrastructure.models.task import TaskEvent, TaskExecution
+from muad_agent_worker.worker.claimer import TaskClaimer
+from muad_contracts import TerminalStatus
+from sqlalchemy import null, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
-from agent_worker.helpers import fetch_events, persist_task
+from agent_worker.helpers import capture_statements, fetch_events, persist_task
+from agent_worker.test_worker_leases import _wait_for_task_lock_waiter
 
 
 async def _append_and_commit(
@@ -389,3 +393,64 @@ async def test_unique_key_includes_tenant(tenant: TenantContext) -> None:
         )
         await session.commit()
     assert (tenant_id, seq) == (other_tenant, 1)
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+async def test_existing_execution_uses_actual_locked_trace_and_next_seq(
+    tenant: TenantContext, fenced: bool,
+) -> None:
+    moment = datetime.now(UTC)
+    task = await persist_task(tenant, now=moment, trace_id="claim-trace")
+    async with tenant.session_factory.begin() as session:
+        await append_event(
+            session, tenant_id=task.tenant_id, entity_type=EntityType.EXECUTION,
+            entity_id=task.id, event_type=TaskEventType.QUEUED,
+        )
+    with capture_statements() as claim:
+        claimed = await TaskClaimer(tenant.session_factory).claim_one("claim", now=moment)
+    assert claimed and claimed.id == task.id and claimed.lease_owner == "claim"
+    assert sum("FOR UPDATE" in sql for sql in claim) == 1
+    assert sum("execution_snapshot_json" in sql for sql in claim) == 1
+    async with tenant.session_factory.begin() as session:
+        await session.execute(update(TaskExecution).where(TaskExecution.id == task.id).values(
+            trace_id="terminal-trace",
+        ))
+    fence = LeaseFence("claim", claimed.lease_epoch, require_deadline=True) if fenced else None
+    with capture_statements() as terminal:
+        async with tenant.session_factory.begin() as session:
+            assert await write_terminal(
+                session, claimed, TerminalChange(TerminalStatus.COMPLETED), moment, lease_fence=fence,
+            )
+    assert not any("execution_snapshot_json" in sql or "input_json" in sql for sql in terminal)
+    assert not any(sql.startswith("SELECT task.task_execution.trace_id") for sql in terminal)
+    rows = await fetch_events(tenant, task.id)
+    assert [(r.seq, r.event_type, r.trace_id) for r in rows] == [
+        (1, "QUEUED", "claim-trace"), (2, "CLAIMED", "claim-trace"), (3, "COMPLETED", "terminal-trace"),
+    ]
+    assert rows[1].payload_json["lease_epoch"] == claimed.lease_epoch
+
+
+async def test_terminal_after_lock_wait_observes_newly_committed_event(tenant: TenantContext) -> None:
+    task = await persist_task(tenant)
+
+    async def complete() -> bool:
+        async with tenant.session_factory.begin() as session:
+            return await write_terminal(
+                session, task, TerminalChange(TerminalStatus.COMPLETED), datetime.now(UTC),
+            )
+
+    async with tenant.session_factory.begin() as holder:
+        pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        await append_event(
+            holder, tenant_id=tenant.tenant_id, entity_type=EntityType.EXECUTION,
+            entity_id=task.id, event_type=TaskEventType.QUEUED,
+        )
+        writing = asyncio.create_task(complete())
+        await _wait_for_task_lock_waiter(tenant, holder_pid=pid)
+        assert not writing.done()
+    assert await asyncio.wait_for(writing, timeout=4)
+    assert [(e.seq, e.event_type) for e in await fetch_events(tenant, task.id)] == [
+        (1, "QUEUED"), (2, "COMPLETED"),
+    ]
+    assert not await complete()
+    assert len(await fetch_events(tenant, task.id)) == 2

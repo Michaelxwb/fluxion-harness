@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -10,7 +14,7 @@ from muad_platform_sdk.types import SecretValue
 
 from ..tools.registry import ToolDefinition
 from .budget import MAX_MODEL_REQUEST_MS
-from .errors import ModelRateLimitedError, ModelRequestError, ModelUnavailableError
+from .errors import ModelRequestError, ModelUnavailableError, ProviderRateLimited, ProviderRejected
 from .provider import (
     DeltaCallback,
     ImagePart,
@@ -42,8 +46,6 @@ def _render_content(content: ModelContent) -> str | list[dict[str, Any]]:
     return parts
 
 
-logger = get_logger(__name__)
-
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 #: 官方 Chat Completions 端点：新式模型（o 系列等）只认 max_completion_tokens。
 OPENAI_OFFICIAL_BASE_URL = "https://api.openai.com/v1"
@@ -51,6 +53,30 @@ RATE_LIMIT_STATUS = 429
 SERVER_ERROR_STATUS = 500
 #: 单次请求 I/O 超时不再独立取默认：由预算层级的上限派生（见 `model/budget.py`）。
 DEFAULT_TIMEOUT_SEC = MAX_MODEL_REQUEST_MS / 1000.0
+# Allow an already finished HTTP/1.1 response to return its connection to the pool.
+# This grace is inside the request budget and never extends it.
+_DONE_DRAIN_SEC = 0.005
+logger = get_logger(__name__)
+
+
+@dataclass(slots=True)
+class _StreamProgress:
+    """Per-call diagnostics only. Never retain message, reasoning or tool payloads here."""
+
+    limit: float
+    started: float = field(default_factory=time.monotonic)
+    phase: str = "HEADERS"
+    first_text_ms: int | None = None
+
+    async def deliver(self, text: str, on_delta: DeltaCallback) -> None:
+        if self.first_text_ms is None:
+            self.first_text_ms = self.elapsed_ms()
+        self.phase = "DELIVERING"
+        await on_delta(text)
+        self.phase = "BODY"
+
+    def elapsed_ms(self) -> int:
+        return int((time.monotonic() - self.started) * 1000)
 
 
 def _rejection_detail(response: httpx.Response) -> str:
@@ -102,84 +128,96 @@ class OpenAICompatibleProvider:
 
     async def stream(self, request: ModelRequest, on_delta: DeltaCallback) -> ModelResponse:
         """SSE 流式调用：逐块回调文本增量，最终返回组装后的完整响应。"""
+        limit = self._total_timeout_sec(request)
+        progress = _StreamProgress(limit)
+        deadline = asyncio.timeout(limit)
         try:
-            async with asyncio.timeout(self._total_timeout_sec(request)):
-                return await self._stream_once(request, on_delta)
-        except TimeoutError as exc:
-            raise ModelUnavailableError("model request timed out") from exc
-
-    async def _stream_once(
-        self, request: ModelRequest, on_delta: DeltaCallback
-    ) -> ModelResponse:
-        payload = self._payload(request)
-        payload["stream"] = True
-        try:
-            async with self._client.stream(
-                "POST",
-                f"{self._base_url}{CHAT_COMPLETIONS_PATH}",
-                json=payload,
-                headers=self._headers(),
-                **self._timeout_kwargs(request),
-            ) as response:
-                if response.status_code == RATE_LIMIT_STATUS:
-                    await response.aread()
-                    raise ModelRateLimitedError(
-                        "model rate limited", retry_after=self._retry_after(response)
-                    )
-                if response.status_code >= SERVER_ERROR_STATUS:
-                    await response.aread()
-                    raise ModelUnavailableError(f"model server error: {response.status_code}")
-                if response.status_code >= 400:
-                    await response.aread()
-                    raise ModelRequestError(
-                        f"model request rejected: {response.status_code}"
-                        f"{_rejection_detail(response)}"
-                    )
-                content_type = response.headers.get("content-type", "")
-                if "text/event-stream" not in content_type:
-                    # 兼容不支持流式的兼容端点：整包 JSON 解析后作为单块内容
-                    body = await response.aread()
-                    parsed = self._parse(
-                        httpx.Response(
-                            response.status_code, content=body, headers=response.headers
-                        )
-                    )
-                    if parsed.content:
-                        await on_delta(parsed.content)
-                    return parsed
-                return await self._parse_stream(response, on_delta, request)
-        except httpx.TimeoutException as exc:
+            async with deadline:
+                return await self._stream_once(request, on_delta, progress)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            logger.warning("model_stream_timeout", extra={
+                "call_attempt_id": str(request.attempt.call_attempt_id),
+                "purpose": request.attempt.purpose,
+                "timeout_source": "TOTAL" if deadline.expired() else type(exc).__name__,
+                "timeout_ms": int(limit * 1000), "elapsed_ms": progress.elapsed_ms(),
+                "phase": progress.phase, "first_text_ms": progress.first_text_ms,
+            })
             raise ModelUnavailableError("model request timed out") from exc
         except httpx.TransportError as exc:
             raise ModelUnavailableError(f"model transport error: {type(exc).__name__}") from exc
 
-    async def _parse_stream(
-        self, response: httpx.Response, on_delta: DeltaCallback, request: ModelRequest
+    async def _stream_once(
+        self, request: ModelRequest, on_delta: DeltaCallback, progress: _StreamProgress
     ) -> ModelResponse:
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tool_calls: dict[int, dict[str, Any]] = {}
-        # 收尾信号：见过 `finish_reason` 或见过 `[DONE]` 才算**正常收尾**（见下面返回值处的注释）。
-        # 初值刻意不是 "stop"：那会把"流被截断"伪装成正常收尾。
-        finish_reason: str | None = None
-        saw_done = False
-        usage_fields: dict[str, object] = {}
-        observed = ModelUsage()
-        async for line in response.aiter_lines():
+        payload = self._payload(request)
+        payload["stream"] = True
+        async with self._client.stream(
+            "POST",
+            f"{self._base_url}{CHAT_COMPLETIONS_PATH}",
+            json=payload,
+            headers=self._headers(),
+            **self._timeout_kwargs(request),
+        ) as response:
+            progress.phase = "BODY"
+            if response.is_error:
+                await response.aread()
+                self._check_response(response)
+            if "text/event-stream" in response.headers.get("content-type", ""):
+                return await self._parse_stream(response, on_delta, progress, request)
+            await response.aread()
+            parsed = self._parse(response)
+            if parsed.content:
+                await progress.deliver(parsed.content, on_delta)
+            return parsed
+
+    @staticmethod
+    async def _drain_done(lines: AsyncIterator[str], progress: _StreamProgress) -> None:
+        """Consume only the SSE separator and HTTP end, without waiting out a stuck transport."""
+        if progress.started + progress.limit - time.monotonic() <= _DONE_DRAIN_SEC:
+            return
+        try:
+            async with asyncio.timeout(_DONE_DRAIN_SEC):
+                if await anext(lines, None) == "":
+                    await anext(lines, None)
+        except (TimeoutError, httpx.TransportError) as exc:
+            # The logical answer is already complete. The response context closes the transport.
+            logger.debug("model_stream_done_close", extra={"error_type": type(exc).__name__})
+
+    async def _stream_chunks(
+        self, response: httpx.Response, progress: _StreamProgress,
+    ) -> AsyncIterator[dict[str, object]]:
+        lines = response.aiter_lines()
+        async for line in lines:
             if not line.startswith("data:"):
                 continue
             raw = line[len("data:") :].strip()
             if not raw:
                 continue
             if raw == "[DONE]":
-                saw_done = True
-                continue
+                progress.phase = "DONE"
+                await self._drain_done(lines, progress)
+                return
             try:
                 chunk = json.loads(raw)
             except ValueError as exc:
                 raise ModelRequestError("model stream chunk is not valid JSON") from exc
-            if not isinstance(chunk, dict):
-                continue
+            if isinstance(chunk, dict):
+                yield chunk
+
+    async def _parse_stream(
+        self,
+        response: httpx.Response,
+        on_delta: DeltaCallback,
+        progress: _StreamProgress,
+        request: ModelRequest,
+    ) -> ModelResponse:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls: dict[int, dict[str, Any]] = {}
+        finish_reason = ""
+        usage_fields: dict[str, object] = {}
+        observed = ModelUsage()
+        async for chunk in self._stream_chunks(response, progress):
             usage = chunk.get("usage")
             if isinstance(usage, dict):
                 usage_fields.update(usage)
@@ -187,32 +225,28 @@ class OpenAICompatibleProvider:
                 if request.observe_usage:
                     request.observe_usage(observed)
             choices = chunk.get("choices")
-            if not isinstance(choices, list) or not choices:
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 continue
             choice = choices[0]
-            if not isinstance(choice, dict):
-                continue
             reason = choice.get("finish_reason")
             if isinstance(reason, str) and reason:
                 finish_reason = reason
             delta = choice.get("delta")
-            if not isinstance(delta, dict):
-                continue
-            text = delta.get("content")
-            if isinstance(text, str) and text:
-                content_parts.append(text)
-                await on_delta(text)
-            # 思维链只累积、**不**经 on_delta 外发：它不是给用户看的正文
-            reasoning = delta.get("reasoning_content")
-            if isinstance(reasoning, str) and reasoning:
-                reasoning_parts.append(reasoning)
-            self._accumulate_tool_calls(tool_calls, delta.get("tool_calls"))
+            if isinstance(delta, dict):
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    content_parts.append(text)
+                    await progress.deliver(text, on_delta)
+                reasoning = delta.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    reasoning_parts.append(reasoning)
+                self._accumulate_tool_calls(tool_calls, delta.get("tool_calls"))
+            if finish_reason:
+                progress.phase = "FINISH"
         return ModelResponse(
             content="".join(content_parts),
-            # 正常收尾 = 见过 `finish_reason`，或见过 `[DONE]`。两者都没有 ⇒ 这条流**没有收尾信息**
-            # （上游被切断/代理提前关流），返回空串让调用方按"没跑完"处理；恒返回 "stop" 会把残缺
-            # 回答伪装成正常收尾、直接落成 COMPLETED（2026-10-06 review）。
-            finish_reason=finish_reason or ("stop" if saw_done else ""),
+            # EOF alone must never promote a truncated stream to a successful answer.
+            finish_reason=finish_reason or ("stop" if progress.phase == "DONE" else ""),
             tool_calls=self._assembled_tool_calls(tool_calls),
             input_tokens=observed.input_tokens,
             output_tokens=observed.output_tokens,
@@ -255,7 +289,7 @@ class OpenAICompatibleProvider:
                 continue
             calls.append(
                 ModelToolCall(
-                    id=entry["id"] or f"call-{index}",
+                    id=entry["id"],
                     name=entry["name"],
                     arguments=self._arguments(entry["arguments"] or "{}"),
                 )
@@ -278,15 +312,17 @@ class OpenAICompatibleProvider:
             raise ModelUnavailableError("model request timed out") from exc
         except httpx.TransportError as exc:
             raise ModelUnavailableError(f"model transport error: {type(exc).__name__}") from exc
-        if response.status_code == RATE_LIMIT_STATUS:
-            raise ModelRateLimitedError("model rate limited", retry_after=self._retry_after(response))
-        if response.status_code >= SERVER_ERROR_STATUS:
-            raise ModelUnavailableError(f"model server error: {response.status_code}")
-        if response.status_code >= 400:
-            raise ModelRequestError(
-                f"model request rejected: {response.status_code}{_rejection_detail(response)}"
-            )
+        self._check_response(response)
         return response
+
+    def _check_response(self, response: httpx.Response) -> None:
+        status = response.status_code
+        if status == RATE_LIMIT_STATUS:
+            raise ProviderRateLimited("model rate limited", retry_after=self._retry_after(response))
+        if status >= SERVER_ERROR_STATUS or status == 408:
+            raise ModelUnavailableError(f"model server error: {status}")
+        if status >= 400:
+            raise ProviderRejected(f"model request rejected: {status}{_rejection_detail(response)}")
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -317,7 +353,7 @@ class OpenAICompatibleProvider:
         """供发送端和请求体预算检查共用同一份协议转换。"""
         payload: dict[str, Any] = {
             "model": model_id,
-            "messages": [cls._message(item) for item in request.messages],
+            "messages": cls._messages(request.messages),
         }
         payload.update(request.params)
         if request.temperature is not None:
@@ -340,6 +376,25 @@ class OpenAICompatibleProvider:
         if model == "gpt-6-luna" and payload.get("tools"):
             payload["reasoning_effort"] = "none"
         return payload
+
+    @classmethod
+    def _messages(cls, messages: tuple[ModelMessage, ...]) -> list[dict[str, Any]]:
+        """Provider IDs are scoped to their assistant turn. Keep each result paired with its declaration."""
+        result = []
+        aliases: dict[str, str] = {}
+        for message in messages:
+            payload = cls._message(message)
+            if message.tool_calls:
+                aliases.clear()
+                occupied = {call.id for call in message.tool_calls}
+                for call, wire in zip(message.tool_calls, payload["tool_calls"], strict=True):
+                    if call.provider_id and call.provider_id not in occupied:
+                        aliases[call.id] = wire["id"] = call.provider_id
+                        occupied.add(call.provider_id)
+            elif message.tool_call_id in aliases:
+                payload["tool_call_id"] = aliases.pop(message.tool_call_id)
+            result.append(payload)
+        return result
 
     @staticmethod
     def _message(message: ModelMessage) -> dict[str, Any]:
@@ -396,7 +451,7 @@ class OpenAICompatibleProvider:
         observed = self._usage(payload.get("usage"))
         return ModelResponse(
             content=content if isinstance(content, str) else "",
-            finish_reason=finish_reason if isinstance(finish_reason, str) else "stop",
+            finish_reason=finish_reason if isinstance(finish_reason, str) else "",
             tool_calls=self._tool_calls(message.get("tool_calls")),
             input_tokens=observed.input_tokens,
             output_tokens=observed.output_tokens,
@@ -409,7 +464,7 @@ class OpenAICompatibleProvider:
         if not isinstance(raw, list):
             return ()
         calls: list[ModelToolCall] = []
-        for index, item in enumerate(raw):
+        for item in raw:
             if not isinstance(item, dict):
                 raise ModelRequestError("model tool call is not an object")
             function = item.get("function")
@@ -421,7 +476,7 @@ class OpenAICompatibleProvider:
             call_id = item.get("id")
             calls.append(
                 ModelToolCall(
-                    id=call_id if isinstance(call_id, str) and call_id else f"call-{index}",
+                    id=call_id if isinstance(call_id, str) else "",
                     name=name,
                     arguments=OpenAICompatibleProvider._arguments(function.get("arguments")),
                 )
@@ -473,4 +528,4 @@ class OpenAICompatibleProvider:
             value = float(raw)
         except ValueError:
             return None
-        return value if value >= 0 else None
+        return value if math.isfinite(value) and value >= 0 else None

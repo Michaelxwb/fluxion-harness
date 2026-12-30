@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 TOOL_EVENT_SCHEMA_VERSION = 2
 
 ArtifactRoleValue = str
+
+
+def confirmed_event_group(seqs: Sequence[int], size: int) -> bool:
+    """An atomic event group owns exactly one contiguous positive range."""
+    return len(seqs) == size > 0 and all(
+        type(seq) is int and seq > 0 and seq == seqs[0] + i for i, seq in enumerate(seqs)
+    )
 
 
 class _ToolEventModel(BaseModel):
@@ -94,12 +103,14 @@ class ToolEventOutcome(_ToolEventModel):
 
 class AssistantToolCallEvent(_ToolEventModel):
     id: str
+    provider_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     name: str
     registry_name: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class AssistantTurnEvent(_ToolEventModel):
+    call_attempt_id: UUID | None = None
     schema_version: int = TOOL_EVENT_SCHEMA_VERSION
     text: str = ""
     reasoning_content: str | None = None
@@ -142,6 +153,33 @@ class ToolCompletedEvent(_ToolEventModel):
     read_scope: str | None = None
 
 
+def is_inline_tool_result(payload: dict[str, JsonValue]) -> bool:
+    artifacts = payload.get("artifacts", [])
+    return (
+        payload.get("state") == "COMPLETED"
+        and isinstance(payload.get("tool_call_id"), str)
+        and isinstance(payload.get("tool_name"), str)
+        and "artifact_id" not in payload
+        and isinstance(artifacts, list)
+        and all(isinstance(item, dict) and item.get("role") != "RESULT" for item in artifacts)
+    )
+
+
+def restore_tool_content(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Restore only explicitly shared text. A preview on its own can be partial or redacted."""
+    if (
+        payload.get("content_is_preview") is not True
+        or not is_inline_tool_result(payload)
+        or "content" in payload
+        or not isinstance(payload.get("preview"), str)
+    ):
+        return payload
+    result = payload.copy()
+    del result["content_is_preview"]
+    result["content"] = payload["preview"]
+    return result
+
+
 __all__ = [
     "TOOL_EVENT_SCHEMA_VERSION",
     "AssistantToolCallEvent",
@@ -154,4 +192,6 @@ __all__ = [
     "ToolEventRegistrationFailure",
     "ToolEventFollowUp",
     "ToolEventOutcome",
+    "is_inline_tool_result",
+    "restore_tool_content",
 ]

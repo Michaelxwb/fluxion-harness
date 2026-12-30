@@ -3,7 +3,7 @@
 投递 facade 的诚实边界（design §3.4.1 API-04）：
 
 - **先入队、再有界等待结果**：命令进 `muad:im.outbound:{tenant}:{bot}` 之后才等 Connector 写
-  `muad:im:outbound:result:{command_id}`；等待超时回**可重试错误**，绝不把"已入队"当"已送达"；
+  `muad:im:outbound:result:{command_id}`；超时保留 UNKNOWN，迟到确认只能核实原尝试；
 - 结果键里带 `route_key`（Connector 侧适配器产出）：网关写交付审计时不需要认识渠道私有形状；
 - Redis 故障显式失败（不能持久化就没有"先持久化再 ACK"这回事）。
 """
@@ -13,13 +13,20 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any
+from collections.abc import Awaitable, Mapping
+from typing import Any, cast
 from uuid import UUID
 
 import redis.asyncio
-from muad_contracts.im import DeliveryCommand, command_result_key, outbound_stream_key
+from muad_contracts.im import (
+    DeliveryCommand,
+    command_result_key,
+    delivery_receipt_key,
+    outbound_stream_key,
+)
+from muad_im_core.streams import stream_text
 from redis.asyncio.cluster import RedisCluster
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisClusterException, ResponseError
 
 RESULT_POLL_SEC = 0.1
 
@@ -66,7 +73,7 @@ class DeliveryStreams:
         return str(entry_id)
 
     async def await_result(self, command_id: UUID, *, timeout_sec: float) -> dict[str, Any] | None:
-        """有界等待 Connector 的结果；超时返回 `None`（调用方据此回可重试错误）。"""
+        """有界等待 Connector 的结果；超时返回 `None`。"""
         deadline = time.monotonic() + timeout_sec
         key = command_result_key(command_id)
         while True:
@@ -79,6 +86,16 @@ class DeliveryStreams:
             if time.monotonic() >= deadline:
                 return None
             await asyncio.sleep(RESULT_POLL_SEC)
+
+    async def delivery_receipt(
+        self, tenant_id: str, delivery_key: str, target_key: str,
+    ) -> dict[str, str]:
+        key = delivery_receipt_key(tenant_id, delivery_key, target_key)
+        try:
+            raw = await cast(Awaitable[Mapping[object, object]], self._client.hgetall(key))
+            return {stream_text(k): stream_text(v) for k, v in raw.items()}
+        except (redis.RedisError, RedisClusterException, OSError, UnicodeError) as exc:
+            raise DeliveryStreamsError("connector receipt read failed") from exc
 
     async def aclose(self) -> None:
         await self._client.aclose()

@@ -12,8 +12,11 @@ import sys
 import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from tests.stop_command import stop_request
 
 # tests/ 需在 sys.path 上才能复用 console_channel 的真实 Console 夹具（channel/database_guard）
 _TESTS_ROOT = Path(__file__).resolve().parents[1]
@@ -261,6 +264,7 @@ def _envelope(
         external_user_id=external_user_id or channel_context.bound_external_user_id,
         external_conversation_id="conv-stop",
         message_id=message_id,
+        received_at=datetime.now(UTC),
         text=text,
     )
 
@@ -374,18 +378,17 @@ async def test_e05_stop_without_active_run_reports_no_active_task(
     async with httpx.AsyncClient(base_url=runtime_server.url, timeout=5.0) as client:
         raw = await client.post(
             "/v1/runs/cancel-active",
-            json={
+            **stop_request({
+                "X-Tenant-Id": channel.tenant_id,
+                "X-Internal-Service": INTERNAL_TOKEN,
+            }, {
                 "agent_id": str(channel.agent_id),
                 "platform_user_id": str(channel.actor_user_id),
                 "source": {
                     "entry_id": str(channel.bot_account_id),
                     "external_thread_id": channel.bound_external_user_id,
                 },
-            },
-            headers={
-                "X-Tenant-Id": channel.tenant_id,
-                "X-Internal-Service": INTERNAL_TOKEN,
-            },
+            }),
         )
     assert raw.status_code == 404
     assert raw.json()["code"] == "NO_ACTIVE_RUN"
@@ -421,3 +424,37 @@ async def test_b112_stop_without_permission_does_not_cancel(
     # 权限拒绝不得发送取消受理/已停止文案，也不得触碰 Run
     assert replies == [NO_PERMISSION_TEXT]
     assert await _run_row(run_id) == {"status": "RUNNING", "cancel_requested": False}
+
+
+async def test_reclaimed_stop_after_lost_receipt_only_returns_first_decision(
+    console_server: ConsoleProcess,
+    runtime_server: ServiceProcess,
+    catalog: MessageCatalog,
+    channel: ChannelContext,  # noqa: F811
+    runtime_rows: None,
+) -> None:
+    original, _ = _seed_run(channel, status="WAITING_INPUT", with_interrupt=True)
+    envelope = _envelope("/stop", message_id=uuid.uuid4().hex, channel_context=channel)
+    adapter, pipeline, console, runtime = _build_stack(
+        console_server.url, runtime_server.url, catalog, channel.tenant_id,
+    )
+    try:
+        assert await pipeline.handle_stream_event(adapter, envelope)
+        assert (await _run_row(original))["status"] == "CANCELLED"
+    finally:
+        await console.aclose()
+        await runtime.aclose()
+    active, _ = _seed_run(channel, status="RUNNING")
+    # A fresh gateway has no local receipt or reservation.
+    adapter, pipeline, console, runtime = _build_stack(
+        console_server.url, runtime_server.url, catalog, channel.tenant_id,
+    )
+    try:
+        assert await pipeline.handle_stream_event(adapter, envelope, reclaimed=True)
+        missing = envelope.model_copy(update={"message_id": uuid.uuid4().hex})
+        assert await pipeline.handle_stream_event(adapter, missing, reclaimed=True) is None
+        assert [m.text for _, m in adapter.sent] == [STOP_CANCELLED_TEXT]
+        assert await _run_row(active) == {"status": "RUNNING", "cancel_requested": False}
+    finally:
+        await console.aclose()
+        await runtime.aclose()

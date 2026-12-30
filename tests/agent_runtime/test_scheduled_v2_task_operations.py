@@ -15,11 +15,14 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from muad_agent_runtime.api.tool_operations import router as tool_operations_router
+from muad_agent_runtime.application.async_tools.task_operations import get_operation, list_operations
 from muad_agent_runtime.infrastructure.db import get_session
+from muad_agent_runtime.infrastructure.models.async_tools import ToolOperation, ToolResultInbox
 from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_api import install_api_foundation
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from muad_contracts import CompletionMode, OperationStatus, TaskToolOperationView
+from sqlalchemy import event, func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tests.acceptance.runtime.conftest import _Server
 
@@ -272,6 +275,144 @@ async def test_submit_refuses_cancelled_or_terminal_execution(runtime_api, facto
             assert response.status_code == 409, response.text
             assert json.loads(response.text)["code"] == "TASK_OPERATION_CANCELLED"
     assert await operation_rows(factory) == []
+
+
+def _operation(owner: TaskExecution, number: int) -> ToolOperation:
+    return ToolOperation(
+        id=uuid.UUID(int=number), tenant_id=owner.tenant_id, actor_user_id=owner.actor_user_id,
+        owner_type="TASK", owner_task_execution_id=owner.id, source_tool_call_id=f"call-{number}",
+        completion_mode=CompletionMode.JOIN, status=OperationStatus.RESULT_RECEIVED,
+        submission_json={"tool_name": "crm.customer.report", "arguments": {"row": number}},
+        task_id=uuid.uuid4(), terminal_event_id=uuid.uuid4(), task_snapshot_hash=HASH, input_hash=HASH,
+    )
+
+
+def _receipt(op: ToolOperation, number: int) -> ToolResultInbox:
+    return ToolResultInbox(
+        id=uuid.UUID(int=number), tenant_id=op.tenant_id, task_execution_id=op.owner_task_execution_id,
+        operation_id=op.id, task_id=op.task_id, event_id=op.terminal_event_id,
+        receipt_event_type="TASK_EVENT", receipt_event_id=uuid.uuid4(), task_event_seq=1, receipt_seq=1,
+        payload_hash=HASH, payload_json={
+            "terminal_status": "COMPLETED", "completed_at": datetime.now(UTC).isoformat(),
+            "result": {"row": number},
+        },
+    )
+
+
+async def _page(
+    session: AsyncSession, owner: TaskExecution, *, ready: bool | None = None,
+    limit: int = 100, offset: int = 0,
+) -> tuple[list[TaskToolOperationView], int]:
+    queries: list[str] = []
+
+    def capture(_conn: object, _cursor: object, sql: str, *_rest: object) -> None:
+        queries.append(sql)
+
+    connection = (await session.connection()).sync_connection
+    event.listen(connection, "before_cursor_execute", capture)
+    try:
+        page = await list_operations(
+            session, tenant_id=owner.tenant_id, actor_user_id=owner.actor_user_id,
+            task_execution_id=owner.id, ready=ready, limit=limit, offset=offset,
+        )
+    finally:
+        event.remove(connection, "before_cursor_execute", capture)
+    assert len(queries) == 3
+    assert "task.task_execution" in queries[0]
+    assert ("tool_result_inbox" in queries[1]) == (ready is not None)
+    assert "tool_result_inbox" in queries[2]
+    return page
+
+
+@pytest.mark.parametrize("size", [0, 1, 30, 100, 101])
+async def test_pages_load_latest_results_in_three_queries(
+    factory: async_sessionmaker[AsyncSession], size: int,
+) -> None:
+    owner = await seed_execution(factory)
+    operations = [_operation(owner, i + 1) for i in range(size)]
+    async with factory.begin() as session:
+        # 同事务的 create_time 相同，逆序插入以覆盖分页次序的 UUID 决胜。
+        session.add_all(reversed(operations))
+        await session.flush()
+        session.add_all(_receipt(op, op.id.int) for op in reversed(operations))
+
+    async with factory() as session:
+        for offset in (0, 100, 200):
+            items, total = await _page(session, owner, offset=offset)
+            expected = operations[offset:offset + 100]
+            assert total == size
+            assert [item.operation_id for item in items] == [op.id for op in expected]
+            for item, op in zip(items, expected, strict=True):
+                assert item.owner.task_execution_id == owner.id
+                assert item.source_tool_call_id == op.source_tool_call_id
+                assert item.tool_name == "crm.customer.report"
+                assert item.task_id == op.task_id and item.status == op.status
+                assert item.result is not None and item.result.event_id == op.terminal_event_id
+                assert item.result.result == {"row": op.id.int}
+
+
+async def _seed_receipt_anomalies(
+    factory: async_sessionmaker[AsyncSession], owner: TaskExecution,
+) -> list[ToolOperation]:
+    from tests.async_tool_helpers import seed_operation
+
+    _, _, run = await seed_operation(factory, tenant=owner.tenant_id)
+    ops = [_operation(owner, i + 1) for i in range(11)]
+    inbox = [_receipt(op, op.id.int) for op in ops]
+    ops[0].terminal_event_id = None
+    ops[1].terminal_event_id = inbox[0].event_id
+    ops[1].status, ops[1].cancel_requested = OperationStatus.LATE, True
+    inbox[2].is_deleted = True
+    inbox[3].tenant_id = str(uuid.uuid4())
+    inbox[4].task_execution_id = uuid.uuid4()
+    inbox[5].task_id = uuid.uuid4()
+    inbox[6].operation_id = ops[0].id
+    inbox[7].task_execution_id, inbox[7].receipt_event_type, inbox[7].run_id = None, "RUN_EVENT", run.id
+    ops[8].task_id = None
+    ops[9].is_deleted = True
+    ops[10].submission_json = {}
+    inbox.pop()  # 最后一项仅有孤立指针。
+    latest, deleted, older = (_receipt(ops[1], i) for i in (20, 21, 22))
+    latest.event_id, latest.late = uuid.uuid4(), True
+    deleted.event_id, deleted.is_deleted = uuid.uuid4(), True
+    older.event_id, older.create_time = uuid.uuid4(), datetime.now(UTC) - timedelta(days=1)
+    async with factory.begin() as session:
+        session.add_all(ops)
+        await session.flush()
+        session.add_all([latest, deleted, older, *inbox])
+    return ops
+
+
+async def test_result_pages_and_single_reads_share_latest_valid_binding(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    owner = await seed_execution(factory)
+    ops = await _seed_receipt_anomalies(factory, owner)
+    sibling = await seed_execution(factory, tenant=owner.tenant_id)
+    foreign = await seed_execution(factory)
+    async with factory() as session:
+        all_items, total = await _page(session, owner)
+        ready, n_ready = await _page(session, owner, ready=True)
+        pending, n_pending = await _page(session, owner, ready=False)
+        assert total == 10 and n_ready == 2 and n_pending == 8
+        assert [item.operation_id for item in all_items] == [op.id for op in ops if not op.is_deleted]
+        assert ready == all_items[:2] and pending == all_items[2:]
+        assert ready[0].result is not None and ready[0].result.result == {"row": 1}
+        assert ready[1].result is not None and ready[1].result.result == {"row": 20}
+        assert ready[1].result.late and ready[1].cancel_requested
+        assert all(item.result is None for item in pending)
+        assert pending[-1].tool_name is None
+        assert await _page(session, owner, ready=True, limit=1, offset=1) == (ready[1:], 2)
+        assert await _page(session, owner, ready=False, limit=2, offset=2) == (pending[2:4], 8)
+        for other in (sibling, foreign):
+            assert await _page(session, other) == ([], 0)
+            assert await _page(session, other, ready=True) == ([], 0)
+            assert await _page(session, other, ready=False) == ([], 0)
+        for item in all_items:
+            assert await get_operation(
+                session, tenant_id=owner.tenant_id, actor_user_id=owner.actor_user_id,
+                operation_id=item.operation_id,
+            ) == item
 
 
 async def test_list_is_owner_scoped_and_filters_by_ready(runtime_api, factory):

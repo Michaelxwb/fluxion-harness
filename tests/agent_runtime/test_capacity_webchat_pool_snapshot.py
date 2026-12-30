@@ -34,7 +34,6 @@ from muad_agent_runtime.application.context_settings import (
 )
 from muad_agent_runtime.application.executor import ExecutorEvent, ExecutorRequest, RunExecutor
 from muad_agent_runtime.application.model_allocator import dispatch_policy_hash
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import (
     RunService,
     frozen_model_members_of,
@@ -63,6 +62,7 @@ from muad_contracts.platform_settings import (
     MemoryPolicySettings,
     ModelPoolSettings,
     PlatformSettingsError,
+    PlatformSettingsSnapshot,
 )
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext

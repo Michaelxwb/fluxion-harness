@@ -192,9 +192,13 @@ export function createConversationSidebarBindings(
     onNew: () =>
       run(async () => {
         const result = await port.create();
-        // 新建是服务端事实：成功后立刻重读索引，让新会话（服务端占位标题）出现在列表，
-        // 而不是等手动刷新/重进页面。失败不刷新（错误由状态层快照就地展示）。
-        if (result.created) await port.refresh();
+        if (!result.created) return;
+        const { selection, index } = await port.refresh();
+        // 创建回执始终描述空会话。重试前另一窗口可能已发言，只在仍选中本次创建时回读。
+        if (selection.created !== result.conversation) return;
+        const id = result.conversation.conversation_id;
+        const row = index.items.find(item => item.conversation_id === id);
+        if (index.errorCode !== null || !row || row.last_run_id) await port.select(id);
       }),
     onSelect: (conversationId) => run(() => port.select(conversationId)),
     onLoadMore: () => run(() => port.loadMore()),

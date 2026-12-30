@@ -355,3 +355,20 @@ async def test_b02_aggregate_boundaries(client: AsyncClient, tenant: TenantConte
     unknown = next(item for item in body["items"] if item["family"] == "weird:family")
     assert unknown["source"] == "unknown"
     assert body["unclassified_runs"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_hashed_skill_family_matches_only_skill_source(
+    client: AsyncClient, tenant: TenantContext,
+) -> None:
+    family = "skill-hash:" + "b" * 48
+    await _seed_stat(tenant.tenant_id, family, 2, day=date.today())
+    for source in ("skill", "agent", "unknown"):
+        response = await client.get(
+            "/api/v1/learning/families", params={"source": source, "q": family}, headers=_headers(tenant),
+        )
+        assert response.status_code == 200
+        items = response.json()["data"]["items"]
+        assert [(item["family"], item["source"]) for item in items] == (
+            [(family, "skill")] if source == "skill" else []
+        )

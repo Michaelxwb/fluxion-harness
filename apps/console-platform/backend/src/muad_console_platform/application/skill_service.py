@@ -763,7 +763,7 @@ class SkillService:
         page_size: int = 20,
     ) -> tuple[list[SkillUserGrantItem], int]:
         skill = await self.get_skill(tenant_id, skill_id)
-        rows, total = await self._grants.list_with_users(skill.id, page, page_size)
+        rows, total = await self._grants.list_with_users(tenant_id, skill.id, page, page_size)
         return [grant_item(grant, user) for grant, user in rows], total
 
     async def list_agents(

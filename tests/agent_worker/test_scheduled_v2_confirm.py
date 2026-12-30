@@ -21,7 +21,6 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_agent_worker.application import schedule_confirm
-from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.schedule_drafts import schedule_draft_hash
 from muad_agent_worker.application.task_events import EntityType, TaskEventType
 from muad_agent_worker.infrastructure.models.task import (
@@ -45,8 +44,9 @@ from muad_contracts import (
     ScheduleMode,
     ScheduleModelMaterials,
 )
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
-from agent_worker.conftest import TenantContext
+from agent_worker.conftest import RecordingNotifier, TenantContext
 from agent_worker.helpers import internal_service_headers
 
 pytestmark = pytest.mark.integration
@@ -322,6 +322,7 @@ async def test_confirm_create_writes_confirmation_schedule_revision_and_receipt_
 
 
 async def test_confirm_rejects_dependency_drift_without_schedule(
+    notifier: RecordingNotifier,
     client: AsyncClient,
     tenant: TenantContext,
     monkeypatch: pytest.MonkeyPatch,
@@ -352,6 +353,7 @@ async def test_confirm_rejects_dependency_drift_without_schedule(
     response = await confirm(client, tenant, draft, actor=owner)
 
     assert response.status_code == 422
+    assert notifier.calls == []
     assert response.json()["code"] == "SCHEDULE_DEPENDENCY_MISSING"
     assert calls == 1
     assert await count_rows(tenant, TaskSchedule) == 0
@@ -373,7 +375,8 @@ async def test_once_draft_confirms_to_its_run_at(
 
 
 async def test_same_key_same_body_replays_after_the_draft_was_consumed(
-    client: AsyncClient, tenant: TenantContext
+    client: AsyncClient, tenant: TenantContext,
+    notifier: RecordingNotifier,
 ) -> None:
     owner, agent = uuid.uuid4(), uuid.uuid4()
     draft = await seed_draft(tenant, owner=owner, agent=agent)
@@ -396,6 +399,7 @@ async def test_same_key_same_body_replays_after_the_draft_was_consumed(
     assert await count_rows(tenant, TaskSchedule) == 1
     assert await count_rows(tenant, TaskScheduleRevision) == 1
     assert len(await submissions(tenant)) == 1
+    assert notifier.calls == ["schedule"]
 
 
 async def test_same_key_with_a_different_body_is_a_conflict(
@@ -856,3 +860,51 @@ async def test_after_reject_confirm_is_already_used(
     assert confirmed.status_code == 409
     assert confirmed.json()["code"] == "SCHEDULE_DRAFT_EXPIRED"
     assert await _reject_counts(tenant) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("winner", ["confirm", "reject", "owner_change"])
+async def test_confirm_rechecks_draft_changes_after_preflight(
+    client: AsyncClient, tenant: TenantContext, notifier: RecordingNotifier,
+    monkeypatch: pytest.MonkeyPatch, winner: str,
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(tenant, owner=owner, agent=agent)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class PausedMaterials(_ReminderMaterials):
+        async def resolve_schedule_materials(
+            self, tenant_id: str, payload: ScheduleAdmissionRequest,
+        ) -> ScheduleAdmissionMaterials:
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return await super().resolve_schedule_materials(tenant_id, payload)
+
+    monkeypatch.setattr(app.state, "schedule_materials_client", PausedMaterials(agent))
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        pending = group.create_task(confirm(client, tenant, draft, actor=owner, key="slow", ref="first"))
+        await started.wait()
+        if winner == "owner_change":
+            async with tenant.session_factory.begin() as session:
+                row = await session.get(TaskScheduleDraft, draft.id)
+                assert row is not None and row.tenant_id == tenant.tenant_id
+                row.owner_user_id = uuid.uuid4()
+        elif winner == "reject":
+            denial = await reject(client, tenant, draft, actor=owner, agent=agent, ref="reject-second")
+            assert denial.status_code == 200 and denial.json()["data"]["status"] == "REJECTED"
+        else:
+            accepted = await confirm(client, tenant, draft, actor=owner, key="fast", ref="second")
+            assert accepted.status_code == 200
+        release.set()
+
+    late = pending.result()
+    if winner == "owner_change":
+        assert late.status_code == 404 and late.json()["code"] == "SCHEDULE_NOT_FOUND"
+    else:
+        assert late.status_code == 409 and late.json()["code"] == "SCHEDULE_DRAFT_EXPIRED"
+    state = {"confirm": "CONFIRMED", "reject": "REJECTED", "owner_change": "PENDING"}
+    assert (await load_draft(tenant, draft.id)).status == state[winner]
+    count = int(winner == "confirm")
+    assert await _reject_counts(tenant) == (count, count, 0)
+    assert len(await submissions(tenant)) == int(winner != "owner_change")
+    assert notifier.calls == (["schedule"] if count else [])

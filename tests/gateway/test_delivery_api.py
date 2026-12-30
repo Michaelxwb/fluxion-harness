@@ -353,26 +353,12 @@ async def test_duplicate_delivery_is_acknowledged_without_resending() -> None:
     assert len(adapter.sent) == 1
 
 
-async def test_null_dedupe_store_sends_every_delivery() -> None:
+async def test_disabled_dedupe_cannot_authorize_delivery() -> None:
     adapter = FakeChannelAdapter()
-    body = delivery_body()
     async with api_client(_registry_with(adapter), NullDedupeStore()) as client:
-        first = await client.post("/internal/deliveries", json=body)
-        second = await client.post("/internal/deliveries", json=body)
-
-    assert first.json()["data"] == {
-        "accepted": True,
-        "duplicate": False,
-        "delivered": True,
-        "deduplicated": False,
-    }
-    assert second.json()["data"] == {
-        "accepted": True,
-        "duplicate": False,
-        "delivered": True,
-        "deduplicated": False,
-    }
-    assert len(adapter.sent) == 2
+        response = await client.post("/internal/deliveries", json=delivery_body())
+    assert response.json()["data"]["outcome"] == "NOT_SENT"
+    assert not adapter.sent
 
 
 async def test_adapter_failure_returns_internal_error_and_keeps_retry_available() -> None:
@@ -555,9 +541,9 @@ async def test_b121_atomic_dedupe_sends_once_under_concurrency() -> None:
             "delivered": True,
             "deduplicated": False,
         }
-        # 占位中的重复：有界等待成功键后回可重试错误，绝不把占位当成功
-        assert second.status_code >= 400
-        assert second.json()["code"] == "COMMON_INTERNAL_ERROR"
+        assert second.status_code == 200
+        assert second.json()["data"]["outcome"] == "UNKNOWN"
+        assert not second.json()["data"]["delivered"]
         assert len(probe.requests) == 1
         ttl = await client.ttl(key)
         assert ttl > 6 * 24 * 3600, f"送达标记必须保留 7d，实际 {ttl}s"
@@ -637,9 +623,7 @@ async def test_b121_crash_window_releases_placeholder_without_faking_delivery() 
     try:
         async with api_client(_registry_with(adapter), store) as api:
             during = await api.post("/internal/deliveries", json=body)
-            # 只有占位、无成功键：有界等待后回可重试错误，不冒充已送达
-            assert during.status_code >= 400
-            assert during.json()["code"] == "COMMON_INTERNAL_ERROR"
+            assert during.json()["data"]["outcome"] == "UNKNOWN"
             assert len(probe.requests) == 0
             await asyncio.sleep(1.2)
             after = await api.post("/internal/deliveries", json=body)
@@ -688,29 +672,21 @@ async def test_expired_placeholder_cannot_delete_a_newer_delivered_marker() -> N
         await redis_client.aclose()
 
 
-async def test_b121_redis_unavailable_degrades_to_at_least_once() -> None:
-    """Redis 不可用：不宣称 exactly-once，可能重复但每次都是真实发送。"""
+async def test_b121_redis_unavailable_does_not_send() -> None:
+    from muad_im_gateway.infrastructure.dedupe import build_dedupe_store
+
+    store = await build_dedupe_store("redis://127.0.0.1:1/0")
     probe = _HttpProbe()
     probe.start()
-    body = delivery_body()
-    adapter = _ProbeAdapter(probe.url)
-    async with api_client(_registry_with(adapter), NullDedupeStore()) as api:
-        first = await api.post("/internal/deliveries", json=body)
-        second = await api.post("/internal/deliveries", json=body)
-    assert first.json()["data"] == {
-        "accepted": True,
-        "duplicate": False,
-        "delivered": True,
-        "deduplicated": False,
-    }
-    assert second.json()["data"] == {
-        "accepted": True,
-        "duplicate": False,
-        "delivered": True,
-        "deduplicated": False,
-    }
-    assert len(probe.requests) == 2
-    probe.stop()
+    try:
+        adapter = _ProbeAdapter(probe.url)
+        async with api_client(_registry_with(adapter), store) as api:
+            result = await api.post("/internal/deliveries", json=delivery_body())
+        assert result.json()["data"]["outcome"] == "NOT_SENT"
+        assert not probe.requests
+    finally:
+        await store.aclose()
+        probe.stop()
 
 
 async def test_e05_runtime_pump_http_to_gateway_redis_probe_end_to_end() -> None:
@@ -1131,16 +1107,15 @@ async def test_b117_in_flight_duplicate_is_not_reported_as_success(
                 started = time.monotonic()
                 pending = await http.post("/internal/deliveries", json=body)
                 elapsed = time.monotonic() - started
-                assert pending.status_code >= 400, pending.text
-                assert pending.json()["code"] == "COMMON_INTERNAL_ERROR"
-                assert elapsed >= DELIVERY_IN_FLIGHT_WAIT_SEC  # 有界等待后才报可重试错误
+                assert pending.json()["data"]["outcome"] == "UNKNOWN"
+                assert elapsed >= DELIVERY_IN_FLIGHT_WAIT_SEC
                 assert probe.replies == [], "占位中的重复不得触发发送"
 
-                # 成功键落库后，同一 key 的重放按去重成功返回
+                # 空记录不能当成成功
                 assert await store.mark(key, owner, delivered_value({}), DELIVERY_TTL_SEC) is True
                 replayed = await http.post("/internal/deliveries", json=body)
                 assert replayed.status_code == 200, replayed.text
-                assert replayed.json()["data"]["deduplicated"] is True
+                assert replayed.json()["data"]["outcome"] == "UNKNOWN"
                 assert probe.replies == []
     finally:
         await redis_client.delete(key)

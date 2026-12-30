@@ -39,7 +39,11 @@ from muad_platform_sdk.egress_audit_store import DatabaseAttemptObserver, Egress
 from muad_platform_sdk.egress_ipc import InvocationEgressBroker
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.shared_redis import MeteringUnavailable, SharedLimitExceeded
-from muad_platform_sdk.skill_access import SkillPlatformContext, collect_workspace_platform_sessions
+from muad_platform_sdk.skill_access import (
+    SkillPlatformContext,
+    collect_workspace_platform_sessions,
+    failed_platform_keys,
+)
 from muad_platform_sdk.workspace_access import workspace_scope
 from muad_skill_sdk.path_safety import UnsafePathError, open_file_no_follow
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -136,7 +140,7 @@ class WorkspaceShellTool:
                 raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
             result = await self._runner.run(request)
         except PlatformAuthError as exc:
-            failed = _failed_platform_keys(exc.platform_sessions)
+            failed = failed_platform_keys(exc.platform_sessions)
             message = "platform session unavailable"
             if failed:
                 message = f"{message}: {', '.join(failed)}"
@@ -266,23 +270,6 @@ class WorkspaceShellTool:
             self._signatures[workspace_relative] = signature
             registered.append(output)
         return tuple(registered)
-
-
-def _failed_platform_keys(report: Mapping[str, object] | None) -> tuple[str, ...]:
-    """Point the model at the platform(s) that actually failed, not the first key."""
-    if not isinstance(report, Mapping):
-        return ()
-    platforms = report.get("platforms")
-    if not isinstance(platforms, list):
-        return ()
-    keys: list[str] = []
-    for item in platforms:
-        if not isinstance(item, Mapping) or item.get("available") is not False:
-            continue
-        key = item.get("key")
-        if isinstance(key, str) and key:
-            keys.append(key)
-    return tuple(dict.fromkeys(keys))
 
 
 def _checksum_or_cached(

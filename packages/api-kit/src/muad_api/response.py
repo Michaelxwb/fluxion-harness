@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from pydantic import BaseModel
 
 from .catalog import MessageCatalog
@@ -78,3 +79,25 @@ def build_response(
 
 def ok(catalog: MessageCatalog, data: Any = None) -> ApiResponse[Any]:
     return build_response(catalog, code="0", data=data)
+
+
+def decode_json_or_none(response: httpx.Response) -> object:
+    """只解码已读响应，传输和流读取错误交给调用方处理。"""
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def top_level_error_code(payload: object) -> str:
+    code = payload.get("code") if isinstance(payload, dict) else None
+    return code if isinstance(code, str) and code else str(ErrorCode.COMMON_INTERNAL_ERROR)
+
+
+def nested_or_top_error_code(payload: object) -> str:
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, str) and code:
+            return code
+    return top_level_error_code(payload)

@@ -5,9 +5,8 @@
 - **列表**：按 (tenant, user, agent, 入口) 索引查询，`last_message_at DESC NULLS LAST, id DESC`；
   list/count **同一语句同一快照**（同一 WHERE 的 total 子查询与分页子查询 LEFT JOIN），
   活跃 Run 状态按页**一次批量**关联（无逐会话 N+1）。
-- **详情**：复用 TASK-049 的 `load_explicit_conversation` 核属（tenant/user/agent/入口 同时成立，
-  一律 `COMMON_NOT_FOUND` 不泄露存在性）；返回活跃 Run 的恢复身份（id/status/execution_status）
-  与持久水位，不暴露快照、输入原文或内部事件。
+- **详情**：按租户、用户、可见 Web 来源和删除状态核属，再校验本次助手授权。
+  返回活跃 Run 的恢复身份与持久水位，不暴露快照、输入原文或内部事件。
 - **消息**：**固定水位分页** —— 首屏冻结 `through_seq=conversation.last_seq`，后页沿用同一水位；
   分页期间新消息不移动已固定水位；`through_seq` 超过会话持久水位显式 `CURSOR_AHEAD`；
   page 1 是最新窗口、页内正序、向前加载旧页；总量不被 200 条截断。
@@ -29,7 +28,7 @@ from typing import Any
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import MAX_PAGE_SIZE, RunStatus
+from muad_contracts import MAX_PAGE_SIZE, CompletionMode, RunStatus
 from muad_contracts.webchat import (
     ActiveRunStatus,
     ConversationStatus,
@@ -47,6 +46,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
+from ..infrastructure.models.async_tools import ToolOperation
 from ..infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
@@ -56,10 +56,9 @@ from ..infrastructure.models.runtime import (
 )
 from .attachments.publication import PUBLISH_EVENT_TYPE
 from .channel_conversations import (
-    ConversationScope,
     channel_types_condition,
     display_title,
-    load_explicit_conversation,
+    process_web_surface_channels,
 )
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
@@ -87,11 +86,7 @@ CONVERSATION_STATUSES: tuple[ConversationStatus, ...] = ("ACTIVE", "ARCHIVED")
 
 @dataclass(frozen=True, slots=True)
 class HistoryScope:
-    """历史读取的核属维度：入口与 Agent 都显式（详情/消息由受信调用方传入后复核）。
-
-    `entry_agnostic` 见 `ConversationScope`：会话列表按 user + Agent 聚合、详情/消息按
-    user + Agent 核属时置 True，入口不再作为可见性断言（跨入口共享会话）。
-    """
+    """入口列表的用户、助手与来源范围。"""
 
     tenant_id: str
     user_id: uuid.UUID
@@ -102,16 +97,22 @@ class HistoryScope:
     channel_types: tuple[str, ...] | None = None
 
 
-def _conversation_scope(scope: HistoryScope) -> ConversationScope:
-    """复用 TASK-049 的核属维度（读取与外线线程无关，不重写归属校验）。"""
-    return ConversationScope(
-        tenant_id=scope.tenant_id,
-        user_id=scope.user_id,
-        agent_id=scope.agent_id,
-        entry_id=scope.entry_id,
-        external_thread_id="",
-        entry_agnostic=scope.entry_agnostic,
-        channel_types=scope.channel_types,
+@dataclass(frozen=True, slots=True)
+class HistoryReader:
+    tenant_id: str
+    user_id: uuid.UUID
+    agent_ids: tuple[uuid.UUID, ...]
+
+
+def _owned_conversation(
+    tenant_id: str, user_id: uuid.UUID, conversation_id: uuid.UUID
+) -> sa.Select[tuple[Conversation]]:
+    return sa.select(Conversation).where(
+        Conversation.id == conversation_id,
+        Conversation.tenant_id == tenant_id,
+        Conversation.user_id == user_id,
+        Conversation.is_deleted.is_(False),
+        Conversation.channel_account_id.is_not(None),
     )
 
 
@@ -172,7 +173,7 @@ async def _assert_conversation_live(
 
 
 def _message_conditions(
-    scope: HistoryScope, conversation_id: uuid.UUID, watermark: int
+    scope: HistoryReader, conversation_id: uuid.UUID, watermark: int
 ) -> list[Any]:
     return [
         CanonicalEvent.tenant_id == scope.tenant_id,
@@ -331,9 +332,24 @@ class WebchatHistoryService:
         ]
         return WebchatConversationPage(items=items, page=page, page_size=page_size, total=total)
 
+    async def _read_conversation(
+        self, scope: HistoryReader, conversation_id: uuid.UUID, policy: ConversationPolicy | None
+    ) -> Conversation:
+        source = channel_types_condition(scope.tenant_id, None, process_web_surface_channels())
+        if source is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        query = _owned_conversation(scope.tenant_id, scope.user_id, conversation_id)
+        conversation = await self._session.scalar(query.where(source))
+        if conversation is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        if conversation.agent_id not in scope.agent_ids:
+            raise AppError(ErrorCode.FORBIDDEN)
+        await _assert_conversation_live(self._session, conversation, policy)
+        return conversation
+
     async def get_conversation(
         self,
-        scope: HistoryScope,
+        scope: HistoryReader,
         conversation_id: uuid.UUID,
         *,
         policy: ConversationPolicy | None = None,
@@ -343,10 +359,7 @@ class WebchatHistoryService:
         题干/预览/回执都是普通历史消息；`active_run.status == WAITING_INPUT` 只表示等待回答，
         客户端用普通消息接口回答，不再有确认卡或恢复身份。
         """
-        conversation = await load_explicit_conversation(
-            self._session, _conversation_scope(scope), conversation_id
-        )
-        await _assert_conversation_live(self._session, conversation, policy)
+        conversation = await self._read_conversation(scope, conversation_id, policy)
         entry_id = conversation.channel_account_id
         if entry_id is None:
             # 核属已保证入口归属；这里防御式显式失败，不返回不可归属的网页历史。
@@ -368,20 +381,8 @@ class WebchatHistoryService:
     async def resolve_conversation_scope(
         self, *, tenant_id: str, user_id: uuid.UUID, conversation_id: uuid.UUID
     ) -> WebchatConversationScope:
-        """API-09/15 的入口解析接线（TASK-052）：本主体名下的会话 → (entry_id, agent_id)。
-
-        公共路径（`GET /webchat/conversations/{id}[...]`）不带入口，网关据此解析后再走**入口
-        显式**的读取端点。只按 (tenant, user) 核属：不存在/他主体/不可归属一律
-        `COMMON_NOT_FOUND`（不泄露存在性），入口与 Agent 都从会话行导出、不由调用方声明。
-        """
-        conversation = await self._session.scalar(
-            sa.select(Conversation).where(
-                Conversation.id == conversation_id,
-                Conversation.tenant_id == tenant_id,
-                Conversation.user_id == user_id,
-                ((Conversation.is_deleted) == sa.false()),
-            )
-        )
+        """标记已读等独立操作仍需要只按主体解析归属。"""
+        conversation = await self._session.scalar(_owned_conversation(tenant_id, user_id, conversation_id))
         if conversation is None or conversation.channel_account_id is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
         return WebchatConversationScope(
@@ -392,12 +393,13 @@ class WebchatHistoryService:
 
     async def list_messages(
         self,
-        scope: HistoryScope,
+        scope: HistoryReader,
         conversation_id: uuid.UUID,
         *,
         page: int,
         page_size: int,
         through_seq: int | None,
+        include_task_results: bool = False,
         policy: ConversationPolicy | None = None,
     ) -> WebchatMessagePage:
         """API-09：固定水位分页（首屏冻结、后页沿用；越界游标显式失败）。"""
@@ -405,10 +407,7 @@ class WebchatHistoryService:
         if page > 1 and through_seq is None:
             # 契约 `WebchatHistoryQuery` 同源：后页必须沿用首屏冻结的水位。
             raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-        conversation = await load_explicit_conversation(
-            self._session, _conversation_scope(scope), conversation_id
-        )
-        await _assert_conversation_live(self._session, conversation, policy)
+        conversation = await self._read_conversation(scope, conversation_id, policy)
         watermark = conversation.last_seq if through_seq is None else through_seq
         if watermark > conversation.last_seq:
             raise AppError(ErrorCode.CURSOR_AHEAD)
@@ -417,9 +416,42 @@ class WebchatHistoryService:
         )
         artifacts = await self._artifacts_for(scope, rows)
         items = self._message_items(rows, artifacts)
-        return WebchatMessagePage(
-            items=items, page=page, page_size=page_size, total=total, through_seq=watermark
+        results = (
+            await self._task_results(scope, conversation, items) if include_task_results and items else {}
         )
+        return WebchatMessagePage(
+            items=items, page=page, page_size=page_size, total=total, through_seq=watermark,
+            task_results=results,
+        )
+
+    async def _task_results(
+        self, scope: HistoryReader, conversation: Conversation, items: Sequence[WebchatHistoryMessage],
+    ) -> dict[uuid.UUID, list[uuid.UUID]]:
+        """按页读取已核实的后台回执。通知有独立保留期，不能用它决定历史入口是否存在。"""
+        op = ToolOperation
+        rows = await self._session.execute(
+            sa.select(op.run_id, op.task_id)
+            .join(RunRecord, RunRecord.id == op.run_id)
+            .where(
+                RunRecord.tenant_id == scope.tenant_id,
+                RunRecord.user_id == scope.user_id,
+                RunRecord.agent_id == conversation.agent_id,
+                RunRecord.conversation_id == conversation.id,
+                RunRecord.is_deleted == sa.false(),
+                op.tenant_id == scope.tenant_id,
+                op.actor_user_id == scope.user_id,
+                op.run_id.in_({item.run_id for item in items}),
+                op.completion_mode == CompletionMode.DETACH,
+                op.terminal_event_id.is_not(None),
+                op.task_id.is_not(None),
+                op.is_deleted == sa.false(),
+            )
+            .order_by(op.create_time, op.id)
+        )
+        results: dict[uuid.UUID, list[uuid.UUID]] = {}
+        for run_id, task_id in rows:
+            results.setdefault(run_id, []).append(task_id)
+        return results
 
     async def _conversation_page(
         self,
@@ -473,7 +505,7 @@ class WebchatHistoryService:
         return {row.conversation_id for row in rows}
 
     async def _notification_snapshot(
-        self, scope: HistoryScope, conversation_id: uuid.UUID
+        self, scope: HistoryScope | HistoryReader, conversation_id: uuid.UUID
     ) -> tuple[bool, int]:
         """会话详情的未读与通知水位：一次快照取齐（不得从 canocical/SSE 序号推）。
 
@@ -547,7 +579,7 @@ class WebchatHistoryService:
 
     async def _message_page(
         self,
-        scope: HistoryScope,
+        scope: HistoryReader,
         conversation_id: uuid.UUID,
         watermark: int,
         *,
@@ -622,7 +654,7 @@ class WebchatHistoryService:
         return [item for _, item in entries]
 
     async def _artifacts_for(
-        self, scope: HistoryScope, rows: Sequence[Any]
+        self, scope: HistoryReader, rows: Sequence[Any]
     ) -> dict[uuid.UUID, Artifact]:
         """按页批量取附件权威行（含软删 tombstone：失效附件要投影 `available=false`）。"""
         artifact_ids = list(visible_attachment_ids(rows))

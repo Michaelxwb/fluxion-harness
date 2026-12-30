@@ -156,6 +156,11 @@ class _Streams:
             "code": "ARTIFACT_DEGRADED" if self.status == "DEGRADED" else "",
             "fallback_url": self.fallback_url,
             "route_key": "bot:ext",
+            "parts": [
+                {"kind": "TEXT", "ordinal": 0, "status": "DELIVERED"},
+                {"kind": "ATTACHMENT", "ordinal": 1, "status": "DELIVERED"},
+                {"kind": "ATTACHMENT", "ordinal": 2, "status": self.status},
+            ],
         }
 
     async def aclose(self) -> None:
@@ -325,6 +330,7 @@ async def test_stream_command_carries_attachments_and_degraded_outcome() -> None
     data = response.json()["data"]
     assert data["outcome"] == "DEGRADED"
     assert data["fallback_url"] == "https://example.test/f/9"
+    assert [p["status"] for p in data["parts"]] == ["DELIVERED", "DELIVERED", "DEGRADED"]
     assert len(streams.commands) == 1
     command = streams.commands[0]
     assert [item.artifact_id for item in command.attachments] == [
@@ -341,7 +347,9 @@ def test_default_delivery_keeps_its_canonical_fingerprint() -> None:
         "route": ROUTE,
         "message": {"type": "terminal", "text": "fixture", "status": "COMPLETED"},
     })
-    assert _fingerprint(delivery) == "b406273b20d090a9e3b2330f3fc276408339e79a1f58ce158a55b09e496536d4"
+    assert _fingerprint(delivery) == _fingerprint(delivery.model_copy(update={"file_only": False}))
+    assert _fingerprint(delivery) != _fingerprint(delivery.model_copy(update={"file_only": True}))
+    assert _fingerprint(delivery) == "eff8f382d207f6a7e4070a5dbebeeb074b3b2efef7fc9dbe350c5ff604d8a9a7"
 
 
 async def test_storage_key_must_match_the_resolved_attachment() -> None:

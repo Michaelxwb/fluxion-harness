@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from typing import Literal, cast
 from urllib.parse import SplitResult, unquote, urlsplit
 
@@ -30,6 +32,28 @@ logger = get_logger(__name__)
 
 type RedisMode = Literal["standalone", "cluster"]
 type RedisClient = Redis | RedisCluster
+
+
+type RedisCache[T] = dict[tuple[int, str, str, str], tuple[T, RedisClient]]
+
+
+def redis_cache_key(url: str, mode: str, seeds: str) -> tuple[int, str, str, str]:
+    """以原始配置区分缓存，只有未命中时才解析种子。"""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    return loop_id, url, mode, seeds
+
+
+async def close_redis_cache[T](cache: RedisCache[T]) -> None:
+    """只收回当前事件循环创建的客户端，不触及其他循环和借入连接。"""
+    loop_id = id(asyncio.get_running_loop())
+    async with AsyncExitStack() as stack:
+        for key in tuple(cache):
+            if key[0] == loop_id:
+                _, client = cache.pop(key)
+                stack.push_async_callback(client.aclose)
 
 
 class RedisConfigError(ValueError):
@@ -104,6 +128,11 @@ def _credential_values(parts: SplitResult) -> tuple[str | None, str | None, bool
     username = unquote(parts.username) if parts.username else None
     password = unquote(parts.password) if parts.password else None
     return username, password, parts.scheme == "rediss"
+
+
+def split_cluster_seeds(raw: str | None) -> list[str]:
+    """拆开配置文本，校验、去重及主节点排序留给 parse_cluster_seeds。"""
+    return [seed for seed in map(str.strip, (raw or "").split(",")) if seed]
 
 
 def parse_cluster_seeds(

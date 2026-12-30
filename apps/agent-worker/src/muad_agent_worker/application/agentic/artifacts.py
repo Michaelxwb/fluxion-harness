@@ -13,30 +13,20 @@ from collections.abc import Sequence
 from dataclasses import replace
 from uuid import UUID
 
+from muad_agent_core.agent import RunnerCancelled
 from muad_agent_core.tools import ArtifactRef, ToolResult, reference_payload
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
     select_round_persists,
 )
+from muad_agent_core.tools.result_budget import preview_head_tail as _preview_head_tail
 
 from ...infrastructure.task_artifact_client import TaskArtifactClient
+from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 
 ARTIFACT_FILENAME = "tool-result-{call_id}.txt"
 ARTIFACT_MEDIA_TYPE = "text/plain"
-
-
-def preview_head_tail(text: str, *, head_bytes: int, tail_bytes: int) -> str:
-    """头尾预览：按 UTF-8 字节截断，截断处不切断多字节字符。"""
-    data = text.encode("utf-8")
-    if head_bytes < 0 or tail_bytes < 0:
-        raise ValueError("preview head/tail bytes must be >= 0")
-    if len(data) <= head_bytes + tail_bytes:
-        return text
-    head = data[:head_bytes].decode("utf-8", errors="ignore")
-    tail = data[len(data) - tail_bytes :].decode("utf-8", errors="ignore") if tail_bytes else ""
-    omitted = len(data) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
-    return f"{head}\n…（中间 {omitted} 字节已省略）…\n{tail}"
 
 
 class TaskArtifactRoundWriter:
@@ -56,6 +46,15 @@ class TaskArtifactRoundWriter:
         self._execution_id = execution_id
 
     async def finish_round(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
+        try:
+            return await self._write_round(results)
+        except RunnerCancelled:
+            raise
+        except Exception:
+            record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "tool_results"})
+            raise
+
+    async def _write_round(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
         candidates = [
             RoundCandidate(result.call_id or "unknown", len(result.content.encode("utf-8")))
             for result in results
@@ -92,7 +91,7 @@ class TaskArtifactRoundWriter:
             checksum=checksum,
             purpose="TOOL_RESULT",
         )
-        preview = preview_head_tail(
+        preview = _preview_head_tail(
             text,
             head_bytes=self._settings.preview_head_bytes,
             tail_bytes=self._settings.preview_tail_bytes,
@@ -125,7 +124,6 @@ def _safe_call_id(call_id: str) -> str:
 
 __all__ = [
     "TaskArtifactRoundWriter",
-    "preview_head_tail",
     "reference_payload",
     "select_round_persists",
 ]

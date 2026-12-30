@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from pathlib import Path
 from uuid import uuid4
 
 from fakes import ConsoleProcess, FakeConsoleClient
@@ -404,12 +405,19 @@ async def test_b105_multi_page_collection_is_bounded_and_consistent() -> None:
         assert len(calls) == 1
         assert server.served_pages == [1, 2]  # 按 total 有界翻页
 
-        # 跨页 revision 不一致 → 丢弃本次读取，保留旧快照，不发布
+        await cache.refresh()
+        assert server.served_pages == [1, 2, 1]
+
+        # 首页已变，读取后页时再次发生变更，不能应用混合版本。
+        server.pages[1] = _snapshot_page(
+            revision="rev-1b", total=3, page=1, page_size=2, bot_suffixes=["a", "b"]
+        )
         server.pages[2] = _snapshot_page(
             revision="rev-2", total=3, page=2, page_size=2, bot_suffixes=["c"]
         )
         await cache.refresh()
         assert len(calls) == 1
+        assert server.served_pages == [1, 2, 1, 1, 2]
         assert cache.revision == "rev-1"
         assert [item.bot_id for item in cache.items] == ["bot-a", "bot-b", "bot-c"]
 
@@ -555,3 +563,111 @@ async def test_snapshot_whose_count_does_not_match_total_is_not_published() -> N
 
     assert published == []
     assert cache.is_ready() is False
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_wait_first_interval_only_after_published_refresh(failed: bool) -> None:
+    console = FakeConsoleClient()
+    console.bot_snapshot = BotSnapshotResponse(revision="first")
+    if failed:
+        console.bots_error = AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    cache = BotSnapshotCache(console, tenant_id="t1", interval_sec=60)
+    await cache.refresh()
+    console.bots_error = None
+    task = asyncio.create_task(cache.run_forever())
+    try:
+        await asyncio.sleep(0)
+        assert console.bots_calls == (2 if failed else 1)
+        assert cache.revision == "first"
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.parametrize("include_secret", [False, True])
+async def test_incomplete_or_foreign_snapshot_does_not_replace_routing(include_secret: bool) -> None:
+    channel = "WECOM" if include_secret else "WEBCHAT"
+    console = FakeConsoleClient()
+    cache = BotSnapshotCache(
+        console, tenant_id="t1", channels=frozenset({channel}), include_secret=include_secret,
+    )
+    item = make_item().model_copy(update={"channel": channel, "secret": None})
+    first = BotSnapshotResponse(revision="ok", items=[item], total=1)
+    console.bot_snapshot = first
+    await cache.refresh()
+    other = item.model_copy(update={"channel": "WEBCHAT" if include_secret else "WECOM"})
+    errors = [
+        first.model_copy(update={"page": 2}),
+        first.model_copy(update={"revision": ""}),
+        BotSnapshotResponse(revision="wrong", total=1, items=[other]),
+        BotSnapshotResponse(revision="duplicate", total=2, items=[item, item]),
+        BotSnapshotResponse(revision="duplicate-account", total=2,
+                            items=[item, item.model_copy(update={"bot_id": "another"})]),
+        BotSnapshotResponse(revision="duplicate-bot", total=2,
+                            items=[item, item.model_copy(update={"bot_account_id": uuid4()})]),
+    ]
+    if not include_secret:
+        leaked = item.model_copy(update={"secret": "must-not-be-applied"})
+        errors.append(BotSnapshotResponse(revision="secret", items=[leaked], total=1))
+    for malformed in errors:
+        console.bot_snapshot = malformed
+        await cache.refresh()
+        assert cache.revision == "ok" and cache.items == (item,)
+    console.bot_snapshot = BotSnapshotResponse(revision="ok", total=0)
+    await cache.refresh()
+    assert cache.items == (item,)
+    console.bot_snapshot = BotSnapshotResponse(revision="empty", total=0)
+    await cache.refresh()
+    assert cache.items == () and cache.revision == "empty"
+
+
+async def test_snapshot_empty_scope_and_same_revision_never_share_credentials(
+    bot_config: dict[str, object], tmp_path: Path,
+) -> None:
+    server = ConsoleProcess()
+    server.start(tmp_path)
+    console = ConsoleClient(server.url)
+    tenant = str(bot_config["tenant_id"])
+    try:
+        channels = frozenset({"WECOM"})
+        connector = BotSnapshotCache(console, tenant_id=tenant, channels=channels)
+        gateway = BotSnapshotCache(console, tenant_id=tenant, channels=channels, include_secret=False)
+        empty = BotSnapshotCache(console, tenant_id=tenant, channels=frozenset())
+        for cache in (connector, gateway, empty):
+            await cache.refresh()
+            assert cache.is_ready()
+        assert gateway.revision == connector.revision
+        assert len(gateway.items) == len(connector.items) == 2
+        assert all(item.secret is not None for item in connector.items)
+        assert all(item.secret is None for item in gateway.items)
+        assert not empty.items
+    finally:
+        await console.aclose()
+        server.stop()
+
+
+@pytest.mark.parametrize(("number", "bot"), [(1, "c"), (2, "a")])
+async def test_rejects_wrong_page_number_or_duplicate_route_then_retries(number: int, bot: str) -> None:
+    server = _ScriptedSnapshotServer()
+    server.start()
+    console = ConsoleClient(server.url)
+    cache = BotSnapshotCache(console, tenant_id="t1")
+    try:
+        server.pages[1] = _snapshot_page(
+            revision="rev", total=3, page=1, page_size=2, bot_suffixes=["a", "b"]
+        )
+        server.pages[2] = _snapshot_page(
+            revision="rev", total=3, page=number, page_size=2, bot_suffixes=[bot]
+        )
+        await cache.refresh()
+        assert cache.revision is None and not cache.items
+        server.pages[2] = _snapshot_page(
+            revision="rev", total=3, page=2, page_size=2, bot_suffixes=["c"]
+        )
+        await cache.refresh()
+        assert server.served_pages == [1, 2, 1, 2]
+        assert [item.bot_id for item in cache.items] == ["bot-a", "bot-b", "bot-c"]
+    finally:
+        await console.aclose()
+        server.stop()

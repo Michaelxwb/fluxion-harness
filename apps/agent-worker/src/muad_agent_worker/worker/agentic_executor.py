@@ -27,10 +27,12 @@ from muad_agent_core.agent import (
     RunnerEmptyReply,
     RunnerError,
     RunnerModelError,
+    RunnerPersistenceError,
     RunnerVerificationExhausted,
     SuspensionKind,
 )
 from muad_agent_core.model import ModelMessage, ModelRole
+from muad_agent_core.model.errors import ModelOutcomeUnknown
 from muad_agent_core.skill import SkillExecutionStatus
 from muad_api.error_codes import ErrorCode
 from muad_contracts import WaitKind
@@ -41,7 +43,7 @@ from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.shared_redis import MeteringUnavailable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..application.agentic.checkpoints import AgenticLeaseLost, ExecutionIdentity, checkpoint_state
+from ..application.agentic.checkpoints import checkpoint_state
 from ..application.agentic.errors import AgenticError
 from ..application.agentic.model import ModelPoolError
 from ..application.agentic.run import (
@@ -60,6 +62,7 @@ from ..application.agentic.snapshot import (
     load_frozen_execution,
 )
 from ..application.agentic.suspension import AgenticSuspension, pending_payload
+from ..application.execution_lease import AgenticLeaseLost, ExecutionIdentity
 from ..application.human_interactions import human_answer_content, load_human_answer
 from ..infrastructure.console_credentials import CredentialResolutionError
 from ..infrastructure.models.task import TaskExecution
@@ -117,26 +120,29 @@ class AgenticTaskExecutor:
     async def execute(self, task: TaskExecution) -> dict[str, Any]:
         try:
             frozen = load_frozen_execution(task)
-            identity = _identity(task)
+            identity = ExecutionIdentity.from_task(task)
             # 恢复可能补建异步子任务，先核对冻结槽所属计划和修订。
             scheduled = await load_scheduled_turn(self._deps.sessions, frozen, self._deps.session_context)
-            # 已持久化事件是恢复事实；checkpoint 只提供可选的进度水位。
             resume = await load_resume_state(
                 self._deps.sessions,
                 frozen,
-                operations=self._deps.operations,
+                operations=self._deps.operations, capacity=self._deps.capacity,
                 ensure_child=partial(self._ensure_child, frozen),
             )
             # Human 续接的答案不是持久事件：恢复后按 resolved_at 注入成本轮的一条 USER 消息。
             if resume is not None and task.last_resume_reason == HUMAN_RESUME_REASON:
                 resume = await _with_human_answer(self._deps.sessions, task, resume)
             if resume is not None and resume.pending:
-                # 崩后重建：还有调用没终态，历史里那些 tool 消息只是提交回执。补写等待，
-                # 不跑模型（否则会得到"声明了 tool_call 却没有结果"的非法回合）。
                 return _pending_envelope(resume)
             outcome = await self._run_agentic(frozen, scheduled, identity, resume)
         except FrozenExecutionError as exc:
             raise TaskExecutionError(exc.code, str(exc), retryable=False) from None
+        except AgenticLeaseLost:
+            raise
+        except ModelOutcomeUnknown as exc:
+            raise TaskExecutionError("MODEL_CALL_OUTCOME_UNKNOWN", str(exc), retryable=False) from exc
+        except RunnerPersistenceError as exc:
+            raise TaskExecutionError(AGENTIC_EXECUTION_FAILED, str(exc), retryable=False) from exc
         except RunnerCancelled as exc:
             return _cancelled(exc)
         except (RunnerDeadlineExceeded, SourceDeadlineReached) as exc:
@@ -219,17 +225,6 @@ async def _with_human_answer(
             *resume.messages,
             ModelMessage(role=ModelRole.USER, content=human_answer_content(answer)),
         ),
-    )
-
-
-def _identity(task: TaskExecution) -> ExecutionIdentity:
-    if not task.lease_owner:
-        raise AgenticLeaseLost("execution has no lease owner")
-    return ExecutionIdentity(
-        tenant_id=task.tenant_id,
-        execution_id=task.id,
-        owner=task.lease_owner,
-        epoch=task.lease_epoch,
     )
 
 

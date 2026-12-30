@@ -3,7 +3,7 @@
 The Skill package under ``skills/fake-platform-async-batch`` is packed as a real
 artifact. The parent receives an explicit target list + ``offline`` (the Worker
 acceptance stack has no Console platform session), returns a BATCH plan, and the
-Worker creates one child Task per item. Every child writes JSON+CSV files into
+Worker creates one child Task per item. Successful children write JSON+CSV files into
 ``SKILL_OUTPUT_DIR``; the parent fan-in aggregates all children.
 """
 
@@ -17,9 +17,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
-import httpx
+import pytest
 from muad_agent_runtime.application.task_client import WorkerTaskClient
 from muad_contracts import SkillExecutionMode
+from muad_skill_sdk.skill_package import SkillPackage
 from sqlalchemy import text
 
 from .environment import INTERNAL_TOKEN, LiveStack, run_async, run_db
@@ -46,8 +47,10 @@ def _pack(live_stack: LiveStack) -> tuple[str, str, uuid.UUID]:
     return storage_key, checksum, uuid.uuid4()
 
 
-def _submit(live_stack: LiveStack) -> str:
+def _submit(live_stack: LiveStack, fail_targets: list[str]) -> str:
     storage_key, checksum, artifact_id = _pack(live_stack)
+    version = SkillPackage.load(SKILL_DIR).manifest.version
+    assert version
     context, resolved = submission_context(live_stack)
     original = resolved["skill"]
     skill = original.model_copy(
@@ -57,7 +60,7 @@ def _submit(live_stack: LiveStack) -> str:
             "key": "fake-platform-async-batch",
             "name": "Fake platform async batch",
             "description": "worker acceptance for async batch + files",
-            "version": "0.1.0",
+            "version": version,
             "checksum": checksum,
             "storage_key": storage_key,
             "execution_mode": SkillExecutionMode.ASYNC,
@@ -75,6 +78,7 @@ def _submit(live_stack: LiveStack) -> str:
                 skill=skill,
                 input_data={
                     "targets": TARGETS,
+                    "fail_targets": fail_targets,
                     "max_concurrency": 2,
                     "aggregate_mode": "BEST_EFFORT",
                     "offline": True,
@@ -135,7 +139,7 @@ def _artifacts(live_stack: LiveStack, task_id: str) -> list[Any]:
                             "a.metadata_json->>'filename' AS filename, a.size "
                             "FROM runtime.artifact a "
                             "JOIN task.task_execution e ON e.id = a.task_id "
-                            "WHERE e.parent_id = :parent_id AND a.is_deleted = false "
+                            "WHERE (e.id = :parent_id OR e.parent_id = :parent_id) AND a.is_deleted = false "
                             "AND a.artifact_type = 'OUTPUT' "
                             "ORDER BY a.task_id, filename"
                         ),
@@ -147,10 +151,12 @@ def _artifacts(live_stack: LiveStack, task_id: str) -> list[Any]:
     return cast(list[Any], run_db(query))
 
 
+@pytest.mark.e2e
+@pytest.mark.parametrize("fail_targets", [[], ["beta"]], ids=["all-success", "partial-failure"])
 def test_async_fake_platform_batch_fans_out_and_writes_files(
-    live_stack: LiveStack, http: httpx.Client
+    live_stack: LiveStack, fail_targets: list[str]
 ) -> None:
-    task_id = _submit(live_stack)
+    task_id = _submit(live_stack, fail_targets)
 
     def parent_terminal() -> bool:
         parent, _ = _rows(live_stack, task_id)
@@ -162,23 +168,31 @@ def test_async_fake_platform_batch_fans_out_and_writes_files(
     parent, children = _rows(live_stack, task_id)
     assert parent[0] == "COMPLETED", (parent, children)
     assert parent[1] == "BATCH"
-    assert parent[2]["total"] == 3 and parent[2]["succeeded"] == 3, parent[2]
+    expected_successes = len(TARGETS) - len(fail_targets)
+    assert parent[2]["total"] == len(TARGETS)
+    assert parent[2]["succeeded"] == expected_successes and parent[2]["failed"] == len(fail_targets)
 
     assert len(children) == 3
     by_target = {}
     for child in children:
-        assert child[1] == "COMPLETED", child
         assert child[2], "child item_key is deterministic"
         assert child[3]["target"] in TARGETS, child[3]
         by_target[child[3]["target"]] = child
 
     artifacts_by_task: dict[uuid.UUID, set[str]] = {}
-    for row in _artifacts(live_stack, task_id):
+    artifacts = _artifacts(live_stack, task_id)
+    assert len(artifacts) == 2 * expected_successes
+    for row in artifacts:
         artifacts_by_task.setdefault(row[0], set()).add(str(row[2]))
 
     for target in TARGETS:
         child = by_target[target]
         files = _file_entries(child[4])
+        if target in fail_targets:
+            assert child[1] == "FAILED" and child[5] == "SKILL_EXECUTION_FAILED", child
+            assert not files and child[0] not in artifacts_by_task
+            continue
+        assert child[1] == "COMPLETED", child
         names = {str(item.get("relative_path")) for item in files}
         assert names == {f"report-{target}.json", f"report-{target}.csv"}, child[4]
         for item in files:

@@ -12,7 +12,7 @@
 import { Button, Typography } from '@douyinfe/semi-ui';
 import { useTranslation } from 'react-i18next';
 
-import type { TaskArtifact } from '../types';
+import type { TaskArtifact, TaskArtifactDelivery } from '../types';
 import {
   artifactErrorKey,
   artifactErrorNeedsCode,
@@ -159,19 +159,25 @@ function artifactFileKind(artifact: TaskArtifact): ArtifactFileKind {
   return 'other';
 }
 
-function compactDeliveryLabel(t: (key: string) => string, artifact: TaskArtifact): string | null {
-  const deliveries = artifact.deliveries;
-  if (deliveries === undefined || deliveries.length === 0) return null;
+// 文件和收件目标都可能有多条回执。未知结果不能被其他成功回执覆盖，也不能暗示会重试。
+export function deliverySummary(deliveries: readonly TaskArtifactDelivery[] = []) {
+  if (deliveries.length === 0) return null;
+  if (deliveries.some((item) => item.status === 'UNKNOWN')) {
+    return { tone: 'unknown', key: 'chat.taskCenter.background.delivery.UNKNOWN' };
+  }
+  if (deliveries.some((item) => item.status === 'FAILED' && item.error_code === 'DELIVERY_ATTEMPTS_EXHAUSTED')) {
+    return { tone: 'failed', key: 'chat.taskCenter.artifact.deliveryExhausted' };
+  }
   if (deliveries.some((item) => item.status === 'FAILED')) {
-    return t('chat.taskCenter.artifact.deliveryFailed');
+    return { tone: 'failed', key: 'chat.taskCenter.artifact.deliveryFailed' };
   }
   if (deliveries.some((item) => item.status === 'DEGRADED')) {
-    return t('chat.taskCenter.artifact.partiallyDelivered');
+    return { tone: 'partial', key: 'chat.taskCenter.artifact.partiallyDelivered' };
   }
   if (deliveries.every((item) => item.status === 'DELIVERED')) {
-    return t('chat.taskCenter.artifact.delivered');
+    return { tone: 'delivered', key: 'chat.taskCenter.artifact.delivered' };
   }
-  return t('chat.taskCenter.artifact.pending');
+  return { tone: 'pending', key: 'chat.taskCenter.artifact.pending' };
 }
 
 /** 后台任务详情的紧凑文件网格：文件名/类型/大小/发送结果；版本与校验值只留在技术事实里。 */
@@ -188,7 +194,7 @@ export function CompactTaskArtifactGrid(props: TaskArtifactListProps) {
     <ul className="chat-task-artifact-grid" data-testid="chat-task-artifacts">
       {props.artifacts.map((artifact) => {
         const entry = props.state.entries[artifact.artifact_id] ?? IDLE_ARTIFACT_DOWNLOAD;
-        const delivery = compactDeliveryLabel(t, artifact);
+        const delivery = deliverySummary(artifact.deliveries);
         return (
           <li
             key={`${artifact.artifact_id}:${artifact.version}:${artifact.checksum}`}
@@ -209,10 +215,10 @@ export function CompactTaskArtifactGrid(props: TaskArtifactListProps) {
                 {formatBytes(artifact.size)}
                 {delivery === null ? null : (
                   <span
-                    className="chat-task-artifact-card-delivery"
+                    className={`chat-task-artifact-card-delivery is-${delivery.tone}`}
                     data-testid="chat-task-artifact-delivery"
                   >
-                    {delivery}
+                    {t(delivery.key)}
                   </span>
                 )}
               </span>

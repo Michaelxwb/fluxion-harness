@@ -106,8 +106,9 @@ class SharedSettings(BaseSettings):
     #: 单进程执行槽默认值按 profile 上界：4 副本 × 256 ≥ 1000 并发 Run。
     #: 生产清单显式声明同值；本地 `.env` 可下调，但容量结论必须按清单/环境变量。
     runtime_execution_concurrency: int = Field(default=256, ge=1, le=256)
-    #: 长执行 Sync Skill 的 inline grace：窗口内保持现行 inline 快路径；超过转持久等待并释槽。
+    #: 本地 Sync Skill 常规内联窗口。满槽且有排队提示时，单工具回合可按较短窗口交接。
     local_skill_inline_grace_ms: int = Field(default=2000, ge=0)
+    local_skill_pressure_grace_ms: int = Field(default=500, ge=1)
     #: 准入闸门之后的最多排队数（每进程）：超过即显式 RUN_CAPACITY_EXCEEDED/429，
     #: 不把请求无限挂在 asyncio 队列里（B-01「有界队列」）。
     runtime_admission_queue_limit: int = Field(default=256, ge=0, le=10000)

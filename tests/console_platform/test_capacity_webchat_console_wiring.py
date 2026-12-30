@@ -345,10 +345,12 @@ async def test_b297_probe_budget_conflicts_fail_startup_explicitly(
     monkeypatch: pytest.MonkeyPatch, variable: str, budget_name: str
 ) -> None:
     """[B-297] 部署池读预算低于探针契约预算 ⇒ 启动显式失败，不静默取较小值。"""
+    original = getattr(main.app.state, "session_store", None)
     monkeypatch.setenv(variable, "3")
     with pytest.raises(ValueError, match=budget_name):
         async with main.lifespan(main.app):
             pass
+    assert getattr(main.app.state, "session_store", None) is original
 
 
 def test_b297_probe_budget_type_rejects_non_positive_values() -> None:
@@ -407,3 +409,19 @@ async def test_b297_spa_fallback_never_turns_api_errors_into_html(tmp_path: Path
         missing = await client.get("/api/v1/definitely-missing")
         assert missing.status_code == 404
         assert missing.json()["code"] == "COMMON_NOT_FOUND"
+
+
+async def test_redis_mismatch_closes_the_session_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from muad_common.redis_client import RedisTopologyMismatch
+
+    client = AsyncMock()
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    monkeypatch.setattr(main, "build_console_redis_client", lambda settings: client)
+    check = AsyncMock(side_effect=RedisTopologyMismatch("different topology"))
+    monkeypatch.setattr(main, "verify_redis_topology", check)
+    with pytest.raises(RedisTopologyMismatch):
+        async with main.lifespan(main.app):
+            pytest.fail("startup must fail")
+    client.aclose.assert_awaited_once_with()

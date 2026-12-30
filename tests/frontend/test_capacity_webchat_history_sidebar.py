@@ -32,16 +32,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import NODE, SRC, bundle, toolchain_problem
+
 MODULE = SRC / "modules/webchat"
 SIDEBAR_TSX = MODULE / "components/ConversationSidebar.tsx"
 SHELL_TSX = MODULE / "components/WebchatShell.tsx"
@@ -54,8 +52,6 @@ AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 LOCALES = SRC / "locales"
 DATETIME_TSX = SRC / "components/common/DateTimeText.tsx"
 
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 #: 分组按**页面时区**的自然日：node 侧固定时区，证明日界不是 UTC 日界。
 TZ = "Asia/Shanghai"
@@ -665,6 +661,51 @@ const obs = {};
   };
 }
 
+// 同键重试拿到的仍是初始回执，另一个窗口已经推进了会话。
+obs.replayed = {};
+for (const mode of ['listed', 'outsidePage', 'indexFailure']) {
+  const client = createWebchatClient();
+  const config = createClientConfigService({ client });
+  script = [{ status: 200, data: CONFIG_A }];
+  await config.load();
+  const state = createConversationState({ client, limits: config, maxScopedConversations: 4 });
+  script = [{ status: 200, data: conversationPage([], 1, 20, 0) }];
+  await state.open(ENTRY_A);
+  const start = requests.length;
+  const failures = [];
+  const bindings = createConversationSidebarBindings(state, error => failures.push(error));
+  const row = item(NEW_CONVERSATION, '另一窗口', ACTIVITY_NEW, { last_run_id: RUN_1 });
+  const indexReply = {
+    listed: { status: 200, data: conversationPage([row], 1, 20, 1) },
+    outsidePage: { status: 200, data: conversationPage([ITEM_1], 1, 1, 2) },
+    indexFailure: { status: 500, body: { code: 'INTERNAL_ERROR', msg: '索引读取失败' } }
+  };
+  let createdView;
+  const unsubscribe = state.subscribe(({ selection }) => {
+    if (selection.created && !createdView) createdView = state.viewSignal();
+  });
+  script = [
+    { status: 500, body: { code: 'INTERNAL_ERROR', msg: '请求未完成' } },
+    { status: 201, data: CREATED },
+    indexReply[mode],
+    { status: 200, data: detail(NEW_CONVERSATION, row.title, ENTRY_A) },
+    { status: 200, data: messagePage([message(1, 'USER', '你好'), message(3, 'ASSISTANT', '你好呀')], 1, 20, 2, 3) }
+  ];
+  bindings.onNew();
+  const failed = await waitUntil(() => state.snapshot().index.errorCode !== null);
+  bindings.onNew();
+  const settled = await waitUntil(() => state.snapshot().history.items.length === 2);
+  unsubscribe();
+  obs.replayed[mode] = {
+    failed, settled, failures: failures.length,
+    keptView: createdView === state.viewSignal() && !createdView.aborted,
+    indexFailed: state.snapshot().index.errorCode !== null,
+    sameKey: requests[start].idempotencyKey === requests[start + 1].idempotencyKey,
+    methods: requests.slice(start).map(r => r.method),
+    title: state.snapshot().selection.conversation?.title,
+    texts: state.snapshot().history.items.map(m => m.text)
+  };
+}
 console.log(JSON.stringify(obs));
 """
 
@@ -827,6 +868,7 @@ async function controllerFor(scenario) {
     ];
     await state.create();
   }
+  if (scenario.done) state.noteTerminalRuns(new Set([RUN_1]));
   return {
     snapshot: state.snapshot(),
     create: state.create,
@@ -872,6 +914,7 @@ export async function renderScenarios(scenarios) {
     };
     const shellProps = {
       entry: shellEntry,
+      completedRuns: new Set(scenario.done ? [RUN_1] : []),
       conversations,
       unreadCounts: scenario.unreadCounts ?? null,
       now: new Date(NOW_LOCAL),
@@ -914,6 +957,7 @@ console.log(JSON.stringify(markup));
 """
 
 SCENARIOS: tuple[dict[str, Any], ...] = (
+    {"id": "done-zh", "locale": "zh-CN", "selected": "conversation", "done": True},
     {
         "id": "list-zh",
         "locale": "zh-CN",
@@ -1007,39 +1051,10 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _node_env() -> dict[str, str]:
     env = dict(os.environ)
     env["TZ"] = TZ
     return env
-
-
-def _bundle(tmp_path: Path, entry: Path, outfile: str, *, aliases: tuple[str, ...] = ()) -> Path:
-    """真实 esbuild 打包（node_modules 软链进 tmp，保证真实依赖解析）。"""
-    node_modules = tmp_path / "node_modules"
-    if not node_modules.exists():
-        node_modules.symlink_to(FRONTEND / "node_modules", target_is_directory=True)
-    command = [
-        str(ESBUILD),
-        str(entry),
-        "--bundle",
-        "--format=esm",
-        "--platform=node",
-        f"--outfile={tmp_path / outfile}",
-        "--log-level=warning",
-        "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);",
-    ]
-    command.extend(aliases)
-    completed = subprocess.run(command, capture_output=True, text=True)
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
-    return tmp_path / outfile
 
 
 def _fill(source: str, values: dict[str, str]) -> str:
@@ -1051,8 +1066,7 @@ def _fill(source: str, values: dict[str, str]) -> str:
 @pytest.fixture(scope="module")
 def sidebar_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实组件模块 + 真实会话状态/控制器 + 真实 service/传输，经 esbuild 由 node 执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("sidebar-logic")
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -1071,7 +1085,7 @@ def sidebar_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    _bundle(
+    bundle(
         tmp_path,
         entry,
         "sidebar.mjs",
@@ -1095,8 +1109,7 @@ def sidebar_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 @pytest.fixture(scope="module")
 def sidebar_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """真实组件（真实 Semi + 真实 i18n 资源 + 真实控制器快照）静态渲染成真实编译产物。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
     tmp_path = tmp_path_factory.mktemp("sidebar-render")
     entry = tmp_path / "render.entry.tsx"
@@ -1115,7 +1128,7 @@ def sidebar_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    artifact = _bundle(tmp_path, entry, "render.mjs")
+    artifact = bundle(tmp_path, entry, "render.mjs")
     (tmp_path / "scenarios.json").write_text(
         json.dumps(SCENARIOS, ensure_ascii=False), encoding="utf-8"
     )
@@ -1311,6 +1324,16 @@ def test_b279_clicking_history_only_switches_the_view(sidebar_logic: dict[str, A
     assert observed["unbound"]["requests"] == 0, "本地失败不得发出任何请求"
 
 
+@pytest.mark.parametrize("mode", ["listed", "outsidePage", "indexFailure"])
+def test_replayed_creation_reads_history_from_another_window(sidebar_logic: dict[str, Any], mode: str) -> None:
+    assert sidebar_logic["replayed"][mode] == {
+        "failed": True, "settled": True, "failures": 0, "sameKey": True, "keptView": True,
+        "indexFailed": mode == "indexFailure",
+        "methods": ["POST", "POST", "GET", "GET", "GET"],
+        "title": "另一窗口", "texts": ["你好", "你好呀"],
+    }
+
+
 # --------------------------------------------------------------------------- 真实组件渲染
 
 
@@ -1417,6 +1440,10 @@ def test_b279_workspace_is_a_single_conversation_panel_with_render_seams(
     sidebar_render: dict[str, Any],
 ) -> None:
     """桌面单会话工作区：标题/入口/真实运行状态 + 消息与输入接缝，不混管理列表构件。"""
+    done = sidebar_render["markup"]["done-zh"]["shell"]
+    assert 'data-active-run-status="RUNNING"' not in done
+    assert 'data-testid="chat-panel-status"' not in done and "处理中" not in done
+    assert 'data-active-run-status="WAITING_INPUT"' in done
     markup = sidebar_render["markup"]["list-zh"]["shell"]
     assert 'data-testid="webchat-shell"' in markup
     assert _count(markup, 'data-testid="chat-panel"') == 1, "工作区只承载当前所选的一个会话"

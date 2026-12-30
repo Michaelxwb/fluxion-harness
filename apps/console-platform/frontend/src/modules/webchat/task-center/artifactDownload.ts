@@ -14,6 +14,7 @@
  * 传输只经注入的 typed 端口（任务中心 client 的 `downloadArtifact`），本模块不拼 URL。
  */
 
+import { CHAT_AUTH_SCOPE, chatContextForScope } from '../../../api/authScope';
 import { taskCenterErrorCode } from '../services/taskCenterApi';
 import type { TaskArtifact } from '../types';
 
@@ -83,6 +84,7 @@ export interface ArtifactDownloadController {
 }
 
 interface ArtifactRuntime {
+  readonly identity: string | null;
   port: ArtifactDownloadPort;
   environment: ArtifactDownloadEnvironment;
   entries: Map<string, ArtifactDownloadEntry>;
@@ -137,14 +139,16 @@ function saveArtifact(runtime: ArtifactRuntime, blob: Blob, filename: string): v
 
 function download(runtime: ArtifactRuntime, artifact: TaskArtifact): void {
   const artifactId = artifact.artifact_id.trim();
-  if (artifactId === '') return;
+  const generation = runtime.generation;
+  const active = () => runtime.generation === generation &&
+    runtime.identity === chatContextForScope(CHAT_AUTH_SCOPE);
+  if (artifactId === '' || !active()) return;
   const current = runtime.entries.get(artifactId) ?? IDLE_ARTIFACT_DOWNLOAD;
   if (current.phase === 'DOWNLOADING') return;
   setEntry(runtime, artifactId, { phase: 'DOWNLOADING', errorCode: null });
-  const generation = runtime.generation;
   runtime.port.downloadArtifact(artifactId, artifact.version, artifact.checksum).then(
     (blob) => {
-      if (runtime.generation !== generation) return;
+      if (!active()) return;
       try {
         saveArtifact(runtime, blob, artifact.name);
       } catch (error) {
@@ -158,7 +162,7 @@ function download(runtime: ArtifactRuntime, artifact: TaskArtifact): void {
       setEntry(runtime, artifactId, { phase: 'SAVED', errorCode: null });
     },
     (error: unknown) => {
-      if (runtime.generation !== generation) return;
+      if (!active()) return;
       setEntry(runtime, artifactId, {
         phase: 'FAILED',
         errorCode: taskCenterErrorCode(error)
@@ -173,6 +177,7 @@ export function createArtifactDownloadController(deps: {
   environment?: ArtifactDownloadEnvironment;
 }): ArtifactDownloadController {
   const runtime: ArtifactRuntime = {
+    identity: chatContextForScope(CHAT_AUTH_SCOPE),
     port: deps.port,
     environment: deps.environment ?? browserArtifactEnvironment(),
     entries: new Map(),

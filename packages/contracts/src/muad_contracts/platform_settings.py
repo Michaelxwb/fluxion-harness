@@ -18,7 +18,7 @@ import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from typing import Any
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES
@@ -46,6 +46,39 @@ class PlatformSettingsError(ValueError):
     显式抛出而不是静默回落到默认值：设置文档是运维输入，悄悄用默认值会让"改错了键名/改出了
     非法组合"完全无从发现（fail-closed）。
     """
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformSettingsSnapshot:
+    """一次读取的修订与原始文档。完整文档按调用方的业务边界解析。"""
+
+    revision: int
+    settings: Mapping[str, object] = field(default_factory=dict)
+
+    @classmethod
+    def from_fields(cls, *, revision: object, settings: object) -> PlatformSettingsSnapshot:
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            raise PlatformSettingsError("invalid settings revision")
+        if not isinstance(settings, dict):
+            raise PlatformSettingsError("invalid settings document")
+        return cls(revision=revision, settings=settings)
+
+
+class PlatformSettingsClient(Protocol):
+    """在业务操作边界读取一次设置，失败向调用方报告。"""
+
+    async def fetch_snapshot(
+        self, *, tenant_id: str, trace_id: str = ""
+    ) -> PlatformSettingsSnapshot: ...
+
+
+class NullPlatformSettingsClient:
+    """仅供明确无设置源的调用方使用。真实读取失败时不得切换到空对象。"""
+
+    async def fetch_snapshot(
+        self, *, tenant_id: str, trace_id: str = ""
+    ) -> PlatformSettingsSnapshot:
+        return PlatformSettingsSnapshot(revision=0)
 
 
 class CompactionConfigError(PlatformSettingsError):
@@ -194,16 +227,26 @@ class ImSettings:
 
     #: 状态行与计时器的刷新节拍。与正文合并窗口共用「同一会话 30 条/分钟」的额度，
     #: 所以两者都取 2s（≈30 帧/分钟的上限，靠出站侧的最小时距兜底）。
-    progress_interval_sec: float = 2.0
-    #: 同一 route 最后一条帧到达后的静默等待；纯文本回复主要延迟。
+    progress_interval_sec: float = field(default=2.0, metadata={"minimum": 1.0, "unit": "seconds"})
+    #: 同一路由成员全部就绪后的静默时间，受当前阶段剩余时间约束。
     inbound_batch_quiet_ms: int = field(
         default=300,
         metadata={"minimum": 100, "maximum": 2000, "unit": "ms"},
     )
-    #: 从批次创建起的最长等待；超过仍存在待取件成员则整批失败。
+    #: 无法确定是否指本条消息时，短暂等待可能随文字到来的首个附件。
     inbound_batch_max_wait_ms: int = field(
         default=5000,
         metadata={"minimum": 500, "maximum": 30000, "unit": "ms"},
+    )
+    #: 明确需要随附文件时用于首帧等待，首个媒体到达后另计一次排队和取件期限。
+    inbound_batch_media_wait_ms: int = field(
+        default=30000,
+        metadata={"minimum": 500, "maximum": 60000, "unit": "ms"},
+    )
+    #: “逐个读取”等没有指定数量的多件请求需要等待后续媒体帧。
+    inbound_batch_multi_quiet_ms: int = field(
+        default=1500,
+        metadata={"minimum": 100, "maximum": 5000, "unit": "ms"},
     )
     #: 单批最多附件数；达到上限后停止接收，超限整批拒绝并提示分批。
     inbound_batch_max_attachments: int = field(
@@ -791,20 +834,13 @@ def _validate_locale(locale: LocaleSettings) -> None:
 
 
 def _validate_im(im: ImSettings) -> None:
-    _at_least("im.progress_interval_sec", im.progress_interval_sec, 1.0)
-    for path, value, minimum, maximum in (
-        ("im.inbound_batch_quiet_ms", im.inbound_batch_quiet_ms, 100, 2000),
-        ("im.inbound_batch_max_wait_ms", im.inbound_batch_max_wait_ms, 500, 30000),
-        ("im.inbound_batch_max_attachments", im.inbound_batch_max_attachments, 1, 20),
-    ):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise PlatformSettingsError(f"{path} 必须是整数")
-        if not minimum <= value <= maximum:
-            raise PlatformSettingsError(f"{path} 必须是 [{minimum}, {maximum}] 内的整数")
+    _validate_bounded_settings("im", im)
     if im.inbound_batch_quiet_ms >= im.inbound_batch_max_wait_ms:
         raise PlatformSettingsError(
             "im.inbound_batch_quiet_ms 必须小于 im.inbound_batch_max_wait_ms"
         )
+    if max(im.inbound_batch_quiet_ms, im.inbound_batch_multi_quiet_ms) >= im.inbound_batch_media_wait_ms:
+        raise PlatformSettingsError("im.inbound_batch_media_wait_ms 必须大于两个静默窗口")
 
 
 def _validate_mcp(mcp: McpSettings) -> None:
@@ -813,7 +849,7 @@ def _validate_mcp(mcp: McpSettings) -> None:
 
 def _validate_bounded_settings(
     name: str,
-    settings: CapacitySettings | ModelPoolSettings | ScheduleSettings | WebchatSettings,
+    settings: CapacitySettings | ImSettings | ModelPoolSettings | ScheduleSettings | WebchatSettings,
 ) -> None:
     """同时保护解析输入和直接构造的 dataclass；有限范围也拒绝 NaN/Infinity。"""
     for item in fields(settings):
@@ -933,8 +969,11 @@ __all__ = [
     "ModelPoolSettings",
     "MemoryPolicySettings",
     "MEMORY_SETTING_BOUNDS",
+    "NullPlatformSettingsClient",
     "PlatformSettings",
+    "PlatformSettingsClient",
     "PlatformSettingsError",
+    "PlatformSettingsSnapshot",
     "ScheduleSettings",
     "SummarySettings",
     "TaskSettings",

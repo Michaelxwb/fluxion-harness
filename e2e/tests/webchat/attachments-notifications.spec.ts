@@ -207,20 +207,14 @@ test.describe('TASK-114 附件与通知', () => {
     });
     await loginChat(page, user.entry.entryId, user.chatToken.token);
 
-    // 新建会话（真实 201），随后发文字 + 附件（上传发生在提交时：STAGING → PENDING）。
-    // 必须等**会话真的落地**（"新对话"空态消失）再挂附件：创建在飞时挂上去会被放进
-    // 「无会话」草稿槽，切到新会话后附件不在同一次尝试里（表现为 submit 的 upload_ids 为空）。
-    // 先等真实响应再断言界面：超时能区分「服务端没给 201」与「给了 201 但界面没切走」。
+    // 从空白草稿直接发送，建会话后必须带上原文件。
     const conversationCreated = page.waitForResponse(
       (response) =>
         response.request().method() === 'POST' &&
         /\/entries\/[^/]+\/conversations$/.test(new URL(response.url()).pathname),
       { timeout: 30_000 }
     );
-    await page.getByTestId('chat-sidebar-new').click();
-    const created = await conversationCreated;
-    expect(created.status(), '新建会话必须真实 201').toBe(201);
-    await expect(page.getByTestId('chat-new-conversation')).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByTestId('chat-new-conversation')).toBeVisible();
     await page.getByTestId('chat-composer-file-input').setInputFiles({
       name: '验收图片.png',
       mimeType: 'image/png',
@@ -230,29 +224,33 @@ test.describe('TASK-114 附件与通知', () => {
     await page.getByTestId('chat-composer-input').fill('带附件的验收消息');
 
     // 待受理：提交在飞期间输入区必须显示 PENDING（真实阶段，不是伪成功）。
-    const phases = new Set<string>();
-    const watcher = (async () => {
-      for (let index = 0; index < 400; index += 1) {
-        const phase = await page
-          .getByTestId('chat-composer-phase')
-          .getAttribute('data-phase', { timeout: 1_000 })
-          .catch(() => null);
-        if (phase !== null) phases.add(phase);
-        if (phases.has('PENDING')) return;
-        await page.waitForTimeout(10);
-      }
-    })();
+    // 本地服务响应可能短于 Playwright 一次轮询，直接观察浏览器实际渲染的阶段。
+    const watcher = await page.evaluateHandle(() => {
+      let pending = false;
+      const observer = new MutationObserver(() => {
+        const phase = document.querySelector('[data-testid="chat-composer-phase"][data-phase="PENDING"]');
+        if (phase?.getClientRects().length) pending = true;
+      });
+      observer.observe(document.body, { subtree: true, childList: true, attributeFilter: ['data-phase'] });
+      return () => {
+        observer.disconnect();
+        return pending;
+      };
+    });
     const acceptedResponse = page.waitForResponse(
       (response) => response.request().method() === 'POST' && response.url().includes('/messages'),
       { timeout: 30_000 }
     );
     await page.getByTestId('chat-composer-send').click();
+    const created = await conversationCreated;
+    expect(created.status(), '新建会话必须真实 201').toBe(201);
+    await expect(page.getByTestId('chat-new-conversation')).toHaveCount(0, { timeout: 30_000 });
     const response = await acceptedResponse;
     expect(response.status()).toBe(202);
     const accepted = (await response.json()) as Envelope<{ run_id: string; conversation_id: string }>;
     const runId = accepted.data?.run_id as string;
-    await watcher;
-    expect(phases.has('PENDING')).toBe(true);
+    expect(await watcher.evaluate((stop) => stop())).toBe(true);
+    await watcher.dispose();
 
     // 202 后绑定真实 Run：流式区带受理回执的 run_id，并按真实增量累加。
     const streaming = page.getByTestId('chat-streaming-reply');
@@ -334,6 +332,9 @@ test.describe('TASK-114 附件与通知', () => {
     // E-108：已受理消息响应丢失（真实请求已到达服务端、响应被丢弃）+ 暂存后来过期，
     // 原身份重试仍恢复原 Run 与附件；重试沿用原消息号与幂等键。
     await openConversation(page, user.entry.entryId, conversationId);
+    // 面板先挂载，历史恢复后才切到目标会话。等待两条已提交消息，避免写到临时草稿。
+    await expect(userMessages).toHaveCount(2, { timeout: 30_000 });
+    await expect(userMessages.last()).toContainText('幂等重放验收');
     await page.getByTestId('chat-composer-file-input').setInputFiles({
       name: '丢失响应.png',
       mimeType: 'image/png',
@@ -354,6 +355,7 @@ test.describe('TASK-114 附件与通知', () => {
       lostBody = route.request().postData() ?? '';
       await route.abort('failed'); // 客户端看不到响应：结果未知，不得伪造成功
     });
+    await expect(page.getByTestId('chat-composer-send')).toBeEnabled();
     await page.getByTestId('chat-composer-send').click();
     await expect(page.getByTestId('chat-composer-error')).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId('chat-composer-unknown-outcome')).toBeVisible();
@@ -376,7 +378,7 @@ test.describe('TASK-114 附件与通知', () => {
     expect((JSON.parse(retryPost.body) as { message_id: string }).message_id).toBe(lostMessageId);
     expect((JSON.parse(retryPost.body) as { upload_ids: string[] }).upload_ids).toEqual(lostUploadIds);
 
-    // 原 Run 恢复后正文照常落地；消息号未被重复创建（用户气泡仍只有 2 条：首条 + 重放条）。
+    // 三条用户消息分别对应首次发送、过期重放、丢响应恢复。
     await waitForRunSettled(session, conversationId);
     await openConversation(page, user.entry.entryId, conversationId);
     await expect(page.locator('[data-testid="chat-message-item"][data-role="USER"]')).toHaveCount(3, {
@@ -385,8 +387,9 @@ test.describe('TASK-114 附件与通知', () => {
     const recovered = await session.get<{ items: { text: string; attachments: { filename: string }[] }[] }>(
       `/api/v1/webchat/conversations/${conversationId}/messages`
     );
-    const texts = (recovered.body?.data?.items ?? []).map((item) => item.text);
-    expect(texts.filter((text) => text === '响应丢失验收')).toHaveLength(1);
+    const matches = (recovered.body?.data?.items ?? []).filter((item) => item.text === '响应丢失验收');
+    expect(matches).toHaveLength(1);
+    expect(matches[0].attachments.map((item) => item.filename)).toEqual(['丢失响应.png']);
     await page.unroute('**/api/v1/webchat/entries/*/messages');
   });
 

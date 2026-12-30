@@ -35,7 +35,7 @@ def test_selected_scope_single_relation_ops() -> None:
 def test_remove_failure_does_not_delete_row_locally() -> None:
     """[E-07] 移除失败：不本地删行（catch 后直接 return，不调用 reload/onChanged）。"""
     source = _source("SelectedUserTable.tsx")
-    remove_block = source.split("const remove = async")[1].split("};")[0]
+    remove_block = source.split("const submit = async")[1].split("};")[0]
     assert "catch" in remove_block
     assert "return;" in remove_block
     catch_block = remove_block.split("catch")[1].split("}")[0]

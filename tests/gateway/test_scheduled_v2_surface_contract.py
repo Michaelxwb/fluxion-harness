@@ -27,7 +27,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from muad_api import install_api_foundation
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import ConfirmationSurface
+from muad_contracts import ConfirmationSurface, ScheduleMode, ScheduleStatus
 from muad_contracts.webchat import ChatAuthorizedAgent, ChatPrincipal
 from muad_im_gateway.api.deps import get_chat_identity
 from muad_im_gateway.api.task_center import build_task_center_router, get_task_center_service
@@ -117,22 +117,25 @@ class _FakeOwner:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID | None,
-        status: Any,
+        agent_ids: tuple[UUID, ...],
+        status: ScheduleStatus | None,
+        mode: ScheduleMode | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
         rows = [self._item(schedule_id) for schedule_id in (S1, S2, S3)]
-        if agent_id is not None:
-            rows = [row for row in rows if row["agent_id"] == str(agent_id)]
+        rows = [row for row in rows if UUID(row["agent_id"]) in agent_ids]
+        if mode is not None:
+            rows = [row for row in rows if row["mode"] == str(mode)]
         if status is not None:
             rows = [row for row in rows if row["status"] == str(status)]
         window = rows[(page - 1) * page_size : page * page_size]
         return {"items": window, "page": page, "page_size": page_size, "total": len(rows)}
 
     async def get_schedule(
-        self, *, tenant_id: str, user_id: UUID, schedule_id: UUID
+        self, *, tenant_id: str, user_id: UUID, schedule_id: UUID, agent_ids: tuple[UUID, ...]
     ) -> dict[str, Any]:
+        assert agent_ids
         item = self._item(schedule_id)
         item.update(
             {
@@ -161,9 +164,11 @@ class _FakeOwner:
         tenant_id: str,
         user_id: UUID,
         schedule_id: UUID,
+        agent_ids: tuple[UUID, ...],
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
+        assert agent_ids
         return {
             "items": [
                 {
@@ -215,13 +220,13 @@ class _FakeOwner:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID,
+        agent_ids: tuple[UUID, ...],
         kind: str | None,
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
-        if agent_id == AGENT_A1 and kind in (None, "HUMAN"):
+        if AGENT_A1 in agent_ids and kind in (None, "HUMAN"):
             rows.append(
                 {
                     "kind": "HUMAN",
@@ -238,11 +243,11 @@ class _FakeOwner:
         return {"items": window, "page": page, "page_size": page_size, "total": len(rows)}
 
     async def badges(
-        self, *, tenant_id: str, user_id: UUID, agent_id: UUID
+        self, *, tenant_id: str, user_id: UUID, agent_ids: tuple[UUID, ...]
     ) -> dict[str, Any]:
         return {
-            "pending_human": 1 if agent_id == AGENT_A1 else 0,
-            "needs_attention": 1 if agent_id == AGENT_A2 else 0,
+            "pending_human": 1 if AGENT_A1 in agent_ids else 0,
+            "needs_attention": 1 if AGENT_A2 in agent_ids else 0,
         }
 
     async def respond_human(
@@ -250,7 +255,7 @@ class _FakeOwner:
         *,
         tenant_id: str,
         user_id: UUID,
-        agent_id: UUID | None,
+        agent_ids: tuple[UUID, ...],
         interaction_id: UUID,
         payload: dict[str, Any],
         idempotency_key: str,

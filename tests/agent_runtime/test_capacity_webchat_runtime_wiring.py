@@ -69,6 +69,7 @@ from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.http_clients import (
     RUNTIME_HTTP_POOLS,
     RuntimeHttpPools,
+    build_pool_client,
     pool_limits,
     pool_timeout,
 )
@@ -927,3 +928,82 @@ async def test_b09_global_admission_keeps_the_higher_revision_and_reads_settings
         assert "fetch_snapshot" not in _called_names(block), (
             "保留边界的网络读取必须在清理事务之外"
         )
+
+
+async def test_control_pool_reuses_short_idle_connections_only() -> None:
+    service = FastAPI()
+    settings = SharedSettings()
+    assert pool_limits(settings, "control").keepalive_expiry == 4.0
+    for name in ("model", "mcp", "egress"):
+        assert pool_limits(settings, name).keepalive_expiry == httpx.Limits().keepalive_expiry
+
+    @service.post("/probe")
+    async def peer(request: Request) -> int:
+        assert request.client
+        return request.client.port
+
+    async with _serve(service) as base, build_pool_client(settings, "control") as client:
+        first = await client.post(base + "/probe")
+        assert (await client.post(base + "/probe")).json() == first.json()
+        await asyncio.sleep(4.1)
+        assert (await client.post(base + "/probe")).json() != first.json()
+
+
+async def test_outbound_leader_failure_releases_hints_and_http_pools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from muad_agent_runtime import main
+    from muad_agent_runtime.infrastructure.http_clients import build_runtime_http_pools
+
+    monkeypatch.setenv("CONSOLE_PLATFORM_URL", "http://console.invalid")
+    settings = SharedSettings()
+    pools = build_runtime_http_pools(settings)
+    cancel, wakeup = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(main, "build_runtime_http_pools", lambda settings: pools)
+    monkeypatch.setattr(main, "create_cancel_hint_store", AsyncMock(return_value=cancel))
+    monkeypatch.setattr(main, "create_runtime_wakeup_hint", AsyncMock(return_value=wakeup))
+    monkeypatch.setattr(main, "build_leader_elector", Mock(side_effect=ValueError("invalid leader")))
+    with pytest.raises(ValueError, match="invalid leader"):
+        await main._build_outbound(main.app, settings)
+    cancel.aclose.assert_awaited_once_with()
+    wakeup.aclose.assert_awaited_once_with()
+    assert all(client.is_closed for client in (pools.control, pools.egress, pools.model, pools.mcp))
+
+
+async def test_model_control_client_owns_blocking_pool_and_releases_it_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import model_capacity_service as control
+    from redis.asyncio import BlockingConnectionPool, Redis
+
+    monkeypatch.setattr(control, "_DEFAULT_STORES", {})
+    settings = SharedSettings(redis_mode="standalone")
+    monkeypatch.setattr(control, "process_settings", lambda: settings)
+    store = control.default_model_control_store()
+    assert store is control.default_model_control_store()
+    [(cached, client)] = control._DEFAULT_STORES.values()
+    assert store is cached and isinstance(client, Redis)
+    assert isinstance(client.connection_pool, BlockingConnectionPool)
+    assert await client.ping()
+    pool = client.connection_pool
+    connections = tuple(pool._available_connections)
+    assert connections and all(conn.is_connected for conn in connections)
+    await control.close_model_control_stores()
+    assert not control._DEFAULT_STORES and all(not conn.is_connected for conn in connections)
+
+
+async def test_failed_runtime_probe_setup_leaves_no_live_tasks(
+    wiring_env: _WiringEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime import main
+
+    before = asyncio.all_tasks()
+    monkeypatch.setenv("DB_PROBE_INTERVAL_MS", "invalid")
+    with pytest.raises(ValueError, match="invalid"):
+        async with main.lifespan(main.app):
+            pytest.fail("startup must fail")
+    assert main.app.state.http_pools.control.is_closed
+    assert main.app.state.settings is None
+    assert not [task for task in asyncio.all_tasks() - before if task.get_name() in LOOP_NAMES]

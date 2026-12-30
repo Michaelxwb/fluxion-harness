@@ -78,6 +78,7 @@ async def publish_artifact_to_conversation(
     run_id: uuid.UUID,
     artifact_id: uuid.UUID,
     allow_internal: bool = False,
+    expected: tuple[int, str] | None = None,
 ) -> int:
     """把一条已存在的产物发布到目标会话；返回发布事件的持久 `seq`。
 
@@ -91,6 +92,8 @@ async def publish_artifact_to_conversation(
             artifact_id=artifact_id,
             allow_internal=allow_internal,
         )
+        if expected is not None and (row.version, row.checksum) != expected:
+            raise PublicationError(PUBLICATION_UNAVAILABLE, "产物版本或校验值已变化")
         await _assert_same_owner(session, tenant_id=tenant_id, run=run, row=row)
         payload = _payload_of(row)
         seq = await EventWriter(session).append(

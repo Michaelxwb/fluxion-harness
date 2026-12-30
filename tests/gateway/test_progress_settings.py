@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -29,20 +29,20 @@ from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
 from muad_api.metrics import render_metrics
+from muad_api.platform_settings import (
+    PLATFORM_SETTINGS_PATH,
+    ConsolePlatformSettingsClient,
+)
 from muad_contracts import DeliveryRouteInput
 from muad_contracts.im import DeliveryKind
+from muad_contracts.platform_settings import PlatformSettingsSnapshot
 from muad_im_gateway.application import inbound
 from muad_im_gateway.application.inbound import InboundPipeline
 from muad_im_gateway.application.platform_settings import resolve_reply_settings
-from muad_im_gateway.application.ports import PlatformSettingsSnapshot
 from muad_im_gateway.application.sse import SseEvent
 from muad_im_gateway.channels.fake import FakeChannelAdapter
 from muad_im_gateway.channels.routed import RoutedChannelAdapter
 from muad_im_gateway.infrastructure.dedupe import NullDedupeStore
-from muad_im_gateway.infrastructure.platform_settings_client import (
-    PLATFORM_SETTINGS_PATH,
-    ConsolePlatformSettingsClient,
-)
 
 
 def _snapshot(settings: dict[str, object], *, revision: int = 1) -> PlatformSettingsSnapshot:
@@ -226,7 +226,7 @@ async def test_b03_client_uses_internal_contract_and_records_failed_metric() -> 
 
     before = _gateway_failed_total()
     client = ConsolePlatformSettingsClient(
-        "http://console", service_token="tok", transport=httpx.MockTransport(handler)
+        "http://console", caller="gateway", service_token="tok", transport=httpx.MockTransport(handler)
     )
     try:
         with pytest.raises(AppError):
@@ -508,3 +508,57 @@ async def test_wecom_status_receipt_uses_the_original_terminal_command_once() ->
     ]
     assert commands[2]["stream_id"] == commands[1]["stream_id"]
     assert commands[2]["text"] == "done"
+    assert sink.await_result.await_count == 3
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_routed_progress_waits_for_ordered_enqueue_only(force: bool) -> None:
+    accepted = asyncio.Event()
+    started = asyncio.Event()
+    status, body, terminal = uuid4(), uuid4(), uuid4()
+
+    async def enqueue(**fields: object) -> UUID:
+        if fields.get("status"):
+            started.set()
+            await accepted.wait()
+            return status
+        return body if fields["kind"] == DeliveryKind.DELTA else terminal
+
+    sink = AsyncMock()
+    sink.enqueue.side_effect = enqueue
+    sink.await_result.return_value = {"status": "DELIVERED"}
+    route = DeliveryRouteInput(channel="WECOM", bot_id="bot", external_user_id="u")
+    reply = RoutedChannelAdapter("WECOM", sink=sink).open_reply(route, "message")
+    tick = asyncio.create_task(reply.update_status("running", force=force))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    assert not tick.done()
+    accepted.set()
+    await tick
+    sink.await_result.assert_not_awaited()
+    await reply.stream("body")
+    await reply.finish()
+    await reply.update_status("stale")
+    commands = _commands(sink)
+    assert [(c["kind"], c.get("text")) for c in commands] == [
+        (DeliveryKind.DELTA, "running"), (DeliveryKind.DELTA, "body"), (DeliveryKind.TERMINAL, None)
+    ]
+    assert commands[0]["priority"] is force
+    assert len({c["stream_id"] for c in commands}) == 1
+    sink.await_result.assert_awaited_once()
+    assert sink.await_result.await_args.args == (terminal,)
+
+
+async def test_status_enqueue_error_is_visible_and_does_not_change_receipt_kind(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sink, receipt = AsyncMock(), uuid4()
+    sink.enqueue.side_effect = [OSError("offline"), receipt]
+    sink.await_result.return_value = {"status": "DELIVERED"}
+    route = DeliveryRouteInput(channel="WECOM", bot_id="bot", external_user_id="u")
+    reply = RoutedChannelAdapter("WECOM", sink=sink).open_reply(route, "message")
+    await reply.update_status("running")
+    assert "routed_status_enqueue_failed" in caplog.text
+    await reply.reply_once("notice")
+    assert _commands(sink)[-1]["kind"] == DeliveryKind.TEXT
+    sink.await_result.assert_awaited_once()
+    assert sink.await_result.await_args.args == (receipt,)

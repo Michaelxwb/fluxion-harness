@@ -5,6 +5,15 @@ messages:
   finalization.run_incomplete:
     zh-CN: "执行未完成。"
     en-US: "The run did not complete."
+  finalization.background_accepted:
+    zh-CN: "后台任务已提交，任务编号为 {task_ids}。完成后会通知你。"
+    en-US: "Background task submitted ({task_ids}). You will be notified when it finishes."
+  finalization.background_submitted:
+    zh-CN: "后台任务已提交，任务编号为 {task_ids}。本轮对话回复未完成。"
+    en-US: "Background task submission confirmed ({task_ids}). The chat reply was interrupted."
+  finalization.check_background:
+    zh-CN: "请在任务中心查看进度和结果，请勿重复提交。"
+    en-US: "Check progress and results in Task Center. Do not resubmit."
   finalization.cause_label:
     zh-CN: "原因："
     en-US: "Cause: "
@@ -399,6 +408,12 @@ messages:
   failure.EXECUTION_ENVIRONMENT.next:
     zh-CN: "请缩小任务范围或稍后重试。"
     en-US: "Narrow the task or retry later."
+  failure.ATTACHMENT_PATH_INVALID.title:
+    zh-CN: "文件路径无效或无权访问。"
+    en-US: "The file path is invalid or access is restricted."
+  failure.ATTACHMENT_PATH_INVALID.next:
+    zh-CN: "请改用当前工作区中可访问的文件，或重新上传附件。"
+    en-US: "Choose a file you can access in this workspace or upload the attachment again."
   failure.WORKSPACE_QUOTA.title:
     zh-CN: "工作区已超限：{reason} 已用 {used}，上限 {limit}。"
     en-US: "Workspace quota exceeded: {reason} uses {used} of {limit}."

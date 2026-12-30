@@ -28,18 +28,20 @@ DOM 交互与渲染留真实浏览器 E2E（S-110/S-111/E-106/B-103，TASK-112/1
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import (
+    SRC,
+    build_esm,
+    bundle_with_semi_stub,
+    run_harness,
+    toolchain_problem,
+)
+
 MODULE = SRC / "modules/webchat"
 CONVERSATION_STATE_TS = MODULE / "conversationState.ts"
 USE_CONVERSATIONS_TS = MODULE / "hooks/useConversations.ts"
@@ -49,9 +51,6 @@ TYPES_TS = MODULE / "types.ts"
 CLIENT_TS = SRC / "api/client.ts"
 AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 CONTEXT_A = "2c2c2c2c-2c2c-4c2c-8c2c-2c2c2c2c2c2c"
 ENTRY_A = "4a4a4a4a-4a4a-4a4a-8a4a-4a4a4a4a4a4a"
@@ -819,6 +818,55 @@ const obs = {};
   };
 }
 
+{
+  const state = newState(4);
+  const page = conversationPage([ITEM_1, ITEM_2], 1, 2, 2);
+  script = [{status: 200, data: page}];
+  await state.open(ENTRY_A);
+  const statuses = [];
+  for (const active of [runningRun(), null]) {
+    script = [
+      {status: 200, data: detail(CONVERSATION_1, '甲会话', ENTRY_A, active)},
+      {status: 200, data: messagePage(historyRange(1, 3), 1, 40, 3, 3)}
+    ];
+    await state.select(CONVERSATION_1);
+    statuses.push(state.snapshot().index.items[0].active_run_status);
+  }
+  const gate = deferred();
+  const start = requests.length;
+  script = [{deferred: gate, status: 200, data: page}];
+  const late = state.refresh();
+  await waitForRequests(start + 1);
+  state.forgetDeleted(CONVERSATION_2);
+  state.forgetDeleted(CONVERSATION_2);
+  gate.resolve();
+  await late;
+  const kept = indexOf(state.snapshot());
+  state.forgetDeleted(CONVERSATION_1);
+  obs.remote = {statuses, kept, selected: state.snapshot().selection.conversationId,
+    total: state.snapshot().index.total, reads: requests.length - start};
+}
+
+{
+  const state = newState(4);
+  const item = {...ITEM_1, last_run_id: RUN_1, active_run_status: 'RUNNING'};
+  script = [{status: 200, data: conversationPage([item], 1, 2, 1)}];
+  await state.open(ENTRY_A);
+  const start = requests.length;
+  state.noteTerminalRuns(new Set(['previous-run']));
+  const earlier = state.snapshot().index.items[0].active_run_status;
+  state.noteTerminalRuns(new Set([RUN_1]));
+  const ended = state.snapshot();
+  state.noteTerminalRuns(new Set([RUN_1]));
+  const unchanged = ended === state.snapshot();
+  script = [{status: 503, body: {code: 'NETWORK_ERROR'}}];
+  await state.select(CONVERSATION_1);
+  state.noteTerminalRuns(new Set());
+  const snapshot = state.snapshot();
+  obs.terminal = {earlier, unchanged, reads: requests.length - start,
+    error: snapshot.selection.errorCode, active: snapshot.index.items[0].active_run_status};
+}
+
 // ---- 6b) 删除：单飞、条目移除、选中回退、按会话缓存清理、失败保留、身份边界 fence -------------
 {
   const state = newState(4);
@@ -930,7 +978,10 @@ const obs = {};
   await state.open(ENTRY_A);
   script = [
     { status: 200, data: detail(CONVERSATION_1, '甲会话', ENTRY_A, runningRun()) },
-    { status: 200, data: messagePage(historyRange(201, 240), 1, 40, 80, 240) }
+    { status: 200, data: {
+      ...messagePage(historyRange(201, 240), 1, 40, 80, 240),
+      task_results: {[RUN_1]: ['new-task']}
+    } }
   ];
   await state.select(CONVERSATION_1);
   const first = historyOf(state.snapshot().history);
@@ -939,8 +990,12 @@ const obs = {};
   const anchorBefore = state.snapshot().history.scrollAnchor;
   const appliedBefore = state.appliedSeq(CONVERSATION_1, RUN_1);
   const older = historyRange(161, 200);
+  older[0].run_id = 'earlier-run';
   older.push(message(201, 'USER', '更新后的 201'));
-  script = [{ status: 200, data: messagePage(older, 2, 40, 80, 240) }];
+  script = [{ status: 200, data: {
+    ...messagePage(older, 2, 40, 80, 240),
+    task_results: {'earlier-run': ['earlier-task']}
+  } }];
   await state.loadOlder();
   const second = historyOf(state.snapshot().history);
   const olderRequest = requests[requests.length - 1];
@@ -964,6 +1019,7 @@ const obs = {};
   }
   obs.history = {
     first,
+    taskResults: state.snapshot().history.taskResults,
     firstParams: firstRequest.params,
     anchorBefore,
     second,
@@ -1080,18 +1136,9 @@ def _compact(source: str) -> str:
     return re.sub(r"\s+", "", _strip_comments(source))
 
 
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
 def _run_conversation_state_harness(tmp_path: Path) -> dict[str, Any]:
     """真实 esbuild + node：打包会话状态模块（含真实 service/DTO/传输/配置投影）并执行。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     (tmp_path / "semi-stub.mjs").write_text(SEMI_STUB, encoding="utf-8")
@@ -1123,28 +1170,9 @@ def _run_conversation_state_harness(tmp_path: Path) -> dict[str, Any]:
         harness = harness.replace(placeholder, value)
     (tmp_path / "harness.mjs").write_text(harness, encoding="utf-8")
 
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(tmp_path / "entry.ts"),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={tmp_path / 'conversation-state.mjs'}",
-            f"--alias:@douyinfe/semi-ui={tmp_path / 'semi-stub.mjs'}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"esbuild 转译失败：{completed.stderr}"
+    bundle_with_semi_stub(tmp_path, "conversation-state.mjs")
 
-    completed = subprocess.run(
-        [str(NODE), str(tmp_path / "harness.mjs")],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
-    return json.loads(completed.stdout)
+    return run_harness(tmp_path)
 
 
 @pytest.fixture(scope="module")
@@ -1154,8 +1182,7 @@ def conversation_state(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
 
 def test_b278_conversation_state_module_keeps_the_service_and_transport_boundaries() -> None:
     """真实 TS 编译产物 + 源码契约：只消费模块 service/typed DTO/共享传输，不复制默认与词条。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     source = _read(CONVERSATION_STATE_TS)
@@ -1201,24 +1228,16 @@ def test_b278_hook_binds_the_state_to_identity_boundaries_and_the_config_project
     tmp_path: Path,
 ) -> None:
     """`useConversations.ts` 真实编译产物 + 源码契约：只做接线，不复制状态/默认/词条。"""
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
     outfile = tmp_path / "use-conversations.mjs"
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(USE_CONVERSATIONS_TS),
-            "--bundle",
-            "--format=esm",
-            f"--outfile={outfile}",
-            "--external:react",
-        ],
-        capture_output=True,
-        text=True,
+    build_esm(
+        USE_CONVERSATIONS_TS,
+        f"--outfile={outfile}",
+        "--external:react",
+        failure="useConversations.ts 编译失败",
     )
-    assert completed.returncode == 0, f"useConversations.ts 编译失败：{completed.stderr}"
     artifact = outfile.read_text(encoding="utf-8")
     for marker in ("useConversations", "createConversationState", "useSyncExternalStore"):
         assert marker in artifact, f"编译产物必须包含真实绑定符号：{marker}"
@@ -1559,6 +1578,26 @@ def test_b278_create_is_single_flight_idempotent_and_never_cancels_the_old_run(
     assert after["index"]["creating"] is False and after["index"]["errorCode"] is None
 
 
+def test_detail_updates_sidebar_and_remote_deletion_survives_late_refresh(
+    conversation_state: dict[str, Any],
+) -> None:
+    remote = conversation_state["remote"]
+    assert remote["statuses"] == ["RUNNING", None]
+    assert remote["kept"]["total"] == 1
+    assert [item["id"] for item in remote["kept"]["items"]] == [CONVERSATION_1]
+    assert remote["selected"] is None and remote["total"] == 0
+    assert remote["reads"] == 1
+
+
+def test_terminal_run_stays_idle_after_failed_read_and_notification_eviction(
+    conversation_state: dict[str, Any],
+) -> None:
+    observed = conversation_state["terminal"]
+    assert observed["earlier"] == "RUNNING" and observed["unchanged"]
+    assert observed["active"] is None and observed["error"]
+    assert observed["reads"] == 1
+
+
 def test_b278_delete_removes_the_item_and_falls_back_without_creating(
     conversation_state: dict[str, Any],
 ) -> None:
@@ -1627,6 +1666,7 @@ def test_b103_older_pages_keep_the_anchor_and_the_frozen_watermark(
     )
     second = observed["second"]
     assert second["count"] == 80, "向前加载必须前置插入（不是替换）"
+    assert observed["taskResults"] == {RUN_1: ["new-task"], "earlier-run": ["earlier-task"]}
     assert second["seqs"] == list(range(161, 241)), "合并后必须按 seq 升序且无重复"
     assert observed["duplicate201"] == 1, "跨页重复消息必须按 event_id 去重"
     assert "更新后的 201" in second["texts"], "同一身份取新版本事实"

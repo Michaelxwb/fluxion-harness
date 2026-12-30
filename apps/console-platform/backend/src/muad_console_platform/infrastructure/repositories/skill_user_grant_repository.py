@@ -21,6 +21,7 @@ class SkillUserGrantRepository:
 
     async def list_with_users(
         self,
+        tenant_id: str,
         skill_id: uuid.UUID,
         page: int = 1,
         page_size: int = 20,
@@ -28,6 +29,7 @@ class SkillUserGrantRepository:
         conditions = (
             SkillUserGrant.skill_id == skill_id,
             SkillUserGrant.is_deleted.is_(False),
+            PlatformUser.tenant_id == tenant_id,
             PlatformUser.is_deleted.is_(False),
         )
         total = await self._session.scalar(

@@ -26,6 +26,7 @@ from muad_contracts import (
     FireHistoryPage,
     FireItem,
     FireStatus,
+    FrozenMember,
     HumanRespondRequest,
     LastFireSummary,
     OperationWatermark,
@@ -421,15 +422,16 @@ class TestTaskOwner:
         request = TaskCapacityReservationRequest(
             call_attempt_id=uuid.uuid4(),
             model_id=uuid.uuid4(),
-            deployment_id=uuid.uuid4(),
-            credential_id=uuid.uuid4(),
-            credential_revision=1,
-            key_resource_id=uuid.uuid4(),
+            members=(FrozenMember(deployment_id=uuid.uuid4(), credential_id=uuid.uuid4(), revision=1),),
             owner=owner,
             deadline_at=NOW,
             reserved_tokens=128,
         )
         assert request.owner.kind == "TASK"
+        member = request.members[0].model_dump()
+        for malformed in ([], [member, member], [{**member, "revision": 0}], [{**member, "api_key": "x"}]):
+            with pytest.raises(ValidationError):
+                TaskCapacityReservationRequest.model_validate({**request.model_dump(), "members": malformed})
         with pytest.raises(ValidationError):
             TaskCapacityReservationRequest(
                 **{**request.model_dump(), "owner": {"kind": "RUN", "run_id": uuid.uuid4()}}

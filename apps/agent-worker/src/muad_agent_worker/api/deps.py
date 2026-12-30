@@ -1,20 +1,22 @@
 import uuid
 from typing import Annotated
 
-from fastapi import Depends, Header, Request
+from fastapi import Depends, Header, Query, Request
 from muad_api import AppError
-from muad_api.context import current_tenant_id
+from muad_api.context import current_caller_service, current_tenant_id
 from muad_api.error_codes import ErrorCode
+from muad_api.security import parse_agent_scope
 from muad_common import SharedSettings
 from muad_contracts import ConfirmationSurface, ConfirmScope
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.ports import (
     ChannelTargetsClient,
     NullChannelTargetsClient,
-    NullPlatformSettingsClient,
-    PlatformSettingsClient,
 )
 from ..application.remote_cancellation import RuntimeToolOperationCanceller, ToolOperationCanceller
+from ..infrastructure.wakeup_hint import Wakeup, publish_wakeup
 from ..scheduler.client import ConsoleResolveClient, ScheduleMaterialsProtocol
 
 TENANT_HEADER = "X-Tenant-Id"
@@ -31,6 +33,12 @@ CONFIRMATION_REF_HEADER = "X-Confirmation-Ref"
 # `/internal/schedules` 没用 —— 两处并行正是 2026-10-06 评审 #1 的成因（普通 Task/Schedule
 # 接口可被任意内网调用方伪造租户头读写）。现在只有一份实现（`muad_api.security`），各路由
 # 直接 `from muad_api.security import require_internal_service`。
+
+
+async def commit_and_wake(session: AsyncSession, request: Request, purpose: Wakeup | None) -> None:
+    await session.commit()
+    if purpose is not None:
+        await publish_wakeup(getattr(request.app.state, "wakeup_notifier", None), purpose)
 
 
 def get_platform_settings_client(request: Request) -> PlatformSettingsClient:
@@ -96,6 +104,31 @@ def require_actor_user_id(
 
 ActorUserId = Annotated[uuid.UUID | None, Depends(get_actor_user_id)]
 RequiredActorUserId = Annotated[uuid.UUID, Depends(require_actor_user_id)]
+
+
+async def get_agent_ids(
+    request: Request,
+    caller_actor: ActorUserId,
+    agent_ids: Annotated[str | None, Query()] = None,
+) -> tuple[uuid.UUID, ...] | None:
+    """网关必须提交本次授权集合。管理端和工具沿用各自的租户、用户及单助手范围。"""
+    if agent_ids is None and current_caller_service() != "muad-im-gateway":
+        return None
+    if caller_actor is None or not current_tenant_id() or agent_ids is None:
+        raise AppError(ErrorCode.FORBIDDEN)
+    return parse_agent_scope(request, agent_ids)
+
+
+AgentIds = Annotated[tuple[uuid.UUID, ...] | None, Depends(get_agent_ids)]
+
+
+def narrow_agent_ids(
+    agent_ids: tuple[uuid.UUID, ...] | None, agent_id: uuid.UUID | None
+) -> tuple[uuid.UUID, ...] | None:
+    """工具的单助手声明与可信授权相交。空交集不能退回无限制范围。"""
+    if agent_id is None:
+        return agent_ids
+    return (agent_id,) if agent_ids is None or agent_id in agent_ids else ()
 
 
 def get_agent_id(x_agent_id: Annotated[str | None, Header()] = None) -> uuid.UUID | None:

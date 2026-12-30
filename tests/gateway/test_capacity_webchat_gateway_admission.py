@@ -37,11 +37,11 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
-from fakes import FakeWeComSdkFactory, StubConsole
+from fakes import FakeWeComSdkFactory, FakeWeComSdkPort, StubConsole, admission_headers
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx import ASGITransport, AsyncClient
@@ -122,7 +122,8 @@ async def _probe_submit(request: Request) -> ApiResponse[Any]:
         message_id=body.message_id,
         text=body.text,
     )
-    asyncio.create_task(pipeline.handle_stream_event(adapter, envelope))
+    tasks: list[asyncio.Task[bool | None]] = request.app.state.probe_tasks
+    tasks.append(asyncio.create_task(pipeline.handle_stream_event(adapter, envelope)))
     return ok(request.app.state.message_catalog, envelope.model_dump(mode="json"))
 
 
@@ -191,20 +192,19 @@ class _RuntimeProbe:
         self.headers: list[dict[str, str]] = []
         self.cancel_calls: list[dict[str, Any]] = []
         self.conversations: list[dict[str, Any]] = []
-        #: 已**真正跑完**（终态帧已发出）的文本：长流是否还挂着，看它。
         self.finished: list[str] = []
         self._gates: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
-        runtime_app = FastAPI()
+        self._app = FastAPI()
 
-        @runtime_app.post(RUNS_PATH)
+        @self._app.post(RUNS_PATH)
         async def _runs(request: Request) -> StreamingResponse:
             body = json.loads(await request.body() or b"{}")
             text = str((body.get("message") or {}).get("text") or "")
             with self._lock:
                 self.requests.append(body)
                 self.headers.append(dict(request.headers))
-                run_id = f"run-b248-{len(self.requests)}"
+                run_id = str(uuid4())
             gate = self._gate(text)
 
             async def _stream() -> AsyncIterator[str]:
@@ -216,23 +216,24 @@ class _RuntimeProbe:
                 with self._lock:
                     self.finished.append(text)
 
-            return StreamingResponse(_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                _stream(), media_type="text/event-stream", headers=admission_headers(run_id)
+            )
 
-        @runtime_app.post(CANCEL_ACTIVE_PATH)
+        @self._app.post(CANCEL_ACTIVE_PATH)
         async def _cancel(request: Request) -> JSONResponse:
             body = json.loads(await request.body() or b"{}")
             with self._lock:
                 self.cancel_calls.append(body)
             return _envelope({"run_id": "run-b248-cancel", "status": "CANCELLING"})
 
-        @runtime_app.post(CONVERSATIONS_PATH)
+        @self._app.post(CONVERSATIONS_PATH)
         async def _conversations(request: Request) -> JSONResponse:
             body = json.loads(await request.body() or b"{}")
             with self._lock:
                 self.conversations.append(body)
             return _envelope({"conversation_id": str(uuid.uuid4())})
 
-        self._app = runtime_app
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self.url = ""
@@ -320,10 +321,19 @@ async def stub_console() -> AsyncIterator[StubConsole]:
 async def runtime_probe() -> AsyncIterator[_RuntimeProbe]:
     probe = _RuntimeProbe()
     probe.start()
+    app.state.probe_tasks = []
     try:
         yield probe
     finally:
+        del app.state.probe_tasks
         probe.stop()
+
+
+async def _drain_submissions() -> None:
+    tasks: list[asyncio.Task[bool | None]] = app.state.probe_tasks
+    async with asyncio.timeout(WAIT_TIMEOUT_SEC):
+        results = await asyncio.gather(*tasks)
+    assert all(result is True for result in results)
 
 
 @asynccontextmanager
@@ -429,6 +439,7 @@ async def _webchat_stack(
     app.state.inbound_pipeline = pipeline
     try:
         yield registry, sink, pipeline
+        await _drain_submissions()
     finally:
         if previous is None:
             with suppress(AttributeError):
@@ -613,11 +624,7 @@ async def test_b248_malformed_explicit_conversation_fails_loudly_without_falling
     assert await store.get_value(identity) is None, "未受理必须释放占位，让重投能真正重试"
 
 
-async def test_b248_wecom_entry_pointer_and_commands_stay_on_their_own_source(
-    stub_console: StubConsole, runtime_probe: _RuntimeProbe
-) -> None:
-    """企微按**原入口指针**（不带显式会话）；`new`/`stop` 只作用于自己的来源，不串另一入口的 Run。"""
-    _OwnerProbe(stub_console)
+def _wecom_stack() -> tuple[FakeWeComSdkFactory, WeComAdapter]:
     factory = FakeWeComSdkFactory()
     wecom = WeComAdapter(
         sdk_factory=factory,
@@ -633,6 +640,117 @@ async def test_b248_wecom_entry_pointer_and_commands_stay_on_their_own_source(
         backoff_max_sec=0.02,
         stream_flush_interval_sec=1000.0,
     )
+    return factory, wecom
+
+
+async def _start_both_sources(
+    sdk: FakeWeComSdkPort, runtime_probe: _RuntimeProbe, registry: ChannelRegistry,
+) -> None:
+    sdk.push_message(
+        _wecom_message(message_id="wecom-b248-1", text=TEXT_WECOM, reply_id="req-b248-wecom")
+    )
+    await _wait_for(
+        lambda: runtime_probe.texts() == [TEXT_WECOM], what="企微消息未被受理"
+    )
+
+    # ① 企微按**原入口指针**：来源是入口账号 + 会话指针，不带显式会话（Runtime 侧按指针选会话）
+    wecom_request = runtime_probe.requests[0]
+    assert wecom_request["channel"] == {
+        "type": "WECOM",
+        "entry_id": str(ENTRY_UUID),
+        "bot_id": WECOM_BOT,
+        "external_user_id": str(PLATFORM_USER_ID),
+        "external_conversation_id": WECOM_CHAT,
+    }
+    assert wecom_request.get("conversation_id") is None
+
+    # ② 同一用户的网页会话同时被受理：另一入口不被企微长流阻塞，且带自己的显式会话
+    async with _gateway_client(registry) as client:
+        await _post(
+            client,
+            message_id="webchat-b248-1",
+            conversation_id=CONVERSATION_A,
+            text=TEXT_WEBCHAT,
+        )
+    await _wait_for(
+        lambda: runtime_probe.texts() == [TEXT_WECOM, TEXT_WEBCHAT], what="网页消息未被受理"
+    )
+    assert runtime_probe.requests[1]["conversation_id"] == str(CONVERSATION_A)
+    assert runtime_probe.requests[1]["channel"]["type"] == "WEBCHAT"
+
+
+async def _assert_source_commands(sdk: FakeWeComSdkPort, runtime_probe: _RuntimeProbe) -> None:
+    # ③ 企微 `/stop`：命令即时处理（不排在长流后面），且只作用于自己的来源
+    sdk.push_message(_wecom_message(message_id="wecom-b248-stop", text="/stop", reply_id="req-b248-stop"))
+    await _wait_for(lambda: runtime_probe.cancel_calls, what="/stop 未到达 Runtime")
+    await _wait_for(lambda: sdk.replied_texts, what="/stop 回执未回到自己的消息")
+    assert len(runtime_probe.cancel_calls) == 1
+    command = runtime_probe.cancel_calls[0]["command"]
+    assert command["bot_id"] == WECOM_BOT and command["message_id"] == "wecom-b248-stop"
+    assert command["verify_only"] is False and command["received_at"]
+    assert runtime_probe.cancel_calls == [
+        {
+            "command": command,
+            "agent_id": str(AGENT_ID),
+            "platform_user_id": str(PLATFORM_USER_ID),
+            "source": {
+                "conversation_id": None,
+                "entry_id": str(ENTRY_UUID),
+                "external_thread_id": WECOM_CHAT,
+            },
+        }
+    ]
+    assert sdk.replied_texts == [("req-b248-stop", "正在停止当前任务…")]
+    assert runtime_probe.finished == [], "断言前提：两条长流都仍挂着（命令不串别的 Run）"
+
+    # ④ 企微 `/new`：会话创建用**本来源自己的**身份与稳定幂等键，回执回到自己的消息
+    sdk.push_message(_wecom_message(message_id="wecom-b248-new", text="/new", reply_id="req-b248-new"))
+    await _wait_for(lambda: runtime_probe.conversations, what="/new 未到达 Runtime")
+    assert runtime_probe.conversations == [
+        {
+            "agent_id": str(AGENT_ID),
+            "platform_user_id": str(PLATFORM_USER_ID),
+            "channel": {
+                "type": "WECOM",
+                "entry_id": str(ENTRY_UUID),
+                "bot_id": WECOM_BOT,
+                "external_user_id": str(PLATFORM_USER_ID),
+                "external_conversation_id": WECOM_CHAT,
+            },
+        }
+    ]
+    await _wait_for(
+        lambda: len(sdk.replied_texts) == 2, what="/new 回执未回到自己的消息"
+    )
+    assert sdk.replied_texts[1] == ("req-b248-new", "已创建新会话")
+
+
+async def _check_both_replies(
+    sdk: FakeWeComSdkPort, runtime_probe: _RuntimeProbe, sink: _RecordingSink,
+) -> None:
+    # ⑤ 放行：各入口的回复只落在自己的来源上（企微回原入口回调，网页回自己的会话）
+    runtime_probe.release(TEXT_WECOM)
+    runtime_probe.release(TEXT_WEBCHAT)
+    await _wait_for(
+        lambda: any(reply_id == "req-b248-wecom" for reply_id, *_ in sdk.stream_updates),
+        what="企微回复未回到发起它的那条消息",
+    )
+    await _wait_for(lambda: sink.streamed, what="网页回复未出站")
+    assert [route.external_conversation_id for route, _ in sink.streamed] == [
+        str(CONVERSATION_A)
+    ]
+    assert all(
+        route.channel == "WEBCHAT" for route, _ in sink.streamed
+    ), "企微回复不得落到网页来源"
+    await _drain_submissions()
+
+
+async def test_b248_wecom_entry_pointer_and_commands_stay_on_their_own_source(
+    stub_console: StubConsole, runtime_probe: _RuntimeProbe
+) -> None:
+    """企微按**原入口指针**（不带显式会话）；`new`/`stop` 只作用于自己的来源，不串另一入口的 Run。"""
+    _OwnerProbe(stub_console)
+    factory, wecom = _wecom_stack()
     sink = _RecordingSink()
     webchat = WebchatChannelAdapter(sink=sink)
     registry = ChannelRegistry()
@@ -649,91 +767,9 @@ async def test_b248_wecom_entry_pointer_and_commands_stay_on_their_own_source(
     consumers = [asyncio.create_task(pipeline.consume(wecom))]
     try:
         sdk = factory.latest()
-        sdk.push_message(
-            _wecom_message(message_id="wecom-b248-1", text=TEXT_WECOM, reply_id="req-b248-wecom")
-        )
-        await _wait_for(
-            lambda: runtime_probe.texts() == [TEXT_WECOM], what="企微消息未被受理"
-        )
-
-        # ① 企微按**原入口指针**：来源是入口账号 + 会话指针，不带显式会话（Runtime 侧按指针选会话）
-        wecom_request = runtime_probe.requests[0]
-        assert wecom_request["channel"] == {
-            "type": "WECOM",
-            "entry_id": str(ENTRY_UUID),
-            "bot_id": WECOM_BOT,
-            "external_user_id": str(PLATFORM_USER_ID),
-            "external_conversation_id": WECOM_CHAT,
-        }
-        assert wecom_request.get("conversation_id") is None
-
-        # ② 同一用户的网页会话同时被受理：另一入口不被企微长流阻塞，且带自己的显式会话
-        async with _gateway_client(registry) as client:
-            await _post(
-                client,
-                message_id="webchat-b248-1",
-                conversation_id=CONVERSATION_A,
-                text=TEXT_WEBCHAT,
-            )
-        await _wait_for(
-            lambda: runtime_probe.texts() == [TEXT_WECOM, TEXT_WEBCHAT], what="网页消息未被受理"
-        )
-        assert runtime_probe.requests[1]["conversation_id"] == str(CONVERSATION_A)
-        assert runtime_probe.requests[1]["channel"]["type"] == "WEBCHAT"
-
-        # ③ 企微 `/stop`：命令即时处理（不排在长流后面），且只作用于自己的来源
-        sdk.push_message(_wecom_message(message_id="wecom-b248-stop", text="/stop", reply_id="req-b248-stop"))
-        await _wait_for(lambda: runtime_probe.cancel_calls, what="/stop 未到达 Runtime")
-        await _wait_for(lambda: sdk.replied_texts, what="/stop 回执未回到自己的消息")
-        assert runtime_probe.cancel_calls == [
-            {
-                "agent_id": str(AGENT_ID),
-                "platform_user_id": str(PLATFORM_USER_ID),
-                "source": {
-                    "conversation_id": None,
-                    "entry_id": str(ENTRY_UUID),
-                    "external_thread_id": WECOM_CHAT,
-                },
-            }
-        ]
-        assert sdk.replied_texts == [("req-b248-stop", "正在停止当前任务…")]
-        assert runtime_probe.finished == [], "断言前提：两条长流都仍挂着（命令不串别的 Run）"
-
-        # ④ 企微 `/new`：会话创建用**本来源自己的**身份与稳定幂等键，回执回到自己的消息
-        sdk.push_message(_wecom_message(message_id="wecom-b248-new", text="/new", reply_id="req-b248-new"))
-        await _wait_for(lambda: runtime_probe.conversations, what="/new 未到达 Runtime")
-        assert runtime_probe.conversations == [
-            {
-                "agent_id": str(AGENT_ID),
-                "platform_user_id": str(PLATFORM_USER_ID),
-                "channel": {
-                    "type": "WECOM",
-                    "entry_id": str(ENTRY_UUID),
-                    "bot_id": WECOM_BOT,
-                    "external_user_id": str(PLATFORM_USER_ID),
-                    "external_conversation_id": WECOM_CHAT,
-                },
-            }
-        ]
-        await _wait_for(
-            lambda: len(sdk.replied_texts) == 2, what="/new 回执未回到自己的消息"
-        )
-        assert sdk.replied_texts[1] == ("req-b248-new", "已创建新会话")
-
-        # ⑤ 放行：各入口的回复只落在自己的来源上（企微回原入口回调，网页回自己的会话）
-        runtime_probe.release(TEXT_WECOM)
-        runtime_probe.release(TEXT_WEBCHAT)
-        await _wait_for(
-            lambda: any(reply_id == "req-b248-wecom" for reply_id, *_ in sdk.stream_updates),
-            what="企微回复未回到发起它的那条消息",
-        )
-        await _wait_for(lambda: sink.streamed, what="网页回复未出站")
-        assert [route.external_conversation_id for route, _ in sink.streamed] == [
-            str(CONVERSATION_A)
-        ]
-        assert all(
-            route.channel == "WEBCHAT" for route, _ in sink.streamed
-        ), "企微回复不得落到网页来源"
+        await _start_both_sources(sdk, runtime_probe, registry)
+        await _assert_source_commands(sdk, runtime_probe)
+        await _check_both_replies(sdk, runtime_probe, sink)
     finally:
         runtime_probe.release(TEXT_WECOM)
         runtime_probe.release(TEXT_WEBCHAT)

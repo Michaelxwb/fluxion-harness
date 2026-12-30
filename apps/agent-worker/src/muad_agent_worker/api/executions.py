@@ -28,7 +28,6 @@ from ..application.submissions import (
     SubmissionEndpoint,
     TaskSubmissionService,
     resolve_idempotency_key,
-    submission_fingerprint,
 )
 from ..infrastructure.db import get_session
 from ..infrastructure.db_clock import database_now
@@ -68,19 +67,14 @@ async def cancel_execution(
 ) -> ApiResponse[Any]:
     ensure_tenant_consistent(request, tenant_id)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), None)
-    fingerprint = submission_fingerprint(
+    submissions = TaskSubmissionService(session)
+    fingerprint, first = await submissions.admit_action(
+        idempotency_key=idempotency_key,
         endpoint=SubmissionEndpoint.EXECUTION_CANCEL,
         tenant_id=tenant_id,
         actor_user_id=actor_user_id,
         target_id=execution_id,
         action={"reason": body.reason},
-    )
-    submissions = TaskSubmissionService(session)
-    first = await submissions.admit(
-        tenant_id=tenant_id,
-        idempotency_key=idempotency_key,
-        endpoint=SubmissionEndpoint.EXECUTION_CANCEL,
-        fingerprint=fingerprint,
     )
     if first is not None:
         return ok(request.app.state.message_catalog, first.response_json)
@@ -108,11 +102,7 @@ async def cancel_execution(
     )
     await session.commit()
     await dispatch_remote_cancels(
-        session,
-        tenant_id=tenant_id,
-        items=outcome.remote_cancels,
-        canceller=canceller,
-        now=await database_now(session),
+        session, tenant_id=tenant_id, items=outcome.remote_cancels, canceller=canceller,
     )
     return ok(request.app.state.message_catalog, payload)
 

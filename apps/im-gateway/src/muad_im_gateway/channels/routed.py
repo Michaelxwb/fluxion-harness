@@ -33,8 +33,8 @@ from .base import ChannelAdapterUnavailable
 
 logger = get_logger(__name__)
 
-#: 状态帧的有界等待（与旧 WS 会话同口径：状态可丢，正文/收尾必须确认）。
-STATUS_WAIT_SEC = 5.0
+#: 独立回复与收尾须确认送达，进度只等入队。
+DELIVERY_WAIT_SEC = 5.0
 #: 终帧的有界重试：一次瞬时失败不该让回复永远停在不收尾状态。
 FINISH_ATTEMPTS = 3
 FINISH_RETRY_DELAY_SEC = 0.5
@@ -100,7 +100,7 @@ class OutboundReplySession:
         *,
         message_id: str,
         stream_id: str | None = None,
-        wait_sec: float = STATUS_WAIT_SEC,
+        wait_sec: float = DELIVERY_WAIT_SEC,
         has_reply_window: bool = False,
     ) -> None:
         self._sink = sink
@@ -143,11 +143,11 @@ class OutboundReplySession:
                            self._route.channel, type(exc).__name__)
 
     async def update_status(self, text: str, *, force: bool = False) -> None:
-        """状态刷新是**可丢的**：通道慢或等待超时时不能把正文顶在后面。"""
+        """有序入队后交给 Connector 合并和节流，进度不需要送达回执。"""
         if self._closed or self._closing:
             return
         try:
-            command_id = await self._sink.enqueue(
+            await self._sink.enqueue(
                 channel=self._route.channel,
                 route=self._route,
                 kind=DeliveryKind.DELTA,
@@ -161,12 +161,6 @@ class OutboundReplySession:
             self._status_started = True
         except Exception as exc:  # noqa: BLE001 - 状态帧失败不改变回复生命周期
             logger.warning("routed_status_enqueue_failed channel=%s error=%s",
-                           self._route.channel, type(exc).__name__)
-            return
-        try:
-            await self._sink.await_result(command_id, timeout_sec=self._wait_sec)
-        except Exception as exc:  # noqa: BLE001 - 同上：下一个 tick 带最新阶段重来
-            logger.warning("routed_status_wait_failed channel=%s error=%s",
                            self._route.channel, type(exc).__name__)
 
     async def stream(self, text: str) -> None:

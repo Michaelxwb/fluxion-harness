@@ -25,6 +25,7 @@ from muad_agent_core.model import (
     ModelRole,
     text_of,
 )
+from muad_agent_core.model.attempts import complete_summary
 from muad_contracts.platform_settings import CompactionSettings, parse_frozen_compaction_settings
 from muad_logging import get_logger
 
@@ -77,7 +78,8 @@ class SummaryGenerator:
             f"[{message.role}] {text_of(message.content)}" for message in messages
         )
         try:
-            response = await self._provider.complete(
+            response = await complete_summary(
+                self._provider,
                 ModelRequest(
                     model_id=self._model_name,
                     messages=(
@@ -88,6 +90,7 @@ class SummaryGenerator:
                 )
             )
         except Exception as exc:  # noqa: BLE001 —— 摘要失败只作废这一层
+            record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "summary"})
             logger.warning(
                 "agentic_summary_call_failed",
                 extra=structured_log_fields(error_type=type(exc).__name__),

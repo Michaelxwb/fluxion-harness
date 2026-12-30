@@ -34,6 +34,7 @@ import httpx
 from muad_api import AppError
 from muad_api.context import current_trace_id
 from muad_api.error_codes import ErrorCode
+from muad_api.response import decode_json_or_none, top_level_error_code
 from muad_api.security import INTERNAL_SERVICE_HEADER
 from muad_contracts.model_pool import (
     ProbeCallSettlement,
@@ -110,21 +111,6 @@ class ProbeBudget:
             raise ValueError("probe timeout budget must be a positive number of seconds")
         if self.concurrency < 1:
             raise ValueError("probe concurrency budget must be at least 1")
-
-
-def _error_code(payload: Any) -> str:
-    if isinstance(payload, dict):
-        code = payload.get("code")
-        if isinstance(code, str) and code:
-            return code
-    return str(ErrorCode.COMMON_INTERNAL_ERROR)
-
-
-def _decode(response: httpx.Response) -> Any:
-    try:
-        return response.json()
-    except ValueError:
-        return None
 
 
 class ProbeCapacityClient:
@@ -219,9 +205,9 @@ class ProbeCapacityClient:
             # 只记录方法与路径，不带上游正文。
             logger.warning("probe_capacity_request_failed method=%s path=%s", method, path)
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from None
-        payload = _decode(response)
+        payload = decode_json_or_none(response)
         if response.status_code >= 400:
-            raise AppError(_error_code(payload))
+            raise AppError(top_level_error_code(payload))
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             logger.warning("probe_capacity_envelope_invalid method=%s path=%s", method, path)

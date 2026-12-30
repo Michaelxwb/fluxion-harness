@@ -29,6 +29,8 @@ from muad_agent_runtime.infrastructure.runtime_snapshot_store import (
     snapshot_content_values,
 )
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
+from muad_contracts.enums import RunStatus
+from sqlalchemy.ext.asyncio import AsyncSession
 
 pytestmark = pytest.mark.integration
 
@@ -106,6 +108,158 @@ async def test_insert_shared_reuses_tenant_content_and_isolates_tenants(
         ) == 1
         row = await session.get(RuntimeSnapshot, stored.id)
         assert row is not None and row.tenant_id == "tenant-shared"
+
+
+async def _wait_for_lock(holder: AsyncSession, waiter_pid: int) -> None:
+    async with asyncio.timeout(5):
+        owner = await holder.scalar(sa.select(sa.func.pg_backend_pid()))
+        while owner not in await holder.scalar(sa.select(sa.func.pg_blocking_pids(waiter_pid))):
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize("commit_first", [True, False])
+async def test_concurrent_insert_shared_resolves_only_the_committed_snapshot(
+    isolated_datastore: object, commit_first: bool
+) -> None:
+    factory = get_session_factory()
+    resolved = _resolved()
+    tenant_id = f"tenant-race-{uuid.uuid4().hex}"
+    async with factory() as first, factory() as second, second.begin():
+        original = await RuntimeSnapshotStore(first).insert_shared(
+            build_snapshot(tenant_id=tenant_id, resolved=resolved)
+        )
+        candidate = build_snapshot(tenant_id=tenant_id, resolved=resolved)
+        waiter = await second.scalar(sa.select(sa.func.pg_backend_pid()))
+        async with asyncio.TaskGroup() as tasks:
+            contender = tasks.create_task(RuntimeSnapshotStore(second).insert_shared(candidate))
+            # 先在数据库确认唯一键争用，避免把顺序执行当作并发。
+            await _wait_for_lock(first, waiter)
+            if commit_first:
+                await first.commit()
+            else:
+                await first.rollback()
+        shared_id = contender.result().id
+        assert shared_id == (original.id if commit_first else candidate.id)
+    async with factory() as session:
+        rows = await session.scalars(
+            sa.select(RuntimeSnapshot.id).where(RuntimeSnapshot.tenant_id == tenant_id)
+        )
+        assert rows.all() == [shared_id]
+
+
+async def _seed_expired_snapshot(tenant_id: str, resolved: ResolveDefinitionResponse) -> uuid.UUID:
+    snapshot = build_snapshot(tenant_id=tenant_id, resolved=resolved)
+    snapshot.create_time = datetime.now(UTC) - timedelta(days=2)
+    async with get_session_factory().begin() as session:
+        session.add(snapshot)
+    return snapshot.id
+
+
+async def _clean_expired(tenant_id: str) -> int:
+    async with get_session_factory().begin() as session:
+        return await cleanup_unreferenced_snapshots(
+            session, tenant_id=tenant_id, older_than=datetime.now(UTC) - timedelta(days=1)
+        )
+
+
+async def _flush_run_reference(session: AsyncSession, tenant_id: str, snapshot_id: uuid.UUID) -> None:
+    conversation = Conversation(tenant_id=tenant_id, user_id=uuid.uuid4(), agent_id=uuid.uuid4())
+    session.add(conversation)
+    await session.flush()
+    session.add(
+        RunRecord(
+            tenant_id=tenant_id,
+            conversation_id=conversation.id,
+            user_id=conversation.user_id,
+            agent_id=conversation.agent_id,
+            snapshot_id=snapshot_id,
+            status=RunStatus.COMPLETED,
+            input_text="snapshot contention",
+            trace_id=uuid.uuid4().hex,
+        )
+    )
+    await session.flush()
+
+
+async def test_cleanup_first_rejects_waiting_reference(isolated_datastore: object) -> None:
+    factory = get_session_factory()
+    tenant_id = f"tenant-first-{uuid.uuid4().hex}"
+    original_id = await _seed_expired_snapshot(tenant_id, _resolved())
+    async with asyncio.timeout(10), factory() as cleaner, factory() as writer:
+        removed = await cleanup_unreferenced_snapshots(
+            cleaner, tenant_id=tenant_id, older_than=datetime.now(UTC) - timedelta(days=1)
+        )
+        assert removed == 1
+        waiter = await writer.scalar(sa.select(sa.func.pg_backend_pid()))
+
+        async def acquire_reference() -> None:
+            with pytest.raises(RuntimeSnapshotUnavailable):
+                await RuntimeSnapshotStore(writer).lock_reference(original_id, tenant_id)
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(acquire_reference())
+            await _wait_for_lock(cleaner, waiter)
+            await cleaner.commit()
+
+
+@pytest.mark.parametrize("exhaust", [False, True], ids=["retry", "exhausted"])
+async def test_insert_shared_retries_when_cleanup_wins_before_conflict_read(
+    isolated_datastore: object, exhaust: bool
+) -> None:
+    factory = get_session_factory()
+    tenant_id = f"tenant-retry-{uuid.uuid4().hex}"
+    resolved = _resolved()
+    candidate = build_snapshot(tenant_id=tenant_id, resolved=resolved)
+    deleted_ids: list[uuid.UUID] = []
+    async with asyncio.timeout(10), factory() as writer:
+        # 只控制交错顺序。另一连接提交竞争行，在冲突回读之前提交真实清理。
+        @sa.event.listens_for(writer.sync_session, "do_orm_execute")
+        def interleave(state: sa.orm.ORMExecuteState) -> None:
+            if state.is_insert and (exhaust or not deleted_ids):
+                deleted_ids.append(sa.util.await_only(_seed_expired_snapshot(tenant_id, resolved)))
+            if state.is_select:
+                assert sa.util.await_only(_clean_expired(tenant_id)) == 1
+
+        store = RuntimeSnapshotStore(writer)
+        if exhaust:
+            with pytest.raises(RuntimeSnapshotConflict, match="contention persisted"):
+                await store.insert_shared(candidate)
+            await writer.rollback()
+        else:
+            stored = await store.insert_shared(candidate)
+            assert stored.id == candidate.id and stored.id not in deleted_ids
+            await _flush_run_reference(writer, tenant_id, stored.id)
+            await writer.commit()
+    assert len(deleted_ids) == (3 if exhaust else 1)
+    expected = [] if exhaust else [candidate.id]
+    async with factory() as check:
+        rows = await check.scalars(
+            sa.select(RuntimeSnapshot.id).where(RuntimeSnapshot.tenant_id == tenant_id)
+        )
+        references = await check.scalars(
+            sa.select(RunRecord.snapshot_id).where(RunRecord.tenant_id == tenant_id)
+        )
+        assert rows.all() == references.all() == expected
+
+
+async def test_rollback_releases_conflict_read_lock_and_discards_reference(
+    isolated_datastore: object,
+) -> None:
+    factory = get_session_factory()
+    tenant_id = f"tenant-rollback-{uuid.uuid4().hex}"
+    resolved = _resolved()
+    original_id = await _seed_expired_snapshot(tenant_id, resolved)
+    async with asyncio.timeout(10), factory() as writer:
+        reused = await RuntimeSnapshotStore(writer).insert_shared(
+            build_snapshot(tenant_id=tenant_id, resolved=resolved)
+        )
+        assert reused.id == original_id
+        assert await _clean_expired(tenant_id) == 0
+        await _flush_run_reference(writer, tenant_id, reused.id)
+        await writer.rollback()
+        assert await _clean_expired(tenant_id) == 1
+    async with factory() as check:
+        assert await check.scalar(sa.select(RunRecord.id).where(RunRecord.tenant_id == tenant_id)) is None
 
 
 async def test_insert_shared_conflict_verifies_columns_and_stored_hash(

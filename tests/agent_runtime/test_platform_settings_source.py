@@ -19,14 +19,15 @@ import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from typing import Any
 
 import httpx
 import pytest
 import sqlalchemy as sa
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from muad_agent_runtime.api.deps import (
     get_credentials_client,
     get_executor_factory,
@@ -38,11 +39,12 @@ from muad_agent_runtime.application.executor import ExecutorFactory
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord, RuntimeSnapshot
-from muad_agent_runtime.infrastructure.platform_settings_client import (
+from muad_agent_runtime.main import app as runtime_app
+from muad_api.platform_settings import (
     PLATFORM_SETTINGS_PATH,
     ConsolePlatformSettingsClient,
+    SettingsCaller,
 )
-from muad_agent_runtime.main import app as runtime_app
 from muad_console_platform.application.auth_service import hash_password
 from muad_console_platform.infrastructure.db import get_session_factory as console_session_factory
 from muad_console_platform.infrastructure.models.auth import ROLE_ADMIN, ConsoleAccount
@@ -63,13 +65,12 @@ from muad_contracts import (
 from muad_contracts.platform_settings import default_compaction_settings
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
-from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN
+from tests.agent_runtime.settings_source import runtime_settings_client
+from tests.internal_service import TOKEN as INTERNAL_TOKEN
 
 ENTRY_ID = uuid.uuid4()
 
 LISTEN_TIMEOUT_SEC = 15.0
-#: 内部服务身份：与 Console `require_service_identity` 同源（env `INTERNAL_SERVICE_TOKEN`）。
-INTERNAL_TOKEN = "test-internal-token"
 DEFAULT_HISTORY_BUDGET = default_compaction_settings().history_budget_tokens  # schema 默认（无平台设置时）
 
 
@@ -119,10 +120,6 @@ async def _console_server() -> AsyncIterator[str]:
     console_db.get_session_factory.cache_clear()
     async with _serve_app(console_app) as url:
         yield url
-
-
-def _settings_client(console_url: str) -> ConsolePlatformSettingsClient:
-    return ConsolePlatformSettingsClient(console_url, service_token=INTERNAL_TOKEN)
 
 
 # ---- 种子数据 / 清理 ----
@@ -223,7 +220,7 @@ async def _start_run(
     executor_factory: ExecutorFactory,
 ) -> uuid.UUID:
     """用**新构造**的 service + client 创建一个 Run，并驱动其到终态。"""
-    client = _settings_client(console_url)
+    client = runtime_settings_client(console_url)
     try:
         async with get_session_factory()() as session:
             service = RunService(
@@ -289,7 +286,7 @@ async def _login_admin(http: httpx.AsyncClient, tenant_id: str) -> None:
     response = await http.post(
         "/api/v1/auth/login",
         json={"username": username, "password": "console-admin-password"},
-        headers={"X-Tenant-Id": tenant_id, "X-Internal-Service": INTERNAL_SERVICE_TOKEN},
+        headers={"X-Tenant-Id": tenant_id, "X-Internal-Service": INTERNAL_TOKEN},
     )
     assert response.status_code == 200, response.text
 
@@ -310,6 +307,31 @@ def _failed_fetch_total(text: str) -> float:
     return 0.0
 
 
+async def _failed_run_metrics(http: httpx.AsyncClient, tenant: TenantContext) -> tuple[float, float]:
+    before = _failed_fetch_total((await http.get("/metrics")).text)
+    response = await http.post(
+        "/v1/runs",
+        json={
+            "agent_id": str(tenant.agent_id),
+            "platform_user_id": str(tenant.platform_user_id),
+            "channel": {
+                "type": "WECOM",
+                "entry_id": str(uuid.uuid4()),
+                "bot_id": "bot-1",
+            },
+            "message": {"id": f"msg-{uuid.uuid4()}", "type": "text", "text": "x"},
+        },
+        headers={
+            "X-Tenant-Id": tenant.tenant_id,
+            "X-Internal-Service": INTERNAL_TOKEN,
+        },
+    )
+    assert response.status_code >= 500, response.text
+    assert response.json()["code"] == "COMMON_INTERNAL_ERROR", response.text
+    after = _failed_fetch_total((await http.get("/metrics")).text)
+    return before, after
+
+
 async def test_e03_source_unavailable_fails_run_creation_with_failed_metric(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -322,7 +344,7 @@ async def test_e03_source_unavailable_fails_run_creation_with_failed_metric(
     失败发生在任何落库之前，因此不会留下 `runtime_snapshot` 行。
     """
     async with _dead_endpoint() as dead_url:
-        cut_client = ConsolePlatformSettingsClient(dead_url, service_token=INTERNAL_TOKEN, timeout_sec=0.5)
+        cut_client = runtime_settings_client(dead_url, timeout_sec=0.5)
         runtime_app.dependency_overrides[get_resolve_client] = lambda: fake_resolve
         runtime_app.dependency_overrides[get_executor_factory] = lambda: executor_factory
         runtime_app.dependency_overrides[get_credentials_client] = lambda: None
@@ -330,27 +352,7 @@ async def test_e03_source_unavailable_fails_run_creation_with_failed_metric(
         try:
             async with _serve_app(runtime_app) as base_url:
                 async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as http:
-                    before = _failed_fetch_total((await http.get("/metrics")).text)
-                    response = await http.post(
-                        "/v1/runs",
-                        json={
-                            "agent_id": str(tenant.agent_id),
-                            "platform_user_id": str(tenant.platform_user_id),
-                            "channel": {
-                                "type": "WECOM",
-                                "entry_id": str(uuid.uuid4()),
-                                "bot_id": "bot-1",
-                            },
-                            "message": {"id": f"msg-{uuid.uuid4()}", "type": "text", "text": "x"},
-                        },
-                        headers={
-                            "X-Tenant-Id": tenant.tenant_id,
-                            "X-Internal-Service": INTERNAL_SERVICE_TOKEN,
-                        },
-                    )
-                    assert response.status_code >= 500, response.text
-                    assert response.json()["code"] == "COMMON_INTERNAL_ERROR", response.text
-                    after = _failed_fetch_total((await http.get("/metrics")).text)
+                    before, after = await _failed_run_metrics(http, tenant)
         finally:
             runtime_app.dependency_overrides.pop(get_resolve_client, None)
             runtime_app.dependency_overrides.pop(get_executor_factory, None)
@@ -468,7 +470,7 @@ class _CountingSettingsClient:
         self.calls: list[str] = []
 
     async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
-        from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+        from muad_contracts.platform_settings import PlatformSettingsSnapshot
 
         self.calls.append(tenant_id)
         return PlatformSettingsSnapshot(revision=0, settings={})
@@ -502,7 +504,7 @@ async def test_run_creation_fetches_snapshot_exactly_once(
 async def test_settings_client_uses_internal_contract(tenant: TenantContext, control_cleanup: None) -> None:
     """client 打真实内部端点：GET 路径正确、带服务身份与 `X-Caller-Service: runtime`。"""
     async with _console_server() as console_url:
-        client = _settings_client(console_url)
+        client = runtime_settings_client(console_url)
         try:
             snapshot = await client.fetch_snapshot(tenant_id=tenant.tenant_id)
         finally:
@@ -520,7 +522,7 @@ async def test_settings_client_does_not_cache_snapshots_between_calls(
     判别点：若客户端重新引入 TTL 缓存，第二次调用会命中旧值（revision 0），本用例失败。
     """
     async with _console_server() as console_url:
-        client = _settings_client(console_url)
+        client = runtime_settings_client(console_url)
         try:
             first = await client.fetch_snapshot(tenant_id=tenant.tenant_id)
             assert first.revision == 0
@@ -533,3 +535,136 @@ async def test_settings_client_does_not_cache_snapshots_between_calls(
         finally:
             await client.aclose()
     assert second.revision == 1, "同一 client 的每次调用都读当前版本（无进程内设置缓存）"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"settings_revision": 0, "settings": {}}, {"revision": True, "settings": {}},
+        {"revision": 1.5, "settings": {}}, {"revision": "1", "settings": {}},
+        {"revision": 0, "settings": []}, {"revision": 0}, {"revision": 0, "settings": None},
+    ],
+)
+async def test_invalid_snapshot_counts_one_read_failure(
+    data: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_api import AppError, metrics
+
+    registry = metrics.MetricsRegistry()
+    monkeypatch.setattr(metrics, "REGISTRY", registry)
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        return httpx.Response(200, json={"data": data})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        source = ConsolePlatformSettingsClient("http://console", caller="runtime", client=http)
+        with pytest.raises(AppError) as exc:
+            await source.fetch_snapshot(tenant_id="t")
+    assert exc.value.code == "COMMON_INTERNAL_ERROR"
+    assert calls == ["GET"]
+    assert _failed_fetch_total(registry.render()) == 1
+
+
+@pytest.mark.parametrize("caller", ["runtime", "worker", "gateway", "connector"])
+@pytest.mark.parametrize("borrowed", [False, True])
+async def test_settings_http_scope_and_ownership(
+    caller: SettingsCaller, borrowed: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_api import AppError, metrics
+
+    registry = metrics.MetricsRegistry()
+    monkeypatch.setattr(metrics, "REGISTRY", registry)
+    target = FastAPI()
+    seen: list[tuple[str, str, str | None, bool]] = []
+
+    @target.get("/prefix/internal/v1/platform-settings")
+    async def read(request: Request) -> Response:
+        headers = request.headers
+        tenant = headers["X-Tenant-Id"]
+        seen.append((headers["X-Caller-Service"], tenant, headers.get("X-Trace-Id"),
+                     headers.get("X-Internal-Service") == INTERNAL_TOKEN))
+        if "X-Internal-Service" not in headers:
+            return JSONResponse({"error": {"code": "INNER"}, "code": "OUTER"}, status_code=403)
+        return JSONResponse({"data": {"revision": 0, "settings": {"key": tenant}}})
+
+    owner = httpx.AsyncClient(timeout=9.0) if borrowed else nullcontext(None)
+    async with _serve_app(target) as url, owner as pool:
+        base = url + "/prefix///"
+        source = ConsolePlatformSettingsClient(
+            base, caller=caller, service_token=INTERNAL_TOKEN, client=pool, timeout_sec=3
+        )
+        async with aclosing(source):
+            assert source._client.timeout.read == (9 if borrowed else 3)
+            a, b = await asyncio.gather(
+                source.fetch_snapshot(tenant_id="a", trace_id="first"),
+                source.fetch_snapshot(tenant_id="b"),
+            )
+        assert source._client.is_closed is not borrowed
+        assert [a.settings, b.settings] == [{"key": "a"}, {"key": "b"}]
+        assert "platform_settings_fetch_total" not in registry.render()
+        denied = ConsolePlatformSettingsClient(base, caller=caller, client=pool)
+        async with aclosing(denied):
+            with pytest.raises(AppError) as exc:
+                await denied.fetch_snapshot(tenant_id="c")
+        assert exc.value.code == "INNER"
+        assert denied._client.is_closed is not borrowed
+        assert sorted(seen) == [
+            (caller, "a", "first", True), (caller, "b", None, True), (caller, "c", None, False),
+        ]
+        assert f'platform_settings_fetch_total{{caller="{caller}",result="failed"}} 1\n' in registry.render()
+
+
+async def test_settings_cancel_propagates_without_failure_or_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muad_api import AppError, metrics
+
+    registry = metrics.MetricsRegistry()
+    monkeypatch.setattr(metrics, "REGISTRY", registry)
+    entered = asyncio.Event()
+    calls: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        if len(calls) == 1:
+            entered.set()
+            await asyncio.Event().wait()
+        raise httpx.ReadTimeout("unavailable", request=request)
+
+    source = ConsolePlatformSettingsClient(
+        "http://console", caller="connector", transport=httpx.MockTransport(respond)
+    )
+    async with aclosing(source):
+        async with asyncio.timeout(5):
+            pending = asyncio.create_task(source.fetch_snapshot(tenant_id="first"))
+            await entered.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert "platform_settings_fetch_total" not in registry.render()
+        with pytest.raises(AppError) as exc:
+            await source.fetch_snapshot(tenant_id="second")
+        assert exc.value.code == "COMMON_INTERNAL_ERROR"
+        assert isinstance(exc.value.__cause__, httpx.ReadTimeout)
+        assert calls == ["GET", "GET"]
+        assert 'platform_settings_fetch_total{caller="connector",result="failed"} 1\n' in registry.render()
+    assert source._client.is_closed
+
+
+@pytest.mark.parametrize("caller", ["runtime", "worker", "gateway", "connector"])
+async def test_invalid_base_is_rejected_before_io_at_the_original_boundary(caller: SettingsCaller) -> None:
+    invalid = "http://console:invalid"
+    if caller == "runtime":
+        with pytest.raises(httpx.InvalidURL):
+            ConsolePlatformSettingsClient(invalid, caller=caller)
+    else:
+        source = ConsolePlatformSettingsClient(invalid, caller=caller)
+        async with aclosing(source):
+            with pytest.raises(httpx.InvalidURL):
+                await source.fetch_snapshot(tenant_id="test")
+    async with httpx.AsyncClient() as pool:
+        source = ConsolePlatformSettingsClient(invalid, caller=caller, client=pool)
+        async with aclosing(source):
+            with pytest.raises(httpx.InvalidURL):
+                await source.fetch_snapshot(tenant_id="test")
+        assert not pool.is_closed

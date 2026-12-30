@@ -6,7 +6,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-from muad_agent_core.tools import PreparedToolCall, ToolPolicyDecision
+from muad_agent_core.tools import PreparedToolCall, ToolPolicyDecision, ToolRegistry
 from muad_agent_worker.application.agentic.tools import (
     TOOL_NOT_ALLOWED,
     AgenticToolRegistry,
@@ -296,7 +296,7 @@ def test_build_task_adjudication_uses_mcp_backend(monkeypatch: pytest.MonkeyPatc
 
     fake = SimpleNamespace(adjudicator_ref="mcp:inspector@3")
     policy = _build_task_adjudication(
-        object(),  # type: ignore[arg-type] - 仅 build 期不访问
+        ToolRegistry(),
         base_policy=lambda call: ToolPolicyDecision(True),
         mcp_adjudicator=fake,  # type: ignore[arg-type]
     )
@@ -315,7 +315,7 @@ def test_build_task_adjudication_mcp_without_adjudicator_fails_closed(
     monkeypatch.setenv("MUAD_ADJUDICATION_ON_UNAVAILABLE", "FAIL_CLOSED")
 
     policy = _build_task_adjudication(
-        object(),  # type: ignore[arg-type]
+        ToolRegistry(),
         base_policy=lambda call: ToolPolicyDecision(True),
         mcp_adjudicator=None,
     )

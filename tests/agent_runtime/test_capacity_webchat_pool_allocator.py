@@ -30,7 +30,6 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.model_allocator import (
-    DEFER_REASON_CAPACITY,
     DEFER_REASON_WORKLOAD,
     ModelAllocation,
     ModelAllocationRequest,
@@ -679,7 +678,7 @@ async def test_b223_shared_quota_group_capacity_blocks_oversubscribe(tenant: Ten
     }
     denied = await _allocate_error(allocator, tenant, model_id, candidates=candidates, policy=policy)
     assert denied.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
-    assert denied.data == {"reason": DEFER_REASON_CAPACITY}
+    assert denied.data == {"reason": "GROUP_BUSY"}
 
     group_row = await _capacity_row(tenant.tenant_id, RESOURCE_QUOTA_GROUP, group_id)
     assert group_row["inflight"] == 2

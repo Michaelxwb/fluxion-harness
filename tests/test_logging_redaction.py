@@ -28,6 +28,23 @@ def test_redact_text_masks_sensitive_keys():
     assert redact_text('refresh_token = abc123') == 'refresh_token = ***'
 
 
+@pytest.mark.unit
+def test_redact_multiline_diagnostics_with_escaped_key_preserves_json_lines() -> None:
+    nested = r'{"api\u005fkey":"private","input_tokens":321}'
+    diagnostic = json.dumps({"diagnostic": nested}) + '\n{"ok": false}\n'
+    safe = redact_text(diagnostic)
+    first, last = safe.splitlines()
+    assert json.loads(json.loads(first)["diagnostic"]) == {"api_key": "***", "input_tokens": 321}
+    assert json.loads(last) == {"ok": False} and safe.endswith("\n")
+    assert redact_text(safe) == safe
+
+
+@pytest.mark.unit
+def test_excessive_json_depth_cannot_expose_the_diagnostic_or_abort_the_run() -> None:
+    raw = "[" * 10_000 + '{"api_key":"private"}' + "]" * 10_000
+    assert redact_text(raw) == "***"
+
+
 def test_redact_text_masks_auth_scheme_tokens():
     assert redact_text('Bearer SECRETVALUE') == 'Bearer ***'
     assert redact_text('Basic dXNlcjpwYXNz') == 'Basic ***'

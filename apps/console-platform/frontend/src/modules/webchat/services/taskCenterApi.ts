@@ -15,7 +15,7 @@
  * 的受门禁工具执行；任务中心只读取任务/执行/待处理事实并提交显式控制动作。
  */
 
-import { api, type ApiResponse } from '../../../api/client';
+import { api, apiErrorBody, type ApiResponse } from '../../../api/client';
 import { webchatErrorCode } from './webchatApi';
 import type {
   ExecutionDetail,
@@ -97,6 +97,11 @@ function definedQuery(
 /** 稳定目录码；本地缺参码原样，传输失败/未知异常有显式码（不把异常原文当业务码）。 */
 export function taskCenterErrorCode(error: unknown): string {
   if (error instanceof TaskCenterRequestError) return error.code;
+  // 拦截器也会直接拒绝业务封套，网络错误顶层的 code 不是业务码。
+  const body = apiErrorBody(error);
+  if (typeof body?.msg === 'string' && typeof body.code === 'string' && body.code !== '0') {
+    return body.code;
+  }
   return webchatErrorCode(error);
 }
 
@@ -104,14 +109,17 @@ function schedulePath(scheduleId: string | undefined): string {
   return `${TASK_CENTER_BASE}/schedules/${requireText(scheduleId, 'SCHEDULE_ID_REQUIRED')}`;
 }
 
+type ListOptions = WebchatRequestOptions & { includeAgents?: boolean };
+
 /** API-12：授权 Agent 范围内的任务列表（`agent_id` 只与当前授权集合取交集）。 */
 export async function listSchedules(
   query: TaskCenterScheduleQuery = {},
-  options: WebchatRequestOptions = {}
+  options: ListOptions = {}
 ): Promise<ScheduleListPage> {
   return unwrap(
     await api.get<ApiResponse<ScheduleListPage>>(`${TASK_CENTER_BASE}/schedules`, {
       params: definedQuery({
+        include_agents: options.includeAgents ? 1 : undefined,
         agent_id: query.agent_id,
         status: query.status,
         mode: query.mode,
@@ -126,11 +134,12 @@ export async function listSchedules(
 /** API-12b：后台任务列表（无 Schedule、无父任务、有 source Run 的根任务）。 */
 export async function listTasks(
   query: TaskCenterTaskQuery = {},
-  options: WebchatRequestOptions = {}
+  options: ListOptions = {}
 ): Promise<TaskCenterTaskPage> {
   return unwrap(
     await api.get<ApiResponse<TaskCenterTaskPage>>(`${TASK_CENTER_BASE}/tasks`, {
       params: definedQuery({
+        include_agents: options.includeAgents ? 1 : undefined,
         agent_id: query.agent_id,
         status: query.status,
         page: query.page,
@@ -278,10 +287,10 @@ export async function downloadArtifact(
 }
 
 /** 构造任务中心 typed 客户端；页面只消费这个端口，不自行拼请求。 */
-export function createTaskCenterClient(): TaskCenterClient {
+export function createTaskCenterClient({ includeAgents = false } = {}): TaskCenterClient {
   return {
-    listSchedules,
-    listTasks,
+    listSchedules: (query, options) => listSchedules(query, { ...options, includeAgents }),
+    listTasks: (query, options) => listTasks(query, { ...options, includeAgents }),
     getSchedule,
     listFires,
     getExecution,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from uuid import UUID
@@ -64,6 +65,10 @@ class FakeLookup:
     def __init__(self, found: UUID | None) -> None:
         self.found = found
         self.calls: list[dict[str, object]] = []
+        self.missed_submissions: set[UUID] = set()
+
+    async def prior_target_miss(self, *, submission_id: UUID, **kwargs: object) -> bool:
+        return submission_id in self.missed_submissions
 
     async def latest_terminal_run(self, **kwargs: object) -> UUID | None:
         self.calls.append(kwargs)
@@ -133,6 +138,8 @@ class FakeWriter:
 
 
 class FakeDelivery:
+    resource = "delivery:test"
+
     def __init__(self, outcome: DeliveryOutcome = DeliveryOutcome.DELIVERED) -> None:
         self.outcome = outcome
         self.artifacts: list[ArtifactRef] = []
@@ -153,6 +160,8 @@ def _toolset(
     lookup: FakeLookup | None = None,
     writer: FakeWriter | None = None,
     delivery: FakeDelivery | None = None,
+    user_text: str = "",
+    restore_submission_id: UUID | None = None,
     trace_id: str = "",
 ) -> ExecutionExportTool:
     return ExecutionExportTool(
@@ -164,6 +173,8 @@ def _toolset(
         lookup=lookup or FakeLookup(UUID(int=3)),  # type: ignore[arg-type]
         writer=writer or FakeWriter(),  # type: ignore[arg-type]
         delivery=delivery or FakeDelivery(),  # type: ignore[arg-type]
+        user_text=user_text,
+        restore_submission_id=restore_submission_id,
         trace_id=trace_id,
     )
 
@@ -242,6 +253,75 @@ async def test_missing_default_run_returns_target_required() -> None:
         await tool.call({"kind": "run"}, call=_call())
 
     assert caught.value.code == "EXPORT_TARGET_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_missing_failed_run_does_not_fall_back_to_another_record() -> None:
+    console, lookup, delivery = FakeConsole(), FakeLookup(None), FakeDelivery()
+    writer = FakeWriter(existing=UUID(int=5))
+    tool = _toolset(console=console, lookup=lookup, writer=writer, delivery=delivery)
+    with pytest.raises(ToolError, match="Run ID"):
+        await tool.call({"kind": "run", "outcome": "failed"}, call=_call())
+
+    lookup.found = UUID(int=3)
+    for alternative in (
+        {}, {"outcome": "any"}, {"outcome": "completed"}, {"outcome": "cancelled"},
+        {"execution_id": str(lookup.found)},
+    ):
+        with pytest.raises(ToolError) as caught:
+            await tool.call({"kind": "run", **alternative}, call=_call())
+        assert caught.value.code == "EXPORT_TARGET_REQUIRED"
+    assert len(lookup.calls) == 1
+    assert not writer.find_calls and not writer.saved and not console.run_calls and not delivery.artifacts
+
+    confirmed = _toolset(console=console, lookup=lookup, delivery=delivery)
+    await confirmed.call({"kind": "run"}, call=_call())
+    assert console.run_calls[0]["run_id"] == lookup.found
+    assert len(delivery.artifacts) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_export_waits_for_the_pending_target_resolution() -> None:
+    class SlowLookup(FakeLookup):
+        async def latest_terminal_run(self, **kwargs: object) -> UUID | None:
+            if kwargs["outcome"] == "failed":
+                await asyncio.sleep(0)
+                return None
+            return UUID(int=3)
+
+    delivery = FakeDelivery()
+    tool = _toolset(lookup=SlowLookup(None), delivery=delivery)
+    outcomes = await asyncio.gather(
+        tool.call({"kind": "run", "outcome": "failed"}, call=_call()),
+        tool.call({"kind": "run"}, call=_call()),
+        return_exceptions=True,
+    )
+    assert len(outcomes) == 2
+    assert all(isinstance(item, ToolError) and item.code == "EXPORT_TARGET_REQUIRED" for item in outcomes)
+    assert not delivery.artifacts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compact", [True, False])
+async def test_restored_target_miss_requires_user_supplied_id_or_a_new_submission(compact: bool) -> None:
+    submission, explicit = uuid.uuid4(), uuid.uuid4()
+    lookup, console = FakeLookup(UUID(int=3)), FakeConsole()
+    lookup.missed_submissions.add(submission)
+    given = explicit.hex if compact else str(explicit).upper()
+    tool = _toolset(
+        lookup=lookup, console=console, restore_submission_id=submission,
+        user_text=f"找不到失败记录时，请改为导出 {given}。",
+    )
+    with pytest.raises(ToolError, match="Run ID"):
+        await tool.call({"kind": "run"}, call=_call())
+    with pytest.raises(ToolError, match="Run ID"):
+        await tool.call({"kind": "run", "execution_id": str(uuid.uuid4())}, call=_call())
+    assert not lookup.calls and not console.run_calls
+    await tool.call({"kind": "run", "execution_id": str(explicit)}, call=_call())
+    assert console.run_calls[0]["run_id"] == explicit
+    confirmed = _toolset(lookup=lookup, console=console, restore_submission_id=uuid.uuid4())
+    await confirmed.call({"kind": "run", "outcome": "any"}, call=_call())
+    assert console.run_calls[1]["run_id"] == lookup.found
 
 
 @pytest.mark.asyncio

@@ -145,7 +145,7 @@ async def test_e07_bad_secret_isolates_target_bot_and_readyz_stays_ready(
     # Gateway 只路由（WECOM 适配器已启动但**不持连接**）：bot 连接健康属于 Connector 的口径。
     assert data["status_code"] == 200, data
     assert data["status"] == "ready", data
-    assert data["adapters"] == {"WEBCHAT": True, "WECOM": True}, data
+    assert data.get("adapters") == {"WEBCHAT": True, "WECOM": True}, data
     assert not (data.get("degraded_bots") or {}), (
         "Gateway 不持 bot 连接，degraded_bots 必须为空（连接健康在 Connector）"
     )

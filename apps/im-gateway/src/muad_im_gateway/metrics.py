@@ -28,6 +28,7 @@ from typing import Final, Literal
 
 from fastapi import FastAPI
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
+from muad_api.platform_settings import PLATFORM_SETTINGS_FETCH_METRIC
 
 from .api.delivery import BACKGROUND_DELIVERY_METRIC
 from .application.inbound import (
@@ -42,8 +43,6 @@ from .application.inbound import (
 
 COUNTER: Final = "counter"
 GAUGE: Final = "gauge"
-#: 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
-PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
 
 # --- 公开流与出站交付（TASK-098） ---------------------------------------------------------
 #: 订阅结局：新开/断线重连/上限拒绝/Owner 游标分型，各自是不同样本。
@@ -89,6 +88,9 @@ DeliveryStatus = Literal["delivered", "deduplicated", "failed"]
 
 #: 目录：(指标名, 类型, label 名, help)。help 与使用处 `inc_counter/set_gauge` 的 `help` 一致。
 CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
+    ("gateway_http_pool_active", GAUGE, ("pool",), "Currently acquired outbound HTTP connections"),
+    ("gateway_http_pool_peak", GAUGE, ("pool",), "Peak acquired outbound connections since startup"),
+    ("gateway_http_pool_acquire_seconds", "histogram", ("pool", "status"), "Wait for HTTP pool assignment"),
     (MESSAGES_METRIC, COUNTER, ("type",), "Inbound IM messages by type"),
     (DEDUPE_HITS_METRIC, COUNTER, (), "Inbound dedupe hits"),
     (MESSAGE_FAILURES_METRIC, COUNTER, ("reason",), "IM message failures"),

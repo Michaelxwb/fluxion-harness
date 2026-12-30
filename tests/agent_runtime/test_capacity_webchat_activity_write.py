@@ -54,7 +54,6 @@ from muad_agent_runtime.application.executor import (
     RunExecutor,
 )
 from muad_agent_runtime.application.memory_confirmation import MemoryConfirmationService
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import RunService, RunStart
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure import db as runtime_db
@@ -76,6 +75,7 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsSnapshot
 from muad_message_delivery import run_terminal_key, run_waiting_delivery_key
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 

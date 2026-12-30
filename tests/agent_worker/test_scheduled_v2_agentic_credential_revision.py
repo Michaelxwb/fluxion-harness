@@ -101,7 +101,7 @@ async def test_model_pool_error_carries_nonsecret_revision_context() -> None:
         ),
     )
     with pytest.raises(ModelPoolError) as excinfo:
-        await pool._resolve(target)  # noqa: SLF001
+        await pool.resolve(target, target.members[0])
     error = excinfo.value
     assert error.code == "MODEL_CREDENTIAL_CHANGED"
     assert error.context["deployment_id"] == str(deployment_id)

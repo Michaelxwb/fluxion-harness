@@ -8,6 +8,8 @@ from .budget import (
     ModelBudget,
 )
 from .errors import (
+    ModelNotSentError,
+    ModelOutcomeUnknown,
     ModelProviderError,
     ModelRateLimitedError,
     ModelRequestError,
@@ -42,6 +44,8 @@ __all__ = [
     "ModelContent",
     "ModelMessage",
     "ModelProvider",
+    "ModelNotSentError",
+    "ModelOutcomeUnknown",
     "ModelProviderError",
     "ModelRateLimitedError",
     "ModelRequest",

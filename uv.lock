@@ -1330,6 +1330,7 @@ source = { editable = "apps/agent-runtime" }
 dependencies = [
     { name = "asyncpg" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "muad-agent-core" },
     { name = "muad-agent-tools" },
     { name = "muad-api" },
@@ -1340,6 +1341,7 @@ dependencies = [
     { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "muad-skill-sdk" },
+    { name = "python-multipart" },
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
@@ -1349,6 +1351,7 @@ dependencies = [
 requires-dist = [
     { name = "asyncpg", specifier = ">=0.30,<1" },
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "muad-agent-core", editable = "packages/agent-core" },
     { name = "muad-agent-tools", editable = "packages/agent-tools" },
     { name = "muad-api", editable = "packages/api-kit" },
@@ -1359,6 +1362,7 @@ requires-dist = [
     { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "muad-skill-sdk", editable = "packages/skill-sdk" },
+    { name = "python-multipart", specifier = ">=0.0.9,<1" },
     { name = "redis", specifier = ">=5,<7" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1438,7 +1442,9 @@ version = "0.1.0"
 source = { editable = "packages/api-kit" }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "muad-common" },
+    { name = "muad-contracts" },
     { name = "muad-logging" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1448,7 +1454,9 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "muad-common", editable = "packages/common" },
+    { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -1495,6 +1503,7 @@ dependencies = [
     { name = "alembic" },
     { name = "argon2-cffi" },
     { name = "asyncpg" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "holidays" },
     { name = "httpx" },
@@ -1518,6 +1527,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2" },
     { name = "argon2-cffi", specifier = ">=23,<26" },
     { name = "asyncpg", specifier = ">=0.30,<1" },
+    { name = "cryptography", specifier = ">=50,<51" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "holidays", specifier = ">=0.110,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },
@@ -1624,6 +1634,7 @@ dependencies = [
     { name = "muad-artifact-store" },
     { name = "muad-common" },
     { name = "muad-contracts" },
+    { name = "muad-im-core" },
     { name = "muad-logging" },
     { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
@@ -1639,6 +1650,7 @@ requires-dist = [
     { name = "muad-artifact-store", editable = "packages/artifact-store" },
     { name = "muad-common", editable = "packages/common" },
     { name = "muad-contracts", editable = "packages/contracts" },
+    { name = "muad-im-core", editable = "packages/im-core" },
     { name = "muad-logging", editable = "packages/logging-kit" },
     { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },

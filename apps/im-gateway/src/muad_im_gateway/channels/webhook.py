@@ -19,7 +19,7 @@ import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from uuid import UUID
 
 import httpx
@@ -123,7 +123,7 @@ class WebhookChannelAdapter:
         self._config = config
         self._tolerance = timestamp_tolerance_sec
         self._timeout_sec = timeout_sec
-        self._started = False
+        self._client: httpx.AsyncClient | None = None
         self._bots: tuple[BotSnapshotItem, ...] = ()
 
     @property
@@ -135,10 +135,17 @@ class WebhookChannelAdapter:
         return self._config.reply_url
 
     async def start(self) -> None:
-        self._started = True
+        if self._config.reply_url and self._client is None:
+            # 回调连接可以复用，收件人的 Cookie 不能带到下一次投递。
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout_sec,
+                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+            )
 
     async def stop(self) -> None:
-        self._started = False
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def iter_events(self) -> AsyncIterator[ChannelEnvelope]:
         """本适配器的入站来自 HTTP + Stream，队列为空（保持协议形状）。"""
@@ -204,17 +211,16 @@ class WebhookChannelAdapter:
     async def stream(self, route: DeliveryRouteInput, chunks: AsyncIterator[str]) -> None:
         await self.send(route, DeliveryMessage(text="".join([chunk async for chunk in chunks])))
 
-    async def _post(self, payload: dict[str, Any]) -> None:
+    async def _post(self, payload: dict[str, str | None]) -> None:
         """回调投递：未配置回调地址即**显式失败**（不静默丢，也不假装已送达）。"""
-        if not self._started:
-            raise ChannelAdapterUnavailable("webhook adapter is not started")
         if not self._config.reply_url:
             raise ChannelAdapterUnavailable("webhook channel has no reply_url configured")
-        async with httpx.AsyncClient(timeout=self._timeout_sec) as client:
-            try:
-                response = await client.post(self._config.reply_url, json=payload)
-            except httpx.HTTPError as exc:
-                raise ChannelAdapterUnavailable(f"webhook reply unreachable: {exc}") from exc
+        if self._client is None:
+            raise ChannelAdapterUnavailable("webhook adapter is not started")
+        try:
+            response = await self._client.post(self._config.reply_url, json=payload)
+        except httpx.HTTPError as exc:
+            raise ChannelAdapterUnavailable(f"webhook reply unreachable: {type(exc).__name__}") from exc
         if response.status_code >= 400:
             raise ChannelAdapterUnavailable(f"webhook reply rejected: {response.status_code}")
 

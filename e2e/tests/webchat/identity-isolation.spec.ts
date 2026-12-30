@@ -794,11 +794,23 @@ test('E-106 越权会话/归档不可续聊/运行中忙碌/授权撤销均有�
     deltas: ['E-106 慢速回复 A', 'E-106 慢速回复 B', 'E-106 慢速回复 C']
   });
   await openChatConversation(page, a.entry.entryId, conversationId);
-  await sendChatMessage(page, 'E-106 慢速提问');
-  await expect(page.getByTestId('chat-run-actions')).toBeVisible({ timeout: 30_000 });
-  await sendChatMessage(page, 'E-106 忙碌时的第二条');
-  // 明确失败面（不是假成功）；具体文案由稳定码映射，未登记码落兜底文案
-  await expect(page.getByTestId('chat-composer-error')).toBeVisible({ timeout: 30_000 });
+  // 当前页运行中只显示停止。用仍在空闲态的另一页触发真实提交竞争。
+  const peer = await page.context().newPage();
+  try {
+    await openChatConversation(peer, a.entry.entryId, conversationId);
+    await sendChatMessage(page, 'E-106 慢速提问');
+    await expect(page.getByTestId('chat-run-actions')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('chat-composer-stop')).toBeVisible();
+    await expect(page.getByTestId('chat-composer-send')).toHaveCount(0);
+    const rejected = peer.waitForResponse(response =>
+      response.request().method() === 'POST' && response.url().endsWith('/messages')
+    );
+    await sendChatMessage(peer, 'E-106 忙碌时的第二条');
+    expect((await (await rejected).json()).code).toBe('RUN_BUSY');
+    await expect(peer.getByTestId('chat-composer-error')).toBeVisible();
+  } finally {
+    await peer.close();
+  }
   const busySend = await chatApi(page, 'POST', `/api/v1/webchat/entries/${a.entry.entryId}/messages`, {
     headers: { ...(await chatWriteHeaders(page)), 'Idempotency-Key': randomUUID() },
     data: {

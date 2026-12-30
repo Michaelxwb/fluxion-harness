@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 import threading
 import uuid
@@ -14,16 +15,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     derive_tool_result_budget,
+    preview_head_tail,
     select_round_persists,
 )
 from muad_agent_runtime.application.attachments import immutable_store
-from muad_agent_runtime.application.attachments.tool_results import (
-    ArtifactResultWriter,
-    preview_head_tail,
-)
+from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
+from muad_agent_runtime.infrastructure.db import SessionFactory, get_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import Artifact
+
+from agent_runtime.conftest import TenantContext
 
 TENANT = "test-round-budget"
 RUN_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
@@ -85,19 +89,13 @@ def test_b02_oversized_round_never_drops_below_budget_when_it_cannot() -> None:
 def test_b02_preview_keeps_head_and_tail() -> None:
     text = "头" * 100 + "中" * 100 + "尾" * 100
     preview = preview_head_tail(text, head_bytes=300, tail_bytes=300)
-    assert preview.startswith("头" * 100)
-    assert preview.endswith("尾" * 100), "尾部（错误栈末行/汇总行/JSON 闭合结构）必须留下"
-    assert "已省略" in preview
+    assert preview == "头" * 100 + "\n…（中间 300 字节已省略）…\n" + "尾" * 100
 
 
 def test_b02_preview_is_byte_based_and_never_splits_a_character() -> None:
     text = "中" * 100  # 300 字节
     preview = preview_head_tail(text, head_bytes=10, tail_bytes=10)
-    assert "已省略" in preview
-    head, _, tail = preview.partition("\n…（中间")
-    assert len(head.encode("utf-8")) <= 10
-    assert "�" not in preview, "截断处不得产生替换字符（非法 UTF-8 残字节）"
-    assert tail, "尾部预览不得为空"
+    assert preview == "中中中\n…（中间 282 字节已省略）…\n中中中"
 
 
 def test_b02_preview_returns_text_verbatim_when_it_fits() -> None:
@@ -244,3 +242,84 @@ async def test_round_batch_persists_every_selected_result(tmp_path: Path) -> Non
     assert len(list(tmp_path.rglob("*.bin"))) == 2
     for key in ("call-1", "call-2"):
         assert references[key]["storage_key"].startswith(f"tools/{TENANT}/"), "产物前缀不得复用 skills/"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_prepare_failure_discards_only_current_batch(
+    cancel: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = ArtifactResultWriter(tmp_path)
+    existing = tmp_path / "existing.bin"
+    writer._write_immutable(existing, b"prior")
+    write = writer._write_immutable
+    loop = asyncio.get_running_loop()
+
+    def interrupt_second(path: Path, data: bytes) -> None:
+        if data == b"second":
+            if not cancel:
+                raise OSError("write failed")
+            loop.call_soon_threadsafe(pending.cancel)
+        write(path, data)
+
+    monkeypatch.setattr(writer, "_write_immutable", interrupt_second)
+    pending = asyncio.create_task(writer.prepare_round(
+        tenant_id=TENANT, conversation_id=CONVERSATION_ID, run_id=RUN_ID,
+        results=[("a", "echo", "first"), ("b", "echo", "second")],
+        preview_head_bytes=1, preview_tail_bytes=1,
+    ))
+    with pytest.raises(asyncio.CancelledError if cancel else OSError):
+        await pending
+    assert list(tmp_path.rglob("*.bin")) == [existing]
+    assert existing.read_bytes() == b"prior"
+
+
+@pytest.mark.parametrize("fault", ["lost", "uncommitted", "cancel"])
+async def test_round_commit_checks_original_references_in_an_independent_session(
+    tenant: TenantContext, tmp_path: Path, fault: str, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checks = 0
+
+    def verification_factory() -> SessionFactory:
+        nonlocal checks
+        checks += 1
+        return get_session_factory()
+
+    writer = ArtifactResultWriter(tmp_path, session_factory=verification_factory)
+    async with get_session_factory()() as session:
+        commit = session.commit
+
+        async def ambiguous_commit() -> None:
+            if fault == "uncommitted":
+                await session.flush()
+            else:
+                await commit()
+            if fault == "cancel":
+                raise asyncio.CancelledError
+            raise RuntimeError("ack lost")
+
+        monkeypatch.setattr(session, "commit", ambiguous_commit)
+        batch = writer.persist_round_results_with_session(
+            session, tenant_id=tenant.tenant_id, conversation_id=CONVERSATION_ID, run_id=RUN_ID,
+            task_id=None, results=[("a", "echo", "first"), ("b", "echo", "second")],
+            preview_head_bytes=1, preview_tail_bytes=1,
+        )
+        if fault == "lost":
+            refs = await batch
+        else:
+            with pytest.raises(asyncio.CancelledError if fault == "cancel" else RuntimeError):
+                await batch
+    assert checks == 1
+    assert sorted(f.read_bytes() for f in tmp_path.rglob("*.bin")) == [b"first", b"second"]
+    async with get_session_factory()() as reader:
+        rows = list(await reader.scalars(sa.select(Artifact).where(Artifact.tenant_id == tenant.tenant_id)))
+    if fault == "uncommitted":
+        assert not rows
+        warning, = [r for r in caplog.records if r.message == "tool_result_commit_unverified"]
+        assert warning.verification == "absent" and warning.artifact_count == 2
+        return
+    assert len(rows) == 2
+    if fault == "lost":
+        for row in rows:
+            ref = refs[row.metadata_json["tool_call_id"]]
+            assert (ref["artifact_id"], ref["storage_key"]) == (str(row.id), row.storage_key)

@@ -114,45 +114,52 @@ class BotSnapshotCache:
         self._revision = revision
         self._items = items
 
-    async def _collect_snapshot(self) -> tuple[str, tuple[BotSnapshotItem, ...]] | None:
-        """按 total 有界收齐同一 revision 的所有页；**收不齐就返回 None（不发布）**。"""
-        first = await self._console.bots(
-            self._tenant_id,
-            page=1,
-            page_size=BOT_SNAPSHOT_PAGE_SIZE,
-            channels=self._channels,
-            include_secret=self._include_secret,
+    async def _page(self, page: int, size: int) -> BotSnapshotResponse:
+        return await self._console.bots(
+            self._tenant_id, page=page, page_size=size,
+            channels=self._channels, include_secret=self._include_secret,
         )
-        revision = first.revision
-        total = first.total
-        page_size = first.page_size or BOT_SNAPSHOT_PAGE_SIZE
-        pages = ceil(total / page_size)
-        if pages > BOT_SNAPSHOT_MAX_PAGES:
-            logger.warning(
-                "bot_snapshot_over_capacity total=%s pages=%s cap=%s",
-                total,
-                pages,
-                BOT_SNAPSHOT_MAX_PAGES,
-            )
+
+    def _valid_page(self, response: BotSnapshotResponse, page: int) -> bool:
+        expected = min(response.page_size, response.total - (page - 1) * response.page_size)
+        return response.page == page and len(response.items) == expected and all(
+            item.enabled
+            and (self._channels is None or item.channel in self._channels)
+            and (self._include_secret or item.secret is None)
+            for item in response.items
+        )
+
+    async def _collect_snapshot(self) -> tuple[str, tuple[BotSnapshotItem, ...]] | None:
+        """租户、渠道及凭据范围在构造时固定，只有成功应用的同范围快照可复用。"""
+        first = await self._page(1, BOT_SNAPSHOT_PAGE_SIZE)
+        revision, total, size = first.revision, first.total, first.page_size
+        if not revision or not self._valid_page(first, 1):
             return None
+        pages = ceil(total / size)
+        if pages > BOT_SNAPSHOT_MAX_PAGES:
+            logger.warning("bot_snapshot_over_capacity total=%s pages=%s", total, pages)
+            return None
+        if revision == self._revision:
+            if total != len(self._items) or tuple(first.items) != self._items[:size]:
+                return None
+            return revision, self._items
         items = list(first.items)
         for page in range(2, pages + 1):
-            nxt = await self._console.bots(
-                self._tenant_id,
-                page=page,
-                page_size=page_size,
-                channels=self._channels,
-                include_secret=self._include_secret,
-            )
-            if nxt.revision != revision or nxt.total != total:
+            nxt = await self._page(page, size)
+            if (nxt.revision, nxt.total, nxt.page_size) != (revision, total, size):
+                return None
+            if not self._valid_page(nxt, page):
                 return None
             items.extend(nxt.items)
-        if len(items) != total:
-            logger.warning("bot_snapshot_incomplete total=%s collected=%s", total, len(items))
+        if len({item.bot_account_id for item in items}) != total:
+            return None
+        if len({item.bot_id for item in items}) != total:
             return None
         return revision, tuple(items)
 
     async def run_forever(self) -> None:
+        if self.is_ready():
+            await asyncio.sleep(self._interval_sec)
         while True:
             try:
                 await self.refresh()

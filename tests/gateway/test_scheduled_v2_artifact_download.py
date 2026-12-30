@@ -13,8 +13,7 @@
 断言要点：
 
 - 无会话也能下载；`version` + `checksum` 缺一不可，且绝不拿最新版顶替（冲突即 409）；
-- 只在**当前授权 Agent** 之间查找归属：撤销/未授权 Agent 的产物 404 且 Owner 一个解析请求都
-  收不到；跨用户 404 不泄露存在性；
+- 跨用户和未授权的产物均返回 404，空授权不请求 Owner。
 - 字节长度不符视同"拿不到"，绝不按错误长度声明 `Content-Length`；
 - 全程只有任务读面调用：没有投递/通知写入，也没有聊天推送。
 """
@@ -193,7 +192,7 @@ class _RuntimeProbe:
                 return _error(str(ErrorCode.TASK_ARTIFACT_NOT_FOUND), 404)
             if artifact.owner != UUID(request.query_params["user_id"]):
                 return _error(str(ErrorCode.TASK_ARTIFACT_NOT_FOUND), 404)
-            if artifact.agent_id != UUID(request.query_params["agent_id"]):
+            if str(artifact.agent_id) not in request.query_params["agent_ids"].split(","):
                 return _error(str(ErrorCode.TASK_ARTIFACT_NOT_FOUND), 404)
             entry = artifact.versions.get(version)
             if entry is None or entry.checksum != request.query_params["checksum"]:
@@ -431,7 +430,7 @@ async def test_download_serves_exact_version_without_conversation(
     assert call.path == f"/internal/artifacts/{ARTIFACT_ID}/versions/1"
     assert call.query == {
         "user_id": str(USER_A),
-        "agent_id": str(AGENT_A1),
+        "agent_ids": f"{AGENT_A1},{AGENT_A2}",
         "checksum": V1_CHECKSUM,
     }
     assert NO_CONVERSATION_QUERY not in call.query, "任务产物下载不要求 Conversation"
@@ -447,39 +446,15 @@ async def test_download_searches_only_currently_authorized_agents(
     artifact_root: Path,
     store: _TrackingStore,
 ) -> None:
-    _seed(
-        runtime_probe,
-        artifact_root,
-        artifact_id=OTHER_AGENT_ARTIFACT_ID,
-        owner=USER_A,
-        agent_id=AGENT_A2,
-        versions=[
-            _Version(
-                key="",
-                media_type="application/pdf",
-                filename="report.pdf",
-                checksum=V1_CHECKSUM,
-                size=len(V1_BYTES),
-            )
-        ],
+    for item, agent in ((OTHER_AGENT_ARTIFACT_ID, AGENT_A2), (REVOKED_ARTIFACT_ID, AGENT_REVOKED)):
+        _seed(
+            runtime_probe, artifact_root, artifact_id=item, owner=USER_A, agent_id=agent,
+            versions=[_Version("", "application/pdf", "report.pdf", V1_CHECKSUM, len(V1_BYTES))],
         )
-    _seed(
-        runtime_probe,
-        artifact_root,
-        artifact_id=REVOKED_ARTIFACT_ID,
-        owner=USER_A,
-        agent_id=AGENT_REVOKED,
-        versions=[
-            _Version(
-                key="",
-                media_type="application/pdf",
-                filename="revoked.pdf",
-                checksum=V1_CHECKSUM,
-                size=len(V1_BYTES),
-            )
-        ],
-    )
-
+    principal.agents[:0] = [
+        {"agent_id": str(uuid.uuid4()), "key": f"a-{i}", "name": f"A{i}"} for i in range(6)
+    ]
+    grants = ",".join(a["agent_id"] for a in principal.agents)
     async with _gateway_client(stub_console, runtime_probe, store) as client:
         second_agent = await client.get(
             f"/api/v1/webchat/task-center/artifacts/{OTHER_AGENT_ARTIFACT_ID}",
@@ -492,20 +467,16 @@ async def test_download_searches_only_currently_authorized_agents(
             params={"version": "1", "checksum": V1_CHECKSUM},
         )
 
-    assert second_agent.status_code == 200, second_agent.text
-    assert [call.query["agent_id"] for call in runtime_probe.calls[:2]] == [
-        str(AGENT_A1),
-        str(AGENT_A2),
-    ], "只在授权集合内逐个核属；第一个 Agent 不匹配后继续找自己授权的那个"
+        principal.agents.clear()
+        empty = await client.get(
+            BASE, headers=_chat_headers(), params={"version": "1", "checksum": V1_CHECKSUM}
+        )
 
-    assert revoked.status_code == 404, "撤销授权 Agent 的产物不可见"
-    assert revoked.json()["code"] == str(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
-    # 网关不替客户端猜 Agent：只在**授权集合**里核属，未授权 Agent 的 id 永远不会被送去解析。
-    assert [call.query["agent_id"] for call in runtime_probe.calls[2:]] == [
-        str(AGENT_A1),
-        str(AGENT_A2),
-    ]
-    assert all(call.query["agent_id"] != str(AGENT_REVOKED) for call in runtime_probe.calls)
+    assert second_agent.status_code == 200 and second_agent.content == V1_BYTES
+    assert revoked.status_code == empty.status_code == 404
+    assert revoked.json()["code"] == empty.json()["code"] == str(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+    assert [call.query["agent_ids"] for call in runtime_probe.calls] == [grants, grants]
+    assert str(AGENT_REVOKED) not in grants
     assert store.resolved_keys == [
         f"tasks/{GATEWAY_TENANT}/{EXECUTION_ID}/{OTHER_AGENT_ARTIFACT_ID}/v1"
     ]

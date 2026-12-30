@@ -34,7 +34,12 @@ from muad_contracts import (
     is_local_stream_channel,
     web_surface_channels_from_settings,
 )
-from muad_contracts.platform_settings import PlatformSettings, TaskSettings
+from muad_contracts.platform_settings import (
+    NullPlatformSettingsClient,
+    PlatformSettings,
+    PlatformSettingsClient,
+    TaskSettings,
+)
 from muad_contracts.webchat_events import WebchatTaskResultRegistration
 from muad_logging import get_logger
 from muad_message_delivery import (
@@ -46,7 +51,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..application.platform_settings import resolve_platform_settings
-from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
 from ..application.schedule_attention import flag_schedule_attention
 from ..application.task_events import (
     EntityType,

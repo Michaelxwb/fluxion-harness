@@ -1321,8 +1321,8 @@ activity_messages:
       zh-CN: 这个定时任务预览已经确认过了，不能再次操作。
       en-US: This draft was already confirmed and cannot be used again.
     schedule_draft_state_rejected:
-      zh-CN: "这个定时任务预览已经被拒绝，不能再次确认。用户这声「确认」表示仍要创建：你必须立即按上文同样的配置调用 draft_schedule 重新生成一条新的预览；工具会自动把预览作为普通消息发给用户，你的回复不要重复预览正文，只请用户再次回复「确认」。不要要求用户重复描述，也不要声称没有待确认对象。"
-      en-US: "This draft was rejected and cannot be confirmed. The user's confirmation means they still want it: immediately call draft_schedule with the same configuration from the conversation to create a fresh preview. The tool publishes the preview to the chat itself, so do not repeat the preview text; just ask the user to confirm again. Do not ask the user to restate the request or claim there is nothing to confirm."
+      zh-CN: 这份定时任务预览已被拒绝，无法再确认。如有需要，我可以重新生成预览。
+      en-US: This scheduled task preview was rejected and can no longer be confirmed. I can generate a new preview if you want.
     schedule_draft_state_expired:
       zh-CN: 这个定时任务预览已过期；需要的话我可以重新生成预览。
       en-US: This draft has expired; I can generate a new preview if you want.

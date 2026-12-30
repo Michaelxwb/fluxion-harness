@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 
+import httpx
 import pytest
+from muad_api import AppError
 from muad_platform_sdk.egress_client import (
     EgressAccess,
     RuntimeEgressClient,
@@ -168,3 +171,24 @@ async def test_b114_session_invalidation_on_adapter_change(redis_client) -> None
     assert cleared == 1
     assert await redis_client.get(session_key) is None
     assert await redis_client.smembers(index_key) == set()
+
+
+async def test_egress_checks_only_top_level_code_after_decoding() -> None:
+    attempts = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"code": "OUTER", "error": {"code": "INNER"}})
+        return httpx.Response(503, content=b"bad-json")
+
+    transport = httpx.MockTransport(respond)
+    async with httpx.AsyncClient(base_url="http://console.test", transport=transport) as pool:
+        client = RuntimeEgressClient("http://console.test", client=pool)
+        with pytest.raises(AppError) as error:
+            await client.resolve(tenant_id="tenant", payload={})
+        assert error.value.code == "OUTER"
+        with pytest.raises(json.JSONDecodeError):
+            await client.resolve(tenant_id="tenant", payload={})
+    assert attempts == 2

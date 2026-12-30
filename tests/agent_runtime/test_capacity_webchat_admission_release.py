@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -32,8 +31,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-import uvicorn
-from fastapi import FastAPI
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import (
     ExecutorEvent,
@@ -41,29 +38,29 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService, RunStart
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.platform_settings_client import (
-    ConsolePlatformSettingsClient,
-)
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
+from muad_api.platform_settings import (
+    ConsolePlatformSettingsClient,
+)
 from muad_common import SharedSettings
 from muad_console_platform.infrastructure.db import get_session_factory as console_session_factory
 from muad_console_platform.infrastructure.models.control import PlatformSetting
 from muad_contracts import ChannelContext, MessageInput, ResolveDefinitionResponse, RunRequest
+from muad_contracts.platform_settings import NullPlatformSettingsClient, PlatformSettingsClient
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from agent_runtime.conftest import CLEANUP_ORDER, FakeResolveClient, TenantContext
+from tests.agent_runtime.http_server import serve_admission
+from tests.agent_runtime.settings_source import runtime_settings_client
+from tests.internal_service import TOKEN as INTERNAL_TOKEN
 
 ENTRY_ID = uuid.uuid4()
 
 pytestmark = pytest.mark.integration
 
-#: 内部服务身份：与 Console `require_service_identity` 同源（env `INTERNAL_SERVICE_TOKEN`）。
-INTERNAL_TOKEN = "test-internal-token"
-LISTEN_TIMEOUT_SEC = 15.0
 WAIT_TIMEOUT_SEC = 30.0
 LOCK_WAIT_TIMEOUT_SEC = 15.0
 INSTANCE_ID = "instance-b231"
@@ -111,26 +108,6 @@ async def admission_tenant(tenant: TenantContext) -> AsyncIterator[TenantContext
 
 
 @contextlib.asynccontextmanager
-async def _serve(target: FastAPI) -> AsyncIterator[str]:
-    """真实 uvicorn 单进程监听 127.0.0.1 随机端口，产出真实 base_url。"""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    config = uvicorn.Config(target, host="127.0.0.1", port=port, log_level="error", lifespan="off")
-    server = uvicorn.Server(config)
-    serving = asyncio.create_task(server.serve())
-    try:
-        deadline = time.monotonic() + LISTEN_TIMEOUT_SEC
-        while not server.started and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert server.started, "设置源未在超时内监听"
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serving, timeout=LISTEN_TIMEOUT_SEC)
-
-
-@contextlib.asynccontextmanager
 async def _console_source() -> AsyncIterator[str]:
     """真实 Console app（含内部取设置端点），真实 socket。"""
     from muad_console_platform.infrastructure import db as console_db
@@ -138,26 +115,20 @@ async def _console_source() -> AsyncIterator[str]:
 
     console_db.get_engine.cache_clear()
     console_db.get_session_factory.cache_clear()
-    async with _serve(console_app) as url:
+    async with serve_admission(console_app) as url:
         yield url
 
 
-def _document(
-    revision: int, *, tenant_limit: int, user_limit: int, queue_wait_timeout_sec: int = 60
-) -> dict[str, Any]:
-    return {
-        "revision": revision,
-        "settings": {
-            "capacity": {
-                "max_open_runs_per_tenant": tenant_limit,
-                "max_open_runs_per_user": user_limit,
-                "queue_wait_timeout_sec": queue_wait_timeout_sec,
-            }
-        },
+async def _seed_setting(
+    tenant_id: str, *, revision: int, tenant_limit: int, user_limit: int, queue_wait_timeout_sec: int = 60
+) -> None:
+    settings = {
+        "capacity": {
+            "max_open_runs_per_tenant": tenant_limit,
+            "max_open_runs_per_user": user_limit,
+            "queue_wait_timeout_sec": queue_wait_timeout_sec,
+        }
     }
-
-
-async def _seed_setting(tenant_id: str, *, revision: int, settings: dict[str, Any]) -> None:
     async with console_session_factory()() as session:
         session.add(PlatformSetting(tenant_id=tenant_id, revision=revision, settings_json=settings))
         await session.commit()
@@ -402,7 +373,7 @@ def _request(
 
 async def _start(
     tenant: TenantContext,
-    settings_client: Any,
+    settings_client: PlatformSettingsClient,
     fake_resolve: FakeResolveClient,
     executor_factory: ExecutorFactory,
     supervisor: ExecutionSupervisor,
@@ -554,50 +525,42 @@ async def test_b231_terminal_release_commits_in_one_transaction_with_terminal_st
     """[B-231] 计数行被占时终态与释放都不可见；放行后 COMPLETED 与计数 0 一起出现。"""
     tenant = admission_tenant
     engine: AsyncEngine = create_async_engine(SharedSettings().require_database_url())
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=5,
-                settings=_document(5, tenant_limit=8, user_limit=4, queue_wait_timeout_sec=60)[
-                    "settings"
-                ],
-            )
-            started = await _start(
-                tenant, client, FakeResolveClient(response=resolved), gated_executor,
-                execution_supervisor_boundary, key="b231-tx-1",
-            )
-            await _assert_shares(tenant, count=1)
-            created = await _wait_until_running(tenant.tenant_id, started.run_id)
-            # 受理冻结排队投影；领取后清 stage、保留 queued_at/queue_deadline_at 作为历史
-            assert created["status"] == "RUNNING" and created["queue_stage"] is None
-            assert created["queue_deadline_at"] - created["queued_at"] == timedelta(seconds=60)
-            assert created["queue_deadline_at"] < created["deadline_at"]
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(
+            tenant.tenant_id, revision=5, tenant_limit=8, user_limit=4, queue_wait_timeout_sec=60
+        )
+        started = await _start(
+            tenant, client, FakeResolveClient(response=resolved), gated_executor,
+            execution_supervisor_boundary, key="b231-tx-1",
+        )
+        await _assert_shares(tenant, count=1)
+        created = await _wait_until_running(tenant.tenant_id, started.run_id)
+        # 受理冻结排队投影；领取后清 stage、保留 queued_at/queue_deadline_at 作为历史
+        assert created["status"] == "RUNNING" and created["queue_stage"] is None
+        assert created["queue_deadline_at"] - created["queued_at"] == timedelta(seconds=60)
+        assert created["queue_deadline_at"] < created["deadline_at"]
 
-            async with _held_row_lock(
-                engine,
-                "SELECT open_run_count FROM runtime.run_admission_counter"
-                " WHERE tenant_id = :tenant_id AND scope_type = 'USER' AND scope_key = :key"
-                " FOR UPDATE",
-                tenant_id=tenant.tenant_id,
-                key=str(tenant.platform_user_id),
-            ):
-                gated_executor.release()
-                await _wait_for_lock_waiters(engine, like="%run_admission_counter%")
-                # 收尾事务未提交：终态与释放都还不可见，计数仍是 1（同事务）
-                blocked = await _read_run(tenant.tenant_id, started.run_id)
-                assert blocked["status"] == "RUNNING" and blocked["admission_released_at"] is None
-                await _assert_shares(tenant, count=1)
-            await _drain(started)
-            final = await _read_run(tenant.tenant_id, started.run_id)
-            assert final["status"] == "COMPLETED" and final["admission_released_at"] is not None
-            assert final["queue_stage"] is None
-            await _assert_shares(tenant, count=0)
-            assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 1
-            assert await _read_submission_status(tenant.tenant_id, started.run_id) == "CLOSED"
-        finally:
-            await client.aclose()
+        async with _held_row_lock(
+            engine,
+            "SELECT open_run_count FROM runtime.run_admission_counter"
+            " WHERE tenant_id = :tenant_id AND scope_type = 'USER' AND scope_key = :key"
+            " FOR UPDATE",
+            tenant_id=tenant.tenant_id,
+            key=str(tenant.platform_user_id),
+        ):
+            gated_executor.release()
+            await _wait_for_lock_waiters(engine, like="%run_admission_counter%")
+            # 收尾事务未提交：终态与释放都还不可见，计数仍是 1（同事务）
+            blocked = await _read_run(tenant.tenant_id, started.run_id)
+            assert blocked["status"] == "RUNNING" and blocked["admission_released_at"] is None
+            await _assert_shares(tenant, count=1)
+        await _drain(started)
+        final = await _read_run(tenant.tenant_id, started.run_id)
+        assert final["status"] == "COMPLETED" and final["admission_released_at"] is not None
+        assert final["queue_stage"] is None
+        await _assert_shares(tenant, count=0)
+        assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 1
+        assert await _read_submission_status(tenant.tenant_id, started.run_id) == "CLOSED"
     await engine.dispose()
 
 
@@ -610,38 +573,30 @@ async def test_b231_rolled_back_finalize_keeps_run_and_share(
     """[B-231] 收尾事务被取消（真实回滚）：Run 仍 RUNNING、份额仍占用，不留下只释放不终态。"""
     tenant = admission_tenant
     engine: AsyncEngine = create_async_engine(SharedSettings().require_database_url())
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=6,
-                settings=_document(6, tenant_limit=8, user_limit=4)["settings"],
-            )
-            started = await _start(
-                tenant, client, FakeResolveClient(response=resolved), gated_executor,
-                execution_supervisor_boundary, key="b231-tx-2",
-            )
-            await _assert_shares(tenant, count=1)
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=6, tenant_limit=8, user_limit=4)
+        started = await _start(
+            tenant, client, FakeResolveClient(response=resolved), gated_executor,
+            execution_supervisor_boundary, key="b231-tx-2",
+        )
+        await _assert_shares(tenant, count=1)
 
-            async with _held_row_lock(
-                engine,
-                "SELECT open_run_count FROM runtime.run_admission_counter"
-                " WHERE tenant_id = :tenant_id AND scope_type = 'USER' AND scope_key = :key"
-                " FOR UPDATE",
-                tenant_id=tenant.tenant_id,
-                key=str(tenant.platform_user_id),
-            ):
-                gated_executor.release()
-                await _wait_for_lock_waiters(engine, like="%run_admission_counter%")
-                # 收尾卡在计数行锁上：取消承载执行的监督任务 ⇒ 收尾事务回滚（`close` 等它结束）
-                await execution_supervisor_boundary.close()
-            after = await _read_run(tenant.tenant_id, started.run_id)
-            assert after["status"] == "RUNNING" and after["admission_released_at"] is None
-            await _assert_shares(tenant, count=1)
-            assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 0
-        finally:
-            await client.aclose()
+        async with _held_row_lock(
+            engine,
+            "SELECT open_run_count FROM runtime.run_admission_counter"
+            " WHERE tenant_id = :tenant_id AND scope_type = 'USER' AND scope_key = :key"
+            " FOR UPDATE",
+            tenant_id=tenant.tenant_id,
+            key=str(tenant.platform_user_id),
+        ):
+            gated_executor.release()
+            await _wait_for_lock_waiters(engine, like="%run_admission_counter%")
+            # 收尾卡在计数行锁上：取消承载执行的监督任务 ⇒ 收尾事务回滚（`close` 等它结束）
+            await execution_supervisor_boundary.close()
+        after = await _read_run(tenant.tenant_id, started.run_id)
+        assert after["status"] == "RUNNING" and after["admission_released_at"] is None
+        await _assert_shares(tenant, count=1)
+        assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 0
     await engine.dispose()
 
 
@@ -659,44 +614,36 @@ async def test_b231_cancel_vs_completion_race_releases_exactly_once(
     """[B-231] 取消与完成并发：终态恰好一个，份额恰好释放一次（2→1，不是 2→0）。"""
     tenant = admission_tenant
     engine: AsyncEngine = create_async_engine(SharedSettings().require_database_url())
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=7,
-                settings=_document(7, tenant_limit=8, user_limit=4)["settings"],
-            )
-            started = await _start(
-                tenant, client, FakeResolveClient(response=resolved), gated_executor,
-                execution_supervisor_boundary, key="b231-race-1",
-            )
-            # 第二个在飞 Run 把共享计数抬到 2：让「恰好一次」可判别——双扣会把 2 压到 0
-            await _seed_open_run(tenant)
-            await _seed_shares(tenant, count=2)
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=7, tenant_limit=8, user_limit=4)
+        started = await _start(
+            tenant, client, FakeResolveClient(response=resolved), gated_executor,
+            execution_supervisor_boundary, key="b231-race-1",
+        )
+        # 第二个在飞 Run 把共享计数抬到 2：让「恰好一次」可判别——双扣会把 2 压到 0
+        await _seed_open_run(tenant)
+        await _seed_shares(tenant, count=2)
 
-            async with _held_row_lock(
-                engine,
-                "SELECT id FROM runtime.conversation WHERE id = :id FOR UPDATE",
-                id=await _conversation_of(tenant.tenant_id, started.run_id),
-            ):
-                cancel_task = asyncio.create_task(
-                    _cancel(tenant, started.run_id, FakeResolveClient(response=resolved))
-                )
-                await _wait_for_lock_waiters(engine, like="%runtime.conversation%")
-                gated_executor.release()
-                await _wait_for_lock_waiters(engine, like="%runtime.conversation%", count=2)
-            await asyncio.wait_for(cancel_task, timeout=WAIT_TIMEOUT_SEC)
-            await _drain(started)
-            final = await _read_run(tenant.tenant_id, started.run_id)
-            assert final["status"] in ("COMPLETED", "CANCELLED"), f"终态必须恰好一个：{final}"
-            assert final["admission_released_at"] is not None
-            assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 1
-            await _assert_shares(tenant, count=1)
-            if final["status"] == "CANCELLED":
-                assert final["cancel_requested"] is True
-        finally:
-            await client.aclose()
+        async with _held_row_lock(
+            engine,
+            "SELECT id FROM runtime.conversation WHERE id = :id FOR UPDATE",
+            id=await _conversation_of(tenant.tenant_id, started.run_id),
+        ):
+            cancel_task = asyncio.create_task(
+                _cancel(tenant, started.run_id, FakeResolveClient(response=resolved))
+            )
+            await _wait_for_lock_waiters(engine, like="%runtime.conversation%")
+            gated_executor.release()
+            await _wait_for_lock_waiters(engine, like="%runtime.conversation%", count=2)
+        await asyncio.wait_for(cancel_task, timeout=WAIT_TIMEOUT_SEC)
+        await _drain(started)
+        final = await _read_run(tenant.tenant_id, started.run_id)
+        assert final["status"] in ("COMPLETED", "CANCELLED"), f"终态必须恰好一个：{final}"
+        assert final["admission_released_at"] is not None
+        assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 1
+        await _assert_shares(tenant, count=1)
+        if final["status"] == "CANCELLED":
+            assert final["cancel_requested"] is True
     await engine.dispose()
 
 
@@ -713,45 +660,33 @@ async def test_b231_queue_deadline_freezes_at_admission(
 ) -> None:
     """[B-231] queue_deadline=min(受理+配置, 原 Run 绝对 deadline)；领取后 stage 清空、期限保留。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=8,
-                settings=_document(8, tenant_limit=8, user_limit=4, queue_wait_timeout_sec=60)[
-                    "settings"
-                ],
-            )
-            started = await _start(
-                tenant, client, FakeResolveClient(response=resolved), gated_executor,
-                execution_supervisor_boundary, key="b231-freeze-1",
-            )
-            row = await _wait_until_running(tenant.tenant_id, started.run_id)
-            assert row["status"] == "RUNNING" and row["queue_stage"] is None
-            assert row["queued_at"] is not None
-            assert row["queue_deadline_at"] - row["queued_at"] == timedelta(seconds=60)
-            assert row["queue_deadline_at"] < row["deadline_at"]
-            gated_executor.release()
-            await _drain(started)
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(
+            tenant.tenant_id, revision=8, tenant_limit=8, user_limit=4, queue_wait_timeout_sec=60
+        )
+        started = await _start(
+            tenant, client, FakeResolveClient(response=resolved), gated_executor,
+            execution_supervisor_boundary, key="b231-freeze-1",
+        )
+        row = await _wait_until_running(tenant.tenant_id, started.run_id)
+        assert row["status"] == "RUNNING" and row["queue_stage"] is None
+        assert row["queued_at"] is not None
+        assert row["queue_deadline_at"] - row["queued_at"] == timedelta(seconds=60)
+        assert row["queue_deadline_at"] < row["deadline_at"]
+        gated_executor.release()
+        await _drain(started)
 
-            # 配置 3600s > Run 绝对期限 5s ⇒ min 取 Run 绝对期限
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=9,
-                settings=_document(9, tenant_limit=8, user_limit=4, queue_wait_timeout_sec=3600)[
-                    "settings"
-                ],
-            )
-            short = await _start(
-                tenant, client, _short_deadline_resolve(resolved, deadline_ms=5_000),
-                _GatedExecutorFactory(), execution_supervisor_boundary, key="b231-freeze-2",
-            )
-            row = await _wait_until_running(tenant.tenant_id, short.run_id)
-            assert row["status"] == "RUNNING"
-            assert row["queue_deadline_at"] == row["deadline_at"], "min 必须取原 Run 绝对期限"
-        finally:
-            await client.aclose()
+        # 配置 3600s > Run 绝对期限 5s ⇒ min 取 Run 绝对期限
+        await _seed_setting(
+            tenant.tenant_id, revision=9, tenant_limit=8, user_limit=4, queue_wait_timeout_sec=3600
+        )
+        short = await _start(
+            tenant, client, _short_deadline_resolve(resolved, deadline_ms=5_000),
+            _GatedExecutorFactory(), execution_supervisor_boundary, key="b231-freeze-2",
+        )
+        row = await _wait_until_running(tenant.tenant_id, short.run_id)
+        assert row["status"] == "RUNNING"
+        assert row["queue_deadline_at"] == row["deadline_at"], "min 必须取原 Run 绝对期限"
 
 
 async def test_b231_queue_expiry_fails_run_and_releases_once(
@@ -762,51 +697,61 @@ async def test_b231_queue_expiry_fails_run_and_releases_once(
 ) -> None:
     """[B-231] 排队过期：RUN_QUEUE_TIMEOUT 与释放同事务；重复过期/绝对期限过期都不再释放。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=10,
-                settings=_document(10, tenant_limit=8, user_limit=4)["settings"],
-            )
-            run_id = await _queued_run(
-                tenant, client, resolved, gated_executor, execution_supervisor_boundary,
-                key="b231-expire-1",
-            )
-            before = await _read_run(tenant.tenant_id, run_id)
-            assert before["queue_deadline_at"] <= before["deadline_at"]
-            await _assert_shares(tenant, count=1)
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=10, tenant_limit=8, user_limit=4)
+        run_id = await _queued_run(
+            tenant, client, resolved, gated_executor, execution_supervisor_boundary,
+            key="b231-expire-1",
+        )
+        before = await _read_run(tenant.tenant_id, run_id)
+        assert before["queue_deadline_at"] <= before["deadline_at"]
+        await _assert_shares(tenant, count=1)
 
-            assert await _expire_queue_deadlines() >= 1, "本租户的过期排队 Run 必须被扫描到"
-            expired = await _read_run(tenant.tenant_id, run_id)
-            assert expired["status"] == "FAILED" and expired["error_code"] == RUN_QUEUE_TIMEOUT
-            assert expired["queue_stage"] is None and expired["queue_reason"] == RUN_QUEUE_TIMEOUT
-            assert expired["admission_released_at"] is not None
-            assert expired["lease_owner"] is None and expired["end_time"] is not None
-            await _assert_shares(tenant, count=0)
-            assert await _terminal_event_count(tenant.tenant_id, run_id) == 1
-            assert await _last_run_failed_code(tenant.tenant_id, run_id) == RUN_QUEUE_TIMEOUT
-            assert await _read_submission_status(tenant.tenant_id, run_id) == "CLOSED"
-            assert gated_executor.requests == [], "排队过期后不得调用模型"
+        assert await _expire_queue_deadlines() >= 1, "本租户的过期排队 Run 必须被扫描到"
+        expired = await _read_run(tenant.tenant_id, run_id)
+        assert expired["status"] == "FAILED" and expired["error_code"] == RUN_QUEUE_TIMEOUT
+        assert expired["queue_stage"] is None and expired["queue_reason"] == RUN_QUEUE_TIMEOUT
+        assert expired["admission_released_at"] is not None
+        assert expired["lease_owner"] is None and expired["end_time"] is not None
+        await _assert_shares(tenant, count=0)
+        assert await _terminal_event_count(tenant.tenant_id, run_id) == 1
+        assert await _last_run_failed_code(tenant.tenant_id, run_id) == RUN_QUEUE_TIMEOUT
+        assert await _read_submission_status(tenant.tenant_id, run_id) == "CLOSED"
+        assert gated_executor.requests == [], "排队过期后不得调用模型"
 
-            # 幂等：重复过期与绝对期限过期都不再释放，也不再追加终态事件
-            released_at = expired["admission_released_at"]
-            await _expire_queue_deadlines()
-            from muad_agent_runtime.application.run_deadline import expire_runs
+        # 幂等：重复过期与绝对期限过期都不再释放，也不再追加终态事件
+        released_at = expired["admission_released_at"]
+        await _expire_queue_deadlines()
+        from muad_agent_runtime.application.run_deadline import expire_runs
 
-            await expire_runs(get_session_factory())
-            after = await _read_run(tenant.tenant_id, run_id)
-            assert after["admission_released_at"] == released_at
-            await _assert_shares(tenant, count=0)
-            assert await _terminal_event_count(tenant.tenant_id, run_id) == 1
-        finally:
-            await client.aclose()
+        await expire_runs(get_session_factory())
+        after = await _read_run(tenant.tenant_id, run_id)
+        assert after["admission_released_at"] == released_at
+        await _assert_shares(tenant, count=0)
+        assert await _terminal_event_count(tenant.tenant_id, run_id) == 1
 
 
 # --------------------------------------------------------------------------------------
 # B-05：领取与排队期限只有一个结果；已开跑不被旧期限误杀
 # --------------------------------------------------------------------------------------
+
+
+async def _assert_live_claim(tenant: TenantContext, live_run: uuid.UUID) -> None:
+    from muad_agent_runtime.application.async_tools.continuation_service import claim_continuation
+
+    # 未来排队期限的 Run 领取成功：份额保留、stage 清空、过期扫描不再碰它
+    claimed_now = await claim_continuation(
+        get_session_factory(), instance_id=INSTANCE_ID, lease_sec=30, run_id=live_run
+    )
+    assert claimed_now is not None and claimed_now.status == "RUNNING"
+    live = await _read_run(tenant.tenant_id, live_run)
+    assert live["queue_stage"] is None and live["admission_released_at"] is None
+    assert live["lease_owner"] == INSTANCE_ID
+    await _expire_queue_deadlines()
+    still_running = await _read_run(tenant.tenant_id, live_run)
+    assert still_running["status"] == "RUNNING", "已领取的行不得被排队过期误杀"
+    assert still_running["admission_released_at"] is None
+    await _assert_shares(tenant, count=1)
 
 
 async def test_b05_claim_and_queue_expiry_have_exactly_one_outcome(
@@ -820,63 +765,43 @@ async def test_b05_claim_and_queue_expiry_have_exactly_one_outcome(
 
     tenant = admission_tenant
     engine: AsyncEngine = create_async_engine(SharedSettings().require_database_url())
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=11,
-                settings=_document(11, tenant_limit=8, user_limit=4)["settings"],
-            )
-            factory = get_session_factory()
-            expired_run = await _queued_run(
-                tenant, client, resolved, gated_executor, execution_supervisor_boundary,
-                key="b231-claim-1",
-            )
-            live_run = await _queued_run(
-                tenant, client, resolved, gated_executor, execution_supervisor_boundary,
-                key="b231-claim-2", conversation_id=await _seed_conversation(tenant),
-            )
-            now = datetime.now(UTC)
-            # 两个 Run 的绝对期限都挪到未来；过期 Run 的排队期限留在过去，另一个留在未来
-            await _rearm_deadlines(
-                tenant.tenant_id, expired_run,
-                queue_deadline_at=now - timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
-            )
-            await _rearm_deadlines(
-                tenant.tenant_id, live_run,
-                queue_deadline_at=now + timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
-            )
-            # 过期与领取只有一个结果：过期胜出（领取拒绝、份额释放恰一次），绝不混合。
-            # 并发下 claim / expire 抢同一行锁的顺序取决于 PG 唤醒，runner 快慢会让 claim 先赢
-            # 而误判 flaky；这里先确定性过期，再断言「已过期的 Run 不可被领取」，串行消除排序抖动。
-            expired_count = await _expire_queue_deadlines()
-            claimed = await asyncio.wait_for(
-                claim_continuation(factory, instance_id=INSTANCE_ID, lease_sec=30, run_id=expired_run),
-                timeout=WAIT_TIMEOUT_SEC,
-            )
-            after = await _read_run(tenant.tenant_id, expired_run)
-            assert claimed is None, "排队期限已过的 Run 不得被领取"
-            assert expired_count >= 1
-            assert after["status"] == "FAILED" and after["error_code"] == RUN_QUEUE_TIMEOUT
-            assert after["admission_released_at"] is not None
-            assert after["lease_owner"] is None
-            assert gated_executor.requests == [], "过期分支不得调用模型"
-            # 未来排队期限的 Run 领取成功：份额保留、stage 清空、过期扫描不再碰它
-            claimed_now = await claim_continuation(
-                factory, instance_id=INSTANCE_ID, lease_sec=30, run_id=live_run
-            )
-            assert claimed_now is not None and claimed_now.status == "RUNNING"
-            live = await _read_run(tenant.tenant_id, live_run)
-            assert live["queue_stage"] is None and live["admission_released_at"] is None
-            assert live["lease_owner"] == INSTANCE_ID
-            await _expire_queue_deadlines()
-            still_running = await _read_run(tenant.tenant_id, live_run)
-            assert still_running["status"] == "RUNNING", "已领取的行不得被排队过期误杀"
-            assert still_running["admission_released_at"] is None
-            await _assert_shares(tenant, count=1)
-        finally:
-            await client.aclose()
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=11, tenant_limit=8, user_limit=4)
+        factory = get_session_factory()
+        expired_run = await _queued_run(
+            tenant, client, resolved, gated_executor, execution_supervisor_boundary,
+            key="b231-claim-1",
+        )
+        live_run = await _queued_run(
+            tenant, client, resolved, gated_executor, execution_supervisor_boundary,
+            key="b231-claim-2", conversation_id=await _seed_conversation(tenant),
+        )
+        now = datetime.now(UTC)
+        # 两个 Run 的绝对期限都挪到未来；过期 Run 的排队期限留在过去，另一个留在未来
+        await _rearm_deadlines(
+            tenant.tenant_id, expired_run,
+            queue_deadline_at=now - timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
+        )
+        await _rearm_deadlines(
+            tenant.tenant_id, live_run,
+            queue_deadline_at=now + timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
+        )
+        # 过期与领取只有一个结果：过期胜出（领取拒绝、份额释放恰一次），绝不混合。
+        # 并发下 claim / expire 抢同一行锁的顺序取决于 PG 唤醒，runner 快慢会让 claim 先赢
+        # 而误判 flaky；这里先确定性过期，再断言「已过期的 Run 不可被领取」，串行消除排序抖动。
+        expired_count = await _expire_queue_deadlines()
+        claimed = await asyncio.wait_for(
+            claim_continuation(factory, instance_id=INSTANCE_ID, lease_sec=30, run_id=expired_run),
+            timeout=WAIT_TIMEOUT_SEC,
+        )
+        after = await _read_run(tenant.tenant_id, expired_run)
+        assert claimed is None, "排队期限已过的 Run 不得被领取"
+        assert expired_count >= 1
+        assert after["status"] == "FAILED" and after["error_code"] == RUN_QUEUE_TIMEOUT
+        assert after["admission_released_at"] is not None
+        assert after["lease_owner"] is None
+        assert gated_executor.requests == [], "过期分支不得调用模型"
+        await _assert_live_claim(tenant, live_run)
     await engine.dispose()
 
 
@@ -888,35 +813,27 @@ async def test_b05_claimed_run_is_not_killed_by_old_queue_deadline(
 ) -> None:
     """[B-05] 已开跑的 Run（queue_stage 清空）即使旧排队期限已过也不被过期扫描误杀。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=12,
-                settings=_document(12, tenant_limit=8, user_limit=4)["settings"],
-            )
-            started = await _start(
-                tenant, client, FakeResolveClient(response=resolved), gated_executor,
-                execution_supervisor_boundary, key="b231-kill-1",
-            )
-            await _wait_until_running(tenant.tenant_id, started.run_id)
-            now = datetime.now(UTC)
-            await _rearm_deadlines(
-                tenant.tenant_id, started.run_id,
-                queue_deadline_at=now - timedelta(seconds=120), deadline_at=now + timedelta(seconds=120),
-            )
-            await _expire_queue_deadlines()
-            running = await _read_run(tenant.tenant_id, started.run_id)
-            assert running["status"] == "RUNNING" and running["admission_released_at"] is None
-            gated_executor.release()
-            await _drain(started)
-            final = await _read_run(tenant.tenant_id, started.run_id)
-            assert final["status"] == "COMPLETED" and final["error_code"] is None
-            assert final["admission_released_at"] is not None
-            await _assert_shares(tenant, count=0)
-        finally:
-            await client.aclose()
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=12, tenant_limit=8, user_limit=4)
+        started = await _start(
+            tenant, client, FakeResolveClient(response=resolved), gated_executor,
+            execution_supervisor_boundary, key="b231-kill-1",
+        )
+        await _wait_until_running(tenant.tenant_id, started.run_id)
+        now = datetime.now(UTC)
+        await _rearm_deadlines(
+            tenant.tenant_id, started.run_id,
+            queue_deadline_at=now - timedelta(seconds=120), deadline_at=now + timedelta(seconds=120),
+        )
+        await _expire_queue_deadlines()
+        running = await _read_run(tenant.tenant_id, started.run_id)
+        assert running["status"] == "RUNNING" and running["admission_released_at"] is None
+        gated_executor.release()
+        await _drain(started)
+        final = await _read_run(tenant.tenant_id, started.run_id)
+        assert final["status"] == "COMPLETED" and final["error_code"] is None
+        assert final["admission_released_at"] is not None
+        await _assert_shares(tenant, count=0)
 
 
 # --------------------------------------------------------------------------------------
@@ -934,43 +851,35 @@ async def test_b05_resumed_run_is_not_governed_by_initial_queue_deadline(
     from muad_agent_runtime.application.async_tools.continuation_service import claim_continuation
 
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=16,
-                settings=_document(16, tenant_limit=8, user_limit=4)["settings"],
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=16, tenant_limit=8, user_limit=4)
+        run_id = await _queued_run(
+            tenant, client, resolved, gated_executor, execution_supervisor_boundary,
+            key="b231-resume-1",
+        )
+        now = datetime.now(UTC)
+        await _rearm_deadlines(
+            tenant.tenant_id, run_id,
+            queue_deadline_at=now - timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
+        )
+        # 最坏情况：人工恢复后的行仍带初始排队投影（epoch ≥ 1 表示已被领取过）
+        async with get_session_factory()() as session:
+            await session.execute(
+                sa.text(
+                    "UPDATE runtime.run_record SET execution_epoch = 1"
+                    " WHERE tenant_id = :tenant_id AND id = :id"
+                ).bindparams(tenant_id=tenant.tenant_id, id=run_id)
             )
-            run_id = await _queued_run(
-                tenant, client, resolved, gated_executor, execution_supervisor_boundary,
-                key="b231-resume-1",
-            )
-            now = datetime.now(UTC)
-            await _rearm_deadlines(
-                tenant.tenant_id, run_id,
-                queue_deadline_at=now - timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
-            )
-            # 最坏情况：人工恢复后的行仍带初始排队投影（epoch ≥ 1 表示已被领取过）
-            async with get_session_factory()() as session:
-                await session.execute(
-                    sa.text(
-                        "UPDATE runtime.run_record SET execution_epoch = 1"
-                        " WHERE tenant_id = :tenant_id AND id = :id"
-                    ).bindparams(tenant_id=tenant.tenant_id, id=run_id)
-                )
-                await session.commit()
+            await session.commit()
 
-            await _expire_queue_deadlines()
-            resumed = await _read_run(tenant.tenant_id, run_id)
-            assert resumed["status"] == "CREATED" and resumed["admission_released_at"] is None
-            claimed = await claim_continuation(
-                get_session_factory(), instance_id=INSTANCE_ID, lease_sec=30, run_id=run_id
-            )
-            assert claimed is not None and claimed.status == "RUNNING"
-            await _assert_shares(tenant, count=1)
-        finally:
-            await client.aclose()
+        await _expire_queue_deadlines()
+        resumed = await _read_run(tenant.tenant_id, run_id)
+        assert resumed["status"] == "CREATED" and resumed["admission_released_at"] is None
+        claimed = await claim_continuation(
+            get_session_factory(), instance_id=INSTANCE_ID, lease_sec=30, run_id=run_id
+        )
+        assert claimed is not None and claimed.status == "RUNNING"
+        await _assert_shares(tenant, count=1)
 
 
 async def test_b05_queue_expiry_vs_cancel_race_has_one_terminal_outcome(
@@ -982,48 +891,44 @@ async def test_b05_queue_expiry_vs_cancel_race_has_one_terminal_outcome(
     """[B-05] 排队过期与取消并发：终态恰好一个、份额恰好释放一次（不双扣不欠账）。"""
     tenant = admission_tenant
     engine: AsyncEngine = create_async_engine(SharedSettings().require_database_url())
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=13,
-                settings=_document(13, tenant_limit=8, user_limit=4)["settings"],
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=13, tenant_limit=8, user_limit=4)
+        run_id = await _queued_run(
+            tenant, client, resolved, gated_executor, execution_supervisor_boundary,
+            key="b231-cancel-race-1",
+        )
+        now = datetime.now(UTC)
+        await _rearm_deadlines(
+            tenant.tenant_id, run_id,
+            queue_deadline_at=now - timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
+        )
+        async with _held_row_lock(
+            engine,
+            "SELECT id FROM runtime.run_record WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE",
+            tenant_id=tenant.tenant_id, id=run_id,
+        ):
+            cancel = asyncio.create_task(
+                _cancel(tenant, run_id, FakeResolveClient(response=resolved))
             )
-            run_id = await _queued_run(
-                tenant, client, resolved, gated_executor, execution_supervisor_boundary,
-                key="b231-cancel-race-1",
-            )
-            now = datetime.now(UTC)
-            await _rearm_deadlines(
-                tenant.tenant_id, run_id,
-                queue_deadline_at=now - timedelta(seconds=60), deadline_at=now + timedelta(seconds=120),
-            )
-            async with _held_row_lock(
-                engine,
-                "SELECT id FROM runtime.run_record WHERE tenant_id = :tenant_id AND id = :id FOR UPDATE",
-                tenant_id=tenant.tenant_id, id=run_id,
-            ):
-                cancel = asyncio.create_task(
-                    _cancel(tenant, run_id, FakeResolveClient(response=resolved))
-                )
-                await _wait_for_lock_waiters(engine, like="%runtime.run_record%")
-                expiry = asyncio.create_task(_expire_queue_deadlines())
-            await asyncio.wait_for(cancel, timeout=WAIT_TIMEOUT_SEC)
-            await asyncio.wait_for(expiry, timeout=WAIT_TIMEOUT_SEC)
-            final = await _read_run(tenant.tenant_id, run_id)
-            assert final["status"] in ("CANCELLED", "FAILED"), f"终态必须恰好一个：{final}"
-            assert final["admission_released_at"] is not None
-            assert await _terminal_event_count(tenant.tenant_id, run_id) == 1
-            await _assert_shares(tenant, count=0)
-            if final["status"] == "CANCELLED":
-                assert final["cancel_requested"] is True
-            else:
-                assert final["error_code"] == RUN_QUEUE_TIMEOUT
-            assert gated_executor.requests == [], "取消/过期后不得调用模型"
-        finally:
-            await client.aclose()
+            await _wait_for_lock_waiters(engine, like="%runtime.run_record%")
+            expiry = asyncio.create_task(_expire_queue_deadlines())
+        await asyncio.wait_for(cancel, timeout=WAIT_TIMEOUT_SEC)
+        await asyncio.wait_for(expiry, timeout=WAIT_TIMEOUT_SEC)
+        final = await _read_run(tenant.tenant_id, run_id)
+        assert final["status"] in ("CANCELLED", "FAILED"), f"终态必须恰好一个：{final}"
+        assert final["admission_released_at"] is not None
+        assert await _terminal_event_count(tenant.tenant_id, run_id) == 1
+        await _assert_shares(tenant, count=0)
+        if final["status"] == "CANCELLED":
+            assert final["cancel_requested"] is True
+        else:
+            assert final["error_code"] == RUN_QUEUE_TIMEOUT
+        assert gated_executor.requests == [], "取消/过期后不得调用模型"
     await engine.dispose()
+
+
+async def _entry_request(tenant: TenantContext, bot_id: str) -> RunRequest:
+    return _request(tenant, conversation_id=await _seed_conversation(tenant), bot_id=bot_id)
 
 
 async def test_b05_share_is_shared_across_entries_and_released_on_terminal(
@@ -1033,60 +938,44 @@ async def test_b05_share_is_shared_across_entries_and_released_on_terminal(
 ) -> None:
     """[B-05] 每用户跨入口受同一上限：一个入口终态释放后，另一个入口立刻可用该份额。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=15,
-                settings=_document(15, tenant_limit=8, user_limit=2)["settings"],
-            )
-            resolve = FakeResolveClient(response=resolved)
-            wecom, webchat = _GatedExecutorFactory(), _GatedExecutorFactory()
-            wecom_run = await _start(
-                tenant, client, resolve, wecom, execution_supervisor_boundary, key="b231-entry-1",
-                request=_request(
-                    tenant, conversation_id=await _seed_conversation(tenant), bot_id="bot-wecom"
-                ),
-            )
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=15, tenant_limit=8, user_limit=2)
+        resolve = FakeResolveClient(response=resolved)
+        wecom, webchat = _GatedExecutorFactory(), _GatedExecutorFactory()
+        wecom_run = await _start(
+            tenant, client, resolve, wecom, execution_supervisor_boundary, key="b231-entry-1",
+            request=await _entry_request(tenant, "bot-wecom"),
+        )
+        await _start(
+            tenant, client, resolve, webchat, execution_supervisor_boundary, key="b231-entry-2",
+            request=await _entry_request(tenant, "bot-webchat"),
+        )
+        await _assert_shares(tenant, count=2)
+        # 第三个 Run（另一入口账号/会话）被同一用户上限拒绝，且被拒的受理不占份额
+        with pytest.raises(AppError) as denied:
             await _start(
-                tenant, client, resolve, webchat, execution_supervisor_boundary, key="b231-entry-2",
-                request=_request(
-                    tenant, conversation_id=await _seed_conversation(tenant), bot_id="bot-webchat"
-                ),
-            )
-            await _assert_shares(tenant, count=2)
-            # 第三个 Run（另一入口账号/会话）被同一用户上限拒绝，且被拒的受理不占份额
-            with pytest.raises(AppError) as denied:
-                await _start(
-                    tenant, client, resolve, _GatedExecutorFactory(), execution_supervisor_boundary,
-                    key="b231-entry-3",
-                    request=_request(
-                        tenant, conversation_id=await _seed_conversation(tenant), bot_id="bot-webchat"
-                    ),
-                )
-            assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
-            await _assert_shares(tenant, count=2)
-
-            # WECOM 入口的 Run 终态释放 ⇒ 份额立即可被另一入口复用
-            wecom.release()
-            await _drain(wecom_run)
-            released = await _read_run(tenant.tenant_id, wecom_run.run_id)
-            assert released["status"] == "COMPLETED"
-            assert released["admission_released_at"] is not None
-            await _assert_shares(tenant, count=1)
-            admitted = await _start(
                 tenant, client, resolve, _GatedExecutorFactory(), execution_supervisor_boundary,
-                key="b231-entry-4",
-                request=_request(
-                    tenant, conversation_id=await _seed_conversation(tenant), bot_id="bot-webchat"
-                ),
+                key="b231-entry-3",
+                request=await _entry_request(tenant, "bot-webchat"),
             )
-            await _assert_shares(tenant, count=2)
-            fresh = await _wait_until_running(tenant.tenant_id, admitted.run_id)
-            assert fresh["status"] == "RUNNING" and fresh["admission_released_at"] is None
-        finally:
-            await client.aclose()
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+        await _assert_shares(tenant, count=2)
+
+        # WECOM 入口的 Run 终态释放 ⇒ 份额立即可被另一入口复用
+        wecom.release()
+        await _drain(wecom_run)
+        released = await _read_run(tenant.tenant_id, wecom_run.run_id)
+        assert released["status"] == "COMPLETED"
+        assert released["admission_released_at"] is not None
+        await _assert_shares(tenant, count=1)
+        admitted = await _start(
+            tenant, client, resolve, _GatedExecutorFactory(), execution_supervisor_boundary,
+            key="b231-entry-4",
+            request=await _entry_request(tenant, "bot-webchat"),
+        )
+        await _assert_shares(tenant, count=2)
+        fresh = await _wait_until_running(tenant.tenant_id, admitted.run_id)
+        assert fresh["status"] == "RUNNING" and fresh["admission_released_at"] is None
 
 
 async def test_b05_repeated_terminal_and_takeover_do_not_double_release(
@@ -1097,48 +986,40 @@ async def test_b05_repeated_terminal_and_takeover_do_not_double_release(
 ) -> None:
     """[B-05] 双终态/接管/回收幂等：重复收尾与重复回收都不再释放，计数不为负。"""
     tenant = admission_tenant
-    async with _console_source() as url:
-        client = ConsolePlatformSettingsClient(url, service_token=INTERNAL_TOKEN)
-        try:
-            await _seed_setting(
-                tenant.tenant_id,
-                revision=14,
-                settings=_document(14, tenant_limit=8, user_limit=4)["settings"],
-            )
-            started = await _start(
-                tenant, client, FakeResolveClient(response=resolved), gated_executor,
-                execution_supervisor_boundary, key="b231-repeat-1",
-            )
-            gated_executor.release()
-            await _drain(started)
-            done = await _read_run(tenant.tenant_id, started.run_id)
-            assert done["status"] == "COMPLETED" and done["admission_released_at"] is not None
+    async with _console_source() as url, contextlib.aclosing(runtime_settings_client(url)) as client:
+        await _seed_setting(tenant.tenant_id, revision=14, tenant_limit=8, user_limit=4)
+        started = await _start(
+            tenant, client, FakeResolveClient(response=resolved), gated_executor,
+            execution_supervisor_boundary, key="b231-repeat-1",
+        )
+        gated_executor.release()
+        await _drain(started)
+        done = await _read_run(tenant.tenant_id, started.run_id)
+        assert done["status"] == "COMPLETED" and done["admission_released_at"] is not None
 
-            # 接管：已被准入计数（计数=1）但租约过期的 RUNNING Run 由 Reaper 回收 ⇒ 恰释放一次
-            takeover = await _seed_open_run(tenant)
-            await _seed_shares(tenant, count=1)
-            from muad_agent_runtime.application.run_deadline import expire_runs
-            from muad_agent_runtime.application.run_service import reap_abandoned_runs
+        # 接管：已被准入计数（计数=1）但租约过期的 RUNNING Run 由 Reaper 回收 ⇒ 恰释放一次
+        takeover = await _seed_open_run(tenant)
+        await _seed_shares(tenant, count=1)
+        from muad_agent_runtime.application.run_deadline import expire_runs
+        from muad_agent_runtime.application.run_service import reap_abandoned_runs
 
-            factory = get_session_factory()
-            assert await reap_abandoned_runs(factory) >= 1
-            reaped = await _read_run(tenant.tenant_id, takeover)
-            assert reaped["status"] == "FAILED" and reaped["error_code"] == "RUN_ABANDONED"
-            assert reaped["admission_released_at"] is not None
-            await _assert_shares(tenant, count=0)
+        factory = get_session_factory()
+        assert await reap_abandoned_runs(factory) >= 1
+        reaped = await _read_run(tenant.tenant_id, takeover)
+        assert reaped["status"] == "FAILED" and reaped["error_code"] == "RUN_ABANDONED"
+        assert reaped["admission_released_at"] is not None
+        await _assert_shares(tenant, count=0)
 
-            # 幂等：重复回收/过期/绝对期限扫描都不再释放，也不再追加终态事件
-            released_at = done["admission_released_at"]
-            await reap_abandoned_runs(factory)
-            await _expire_queue_deadlines()
-            await expire_runs(factory)
-            await _assert_shares(tenant, count=0)
-            after_done = await _read_run(tenant.tenant_id, started.run_id)
-            assert after_done["admission_released_at"] == released_at
-            assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 1
-            assert await _terminal_event_count(tenant.tenant_id, takeover) == 1
-        finally:
-            await client.aclose()
+        # 幂等：重复回收/过期/绝对期限扫描都不再释放，也不再追加终态事件
+        released_at = done["admission_released_at"]
+        await reap_abandoned_runs(factory)
+        await _expire_queue_deadlines()
+        await expire_runs(factory)
+        await _assert_shares(tenant, count=0)
+        after_done = await _read_run(tenant.tenant_id, started.run_id)
+        assert after_done["admission_released_at"] == released_at
+        assert await _terminal_event_count(tenant.tenant_id, started.run_id) == 1
+        assert await _terminal_event_count(tenant.tenant_id, takeover) == 1
 
 
 async def test_b05_already_released_run_never_decrements_again(

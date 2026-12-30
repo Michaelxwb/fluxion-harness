@@ -238,8 +238,7 @@ def _headers(tenant: TenantContext) -> dict[str, str]:
 def _read_scope(tenant: TenantContext) -> dict[str, str]:
     return {
         "user_id": str(tenant.platform_user_id),
-        "agent_id": str(tenant.agent_id),
-        "entry_id": str(ENTRY),
+        "agent_ids": str(tenant.agent_id),
     }
 
 

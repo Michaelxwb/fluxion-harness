@@ -11,9 +11,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_worker.infrastructure.models.task import TaskExecution
+from muad_agent_worker.infrastructure.task_artifact_client import TaskArtifactClient
 from muad_agent_worker.worker.execution_outcomes import (
     OutcomeKind,
     TaskOutcome,
@@ -21,8 +23,9 @@ from muad_agent_worker.worker.execution_outcomes import (
 )
 from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_agent_worker.worker.service import WorkerLoop
+from muad_api import metrics
 from muad_api.context import current_trace_id
-from muad_contracts import WaitKind
+from muad_contracts import MAX_TOOL_RESULT_BYTES, WaitKind
 from muad_logging.context import get_log_context
 
 from agent_worker.conftest import TenantContext
@@ -324,6 +327,40 @@ async def test_large_result_uses_artifact_reference(tenant: TenantContext) -> No
     state = await _row(tenant, task.id)
     assert state["result_artifact_id"] == artifact_id
     assert "result_artifact_id" not in (state["result"] or {}), "引用不应再内联回 result_json"
+
+
+async def test_final_result_rejects_untrusted_artifact_code_without_counting_round_failure(
+    tenant: TenantContext, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = await persist_task(tenant)
+    payload = {"text": "private-body" + "x" * MAX_TOOL_RESULT_BYTES}
+    monkeypatch.setattr(metrics, "REGISTRY", metrics.MetricsRegistry())
+    writes: list[str] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        writes.append(request.method)
+        return httpx.Response(503, json={"code": "untrusted-marker"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+        worker = WorkerLoop(
+            tenant.session_factory,
+            tenant.settings,
+            executor=_ScriptedExecutor(_success(payload)),
+            instance_id="w1",
+            artifacts=TaskArtifactClient("http://runtime", client),
+        )
+        assert await worker.run_once() == task.id
+
+    state = await _row(tenant, task.id)
+    assert writes == ["POST"]
+    assert state["status"] == "COMPLETED" and state["result"] == payload
+    warning, = [r for r in caplog.records if r.message == "task_result_externalization_failed"]
+    assert warning.error_code == "TASK_ARTIFACT_UNAVAILABLE"
+    assert warning.task_id == str(task.id) and warning.original_bytes > MAX_TOOL_RESULT_BYTES
+    assert warning.exc_info is None
+    observations = repr(vars(warning)) + metrics.render_metrics()
+    assert "untrusted-marker" not in observations and "private-body" not in observations
+    assert "context_compaction_total" not in metrics.render_metrics()
 
 
 async def test_cancelled_execution_marks_task_cancelled(tenant: TenantContext) -> None:

@@ -26,16 +26,19 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
-from muad_agent_core.time_tools import CURRENT_TIME_TOOL
-from muad_agent_core.tools import ToolCall, ToolError
-from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.attachments.archive_tools import (
-    CREATE_ARCHIVE_TOOL,
-    ArchiveToolError,
+from muad_agent_core.agent import AgentRunner
+from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_runtime.application import (
+    channel_conversations,
+    channel_uploads,
+    context_settings,
+    run_service,
 )
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
@@ -46,8 +49,6 @@ from muad_agent_runtime.application.executor import (
 )
 from muad_agent_runtime.application.memory_commands import MemoryWriteContext
 from muad_agent_runtime.application.memory_service import MemoryService
-from muad_agent_runtime.application.memory_tools import RECALL_TOOL, REMEMBER_TOOL
-from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import (
     RunService,
     adjudication_settings_of,
@@ -63,22 +64,36 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RuntimeSnapshot,
     UserMemory,
 )
+from muad_agent_tools.runtime.archive import (
+    CREATE_ARCHIVE_TOOL,
+    ArchiveToolError,
+)
+from muad_agent_tools.runtime.memory import RECALL_TOOL, REMEMBER_TOOL
+from muad_agent_tools.shared.time_tools import CURRENT_TIME_TOOL
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_console_platform.application.audit_service import AuditActor
 from muad_console_platform.application.platform_settings_service import PlatformSettingsService
-from muad_contracts import ChannelContext, MessageInput, RunRequest
 from muad_contracts.memory import RememberMemoryInput
 from muad_contracts.platform_settings import (
     AgentSettings,
     ArtifactSettings,
+    CompactionConfigError,
+    LearningSettings,
     LocaleSettings,
     MemoryPolicySettings,
+    PlatformSettings,
+    PlatformSettingsError,
+    PlatformSettingsSnapshot,
     TaskSettings,
+    parse_platform_settings,
 )
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
-
-ENTRY_ID = uuid.uuid4()
+from agent_runtime.test_capacity_webchat_upload_runtime_api import _seed_conversation
+from agent_runtime.test_run_service import ENTRY_ID, _continuation_request, _request
+from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply
 
 # ---- 被改动的 9 个叶子的目标值（刻意都不等于 schema 默认，改动才可见） ----
 AGENT_OVERRIDE = AgentSettings(max_turns=7, max_tool_calls=4, deadline_ms=90_000, max_model_retries=1)
@@ -151,15 +166,6 @@ class _CapturingExecutorFactory:
         return _DrainingExecutor()
 
 
-def _request(tenant: TenantContext, text: str = "hello defaults") -> RunRequest:
-    return RunRequest(
-        agent_id=tenant.agent_id,
-        platform_user_id=tenant.platform_user_id,
-        channel=ChannelContext(type="WECOM", entry_id=ENTRY_ID, bot_id="bot-1"),
-        message=MessageInput(id=f"msg-{uuid.uuid4()}", text=text),
-    )
-
-
 async def _start_run(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -175,7 +181,7 @@ async def _start_run(
             settings_client=client,
             supervisor=ExecutionSupervisor(),
         )
-        started = await service.start(_request(tenant), tenant.tenant_id)
+        started = await service.start(_request(tenant, "hello defaults"), tenant.tenant_id)
         async for _ in started.events:  # 驱动到终态：真实冻结 + 真实装配请求
             pass
         return started.run_id
@@ -195,6 +201,94 @@ def _cache(tmp_path: Path) -> SkillArtifactCache:
 
 
 # ---- E-20 主场景：新 Run 冻结平台设置里 Run 用到的每个叶子 ----
+
+
+async def test_stale_settings_refetch_reprojects_once_per_revision(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    learning = LearningSettings(
+        learning_enabled=True, signal_detection_enabled=False,
+        retrieval_preference_items=6, verification_max_attempts=4,
+    )
+    await _save_settings(tenant.tenant_id, learning=learning, locale=LOCALE_OVERRIDE, agent=AGENT_OVERRIDE)
+    first = await _start_run(tenant, fake_resolve, _CapturingExecutorFactory(), _PgSettingsClient())
+    requests = len(fake_resolve.calls)
+    transactions: list[bool] = []
+    provider = ScriptedModelProvider([text_reply("ok")])
+    parse = Mock(wraps=parse_platform_settings)
+    for module in (run_service, context_settings, channel_conversations, channel_uploads):
+        if getattr(module, "parse_platform_settings", None) is parse_platform_settings:
+            monkeypatch.setattr(module, "parse_platform_settings", parse)
+
+    class Source(_PgSettingsClient):
+        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+            transactions.append(session.in_transaction())
+            if len(transactions) == 1:
+                return PlatformSettingsSnapshot(revision=0, settings=asdict(PlatformSettings()))
+            return await super().fetch_snapshot(tenant_id=tenant_id, trace_id=trace_id)
+
+    async def execute(request: ExecutorRequest) -> RunExecutor:
+        assert request.execution and request.execution.learning.enabled
+        assert request.execution.learning.preference_items == learning.retrieval_preference_items
+        runner = AgentRunner(provider=provider, registry=ToolRegistry())
+        return AgentRunnerExecutor(runner=runner, request=request)
+
+    async with get_session_factory()() as session:
+        service = RunService(
+            session, fake_resolve, "refresh", Source(), execute, supervisor=ExecutionSupervisor(),
+        )
+        message = _request(tenant, "030")
+        started = await service.start(message, tenant.tenant_id)
+        async for _ in started.events:
+            pass
+        assert (await service.start(message, tenant.tenant_id)).run_id == started.run_id
+        snapshots = await session.scalars(sa.select(RunRecord.snapshot_id).where(
+            RunRecord.tenant_id == tenant.tenant_id, RunRecord.id.in_([first, started.run_id]),
+        ))
+        original, refreshed = snapshots
+        assert original == refreshed and started.run_id != first
+    assert transactions == [False, False] and len(fake_resolve.calls) == requests + 2
+    assert sum("learning" in call.args[0] for call in parse.call_args_list) == 2
+    assert (await _policy_json(started.run_id))["learning"] == asdict(learning)
+    (model,) = provider.requests
+    assert "Use English (en-US)" in str(model.messages[0].content)
+    assert any(item.content == message.message.text for item in model.messages)
+
+
+@pytest.mark.parametrize("invalid", ["learning", "capacity", "webchat", "compaction"])
+async def test_invalid_admission_settings_preserve_error_priority(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, invalid: str,
+) -> None:
+    groups = {
+        "learning": {"retrieval_preference_items": -1}, "capacity": {"max_open_runs_per_user": 0},
+        "webchat": {"conversation_retention_days": -1}, "compaction": {"history_budget_tokens": -1},
+    }
+    document: dict[str, object] = {}
+    for group, values in groups.items():
+        document[group] = values
+        if group == invalid:
+            break
+
+    class Source:
+        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+            return PlatformSettingsSnapshot(revision=1, settings=document)
+
+    conversation = await _seed_conversation(tenant, entry_id=ENTRY_ID)
+    request = _continuation_request(tenant, conversation)
+    async with get_session_factory()() as session:
+        service = RunService(session, fake_resolve, "errors", Source(), supervisor=ExecutionSupervisor())
+        if invalid in ("capacity", "webchat"):
+            with pytest.raises(AppError) as caught:
+                await service.start(request, tenant.tenant_id)
+            assert caught.value.code == ErrorCode.PLATFORM_SETTINGS_UNAVAILABLE
+            assert isinstance(caught.value.__cause__, PlatformSettingsError)
+            assert invalid in str(caught.value.__cause__)
+        else:
+            expected = CompactionConfigError if invalid == "compaction" else PlatformSettingsError
+            with pytest.raises(expected) as err:
+                await service.start(request, tenant.tenant_id)
+            if invalid == "learning":
+                assert invalid in str(err.value)
 
 
 async def test_e20_new_run_freezes_nine_execution_leaves(

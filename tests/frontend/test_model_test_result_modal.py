@@ -8,22 +8,16 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-FRONTEND = ROOT / "apps/console-platform/frontend"
-SRC = FRONTEND / "src"
+from tests.frontend.toolchain import SRC, compile_tsx, toolchain_problem
+
 MODULE = SRC / "modules/model-management"
 DETAIL_TSX = MODULE / "ModelDetailSideSheet.tsx"
 PAGE_TSX = MODULE / "ModelPage.tsx"
 LOCALES = SRC / "locales"
-
-ESBUILD = FRONTEND / "node_modules/.bin/esbuild"
-NODE = shutil.which("node")
 
 REQUIRED_KEYS = (
     "common.close",
@@ -46,38 +40,6 @@ def _read(path: Path) -> str:
 def _compact(source: str) -> str:
     stripped = re.sub(r"//[^\n]*", "", re.sub(r"/\*[\s\S]*?\*/", "", source))
     return re.sub(r"\s+", "", stripped)
-
-
-def _toolchain_problem() -> str | None:
-    if NODE is None:
-        return "node 不在 PATH（本用例需要真实执行前端编译产物）"
-    if not ESBUILD.exists():
-        return f"缺少 {ESBUILD}；先跑 npm --prefix apps/console-platform/frontend ci 再执行本用例"
-    return None
-
-
-def _compile_tsx(source: Path, outfile: Path) -> str:
-    completed = subprocess.run(
-        [
-            str(ESBUILD),
-            str(source),
-            "--bundle",
-            "--format=esm",
-            "--loader:.tsx=tsx",
-            f"--outfile={outfile}",
-            "--external:react",
-            "--external:react-dom",
-            "--external:react-i18next",
-            "--external:react-router-dom",
-            "--external:@douyinfe/semi-ui",
-            "--external:@douyinfe/semi-ui/lib/es/form",
-            "--external:@douyinfe/semi-icons",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, f"编译失败 {source.name}：{completed.stderr}"
-    return outfile.read_text(encoding="utf-8")
 
 
 def test_result_modal_has_summary_scope_rows_and_footer() -> None:
@@ -121,11 +83,10 @@ def test_result_labels_carry_key_and_name() -> None:
 
 
 def test_result_modal_compiles_to_real_typescript_artifact(tmp_path: Path) -> None:
-    problem = _toolchain_problem()
-    if problem is not None:
+    if (problem := toolchain_problem()) is not None:
         pytest.skip(problem)
 
-    artifact = _compile_tsx(DETAIL_TSX, tmp_path / "model-detail.mjs")
+    artifact = compile_tsx(DETAIL_TSX, tmp_path / "model-detail.mjs")
     for token in (
         "model-test-summary",
         "model-test-result",

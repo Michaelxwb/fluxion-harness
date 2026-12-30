@@ -18,6 +18,8 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -39,7 +41,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tests.acceptance.console_auth_flow.environment import (
     _base_env,
-    stop_auth_stack,
     wait_ready,
 )
 from tests.acceptance.task_schedule.environment import (
@@ -734,115 +735,78 @@ def _run_self_check(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-async def _account_exists(username: str) -> bool:
+@asynccontextmanager
+async def _cli_console(
+    root: Path, phase: str, tenant: str, database_url: str, redis_url: str
+) -> AsyncIterator[tuple[ServiceProcess, Path]]:
+    log_dir = root / f"logs-{phase}"
+    log_dir.mkdir()
+    service = ServiceProcess(
+        name=f"console-s07-{phase}",
+        module="muad_console_platform.main",
+        port=free_port(),
+        env=_console_env(database_url, redis_url, root, log_dir, tenant),
+        log_path=root / f"console-s07-{phase}.stdout.log",
+    )
+    try:
+        service.start()
+        await wait_ready(f"{service.url}/healthz")
+        yield service, log_dir
+    finally:
+        service.stop()
+
+
+async def _create_cli_admin(tenant: str, username: str, database_url: str) -> None:
+    created = _run_cli(
+        "create-admin", "--username", username, "--password", CLI_ADMIN_PASSWORD,
+        "--role", "ADMIN", "--tenant", tenant, database_url=database_url,
+    )
+    assert created.returncode == 0, created.stderr
+    assert created.stdout.strip() == f"created console account {username} role=ADMIN tenant={tenant}"
+    assert await _tenant_account_count(tenant) == 1
+    short_username = f"cli-short-{uuid.uuid4().hex[:8]}"
+    short = _run_cli(
+        "create-admin", "--username", short_username, "--password", "short", "--tenant", tenant,
+        database_url=database_url,
+    )
+    assert short.returncode == 2, short.stderr
+    assert "at least 12 characters" in short.stderr
     async with get_session_factory()() as session:
-        found = await session.scalar(
-            sa.select(sa.func.count())
-            .select_from(ConsoleAccount)
-            .where(ConsoleAccount.username == username)
-        )
-        return int(found or 0) > 0
+        assert await session.scalar(
+            sa.select(ConsoleAccount.id).filter_by(tenant_id=tenant, username=short_username)
+        ) is None, "短密码不得写库"
+    assert await _tenant_account_count(tenant) == 1
 
 
-async def test_s07_cli_create_admin_and_startup_warning(tmp_path: Path) -> None:
-    """[S-07] 该租户无账号启动 → 告警落盘；`create-admin` 建档 → 重启告警消失且新账号可登录。
-
-    缺席断言的可信度来自同构对照：两次启动的进程形态、环境、租户完全一致，唯一差异是「该租户
-    是否已有账号」；第一次已证明这条落盘链路会产出该记录，重启前又先回读账号数 = 1，故第二次
-    的「无记录」可归因于账号存在，而非链路静默失效。
-    """
-
+async def test_s07_cli_create_admin_and_startup_warning(tmp_path: Path, auth: AuthContext) -> None:
+    """[S-07] 别的租户已有账号时，自己的首次启动仍告警，建档并重启后告警消失且可登录。"""
     settings = SharedSettings()
     database_url = require("DATABASE_URL", settings.database_url)
     redis_url = require("REDIS_URL", settings.redis_url)
     tenant = f"auth-cli-{uuid.uuid4()}"
     username = f"cli-admin-{uuid.uuid4().hex[:8]}"
-    logs_before = tmp_path / "logs-before"
-    logs_after = tmp_path / "logs-after"
-    logs_before.mkdir(parents=True, exist_ok=True)
-    logs_after.mkdir(parents=True, exist_ok=True)
-    processes: list[ServiceProcess] = []
+    assert auth.tenant_id != tenant and await _tenant_account_count(auth.tenant_id) > 0
     try:
-        # 1) 该租户尚无账号：真实 lifespan 自检必须把告警写进 logging-kit 的落盘文件
-        first = ServiceProcess(
-            name="console-s07-before",
-            module="muad_console_platform.main",
-            port=free_port(),
-            env=_console_env(database_url, redis_url, tmp_path, logs_before, tenant),
-            log_path=tmp_path / "console-s07-before.stdout.log",
-        )
-        processes.append(first)
-        first.start()
-        await wait_ready(f"{first.url}/healthz")
-        assert await _tenant_account_count(tenant) == 0, "前置：该租户必须无账号"
-        record = await _wait_for_record(logs_before, NO_ACCOUNT_WARNING)
-        assert record is not None, (
-            f"{_service_log_path(logs_before)} 未记录无账号告警；"
-            f"实际记录={_service_log_records(logs_before)}"
-        )
-        assert record["level"] == "WARNING"
-        assert record["service"] == CONSOLE_SERVICE
-        first.stop()
-
-        # 2) CLI 建档：exit 0 且 stdout 文案与 design 完全一致
-        created = _run_cli(
-            "create-admin",
-            "--username",
-            username,
-            "--password",
-            CLI_ADMIN_PASSWORD,
-            "--role",
-            "ADMIN",
-            "--tenant",
-            tenant,
-            database_url=database_url,
-        )
-        assert created.returncode == 0, created.stderr
-        assert created.stdout.strip() == f"created console account {username} role=ADMIN tenant={tenant}"
-        assert await _tenant_account_count(tenant) == 1
-
-        # 3) 短密码：exit 2 且不发起 DB 写入
-        short_username = f"cli-short-{uuid.uuid4().hex[:8]}"
-        short = _run_cli(
-            "create-admin",
-            "--username",
-            short_username,
-            "--password",
-            "short",
-            "--tenant",
-            tenant,
-            database_url=database_url,
-        )
-        assert short.returncode == 2, short.stderr
-        assert "at least 12 characters" in short.stderr
-        assert await _account_exists(short_username) is False, "短密码不得写库"
-
-        # 4) 建档后重启：告警消失（同构对照），且新账号真实可登录
-        second = ServiceProcess(
-            name="console-s07-after",
-            module="muad_console_platform.main",
-            port=free_port(),
-            env=_console_env(database_url, redis_url, tmp_path, logs_after, tenant),
-            log_path=tmp_path / "console-s07-after.stdout.log",
-        )
-        processes.append(second)
-        second.start()
-        await wait_ready(f"{second.url}/healthz")
-        await asyncio.sleep(3.0)  # 缺席宽限期：覆盖实测落盘延迟
-        assert await _tenant_account_count(tenant) == 1, "缺席断言的前提：该租户此时已有账号"
-        messages = [entry.get("message") for entry in _service_log_records(logs_after)]
-        assert NO_ACCOUNT_WARNING not in messages, f"已有账号时不得再告警：{messages}"
-
-        async with httpx.AsyncClient(base_url=second.url, timeout=10.0) as client:
-            login_response = await client.post(
-                "/api/v1/auth/login",
-                json={"username": username, "password": CLI_ADMIN_PASSWORD},
-                headers={"X-Tenant-Id": tenant},
-            )
-        assert login_response.status_code == 200, login_response.text
-        assert login_response.json()["data"]["role"] == "ADMIN"
+        async with _cli_console(tmp_path, "before", tenant, database_url, redis_url) as (_, logs):
+            assert await _tenant_account_count(tenant) == 0
+            record = await _wait_for_record(logs, NO_ACCOUNT_WARNING)
+            assert record is not None, f"{_service_log_path(logs)} 未记录无账号告警"
+            assert record["level"] == "WARNING" and record["service"] == CONSOLE_SERVICE
+        await _create_cli_admin(tenant, username, database_url)
+        async with _cli_console(tmp_path, "after", tenant, database_url, redis_url) as (second, logs):
+            await asyncio.sleep(3.0)  # 既有落盘延迟宽限期
+            assert await _tenant_account_count(tenant) == 1
+            messages = [entry.get("message") for entry in _service_log_records(logs)]
+            assert NO_ACCOUNT_WARNING not in messages
+            async with httpx.AsyncClient(base_url=second.url, timeout=10.0) as client:
+                result = await client.post(
+                    "/api/v1/auth/login",
+                    json={"username": username, "password": CLI_ADMIN_PASSWORD},
+                    headers={"X-Tenant-Id": tenant},
+                )
+            assert result.status_code == 200
+            assert result.json()["data"]["role"] == "ADMIN"
     finally:
-        stop_auth_stack(processes)
         clear_engine_caches()
         _purge_tenant(tenant)
 

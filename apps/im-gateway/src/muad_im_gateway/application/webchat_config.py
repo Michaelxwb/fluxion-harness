@@ -17,10 +17,10 @@ import hashlib
 import json
 from dataclasses import dataclass
 
+from muad_contracts.platform_settings import PlatformSettingsClient, PlatformSettingsSnapshot
 from muad_contracts.webchat import WebchatClientConfig
 
 from .platform_settings import resolve_platform_settings
-from .ports import PlatformSettingsClient, PlatformSettingsSnapshot
 
 #: 传输指纹长度（十六进制摘要前缀）：够区分版本，又不把任何原始内部值带进响应。
 TRANSPORT_FINGERPRINT_HEX_LENGTH = 16

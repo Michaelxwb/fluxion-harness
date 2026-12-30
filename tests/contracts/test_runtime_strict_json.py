@@ -12,13 +12,16 @@ from muad_agent_worker.application.submissions import (
     TaskSubmissionService,
     submission_fingerprint,
 )
+from muad_agent_worker.infrastructure.models.task_submission import UNIQUE_SUBMISSION_INDEX
 from muad_api import AppError, install_api_foundation
+from muad_common.db_errors import is_unique_violation
 from muad_contracts import CreateTaskRequest, enums
 from muad_contracts.canonical import NonCanonicalJsonError, canonical_json
 from muad_contracts.enums import CompletionMode, RunStatus
 from muad_contracts.tool_runtime import ToolResultRequest
 from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
 
@@ -178,21 +181,19 @@ async def test_b02_pg_replay_conflicts_and_unique_scope(async_tool_database) -> 
             fingerprint=fingerprint,
         )
         assert replay.response_json == first.response_json
-        for field, value in (
-            ("actor_user_id", uuid4()),
-            ("input", {"different": True}),
-            ("snapshot_hash", "sha256:" + "2" * 64),
-        ):
-            changed = request.model_copy(update={field: value})
-            with pytest.raises(AppError, match="IDEMPOTENCY_MISMATCH"):
-                await service.find_replay(
-                    tenant_id=request.tenant_id,
-                    idempotency_key=request.idempotency_key,
-                    endpoint=SubmissionEndpoint.TASKS,
-                    fingerprint=_fingerprint(changed),
-                )
-        changed = request.model_copy(deep=True)
-        changed.runtime_operation.completion_mode = CompletionMode.DETACH
+        await _check_replay_scope(service, request, fingerprint)
+        await _check_receipt_collision(session, service, request)
+
+
+async def _check_replay_scope(
+    service: TaskSubmissionService, request: CreateTaskRequest, fingerprint: str,
+) -> None:
+    for field, value in (
+        ("actor_user_id", uuid4()),
+        ("input", {"different": True}),
+        ("snapshot_hash", "sha256:" + "2" * 64),
+    ):
+        changed = request.model_copy(update={field: value})
         with pytest.raises(AppError, match="IDEMPOTENCY_MISMATCH"):
             await service.find_replay(
                 tenant_id=request.tenant_id,
@@ -200,37 +201,59 @@ async def test_b02_pg_replay_conflicts_and_unique_scope(async_tool_database) -> 
                 endpoint=SubmissionEndpoint.TASKS,
                 fingerprint=_fingerprint(changed),
             )
-        for tenant, endpoint in (
-            ("other", SubmissionEndpoint.TASKS),
-            (request.tenant_id, SubmissionEndpoint.EXECUTION_CANCEL),
-        ):
-            assert (
-                await service.find_replay(
-                    tenant_id=tenant,
-                    idempotency_key=request.idempotency_key,
-                    endpoint=endpoint,
-                    fingerprint=fingerprint,
-                )
-                is None
+    changed = request.model_copy(deep=True)
+    changed.runtime_operation.completion_mode = CompletionMode.DETACH
+    with pytest.raises(AppError, match="IDEMPOTENCY_MISMATCH"):
+        await service.find_replay(
+            tenant_id=request.tenant_id,
+            idempotency_key=request.idempotency_key,
+            endpoint=SubmissionEndpoint.TASKS,
+            fingerprint=_fingerprint(changed),
+        )
+    for tenant, endpoint in (
+        ("other", SubmissionEndpoint.TASKS),
+        (request.tenant_id, SubmissionEndpoint.EXECUTION_CANCEL),
+    ):
+        assert (
+            await service.find_replay(
+                tenant_id=tenant,
+                idempotency_key=request.idempotency_key,
+                endpoint=endpoint,
+                fingerprint=fingerprint,
             )
-            assert (
-                submission_fingerprint(
-                    endpoint=endpoint,
-                    tenant_id=tenant,
-                    actor_user_id=request.actor_user_id,
-                    action=request,
-                )
-                != fingerprint
+            is None
+        )
+        assert (
+            submission_fingerprint(
+                endpoint=endpoint,
+                tenant_id=tenant,
+                actor_user_id=request.actor_user_id,
+                action=request,
             )
-        # TASK-003 起，partial unique 的落败者不再把 IntegrityError 漏给调用方：
-        # 它读回赢家那一行，按指纹判定“重放”还是“冲突”。
-        with pytest.raises(AppError, match="IDEMPOTENCY_MISMATCH"):
+            != fingerprint
+        )
+
+
+async def _check_receipt_collision(
+    session: AsyncSession, service: TaskSubmissionService, request: CreateTaskRequest,
+) -> None:
+    # 创建入口对执行和回执共用一个保存点。冲突后回滚，再按指纹核实首次回执。
+    conflict = _fingerprint(request.model_copy(update={"input": {"x": 1}}))
+    with pytest.raises(IntegrityError) as caught:
+        async with session.begin_nested():
             await service.record_in(
                 tenant_id=request.tenant_id,
                 idempotency_key=request.idempotency_key,
                 endpoint=SubmissionEndpoint.TASKS,
                 actor_user_id=request.actor_user_id,
-                request_fingerprint=_fingerprint(request.model_copy(update={"input": {"x": 1}})),
+                request_fingerprint=conflict,
                 response={"wrong": True},
             )
-        await session.rollback()
+    assert is_unique_violation(caught.value, UNIQUE_SUBMISSION_INDEX)
+    with pytest.raises(AppError, match="IDEMPOTENCY_MISMATCH"):
+        await service.find_replay(
+            tenant_id=request.tenant_id,
+            idempotency_key=request.idempotency_key,
+            endpoint=SubmissionEndpoint.TASKS,
+            fingerprint=conflict,
+        )

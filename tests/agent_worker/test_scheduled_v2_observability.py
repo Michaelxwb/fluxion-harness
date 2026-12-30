@@ -15,8 +15,12 @@ import re
 import time
 from datetime import timedelta
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from muad_agent_worker import main as main_module
 from muad_agent_worker.application.terminal_tasks import TerminalChange, write_terminal
+from muad_agent_worker.infrastructure.models.runtime_operations import RuntimeResultOutbox
 from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.main import _task_state_gauges
 from muad_agent_worker.metrics import (
@@ -27,13 +31,18 @@ from muad_agent_worker.metrics import (
     _loop_ticks,
     record_loop_tick,
 )
+from muad_agent_worker.results.dispatcher import ResultDispatcher, ResultDispatchPolicy
 from muad_agent_worker.worker.supervision import LoopSupervisor
 from muad_api import render_metrics
-from muad_contracts import TerminalStatus
-from sqlalchemy import select, update
+from muad_contracts import ControlOutboxStatus, TerminalStatus
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from agent_worker.conftest import TenantContext
+from agent_worker.test_runtime_operation_races import _terminal
 from agent_worker.test_scheduled_v2_fire import SLOT, MaterialsClient, loop_for, materials_for, seed
+from tests.acceptance.runtime.conftest import _Server
+from tests.async_tool_helpers import seed_operation
 
 pytestmark = pytest.mark.integration
 
@@ -161,7 +170,7 @@ async def test_t032_terminal_duration_is_recorded_for_real_execution(
 async def test_t032_supervisor_restarts_a_crashed_loop() -> None:
     """循环抛异常退出：任务本身不被静默丢弃，监督器计数并重启。"""
     supervisor = LoopSupervisor(
-        check_interval_sec=0.01, restart_backoff_sec=0.01, shutdown_timeout_sec=1.0
+        check_interval_sec=5.0, restart_backoff_sec=0.01, shutdown_timeout_sec=1.0
     )
     attempts = 0
 
@@ -244,3 +253,84 @@ async def test_t032_shutdown_cancels_and_waits_for_loops() -> None:
 
     assert closed.is_set(), "关闭时没有等待循环收尾"
     _loop_ticks.pop(name, None)
+
+
+async def test_stalled_cleanup_loses_readiness_until_exclusive_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supervisor = LoopSupervisor(
+        check_interval_sec=0.005, restart_backoff_sec=0.02, shutdown_timeout_sec=0.04
+    )
+    release, cleaned, recovered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = 0
+
+    async def blocked() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+                cleaned.set()
+        else:
+            assert cleaned.is_set()
+            recovered.set()
+            await asyncio.Event().wait()
+
+    name = "test.cleanup"
+    supervisor.add(name, blocked, stale_after_sec=0.05)
+    monkeypatch.setattr(main_module.app.state, "loop_supervisor", supervisor, raising=False)
+    supervisor.start()
+    try:
+        async with asyncio.timeout(2):
+            while main_module.loop_readiness():
+                await asyncio.sleep(0.005)
+            assert attempts == 1 and not cleaned.is_set()
+            release.set()
+            await recovered.wait()
+            assert main_module.loop_readiness() and attempts == 2
+    finally:
+        release.set()
+        await supervisor.aclose()
+        _loop_ticks.pop(name, None)
+
+
+async def test_slow_result_batch_progress_survives_window(async_tool_database: AsyncEngine) -> None:
+    """真实 HTTP 回传总时长超过监督窗口，每次落库进展都能避免误杀。"""
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    for _ in range(6):
+        task, _, _ = await seed_operation(factory)
+        await _terminal(factory, task)
+    receipt_server = FastAPI()
+
+    @receipt_server.post("/internal/tool-results")
+    async def persist(payload: dict[str, object]) -> dict[str, object]:
+        await asyncio.sleep(0.08)
+        return {"data": {"event_id": payload["event_id"], "persisted": True}}
+
+    server = _Server(receipt_server)
+    url = server.start()
+    supervisor = LoopSupervisor(
+        check_interval_sec=0.01, restart_backoff_sec=0.01, shutdown_timeout_sec=1
+    )
+    sent = select(func.count()).select_from(RuntimeResultOutbox).where(
+        RuntimeResultOutbox.status == ControlOutboxStatus.SENT
+    )
+    try:
+        async with httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_connections=1)) as client:
+            dispatcher = ResultDispatcher(factory, client, url, policy=ResultDispatchPolicy(poll_sec=0.05))
+            supervisor.add("worker.results", dispatcher.run_forever, stale_after_sec=0.3)
+            supervisor.start()
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        async with factory() as session:
+                            if await session.scalar(sent) == 6:
+                                break
+                        await asyncio.sleep(0.05)
+                assert supervisor._loops[0].restarts == 0
+            finally:
+                await supervisor.aclose()
+    finally:
+        server.stop()

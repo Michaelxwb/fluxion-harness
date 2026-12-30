@@ -6,8 +6,8 @@ IM Gateway / 渠道探针）。崩溃与终态的判定**一律取自真实 PG �
 
 - **E-04 `lease → Reaper → CAS`**：真实 `SIGKILL` 掉持有租约的 Worker 子进程，租约过期后由
   另一个真实 Worker reclaim（`RECLAIMED` 事件 + `attempt` 递增 + 新 `lease_owner`）；并显式构造
-  「过期执行者晚到写入」的对照样本——走生产 `WorkerLoop.run_once` 的终态写路径（注入式
-  claimer/executor，行本身由生产 `TaskClaimer` 领取），断言租约守卫**拒绝**覆盖盘面，
+  「过期执行者晚到写入」的对照样本。用生产 `TaskClaimer` 领取后，分别验证执行前复核
+  不启动失约任务、已经开始的执行晚到时终态 CAS **拒绝**覆盖盘面，
   同一路径在有效租约下写成功（正对照，证明断言非空）。Run 侧（`FAILED(RUN_ABANDONED)`
   与会话释放）由既有真实套件 `tests/acceptance/runtime/test_multipod_recovery.py` 承接
   （引用不复制，argv 见 TASK-005 契约表）。
@@ -42,6 +42,7 @@ from typing import Any, cast
 import httpx
 import pytest
 import sqlalchemy as sa
+from muad_agent_worker.infrastructure.models.task import TaskExecution
 from muad_agent_worker.worker.claimer import TaskClaimer
 from muad_agent_worker.worker.service import WorkerLoop
 from muad_common import SharedSettings
@@ -281,10 +282,10 @@ def _sigkill(process: ServiceProcess) -> None:
 class _FixedClaimer:
     """把「已由生产 `TaskClaimer` 领到的行」交给 `run_once`：不重复实现 claim 语义。"""
 
-    def __init__(self, task: Any) -> None:
+    def __init__(self, task: TaskExecution) -> None:
         self._task = task
 
-    async def claim_one(self, instance_id: str, *, now: datetime | None = None) -> Any:
+    async def claim_one(self, instance_id: str, *, now: datetime | None = None) -> TaskExecution:
         return self._task
 
 
@@ -295,15 +296,15 @@ class _ResultExecutor:
         self._result = result
         self.calls = 0
 
-    async def execute(self, task: Any) -> dict[str, Any]:
+    async def execute(self, task: TaskExecution) -> dict[str, Any]:
         self.calls += 1
         return {"status": "SUCCEEDED", "result": self._result, "stderr": "", "exit_code": 0}
 
 
-def _claim_in_process(task_id: uuid.UUID, instance_id: str, *, lease_sec: int) -> Any:
+def _claim_in_process(task_id: uuid.UUID, instance_id: str, *, lease_sec: int) -> TaskExecution:
     """用生产 `TaskClaimer` 单次领取指定行；领到别的行即失败（共享库里有本用例之外的可领残留）。"""
 
-    async def claim() -> Any:
+    async def claim() -> TaskExecution:
         engine = create_async_engine(_database_url())
         try:
             factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -320,15 +321,11 @@ def _claim_in_process(task_id: uuid.UUID, instance_id: str, *, lease_sec: int) -
 
 
 def _run_terminal_write(
-    task: Any, *, instance_id: str, result: dict[str, Any], lease_sec: int
-) -> Any:
-    """走生产 `WorkerLoop.run_once` 的终态写路径（`_handle_success`/`_mark_cancelled` 同一条 CAS 守卫）。
+    task: TaskExecution, *, instance_id: str, result: dict[str, Any], lease_sec: int, stale: bool = False
+) -> uuid.UUID | None:
+    """过期领取不得启动执行器。另向生产收尾路径注入已经在途的执行结果，验证第二道守卫。"""
 
-    返回 `run_once` 的返回值（被处理行的 id）：非 None 说明「执行结束 → 写终态」整条路径确实
-    跑完了，而不是被提前跳过；执行器调用次数同批断言。
-    """
-
-    async def run() -> Any:
+    async def run() -> uuid.UUID | None:
         engine = create_async_engine(_database_url())
         try:
             factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -337,13 +334,20 @@ def _run_terminal_write(
                 factory,
                 SharedSettings(task_lease_sec=lease_sec, task_heartbeat_sec=RECOVERY_HEARTBEAT_SEC),
                 executor=executor,
-                claimer=cast(Any, _FixedClaimer(task)),
+                claimer=cast(TaskClaimer, _FixedClaimer(task)),
                 instance_id=instance_id,
             )
-            outcome = await loop.run_once()
+            try:
+                outcome = await loop.run_once()
+                if stale:
+                    assert executor.calls == 0, "失效的领取不应再次执行"
+                    await loop._handle_success(task, result, now=None)
+                else:
+                    assert executor.calls == 1, "有效的领取必须执行一次"
+            finally:
+                await loop.aclose()
         finally:
             await engine.dispose()
-        assert executor.calls == 1, "执行器没有被调用：终态写路径没有真正跑起来"
         return outcome
 
     return run_async(run)
@@ -445,6 +449,37 @@ def _grant_crash_retry_budget(task_id: uuid.UUID, *, attempts: int = 3) -> None:
     run_db(update)
 
 
+def _assert_lease_write_guards(fresh_task: TaskExecution, stale_task: TaskExecution) -> None:
+    fresh_id, stale_id = fresh_task.id, stale_task.id
+    # 正对照：同一条终态写路径在有效租约下**确实会写**（否则下面的拒绝可能是空断言）。
+    assert (
+        _run_terminal_write(
+            fresh_task, instance_id=FRESH_OWNER, result={"probe": "fresh"}, lease_sec=FRESH_LEASE_SEC
+        )
+        == fresh_id
+    )
+    fresh_row = _await_status(fresh_id, "COMPLETED", timeout_sec=TERMINAL_TIMEOUT_SEC)
+    assert fresh_row["result_json"] == {"probe": "fresh"}
+    assert fresh_row["attempt"] == 1 and fresh_row["lease_owner"] is None
+
+    # 负例一：租约过期但行仍 RUNNING 仍归属过期执行者 —— 唯一失效的条件就是租约到期。
+    stale_row = _await_lease_expired(stale_id, timeout_sec=STALE_LEASE_SEC + 30.0)
+    assert stale_row["status"] == "RUNNING" and stale_row["lease_owner"] == STALE_OWNER, (
+        f"样本前置换状态不成立（唯一失效的条件应是租约到期）：{stale_row}"
+    )
+    assert (
+        _run_terminal_write(
+            stale_task, instance_id=STALE_OWNER, result={"probe": "stale"}, lease_sec=STALE_LEASE_SEC,
+            stale=True,
+        )
+        == stale_id
+    )
+    after = cast(dict[str, Any], read_task_row(stale_id))
+    assert after == stale_row, f"租约守卫失效：过期执行者覆盖了盘面 {stale_row} → {after}"
+    assert count_task_events(stale_id, "COMPLETED") == 0
+    assert count_task_events(stale_id, "CANCELLED") == 0
+
+
 def _stale_write_control_sample(
     live_stack: DfxStack,
     http: httpx.Client,
@@ -474,32 +509,7 @@ def _stale_write_control_sample(
     stale_task = _claim_in_process(stale_id, STALE_OWNER, lease_sec=STALE_LEASE_SEC)
     fresh_task = _claim_in_process(fresh_id, FRESH_OWNER, lease_sec=FRESH_LEASE_SEC)
 
-    # 正对照：同一条终态写路径在有效租约下**确实会写**（否则下面的拒绝可能是空断言）。
-    assert (
-        _run_terminal_write(
-            fresh_task, instance_id=FRESH_OWNER, result={"probe": "fresh"}, lease_sec=FRESH_LEASE_SEC
-        )
-        == fresh_id
-    )
-    fresh_row = _await_status(fresh_id, "COMPLETED", timeout_sec=TERMINAL_TIMEOUT_SEC)
-    assert fresh_row["result_json"] == {"probe": "fresh"}
-    assert fresh_row["attempt"] == 1 and fresh_row["lease_owner"] is None
-
-    # 负例一：租约过期但行仍 RUNNING 仍归属过期执行者 —— 唯一失效的条件就是租约到期。
-    stale_row = _await_lease_expired(stale_id, timeout_sec=STALE_LEASE_SEC + 30.0)
-    assert stale_row["status"] == "RUNNING" and stale_row["lease_owner"] == STALE_OWNER, (
-        f"样本前置换状态不成立（唯一失效的条件应是租约到期）：{stale_row}"
-    )
-    assert (
-        _run_terminal_write(
-            stale_task, instance_id=STALE_OWNER, result={"probe": "stale"}, lease_sec=STALE_LEASE_SEC
-        )
-        == stale_id
-    )
-    after = cast(dict[str, Any], read_task_row(stale_id))
-    assert after == stale_row, f"租约守卫失效：过期执行者覆盖了盘面 {stale_row} → {after}"
-    assert count_task_events(stale_id, "COMPLETED") == 0
-    assert count_task_events(stale_id, "CANCELLED") == 0
+    _assert_lease_write_guards(fresh_task, stale_task)
 
     # 存活 Worker 空出手来后按 lease 过期 reclaim 这一行并重新领取（产生新终态）。
     _await_status(blocker_id, "COMPLETED", timeout_sec=TERMINAL_TIMEOUT_SEC)
@@ -516,6 +526,7 @@ def _stale_write_control_sample(
             instance_id=STALE_OWNER,
             result={"probe": "stale-overwrite"},
             lease_sec=STALE_LEASE_SEC,
+            stale=True,
         )
         == stale_id
     )

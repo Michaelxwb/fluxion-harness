@@ -10,22 +10,28 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-from muad_agent_core.tools import ToolCall, ToolEffect, ToolRegistry
-from muad_agent_runtime.application.attachments import archive_tools
-from muad_agent_runtime.application.attachments.archive_tools import (
-    CREATE_ARCHIVE_TOOL,
-    ArchiveToolError,
-    ArchiveToolSet,
-    archive_files,
-    build_archive,
-    validate_member_path,
+from muad_agent_core.tools import ToolCall, ToolCapability, ToolEffect, ToolRegistry
+from muad_agent_runtime.application.attachments.archive_tools import ArchiveToolSet
+from muad_agent_runtime.application.attachments.output_service import (
+    MAX_OUTPUT_BYTES,
+    OutputArtifactWriter,
+    OutputScope,
 )
-from muad_agent_runtime.application.attachments.output_service import OutputArtifactWriter, OutputScope
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
-from muad_agent_runtime.application.attachments.tools import AttachmentToolError, AttachmentToolSet
+from muad_agent_runtime.application.attachments.tools import AttachmentToolSet
 from muad_agent_runtime.application.executor import ExecutorRunContext, ToolCallRecorder
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact
+from muad_agent_tools.runtime import archive as archive_tools
+from muad_agent_tools.runtime.archive import (
+    CREATE_ARCHIVE_TOOL,
+    ArchiveToolError,
+    archive_files,
+    build_archive,
+    prepare_archive,
+    validate_member_path,
+)
+from muad_agent_tools.shared.attachments import AttachmentToolError
 from muad_console_platform.infrastructure.skill_validator import validated_package
 from muad_contracts.platform_settings import ToolResultSettings
 
@@ -59,7 +65,7 @@ FILES = [
 
 
 def test_archive_contains_only_explicit_files_and_preserves_bytes() -> None:
-    data = build_archive(archive_files(FILES))
+    _, data = prepare_archive(FILES, max_bytes=MAX_OUTPUT_BYTES)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         assert archive.namelist() == [item["path"] for item in FILES]
         assert archive.testzip() is None
@@ -74,13 +80,13 @@ def test_archive_contains_only_explicit_files_and_preserves_bytes() -> None:
 )
 def test_invalid_archive_paths_are_rejected(path: str) -> None:
     with pytest.raises(ArchiveToolError, match="路径"):
-        archive_files([{"path": path, "content": "x"}])
+        archive_files([{"path": path, "content": "x"}], max_bytes=MAX_OUTPUT_BYTES)
 
 
 @pytest.mark.parametrize("paths", [["a", "a"], ["a", "a/b"], ["a/b", "a"]])
 def test_duplicate_or_conflicting_archive_paths_are_rejected(paths: list[str]) -> None:
     with pytest.raises(ArchiveToolError) as error:
-        archive_files([{"path": path, "content": "x"} for path in paths])
+        archive_files([{"path": path, "content": "x"} for path in paths], max_bytes=MAX_OUTPUT_BYTES)
     assert error.value.code == "ARCHIVE_PATH_CONFLICT"
 
 
@@ -95,18 +101,40 @@ def test_duplicate_or_conflicting_archive_paths_are_rejected(paths: list[str]) -
 )
 def test_invalid_file_inputs_are_rejected(files: object) -> None:
     with pytest.raises(ArchiveToolError):
-        archive_files(files)
+        archive_files(files, max_bytes=MAX_OUTPUT_BYTES)
 
 
-def test_archive_limits_use_utf8_bytes_and_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(archive_tools, "ARCHIVE_BYTES_LIMIT", 5)
+def test_archive_limits_use_utf8_bytes_and_count() -> None:
     with pytest.raises(ArchiveToolError) as error:
-        archive_files([{"path": "a", "content": "你好"}])
+        archive_files([{"path": "a", "content": "你好"}], max_bytes=5)
     assert error.value.code == "ARCHIVE_TOO_LARGE"
     with pytest.raises(ArchiveToolError):
-        build_archive(archive_files([{"path": "a", "content": ""}]))
+        build_archive(archive_files([{"path": "a", "content": ""}], max_bytes=5), max_bytes=5)
     with pytest.raises(ArchiveToolError):
-        archive_files([{"path": "a", "content": ""}, {"path": "b", "content": ""}], max_files=1)
+        archive_files([{"path": "a", "content": ""}, {"path": "b", "content": ""}], max_files=1, max_bytes=5)
+
+
+async def test_archive_uses_the_same_frozen_file_limit_before_storage(tmp_path: Path) -> None:
+    root = tmp_path / "unwritten"
+    writer = OutputArtifactWriter(
+        artifact_root=root, session_factory=get_session_factory,
+        scope=OutputScope("tenant", uuid.uuid4(), uuid.uuid4()),
+    )
+    tools = ArchiveToolSet(writer, receipt_limit_bytes=TOOL_RESULT_ARTIFACT_BYTES, max_archive_files=1)
+    registry = ToolRegistry()
+    tools.register(registry)
+    archive = registry.get(CREATE_ARCHIVE_TOOL)
+    assert archive.input_schema["properties"]["files"]["maxItems"] == 1
+    assert archive.capabilities == {ToolCapability.ATTACHMENT_WRITE}
+    assert archive.write_targets is not None and archive.write_targets({}) == {"archive"}
+    assert archive.handler is not None
+    with pytest.raises(ArchiveToolError) as caught:
+        await archive.handler(
+            {"filename": "demo.zip", "files": FILES[:2]},
+            call=ToolCall(call_id="limit", name=CREATE_ARCHIVE_TOOL),
+        )
+    assert caught.value.code == "ARCHIVE_FILES_INVALID"
+    assert not root.exists()
 
 
 async def test_archive_tool_persists_a_real_run_owned_zip(tenant: TenantContext, tmp_path: Path) -> None:
@@ -246,7 +274,9 @@ def test_member_path_is_normalized_to_nfc() -> None:
     assert validate_member_path(nfd) == validate_member_path(nfc) == nfc
 
     with pytest.raises(ArchiveToolError) as exc:
-        archive_files([{"path": nfc, "content": "a"}, {"path": nfd, "content": "b"}])
+        archive_files(
+            [{"path": nfc, "content": "a"}, {"path": nfd, "content": "b"}], max_bytes=MAX_OUTPUT_BYTES,
+        )
 
     assert exc.value.code == "ARCHIVE_PATH_CONFLICT"
 
@@ -258,7 +288,10 @@ def test_case_colliding_member_paths_are_rejected() -> None:
     而作者无从察觉。在创建时报错，作者改个名字即可。
     """
     with pytest.raises(ArchiveToolError) as exc:
-        archive_files([{"path": "README.md", "content": "a"}, {"path": "readme.md", "content": "b"}])
+        archive_files(
+            [{"path": "README.md", "content": "a"}, {"path": "readme.md", "content": "b"}],
+            max_bytes=MAX_OUTPUT_BYTES,
+        )
 
     assert exc.value.code == "ARCHIVE_PATH_CONFLICT"
     assert "大小写冲突" in exc.value.message
@@ -281,7 +314,7 @@ def test_invisible_and_blank_path_segments_are_rejected(path: str) -> None:
     文件名**看起来是** `gnp.png`、字节顺序其实是 `gnp`，是典型的显示欺骗；纯空白段则是异常成员名。
     """
     with pytest.raises(ArchiveToolError) as exc:
-        archive_files([{"path": path, "content": "x"}])
+        archive_files([{"path": path, "content": "x"}], max_bytes=MAX_OUTPUT_BYTES)
 
     assert exc.value.code == "ARCHIVE_PATH_INVALID"
 
@@ -296,7 +329,7 @@ def test_utf8_capped_reassembles_multi_chunk_content(monkeypatch: pytest.MonkeyP
     """
     monkeypatch.setattr(archive_tools, "_ENCODE_CHUNK_CHARS", 2)
 
-    files = archive_files([{"path": "a", "content": "你好世界\U0001f389"}])
+    files = archive_files([{"path": "a", "content": "你好世界\U0001f389"}], max_bytes=MAX_OUTPUT_BYTES)
 
     assert files[0].data == "你好世界\U0001f389".encode("utf-8")
 
@@ -318,11 +351,10 @@ def test_oversized_content_is_not_fully_encoded(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(archive_tools, "_utf8", counting_utf8)
     monkeypatch.setattr(archive_tools, "_ENCODE_CHUNK_CHARS", 10)
-    monkeypatch.setattr(archive_tools, "ARCHIVE_BYTES_LIMIT", 300)
 
     # 字符 200（逃过快路径）但字节 600（远超上限）
     with pytest.raises(ArchiveToolError) as error:
-        archive_files([{"path": "a", "content": "文" * 200}])
+        archive_files([{"path": "a", "content": "文" * 200}], max_bytes=300)
 
     assert error.value.code == "ARCHIVE_TOO_LARGE"
     assert 0 < encoded < 200, "必须真的编码了，但要在把整段编码完之前就停下"
@@ -441,9 +473,10 @@ def test_packed_archive_reads_back_with_the_same_member_names() -> None:
         [
             {"path": "docs/说明.md", "content": "内容一"},
             {"path": "scripts/notes.txt", "content": "plain text"},
-        ]
+        ],
+        max_bytes=MAX_OUTPUT_BYTES,
     )
-    rendered = render_archive_text(build_archive(files))
+    rendered = render_archive_text(build_archive(files, max_bytes=MAX_OUTPUT_BYTES))
 
     assert "共 2 个成员（可读文本 2 个" in rendered, rendered
     assert "- docs/说明.md · " in rendered

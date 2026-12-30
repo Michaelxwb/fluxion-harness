@@ -31,10 +31,11 @@ from muad_agent_core.prompt import (
 )
 from muad_contracts import ScheduleWindow, SessionTarget, TriggerType
 from muad_logging import get_logger
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.models.task import TaskExecution, TaskSchedule, TaskScheduleRevision
+from ..schedule_read import schedule_revision_on
 from .errors import AgenticError
 from .memory import frozen_memory_message
 from .session_context import (
@@ -82,15 +83,7 @@ async def _schedule_state(
             TaskSchedule.id, TaskSchedule.name, TaskSchedule.last_result_json,
             TaskSchedule.scratch_json, TaskSchedule.scratch_revision, TaskScheduleRevision.timezone,
         )
-        .outerjoin(
-            TaskScheduleRevision,
-            and_(
-                TaskScheduleRevision.id == task.schedule_revision_id,
-                TaskScheduleRevision.schedule_id == TaskSchedule.id,
-                TaskScheduleRevision.tenant_id == TaskSchedule.tenant_id,
-                TaskScheduleRevision.is_deleted.is_(False),
-            ),
-        )
+        .outerjoin(TaskScheduleRevision, schedule_revision_on(task.schedule_revision_id))
         .where(
             TaskSchedule.id == task.schedule_id,
             TaskSchedule.tenant_id == task.tenant_id,

@@ -68,7 +68,7 @@ export const Upload = () => null;
 """
 
 ENTRY = """export * from '__STREAM__';
-export { setChatContextId } from '__AUTH_SCOPE__';
+export { setChatContextId, onChatUnauthorized } from '__AUTH_SCOPE__';
 """
 
 HARNESS_JS = r"""
@@ -110,9 +110,11 @@ globalThis.fetch = async (url, init) => {
   return responses.shift() ?? responseOf([]);
 };
 
+const ready = 'event: ready\ndata: {}\n\n';
+const dto = (seq) => ({ id: 'n-' + seq, seq, conversation_id: 'c', run_id: 'r', read_at: null });
 const frameOf = (seq, unread) =>
   `id: ${seq}\nevent: notification\ndata: ${JSON.stringify({
-    notification: { id: `n-${seq}`, seq },
+    notification: dto(seq),
     unread_count: unread
   })}\n\n`;
 
@@ -124,19 +126,18 @@ const collect = (options = {}) => {
   const handle = port.open(
     options.afterSeq ?? 3,
     {
-      onOpen: () => { seen.opened += 1; },
+      onReady: () => { seen.opened += 1; },
       onNotification: (notification, unread) => {
         seen.notifications.push({ seq: notification.seq, unread });
       },
       onError: (error) => { seen.errors.push(error instanceof Error ? error.message : String(error)); }
-    },
-    { snapshotReady: options.snapshotReady ?? true }
+    }
   );
   return { seen, handle };
 };
 
 setChatContextId(CONTEXT);
-responses = [responseOf([frameOf(5, 2), ': heartbeat\n\n', frameOf(6, 3)])];
+responses = [responseOf([ready.slice(0,-2), ready.slice(-2), frameOf(5, 2), ': heartbeat\n\n', frameOf(6, 3)])];
 const happy = collect();
 await waitUntil(() => happy.seen.notifications.length === 2 || happy.seen.errors.length > 0);
 happy.handle.close();
@@ -162,7 +163,7 @@ const missingResult = {
 };
 
 setChatContextId(CONTEXT);
-responses = [responseOf(['event: notification\ndata: {not-json}\n\n'])];
+responses = [responseOf([ready,'event: notification\ndata: {not-json}\n\n'])];
 const malformed = collect({ afterSeq: 0 });
 await waitUntil(() => malformed.seen.errors.length > 0);
 malformed.handle.close();
@@ -171,7 +172,7 @@ const malformedResult = {
   errors: malformed.seen.errors.length,
   parsed: (() => {
     try {
-      notificationFrame('{"notification":{"id":"n","seq":1},"unread_count":1}');
+      notificationFrame(JSON.stringify({notification:dto(1),unread_count:1}));
       return true;
     } catch {
       return false;
@@ -179,18 +180,60 @@ const malformedResult = {
   })()
 };
 
-const beforeNoSnapshot = requests.length;
-responses = [responseOf([])];
-const noSnapshot = collect({ afterSeq: 0, snapshotReady: false });
+let push;
+const headers = { ok:true, body:new ReadableStream({start(c){push=c}}) };
+responses=[headers];
+const beforeHeaders = requests.length;
+const delayed = collect({ afterSeq: 0 });
 await sleep(10);
-noSnapshot.handle.close();
-const noSnapshotUrl = requests[beforeNoSnapshot]?.url;
+const afterHeaders = delayed.seen.opened;
+push.enqueue(encoder.encode(': heartbeat\n\n'));
+push.enqueue(encoder.encode(ready));
+await waitUntil(()=>delayed.seen.opened === 1);
+delayed.handle.close();
+push.close();
+const handshake = [afterHeaders, delayed.seen.opened, requests[beforeHeaders].url];
+
+const invalid = [];
+for (const body of [frameOf(4,1), ready + ready, 'id: 0\n' + ready,
+                    ready.replace('{}', '[]'), ready.replace('{}','{"seq":1}'),
+                    ready + frameOf(7,2).replace('id: 7', 'id: 6'),
+                    ready + frameOf(0,1), ready + 'event: x\ndata: {}\n\n']) {
+  responses = [responseOf([body,frameOf(8,4)])];
+  const bad = collect();
+  await waitUntil(()=>bad.seen.errors.length > 0);
+  invalid.push([bad.seen.notifications.length,bad.seen.errors.length]);
+  bad.handle.close();
+}
+let unfinished;
+responses=[{ok:true,body:new ReadableStream({start(c){unfinished=c}})}];
+const tooLarge=collect();
+unfinished.enqueue(encoder.encode('data: ' + 'x'.repeat(65536)));
+await waitUntil(()=>tooLarge.seen.errors.length>0);
+const bounded=tooLarge.seen.errors.length;
+tooLarge.handle.close();
+unfinished.close();
+
+let invalidated = 0;
+mod.onChatUnauthorized(()=>{invalidated++});
+for(const [status,code] of [[401,null],[403,'CHAT_SESSION_REVOKED'],[503,'COMMON_INTERNAL_ERROR']]) {
+  responses=[new Response(JSON.stringify({code}),{status})];
+  const denied=collect();
+  await waitUntil(()=>denied.seen.errors.length>0);
+  denied.handle.close();
+}
+let resolveStale;
+responses=[new Promise(r=>{resolveStale=r})];
+const stale = collect();
+stale.handle.close();
+resolveStale(new Response('',{status:401}));
+await sleep(10);
 
 console.log(JSON.stringify({
   happy: happyResult,
   missing: missingResult,
   malformed: malformedResult,
-  noSnapshotUrl
+  handshake, invalid, invalidated, bounded
 }));
 """
 
@@ -252,15 +295,22 @@ def test_notification_stream_uses_fetch_headers_and_typed_frames(
         {"seq": 5, "unread": 2},
         {"seq": 6, "unread": 3},
     ]
-    assert happy["url"] == "/api/v1/webchat/notifications/stream?after_seq=3&snapshot=1"
+    assert happy["url"] == "/api/v1/webchat/notifications/stream?after_seq=3&live=1"
     assert happy["credentials"] == "same-origin"
     assert happy["context"] == CONTEXT, "EventSource 无法带 CHAT 上下文；fetch 流必须带上"
     assert happy["csrf"] == "csrf-fetch-1"
     assert happy["hasRequestId"] is True
-    assert (
-        notification_stream["noSnapshotUrl"]
-        == "/api/v1/webchat/notifications/stream?after_seq=0&snapshot=0"
-    ), "未追平的客户端不得声称已有完整快照"
+    assert notification_stream["handshake"] == [
+        0, 1, "/api/v1/webchat/notifications/stream?after_seq=0&live=1"
+    ]
+
+
+def test_notification_stream_requires_ready_and_scopes_unauthorized(
+    notification_stream: dict[str, Any],
+) -> None:
+    assert notification_stream["invalid"] == [[0, 1]] * 8
+    assert notification_stream["invalidated"] == 2
+    assert notification_stream["bounded"] == 1
 
 
 def test_notification_stream_fails_explicitly_without_context(
