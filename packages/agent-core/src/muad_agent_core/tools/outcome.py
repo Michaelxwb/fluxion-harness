@@ -341,6 +341,14 @@ def project_diagnostic(raw: object) -> dict[str, Any] | None:
     return diagnostic or None
 
 
+def is_empty_error(value: object) -> bool:
+    """`error` 字段是否为空：null、空串、空对象、空数组都不算失败。
+
+    显式列举而不使用 `not value`，避免把 `0`/`False` 误当成“无错误”。
+    """
+    return value is None or value == "" or value == {} or value == []
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionOutcome:
     call_id: str = ""
@@ -940,14 +948,35 @@ def skill_result_outcome(
             ),
         )
 
-    # SUCCEEDED：只有结构化结果才能确认业务成功；纯文本/缺失按 UNKNOWN（只作证据）。
-    # `error` 键存在但值为空（null/""/{}/[]）不算失败：MSS 等平台的成功信封自带
-    # `"error": null`，把它当失败会让 EXTERNAL 写永远停在“未验证”，后续调用全部
-    # 被重试门禁拦成 TOOL_RETRY_UNSAFE（RUN_NO_PROGRESS）。
+    return _structured_skill_outcome(
+        result,
+        exit_code=exit_code,
+        stdout=stdout,
+        output_truncated=output_truncated,
+    )
+
+
+def _structured_skill_outcome(
+    result: object,
+    *,
+    exit_code: int | None,
+    stdout: str,
+    output_truncated: bool,
+) -> ExecutionOutcome:
+    """结构化结果的成功/未知判定（`skill_result_outcome` 的 SUCCEEDED 段）。
+
+    只有结构化结果才能确认业务成功；纯文本/缺失按 UNKNOWN（只作证据）。
+    `error` 键存在但值为空（null/""/{}/[]）不算失败：MSS 等平台的成功信封自带
+    `"error": null`，把它当失败会让 EXTERNAL 写永远停在“未验证”，后续调用全部
+    被重试门禁拦成 TOOL_RETRY_UNSAFE（RUN_NO_PROGRESS）。
+
+    `exit_code` 只作证据、不参与业务成败判定：结构化信封的 `ok` 才是平台给出的
+    业务结论，退出码由调用方另行观察。
+    """
     if (
         not isinstance(result, Mapping)
         or result.get("ok") is False
-        or result.get("error") not in (None, "", {}, [])
+        or not is_empty_error(result.get("error"))
     ):
         return ExecutionOutcome(
             business_status=BusinessStatus.UNKNOWN,

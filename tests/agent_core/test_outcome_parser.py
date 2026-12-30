@@ -234,8 +234,9 @@ def test_skill_result_outcome_accepts_typed_facts_without_json_parsing() -> None
     assert outcome.is_failure is False
 
 
-def test_null_error_key_in_success_envelope_is_not_a_failure() -> None:
-    """MSS 等平台的成功信封自带 `"error": null`：键存在但值为空不算失败。"""
+@pytest.mark.parametrize("empty_error", [None, "", {}, []])
+def test_empty_error_key_in_success_envelope_is_not_a_failure(empty_error: Any) -> None:
+    """MSS 等平台的成功信封自带 `"error": null`（含 ""/{}/[]）：键存在但值为空不算失败。"""
     outcome = skill_result_outcome(
         status="ok",
         result={
@@ -246,12 +247,16 @@ def test_null_error_key_in_success_envelope_is_not_a_failure() -> None:
             "stdout": "Linux host 5.4.0",
             "stderr": "",
             "truncated": False,
-            "error": None,
+            "error": empty_error,
         },
         exit_code=0,
     )
     assert outcome.business_status is BusinessStatus.SUCCEEDED
+    assert outcome.is_failure is False
+    assert outcome.failure_layer is FailureLayer.NONE
     assert outcome.control.outcome_known is True
+    assert outcome.control.retry_disposition.value == "ALLOW"
+    assert outcome.control.evidence_status.value == "CONFIRMED"
 
 
 def test_error_payload_in_envelope_stays_unknown() -> None:
@@ -263,6 +268,44 @@ def test_error_payload_in_envelope_stays_unknown() -> None:
     )
     assert outcome.business_status is BusinessStatus.UNKNOWN
     assert outcome.control.outcome_known is False
+
+
+def test_stderr_success_envelope_with_null_error_is_confirmed() -> None:
+    """纯文本技能：stderr 携带 `{"ok": true, "error": null}` 信封应视为可信完成。"""
+    from muad_agent_core.skill.contracts import SkillExecutionResult, SkillExecutionStatus
+    from muad_agent_core.skill.outputs import OutputRegistrationReport, skill_tool_outcome
+
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.SUCCEEDED,
+        stdout="plain text output",
+        stderr='{"ok": true, "status": "ok", "error": null}',
+        exit_code=0,
+        process_completed=True,
+        execution_started=True,
+    )
+    report = OutputRegistrationReport(
+        required_count=0,
+        all_required_registered=True,
+        artifact_refs=(),
+        failures=(),
+    )
+    outcome = skill_tool_outcome(result, report)
+    # 没有结构化 result 时业务状态仍只作证据，但“完成事实”必须可确认。
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.control.outcome_known is True
+    assert outcome.control.evidence_status.value == "CONFIRMED"
+
+
+def test_structured_envelope_ok_is_the_business_verdict_not_exit_code() -> None:
+    """`exit_code` 只作证据：结构化信封的 `ok` 才是业务结论（沿用既有约定）。"""
+    outcome = skill_result_outcome(
+        status="ok",
+        result={"ok": True, "error": None},
+        exit_code=1,
+    )
+    assert outcome.business_status is BusinessStatus.SUCCEEDED
+    assert outcome.exit_code == 1
+    assert outcome.control.outcome_known is True
 
 
 def test_confirmed_start_failure_allows_model_retry() -> None:
