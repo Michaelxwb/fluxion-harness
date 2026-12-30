@@ -734,3 +734,15 @@ async def test_stream_without_a_completion_signal_is_not_reported_as_stopped() -
 
     finished = await provider.stream(_request(), on_delta)
     assert finished.finish_reason == "stop", "[DONE] 就是收尾信号"
+
+
+@pytest.mark.parametrize(("direct", "nested", "expected"), [
+    (0, 0, 0), (None, 12, 12), (7, 7, 7), (7, 8, None),
+    (None, None, None), (32, None, None), (True, None, None),
+])
+def test_cache_aliases(direct: object, nested: object, expected: int | None) -> None:
+    usage = OpenAICompatibleProvider._usage({
+        "prompt_tokens": 31, "completion_tokens": 46, "prompt_cache_hit_tokens": direct,
+        "prompt_tokens_details": {"cached_tokens": nested},
+    })
+    assert (usage.input_tokens, usage.output_tokens, usage.cached_tokens) == (31, 46, expected)

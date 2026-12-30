@@ -310,11 +310,10 @@ def _parse_sse(body: str) -> list[dict[str, Any]]:
     return events
 
 
-async def _seed_waiting_run(stack: GatewayStack) -> tuple[str, str]:
+async def _seed_waiting_run(stack: GatewayStack, snapshot_id: uuid.UUID) -> tuple[str, str]:
     """真实 PG 播种 `WAITING_INPUT` Run + 等待中的 interrupt，并复制真实快照。
 
-    快照内容取自本租户最近一次**真实执行**留下的 `runtime_snapshot`（恢复路径需要快照，
-    与兄弟套件同口径），因此恢复仍走真实快照解析而非替身。
+    使用本用例的真实预热执行留下的快照，恢复时仍走真快照解析。
     """
     run_id, conversation_id = uuid.uuid4(), uuid.uuid4()
     engine = create_async_engine(SharedSettings().require_database_url())
@@ -363,8 +362,8 @@ async def _seed_waiting_run(stack: GatewayStack) -> tuple[str, str]:
                 text(
                     "INSERT INTO runtime.run_record "
                     "(id, tenant_id, conversation_id, user_id, agent_id, status, input_text, "
-                    "trace_id, cancel_requested, deadline_at) "
-                    "VALUES (:id, :t, :c, :u, :a, 'WAITING_INPUT', 'seeded', :trace, false, "
+                    "trace_id, snapshot_id, cancel_requested, deadline_at) "
+                    "VALUES (:id, :t, :c, :u, :a, 'WAITING_INPUT', 'seeded', :trace, :snapshot, false, "
                     "now() + interval '10 minutes')"
                 ),
                 {
@@ -374,16 +373,8 @@ async def _seed_waiting_run(stack: GatewayStack) -> tuple[str, str]:
                     "u": stack.platform_user_id,
                     "a": stack.agent_id,
                     "trace": uuid.uuid4().hex,
+                    "snapshot": snapshot_id,
                 },
-            )
-            await connection.execute(
-                text(
-                    "UPDATE runtime.run_record SET snapshot_id = ("
-                    "SELECT id FROM runtime.runtime_snapshot WHERE tenant_id = :t "
-                    "AND is_deleted = false ORDER BY create_time DESC LIMIT 1) "
-                    "WHERE id = :r"
-                ),
-                {"r": run_id, "t": stack.tenant_id},
             )
             await connection.execute(
                 text(
@@ -402,29 +393,23 @@ async def _seed_waiting_run(stack: GatewayStack) -> tuple[str, str]:
 WARM_UP_TEXT = "S-09 预热：制造一次真实执行"
 
 
-async def _warm_up_real_run(stack: GatewayStack) -> str:
-    """先跑一次**真实**执行，使本租户存在可供恢复路径复制的真实快照。"""
-    await _wait_gateway_ws(stack)
-    await _push(stack, text=WARM_UP_TEXT)
-    # 必须等**本次**预热 Run 到终态；只等「最新一条 run 到终态」会在 CI 负载下命中更早的
-    # 终态行而提前返回，预热 Run 仍活跃时随后的恢复会撞 RUN_BUSY。
-    return str(
-        await _await_value(
-            lambda: _terminal_run_id(stack.tenant_id, WARM_UP_TEXT),
-            what="预热 Run 未在超时内到达终态",
+async def _warm_up_real_run(stack: GatewayStack) -> uuid.UUID:
+    """从真实 Runtime 获取本次执行的快照，使用独立的外线会话。"""
+    payload = _payload(stack, WARM_UP_TEXT)
+    payload["channel"]["external_conversation_id"] = str(uuid.uuid4())
+    async with httpx.AsyncClient(timeout=STREAM_TIMEOUT_SEC) as client:
+        response = await client.post(
+            f"{stack.runtime_url}{RUNS_PATH}", json=payload, headers=_runtime_headers(stack)
         )
+    assert response.status_code == 200, response.text
+    events = _parse_sse(response.text)
+    assert events and events[-1]["type"] == "run.completed", events
+    snapshot_id = await _scalar(
+        "SELECT snapshot_id FROM runtime.run_record WHERE tenant_id = :t AND id = :r",
+        {"t": stack.tenant_id, "r": uuid.UUID(events[-1]["run_id"])},
     )
-
-
-async def _terminal_run_id(tenant_id: str, input_text: str) -> str:
-    rows = await _rows(
-        "SELECT id::text, status FROM runtime.run_record "
-        "WHERE tenant_id = :t AND input_text = :x ORDER BY create_time DESC LIMIT 1",
-        {"t": tenant_id, "x": input_text},
-    )
-    if rows and str(rows[0][1]) in {"COMPLETED", "FAILED"}:
-        return str(rows[0][0])
-    return ""
+    assert isinstance(snapshot_id, uuid.UUID), events[-1]
+    return snapshot_id
 
 
 # --------------------------------------------------------------------------- #
@@ -570,8 +555,8 @@ async def test_s09_waiting_input_resume_continues_without_seq_reset(
     gateway_stack: GatewayStack,
 ) -> None:
     stack = gateway_stack
-    await _warm_up_real_run(stack)
-    run_id, conversation_id = await _seed_waiting_run(stack)
+    snapshot_id = await _warm_up_real_run(stack)
+    run_id, conversation_id = await _seed_waiting_run(stack, snapshot_id)
     status = await _scalar("SELECT status FROM runtime.run_record WHERE id = :r", {"r": uuid.UUID(run_id)})
     assert status == "WAITING_INPUT", status
 
@@ -685,8 +670,8 @@ async def test_s09_cancel_running_is_cooperative_and_terminal(
 
 async def test_s09_cancel_waiting_input_is_cas_cancelled(gateway_stack: GatewayStack) -> None:
     stack = gateway_stack
-    await _warm_up_real_run(stack)
-    run_id, _ = await _seed_waiting_run(stack)
+    snapshot_id = await _warm_up_real_run(stack)
+    run_id, _ = await _seed_waiting_run(stack, snapshot_id)
 
     async with httpx.AsyncClient(timeout=STREAM_TIMEOUT_SEC) as client:
         cancelled = await client.post(

@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react';
 export interface ChartColors {
   primary: string;
   success: string;
+  usageOutput: string;
   warning: string;
   danger: string;
   /** 中性灰（未知状态/弱化系列） */
@@ -35,6 +36,7 @@ function readTheme(revision: number): ChartTheme {
     colors: {
       primary: read('--semi-color-primary'),
       success: read('--semi-color-success'),
+      usageOutput: read('--app-usage-output'),
       warning: read('--semi-color-warning'),
       danger: read('--semi-color-danger'),
       muted: read('--semi-color-text-3'),
