@@ -939,7 +939,8 @@ async def test_chat_provider_receives_ordered_tools_and_unchanged_request_bytes(
     names = [tool["function"]["name"] for tool in json.loads(body)["tools"]]
     assert names == [tool.name for tool in registry.list()] == [
         "execute", "skill_draft", "search_skills", "load_skill", "read_skill_resource",
-        "search_skill_resource", "read_attachment", "read_workspace_file", "search_attachment",
+        "search_skill_resource", "read_attachment", "read_workspace_file",
+        "save_attachment_to_workspace", "search_attachment",
         "list_attachments", "append_artifact", "deliver_artifact", "view_image", "write_artifact",
         "create_archive", "export_skill_package", "export_execution_record", "list_delivery_targets",
         "draft_schedule", "draft_schedule_update", "promote_run", "list_schedules", "get_schedule",
@@ -949,7 +950,7 @@ async def test_chat_provider_receives_ordered_tools_and_unchanged_request_bytes(
     ]
     # 按原始 HTTP 请求体核对提示、示例、Schema 键序及空白，不对 JSON 排序或重编码。
     assert hashlib.sha256(body).hexdigest() == (
-        "2655fe7f6eea743b40946e7c5f6f8c4c623b14375ede174df9a923cdb6c939ac"
+        "60cd29e9eb3320e9a9e1c2395257b8ce0ebf9786779f0981ed4a455874a53e57"
     )
 
 

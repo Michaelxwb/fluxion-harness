@@ -2985,8 +2985,10 @@ class RunService:
             tenant_id=tenant_id, user_id=platform_user_id, agent_id=agent_id,
             entry_id=channel.entry_id, external_thread_id=channel.external_thread_id,
         )
+        # 只有携带 client_ref 才传关键字：既有调用/测试桩的 `(self, scope)` 形状保持不变。
+        open_kwargs = {} if client_ref is None else {"client_ref": client_ref}
         if not idempotency_key:
-            conversation = await self._open_entry_conversation(scope, client_ref=client_ref)
+            conversation = await self._open_entry_conversation(scope, **open_kwargs)
             try:
                 await self._session.commit()
             except IntegrityError as exc:
@@ -3012,7 +3014,7 @@ class RunService:
         replay = await self._find_conversation_replay(scope, idempotency_key, fingerprint)
         if replay is not None:
             return replay
-        conversation = await self._open_entry_conversation(scope, client_ref=client_ref)
+        conversation = await self._open_entry_conversation(scope, **open_kwargs)
         try:
             await self._submissions.record_in(
                 self._session, tenant_id=tenant_id, idempotency_key=idempotency_key,
