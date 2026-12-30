@@ -24,9 +24,6 @@ from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
     ArtifactRef,
     ToolCall,
-    ToolCapability,
-    ToolDefinition,
-    ToolEffect,
     ToolRegistry,
     ToolResult,
 )
@@ -53,6 +50,7 @@ from muad_agent_tools.runtime.attachments import (
     list_filters,
     list_window,
     read_workspace_file_definition,
+    save_attachment_to_workspace_definition,
     search_arguments,
     search_attachment_definition,
     task_id_argument,
@@ -170,12 +168,6 @@ DIRECTION_LABELS = {
 }
 TOOL_RESULT_LABEL = "工具结果"
 WRITE_ARTIFACT_RESULT_PREFIX = "已写出产物（附件 ID "
-#: 把会话附件另存进 workspace 的工具（与 read_workspace_file 对称的写侧）。
-SAVE_ATTACHMENT_TO_WORKSPACE_TOOL = "save_attachment_to_workspace"
-SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION = (
-    "把本次会话里的一个附件另存到当前 agent 的 workspace 路径。"
-    "只接受 workspace 相对路径；同内容已存在时直接复用，不重复写。"
-)
 SAVE_ATTACHMENT_RESULT_PREFIX = "已保存附件到 workspace（附件 ID "
 MAX_SAVE_BYTES = 8 * 1024 * 1024
 
@@ -246,20 +238,6 @@ def _write_workspace_bytes(target: Path, data: bytes) -> None:
         os.write(fd, data)
     finally:
         os.close(fd)
-
-
-def _workspace_save_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
-    """`save_attachment_to_workspace` 声明的写入目标（workspace 相对路径）。"""
-    raw = arguments.get("path")
-    if not isinstance(raw, str) or not raw.strip():
-        return frozenset()
-    try:
-        relative = PurePosixPath(raw.strip())
-        if relative.is_absolute() or ".." in relative.parts:
-            return frozenset()
-        return frozenset({relative.as_posix()})
-    except ValueError:
-        return frozenset()
 
 
 def resolve_workspace_file(workspace_dir: Path, value: object) -> OutputFile:
@@ -345,20 +323,7 @@ class AttachmentToolSet:
         if self._workspace_dir is not None:
             registry.register(read_workspace_file_definition(self.read_workspace_file))
             registry.register(
-                ToolDefinition(
-                    name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL,
-                    description=SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION,
-                    input_schema={
-                        "type": "object",
-                        "properties": {"artifact_id": {"type": "string"}, "path": {"type": "string"}},
-                        "required": ["artifact_id", "path"],
-                        "additionalProperties": False,
-                    },
-                    effect=ToolEffect.WRITE,
-                    write_targets=_workspace_save_write_targets,
-                    handler=self.save_attachment_to_workspace,
-                    capabilities=frozenset({ToolCapability.WORKSPACE}),
-                )
+                save_attachment_to_workspace_definition(self.save_attachment_to_workspace)
             )
         registry.register(search_attachment_definition(self.search_attachment))
         registry.register(list_attachments_definition(self.list_attachments))

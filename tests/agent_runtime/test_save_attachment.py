@@ -26,10 +26,10 @@ from muad_agent_runtime.application.attachments.tools import (
     ATTACHMENT_NOT_FOUND,
     ATTACHMENT_PATH_INVALID,
     ATTACHMENT_TOO_LARGE,
-    SAVE_ATTACHMENT_TO_WORKSPACE_TOOL,
     AttachmentToolError,
     AttachmentToolSet,
 )
+from muad_agent_tools.runtime.attachments import SAVE_ATTACHMENT_TO_WORKSPACE_TOOL
 from muad_artifact_store import NfsArtifactStore
 
 TENANT = "tenant-a"
