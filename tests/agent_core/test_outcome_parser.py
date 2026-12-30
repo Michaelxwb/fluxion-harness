@@ -234,6 +234,37 @@ def test_skill_result_outcome_accepts_typed_facts_without_json_parsing() -> None
     assert outcome.is_failure is False
 
 
+def test_null_error_key_in_success_envelope_is_not_a_failure() -> None:
+    """MSS 等平台的成功信封自带 `"error": null`：键存在但值为空不算失败。"""
+    outcome = skill_result_outcome(
+        status="ok",
+        result={
+            "ok": True,
+            "status": "ok",
+            "cmd_id": "cmd-1",
+            "exit_code": 0,
+            "stdout": "Linux host 5.4.0",
+            "stderr": "",
+            "truncated": False,
+            "error": None,
+        },
+        exit_code=0,
+    )
+    assert outcome.business_status is BusinessStatus.SUCCEEDED
+    assert outcome.control.outcome_known is True
+
+
+def test_error_payload_in_envelope_stays_unknown() -> None:
+    """`error` 携带有内容时仍按未知处理（不放宽真实失败）。"""
+    outcome = skill_result_outcome(
+        status="ok",
+        result={"ok": True, "error": {"code": "UPSTREAM_5XX"}},
+        exit_code=0,
+    )
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.control.outcome_known is False
+
+
 def test_confirmed_start_failure_allows_model_retry() -> None:
     """父进程/bwrap 前置启动失败没有进入执行阶段：交给模型决定是否重试。"""
     outcome = skill_result_outcome(

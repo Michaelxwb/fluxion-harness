@@ -941,7 +941,14 @@ def skill_result_outcome(
         )
 
     # SUCCEEDED：只有结构化结果才能确认业务成功；纯文本/缺失按 UNKNOWN（只作证据）。
-    if not isinstance(result, Mapping) or result.get("ok") is False or "error" in result:
+    # `error` 键存在但值为空（null/""/{}/[]）不算失败：MSS 等平台的成功信封自带
+    # `"error": null`，把它当失败会让 EXTERNAL 写永远停在“未验证”，后续调用全部
+    # 被重试门禁拦成 TOOL_RETRY_UNSAFE（RUN_NO_PROGRESS）。
+    if (
+        not isinstance(result, Mapping)
+        or result.get("ok") is False
+        or result.get("error") not in (None, "", {}, [])
+    ):
         return ExecutionOutcome(
             business_status=BusinessStatus.UNKNOWN,
             failure_layer=FailureLayer.NONE,
