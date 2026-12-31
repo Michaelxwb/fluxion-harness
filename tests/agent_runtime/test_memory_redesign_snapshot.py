@@ -7,10 +7,12 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall
+from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.attachments.workspace_inputs import WorkspaceInputPolicy
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import build_registry
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
-from muad_agent_runtime.application.run_service import execution_defaults_of, snapshot_policy
+from muad_agent_runtime.application.run_service import RunService, execution_defaults_of, snapshot_policy
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -197,15 +199,16 @@ def _seed_tool_rounds(session, tenant, conversation, *, rounds=8):
         )
 
 
+@pytest.mark.parametrize("sandbox_mode", ["bwrap", "dev-unsafe"])
 async def test_b12_only_history_budget_leaf_changes_new_run_while_continuation_keeps_frozen_policy(
     tenant: TenantContext, resolved: ResolveDefinitionResponse, fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch, sandbox_mode: str,
 ) -> None:
     """等待中的 Run 由普通消息续接：历史预算读冻结值，新 Run 才读新设置。"""
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-    from muad_agent_runtime.application.run_service import RunService
-
+    monkeypatch.setenv("SANDBOX_MODE", sandbox_mode)
     conversation, old = await _seed_waiting_run_with_snapshot(tenant, resolved)
     before = await _policy_json(old)
+    assert "workspace_inputs" not in before["artifact"]
     async with get_session_factory().begin() as session:
         row = await session.get(Conversation, conversation)
         assert row is not None
@@ -234,13 +237,15 @@ async def test_b12_only_history_budget_leaf_changes_new_run_while_continuation_k
         await supervisor.close()
     assert capture.requests, events
     assert await _policy_json(old) == before
-    new_capture = _CapturingExecutorFactory()
-    new = await _start_run(tenant, fake_resolve, new_capture, _PgSettingsClient())
+    new = await _start_run(tenant, fake_resolve, _CapturingExecutorFactory(), _PgSettingsClient())
+    artifact = dict(before["artifact"])
+    if sandbox_mode == "bwrap":
+        artifact["workspace_inputs"] = WorkspaceInputPolicy().to_snapshot()
     assert (await _policy_json(new)) == {
         **before,
+        "artifact": artifact,
         "compaction": {**before["compaction"], "history_budget_tokens": 1024},
-        # 真实创建路径还冻结成员事实（B-224）：该夹具的模型没有成员 ⇒ 冻结为空列表；
-        # `before` 来自直构快照（没有成员事实可冻结）因此没有这一键。断言仍是整份相等。
+        # 直构的旧快照没有成员信息，新 Run 冻结该模型的空成员列表。
         "model_members": [],
         "learning": asdict(LearningSettings()),
     }

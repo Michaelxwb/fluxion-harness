@@ -379,8 +379,7 @@ def _live_services(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiveSer
     # 验收栈在宿主直接执行受控测试 Skill；生产仍必须 bwrap。
     os.environ["SANDBOX_MODE"] = "dev-unsafe"
     os.environ["INTERNAL_SERVICE_TOKEN"] = INTERNAL_TOKEN
-    os.environ["RUN_LEASE_SEC"] = "5"
-    os.environ["RUN_HEARTBEAT_SEC"] = "1"
+    # 加快模型控制首次恢复；短租约和高频心跳仅由跨 Pod 恢复用例设置。
     os.environ["RUN_REAPER_INTERVAL_SEC"] = "1"
     reset_settings_cache()
 

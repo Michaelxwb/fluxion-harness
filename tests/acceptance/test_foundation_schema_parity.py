@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -43,6 +44,8 @@ def _run_parity_probe(database_url: str) -> subprocess.CompletedProcess[str]:
         # 探针必须看到被注入漂移的那一份库：关掉每测试克隆，否则它读到的是干净模板。
         "MUAD_ACCEPTANCE_SHARED_DB": "1",
     }
+    # 注入漂移时子进程预期失败，CI 只应记录外层验收的结果。
+    env.pop("PYTEST_FAILURE_LOG", None)
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-x", PARITY_FILE, "-k", "agent_definition"],
         cwd=ROOT,
@@ -79,7 +82,9 @@ async def test_e05_every_orm_suite_has_parity_tests() -> None:
     assert missing == [], f"missing schema parity suites: {missing}"
 
 
-async def test_e05_parity_suite_detects_injected_column_drift() -> None:
+async def test_e05_parity_suite_detects_injected_column_drift(
+    tmp_path: Path,
+) -> None:
     info = create_datastore()
     database_url = info["database_url"]
     try:
@@ -87,11 +92,15 @@ async def test_e05_parity_suite_detects_injected_column_drift() -> None:
             database_url,
             f"ALTER TABLE control.agent_definition ADD COLUMN IF NOT EXISTS {DRIFT_COLUMN} text",
         )
-        drifted = _run_parity_probe(database_url)
-        assert drifted.returncode != 0, (
+        failure_log = tmp_path / "parent-failures.txt"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("PYTEST_FAILURE_LOG", str(failure_log))
+            drifted = _run_parity_probe(database_url)
+        assert drifted.returncode == pytest.ExitCode.TESTS_FAILED and DRIFT_COLUMN in drifted.stdout, (
             "parity suite did not detect the injected column drift\n"
             f"stdout={drifted.stdout[-800:]}\nstderr={drifted.stderr[-400:]}"
         )
+        assert not failure_log.exists()
         await _execute(
             database_url,
             f"ALTER TABLE control.agent_definition DROP COLUMN IF EXISTS {DRIFT_COLUMN}",
