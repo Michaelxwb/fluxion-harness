@@ -520,3 +520,58 @@ def test_structured_object_error_uses_exit_code_fallback_message() -> None:
 
     assert outcome.business_status is BusinessStatus.FAILED
     assert outcome.error_message == "Platform reported failure with exit code 3."
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["rejected", "Rejected", "config_error", "platform_error", "http_401", "http_403", " REJECTED "],
+)
+def test_unexecuted_platform_status_is_confirmed_failure(status: str) -> None:
+    """平台明确“未下发/未执行”的 status 也是可核实终态：判已核实失败，不锁技能。
+
+    回归 2026-12-31 trace d2c9ee04：MSS 拒绝多命令拼接返回
+    `{ok: false, status: "rejected", error: "拒绝执行：..."}` 且没有 exit_code，
+    旧判定按“结果未知”记未验证写，把 mss-host-exec 后续调用全部拦截。
+    """
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={
+            "ok": False,
+            "status": status,
+            "command": 'sh -c "uname -a; cat /etc/os-release"',
+            "error": "拒绝执行：命令包含多命令/命令替换符号 ';'。",
+        },
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.error_code == "SKILL_NOT_EXECUTED", "未执行与已执行失败用不同稳定码"
+    assert outcome.error_message == "拒绝执行：命令包含多命令/命令替换符号 ';'。"
+    assert outcome.control.outcome_known is True
+    assert outcome.control.retry_disposition.value == "BLOCK"
+    assert outcome.evidence.diagnostic["skill_status"] == status.strip().lower()
+
+
+@pytest.mark.parametrize("status", ["timeout", "malformed_response", "error", ""])
+def test_unobservable_platform_status_stays_unknown(status: str) -> None:
+    """超时/坏响应/`error`（无退出码）/无 status：远端可能已执行，保持结果未知。"""
+    result: dict[str, object] = {"ok": False, "error": "remote result unknown"}
+    if status:
+        result["status"] = status
+    outcome = skill_result_outcome(status="SUCCEEDED", result=result, exit_code=0)
+
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.control.outcome_known is False
+
+
+@pytest.mark.parametrize("status", ["reject", "rejected_x", "配置错误", "not_executed"])
+def test_unknown_platform_status_does_not_widen_the_fact_set(status: str) -> None:
+    """归一化只做 strip+lower：近似但不在白名单内的 status 不得被当成终态事实。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "status": status, "error": "unknown failure"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.control.outcome_known is False
