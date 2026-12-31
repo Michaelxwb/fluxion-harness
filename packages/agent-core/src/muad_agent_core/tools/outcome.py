@@ -956,6 +956,47 @@ def skill_result_outcome(
     )
 
 
+#: 信封 error 文本进入 error_message 前的最长字符数（只作诊断，不承载业务语义）。
+SKILL_ERROR_MESSAGE_LIMIT = 500
+
+
+def _envelope_exit_code(result: Mapping[str, object]) -> int | None:
+    """信封自报的命令退出码（不是技能进程退出码）；布尔值不算退出码。"""
+    observed = result.get("exit_code")
+    return observed if isinstance(observed, int) and not isinstance(observed, bool) else None
+
+
+def _envelope_error_message(error: object, observed_exit_code: int | None) -> str:
+    """失败信封的可读原因：字符串脱敏截断，其他形状用退出码兜底。"""
+    if isinstance(error, str) and error:
+        return redact_text(error)[:SKILL_ERROR_MESSAGE_LIMIT]
+    if observed_exit_code is None:
+        return ""
+    return f"Platform reported failure with exit code {observed_exit_code}."
+
+
+def _output_is_partial(result: Mapping[str, object], output_truncated: bool) -> bool:
+    """输出是否不完整：外层采集截断或平台信封自报 `truncated` 都算。"""
+    return output_truncated or result.get("truncated") is True
+
+
+def _unknown_structured_outcome(
+    *, exit_code: int | None, stdout: str, output_truncated: bool
+) -> ExecutionOutcome:
+    """没有可核实的业务结论：只保留证据，不制造失败事实。"""
+    return ExecutionOutcome(
+        business_status=BusinessStatus.UNKNOWN,
+        failure_layer=FailureLayer.NONE,
+        exit_code=exit_code,
+        evidence=evidence_for(stdout, output_truncated=output_truncated),
+        control=FailureControl(
+            evidence_status=EvidenceStatus.PARTIAL if output_truncated else EvidenceStatus.UNKNOWN,
+            outcome_known=False,
+            boundary_kind=ExecutionBoundary.OUTPUT if output_truncated else ExecutionBoundary.NONE,
+        ),
+    )
+
+
 def _structured_skill_outcome(
     result: object,
     *,
@@ -963,30 +1004,48 @@ def _structured_skill_outcome(
     stdout: str,
     output_truncated: bool,
 ) -> ExecutionOutcome:
-    """结构化结果的成功/未知判定（`skill_result_outcome` 的 SUCCEEDED 段）。
+    """结构化结果的成功/失败/未知判定（`skill_result_outcome` 的 SUCCEEDED 段）。
 
-    只有结构化结果才能确认业务成功；纯文本/缺失按 UNKNOWN（只作证据）。
+    只有结构化结果才能确认业务结论；纯文本/缺失按 UNKNOWN（只作证据）。
     `error` 键存在但值为空（null/""/{}/[]）不算失败：MSS 等平台的成功信封自带
     `"error": null`，把它当失败会让 EXTERNAL 写永远停在“未验证”，后续调用全部
     被重试门禁拦成 TOOL_RETRY_UNSAFE（RUN_NO_PROGRESS）。
 
-    `exit_code` 只作证据、不参与业务成败判定：结构化信封的 `ok` 才是平台给出的
-    业务结论，退出码由调用方另行观察。
+    平台报告失败（`ok: false` 或非空 `error`）且信封同时给出命令退出码时，进程已
+    结束且退出码已被观测到——这是**已核实失败**，不是“结果未知”：同一操作按 BLOCK
+    不接受重试，但不进未验证写集合，其他命令仍可继续。缺少这条完成事实时（连接
+    中断、半截信封），无法区分“没执行”与“结果不可见”，仍按 UNKNOWN 处理。
+    输出不完整（外层采集截断或信封自报 `truncated`）时证据降级为 PARTIAL /
+    ExecutionBoundary.OUTPUT，但退出码已被观测到，仍算已核实失败。
+
+    `exit_code` 参数只作证据、不参与业务成败判定：结构化信封的 `ok` 才是平台给出的
+    业务结论；技能进程退出码由调用方另行观察，信封内的 `exit_code` 才用于证明
+    “被观测的命令已结束”。
     """
-    if (
-        not isinstance(result, Mapping)
-        or result.get("ok") is False
-        or not is_empty_error(result.get("error"))
-    ):
+    if not isinstance(result, Mapping):
+        return _unknown_structured_outcome(
+            exit_code=exit_code, stdout=stdout, output_truncated=output_truncated
+        )
+    if result.get("ok") is False or not is_empty_error(result.get("error")):
+        observed_exit_code = _envelope_exit_code(result)
+        if observed_exit_code is None:
+            return _unknown_structured_outcome(
+                exit_code=exit_code, stdout=stdout, output_truncated=output_truncated
+            )
+        partial = _output_is_partial(result, output_truncated)
         return ExecutionOutcome(
-            business_status=BusinessStatus.UNKNOWN,
-            failure_layer=FailureLayer.NONE,
+            business_status=BusinessStatus.FAILED,
+            failure_layer=FailureLayer.CONTENT,
+            error_code=SKILL_FAILED_CODE,
+            error_message=_envelope_error_message(result.get("error"), observed_exit_code),
             exit_code=exit_code,
-            evidence=evidence_for(stdout, output_truncated=output_truncated),
+            retryable=False,
+            evidence=evidence_for(stdout, output_truncated=partial),
             control=FailureControl(
-                evidence_status=EvidenceStatus.PARTIAL if output_truncated else EvidenceStatus.UNKNOWN,
-                outcome_known=False,
-                boundary_kind=ExecutionBoundary.OUTPUT if output_truncated else ExecutionBoundary.NONE,
+                retry_disposition=RetryDisposition.BLOCK,
+                evidence_status=EvidenceStatus.PARTIAL if partial else EvidenceStatus.CONFIRMED,
+                outcome_known=True,
+                boundary_kind=ExecutionBoundary.OUTPUT if partial else ExecutionBoundary.NONE,
             ),
         )
     return ExecutionOutcome(

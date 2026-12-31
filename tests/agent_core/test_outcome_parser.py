@@ -407,3 +407,116 @@ def test_explicit_contract_failure_keeps_contract_code_with_notice_diagnostic() 
     assert outcome.failure_layer is FailureLayer.TOOL
     assert outcome.evidence.diagnostic["output_notice"] == "SKILL_STDOUT_LIMIT"
     assert outcome.evidence.diagnostic["profile_failure_cause"] == "CONTRACT"
+
+
+def test_structured_failure_with_observed_exit_code_is_confirmed_failure() -> None:
+    """平台报告失败且信封带命令退出码：已核实失败，不是“结果未知”。
+
+    MSS 的 `ok: false` 只表示命令退出码非零（如 `systemctl status` 对未运行服务
+    返回 3）；信封同时给出 exit_code 证明进程已结束，不能再记未验证写把整个技能锁死。
+    """
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={
+            "ok": False,
+            "status": "error",
+            "cmd_id": "cmd-99ebbe200098c924",
+            "exit_code": 3,
+            "stdout": "● firewalld.service - firewalld - dynamic firewall daemon",
+            "stderr": "exit status 3",
+            "truncated": False,
+            "error": "exit code 3",
+        },
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.failure_layer is FailureLayer.CONTENT
+    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.error_message == "exit code 3"
+    assert outcome.is_failure is True
+    assert outcome.exit_code == 0, "外层技能进程退出码只作证据"
+    assert outcome.control.outcome_known is True
+    assert outcome.control.retry_disposition.value == "BLOCK"
+    assert outcome.control.evidence_status.value == "CONFIRMED"
+
+
+def test_structured_failure_without_observed_exit_code_stays_unknown() -> None:
+    """报错信封没有命令退出码：无法区分“没执行”和“结果不可见”，仍按未知处理。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "error": "connection reset"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.is_failure is False
+    assert outcome.control.outcome_known is False
+    assert outcome.control.evidence_status.value == "UNKNOWN"
+
+
+def test_structured_failure_with_collector_truncated_output_is_partial_evidence() -> None:
+    """外层采集截断：证据降级 PARTIAL，但退出码已观测，仍是已核实失败。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "exit_code": 3, "error": "exit code 3"},
+        exit_code=0,
+        output_truncated=True,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.control.outcome_known is True
+    assert outcome.control.evidence_status.value == "PARTIAL"
+    assert outcome.control.boundary_kind.value == "OUTPUT"
+
+
+def test_structured_failure_with_envelope_truncated_flag_is_partial_evidence() -> None:
+    """信封自报 truncated=true：即使外层未裁断，证据也必须是 PARTIAL。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "exit_code": 3, "truncated": True, "error": "exit code 3"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.control.outcome_known is True
+    assert outcome.control.evidence_status.value == "PARTIAL"
+    assert outcome.control.boundary_kind.value == "OUTPUT"
+
+
+@pytest.mark.parametrize("exit_code_value", [True, False])
+def test_boolean_exit_code_is_not_completion_evidence(exit_code_value: bool) -> None:
+    """布尔值不是命令退出码：报错信封没有完成事实，保持 UNKNOWN。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "exit_code": exit_code_value, "error": "exit code 1"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.control.outcome_known is False
+
+
+def test_error_without_ok_key_and_with_exit_code_is_confirmed_failure() -> None:
+    """信封没有 ok 键但给出 error 与 exit_code：同样算已核实失败。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"error": "policy denied", "exit_code": 1},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.error_message == "policy denied"
+    assert outcome.control.outcome_known is True
+
+
+def test_structured_object_error_uses_exit_code_fallback_message() -> None:
+    """error 不是字符串时 error_message 用退出码兜底，不能让失败没有可读原因。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"error": {"code": "UPSTREAM_5XX"}, "exit_code": 3},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.error_message == "Platform reported failure with exit code 3."
