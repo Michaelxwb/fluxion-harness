@@ -2619,6 +2619,48 @@ async def test_scoped_read_denial_blocks_changed_parameters_and_allows_another_r
     assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
 
 
+async def test_repeated_read_query_after_confirmed_failure_is_not_blocked() -> None:
+    """读操作是查证通道：同参查询失败后仍可重复（result 轮询/列表重试），不锁尝试身份。"""
+    from muad_agent_core.tools.outcome import FailureLayer
+
+    invoked: list[int] = []
+    completed: list[ToolCompleted] = []
+
+    async def query(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        invoked.append(int(arguments["window"]))
+        return ToolResult("failed", outcome=ExecutionOutcome(
+            business_status=BusinessStatus.FAILED,
+            failure_layer=FailureLayer.CONTENT,
+            error_code="PLATFORM_QUERY_FAILED",
+            retryable=False,
+        ))
+
+    async def read_operation(_args: Mapping[str, Any]) -> ReadOperation:
+        # 相同参数 → 相同 hash：两个查询是“同一查询”的重试。
+        return ReadOperation("skill:mss-host-exec:result", "fixed-hash")
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(
+        "query", "read platform", {"type": "object"}, ToolEffect.EXTERNAL, query,
+        read_operation=read_operation,
+    ))
+    provider = ScriptedModelProvider([
+        _tool_call("c1", "query", {"window": 1}),
+        _tool_call("c2", "query", {"window": 1}),
+        _text("gave up"),
+    ])
+
+    async def on_completed(event: ToolCompleted) -> None:
+        completed.append(event)
+
+    await AgentRunner(provider=provider, registry=registry).run(
+        _request(), on_tool_completed=on_completed,
+    )
+
+    assert invoked == [1, 1], "同参只读查询失败后必须仍可再次执行"
+    assert completed[1].status != "BLOCKED"
+
+
 async def test_unverified_write_allows_changed_parameters_on_the_same_target() -> None:
     invoked: list[tuple[str, Mapping[str, object]]] = []
     completed: list[ToolCompleted] = []

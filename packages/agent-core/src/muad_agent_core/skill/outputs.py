@@ -10,7 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
-from ..tools.outcome import EvidenceStatus, ExecutionOutcome, FailureArtifactRef, skill_result_outcome
+from ..tools.outcome import (
+    EvidenceStatus,
+    ExecutionOutcome,
+    FailureArtifactRef,
+    is_empty_error,
+    skill_result_outcome,
+)
 from .contracts import (
     SANDBOX_OUTPUT_LIMIT,
     SKILL_OUTPUT_PATH_INVALID,
@@ -218,7 +224,11 @@ def _completed_text_output(result: SkillExecutionResult, report: OutputRegistrat
     except RecursionError:
         # JSON 嵌套超出解码上限时，仍须保留未知写保护。
         return False
-    return envelope is not None and envelope.get("ok") is not False and "error" not in envelope
+    return (
+        envelope is not None
+        and envelope.get("ok") is not False
+        and is_empty_error(envelope.get("error"))
+    )
 
 
 def skill_tool_outcome(result: SkillExecutionResult, report: OutputRegistrationReport) -> ExecutionOutcome:

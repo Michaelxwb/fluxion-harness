@@ -161,6 +161,14 @@ class ErrorCode(StrEnum):
     CHAT_AUTH_RATE_LIMITED = "CHAT_AUTH_RATE_LIMITED"
     REQUEST_BODY_TOO_LARGE = "REQUEST_BODY_TOO_LARGE"
     RUN_CAPACITY_EXCEEDED = "RUN_CAPACITY_EXCEEDED"
+    #: 运行内并发超限（工具/执行侧抛出）：经 executor 回到 run_service 终态写入 `error_code`，
+    #: 再由公开投影透传到 `run.error.code`。与 `RUN_CAPACITY_EXCEEDED`（建 Run 准入闸门/排队
+    #: 的同步 429 拒绝）是**同一容量语义在两层的两个码**：二者共用同一条用户可见容量提示
+    #: （`failures._run_hint` → `failure.RUN_CAPACITY`），对外字符串即本码 `CAPACITY_EXCEEDED`。
+    CAPACITY_EXCEEDED = "CAPACITY_EXCEEDED"
+    #: MSS 上游会话票（ticket）失效：调用方（上游）据此把会话置为 closed(ticket_invalid)。
+    #: 由工具/执行侧以 `AppError` 抛出后落进 run 终态 `error_code` / `run.error.code`。
+    MSS_TICKET_INVALID = "MSS_TICKET_INVALID"
     RUN_QUEUE_TIMEOUT = "RUN_QUEUE_TIMEOUT"
     RUN_DEADLINE_EXCEEDED = "RUN_DEADLINE_EXCEEDED"
     RUN_EVENT_PERSISTENCE_FAILED = "RUN_EVENT_PERSISTENCE_FAILED"

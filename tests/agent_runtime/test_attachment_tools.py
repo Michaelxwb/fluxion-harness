@@ -36,6 +36,7 @@ from muad_agent_tools.runtime.attachments import (
     DELIVER_ARTIFACT_TOOL,
     LIST_ATTACHMENTS_TOOL,
     READ_WORKSPACE_FILE_TOOL,
+    SAVE_ATTACHMENT_TO_WORKSPACE_TOOL,
     SEARCH_ATTACHMENT_TOOL,
     WRITE_ARTIFACT_TOOL,
     list_window,
@@ -177,11 +178,21 @@ def test_attachment_registration_keeps_read_order_and_delivery_keys(tmp_path: Pa
     )
     tools.register(registry)
     read = [READ_ATTACHMENT_TOOL, SEARCH_ATTACHMENT_TOOL, LIST_ATTACHMENTS_TOOL]
+    ordered = list(read)
     if workspace:
         read.insert(1, READ_WORKSPACE_FILE_TOOL)
+        ordered.insert(1, READ_WORKSPACE_FILE_TOOL)
+        ordered.insert(2, SAVE_ATTACHMENT_TO_WORKSPACE_TOOL)
     assert [tool.name for tool in registry.list()] == [
-        *read, APPEND_ARTIFACT_TOOL, DELIVER_ARTIFACT_TOOL, VIEW_IMAGE_TOOL, WRITE_ARTIFACT_TOOL,
+        *ordered, APPEND_ARTIFACT_TOOL, DELIVER_ARTIFACT_TOOL, VIEW_IMAGE_TOOL, WRITE_ARTIFACT_TOOL,
     ]
+    if workspace:
+        save = registry.get(SAVE_ATTACHMENT_TO_WORKSPACE_TOOL)
+        assert save.effect is ToolEffect.WRITE
+        assert save.capabilities == {ToolCapability.WORKSPACE}
+        assert save.write_targets is not None
+        assert save.write_targets({"artifact_id": "ref", "path": "报告.md"}) == {"报告.md"}
+        assert save.write_targets({"artifact_id": "ref", "path": "../逃逸.md"}) == frozenset()
     for name in (*read, VIEW_IMAGE_TOOL):
         definition = registry.get(name)
         assert definition.effect is ToolEffect.READ

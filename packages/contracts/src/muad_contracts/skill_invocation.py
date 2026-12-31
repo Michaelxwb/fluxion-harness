@@ -62,20 +62,28 @@ class SkillInvocationContract(ContractModel):
     #: 声明哪个参数是“最终要执行的指令”，审核只送审该字段的值；
     #: 连接/路由参数（host、ticket、path 等）不参与审核。必须是 schema 的 string 属性。
     command_field: str | None = None
+    #: 声明哪个参数是“动作选择器”（如 exec/list/result），供 runtime 解析 frontmatter
+    #: 顶层 `read_only_actions`（SkillManifest 一等字段）：只有该字段的取值命中只读
+    #: 动作词表时才按读操作登记。必须是 schema 的 string 属性；缺省按 `action`
+    #: （即 `--action`）解析，且只对 argv 通道生效（stdin 非空一律按写）。
+    action_field: str | None = None
 
     @model_validator(mode="after")
     def _validate_schema(self) -> Self:
         _check_contract_schema(self.contract_schema, invocation=self.invocation)
-        if self.command_field is not None:
-            properties = self.contract_schema.get("properties") or {}
-            definition = properties.get(self.command_field)
-            if definition is None:
-                raise ValueError(
-                    f"command_field {self.command_field!r} is not a declared property"
-                )
-            if definition.get("type") != "string":
-                raise ValueError("command_field must reference a string property")
+        self._validate_string_field(self.command_field, "command_field")
+        self._validate_string_field(self.action_field, "action_field")
         return self
+
+    def _validate_string_field(self, field: str | None, label: str) -> None:
+        if field is None:
+            return
+        properties = self.contract_schema.get("properties") or {}
+        definition = properties.get(field)
+        if definition is None:
+            raise ValueError(f"{label} {field!r} is not a declared property")
+        if definition.get("type") != "string":
+            raise ValueError(f"{label} must reference a string property")
 
 
 def _check_contract_schema(schema: dict[str, Any], *, invocation: str) -> None:

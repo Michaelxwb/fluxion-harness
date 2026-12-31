@@ -21,6 +21,15 @@ ValidationPhase = Literal["shape", "rendered"]
 CONTRACT_MISSING = "CONTRACT_MISSING"
 CONTRACT_INVALID = "CONTRACT_INVALID"
 
+#: argv 元素格式错误时的自纠提示——比 repair 动作名更直接，模型据此一步改对。
+_ARGV_ELEMENT_HINTS = {
+    "POSITIONAL_NOT_SUPPORTED": (
+        "argv 只接受 --option value 形式的元素；接收文本/命令的技能要把整段内容放进对应长选项的"
+        "同一个值里，不要按空格拆成多个元素；需要 shell 语法（管道/重定向/引号）时用 sh -c \"...\" 包一层。"
+    ),
+    "SHORT_OPTION_NOT_SUPPORTED": "argv 只接受长选项（--option value），短选项不受支持。",
+}
+
 
 class SkillContractError(ValueError):
     """A contract problem the caller translates into its own tool error."""
@@ -254,6 +263,7 @@ def _parse_argv(argv: Sequence[str], properties: Mapping[str, Any]) -> dict[str,
                 reason=reason,
                 repair="USE_LONG_OPTIONS",
                 invocation="argv",
+                detail={"hint": _ARGV_ELEMENT_HINTS[reason]},
             )
         name, separator, value = token[2:].partition("=")
         if not name:

@@ -219,7 +219,9 @@ def test_b205_conversation_creation_and_history_restore_have_explicit_active_run
         last_seq=0, active_run=None,
     )
     assert created.last_seq == 0 and created.active_run is None
-    assert _contract("WebchatConversationCreate")().model_dump() == {}
+    # client_ref 是可选幂等键：未设置时线上不应出现该字段（exclude_none 发送语义）。
+    assert _contract("WebchatConversationCreate")().model_dump(exclude_none=True) == {}
+    assert _contract("WebchatConversationCreate")().client_ref is None
     run = {"id": str(uuid4()), "status": "RUNNING", "execution_status": {"stage": "RUNNING"}}
     detail = _contract("WebchatConversationDetail")(
         conversation_id=conversation_id, entry_id=entry_id, agent_id=uuid4(), title="历史会话",

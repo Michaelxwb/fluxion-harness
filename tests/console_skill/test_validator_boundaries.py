@@ -51,6 +51,7 @@ def test_import_preserves_invocation_contract() -> None:
             # 归一化会补全未声明的可选字段（None 表示"未指定命令字段"），
             # 与 API 持久化/响应保持一致。
             "command_field": None,
+            "action_field": None,
             "schema": {
                 "type": "object",
                 "properties": {"company-id": {"type": "string"}},
@@ -58,6 +59,56 @@ def test_import_preserves_invocation_contract() -> None:
                 "additionalProperties": False,
             },
         }
+
+
+def test_import_preserves_read_only_actions() -> None:
+    data = zip_bytes(
+        {
+            "SKILL.md": "\n".join(
+                [
+                    "---",
+                    "name: demo",
+                    "description: demo",
+                    "invocation_contract:",
+                    "  version: 1",
+                    "  invocation: argv",
+                    "  schema:",
+                    "    type: object",
+                    "    properties:",
+                    "      action: {type: string}",
+                    "    additionalProperties: false",
+                    "  action_field: action",
+                    "read_only_actions: [list, result]",
+                    "---",
+                    "",
+                ]
+            )
+        }
+    )
+
+    with skill_validator.validated_package(data) as package:
+        assert package.frontmatter["read_only_actions"] == ["list", "result"]
+
+
+def test_import_drops_legacy_metadata_read_only_actions() -> None:
+    data = zip_bytes(
+        {
+            "SKILL.md": "\n".join(
+                [
+                    "---",
+                    "name: demo",
+                    "description: demo",
+                    "metadata:",
+                    "  read_only_actions: [list]",
+                    "---",
+                    "",
+                ]
+            )
+        }
+    )
+
+    with skill_validator.validated_package(data) as package:
+        assert "read_only_actions" not in package.frontmatter
 
 
 def test_import_rejects_invalid_invocation_contract() -> None:

@@ -8,23 +8,81 @@ import re
 import socket
 import sys
 
+_MAX_FRAME_BYTES = 2 * 1024 * 1024
+_HTTP_FIELDS = frozenset({"platform", "method", "path", "query", "body", "headers"})
+
+
+def _exchange(request: dict[str, object]) -> dict[str, object] | None:
+    endpoint = os.environ.get("MUAD_SESSION_SOCKET")
+    if not endpoint:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(180)
+            client.connect(endpoint)
+            client.sendall(json.dumps(request).encode() + b"\n")
+            with client.makefile("rb") as stream:
+                response = json.loads(stream.readline(_MAX_FRAME_BYTES))
+    except (OSError, ValueError):
+        return None
+    return response if isinstance(response, dict) else None
+
+
+def _fail(code: str) -> int:
+    print(json.dumps({"error": {"code": code}}), file=sys.stderr)
+    return 2
+
+
+def _run_http() -> int:
+    """`session-manager http`：从 stdin 读一帧，交给平台代发，不接触凭证。字典字段必须是对象。"""
+    try:
+        frame = json.loads(sys.stdin.read())
+    except ValueError:
+        return _fail("invalid_arguments")
+    if not isinstance(frame, dict):
+        return _fail("invalid_arguments")
+    if {"platform", "method", "path"} - frame.keys() or set(frame) - _HTTP_FIELDS:
+        return _fail("invalid_arguments")
+    if not isinstance(frame["platform"], str) or not frame["platform"]:
+        return _fail("invalid_arguments")
+    if not isinstance(frame["method"], str) or not isinstance(frame["path"], str):
+        return _fail("invalid_arguments")
+    if any(key in frame and not isinstance(frame[key], dict) for key in ("query", "body", "headers")):
+        return _fail("invalid_arguments")
+    response = _exchange({"http": True, **frame})
+    if response is None:
+        return _fail("session_unavailable")
+    if "error" in response:
+        error: dict[str, object] = {"code": response["error"]}
+        detail = response.get("detail")
+        if isinstance(detail, dict) and detail:
+            error["detail"] = detail
+        print(json.dumps({"error": error}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    print(json.dumps(response, ensure_ascii=False))
+    return 0
+
 
 def main() -> int:
     args = sys.argv[1:]
     if args == ["--version"]:
-        print(json.dumps({"version": 1}))
+        print(json.dumps({"version": 2}))
         return 0
     if args == ["--help"]:
         print(json.dumps({"version": 2, "usage": [
             "session-manager list-platforms",
             "session-manager get-state --platform <key>",
             "session-manager refresh --platform <key>",
+            "session-manager http   (stdin: {platform,method,path,query?,body?,headers?})",
         ], "notes": {
             "list-platforms": "checks actual login state; reports per-platform availability",
             "get-state": "returns the execution-scoped session state file",
             "refresh": "refreshes one platform session explicitly",
+            "http": "sends one platform HTTP request; credentials are injected by the platform",
         }}))
         return 0
+    if args == ["http"]:
+        return _run_http()
     command: str
     platform: str | None = None
     refresh = False

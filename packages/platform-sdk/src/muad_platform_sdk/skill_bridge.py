@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
@@ -313,6 +313,8 @@ async def _dispatch_request(
         if request["list"] is not True or {"platform", "refresh", "legacy"} & request.keys():
             return {"error": "invalid_arguments"}
         return await _list_sessions(access, workspace_sessions)
+    if "http" in request:
+        return await _http_request(access, request)
     legacy = request.get("legacy", False)
     refresh = request.get("refresh", False)
     platform = request.get("platform")
@@ -326,6 +328,38 @@ async def _dispatch_request(
     elif not isinstance(platform, str) or not platform:
         return {"error": "invalid_arguments"}
     return await _write_state(access, state_dir, state_prefix, skill_name, platform, refresh, legacy, ledger)
+
+
+#: http 帧允许的字段：多写字段视为非法，避免技能侧把凭证一类的值夹带进来。
+_HTTP_FRAME_FIELDS = frozenset({"http", "platform", "method", "path", "query", "body", "headers"})
+#: 单帧（含 body）上限；请求体上限由 access.http_request 再收紧。
+_MAX_BRIDGE_LINE = 2 * 1024 * 1024
+
+
+async def _http_request(access: SkillPlatformAccess, request: dict[str, object]) -> dict[str, object]:
+    """`{"http": true, ...}`：由平台代发一次业务请求，凭证不进沙箱。"""
+    if request.get("http") is not True or set(request) - _HTTP_FRAME_FIELDS:
+        return {"error": "invalid_arguments"}
+    platform = request.get("platform")
+    method = request.get("method")
+    path = request.get("path")
+    query = request.get("query")
+    body = request.get("body")
+    headers = request.get("headers")
+    if not isinstance(platform, str) or not platform:
+        return {"error": "invalid_arguments"}
+    if not isinstance(method, str) or not isinstance(path, str):
+        return {"error": "invalid_arguments"}
+    if any(value is not None and not isinstance(value, dict) for value in (query, body, headers)):
+        return {"error": "invalid_arguments"}
+    return await access.http_request(
+        key=platform,
+        method=method,
+        path=path,
+        query=cast("dict[str, Any]", query) if query is not None else None,
+        body=cast("dict[str, Any]", body) if body is not None else None,
+        headers=cast("dict[str, Any]", headers) if headers is not None else None,
+    )
 
 
 @asynccontextmanager
@@ -368,7 +402,7 @@ async def _serve_broker(
                 if task:
                     active.discard(task)
 
-    server = await asyncio.start_unix_server(handle, socket_path, limit=65536)
+    server = await asyncio.start_unix_server(handle, socket_path, limit=_MAX_BRIDGE_LINE)
     try:
         os.chmod(socket_path, 0o600)
         yield

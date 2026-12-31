@@ -96,6 +96,7 @@ ARGV_CONTRACT = {
     "invocation": "argv",
     # 归一化会补全未声明的可选字段，与导入/持久化契约保持一致。
     "command_field": None,
+    "action_field": None,
     "schema": {
         "type": "object",
         "properties": {
@@ -111,6 +112,7 @@ STDIN_CONTRACT = {
     "version": 1,
     "invocation": "stdin",
     "command_field": None,
+    "action_field": None,
     "schema": {
         "type": "object",
         "properties": {
@@ -124,6 +126,7 @@ CLI_CONTRACT = {
     "version": 1,
     "invocation": "argv",
     "command_field": None,
+    "action_field": None,
     "schema": {
         "type": "object",
         "properties": {
@@ -939,7 +942,8 @@ async def test_chat_provider_receives_ordered_tools_and_unchanged_request_bytes(
     names = [tool["function"]["name"] for tool in json.loads(body)["tools"]]
     assert names == [tool.name for tool in registry.list()] == [
         "execute", "skill_draft", "search_skills", "load_skill", "read_skill_resource",
-        "search_skill_resource", "read_attachment", "read_workspace_file", "search_attachment",
+        "search_skill_resource", "read_attachment", "read_workspace_file",
+        "save_attachment_to_workspace", "search_attachment",
         "list_attachments", "append_artifact", "deliver_artifact", "view_image", "write_artifact",
         "create_archive", "export_skill_package", "export_execution_record", "list_delivery_targets",
         "draft_schedule", "draft_schedule_update", "promote_run", "list_schedules", "get_schedule",
@@ -949,7 +953,7 @@ async def test_chat_provider_receives_ordered_tools_and_unchanged_request_bytes(
     ]
     # 按原始 HTTP 请求体核对提示、示例、Schema 键序及空白，不对 JSON 排序或重编码。
     assert hashlib.sha256(body).hexdigest() == (
-        "55c086b352299c838d09ab3e1b0195f8f6cdece5dc9de35b6fdd861c7d28c57d"
+        "036da35226d308a5c6e8e13b6e6a35a3c6ba1fa5d47bab138d975b486dd2f019"
     )
 
 

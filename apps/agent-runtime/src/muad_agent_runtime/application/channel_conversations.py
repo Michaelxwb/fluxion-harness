@@ -525,11 +525,16 @@ async def register_pointer(
 
 
 async def create_entry_conversation(
-    session: AsyncSession, scope: ConversationScope, *, last_message_at: datetime
+    session: AsyncSession,
+    scope: ConversationScope,
+    *,
+    last_message_at: datetime,
+    client_ref: str | None = None,
 ) -> Conversation:
     """新建入口会话：归因 (tenant,user,agent,入口,线程)，空标题、`last_seq=0`、无活跃 Run。
 
-    不触碰任何既有会话/ Run（设计 API-08：新建不取消旧会话）。
+    不触碰任何既有会话/ Run（设计 API-08：新建不取消旧会话）。`client_ref` 是上游本地会话 id，
+    只在创建时冻结（不受后续入口指针切换影响）。
     """
     conversation = Conversation(
         tenant_id=scope.tenant_id,
@@ -539,6 +544,7 @@ async def create_entry_conversation(
         last_seq=0,
         channel_account_id=scope.entry_id,
         external_thread_id=scope.external_thread_id or None,
+        client_ref=client_ref,
         last_message_at=last_message_at,
     )
     session.add(conversation)

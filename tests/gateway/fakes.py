@@ -227,6 +227,8 @@ class FakeRuntimeClient:
         self.conversations: list[tuple[UUID, UUID]] = []
         self.conversation_keys: list[str | None] = []
         self.conversation_channels: list[ChannelContext] = []
+        #: BFF 本地会话 id（client_ref），原样透传给 Owner 冻结。
+        self.conversation_client_refs: list[str | None] = []
         self.cancel_calls: list[tuple[UUID, UUID]] = []
         self.cancel_sources: list[CancelSource] = []
         self.stop_commands: list[StopCommand] = []
@@ -278,12 +280,14 @@ class FakeRuntimeClient:
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]:
         if self.conversation_error is not None:
             raise self.conversation_error
         self.conversations.append((agent_id, platform_user_id))
         self.conversation_keys.append(idempotency_key)
         self.conversation_channels.append(channel)
+        self.conversation_client_refs.append(client_ref)
         return {"conversation_id": str(uuid4())}
 
     async def cancel_active(

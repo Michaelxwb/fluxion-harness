@@ -61,6 +61,7 @@ router = APIRouter(
 
 PageNumber = Annotated[int, Query(ge=1)]
 PageSize = Annotated[int | None, Query(ge=1, le=MAX_PAGE_SIZE)]
+ClientRef = Annotated[str, Query(min_length=1, max_length=256)]
 UserId = Annotated[uuid.UUID, Query()]
 AgentId = Annotated[uuid.UUID, Query()]
 ConversationId = Annotated[uuid.UUID, Query()]
@@ -131,6 +132,25 @@ def _history_reader(
 
 
 HistoryReaderDep = Annotated[HistoryReader, Depends(_history_reader)]
+
+
+def _scope(
+    tenant_id: str,
+    *,
+    user_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    entry_id: uuid.UUID,
+    entry_agnostic: bool = False,
+    channel_types: tuple[str, ...] | None = None,
+) -> HistoryScope:
+    return HistoryScope(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        agent_id=agent_id,
+        entry_id=entry_id,
+        entry_agnostic=entry_agnostic,
+        channel_types=channel_types,
+    )
 
 
 def _upload_view(row: ChannelUpload) -> WebchatUpload:
@@ -258,6 +278,44 @@ async def list_entry_conversations(
     return ok(request.app.state.message_catalog, page_view.model_dump(mode="json"))
 
 
+@router.get("/conversations/by-client-ref")
+async def get_conversation_by_client_ref(
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    user_id: UserId,
+    client_ref: ClientRef,
+) -> ApiResponse[dict[str, Any]]:
+    """按上游本地会话 id 定位本主体会话（供 BFF 清理崩溃孤儿会话）。
+
+    只按 (tenant, user, client_ref) 核属；入口/Agent 从会话行导出，调用方不能自报。
+    不存在/他主体/不可归属一律 `COMMON_NOT_FOUND`（不泄露存在性）。
+    """
+    scope = await WebchatHistoryService(session).get_conversation_scope_by_client_ref(
+        tenant_id=tenant_id, user_id=user_id, client_ref=client_ref
+    )
+    return ok(request.app.state.message_catalog, scope.model_dump(mode="json"))
+
+
+@router.delete("/conversations/by-client-ref")
+async def delete_conversation_by_client_ref(
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    user_id: UserId,
+    client_ref: ClientRef,
+    runs: RunServiceDep,
+) -> ApiResponse[dict[str, Any]]:
+    """按上游本地会话 id 软删：复用既有删除编排（取消活跃 Run + 软删会话/指针/通知）。
+
+    会话不存在时按已达成删除返回（清理重试幂等）；幂等分支同样不取消任何 Run。
+    """
+    deleted = await WebchatHistoryService(session).delete_conversation_by_client_ref(
+        tenant_id=tenant_id, user_id=user_id, client_ref=client_ref, runs=runs
+    )
+    return ok(request.app.state.message_catalog, deleted)
+
+
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(
     conversation_id: uuid.UUID,
@@ -274,6 +332,42 @@ async def get_conversation(
         policy=_conversation_policy(webchat),
     )
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
+
+
+@router.get("/conversations/{conversation_id}/trajectory")
+async def get_conversation_trajectory(
+    conversation_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    settings_client: PlatformSettingsClientDep,
+    user_id: UserId,
+    agent_id: AgentId,
+    entry_id: EntryId,
+    entry_agnostic: EntryAgnostic = False,
+    channel_types: ChannelTypes = None,
+    include_internal: bool = True,
+) -> ApiResponse[dict[str, Any]]:
+    """API-13 / FX-01：会话级执行轨迹聚合（核属后四段式只读视图）。
+
+    事件只保留审计轮廓族；工具审计始终带审核诊断 `adjudication`（决策/来源/规则引用/
+    命令哈希等）。`include_internal=false` 时省略 payload、参数、证据、存储键等明细。
+    """
+    webchat = await _webchat_settings(settings_client, tenant_id)
+    view = await WebchatHistoryService(session).get_trajectory(
+        _scope(
+            tenant_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            entry_id=entry_id,
+            entry_agnostic=entry_agnostic,
+            channel_types=_channel_types(channel_types),
+        ),
+        conversation_id,
+        policy=_conversation_policy(webchat),
+        include_internal=include_internal,
+    )
+    return ok(request.app.state.message_catalog, view)
 
 
 @router.delete("/conversations/{conversation_id}")

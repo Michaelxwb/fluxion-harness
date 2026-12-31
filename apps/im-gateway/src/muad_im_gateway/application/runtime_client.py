@@ -59,6 +59,8 @@ INTERNAL_CONVERSATIONS_PATH = "/internal/webchat/entries/{entry_id}/conversation
 INTERNAL_CONVERSATION_PATH = "/internal/webchat/conversations/{conversation_id}"
 INTERNAL_MESSAGES_PATH = "/internal/webchat/conversations/{conversation_id}/messages"
 INTERNAL_SCOPE_PATH = "/internal/webchat/conversations/{conversation_id}/scope"
+#: 会话级执行轨迹聚合（TASK-004 / FX-01）：入口显式核属后的四段式只读视图。
+INTERNAL_TRAJECTORY_PATH = "/internal/webchat/conversations/{conversation_id}/trajectory"
 #: 受信暂存上传登记端口（TASK-058）：共享字节已写好，只登记权威元信息。
 INTERNAL_UPLOADS_PATH = "/internal/webchat/uploads"
 #: 受信附件解析端口（TASK-055）：`artifact_id` → 本主体名下会话的归属 + 渠道中立引用。
@@ -180,6 +182,7 @@ class RuntimeClientPort(Protocol):
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def cancel_active(
@@ -222,7 +225,39 @@ def build_headers(
 
 
 def _read_scope(user_id: UUID, agent_ids: tuple[UUID, ...]) -> dict[str, str]:
+    """按 user + Agent 集合核属（详情/消息内部端点）。
+
+    与 Runtime 侧 `parse_agent_scope` 同形：多 Agent 授权是安全升级，单 Agent 调用方传一元组。
+    """
     return {"user_id": str(user_id), **agent_scope_query(agent_ids, allow_empty=True)}
+
+
+def _entry_read_scope(
+    user_id: UUID,
+    agent_id: UUID,
+    entry_id: UUID,
+    *,
+    entry_agnostic: bool = False,
+    channel_types: Sequence[str] | None = None,
+    include_internal: bool = False,
+) -> dict[str, str]:
+    """入口显式读取的核属维度（与轨迹内部端点的查询参数同形）。
+
+    `entry_agnostic=True` 时按 user + Agent 核属/聚合（跨入口共享会话），入口只作来源；
+    `channel_types` 是来源通道 allowlist（逗号分隔），Web 面只共享 WEBCHAT/MSSWWEB。
+    """
+    params = {
+        "user_id": str(user_id),
+        "agent_id": str(agent_id),
+        "entry_id": str(entry_id),
+    }
+    if entry_agnostic:
+        params["entry_agnostic"] = "true"
+    if channel_types:
+        params["channel_types"] = ",".join(channel_types)
+    # 显式下发：内部端点默认返回明细，对外入口必须显式关闭，避免把原始参数带出去。
+    params["include_internal"] = "true" if include_internal else "false"
+    return params
 
 
 def _admission_from_headers(headers: httpx.Headers) -> RunAdmission | None:
@@ -394,17 +429,21 @@ class RuntimeClient:
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]:
         """新建会话（API-08）：渠道身份随会话冻结入口归属并登记当前指针。
 
         `channel` 必须携带入口 UUID；外线线程由 Runtime 从同一份渠道身份派生，
-        调用方不重复计算（消息、`/new`、`/stop` 同一条口径）。
+        调用方不重复计算（消息、`/new`、`/stop` 同一条口径）。`client_ref` 只在调用方
+        携带时进入请求体（Owner 端可选字段，旧调用保持原契约）。
         """
         payload: dict[str, Any] = {
             "agent_id": str(agent_id),
             "platform_user_id": str(platform_user_id),
             "channel": channel.model_dump(mode="json"),
         }
+        if client_ref is not None:
+            payload["client_ref"] = client_ref
         return await self._post_json(
             CONVERSATIONS_PATH, payload, tenant_id, trace_id, idempotency_key=idempotency_key
         )
@@ -513,6 +552,36 @@ class RuntimeClient:
             INTERNAL_CONVERSATION_PATH.format(conversation_id=conversation_id),
             tenant_id,
             _read_scope(user_id, agent_ids),
+        )
+
+    async def get_conversation_trajectory(
+        self,
+        conversation_id: UUID,
+        *,
+        tenant_id: str,
+        user_id: UUID,
+        agent_id: UUID,
+        entry_id: UUID,
+        entry_agnostic: bool = False,
+        channel_types: Sequence[str] | None = None,
+        include_internal: bool = False,
+    ) -> dict[str, Any]:
+        """API-13 / FX-01 会话级执行轨迹聚合（入口显式；跨入口按 user + Agent）。
+
+        `include_internal=False`（对外默认）：只回安全预览与审核诊断，原始参数/存储键
+        仅对持有服务令牌的审计方可见。
+        """
+        return await self._get_internal_json(
+            INTERNAL_TRAJECTORY_PATH.format(conversation_id=conversation_id),
+            tenant_id,
+            _entry_read_scope(
+                user_id,
+                agent_id,
+                entry_id,
+                entry_agnostic=entry_agnostic,
+                channel_types=channel_types,
+                include_internal=include_internal,
+            ),
         )
 
     async def list_messages(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Mapping
+from pathlib import PurePosixPath
 
 from muad_agent_core.tools import (
     ToolCapability,
@@ -31,6 +32,7 @@ from ..shared.attachments import (
 )
 
 READ_WORKSPACE_FILE_TOOL = "read_workspace_file"
+SAVE_ATTACHMENT_TO_WORKSPACE_TOOL = "save_attachment_to_workspace"
 WRITE_ARTIFACT_TOOL = "write_artifact"
 SEARCH_ATTACHMENT_TOOL = "search_attachment"
 LIST_ATTACHMENTS_TOOL = "list_attachments"
@@ -45,6 +47,10 @@ READ_WORKSPACE_FILE_DESCRIPTION = (
     "After interruption read this task's saved progress summary without rerunning the command. "
     "Use only verified script counts for each verdict. If missing or inconsistent, report the "
     "breakdown as unknown. Never tally rows by eye or infer counts from row numbers."
+)
+SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION = (
+    "把本次会话里的一个附件另存到当前 agent 的 workspace 路径。"
+    "只接受 workspace 相对路径；同内容已存在时直接复用，不重复写。"
 )
 SEARCH_ATTACHMENT_DESCRIPTION = (
     "Use for examples of a case-sensitive literal in extracted text. Matches do not overlap. "
@@ -136,6 +142,38 @@ def read_workspace_file_definition(handler: ToolHandler) -> ToolDefinition:
         capabilities=frozenset({ToolCapability.ATTACHMENT_READ}),
         # Same as read_attachment: this content is the answer the model must read.
         externalizable_result=False,
+    )
+
+
+def _workspace_save_write_targets(arguments: Mapping[str, object]) -> frozenset[str]:
+    """`save_attachment_to_workspace` 声明的写入目标（workspace 相对路径）。"""
+    raw = arguments.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        return frozenset()
+    try:
+        relative = PurePosixPath(raw.strip())
+    except ValueError:
+        # NUL 等非法路径在 PurePosixPath 构造期就抛 ValueError。
+        return frozenset()
+    if relative.is_absolute() or ".." in relative.parts:
+        return frozenset()
+    return frozenset({relative.as_posix()})
+
+
+def save_attachment_to_workspace_definition(handler: ToolHandler) -> ToolDefinition:
+    return ToolDefinition(
+        name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL,
+        description=SAVE_ATTACHMENT_TO_WORKSPACE_DESCRIPTION,
+        input_schema={
+            "type": "object",
+            "properties": {"artifact_id": {"type": "string"}, "path": {"type": "string"}},
+            "required": ["artifact_id", "path"],
+            "additionalProperties": False,
+        },
+        effect=ToolEffect.WRITE,
+        write_targets=_workspace_save_write_targets,
+        handler=handler,
+        capabilities=frozenset({ToolCapability.WORKSPACE}),
     )
 
 

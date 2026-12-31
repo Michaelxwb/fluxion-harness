@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 _export_modules = {
     "RedisPlatformSessionManager": ".session",
     "MSSAdapter": ".adapter",
+    "MSSServerAdapter": ".adapter",
     "PlatformAuthError": ".adapter",
     "CREDENTIAL_SCHEMA": ".adapter",
     "NONE_ACTOR_SCOPE": ".session",
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from .adapter import PLATFORM_CONFIG_SCHEMA as PLATFORM_CONFIG_SCHEMA
     from .adapter import GenericHttpAdapter as GenericHttpAdapter
     from .adapter import MSSAdapter as MSSAdapter
+    from .adapter import MSSServerAdapter as MSSServerAdapter
     from .adapter import PlatformAdapter as PlatformAdapter
     from .adapter import PlatformAdapterAlreadyRegistered as PlatformAdapterAlreadyRegistered
     from .adapter import PlatformAdapterNotFound as PlatformAdapterNotFound

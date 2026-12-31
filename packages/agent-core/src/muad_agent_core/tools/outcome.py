@@ -36,6 +36,8 @@ OUTPUT_NOTICE_MESSAGES: Mapping[str, str] = {
 
 TOOL_FAILED_CODE = "TOOL_FAILED"
 SKILL_FAILED_CODE = "SKILL_EXECUTION_FAILED"
+#: 平台明确“命令未下发/未执行”（被拒、配置缺失、认证被拒、桥不可用）时的稳定错误码。
+SKILL_NOT_EXECUTED = "SKILL_NOT_EXECUTED"
 #: 非零退出但 stderr 没有失败信封：技能违反输出协议，平台无法核对结果。
 SKILL_CONTRACT_VIOLATION = "SKILL_OUTPUT_CONTRACT_VIOLATION"
 #: 证据 preview 的默认上限：头尾各保留一段，尾部优先（失败原因通常在最后）。
@@ -339,6 +341,14 @@ def project_diagnostic(raw: object) -> dict[str, Any] | None:
         if projected:
             diagnostic["registration_failures"] = projected
     return diagnostic or None
+
+
+def is_empty_error(value: object) -> bool:
+    """`error` 字段是否为空：null、空串、空对象、空数组都不算失败。
+
+    显式列举而不使用 `not value`，避免把 `0`/`False` 误当成“无错误”。
+    """
+    return value is None or value == "" or value == {} or value == []
 
 
 @dataclass(frozen=True, slots=True)
@@ -940,17 +950,160 @@ def skill_result_outcome(
             ),
         )
 
-    # SUCCEEDED：只有结构化结果才能确认业务成功；纯文本/缺失按 UNKNOWN（只作证据）。
-    if not isinstance(result, Mapping) or result.get("ok") is False or "error" in result:
+    return _structured_skill_outcome(
+        result,
+        exit_code=exit_code,
+        stdout=stdout,
+        output_truncated=output_truncated,
+    )
+
+
+#: 信封 error 文本进入 error_message 前的最长字符数（只作诊断，不承载业务语义）。
+SKILL_ERROR_MESSAGE_LIMIT = 500
+
+
+def _envelope_exit_code(result: Mapping[str, object]) -> int | None:
+    """信封自报的命令退出码（不是技能进程退出码）；布尔值不算退出码。"""
+    observed = result.get("exit_code")
+    return observed if isinstance(observed, int) and not isinstance(observed, bool) else None
+
+
+#: 平台自报“命令未下发/未执行”的 status：这是可核实的终态，不产生未知副作用。
+#: 语义依据平台技能信封契约（mss-host-exec SKILL.md 的失败 status）：
+#: - rejected：本地前置校验拒绝（如多命令拼接），命令未下发；
+#: - config_error：缺少必要配置（如 ticket），命令未下发；
+#: - platform_error：平台桥不可用/凭证缺失，请求未到达执行侧；
+#: - http_401 / http_403：mss-server 拒绝平台凭证或 ticket 无效，命令未下发。
+#: 不在此列的状态一律保持 UNKNOWN：`timeout`/`malformed_response` 表示远端可能已
+#: 执行但结果不可见；`error`（无 exit_code）语义含混、同样可能已执行，按 RULE-003
+#: “没有可核实完成或未派发事实的调用视为结果未知”处理。
+_NOT_EXECUTED_SKILL_STATUSES = frozenset(
+    {"rejected", "config_error", "platform_error", "http_401", "http_403"}
+)
+
+#: 平台自报“结果不可见”的 status：远端可能已执行，属结果未知，必须保守按 UNKNOWN。
+#: 即使信封同时自报 `executed: false`（矛盾组合），也不采信“未下发”：宁可停下
+#: 报告，也不能在“外部可能已产生副作用”时放行相同操作（RULE-003）。
+_UNKNOWN_SKILL_STATUSES = frozenset({"timeout", "malformed_response"})
+
+
+def _envelope_status(result: Mapping[str, object]) -> str:
+    """信封自报的状态字符串（归一化为小写）；非字符串按空串处理。"""
+    status = result.get("status")
+    return status.strip().lower() if isinstance(status, str) else ""
+
+
+def _envelope_terminal_failure(result: Mapping[str, object]) -> bool:
+    """信封是否给出可核实的终态失败：已执行（带退出码）或明确未执行（被拒/配置/认证）。
+
+    信封的 `executed: false`、整数退出码、或“未下发”类 status 都证明平台对这次调用
+    已有结论；只有既无退出码、又没有未下发事实的失败（超时、坏响应、半截信封）才
+    无法区分“没执行”与“结果不可见”。
+    """
+    if _envelope_exit_code(result) is not None:
+        return True
+    status = _envelope_status(result)
+    # `timeout`/`malformed_response` 语义是“可能已下发但结果不可见”：与 `executed: false`
+    # 同时出现是矛盾组合，保守按未知处理（见 _UNKNOWN_SKILL_STATUSES）。
+    if status in _UNKNOWN_SKILL_STATUSES:
+        return False
+    # `executed: false` 是平台声明的“未下发”事实，比 status 词表更稳定（不依赖具体命名）。
+    if result.get("executed") is False:
+        return True
+    return status in _NOT_EXECUTED_SKILL_STATUSES
+
+
+def _envelope_error_message(
+    error: object, observed_exit_code: int | None, status: str
+) -> str:
+    """失败信封的可读原因：字符串脱敏截断，其他形状用退出码或平台状态兜底。"""
+    if isinstance(error, str) and error:
+        return redact_text(error)[:SKILL_ERROR_MESSAGE_LIMIT]
+    if observed_exit_code is not None:
+        return f"Platform reported failure with exit code {observed_exit_code}."
+    if status:
+        return f"Platform reported failure with status {status}."
+    return ""
+
+
+def _output_is_partial(result: Mapping[str, object], output_truncated: bool) -> bool:
+    """输出是否不完整：外层采集截断或平台信封自报 `truncated` 都算。"""
+    return output_truncated or result.get("truncated") is True
+
+
+def _unknown_structured_outcome(
+    *, exit_code: int | None, stdout: str, output_truncated: bool
+) -> ExecutionOutcome:
+    """没有可核实的业务结论：只保留证据，不制造失败事实。"""
+    return ExecutionOutcome(
+        business_status=BusinessStatus.UNKNOWN,
+        failure_layer=FailureLayer.NONE,
+        exit_code=exit_code,
+        evidence=evidence_for(stdout, output_truncated=output_truncated),
+        control=FailureControl(
+            evidence_status=EvidenceStatus.PARTIAL if output_truncated else EvidenceStatus.UNKNOWN,
+            outcome_known=False,
+            boundary_kind=ExecutionBoundary.OUTPUT if output_truncated else ExecutionBoundary.NONE,
+        ),
+    )
+
+
+def _structured_skill_outcome(
+    result: object,
+    *,
+    exit_code: int | None,
+    stdout: str,
+    output_truncated: bool,
+) -> ExecutionOutcome:
+    """结构化结果的成功/失败/未知判定（`skill_result_outcome` 的 SUCCEEDED 段）。
+
+    只有结构化结果才能确认业务结论；纯文本/缺失按 UNKNOWN（只作证据）。
+    `error` 键存在但值为空（null/""/{}/[]）不算失败：MSS 等平台的成功信封自带
+    `"error": null`，把它当失败会让 EXTERNAL 写永远停在“未验证”，后续调用全部
+    被重试门禁拦成 TOOL_RETRY_UNSAFE（RUN_NO_PROGRESS）。
+
+    平台报告失败（`ok: false` 或非空 `error`）且信封给出可核实事实时——命令退出码
+    （进程已结束）或明确“未下发/未执行”的 status（被拒、配置缺失、平台不可用、
+    凭证/ticket 被拒）——这是**已核实失败**，不是“结果未知”：同一操作按 BLOCK 不
+    接受重试，但不进未验证写集合，其他命令仍可继续。缺少这两类事实时（超时、坏
+    响应、连接中断、半截信封），无法区分“没执行”与“结果不可见”，仍按 UNKNOWN
+    处理。输出不完整（外层采集截断或信封自报 `truncated`）时证据降级为 PARTIAL /
+    ExecutionBoundary.OUTPUT，但事实已被观测到，仍算已核实失败。
+
+    `exit_code` 参数只作证据、不参与业务成败判定：结构化信封的 `ok` 才是平台给出的
+    业务结论；技能进程退出码由调用方另行观察，信封内的 `exit_code` 才用于证明
+    “被观测的命令已结束”。
+    """
+    if not isinstance(result, Mapping):
+        return _unknown_structured_outcome(
+            exit_code=exit_code, stdout=stdout, output_truncated=output_truncated
+        )
+    if result.get("ok") is False or not is_empty_error(result.get("error")):
+        observed_exit_code = _envelope_exit_code(result)
+        if not _envelope_terminal_failure(result):
+            return _unknown_structured_outcome(
+                exit_code=exit_code, stdout=stdout, output_truncated=output_truncated
+            )
+        partial = _output_is_partial(result, output_truncated)
+        status = _envelope_status(result)
         return ExecutionOutcome(
-            business_status=BusinessStatus.UNKNOWN,
-            failure_layer=FailureLayer.NONE,
+            business_status=BusinessStatus.FAILED,
+            failure_layer=FailureLayer.CONTENT,
+            # 未执行（无退出码）与已执行失败分别用稳定码，审计侧能区分两类事实。
+            error_code=SKILL_FAILED_CODE if observed_exit_code is not None else SKILL_NOT_EXECUTED,
+            error_message=_envelope_error_message(result.get("error"), observed_exit_code, status),
             exit_code=exit_code,
-            evidence=evidence_for(stdout, output_truncated=output_truncated),
+            retryable=False,
+            evidence=evidence_for(
+                stdout,
+                output_truncated=partial,
+                diagnostic={"skill_status": status} if status else None,
+            ),
             control=FailureControl(
-                evidence_status=EvidenceStatus.PARTIAL if output_truncated else EvidenceStatus.UNKNOWN,
-                outcome_known=False,
-                boundary_kind=ExecutionBoundary.OUTPUT if output_truncated else ExecutionBoundary.NONE,
+                retry_disposition=RetryDisposition.BLOCK,
+                evidence_status=EvidenceStatus.PARTIAL if partial else EvidenceStatus.CONFIRMED,
+                outcome_known=True,
+                boundary_kind=ExecutionBoundary.OUTPUT if partial else ExecutionBoundary.NONE,
             ),
         )
     return ExecutionOutcome(

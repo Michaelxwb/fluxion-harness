@@ -148,6 +148,9 @@ def _platform_hint(code: str) -> _Hint | None:
         return _Hint("failure.PLATFORM_ADAPTER_NOT_FOUND", action_owner="ADMIN")
     if code == "PLATFORM_SESSION_REQUIRED":
         return _Hint("failure.PLATFORM_SESSION_REQUIRED", action_owner="USER")
+    if code == "MSS_TICKET_INVALID":
+        # MSS 会话票失效与「平台登录态缺失」同一处置：需要重新登录/重建会话。
+        return _Hint("failure.PLATFORM_SESSION_REQUIRED", action_owner="USER")
     if code == "CREDENTIAL_MISSING":
         return _Hint("failure.CREDENTIAL_MISSING", action_owner="ADMIN")
     if code == "PLATFORM_SETTINGS_UNAVAILABLE":
@@ -216,7 +219,7 @@ def _run_hint(code: str) -> _Hint | None:
         return _Hint("failure.RUN_NOT_COMPLETED", action_owner="USER")
     if code == "RUN_SKILL_CALL_MISSING":
         return _Hint("failure.RUN_SKILL_CALL_MISSING", action_owner="USER")
-    if code in {"RUN_CAPACITY_EXCEEDED", "RUN_QUEUE_TIMEOUT"}:
+    if code in {"RUN_CAPACITY_EXCEEDED", "CAPACITY_EXCEEDED", "RUN_QUEUE_TIMEOUT"}:
         return _Hint("failure.RUN_CAPACITY")
     if code.startswith("TASK_"):
         return _Hint("failure.TASK")

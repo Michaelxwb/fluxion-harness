@@ -372,9 +372,14 @@ def _failure_key(state: FailureState, signal: FailureSignal) -> str:
 def _blocked_attempts(state: FailureState, signal: FailureSignal) -> tuple[frozenset[str], Mapping[str, str]]:
     blocked, sources = state.blocked_attempts, state.blocked_attempt_sources
     attempt = signal.attempt
-    if signal.read_scope is not None and signal.security_disposition == SecurityDisposition.DENIED:
+    if signal.read_scope is not None:
+        # 读操作是查证通道：失败的查询本就应可重复（列表重试、result 轮询等待完成），
+        # 重复查询不产生外部副作用。只有被命令审查明确拒绝的 scope 才进入
+        # blocked_attempts（denied_read_attempt），其余读失败不锁尝试身份。
+        if signal.security_disposition != SecurityDisposition.DENIED:
+            return blocked, sources
         attempt = denied_read_attempt(signal.read_scope)
-    if signal.retryable or attempt is None or signal.read_scope is not None and signal.source_call_id:
+    elif signal.retryable or attempt is None:
         return blocked, sources
     if attempt not in sources and signal.tool_call_id:
         sources = {**sources, attempt: signal.tool_call_id}

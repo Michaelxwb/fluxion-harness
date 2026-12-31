@@ -15,15 +15,22 @@ import httpx
 from muad_common.redis_client import create_redis_client, split_cluster_seeds
 from redis.exceptions import RedisClusterException, RedisError
 
-from .adapter import MSSAdapter, PlatformAdapterRegistry
+from .adapter import MSSAdapter, MSSServerAdapter, PlatformAdapterRegistry
 from .adapter.mss_config import PlatformAuthError
-from .platform_transport import PlatformBudgetScope
+from .platform_transport import PlatformBudgetScope, PlatformHttpSender
 from .request_budget import LocalRateLimitError
 from .session.manager import SessionRequest
 from .session.redis_manager import RedisPlatformSessionManager
 from .shared_host_transport import HostResponseTooLarge, HostTargetDenied
 from .shared_redis import MeteringUnavailable, SharedLimitExceeded
-from .types import PlatformConfig, PlatformSession, SecretValue, SessionMode
+from .types import (
+    PlatformConfig,
+    PlatformRequest,
+    PlatformSession,
+    PlatformTarget,
+    SecretValue,
+    SessionMode,
+)
 
 #: Console 拒绝（无权限/无凭据）只收敛该平台，不把整个执行判为失败；其余错误原样上抛。
 _AUTHORIZATION_DENIALS = frozenset(
@@ -33,6 +40,42 @@ _AUTHORIZATION_DENIALS = frozenset(
 _HARD_RESOLUTION_CODES = frozenset(
     {"PLATFORM_ACCESS_UNAVAILABLE", "PLATFORM_RESOLVE_FAILED", "PLATFORM_RESOLVE_INVALID"}
 )
+
+#: 技能可透传的请求头白名单：只允许人工签发的 ticket；Authorization/Cookie 由适配器生成。
+PASSTHROUGH_HEADERS = frozenset({"X-Mss-Session-Ticket"})
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+_QUERY_METHODS = frozenset({"GET"})
+_MAX_REQUEST_BYTES = 1024 * 1024
+_MAX_RESPONSE_BYTES = 256 * 1024
+_DEFAULT_TIMEOUT_SECONDS = 20.0
+
+
+def _platform_target_path(path: str) -> str:
+    """代理路径只接受原样可发送的绝对路径：不信任何会被重新解释的写法。"""
+    text = (path or "").strip()
+    if (
+        not text.startswith("/")
+        or text.startswith("//")
+        or "://" in text
+        or "\\" in text
+        or "//" in text
+        or "?" in text
+        or "#" in text
+        or "%" in text
+        or any(part in {"..", "."} for part in text.split("/"))
+        or any(ch.isspace() for ch in text)
+    ):
+        raise PlatformAuthError("PLATFORM_HTTP_TARGET_REQUIRED")
+    return text
+
+
+def _platform_timeout(platform: PlatformConfig) -> float:
+    raw = platform.adapter_config.get("timeout_seconds", _DEFAULT_TIMEOUT_SECONDS)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_TIMEOUT_SECONDS
+    return min(max(value, 1.0), 120.0)
 
 
 def _interrupt_reason(exc: BaseException) -> str:
@@ -76,6 +119,9 @@ class PlatformAttempt:
         if self.available:
             item["available"] = True
             item["expiresAt"] = self.expires_at.isoformat() if self.expires_at else None
+            if self.reason:
+                # 可用也要带出来源：调用方据此区分「会话复用」与「凭据注入」。
+                item["reason"] = self.reason
             return item
         item["available"] = False
         error: dict[str, object] = {"code": self.code or "PLATFORM_SESSION_REQUIRED"}
@@ -206,6 +252,7 @@ class SkillPlatformAccess:
         self.registry = PlatformAdapterRegistry()
         adapter = MSSAdapter(budget=context.budget_scope, transport_factory=context.transport_factory)
         self.registry.register(adapter)
+        self.registry.register(MSSServerAdapter())
         #: 同一执行内 Console 解析结果复用：broker 的授权计算、会话续期与 state 写入
         #: 都读同一份平台/凭据快照，避免每次 get-state 重复出网。
         self._resolved_bindings: dict[
@@ -241,6 +288,64 @@ class SkillPlatformAccess:
             cached = await self.resolve(key, "GET", "/")
             self._resolved_bindings[key] = cached
         return cached
+
+    async def http_request(
+        self,
+        *,
+        key: str,
+        method: str,
+        path: str,
+        query: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """代技能执行一次平台业务请求：Console 授权 → 适配器补凭证 → 平台侧发送。
+
+        技能进程只给出方法/路径/参数和人工 ticket，凭证值不进入沙箱；逐请求解析
+        保证 Console 的授权与吊销即时生效。非 2xx 不抛错，原样交回技能判定。
+        """
+        if key not in self.context.platform_keys:
+            raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
+        verb = (method or "").upper()
+        target = _platform_target_path(path)
+        if verb not in _HTTP_METHODS:
+            raise PlatformAuthError("PLATFORM_HTTP_TARGET_REQUIRED")
+        payload = dict(query or {}) if verb in _QUERY_METHODS else dict(body or {})
+        if len(json.dumps(payload, ensure_ascii=False).encode()) > _MAX_REQUEST_BYTES:
+            raise PlatformAuthError("PLATFORM_HTTP_ERROR", detail={"reason": "request_too_large"})
+        platform, request, manager = await self.resolve(key, verb, target)
+        adapter = self.registry.get(platform.adapter_key)
+        session = None
+        if adapter.session_mode is SessionMode.SESSION:
+            session = await manager.acquire(request)
+        prepared = await adapter.prepare_request(
+            platform,
+            session,
+            PlatformRequest(target=PlatformTarget(method=verb, path=target), payload=payload),
+            request.credential,
+        )
+        for name, value in (headers or {}).items():
+            if name in PASSTHROUGH_HEADERS and isinstance(value, str) and value.strip():
+                prepared.headers[name] = value.strip()
+        ssl_context = ssl.create_default_context()
+        transport = self.context.transport_factory(ssl_context) if self.context.transport_factory else None
+        async with httpx.AsyncClient(
+            transport=transport, timeout=_platform_timeout(platform), trust_env=False
+        ) as client:
+            sender = PlatformHttpSender(platform, client, budget=self.context.budget_scope)
+            try:
+                response = await sender.send(prepared)
+            except httpx.HTTPError as exc:
+                raise PlatformAuthError(
+                    "PLATFORM_NETWORK_ERROR", retryable=True, detail={"error": type(exc).__name__}
+                ) from exc
+        content = response.content
+        return {
+            "status": response.status_code,
+            "headers": {"content-type": response.headers.get("content-type", "")},
+            "body": content[:_MAX_RESPONSE_BYTES].decode(response.encoding or "utf-8", errors="replace"),
+            "truncated": len(content) > _MAX_RESPONSE_BYTES,
+        }
 
     async def allowed_keys(self) -> tuple[str, ...]:
         """受信 Run/Task 上下文内、Console 实际放行的平台集合。
@@ -362,7 +467,14 @@ class SkillPlatformAccess:
             available=None,
         )
         if self.registry.get(platform.adapter_key).session_mode is not SessionMode.SESSION:
-            return replace(attempt, reason="session_not_applicable")
+            # 非会话型平台靠平台注入凭证，不存在"登录态"：不能说成 session_not_applicable，
+            # 否则技能侧会误判成"需要登录"从而向用户索要账号口令。
+            return replace(
+                attempt,
+                authentication="credential",
+                available=True,
+                reason="credentials_injected",
+            )
         try:
             state = await manager.renew(request) if refresh else await manager.acquire(request)
         except PlatformAuthError as exc:

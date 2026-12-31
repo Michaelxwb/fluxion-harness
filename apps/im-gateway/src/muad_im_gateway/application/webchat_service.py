@@ -53,6 +53,7 @@ from muad_contracts.webchat import (
     WebchatMessagePage,
     WebchatMessageRequest,
     WebchatRunCancelResult,
+    WebchatTrajectory,
 )
 from muad_contracts.webchat_events import (
     WebchatNotificationPage,
@@ -96,6 +97,7 @@ class WebchatOwnerPort(Protocol):
         trace_id: str = "",
         idempotency_key: str | None = None,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def list_conversations(
@@ -122,6 +124,18 @@ class WebchatOwnerPort(Protocol):
         tenant_id: str,
         user_id: UUID,
         agent_ids: tuple[UUID, ...],
+    ) -> dict[str, Any]: ...
+
+    async def get_conversation_trajectory(
+        self,
+        conversation_id: UUID,
+        *,
+        tenant_id: str,
+        user_id: UUID,
+        agent_id: UUID,
+        entry_id: UUID,
+        entry_agnostic: bool = False,
+        channel_types: Sequence[str] | None = None,
     ) -> dict[str, Any]: ...
 
     async def list_messages(
@@ -325,9 +339,17 @@ class WebchatResourceService:
 
     # --- API-08 ---------------------------------------------------------------------
     async def create_conversation(
-        self, identity: ChatIdentity, entry_id: UUID, *, idempotency_key: str
+        self,
+        identity: ChatIdentity,
+        entry_id: UUID,
+        *,
+        idempotency_key: str,
+        client_ref: str | None = None,
     ) -> WebchatConversationCreated:
-        """新建会话（201）：入口/主体由服务端持有，创建时不变式由 Owner 行事实校验。"""
+        """新建会话（201）：入口/主体由服务端持有，创建时不变式由 Owner 行事实校验。
+
+        `client_ref` 是调用方（BFF）本地会话 id，原样透传 Owner 冻结在会话行上。
+        """
         ref = self._resolve_entry(identity, entry_id)
         principal = identity.principal
         data = await self._runtime.create_conversation(
@@ -341,6 +363,7 @@ class WebchatResourceService:
                 bot_id=ref.bot_id,
                 external_user_id=str(principal.platform_user_id),
             ),
+            client_ref=client_ref,
         )
         if data.get("status") != "ACTIVE" or data.get("last_seq") != 0:
             # 创建回执只描述创建时事实；与行事实不符是坏封套，显式失败不伪造。
@@ -395,6 +418,27 @@ class WebchatResourceService:
             agent_ids=tuple(agent.agent_id for agent in identity.agents),
         )
         return _project(WebchatConversationDetail, data)
+
+    async def get_trajectory(
+        self, identity: ChatIdentity, conversation_id: UUID
+    ) -> WebchatTrajectory:
+        """API-13 / FX-01：解析归属（含当前授权）后走入口显式轨迹端点。
+
+        `entry_agnostic=True`：轨迹聚合恒按 user+Agent（§API-05），入口仅来源；真实安全边界
+        仍是 `_resolve_scope` 的当前 Agent 授权复核。响应经 `_project` 校验，`extra=forbid`
+        顺带兜底：即便 Owner 误带 `args_preview_json` 等字段也会在公开面显式失败而非外泄。
+        """
+        scope = await self._resolve_scope(identity, conversation_id)
+        data = await self._runtime.get_conversation_trajectory(
+            conversation_id,
+            tenant_id=self._tenant_id,
+            user_id=identity.principal.platform_user_id,
+            agent_id=scope.agent_id,
+            entry_id=scope.entry_id,
+            entry_agnostic=True,
+            channel_types=self._web_surface_channels,
+        )
+        return _project(WebchatTrajectory, data)
 
     async def delete_conversation(
         self, identity: ChatIdentity, conversation_id: UUID
