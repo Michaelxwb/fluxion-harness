@@ -16,13 +16,13 @@
 
 ## 盘点范围与完整明细
 
-遍历 `apps/`、`packages/` 下全部 **815** 个 Python 文件与 **262** 个 TS/TSX 文件（不含 `node_modules`）：Python 大写命名常量（含类内枚举）、配置/策略类默认值、带 timeout/ttl/limit/budget 等语义的函数默认参数、直接环境读取和部分内联 I/O 参数，以及前端大写命名常量。另人工核对 `.env.example`、`scripts/dev.sh`、Vite 和 k8s 部署配置。
+`scripts/regen_config_inventory.py` 扫描 `apps/`、`packages/` 下的 Python 文件，按 AST 更新大写命名常量（含类内枚举）和 `CLASSES` 列出的配置及策略类字段默认值，保留已有资源字段。历次人工盘点还覆盖了函数默认参数、环境读取、部分内联 I/O 参数、前端常量、`.env.example`、`scripts/dev.sh`、Vite 和 k8s 部署配置。
 
 完整声明明细见 [configuration-inventory.csv](configuration-inventory.csv)。CSV 每行包含源码路径、行号、名称、当前默认表达式、声明类型、目标分类和理由；重复声明不等于独立设置项。只读取 `.env.example` 的键名，不读取或输出真实 `.env` 的秘密值。
 
 扫描不把每个 SQL `.limit(1)`、计数器初始零、CSS 尺寸或循环算术都当作配置；调用方传入且没有默认值的参数不属于常量默认。本清单是当前源码快照，不能宣称通过语法扫描穷尽所有隐含业务策略。
 
-**当前声明点合计 3533**，其中 `code` 3223、`environment` 192、`business` 106、`business-resource` 12。2026-12-26 通过 `scripts/regen_config_inventory.py` 重新生成 CSV，按声明类型与分类复核统计。时间工具已迁至 `packages/agent-tools/src/muad_agent_tools/shared/time_tools.py`。续跑候选分页、企微租约校验和批次恢复脚本归为 `code`。
+2026-12-31 通过 `scripts/regen_config_inventory.py` 重新生成 CSV，**声明点合计 3667**，其中 `code` 3355、`environment` 192、`business` 108、`business-resource` 12。时间工具已迁至 `packages/agent-tools/src/muad_agent_tools/shared/time_tools.py`。续跑候选分页、企微租约校验和批次恢复脚本归为 `code`。
 
 2026-12-19 的盘点随定时任务健壮性修复 TASK-005/007/009/010/012/013/014 新增 `scheduler_admission_concurrency`、`scheduler_fire_lease_sec`、`schedule.max_draft_history_days`、共享 CRON 校验常量、调度观测指标/延迟桶/日志字段白名单、维护降级协调常量、预览依赖/长度上限常量与 Draft 保留清理常量/指标，并由 `scripts/regen_config_inventory.py` 重新校准。TASK-019 新增 Skill 输出评估/登记记录、失败产物引用与交付事实、输出通知/事件诊断及导出模型调用 scope 常量。行号按 AST 对齐。清单中大量 `code` 行是状态码、事件名、协议文本与各服务持有的实现常量。分类由 `tests/test_configuration_inventory.py` 的机检与分类断言兜底（路径/行号/符号/默认值直接与源码 AST 对齐；分类主张逐条钉住）。
 

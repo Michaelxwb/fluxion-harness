@@ -22,7 +22,6 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     reset_execution_lifecycle,
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.attachments.workspace_inputs import WorkspaceInputPolicy
 from muad_agent_runtime.application.continuation_execution import continuation_executor
 from muad_agent_runtime.application.executor import (
     ExecutionDefaults,
@@ -523,12 +522,7 @@ async def _seed_waiting_run_with_snapshot(
             cancel_requested=False,
         )
         session.add(run)
-        # bwrap 模式下的新建路径会默认冻结工作区附件输入策略；种子快照与生产口径一致。
-        snapshot = build_snapshot(
-            tenant_id=tenant.tenant_id,
-            resolved=resolved,
-            execution=ExecutionDefaults(workspace_inputs=WorkspaceInputPolicy()),
-        )
+        snapshot = build_snapshot(tenant_id=tenant.tenant_id, resolved=resolved)
         session.add(snapshot)
         await session.flush()
         run.snapshot_id = snapshot.id

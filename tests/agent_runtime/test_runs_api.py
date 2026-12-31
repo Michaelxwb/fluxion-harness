@@ -96,9 +96,9 @@ def _expected_policy() -> dict[str, object]:
     # 会默认冻结工作区附件输入策略（见 RunService._create_run 的 sandbox_mode 分支）。
     return {
         **snapshot_policy(
+            execution=ExecutionDefaults(workspace_inputs=WorkspaceInputPolicy()),
             members=(),
             adjudication=AdjudicationSettings.from_env(),
-            execution=ExecutionDefaults(workspace_inputs=WorkspaceInputPolicy()),
         ),
         "learning": asdict(LearningSettings()),
         "egress_budget": EffectiveEgressBudget().model_dump(mode="json"),
@@ -250,7 +250,9 @@ async def test_create_run_streams_events_and_persists_records(
     client: AsyncClient,
     tenant: TenantContext,
     resolved: ResolveDefinitionResponse,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("SANDBOX_MODE", "bwrap")
     response = await client.post("/v1/runs", json=_payload(tenant), headers=_headers(tenant))
     run_id, conversation_id = _assert_admission_stream(response)
     async with get_session_factory()() as session:
@@ -261,7 +263,6 @@ async def test_create_run_streams_events_and_persists_records(
         assert run.snapshot_id is not None
         assert run.lease_owner is None
         assert run.lease_until is None
-
         snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
         assert snapshot is not None
         _assert_snapshot(snapshot, tenant, resolved)
