@@ -981,6 +981,11 @@ _NOT_EXECUTED_SKILL_STATUSES = frozenset(
     {"rejected", "config_error", "platform_error", "http_401", "http_403"}
 )
 
+#: 平台自报“结果不可见”的 status：远端可能已执行，属结果未知，必须保守按 UNKNOWN。
+#: 即使信封同时自报 `executed: false`（矛盾组合），也不采信“未下发”：宁可停下
+#: 报告，也不能在“外部可能已产生副作用”时放行相同操作（RULE-003）。
+_UNKNOWN_SKILL_STATUSES = frozenset({"timeout", "malformed_response"})
+
 
 def _envelope_status(result: Mapping[str, object]) -> str:
     """信封自报的状态字符串（归一化为小写）；非字符串按空串处理。"""
@@ -991,12 +996,21 @@ def _envelope_status(result: Mapping[str, object]) -> str:
 def _envelope_terminal_failure(result: Mapping[str, object]) -> bool:
     """信封是否给出可核实的终态失败：已执行（带退出码）或明确未执行（被拒/配置/认证）。
 
-    两者都证明平台对这次调用已有结论；只有既无退出码、又不属于“未执行”类别的
-    失败（超时、坏响应、半截信封）才无法区分“没执行”与“结果不可见”。
+    信封的 `executed: false`、整数退出码、或“未下发”类 status 都证明平台对这次调用
+    已有结论；只有既无退出码、又没有未下发事实的失败（超时、坏响应、半截信封）才
+    无法区分“没执行”与“结果不可见”。
     """
     if _envelope_exit_code(result) is not None:
         return True
-    return _envelope_status(result) in _NOT_EXECUTED_SKILL_STATUSES
+    status = _envelope_status(result)
+    # `timeout`/`malformed_response` 语义是“可能已下发但结果不可见”：与 `executed: false`
+    # 同时出现是矛盾组合，保守按未知处理（见 _UNKNOWN_SKILL_STATUSES）。
+    if status in _UNKNOWN_SKILL_STATUSES:
+        return False
+    # `executed: false` 是平台声明的“未下发”事实，比 status 词表更稳定（不依赖具体命名）。
+    if result.get("executed") is False:
+        return True
+    return status in _NOT_EXECUTED_SKILL_STATUSES
 
 
 def _envelope_error_message(

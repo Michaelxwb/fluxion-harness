@@ -1,6 +1,7 @@
 """Capability-based execute entry shared by Run and Task hosts."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from collections.abc import Mapping
@@ -17,10 +18,80 @@ from muad_agent_core.tools import (
     ToolResult,
     shell_outcome,
 )
+from muad_agent_core.tools.identity import ReadOperation
 from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS, validate_platform_keys
 
 SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
+#: 技能契约（frontmatter.metadata）里声明只读动作的键名。
+READ_ONLY_ACTIONS_KEY = "read_only_actions"
+
+
+def _skill_argv_action(argv: object) -> str:
+    """从技能 argv 里取 --action 的值；支持 `--action x` 与 `--action=x`，缺省为空串。"""
+    if not isinstance(argv, (list, tuple)):
+        return ""
+    items = [item.strip() if isinstance(item, str) else "" for item in argv]
+    for index, item in enumerate(items):
+        if item == "--action" and index + 1 < len(items):
+            return items[index + 1].lower()
+        if item.startswith("--action="):
+            return item.split("=", 1)[1].lower()
+    return ""
+
+
+def _declared_read_only_actions(frontmatter: object) -> frozenset[str]:
+    """技能契约声明的只读动作（frontmatter.metadata.read_only_actions）；缺省空集。"""
+    if not isinstance(frontmatter, Mapping):
+        return frozenset()
+    metadata = frontmatter.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return frozenset()
+    declared = metadata.get(READ_ONLY_ACTIONS_KEY)
+    if not isinstance(declared, list):
+        return frozenset()
+    return frozenset(
+        item.strip().lower() for item in declared if isinstance(item, str) and item.strip()
+    )
+
+
+def _skill_input_empty(raw: object) -> bool:
+    """stdin 通道是否为空。非空 input 可能与 argv 等价地携带写指令，不能按只读放行。"""
+    if raw is None:
+        return True
+    if isinstance(raw, Mapping):
+        return not raw
+    if isinstance(raw, (str, bytes)):
+        return not raw.strip()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return not raw
+    return False
+
+
+def _read_only_skill_call(
+    arguments: Mapping[str, Any], manifests: Mapping[str, Mapping[str, object]]
+) -> tuple[str, str] | None:
+    """这次调用若是技能契约声明的只读动作，返回 (skill_key, action)；否则 None。
+
+    只读动作（如 list/result）不产生远端写副作用，不能被未验证写门禁连带拦住，
+    否则“结果未知后去查证”这条唯一安全的补救通道也会被封死。
+
+    只认 argv 通道上的 `--action`，且要求 stdin（`input`）为空：非空 input 可能
+    携带与 argv 等价的写指令，借只读动作身份绕过写门禁与命令审查。安全默认按写。
+    """
+    if arguments.get("target") != "skill":
+        return None
+    key = arguments.get("skill_key")
+    if not isinstance(key, str) or not key:
+        return None
+    if not _skill_input_empty(arguments.get("input")):
+        return None
+    action = _skill_argv_action(arguments.get("argv"))
+    if not action or action not in _declared_read_only_actions(manifests.get(key, {})):
+        return None
+    return key, action
+
+
 _CAPS = {"skill": ToolCapability.SKILL_EXECUTE, "workspace": ToolCapability.WORKSPACE,
          "draft": ToolCapability.DRAFT}
 
@@ -172,15 +243,35 @@ def execute_definition(
             name = draft.strip() if isinstance(draft, str) else ""
             return frozenset({f"draft:{name}" if name else "draft"})
         if target == "skill" and isinstance(key := args.get("skill_key"), str) and key:
+            if _read_only_skill_call(args, manifests) is not None:
+                return frozenset()
             keys = skill_platform_keys(manifests.get(key, {}))
             return frozenset({f"skill:{key}", *(f"platform:{name}" for name in keys)})
         return frozenset({"execute"})
+
+    async def read_operation(arguments: Mapping[str, Any]) -> ReadOperation | None:
+        """技能契约声明的只读动作按读操作登记：effect=READ、无写目标、不受写门禁约束。"""
+        declared = _read_only_skill_call(arguments, manifests)
+        if declared is None:
+            return None
+        key, action = declared
+        canonical = json.dumps(
+            {"skill_key": key, "action": action, "argv": arguments.get("argv")},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return ReadOperation(
+            scope=f"skill:{key}:{action}",
+            parameters_hash=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
 
     return ToolDefinition(
         name="execute", input_schema=_schema(targets, multi_tool, workspace_input_limit),
         effect=ToolEffect.EXTERNAL,
         description=_execute_description(targets, platform_sessions=platforms, multi_tool=multi_tool),
         handler=dispatch, write_targets=write_targets, retry_safety=retry_safety,
+        read_operation=read_operation,
         capabilities=frozenset(_CAPS[k] for k in targets),
     )
 

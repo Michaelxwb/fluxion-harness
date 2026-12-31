@@ -575,3 +575,61 @@ def test_unknown_platform_status_does_not_widen_the_fact_set(status: str) -> Non
 
     assert outcome.business_status is BusinessStatus.UNKNOWN
     assert outcome.control.outcome_known is False
+
+
+def test_executed_false_envelope_is_confirmed_unexecuted_failure() -> None:
+    """信封自报 executed=false：即使 status 是未知词，也属于可核实“未下发”，不锁。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "status": "blocked", "executed": False, "error": "policy denied"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.error_code == "SKILL_NOT_EXECUTED"
+    assert outcome.control.outcome_known is True
+
+
+def test_executed_true_without_exit_code_stays_unknown() -> None:
+    """executed=true 但没有退出码：已下发、结果未知，保持 UNKNOWN（继续上锁）。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "status": "timeout", "executed": True, "error": "no result"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+    assert outcome.control.outcome_known is False
+
+
+def test_non_boolean_executed_is_not_completion_evidence() -> None:
+    """executed 必须是布尔 false；字符串 "false" 不得被当成未下发事实。"""
+    outcome = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "status": "blocked", "executed": "false", "error": "policy denied"},
+        exit_code=0,
+    )
+
+    assert outcome.business_status is BusinessStatus.UNKNOWN
+
+
+
+def test_executed_false_with_timeout_status_is_contradictory_and_stays_unknown() -> None:
+    """executed=false 与 timeout/malformed_response 矛盾：保守按结果未知（不采信“未下发”）。"""
+    for status in ("timeout", "malformed_response"):
+        outcome = skill_result_outcome(
+            status="SUCCEEDED",
+            result={"ok": False, "status": status, "executed": False, "error": "no result"},
+            exit_code=0,
+        )
+
+        assert outcome.business_status is BusinessStatus.UNKNOWN
+        assert outcome.control.outcome_known is False
+
+
+def test_executed_false_is_ignored_on_process_failure_path() -> None:
+    """executed 只在结构化结果路径消费：进程级 FAILED/TIMED_OUT 分支不采信 executed=false。"""
+    for status in ("FAILED", "TIMED_OUT"):
+        outcome = skill_result_outcome(status=status, result={"executed": False})
+
+        assert outcome.control.outcome_known is False
