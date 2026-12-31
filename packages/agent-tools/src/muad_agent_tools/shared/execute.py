@@ -25,17 +25,22 @@ from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS, validate_platf
 SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
 #: 技能契约（frontmatter.metadata）里声明只读动作的键名。
 READ_ONLY_ACTIONS_KEY = "read_only_actions"
+#: 技能契约（frontmatter.invocation_contract）里声明“动作选择器”参数名的键。
+ACTION_FIELD_KEY = "action_field"
+#: 契约未声明 action_field 时的缺省动作参数名（argv 的 `--action`）。
+DEFAULT_ACTION_FIELD = "action"
 
 
-def _skill_argv_action(argv: object) -> str:
-    """从技能 argv 里取 --action 的值；支持 `--action x` 与 `--action=x`，缺省为空串。"""
+def _skill_argv_action(argv: object, field: str) -> str:
+    """从技能 argv 里取 `--<field>` 的值；支持 `--field x` 与 `--field=x`，缺省为空串。"""
     if not isinstance(argv, (list, tuple)):
         return ""
+    flag = "--" + field
     items = [item.strip() if isinstance(item, str) else "" for item in argv]
     for index, item in enumerate(items):
-        if item == "--action" and index + 1 < len(items):
+        if item == flag and index + 1 < len(items):
             return items[index + 1].lower()
-        if item.startswith("--action="):
+        if item.startswith(flag + "="):
             return item.split("=", 1)[1].lower()
     return ""
 
@@ -53,6 +58,19 @@ def _declared_read_only_actions(frontmatter: object) -> frozenset[str]:
     return frozenset(
         item.strip().lower() for item in declared if isinstance(item, str) and item.strip()
     )
+
+
+def _declared_action_field(frontmatter: object) -> str:
+    """技能契约声明的动作参数名（frontmatter.invocation_contract.action_field）；缺省 action。"""
+    if not isinstance(frontmatter, Mapping):
+        return DEFAULT_ACTION_FIELD
+    contract = frontmatter.get("invocation_contract")
+    if not isinstance(contract, Mapping):
+        return DEFAULT_ACTION_FIELD
+    declared = contract.get(ACTION_FIELD_KEY)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return DEFAULT_ACTION_FIELD
 
 
 def _skill_input_empty(raw: object) -> bool:
@@ -76,8 +94,9 @@ def _read_only_skill_call(
     只读动作（如 list/result）不产生远端写副作用，不能被未验证写门禁连带拦住，
     否则“结果未知后去查证”这条唯一安全的补救通道也会被封死。
 
-    只认 argv 通道上的 `--action`，且要求 stdin（`input`）为空：非空 input 可能
-    携带与 argv 等价的写指令，借只读动作身份绕过写门禁与命令审查。安全默认按写。
+    只认 argv 通道上契约声明的动作参数（`invocation_contract.action_field`，缺省
+    `--action`），且要求 stdin（`input`）为空：非空 input 可能携带与 argv 等价的写指令，
+    借只读动作身份绕过写门禁与命令审查。安全默认按写。
     """
     if arguments.get("target") != "skill":
         return None
@@ -86,8 +105,9 @@ def _read_only_skill_call(
         return None
     if not _skill_input_empty(arguments.get("input")):
         return None
-    action = _skill_argv_action(arguments.get("argv"))
-    if not action or action not in _declared_read_only_actions(manifests.get(key, {})):
+    manifest = manifests.get(key, {})
+    action = _skill_argv_action(arguments.get("argv"), _declared_action_field(manifest))
+    if not action or action not in _declared_read_only_actions(manifest):
         return None
     return key, action
 

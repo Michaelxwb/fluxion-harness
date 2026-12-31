@@ -407,3 +407,52 @@ def test_command_field_rejects_non_string_property() -> None:
                 "command_field": "days",
             }
         )
+
+
+def test_action_field_accepts_declared_string_property() -> None:
+    contract = SkillInvocationContract.model_validate(
+        {
+            "invocation": "argv",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "command": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+            "action_field": "action",
+        }
+    )
+
+    assert contract.action_field == "action"
+
+
+def test_action_field_rejects_unknown_property() -> None:
+    with pytest.raises(ValueError, match="action_field.*not a declared property"):
+        SkillInvocationContract.model_validate(
+            {
+                "invocation": "argv",
+                "schema": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+                "action_field": "op",
+            }
+        )
+
+
+def test_action_field_rejects_non_string_property() -> None:
+    with pytest.raises(ValueError, match="action_field must reference a string property"):
+        SkillInvocationContract.model_validate(
+            {
+                "invocation": "argv",
+                "schema": {
+                    "type": "object",
+                    "properties": {"action": {"type": "integer"}},
+                    "additionalProperties": False,
+                },
+                "action_field": "action",
+            }
+        )

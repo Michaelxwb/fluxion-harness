@@ -149,3 +149,38 @@ async def test_read_only_call_is_prepared_as_read_operation() -> None:
     assert dispatch.write_operation_key is None
     assert dispatch.read_operation is not None
     assert dispatch.read_operation.scope == "skill:mss-host-exec:list"
+
+
+SELECTOR_MANIFEST = {
+    "selector-skill": {
+        "platforms": ["mssb_demo"],
+        "invocation_contract": {"action_field": "op"},
+        "metadata": {"read_only_actions": ["list"]},
+    }
+}
+
+
+def test_declared_action_field_locates_action_flag() -> None:
+    """动作参数名由契约 action_field 声明（--op），runtime 不硬编码 --action。"""
+    definition = _definition(SELECTOR_MANIFEST)
+    arguments = {"target": "skill", "skill_key": "selector-skill", "argv": ["--op", "list"]}
+
+    assert definition.write_targets(arguments) == frozenset()
+
+
+async def test_declared_action_field_accepts_equals_syntax() -> None:
+    definition = _definition(SELECTOR_MANIFEST)
+    arguments = {"target": "skill", "skill_key": "selector-skill", "argv": ["--op=list"]}
+
+    read = await definition.read_operation(arguments)
+
+    assert read is not None
+    assert read.scope == "skill:selector-skill:list"
+
+
+def test_flag_outside_declared_action_field_stays_write() -> None:
+    """契约声明动作字段为 op 时，--action 不再被当作动作选择器（安全默认按写）。"""
+    definition = _definition(SELECTOR_MANIFEST)
+    arguments = {"target": "skill", "skill_key": "selector-skill", "argv": ["--action", "list"]}
+
+    assert "skill:selector-skill" in definition.write_targets(arguments)
