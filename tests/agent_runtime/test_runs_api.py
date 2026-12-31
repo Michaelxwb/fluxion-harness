@@ -92,7 +92,8 @@ def _attachment_ref(storage_key: str) -> dict[str, Any]:
 
 
 def _expected_policy() -> dict[str, object]:
-    # 真实创建路径还冻结成员事实，该租户的模型没有成员。
+    # 真实创建路径还冻结成员事实（该租户的模型没有成员）；bwrap 模式下的新建路径
+    # 会默认冻结工作区附件输入策略（见 RunService._create_run 的 sandbox_mode 分支）。
     return {
         **snapshot_policy(
             execution=ExecutionDefaults(workspace_inputs=WorkspaceInputPolicy()),

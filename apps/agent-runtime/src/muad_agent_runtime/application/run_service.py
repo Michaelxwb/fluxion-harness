@@ -2975,6 +2975,7 @@ class RunService:
         idempotency_key: str | None = None,
         *,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> Conversation:
         """建会话也走准入闸门：瞬时突发下先有界排队/拒绝，不让 Console/DB 超时冒成 500。"""
         try:
@@ -2985,6 +2986,7 @@ class RunService:
                     tenant_id,
                     idempotency_key,
                     channel=channel,
+                    client_ref=client_ref,
                 )
         except AdmissionQueueFull as exc:
             record_outcome(RUN_ADMISSION_METRIC, "QUEUE_FULL")
@@ -2998,15 +3000,25 @@ class RunService:
         idempotency_key: str | None = None,
         *,
         channel: ChannelContext,
+        client_ref: str | None = None,
     ) -> Conversation:
         """创建会话只切换入口指针，不取消旧 Run。竞争落败须回滚会话与指针。"""
         scope = ConversationScope(
             tenant_id=tenant_id, user_id=platform_user_id, agent_id=agent_id,
             entry_id=channel.entry_id, external_thread_id=channel.external_thread_id,
         )
+        # 只有携带 client_ref 才传关键字：既有调用/测试桩的 `(self, scope)` 形状保持不变。
+        open_kwargs = {} if client_ref is None else {"client_ref": client_ref}
         if not idempotency_key:
-            conversation = await self._open_entry_conversation(scope)
-            await self._session.commit()
+            conversation = await self._open_entry_conversation(scope, **open_kwargs)
+            try:
+                await self._session.commit()
+            except IntegrityError as exc:
+                await self._session.rollback()
+                # 并发同 client_ref 落败：部分唯一索引保证只有一方成功。
+                if client_ref is not None:
+                    raise AppError(ErrorCode.COMMON_CONFLICT) from exc
+                raise
             return conversation
 
         fingerprint = submission_fingerprint(
@@ -3017,12 +3029,14 @@ class RunService:
                 "platform_user_id": str(platform_user_id),
                 "entry_id": str(channel.entry_id),
                 "external_thread_id": channel.external_thread_id,
+                # 只有携带时才进指纹：既有创建请求的指纹保持不变（重放不因升级失效）。
+                **({"client_ref": client_ref} if client_ref is not None else {}),
             },
         )
         replay = await self._find_conversation_replay(scope, idempotency_key, fingerprint)
         if replay is not None:
             return replay
-        conversation = await self._open_entry_conversation(scope)
+        conversation = await self._open_entry_conversation(scope, **open_kwargs)
         try:
             await self._submissions.record_in(
                 self._session, tenant_id=tenant_id, idempotency_key=idempotency_key,
@@ -3040,7 +3054,9 @@ class RunService:
             return replay
         return conversation
 
-    async def _open_entry_conversation(self, scope: ConversationScope) -> Conversation:
+    async def _open_entry_conversation(
+        self, scope: ConversationScope, *, client_ref: str | None = None
+    ) -> Conversation:
         """结束预检事务，并行读取设置与授权定义，随后按入口、指针、会话的顺序加锁。"""
         await self._session.rollback()
         trace_id = current_trace_id()
@@ -3057,14 +3073,35 @@ class RunService:
         await lock_conversation_scope(self._session, scope)
         await lock_pointer(self._session, scope)
         now = await database_now(self._session)
-        missing = await enforce_conversation_limit(self._session, scope, policy, now=now, extra_slots=1)
+        missing = await enforce_conversation_limit(
+            self._session, scope, policy, now=now, extra_slots=1
+        )
         if missing:
             await self._session.rollback()
             raise AppError(ErrorCode.CONVERSATION_LIMIT_REACHED)
-        conversation = await create_entry_conversation(self._session, scope, last_message_at=now)
+        if client_ref is not None:
+            # 部分唯一索引是硬约束；这里先给出确定的业务冲突（不返回他人的会话内容）。
+            await self._assert_client_ref_available(scope.tenant_id, client_ref)
+        conversation = await create_entry_conversation(
+            self._session, scope, last_message_at=now, client_ref=client_ref
+        )
         if scope.entry_id is not None:
             await register_pointer(self._session, scope, conversation.id)
         return conversation
+
+    async def _assert_client_ref_available(self, tenant_id: str, client_ref: str) -> None:
+        """同租户活跃会话的 client_ref 必须唯一（与 `uq_conversation_tenant_client_ref` 同口径）。"""
+        existing = await self._session.scalar(
+            sa.select(Conversation.id)
+            .where(
+                Conversation.tenant_id == tenant_id,
+                Conversation.client_ref == client_ref,
+                Conversation.is_deleted.is_(False),
+            )
+            .limit(1)
+        )
+        if existing is not None:
+            raise AppError(ErrorCode.COMMON_CONFLICT)
 
     async def _find_conversation_replay(
         self, scope: ConversationScope, idempotency_key: str, fingerprint: str,
@@ -4921,6 +4958,13 @@ class RunService:
         final_text = (
             result.final_text if result.final_text.strip() else result.receipt_text
         )
+        # 取消时流式正文只作为 message.delta 存在、从未落为消息，而公开历史只投影
+        # USER_MESSAGE/ASSISTANT_MESSAGE；把已生成正文带给收尾，取消分支据此补一条消息，
+        # 否则刷新后半截回答整体消失。预览事务已落库时不再补，避免重复气泡。
+        # 范围：仅"执行器正常返回后才确认取消"；执行器抛错或租约丢失走 _finalize_failed，
+        # 那里的正文由已落事件重建，不在这里补。
+        settled_text = result.final_text.strip()
+        partial_text = settled_text if settled_text and not result.preview_published else None
         if result.outcome == AgentRunStatus.COMPLETED:
             final_text = await self._apply_final_media(run, final_text)
             final_text = await self._drop_repeated_preview(run, final_text)
@@ -4930,7 +4974,12 @@ class RunService:
                 )
         return await self._timed_finalize(
             self._finalize_run(
-                run, submission_id, final_text, agent_key=agent_key, call_attempt_id=result.call_attempt_id,
+                run,
+                submission_id,
+                final_text,
+                agent_key=agent_key,
+                partial_text=partial_text,
+                call_attempt_id=result.call_attempt_id,
             )
         )
 
@@ -5126,13 +5175,27 @@ class RunService:
         )
 
     async def _finalize_run(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str,
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        final_text: str | None,
+        *,
+        agent_key: str,
+        partial_text: str | None = None,
         call_attempt_id: uuid.UUID | None = None,
     ) -> ExecutorEvent:
         lifecycle = await self._begin_terminal_intent()
+        # 只有携带 partial_text 才传关键字：既有测试桩
+        # `(self, run, submission_id, final_text, *, agent_key, call_attempt_id)` 形状保持不变。
+        partial_kwargs = {} if partial_text is None else {"partial_text": partial_text}
         commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
             lambda: self._finalize_run_once(
-                run, submission_id, final_text, agent_key=agent_key, call_attempt_id=call_attempt_id,
+                run,
+                submission_id,
+                final_text,
+                agent_key=agent_key,
+                call_attempt_id=call_attempt_id,
+                **partial_kwargs,
             ),
             run_id=run.id,
             operation_name="run_completed",
@@ -5221,7 +5284,13 @@ class RunService:
 
     @db_stage_scope("finalize")
     async def _finalize_run_once(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str,
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        final_text: str | None,
+        *,
+        agent_key: str,
+        partial_text: str | None = None,
         call_attempt_id: uuid.UUID | None = None,
     ) -> _TerminalCommit:
         async with get_session_factory()() as session:
@@ -5238,7 +5307,9 @@ class RunService:
                 now=now,
                 identity=identity,
                 submission_id=submission_id,
-                final_text=final_text, call_attempt_id=call_attempt_id,
+                final_text=final_text,
+                partial_text=partial_text,
+                call_attempt_id=call_attempt_id,
             )
 
     async def _finalize_run_in_session(
@@ -5251,7 +5322,8 @@ class RunService:
         identity: ExecutionIdentity,
         submission_id: uuid.UUID,
         final_text: str | None,
-        call_attempt_id: uuid.UUID | None,
+        partial_text: str | None = None,
+        call_attempt_id: uuid.UUID | None = None,
     ) -> _TerminalCommit:
         applied = await self._apply_success_terminal_row(
             session, run=run, row=row, now=now, identity=identity, submission_id=submission_id
@@ -5267,6 +5339,7 @@ class RunService:
             locale=locale,
             final_text=final_text, call_attempt_id=call_attempt_id,
             submission_id=submission_id,
+            partial_text=partial_text,
         )
         await self._submissions.finalize_in(
             session,
@@ -5337,6 +5410,7 @@ class RunService:
         locale: str | None,
         final_text: str | None,
         submission_id: uuid.UUID,
+        partial_text: str | None = None,
         call_attempt_id: uuid.UUID | None = None,
     ) -> tuple[int, dict[str, Any], uuid.UUID]:
         cancelled = target == RunStatus.CANCELLED
@@ -5351,6 +5425,16 @@ class RunService:
             )
             if not cancelled and call_attempt_id:
                 assistant_payload["call_attempt_id"] = str(call_attempt_id)
+            if cancelled and partial_text:
+                # 取消 run 的正文只以 message.delta 存在、从未落为消息；公开历史只投影
+                # USER_MESSAGE/ASSISTANT_MESSAGE，缺这一条会让半截回答刷新后消失。
+                # CANCEL 事件与固定"已停止"文案保持不变（CANCEL 不参与公开消息投影，
+                # 所以取消终态是两条事件：这条正文消息 + CANCEL；正文消息不带 attachments）。
+                entries.append(EventAppend(
+                    tenant_id=row.tenant_id, conversation_id=row.conversation_id, run_id=row.id,
+                    event_type=ASSISTANT_MESSAGE_EVENT, payload={"text": partial_text},
+                    submission_id=submission_id,
+                ))
             entries.append(EventAppend(
                 tenant_id=row.tenant_id, conversation_id=row.conversation_id, run_id=row.id,
                 event_type=CANCEL_EVENT if cancelled else ASSISTANT_MESSAGE_EVENT,

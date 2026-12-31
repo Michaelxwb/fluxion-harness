@@ -101,6 +101,10 @@ class SkillManifest:
     #: 默认入口的调用契约；缺失表示该 Skill 不具备可校验的调用契约。
     invocation_contract: SkillInvocationContract | None = None
     result_contract: SkillResultContract | None = None
+    #: ``read_only_actions``：不产生远端写副作用的动作名（如 list/result）。
+    #: runtime 据此把这类调用登记为读操作，避免被未验证写门禁连带拦截；
+    #: 动作值由 ``invocation_contract.action_field`` 指定的参数承载。
+    read_only_actions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +299,7 @@ def _build_manifest(frontmatter: Mapping[str, Any]) -> SkillManifest:
             raise SkillPackageError(
                 f"frontmatter 'invocation_contract' is invalid: {detail}"
             ) from exc
+    read_only_actions = _read_only_actions(frontmatter, invocation_contract)
     return SkillManifest(
         name=_catalog_field(name, "name", MAX_NAME_BYTES),
         description=_catalog_field(description, "description", MAX_DESCRIPTION_BYTES),
@@ -308,7 +313,29 @@ def _build_manifest(frontmatter: Mapping[str, Any]) -> SkillManifest:
         ),
         invocation_contract=invocation_contract,
         result_contract=_read_result_contract(frontmatter),
+        read_only_actions=read_only_actions,
     )
+
+
+def _read_only_actions(
+    frontmatter: Mapping[str, Any], invocation_contract: SkillInvocationContract | None
+) -> tuple[str, ...]:
+    """解析 ``read_only_actions``：动作名列表，必须配合调用契约声明（否则无法定位动作参数）。"""
+    raw = frontmatter.get("read_only_actions", [])
+    if not isinstance(raw, list) or any(
+        not isinstance(action, str) or not action.strip() or action != action.strip()
+        for action in raw
+    ):
+        raise SkillPackageError(
+            "frontmatter 'read_only_actions' must be a list of action names"
+        )
+    actions = tuple(dict.fromkeys(action.lower() for action in raw))
+    if actions and invocation_contract is None:
+        raise SkillPackageError(
+            "frontmatter 'read_only_actions' requires 'invocation_contract' "
+            "to locate the action parameter"
+        )
+    return actions
 
 
 def _read_result_contract(frontmatter: Mapping[str, Any]) -> SkillResultContract | None:

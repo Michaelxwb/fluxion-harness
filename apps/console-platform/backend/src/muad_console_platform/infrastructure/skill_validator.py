@@ -439,6 +439,8 @@ def _frontmatter(manifest: SkillManifest) -> dict[str, Any]:
         )
     if manifest.platforms:
         result["platforms"] = list(manifest.platforms)
+    if manifest.read_only_actions:
+        result["read_only_actions"] = list(manifest.read_only_actions)
     return result
 
 

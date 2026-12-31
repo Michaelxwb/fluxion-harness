@@ -253,6 +253,7 @@ async def test_import_creates_skill_and_artifact(
                 "additionalProperties": False,
             },
             "command_field": None,
+            "action_field": None,
         },
     }
     manifest_paths = {entry["path"] for entry in artifact["manifest"]["files"]}
@@ -376,6 +377,7 @@ invocation_contract:
             "additionalProperties": False,
         },
         "command_field": None,
+        "action_field": None,
     }
     async with get_session_factory()() as session:
         stored = await session.get(SkillArtifact, uuid.UUID(artifact["artifact_id"]))

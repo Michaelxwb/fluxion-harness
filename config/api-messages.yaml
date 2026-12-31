@@ -996,6 +996,16 @@ codes:
     messages:
       zh-CN: 当前请求数量已达上限，请等待已有请求完成后再试
       en-US: The active request limit has been reached. Wait for an existing request to finish.
+  CAPACITY_EXCEEDED:
+    http_status: 429
+    messages:
+      zh-CN: 当前并发数量已达上限，请等待已有任务完成后再试
+      en-US: The concurrency limit has been reached. Wait for an existing task to finish.
+  MSS_TICKET_INVALID:
+    http_status: 401
+    messages:
+      zh-CN: 会话票据已失效，请重新建立会话后继续
+      en-US: The session ticket is no longer valid. Start a new session and continue.
   RUN_QUEUE_TIMEOUT:
     http_status: 408
     messages:

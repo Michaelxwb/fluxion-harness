@@ -16,7 +16,7 @@ from muad_agent_core.agent.failure import (
     update_failure_state,
 )
 from muad_agent_core.agent.termination import FailureState
-from muad_agent_core.tools.outcome import DeliveryFact, FailureArtifactRef
+from muad_agent_core.tools.outcome import DeliveryFact, FailureArtifactRef, skill_result_outcome
 
 
 def _failure(*, retryable: bool = True, code: str = "PLATFORM_TIMEOUT") -> FailureSignal:
@@ -115,6 +115,39 @@ def test_unknown_business_outcome_retains_unverified_write_target() -> None:
     assert not overlaps_unknown_write(restored.unknown_write_targets, frozenset())
     assert not overlaps_unknown_write(restored.unknown_write_targets, frozenset({"platform:b"}))
     assert not restored.no_progress
+
+
+def test_confirmed_structured_failure_does_not_block_later_effectful_calls() -> None:
+    """MSS 的 `{ok: false, exit_code: 3}` 从判定到状态：已核实失败，不进未验证写集合。
+
+    回归 2026-12-31 trace bcc1b579：信封带命令退出码 = 命令已结束，不能按“结果未知”
+    把 mss-host-exec 整体锁死。这里从 outcome 派生 signal，同时覆盖 outcome_known 传递。
+    """
+    execution = skill_result_outcome(
+        status="SUCCEEDED",
+        result={"ok": False, "status": "error", "exit_code": 3, "error": "exit code 3"},
+        exit_code=0,
+    )
+    targets = frozenset({"skill:mss-host-exec"})
+    signal = FailureSignal(
+        tool="skill:mss-host-exec",
+        tool_call_id="call-1",
+        business_status=execution.business_status.value,
+        failure_layer=execution.failure_layer.value,
+        error_code=execution.error_code,
+        retryable=execution.retryable,
+        retry_disposition=execution.control.retry_disposition.value,
+        outcome_known=execution.control.outcome_known,
+        external_started=True,
+        write_targets=targets,
+    )
+
+    state = update_failure_state(FailureState(), signal, max_identical_failures=3)
+
+    assert execution.control.outcome_known is True
+    assert not overlaps_unknown_write(state.unknown_write_targets, targets)
+    assert not state.unknown_write_operations
+    assert not state.no_progress
 
 
 def test_normal_load_skill_result_clears_the_tool_failure_counter() -> None:

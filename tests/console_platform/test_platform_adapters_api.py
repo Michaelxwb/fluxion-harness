@@ -14,9 +14,9 @@ async def test_list_and_get_adapter_metadata(client: AsyncClient, tenant: Tenant
     assert listing.status_code == 200
     data = listing.json()["data"]
     assert data["page"] == 1
-    assert data["total"] == 2
+    assert data["total"] == 3
     entries = {item["key"]: item for item in data["items"]}
-    assert set(entries) == {"generic-http", "mss-session"}
+    assert set(entries) == {"generic-http", "mss-session", "mss-server"}
     entry = entries["generic-http"]
     assert entry["key"] == "generic-http"
     assert entry["session_mode"] == "NONE"
@@ -34,6 +34,25 @@ async def test_list_and_get_adapter_metadata(client: AsyncClient, tenant: Tenant
     mss_detail = await client.get("/api/v1/platform-adapters/mss-session", headers=_headers(tenant))
     assert mss_detail.status_code == 200
     assert mss_detail.json()["data"] == mss
+
+    server = entries["mss-server"]
+    # 不换票：ticket 由人在管理台签发后透传，凭证注入只负责鉴权头。
+    assert server["session_mode"] == "NONE"
+    assert server["credential_schema"]["properties"]["token"]["x-secret"] is True
+    assert set(server["credential_schema"]["properties"]) == {
+        "token",
+        "username",
+        "password",
+        "admin_username",
+        "admin_password",
+        "admin_token",
+    }
+    assert "session_endpoint" in server["platform_config_schema"]["properties"]
+    server_detail = await client.get(
+        "/api/v1/platform-adapters/mss-server", headers=_headers(tenant)
+    )
+    assert server_detail.status_code == 200
+    assert server_detail.json()["data"] == server
 
 
 async def test_e01_unknown_adapter_key_returns_platform_adapter_not_found(

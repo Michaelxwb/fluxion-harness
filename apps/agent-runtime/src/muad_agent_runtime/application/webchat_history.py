@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -52,17 +52,24 @@ from ..infrastructure.models.runtime import (
     CanonicalEvent,
     ChannelNotification,
     Conversation,
+    RunInterrupt,
     RunRecord,
+    ToolCallAudit,
 )
 from .attachments.publication import PUBLISH_EVENT_TYPE
+from .attachments.transcripts import TRANSCRIPT_ARTIFACT_TYPE
 from .channel_conversations import (
+    ConversationScope,
     channel_types_condition,
     display_title,
+    load_explicit_conversation,
     process_web_surface_channels,
 )
+from .conversation_deletion import ConversationDeletionService, RunCancelPort
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
 from .public_events import PUBLIC_MESSAGE_EVENT_TYPES, project_public_fact, visible_attachment_ids
+from .trajectory import build_trajectory
 
 logger = get_logger(__name__)
 
@@ -102,6 +109,19 @@ class HistoryReader:
     tenant_id: str
     user_id: uuid.UUID
     agent_ids: tuple[uuid.UUID, ...]
+
+
+def _conversation_scope(scope: HistoryScope) -> ConversationScope:
+    """复用 TASK-049 的核属维度（读取与外线线程无关，不重写归属校验）。"""
+    return ConversationScope(
+        tenant_id=scope.tenant_id,
+        user_id=scope.user_id,
+        agent_id=scope.agent_id,
+        entry_id=scope.entry_id,
+        external_thread_id="",
+        entry_agnostic=scope.entry_agnostic,
+        channel_types=scope.channel_types,
+    )
 
 
 def _owned_conversation(
@@ -378,6 +398,75 @@ class WebchatHistoryService:
             notification_through_seq=through_seq,
         )
 
+    async def get_trajectory(
+        self,
+        scope: HistoryScope,
+        conversation_id: uuid.UUID,
+        *,
+        policy: ConversationPolicy | None = None,
+        include_internal: bool = True,
+    ) -> dict[str, Any]:
+        """API-13 / FX-01：核属后的会话级执行轨迹聚合（四段式只读视图）。
+
+        按会话 id 读取事件 / 工具审计 / 中断 / 工件四类数据，交给纯投影 `build_trajectory`
+        按 seq / 时间升序合并。审核诊断 `adjudication` 始终返回；`include_internal=False`
+        时省略 payload、参数、证据、存储键等明细。软删行与内部 `TRANSCRIPT` 工件一律剔除。
+        """
+        conversation = await load_explicit_conversation(
+            self._session, _conversation_scope(scope), conversation_id
+        )
+        await _assert_conversation_live(self._session, conversation, policy)
+        cid = conversation.id
+
+        events = await self._session.scalars(
+            sa.select(CanonicalEvent)
+            .where(
+                CanonicalEvent.tenant_id == scope.tenant_id,
+                CanonicalEvent.conversation_id == cid,
+                ((CanonicalEvent.is_deleted) == sa.false()),
+            )
+            .order_by(CanonicalEvent.seq.asc(), CanonicalEvent.id.asc())
+        )
+        tool_audits = await self._session.scalars(
+            sa.select(ToolCallAudit)
+            .where(
+                ToolCallAudit.tenant_id == scope.tenant_id,
+                ToolCallAudit.conversation_id == cid,
+                ((ToolCallAudit.is_deleted) == sa.false()),
+            )
+            .order_by(ToolCallAudit.start_time.asc(), ToolCallAudit.id.asc())
+        )
+        interrupts = await self._session.scalars(
+            sa.select(RunInterrupt)
+            .where(
+                RunInterrupt.tenant_id == scope.tenant_id,
+                RunInterrupt.conversation_id == cid,
+                ((RunInterrupt.is_deleted) == sa.false()),
+            )
+            .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
+        )
+        artifacts = await self._session.scalars(
+            sa.select(Artifact)
+            .where(
+                Artifact.tenant_id == scope.tenant_id,
+                Artifact.conversation_id == cid,
+                Artifact.artifact_type != TRANSCRIPT_ARTIFACT_TYPE,
+                ((Artifact.is_deleted) == sa.false()),
+            )
+            .order_by(Artifact.create_time.asc(), Artifact.id.asc())
+        )
+
+        return build_trajectory(
+            conversation_id=cid,
+            last_seq=conversation.last_seq,
+            through_seq=conversation.last_seq,
+            events=list(events),
+            tool_audits=list(tool_audits),
+            interrupts=list(interrupts),
+            artifacts=list(artifacts),
+            include_internal=include_internal,
+        )
+
     async def resolve_conversation_scope(
         self, *, tenant_id: str, user_id: uuid.UUID, conversation_id: uuid.UUID
     ) -> WebchatConversationScope:
@@ -390,6 +479,73 @@ class WebchatHistoryService:
             entry_id=conversation.channel_account_id,
             agent_id=conversation.agent_id,
         )
+
+    async def find_conversation_by_client_ref(
+        self,
+        *,
+        tenant_id: str,
+        user_id: uuid.UUID,
+        client_ref: str,
+        include_deleted: bool = False,
+    ) -> Conversation | None:
+        """按上游本地会话 id 定位本主体会话（client_ref 在租户内活跃唯一）。
+
+        供上游崩溃孤儿会话清理：默认只看活跃行；`include_deleted=True` 时返回最近一次
+        tombstone，用于删除幂等回执。多次软删复用同一 client_ref 时取 `create_time` 最新一行。
+        """
+        conditions = [
+            Conversation.tenant_id == tenant_id,
+            Conversation.user_id == user_id,
+            Conversation.client_ref == client_ref,
+        ]
+        if not include_deleted:
+            conditions.append(Conversation.is_deleted == sa.false())
+        return cast(
+            "Conversation | None",
+            await self._session.scalar(
+                sa.select(Conversation)
+                .where(*conditions)
+                .order_by(Conversation.create_time.desc(), Conversation.id.desc())
+                .limit(1)
+            ),
+        )
+
+    async def get_conversation_scope_by_client_ref(
+        self, *, tenant_id: str, user_id: uuid.UUID, client_ref: str
+    ) -> WebchatConversationScope:
+        """按 client_ref 解析入口会话（不存在/他主体/不可归属一律 `COMMON_NOT_FOUND`）。"""
+        conversation = await self.find_conversation_by_client_ref(
+            tenant_id=tenant_id, user_id=user_id, client_ref=client_ref
+        )
+        if conversation is None or conversation.channel_account_id is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        return WebchatConversationScope(
+            conversation_id=conversation.id,
+            entry_id=conversation.channel_account_id,
+            agent_id=conversation.agent_id,
+        )
+
+    async def delete_conversation_by_client_ref(
+        self,
+        *,
+        tenant_id: str,
+        user_id: uuid.UUID,
+        client_ref: str,
+        runs: RunCancelPort,
+    ) -> dict[str, Any]:
+        """按 client_ref 软删会话：复用既有删除编排（先取消活跃 Run，再软删会话/指针/通知）。
+
+        不存在时按**已达成删除**返回（上游清理重试幂等）；已软删时复用 tombstone 回执。
+        """
+        conversation = await self.find_conversation_by_client_ref(
+            tenant_id=tenant_id, user_id=user_id, client_ref=client_ref, include_deleted=True
+        )
+        if conversation is None:
+            return {"client_ref": client_ref, "conversation_id": None, "deleted": True}
+        receipt = await ConversationDeletionService(self._session, runs).delete(
+            tenant_id=tenant_id, user_id=user_id, conversation_id=conversation.id
+        )
+        return {"client_ref": client_ref, **receipt}
 
     async def list_messages(
         self,

@@ -1,6 +1,7 @@
 """Capability-based execute entry shared by Run and Task hosts."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from collections.abc import Mapping
@@ -17,10 +18,102 @@ from muad_agent_core.tools import (
     ToolResult,
     shell_outcome,
 )
+from muad_agent_core.tools.identity import ReadOperation
 from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS, validate_platform_keys
 
 SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
+#: 技能契约（frontmatter）里声明只读动作的键名（一等字段，导入侧按 SkillManifest 保留）。
+READ_ONLY_ACTIONS_KEY = "read_only_actions"
+#: 技能契约（frontmatter.invocation_contract）里声明“动作选择器”参数名的键。
+ACTION_FIELD_KEY = "action_field"
+#: 契约未声明 action_field 时的缺省动作参数名（argv 的 `--action`）。
+DEFAULT_ACTION_FIELD = "action"
+
+
+def _skill_argv_action(argv: object, field: str) -> str:
+    """从技能 argv 里取 `--<field>` 的值；支持 `--field x` 与 `--field=x`，缺省为空串。"""
+    if not isinstance(argv, (list, tuple)):
+        return ""
+    flag = "--" + field
+    items = [item.strip() if isinstance(item, str) else "" for item in argv]
+    for index, item in enumerate(items):
+        if item == flag and index + 1 < len(items):
+            return items[index + 1].lower()
+        if item.startswith(flag + "="):
+            return item.split("=", 1)[1].lower()
+    return ""
+
+
+def _declared_read_only_actions(frontmatter: object) -> frozenset[str]:
+    """技能契约声明的只读动作（frontmatter.read_only_actions，一等字段）；缺省空集。"""
+    if not isinstance(frontmatter, Mapping):
+        return frozenset()
+    declared = frontmatter.get(READ_ONLY_ACTIONS_KEY)
+    if not isinstance(declared, list):
+        return frozenset()
+    return frozenset(
+        item.strip().lower() for item in declared if isinstance(item, str) and item.strip()
+    )
+
+
+def _declared_action_field(frontmatter: object) -> str:
+    """技能契约声明的动作参数名（frontmatter.invocation_contract.action_field）；缺省 action。"""
+    if not isinstance(frontmatter, Mapping):
+        return DEFAULT_ACTION_FIELD
+    contract = frontmatter.get("invocation_contract")
+    if not isinstance(contract, Mapping):
+        return DEFAULT_ACTION_FIELD
+    declared = contract.get(ACTION_FIELD_KEY)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return DEFAULT_ACTION_FIELD
+
+
+def _skill_input_empty(raw: object) -> bool:
+    """stdin 通道是否为空。非空 input 可能与 argv 等价地携带写指令，不能按只读放行。"""
+    if raw is None:
+        return True
+    if isinstance(raw, Mapping):
+        return not raw
+    if isinstance(raw, (str, bytes)):
+        return not raw.strip()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return not raw
+    return False
+
+
+def _read_only_skill_call(
+    arguments: Mapping[str, Any], manifests: Mapping[str, Mapping[str, object]]
+) -> tuple[str, str] | None:
+    """这次调用若是技能契约声明的只读动作，返回 (skill_key, action)；否则 None。
+
+    只读动作（如 list/result）不产生远端写副作用，不能被未验证写门禁连带拦住，
+    否则“结果未知后去查证”这条唯一安全的补救通道也会被封死。
+
+    只认 argv 通道上契约声明的动作参数（`invocation_contract.action_field`，缺省
+    `--action`），且要求 stdin（`input`）为空：非空 input 可能携带与 argv 等价的写指令，
+    借只读动作身份绕过写门禁与命令审查。安全默认按写。
+
+    不变量：只读/写身份只在 execute 定义这一处求值——pipeline.build_prepared_call
+    是 write_targets/read_operation 的唯一消费点，同步与异步执行共用同一个
+    PreparedCall，hook 与多工具路径不会另行改写身份。action_field 与契约 schema
+    不一致时按“取不到值 → 按写处理”保守回落，不抛错。
+    """
+    if arguments.get("target") != "skill":
+        return None
+    key = arguments.get("skill_key")
+    if not isinstance(key, str) or not key:
+        return None
+    if not _skill_input_empty(arguments.get("input")):
+        return None
+    manifest = manifests.get(key, {})
+    action = _skill_argv_action(arguments.get("argv"), _declared_action_field(manifest))
+    if not action or action not in _declared_read_only_actions(manifest):
+        return None
+    return key, action
+
+
 _CAPS = {"skill": ToolCapability.SKILL_EXECUTE, "workspace": ToolCapability.WORKSPACE,
          "draft": ToolCapability.DRAFT}
 
@@ -172,15 +265,35 @@ def execute_definition(
             name = draft.strip() if isinstance(draft, str) else ""
             return frozenset({f"draft:{name}" if name else "draft"})
         if target == "skill" and isinstance(key := args.get("skill_key"), str) and key:
+            if _read_only_skill_call(args, manifests) is not None:
+                return frozenset()
             keys = skill_platform_keys(manifests.get(key, {}))
             return frozenset({f"skill:{key}", *(f"platform:{name}" for name in keys)})
         return frozenset({"execute"})
+
+    async def read_operation(arguments: Mapping[str, Any]) -> ReadOperation | None:
+        """技能契约声明的只读动作按读操作登记：effect=READ、无写目标、不受写门禁约束。"""
+        declared = _read_only_skill_call(arguments, manifests)
+        if declared is None:
+            return None
+        key, action = declared
+        canonical = json.dumps(
+            {"skill_key": key, "action": action, "argv": arguments.get("argv")},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return ReadOperation(
+            scope=f"skill:{key}:{action}",
+            parameters_hash=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
 
     return ToolDefinition(
         name="execute", input_schema=_schema(targets, multi_tool, workspace_input_limit),
         effect=ToolEffect.EXTERNAL,
         description=_execute_description(targets, platform_sessions=platforms, multi_tool=multi_tool),
         handler=dispatch, write_targets=write_targets, retry_safety=retry_safety,
+        read_operation=read_operation,
         capabilities=frozenset(_CAPS[k] for k in targets),
     )
 
