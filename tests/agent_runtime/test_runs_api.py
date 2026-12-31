@@ -13,8 +13,9 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_agent_core.adjudication.settings import AdjudicationSettings
+from muad_agent_runtime.application.attachments.workspace_inputs import WorkspaceInputPolicy
 from muad_agent_runtime.application.channel_conversations import ConversationScope
-from muad_agent_runtime.application.executor import ExecutorRequest
+from muad_agent_runtime.application.executor import ExecutionDefaults, ExecutorRequest
 from muad_agent_runtime.application.run_service import RunService, snapshot_policy
 from muad_agent_runtime.application.run_submission import RunSubmissionService
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
@@ -91,9 +92,14 @@ def _attachment_ref(storage_key: str) -> dict[str, Any]:
 
 
 def _expected_policy() -> dict[str, object]:
-    # 真实创建路径还冻结成员事实，该租户的模型没有成员。
+    # 真实创建路径还冻结成员事实（该租户的模型没有成员）；bwrap 模式下的新建路径
+    # 会默认冻结工作区附件输入策略（见 RunService._create_run 的 sandbox_mode 分支）。
     return {
-        **snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env()),
+        **snapshot_policy(
+            members=(),
+            adjudication=AdjudicationSettings.from_env(),
+            execution=ExecutionDefaults(workspace_inputs=WorkspaceInputPolicy()),
+        ),
         "learning": asdict(LearningSettings()),
         "egress_budget": EffectiveEgressBudget().model_dump(mode="json"),
     }
