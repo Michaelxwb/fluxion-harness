@@ -90,6 +90,27 @@ def test_import_preserves_read_only_actions() -> None:
         assert package.frontmatter["read_only_actions"] == ["list", "result"]
 
 
+def test_import_drops_legacy_metadata_read_only_actions() -> None:
+    data = zip_bytes(
+        {
+            "SKILL.md": "\n".join(
+                [
+                    "---",
+                    "name: demo",
+                    "description: demo",
+                    "metadata:",
+                    "  read_only_actions: [list]",
+                    "---",
+                    "",
+                ]
+            )
+        }
+    )
+
+    with skill_validator.validated_package(data) as package:
+        assert "read_only_actions" not in package.frontmatter
+
+
 def test_import_rejects_invalid_invocation_contract() -> None:
     data = zip_bytes(
         {

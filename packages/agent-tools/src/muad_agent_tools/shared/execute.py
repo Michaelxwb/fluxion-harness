@@ -94,6 +94,11 @@ def _read_only_skill_call(
     只认 argv 通道上契约声明的动作参数（`invocation_contract.action_field`，缺省
     `--action`），且要求 stdin（`input`）为空：非空 input 可能携带与 argv 等价的写指令，
     借只读动作身份绕过写门禁与命令审查。安全默认按写。
+
+    不变量：只读/写身份只在 execute 定义这一处求值——pipeline.build_prepared_call
+    是 write_targets/read_operation 的唯一消费点，同步与异步执行共用同一个
+    PreparedCall，hook 与多工具路径不会另行改写身份。action_field 与契约 schema
+    不一致时按“取不到值 → 按写处理”保守回落，不抛错。
     """
     if arguments.get("target") != "skill":
         return None

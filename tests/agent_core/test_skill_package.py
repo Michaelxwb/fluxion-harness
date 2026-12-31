@@ -232,3 +232,21 @@ def test_read_only_actions_reject_invalid_entries(tmp_path: Path) -> None:
 
         with pytest.raises(SkillPackageError, match="read_only_actions"):
             SkillPackage.load(root)
+
+def test_legacy_metadata_read_only_actions_is_ignored(tmp_path: Path) -> None:
+    """旧写法 metadata.read_only_actions 被有意丢弃：导入白名单不保留 metadata。"""
+    root = _write(
+        tmp_path / "legacy-ro",
+        "\n".join(
+            [
+                "name: legacy-ro",
+                "description: legacy read-only declaration",
+                "metadata:",
+                "  read_only_actions: [list]",
+            ]
+        ),
+    )
+
+    package = SkillPackage.load(root)
+
+    assert package.manifest.read_only_actions == ()

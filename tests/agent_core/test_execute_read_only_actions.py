@@ -1,8 +1,13 @@
 """execute 工具：技能契约声明的只读动作（list/result）不登记为未验证写。
 
 回归 2026-12-31 技能重试门禁：结果未知后的“查证”通道（list/result）不能被
-同技能的写悬案连带拦住。只读动作由技能清单 `metadata.read_only_actions` 声明，
-runtime 通用读取；未声明的技能与未知动作保持“按写处理”的安全默认。
+同技能的写悬案连带拦住。只读动作由 frontmatter 顶层 `read_only_actions` 声明
+（配合 `invocation_contract.action_field` 定位动作参数），runtime 通用读取；
+未声明的技能、未知动作、以及 stdin（input）非空的调用一律保持“按写处理”。
+
+只读判定只在 execute 定义这一处求值（pipeline.build_prepared_call 唯一消费
+write_targets/read_operation），因此本文件的 stdin 旁路断言即覆盖同步与异步
+执行路径。
 """
 
 from __future__ import annotations
@@ -184,3 +189,45 @@ def test_flag_outside_declared_action_field_stays_write() -> None:
     arguments = {"target": "skill", "skill_key": "selector-skill", "argv": ["--action", "list"]}
 
     assert "skill:selector-skill" in definition.write_targets(arguments)
+
+def test_blank_or_non_string_action_field_falls_back_to_action() -> None:
+    """action_field 为空串/非字符串时安全回落到 --action，不解析失败。"""
+    for raw in ("", "   ", 7, None, ["op"]):
+        manifest = {
+            "selector-skill": {
+                "platforms": ["mssb_demo"],
+                "invocation_contract": {"action_field": raw},
+                "read_only_actions": ["list"],
+            }
+        }
+        definition = _definition(manifest)
+        arguments = {"target": "skill", "skill_key": "selector-skill", "argv": ["--action", "list"]}
+
+        assert definition.write_targets(arguments) == frozenset(), raw
+
+
+async def test_stdin_input_with_read_only_action_is_prepared_as_write() -> None:
+    """pipeline 端到端：--action list + 非空 input 仍按写准备（effect 非 READ、有写目标）。"""
+    definition = _definition(READ_ONLY_MANIFEST)
+    registry = ToolRegistry()
+    registry.register(definition)
+    pipeline = ToolExecutionPipeline(registry=registry)
+    prepared = pipeline.prepare(
+        call_id="c2",
+        tool_name="execute",
+        arguments={
+            "target": "skill",
+            "skill_key": "mss-host-exec",
+            "argv": ["--action", "list"],
+            "input": {"command": "systemctl restart nginx"},
+        },
+    )
+
+    runnable = await pipeline.prepare_execution(prepared)
+
+    assert not isinstance(runnable, Exception)
+    dispatch = runnable.dispatch  # type: ignore[union-attr]
+    assert dispatch.effect != "READ"
+    assert dispatch.retry_safety is not ToolRetrySafety.READ_ONLY
+    assert dispatch.write_targets
+    assert dispatch.read_operation is None
