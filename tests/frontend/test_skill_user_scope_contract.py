@@ -15,13 +15,13 @@ def _source(name: str) -> str:
     return (MODULE / name).read_text(encoding="utf-8")
 
 
-def test_all_scope_shows_hint_only() -> None:
-    """[S-07] user_scope=ALL 时指定用户 Tab 只提示，不提供维护操作。"""
+def test_regular_skill_all_scope_shows_hint_only() -> None:
+    """[S-07] 普通 Skill 的 ALL 只提示，特殊导出 Skill 的存量授权由交互测试覆盖。"""
     source = _source("SelectedUserTable.tsx")
     assert "props.userScope === 'ALL'" in source
     assert "skill.users.noSelectionNeeded" in source
     assert "Banner" not in source
-    # ALL 分支在维护控件渲染之前 return
+    # 普通 Skill 的 ALL 分支在维护控件渲染之前 return
     assert source.index("props.userScope === 'ALL'") < source.index('data-testid="add-selected-user"')
 
 
@@ -102,6 +102,9 @@ const controls = {
     return React.Children.toArray(props.children).find(tab => tab.props.itemKey === props.activeTab);
   },
   SkillReviewPanel(props) { observe('review', props); return null; },
+  FormModal(props) { observe('form', props); return props.children; },
+  Form: {Select(props) { observe(props.field, props); return null; }},
+  Upload: () => null,
   RemoteTable(props) { observe('main', props); return null; },
   ErrorState(props) { observe('error', props); return null; },
   PaginationFooter(props) { observe('pager', props); return null; },
@@ -131,6 +134,8 @@ import {createRoot} from 'react-dom/client';
 import {api} from './src/api/client';
 import {resetTipsDedupe} from './src/components/common/Tips';
 import {SkillPage} from './src/modules/skill-management/SkillPage';
+import {SkillScopeModal} from './src/modules/skill-management/SkillScopeModal';
+import {SkillImportModal} from './src/modules/skill-management/SkillImportModal';
 import {McpPage} from './src/modules/mcp-management/McpPage';
 import zh from './src/locales/zh-CN.json';
 import en from './src/locales/en-US.json';
@@ -173,6 +178,8 @@ const resources = ['A', 'B', 'all'].map(id => ({
   id, mcp_id: id, name: id, key: id, user_scope: id === 'all' ? 'ALL' : 'SELECTED',
   platforms: [], auth_config: {}, review_status: 'APPROVED', risk_level: 'normal',
 }));
+const exportsByKey = ['execution-export', 'usage-data-export'];
+if (skill) resources.push(...exportsByKey.map(key => ({...resources[2], id: key, key})));
 const member = id => ({user_id: id, user_code: id, display_name: id});
 const candidates = id => page([{id, display_name: id, user_code: id}]);
 const success = data => ({code: '0', data});
@@ -234,8 +241,76 @@ const show = async id => { await open(id); await change('users'); };
 const grant = list + '/new', revoke = list + '/old1';
 const refreshed = [list, target, ...(skill ? [target + '/artifacts'] : []), base];
 
+async function scopeForms() {
+  const values = {};
+  const api = {setValue: (field, value) => { values[field] = value; }};
+  const props = {visible: true, onSaved: () => {}, onCancel: () => {}};
+  await step(() => root.render(<SkillImportModal {...props} canManageSource />));
+  view.form.getFormApi(api);
+  await step(() => view.user_scope.onSelect('ALL'));
+  assert.equal(values.user_scope, 'ALL');
+  await step(() => view.source.onSelect('SYSTEM'));
+  assert.equal(values.source, 'SYSTEM');
+  assert.equal(view.user_scope, undefined);
+  for (const key of [...exportsByKey, 'ordinary']) {
+    clear();
+    await step(() => root.render(<SkillScopeModal {...props} key={key}
+      skillKey={key} skillId={key} currentScope="ALL"/>));
+    const expected = key === 'ordinary' ? ['SELECTED', 'ALL'] : ['SELECTED'];
+    assert.deepEqual(view.user_scope.optionList.map(o => o.value), expected);
+    assert.equal(view.user_scope.initValue, expected.at(-1));
+    if (key !== 'ordinary') {
+      await step(() => view.form.onSubmit({user_scope: 'ALL'}));
+      assert.deepEqual(paths(), []);
+    }
+    const url = '/skills/' + key + '/user-scope';
+    once(url, config => {
+      assert.deepEqual(JSON.parse(config.data), {user_scope: 'SELECTED'});
+      return success({});
+    });
+    view.form.getFormApi(api);
+    await step(() => { view.user_scope.onSelect('SELECTED'); view.form.onSubmit(values); });
+    assert.deepEqual(paths(), [url]);
+  }
+}
+
+async function legacyExportPermissions(key) {
+  const grants = base + '/' + key + '/users';
+  clear();
+  await show(key);
+  assert.equal(row().user_id, 'old1');
+  assert.equal(view.select, undefined);
+  assert.equal(view.add, undefined);
+  assert.ok(!paths().includes(users));
+  assert.ok(calls.every(call => call.method === 'get'));
+  const staleRevoke = remove();
+  assert.equal(typeof staleRevoke, 'function');
+  await role('BUILDER');
+  await change('users');
+  assert.equal(remove(), undefined);
+  clear();
+  await step(staleRevoke);
+  assert.deepEqual(paths(), []);
+  await role('ADMIN');
+  await change('users');
+  clear();
+  once(grants + '/old1', () => failure);
+  await step(remove());
+  assert.deepEqual(tips, [failure.msg]);
+  assert.equal(row().user_id, 'old1');
+  assert.deepEqual(paths(), [grants + '/old1']);
+  clear();
+  await step(remove());
+  assert.equal(calls[0].method, 'delete');
+  assert.equal(calls[0].url, grants + '/old1');
+  assert.ok(paths().includes(grants));
+  assert.ok(!paths().includes(users));
+  await close();
+}
+
 async function permissions() {
   await render();
+  if (skill) for (const key of exportsByKey) await legacyExportPermissions(key);
   clear();
   await show('all');
   assert.equal(view.select, undefined);
@@ -498,6 +573,7 @@ async function artifactRefresh() {
 }
 
 async function run() {
+  if (skill) await scopeForms();
   await permissions(); await ownership(); await stableReads(); await feedback(); await changes();
   await interrupted(); await readFailures();
   if (skill) await artifactRefresh();

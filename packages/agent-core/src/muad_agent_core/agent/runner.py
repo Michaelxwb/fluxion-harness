@@ -112,13 +112,11 @@ from ..tools.round_results import ToolResultRoundPort
 from .continuation import ExecutionEventPort, RunnerCheckpoint, WaitDecision
 from .failure import (
     RETRY_GATE_BLOCKED_ATTEMPT,
-    RETRY_GATE_UNVERIFIED_WRITE,
     FailureSignal,
     attempt_identity,
     denied_read_attempt,
     failure_scope,
     is_effectful,
-    unverified_write_sources,
     update_failure_state,
 )
 from .suspension import SuspensionKind, SuspensionRequest, ToolSuspensionPort
@@ -571,26 +569,15 @@ def _attempt_of(prepared: PreparedCall) -> str:
     return attempt_identity(scope, prepared.args_hash)
 
 
-def _blocked_attempt(call: PreparedCall, state: FailureState, attempt: str) -> ToolExecutionResult | None:
+def _blocked_read(call: PreparedCall, state: FailureState) -> ToolExecutionResult | None:
     read = call.read_operation
-    if read is None and not is_effectful(call.effect, call.retry_safety.value):
+    if read is None:
         return None
-    candidates = (denied_read_attempt(read.scope), attempt) if read else (attempt,)
+    candidates = (denied_read_attempt(read.scope), _attempt_of(call))
     blocked = next((key for key in candidates if key in state.blocked_attempts), None)
-    reason = RETRY_GATE_BLOCKED_ATTEMPT
-    if blocked is not None:
-        source = state.blocked_attempt_sources.get(blocked)
-    elif read is None:
-        sources = unverified_write_sources(
-            state, call.write_targets, call.write_operation_key,
-            fallback_target=f"tool:{call.call.name}", retry_safety=call.retry_safety.value,
-        )
-        if sources is None:
-            return None
-        reason = RETRY_GATE_UNVERIFIED_WRITE
-        source = next(iter(sources)) if len(sources) == 1 else None
-    else:
+    if blocked is None:
         return None
+    source = state.blocked_attempt_sources.get(blocked)
     return failure_result(
         call.call,
         ToolError(
@@ -598,11 +585,11 @@ def _blocked_attempt(call: PreparedCall, state: FailureState, attempt: str) -> T
             "The previous failure still blocks this operation. Other authorized queries can continue.",
             retryable=False,
             diagnostic={
-                "gate_reason": reason,
+                "gate_reason": RETRY_GATE_BLOCKED_ATTEMPT,
                 "trigger_tool_call_id": call.call.call_id,
                 "source_tool_call_id": source,
                 "source_attempt": blocked,
-                "hint_known": True if read is not None else None,
+                "hint_known": True,
             },
         ),
         status="BLOCKED",
@@ -1440,15 +1427,18 @@ class AgentRunner:
     def _dispatch_gate(self, state: AgentRunState) -> Callable[
         [PreparedCall], ToolExecutionResult | None
     ]:
-        """Reject denied reads and non-repeatable writes before approval or dispatch."""
+        """Reject denied reads and host-owned interaction before approval or dispatch.
+
+        Unknown writes remain recovery evidence. A new model call is distinct
+        from the host retry of an existing call, which requires a known outcome.
+        """
         def gate(call: PreparedCall) -> ToolExecutionResult | None:
             failure_state = state["failure"]
-            if not (failure_state.blocked_attempts or failure_state.unknown_write_targets
-                    or failure_state.unknown_write_operations or failure_state.pending_ordinary_failure):
+            if not (failure_state.blocked_attempts or failure_state.pending_ordinary_failure):
                 return None
-            blocked = _blocked_attempt(call, failure_state, _attempt_of(call))
-            if blocked is not None:
-                return blocked
+            blocked_read = _blocked_read(call, failure_state)
+            if blocked_read is not None:
+                return blocked_read
             pending_failure = failure_state.pending_ordinary_failure
             if (pending_failure is None or pending_failure.action_owner not in {"ADMIN", "NONE"}
                     or call.call.name != "ask_user"):

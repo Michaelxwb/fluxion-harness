@@ -1,3 +1,4 @@
+import uuid
 from typing import Any, cast
 
 import pytest
@@ -10,14 +11,14 @@ from muad_console_platform.application.skill_artifact_validation import (
     revalidate_skill_versions,
 )
 from muad_console_platform.infrastructure.db import get_session_factory
-from muad_console_platform.infrastructure.models.control import Skill, SkillArtifact
+from muad_console_platform.infrastructure.models.control import ConfigAuditLog, Skill, SkillArtifact
 from muad_console_platform.infrastructure.skill_artifact_store import write_artifact
 from muad_console_platform.infrastructure.skill_validator import checksum_of
 from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY, USAGE_EXPORT_SKILL_KEY
 from sqlalchemy import select
 
-from console_skill.conftest import ARTIFACT_CHECKSUM, SkillContext
-from console_skill.packages import skill_md, zip_bytes
+from console_skill.conftest import ARTIFACT_CHECKSUM, SkillContext, import_skill, tenant_headers
+from console_skill.packages import demo_package, skill_md, zip_bytes
 from tests.internal_service import internal_service_token, service_headers  # noqa: F401  (fixture 注册)
 
 RESOLVE_URL = "/internal/runtime/resolve-definition"
@@ -113,6 +114,93 @@ async def test_tenant_export_requires_an_explicit_grant(
     ungranted = await _resolve(client, skill_env, actor_user_id=str(skill_env.other_user_id))
     assert any(skill["key"] == skill_key for skill in authorized["skills"]) is enabled
     assert all(skill["key"] != skill_key for skill in ungranted["skills"])
+
+
+async def _import_export_for_two_users(
+    client: AsyncClient, context: SkillContext, skill_key: str,
+) -> uuid.UUID:
+    headers = tenant_headers(context)
+    imported = await import_skill(client, context, demo_package(name=skill_key))
+    assert imported.status_code == 200, imported.text
+    data = imported.json()["data"]
+    assert (data["key"], data["source"], data["user_scope"]) == (skill_key, "ADMIN", "SELECTED")
+    skill_id = uuid.UUID(data["id"])
+    bound = await client.post(f"/api/v1/agents/{context.agent_id}/skills/{skill_id}", headers=headers)
+    assert bound.status_code == 200, bound.text
+    first = await client.post(f"/api/v1/skills/{skill_id}/users/{context.actor_user_id}", headers=headers)
+    second = await client.post(f"/api/v1/skills/{skill_id}/users/{context.other_user_id}", headers=headers)
+    assert first.status_code == second.status_code == 200
+    return skill_id
+
+
+async def _export_visibility(
+    client: AsyncClient, context: SkillContext, skill_key: str,
+) -> tuple[bool, bool]:
+    actor = await _resolve(client, context)
+    other = await _resolve(client, context, actor_user_id=str(context.other_user_id))
+    actor_keys = {item["key"] for item in actor["skills"]}
+    other_keys = {item["key"] for item in other["skills"]}
+    assert "skill-all" in actor_keys & other_keys
+    return skill_key in actor_keys, skill_key in other_keys
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("skill_key", [EXECUTION_EXPORT_SKILL_KEY, USAGE_EXPORT_SKILL_KEY])
+async def test_export_scope_correction_only_activates_reviewed_grants(
+    client: AsyncClient, skill_env: SkillContext, skill_key: str,
+) -> None:
+    headers = tenant_headers(skill_env)
+    skill_id = await _import_export_for_two_users(client, skill_env, skill_key)
+    users = f"/api/v1/skills/{skill_id}/users"
+    scope = f"/api/v1/skills/{skill_id}/user-scope"
+    rejected = await client.put(scope, json={"user_scope": "ALL"}, headers=headers)
+    assert rejected.status_code == 422 and rejected.json()["code"] == "SKILL_EXPORT_SCOPE_INVALID"
+    assert await _export_visibility(client, skill_env, skill_key) == (True, True)
+    async with get_session_factory().begin() as session:
+        skill = await session.get(Skill, skill_id)
+        assert skill is not None and skill.user_scope == "SELECTED"
+        assert await session.scalar(select(ConfigAuditLog.id).where(
+            ConfigAuditLog.tenant_id == skill_env.tenant_id,
+            ConfigAuditLog.resource_id == skill_id, ConfigAuditLog.action == "UPDATE",
+        )) is None
+        # 只有历史数据可能处于 ALL，正常接口已禁止写入。
+        skill.user_scope = "ALL"
+    listed = await client.get(users, headers=headers)
+    assert {item["user_id"] for item in listed.json()["data"]["items"]} == {
+        str(skill_env.actor_user_id), str(skill_env.other_user_id),
+    }
+    assert await _export_visibility(client, skill_env, skill_key) == (False, False)
+    revoked = f"{users}/{skill_env.other_user_id}"
+    assert (await client.delete(revoked, headers=headers)).status_code == 200
+    blocked = await client.post(revoked, headers=headers)
+    assert blocked.status_code == 422 and blocked.json()["code"] == "SKILL_EXPORT_SCOPE_INVALID"
+    assert await _export_visibility(client, skill_env, skill_key) == (False, False)
+    changed = await client.put(scope, json={"user_scope": "SELECTED"}, headers=headers)
+    assert changed.status_code == 200 and changed.json()["data"]["user_scope"] == "SELECTED"
+    remaining = await client.get(users, headers=headers)
+    assert [item["user_id"] for item in remaining.json()["data"]["items"]] == [str(skill_env.actor_user_id)]
+    assert await _export_visibility(client, skill_env, skill_key) == (True, False)
+    unbound = await client.delete(f"/api/v1/agents/{skill_env.agent_id}/skills/{skill_id}", headers=headers)
+    assert unbound.status_code == 200
+    assert await _export_visibility(client, skill_env, skill_key) == (False, False)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("skill_key", [EXECUTION_EXPORT_SKILL_KEY, USAGE_EXPORT_SKILL_KEY])
+async def test_export_scope_edit_cannot_fix_system_source(
+    client: AsyncClient, skill_env: SkillContext, skill_key: str,
+) -> None:
+    skill_id = skill_env.skill_all_id
+    async with get_session_factory().begin() as session:
+        skill = await session.get(Skill, skill_id)
+        assert skill is not None
+        skill.key, skill.source = skill_key, "SYSTEM"
+    url = f"/api/v1/skills/{skill_id}"
+    headers = tenant_headers(skill_env)
+    changed = await client.put(f"{url}/user-scope", json={"user_scope": "SELECTED"}, headers=headers)
+    assert changed.status_code == 422 and changed.json()["code"] == "SKILL_EXPORT_SCOPE_INVALID"
+    detail = (await client.get(url, headers=headers)).json()["data"]
+    assert (detail["source"], detail["user_scope"]) == ("SYSTEM", "ALL")
 
 
 async def test_resolve_excludes_disabled_skill(

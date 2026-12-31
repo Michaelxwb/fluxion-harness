@@ -29,6 +29,7 @@ import { SkillImportModal } from './SkillImportModal';
 import {
   deleteSkill,
   getSkill,
+  isExportSkillKey,
   listAllSkillAgents,
   listSkills,
   updateSkill,
@@ -312,9 +313,15 @@ export function SkillPage() {
               title: t('skill.columns.userScope'),
               dataIndex: 'user_scope',
               width: 116,
-              render: (value: SkillListItem['user_scope']) => (
-                <Tag color={value === 'ALL' ? 'green' : 'blue'}>{t(`skill.scope.${value.toLowerCase()}`)}</Tag>
-              )
+              render: (value: SkillListItem['user_scope'], record: SkillListItem) =>
+                value === 'ALL' && isExportSkillKey(record.key) ? (
+                  <div title={t('skill.detail.scopeExportAllNotice')}>
+                    <Tag color="orange">{t('skill.scope.all')}</Tag>
+                    <div>{t('skill.scope.exportUnavailable')}</div>
+                  </div>
+                ) : (
+                  <Tag color={value === 'ALL' ? 'green' : 'blue'}>{t(`skill.scope.${value.toLowerCase()}`)}</Tag>
+                )
             },
             { title: t('skill.columns.agentCount'), dataIndex: 'agent_count', width: 108 },
             { title: t('skill.columns.userCount'), dataIndex: 'user_count', width: 108 },
@@ -420,6 +427,7 @@ export function SkillPage() {
       <SkillScopeModal
         visible={scopeTarget !== null}
         skillId={scopeTarget?.id ?? null}
+        skillKey={scopeTarget?.key ?? ''}
         currentScope={scopeTarget?.user_scope ?? 'SELECTED'}
         onCancel={() => setScopeTarget(null)}
         onSaved={() => {

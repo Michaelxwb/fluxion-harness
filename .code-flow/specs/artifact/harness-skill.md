@@ -35,7 +35,7 @@
 
 - [RULE-012] Skill 过程状态、缓存、原始响应和临时文件不得写入 SKILL_OUTPUT_DIR；输出目录只放本次交付物。导出 Skill 包必须读取原始 artifact/草稿 archive 字节，禁止经文本读取或模型转写。
 
-- [RULE-013] 租户级执行导出能力只对正式 ADMIN Skill、当前 Agent 绑定及显式用户 grant 同时生效的冻结执行开放。系统级或全员可用的 Skill 可见性不得授予该能力。
+- [RULE-013] 执行记录和用量数据导出须分别通过正式 ADMIN Skill、指定用户范围、当前 Agent 绑定和显式用户授权，按冻结能力独立开放。管理端导入和范围修改须拒绝无效配置。存量全员配置不得自动转换，管理员可核对并撤销已有授权。
 
 - [RULE-014] Skill 输出与草稿路径必须从受信 workspace 根逐级校验，拒绝任何 symlink 组件；输出登记复用已校验路径，不重新解析根；草稿读写/导出必须使用不跟随 symlink 的安全打开。
 
@@ -56,6 +56,10 @@
 - [RULE-022] Skill 包导入、草稿 review/submit 的失败原因不得包含“命中密钥扫描”，也不得因 Skill 自带业务配置/密钥拒绝合法包；其余稳定失败原因（缺 SKILL.md、非法路径、不支持的文件类型、嵌套压缩包、大小或文件数、manifest 不合法等）继续显式返回并可定位。
 
 ## Conventions
+
+- **分别授权执行记录导出和用量数据导出**（RULE-013）
+  - ✅ 对每个导出 Skill 分别核对管理员来源、指定用户范围、Agent 绑定和用户授权。修正存量全员配置前允许核对和撤销旧授权。
+  - ❌ 依据全员可见性开放导出，或用执行记录导出授权代替用量数据导出授权。
 
 - **工作区附件输入**（RULE-009）　✅ 同会话历史原件复核后供本次脚本使用。❌ 将整个制品卷、其他会话文件或压缩包提供给命令。
 
@@ -167,3 +171,5 @@
 - {"source":"2026-12-21/agent-run-efficiency/agent-run-efficiency.md#TASK-009#DELTA-003","op":"add","rule":"RULE-022","payload_sha256":"734f2091779c385219f1ba7931318db7aa86ff8742d1b2746bdc2f01a43b15bd","at":"2026-12-23T12:56:55.551Z"}
 
 - {"source":"2026-12-30/workspace-attachment-inputs/workspace-attachment-inputs.md#TASK-005#DELTA-001","op":"update","rule":"RULE-009","payload_sha256":"19888e83fb6a066d299e4f9db8347d31a4656f3d311b6670ff69dfd41b65f4c7","at":"2026-12-30T17:41:50.588Z"}
+
+- {"source":"2026-12-31/restore-tool-dispatch/restore-tool-dispatch.md#TASK-002#DELTA-005","op":"update","rule":"RULE-013","payload_sha256":"21caf1024c93d85e877222103611371ef2006a5ae65eb10160b62367a8909be8","at":"2026-12-31T16:06:05.327Z"}
