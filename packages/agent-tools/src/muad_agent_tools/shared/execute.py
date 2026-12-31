@@ -23,7 +23,7 @@ from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS, validate_platform_keys
 
 SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
-#: 技能契约（frontmatter.metadata）里声明只读动作的键名。
+#: 技能契约（frontmatter）里声明只读动作的键名（一等字段，导入侧按 SkillManifest 保留）。
 READ_ONLY_ACTIONS_KEY = "read_only_actions"
 #: 技能契约（frontmatter.invocation_contract）里声明“动作选择器”参数名的键。
 ACTION_FIELD_KEY = "action_field"
@@ -46,13 +46,10 @@ def _skill_argv_action(argv: object, field: str) -> str:
 
 
 def _declared_read_only_actions(frontmatter: object) -> frozenset[str]:
-    """技能契约声明的只读动作（frontmatter.metadata.read_only_actions）；缺省空集。"""
+    """技能契约声明的只读动作（frontmatter.read_only_actions，一等字段）；缺省空集。"""
     if not isinstance(frontmatter, Mapping):
         return frozenset()
-    metadata = frontmatter.get("metadata")
-    if not isinstance(metadata, Mapping):
-        return frozenset()
-    declared = metadata.get(READ_ONLY_ACTIONS_KEY)
+    declared = frontmatter.get(READ_ONLY_ACTIONS_KEY)
     if not isinstance(declared, list):
         return frozenset()
     return frozenset(

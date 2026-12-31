@@ -180,3 +180,55 @@ def test_catalog_fields_are_stripped(tmp_path: Path) -> None:
     manifest = SkillPackage.load(root).manifest
 
     assert (manifest.name, manifest.description) == ("demo", "checks policy")
+
+
+def _contract_frontmatter(*extra: str) -> str:
+    return "\n".join(
+        [
+            "name: policy-check",
+            "description: checks policy",
+            "invocation_contract:",
+            "  version: 1",
+            "  invocation: argv",
+            "  schema:",
+            "    type: object",
+            "    properties:",
+            "      action: {type: string}",
+            "      command: {type: string}",
+            "    additionalProperties: false",
+            "  action_field: action",
+            *extra,
+        ]
+    )
+
+
+def test_read_only_actions_are_normalised(tmp_path: Path) -> None:
+    root = _write(
+        tmp_path / "policy-check",
+        _contract_frontmatter("read_only_actions: [List, result, list]"),
+    )
+
+    package = SkillPackage.load(root)
+
+    assert package.manifest.read_only_actions == ("list", "result")
+
+
+def test_read_only_actions_require_invocation_contract(tmp_path: Path) -> None:
+    root = _write(
+        tmp_path / "policy-check",
+        "name: policy-check\ndescription: checks policy\nread_only_actions: [list]",
+    )
+
+    with pytest.raises(SkillPackageError, match="requires 'invocation_contract'"):
+        SkillPackage.load(root)
+
+
+def test_read_only_actions_reject_invalid_entries(tmp_path: Path) -> None:
+    for raw in ("[1, list]", "list", "[' list']", "['']"):
+        root = _write(
+            tmp_path / f"policy-check-{abs(hash(raw))}",
+            _contract_frontmatter(f"read_only_actions: {raw}"),
+        )
+
+        with pytest.raises(SkillPackageError, match="read_only_actions"):
+            SkillPackage.load(root)

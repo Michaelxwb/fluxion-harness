@@ -61,6 +61,35 @@ def test_import_preserves_invocation_contract() -> None:
         }
 
 
+def test_import_preserves_read_only_actions() -> None:
+    data = zip_bytes(
+        {
+            "SKILL.md": "\n".join(
+                [
+                    "---",
+                    "name: demo",
+                    "description: demo",
+                    "invocation_contract:",
+                    "  version: 1",
+                    "  invocation: argv",
+                    "  schema:",
+                    "    type: object",
+                    "    properties:",
+                    "      action: {type: string}",
+                    "    additionalProperties: false",
+                    "  action_field: action",
+                    "read_only_actions: [list, result]",
+                    "---",
+                    "",
+                ]
+            )
+        }
+    )
+
+    with skill_validator.validated_package(data) as package:
+        assert package.frontmatter["read_only_actions"] == ["list", "result"]
+
+
 def test_import_rejects_invalid_invocation_contract() -> None:
     data = zip_bytes(
         {

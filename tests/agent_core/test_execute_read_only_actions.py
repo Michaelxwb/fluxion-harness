@@ -44,7 +44,7 @@ def _call(action: str, skill_key: str = "mss-host-exec") -> dict[str, Any]:
 READ_ONLY_MANIFEST = {
     "mss-host-exec": {
         "platforms": ["mssb_demo"],
-        "metadata": {"read_only_actions": ["list", "result"]},
+        "read_only_actions": ["list", "result"],
     }
 }
 
@@ -155,7 +155,7 @@ SELECTOR_MANIFEST = {
     "selector-skill": {
         "platforms": ["mssb_demo"],
         "invocation_contract": {"action_field": "op"},
-        "metadata": {"read_only_actions": ["list"]},
+        "read_only_actions": ["list"],
     }
 }
 
