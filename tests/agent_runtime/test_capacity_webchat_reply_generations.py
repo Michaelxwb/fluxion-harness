@@ -25,10 +25,8 @@
    `MODEL_UNAVAILABLE` 失败收尾，已确认的部分正文保持唯一一份，不伪造 snapshot；
 4. **旧尝试迟到输出被 fence**：回合结束后的迟到输出、以及被放弃尝试的迟到输出，一律不进入任何
    一代正文（warning 留痕）；分代账本只在"已产生正文后失败"时递增；
-5. **已提交工具业务键不被重试更换**：重试回合的请求上下文与失败回合逐字节一致（同一批消息/工具
-   定义），不追加、不重放工具回合；重试再次命中原工具调用时，`(run_id, source_tool_call_id)`
-   幂等身份返回**原操作**——业务键（operation id / `runtime-op:{id}:submit`）前后逐字节一致，
-   不产生第二份操作。
+5. **模型请求重试不重放已提交工具**：限流前后使用相同消息和工具定义，原操作的业务键不变。
+   后续模型声明即使复用了供应商 ID，也要用独立的内部调用 ID 和业务键提交。
 """
 
 from __future__ import annotations
@@ -913,7 +911,7 @@ def _operation_identity(row: dict[str, Any]) -> _OperationIdentity:
 
 
 @asynccontextmanager
-async def _rejecting_worker(confirmed: bool) -> AsyncIterator[None]:
+async def _rejecting_worker(confirmed: bool) -> AsyncIterator[list[str]]:
     from httpx import AsyncClient
     from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
     from muad_agent_runtime.application.async_tools.runtime import (
@@ -925,13 +923,14 @@ async def _rejecting_worker(confirmed: bool) -> AsyncIterator[None]:
         previous = get_control_dispatcher()
     except RuntimeError:
         previous = None
+    submissions: list[str] = []
     async with AsyncClient() as client:
         try:
-            async with serve_bound(_worker_reject_app(confirmed)) as worker_url:
+            async with serve_bound(_worker_reject_app(confirmed, submissions)) as worker_url:
                 set_control_dispatcher(
                     ControlDispatcher(get_session_factory(), client, worker_url, service_token=None)
                 )
-                yield
+                yield submissions
         finally:
             set_control_dispatcher(previous)
 
@@ -943,19 +942,14 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     supervisor: ExecutionSupervisor,
     confirmed: bool,
 ) -> None:
-    """控制面失败仍可继续回复，模型重试不改变已提交操作的身份。"""
+    """模型请求重试保留原操作，下一轮声明的同参调用仍独立执行。"""
     skill = _async_skill()
     probe = ReplyProbe()
     tool_round = ToolCallRound(call_id="call-1", skill_key=SKILL_KEY, input_data={"x": 1})
-    probe.expect(
-        tool_round,
-        LimitedRound(),
-        tool_round,  # 重试回合重发同一个工具调用（模型重复自己）
-        OkRound(chunks=(NEW_GENERATION_TEXT,)),
-    )
+    probe.expect(tool_round, LimitedRound(), tool_round)
     probe.hold_after_calls = 1  # 第二个请求（失败回合）先停住，等测试读完已提交事实
 
-    async with _rejecting_worker(confirmed), serve_bound(_probe_app(probe)) as model_url:
+    async with _rejecting_worker(confirmed) as submissions, serve_bound(_probe_app(probe)) as model_url:
         tenant = await _seed_members(reply_tenant, model_url, skill=skill)
         async with asyncio.TaskGroup() as group:
             running = group.create_task(
@@ -974,29 +968,43 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
                 )
                 assert not running.done(), "失败回合应停在探针闸门，而不是整段提前结束"
                 before = await _wait_operation(tenant.tenant_id, running)
+                assert submissions == [before.business_key]
             finally:
                 probe.hold_gate.set()
             run_id, _events = await asyncio.wait_for(running, timeout=WAIT_TIMEOUT_SEC)
-    await _assert_retry_outcome(tenant.tenant_id, run_id, before, confirmed)
+    _, limited, retry = probe.calls
+    assert limited.messages == retry.messages
+    assert limited.tools == retry.tools
+    assert [m["tool_call_id"] for m in retry.messages if m["role"] == "tool"] == ["call-1"]
+    await _assert_retry_outcome(tenant.tenant_id, run_id, before, confirmed, submissions)
 
 
 async def _assert_retry_outcome(
     tenant_id: str, run_id: uuid.UUID, before: _OperationIdentity, confirmed: bool,
+    submissions: list[str],
 ) -> None:
     after = await _operation_rows(tenant_id, run_id)
-    assert len(after) == 1, "重试不得为已提交工具操作生成第二份操作/业务键"
-    identity_after = _operation_identity(after[0])
-    assert identity_after == before, "已提交工具操作的业务键（operation id / idempotency key）不被重试更换"
-    assert identity_after.business_key == f"runtime-op:{identity_after.operation_id}:submit"
-    assert after[0]["source_tool_call_id"] == "call-1"
-
-    assert after[0]["error_code"] == ("FORBIDDEN" if confirmed else "SUBMISSION_UNCONFIRMED")
+    rows = await _canonical_rows(run_id)
+    first, second = [
+        call for row in rows if row.event_type == "ASSISTANT_TURN"
+        for call in _payload(row)["tool_calls"]
+    ]
+    assert first["id"] == second["provider_id"] == "call-1"
+    assert second["id"] != first["id"]
+    assert [row["source_tool_call_id"] for row in after] == [first["id"], second["id"]]
+    original, new = map(_operation_identity, after)
+    assert original == before
+    assert new.input_hash == before.input_hash
+    assert new.business_key != before.business_key
+    assert submissions == [before.business_key, new.business_key]
+    assert submissions == [f"runtime-op:{row['id']}:submit" for row in after]
+    error = "FORBIDDEN" if confirmed else "SUBMISSION_UNCONFIRMED"
+    assert [row["error_code"] for row in after] == [error, error]
 
     run = await _run_row(run_id)
     assert run is not None and run.status == RunStatus.FAILED
-    # 未知回执与已知拒绝都由同类失败阈值收口：门禁不再阻断同参重试。
+    # 两次同类失败达到阈值，模型不再进入下一轮。
     assert run.error_code == "RUN_NO_PROGRESS"
-    rows = await _canonical_rows(run_id)
     terminal = [row for row in rows if row.stream_type == "run.failed"][-1]
     final_text = str(_payload(terminal).get("final_text") or "")
     assert final_text
@@ -1014,14 +1022,15 @@ async def _assert_retry_outcome(
     assert assistant[-1].seq < terminal.seq, "结论消息必须出现在终态行之前"
 
 
-def _worker_reject_app(confirmed: bool) -> FastAPI:
+def _worker_reject_app(confirmed: bool, submissions: list[str]) -> FastAPI:
     """返回可核验的权限拒绝，或缺少 Worker 标准错误码的 HTTP 响应。"""
     from fastapi.responses import JSONResponse
 
     app = FastAPI()
 
     @app.post("/internal/tasks")
-    async def reject() -> JSONResponse:
+    async def reject(request: Request) -> JSONResponse:
+        submissions.append(request.headers["Idempotency-Key"])
         if confirmed:
             return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
         return JSONResponse({"error": {"code": "TASK_REJECTED"}}, status_code=400)
