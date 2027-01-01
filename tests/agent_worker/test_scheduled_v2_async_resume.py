@@ -771,6 +771,34 @@ async def test_crash_before_checkpoint_without_operation_does_not_replay(
     tool_messages = harness.last_tool_messages()
     assert "TOOL_NOT_EXECUTED" in tool_messages["call-1"]
 
+
+async def test_takeover_dispatches_new_skill_call_without_replaying_unknown_write(
+    harness: AsyncHarness,
+) -> None:
+    """旧调用只落了准备事件。接管后仅提交模型发起的新调用，原结果仍待核实。"""
+    tenant = harness.tenant
+    task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
+    sink = _event_sink(tenant, task)
+    args = staging_call("old", "上周").arguments
+    call = ToolCall("old", "execute", "execute", args)
+    await _assistant_call(sink, call)
+    await sink.on_tool_prepared(PreparedCall(
+        call=call, args_hash=compute_args_hash(args), args_preview={}, source="SKILL",
+        skill_key="deliver", tool_name="deliver_report", write_targets=frozenset({"skill:deliver"}),
+    ))
+    harness.factory.script = [tool_call_reply(staging_call("new", "本周")), text_reply("已提交")]
+
+    outcome = await harness.outcome(await fetch(tenant, task.id))
+
+    assert outcome.kind is OutcomeKind.WAITING
+    assert "OUTCOME_UNKNOWN" in harness.last_tool_messages()["old"]
+    assert [(key, name) for key, name, _ in harness.operations.submits] == [("new", STAGING_TOOL)]
+    assert outcome.checkpoint_state is not None
+    state = outcome.checkpoint_state["failure_state"]
+    assert state["unknown_write_targets"] == ["skill:deliver"]
+    assert state["unknown_target_sources"] == {"skill:deliver": "old"}
+
+
 async def test_crash_after_the_receipt_replaces_it_without_resubmitting(
     harness: AsyncHarness,
 ) -> None:

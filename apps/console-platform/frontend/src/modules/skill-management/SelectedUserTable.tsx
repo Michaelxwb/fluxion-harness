@@ -13,10 +13,13 @@ import { PaginationFooter } from '../../components/common/PaginationFooter';
 import { actionColumn } from '../../components/common/tableLayout';
 import { Tips } from '../../components/common/Tips';
 import { listUsers } from '../user-identity/services/users';
-import { addSelectedUser, listSelectedUsers, removeSelectedUser, type SkillGrantItem } from './services/skills';
+import {
+  addSelectedUser, isExportSkillKey, listSelectedUsers, removeSelectedUser, type SkillGrantItem
+} from './services/skills';
 
 export interface SelectedUserTableProps {
   skillId: string;
+  skillKey: string;
   userScope: 'ALL' | 'SELECTED';
   canManage: boolean;
   onChanged?(): void;
@@ -29,9 +32,12 @@ export function SelectedUserTable(props: SelectedUserTableProps) {
   const { t } = useTranslation();
   const { account } = useAuth();
   if (!account) return null;
-  if (props.userScope === 'ALL') return <EmptyState title={t('skill.users.noSelectionNeeded')} />;
+  if (props.userScope === 'ALL' && !isExportSkillKey(props.skillKey)) {
+    return <EmptyState title={t('skill.users.noSelectionNeeded')} />;
+  }
   const canManage = props.canManage && account.role === 'ADMIN';
-  return <Grants key={`${account.id}:${props.skillId}:${canManage}`} {...props} canManage={canManage} />;
+  const identity = `${account.id}:${props.skillId}:${canManage}:${props.userScope}`;
+  return <Grants key={identity} {...props} canManage={canManage} />;
 }
 
 function reportError(error: unknown, fallback: string) {
@@ -132,8 +138,9 @@ function useGrantSubmission(props: SelectedUserTableProps, list: ReturnType<type
   });
   const submit = async (op: Operation, id?: string) => {
     const current = live.current;
-    if (!current || !props.canManage || props.userScope !== 'SELECTED' || !id || pending.current) return;
-    if (op === 'add' ? current.selected !== id : !current.items.some(item => item.user_id === id)) return;
+    if (!current || !props.canManage || !id || pending.current) return;
+    if (op === 'add' && (props.userScope !== 'SELECTED' || current.selected !== id)) return;
+    if (op === 'remove' && !current.items.some(item => item.user_id === id)) return;
     pending.current = true;
     setAdding(op === 'add');
     try {
@@ -159,11 +166,13 @@ function useGrantSubmission(props: SelectedUserTableProps, list: ReturnType<type
 function Grants(props: SelectedUserTableProps) {
   const { t } = useTranslation();
   const list = useGrantPage(props.skillId);
-  const { options, search } = useCandidates(props.canManage);
+  const canAdd = props.canManage && props.userScope === 'SELECTED';
+  const { options, search } = useCandidates(canAdd);
   const { selected, select, adding, submit } = useGrantSubmission(props, list);
   return (
     <>
-      {props.canManage && (
+      {props.userScope === 'ALL' && <p className="detail-hint">{t('skill.users.exportAllInvalid')}</p>}
+      {canAdd && (
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
           <Select data-testid="grant-user-select" style={{ width: 280 }} showClear remote filter
             placeholder={t('skill.users.pickPlaceholder')} optionList={options} value={selected}

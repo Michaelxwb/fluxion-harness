@@ -10,6 +10,10 @@ export type SkillSource = 'SYSTEM' | 'ADMIN' | 'USER';
 export type SkillReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUPERSEDED';
 export type SkillRiskLevel = 'high' | 'normal';
 
+export function isExportSkillKey(key: string): boolean {
+  return key === 'execution-export' || key === 'usage-data-export';
+}
+
 export interface SkillListItem {
   id: string;
   key: string;

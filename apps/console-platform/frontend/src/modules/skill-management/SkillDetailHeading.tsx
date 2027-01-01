@@ -2,13 +2,15 @@ import { Tooltip } from '@douyinfe/semi-ui';
 import { IconGlobe, IconUserGroup } from '@douyinfe/semi-icons';
 import { useTranslation } from 'react-i18next';
 
-import type { SkillListItem } from './services/skills';
+import { isExportSkillKey, type SkillListItem } from './services/skills';
 
-export function SkillDetailHeading({ name, userScope }: {
-  name: string; userScope: SkillListItem['user_scope']
+export function SkillDetailHeading({ name, userScope, skillKey }: {
+  name: string; userScope: SkillListItem['user_scope']; skillKey: string
 }) {
   const { t } = useTranslation();
-  const hint = t(userScope === 'ALL' ? 'skill.detail.scopeAllNotice' : 'skill.detail.scopeSelectedNotice');
+  const hint = t(userScope === 'ALL'
+    ? (isExportSkillKey(skillKey) ? 'skill.detail.scopeExportAllNotice' : 'skill.detail.scopeAllNotice')
+    : 'skill.detail.scopeSelectedNotice');
   return (
     <span className="skill-detail-heading">
       <span>{name}</span>

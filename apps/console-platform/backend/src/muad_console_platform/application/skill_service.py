@@ -25,7 +25,11 @@ from ..infrastructure.models.control import (
 from ..infrastructure.repositories.agent_repository import AgentRepository
 from ..infrastructure.repositories.agent_skill_binding_repository import AgentSkillBindingRepository
 from ..infrastructure.repositories.platform_user_repository import PlatformUserRepository
-from ..infrastructure.repositories.skill_repository import USER_SCOPE_ALL, SkillRepository
+from ..infrastructure.repositories.skill_repository import (
+    TENANT_EXPORT_SKILL_KEYS,
+    USER_SCOPE_ALL,
+    SkillRepository,
+)
 from ..infrastructure.repositories.skill_user_grant_repository import SkillUserGrantRepository
 from ..infrastructure.skill_artifact_store import (
     artifact_storage_key,
@@ -60,6 +64,11 @@ AUDIT_ARTIFACT = "SKILL_ARTIFACT"
 AUDIT_GRANT = "SKILL_USER_GRANT"
 AUDIT_BINDING = "AGENT_SKILL_BINDING"
 USER_SCOPE_SELECTED = "SELECTED"
+
+
+def _require_export_scope(key: str, source: str, user_scope: str) -> None:
+    if key in TENANT_EXPORT_SKILL_KEYS and (source != SkillSource.ADMIN or user_scope != USER_SCOPE_SELECTED):
+        raise AppError(ErrorCode.SKILL_EXPORT_SCOPE_INVALID)
 
 
 def _risk_level_of(skill: Skill) -> Literal["high", "normal"]:
@@ -434,6 +443,7 @@ class SkillService:
         actor: AuditActor,
     ) -> SkillDetail:
         skill = await self.get_skill(tenant_id, skill_id)
+        _require_export_scope(skill.key, skill.source, user_scope)
         if skill.user_scope == user_scope:
             return await self.get_skill_detail(tenant_id, skill_id)
         before = skill_snapshot(skill)
@@ -601,6 +611,7 @@ class SkillService:
         chosen_key = key or package.default_key
         if not chosen_key:
             raise invalid_package("SKILL_KEY_MISSING")
+        _require_export_scope(chosen_key, source, user_scope)
         checksum = checksum_of(data)
         existing = await self._skills.find_by_key(tenant_id, chosen_key)
         if existing is not None:
@@ -785,6 +796,7 @@ class SkillService:
         actor: AuditActor,
     ) -> SkillUserGrantItem:
         skill = await self.get_skill(tenant_id, skill_id)
+        _require_export_scope(skill.key, skill.source, skill.user_scope)
         user = await self._require_platform_user(tenant_id, user_id)
         grant = await self._grants.find(skill.id, user_id)
         if grant is None or grant.is_deleted:

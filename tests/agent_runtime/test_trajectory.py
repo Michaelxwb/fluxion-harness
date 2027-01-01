@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import json
+import shlex
 import uuid
 from datetime import UTC, datetime
 
 import pytest
+from muad_agent_core.adjudication.audit import AdjudicationDiagnostic, build_audit, command_hash
 from muad_agent_runtime.application.trajectory import build_trajectory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
@@ -316,6 +318,82 @@ def test_command_preview_falls_back_to_argv_and_masks_secrets() -> None:
     assert audit["command_preview"] == ARGV_SECRET
     # 预览是脱敏后的展示字段；原始参数（含 ticket）只在 include_internal 分支出现。
     assert "mssb_REALSECRET123" not in (audit["command_preview"] or "")
+
+
+def test_trajectory_masks_equals_style_flags_in_public_fields_and_internal_previews() -> None:
+    command = "cli --token=canary --password='private value' --host=internal --action list"
+    masked = "cli --token=**** --password=**** --host=**** --action list"
+    audit = _audit(1)
+    audit.diagnostic_json["adjudication"]["command_text"] = command
+    audit.diagnostic_json["adjudication"]["reason"] = command
+    audit.evidence_preview = command
+    interrupt = _interrupt(1)
+    interrupt.proposal_json = {"commands": [command]}
+
+    public = _build(tool_audits=[audit], interrupts=[interrupt], include_internal=False)
+    item = public["tool_audits"][0]
+    assert item["command_preview"] == item["output_preview"] == masked
+    assert item["adjudication"]["command_text"] == item["adjudication_reason"] == masked
+    assert public["interrupts"][0]["proposal"]["commands"] == [masked]
+
+    internal = _build(tool_audits=[audit])["tool_audits"][0]
+    assert internal["command_preview"] == internal["output_preview"] == masked
+    assert internal["adjudication"]["command_text"] == internal["evidence_preview"] == command
+
+
+def test_audit_masks_whole_credentials_before_storage_and_public_projection() -> None:
+    command = "cli --password='private CANARY' --host=internal https://u:CANARY-token=123@host/p"
+    record = build_audit(
+        decision="review", adjudicator_ref="example", command_text=command,
+        diagnostic=AdjudicationDiagnostic("review", command, 1, "ENFORCE", "FAIL_CLOSED", "example"),
+    )
+    assert record.final_command_hash == command_hash(command)
+    assert "CANARY" not in str(record.diagnostic_json)
+    assert "--host=internal" in record.diagnostic_json["adjudication"]["command_text"]
+    audit = _audit(1)
+    audit.diagnostic_json = record.diagnostic_json
+    public = _build(tool_audits=[audit], include_internal=False)["tool_audits"][0]
+    masked = "cli --password=**** --host=**** https://****:****@host/p"
+    assert public["command_preview"] == public["adjudication_reason"] == masked
+
+
+@pytest.mark.parametrize("command", [
+    shlex.join(["cli", "--password", "abc'CANARY"]),
+    shlex.join(["cli", "--api-key=abc CANARY"]),
+    r'cli --token=private\ CANARY',
+    'cli --auth "private CANARY',
+    "连接https://u:CANARY@host/p",
+    "连接https://u:CANARY-token=123@host/p",
+    "Authorization: Bearer CANARY",
+])
+def test_public_trajectory_masks_complete_values(command: str) -> None:
+    audit = _audit(1)
+    audit.diagnostic_json["adjudication"] = {"reason": command}
+    audit.args_preview_json = {"argv": command}
+    interrupt = _interrupt(1)
+    interrupt.proposal_json = {"command": command}
+    public = _build(tool_audits=[audit], interrupts=[interrupt], include_internal=False)
+    assert "CANARY" not in json.dumps(public)
+    assert "****" in public["tool_audits"][0]["command_preview"]
+    assert _build(interrupts=[interrupt])["interrupts"][0]["proposal"]["command"] == command
+
+
+def test_trajectory_masks_argv_values_and_artifact_previews_publicly() -> None:
+    audit = _audit(1)
+    audit.diagnostic_json = None
+    audit.adjudication_decision = None
+    audit.args_preview_json = {
+        "argv": ["--password", "private value", "--token=private value", "--action", "list"]
+    }
+    artifact = _artifact(1)
+    artifact.preview_text = "curl --token=private-value --action list"
+
+    result = _build(tool_audits=[audit], artifacts=[artifact], include_internal=False)
+
+    assert result["tool_audits"][0]["command_preview"] == (
+        "--password **** --token=**** --action list"
+    )
+    assert result["artifacts"][0]["preview"] == "curl --token=**** --action list"
 
 
 def test_no_permission_view_masks_interrupts() -> None:

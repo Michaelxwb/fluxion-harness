@@ -9,8 +9,15 @@ from muad_common import SharedSettings
 from muad_console_platform.api import skills as skills_api
 from muad_console_platform.infrastructure import skill_validator
 from muad_console_platform.infrastructure.db import get_session_factory
-from muad_console_platform.infrastructure.models.control import Skill, SkillArtifact, SkillDraft
+from muad_console_platform.infrastructure.models.control import (
+    ConfigAuditLog,
+    Skill,
+    SkillArtifact,
+    SkillDraft,
+    SkillUserGrant,
+)
 from muad_console_platform.main import app
+from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY, USAGE_EXPORT_SKILL_KEY
 from sqlalchemy import func, select
 
 from console_skill.conftest import SkillContext, import_skill, tenant_headers
@@ -492,6 +499,47 @@ async def test_import_honors_user_scope_form_field(
             )
         )
     assert skill is not None and skill.user_scope == "ALL"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("skill_key", [EXECUTION_EXPORT_SKILL_KEY, USAGE_EXPORT_SKILL_KEY])
+@pytest.mark.parametrize(
+    ("source", "scope", "use_package_key", "locale", "hint"),
+    [
+        ("ADMIN", "ALL", False, "zh-CN", "指定用户"),
+        ("ADMIN", "ALL", True, "en-US", "Selected users"),
+        ("SYSTEM", "SELECTED", True, "zh-CN", "管理员"),
+        ("SYSTEM", "ALL", False, "en-US", "Admin"),
+    ],
+)
+async def test_invalid_export_import_does_not_persist(
+    client: AsyncClient, skill_env: SkillContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    skill_key: str, source: str, scope: str, use_package_key: bool, locale: str, hint: str,
+) -> None:
+    monkeypatch.setenv("ARTIFACT_ROOT", str(tmp_path))
+    client.headers["X-Locale"] = locale
+    response = await import_skill(
+        client, skill_env, demo_package(top_dir=skill_key if use_package_key else None),
+        key=None if use_package_key else skill_key, source=source, user_scope=scope,
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "SKILL_EXPORT_SCOPE_INVALID"
+    assert hint in response.json()["msg"]
+    assert not list(tmp_path.rglob("skill.zip"))
+    async with get_session_factory()() as session:
+        assert await session.scalar(select(Skill.id).where(
+            Skill.tenant_id == skill_env.tenant_id, Skill.key == skill_key,
+        )) is None
+        assert await session.scalar(select(SkillArtifact.id).where(
+            SkillArtifact.created_by == skill_env.admin_id,
+        )) is None
+        assert await session.scalar(select(SkillUserGrant.id).join(Skill).where(
+            Skill.tenant_id == skill_env.tenant_id, Skill.key == skill_key,
+        )) is None
+        assert await session.scalar(select(ConfigAuditLog.id).where(
+            ConfigAuditLog.tenant_id == skill_env.tenant_id,
+            ConfigAuditLog.resource_type.in_(("SKILL", "SKILL_ARTIFACT", "SKILL_USER_GRANT")),
+        )) is None
 
 
 async def test_import_zip_over_size_limit_returns_400(

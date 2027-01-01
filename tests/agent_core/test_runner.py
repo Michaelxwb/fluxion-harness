@@ -45,6 +45,7 @@ from muad_agent_core.tools import (
     ToolPolicyDecision,
     ToolRegistry,
     ToolResult,
+    static_write_targets,
 )
 from muad_agent_core.tools.identity import PreparedCall, ReadOperation
 from muad_agent_core.tools.outcome import BusinessStatus, ExecutionOutcome, FailureScope, SecurityDisposition
@@ -1885,32 +1886,40 @@ async def test_repeated_host_owned_failure_stops_on_the_identical_failure_thresh
     assert result.last_failure["code"] == "PLATFORM_AUTH_REJECTED"
 
 
-async def test_unknown_write_blocks_an_alias_but_not_an_independent_target() -> None:
-    invoked: list[str] = []
+async def test_unknown_mcp_write_allows_other_tools_on_shared_and_independent_servers() -> None:
+    invoked: list[tuple[str, str]] = []
 
-    async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        invoked.append(call.name)
-        if call.name == "first":
-            raise ToolError("FORBIDDEN", "write failed", retryable=True, sent=True, outcome_known=False)
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        invoked.append((call.call_id, call.name))
+        if call.call_id == "c1":
+            raise ToolError(
+                "MCP_TRANSPORT_FAILED", "write outcome unknown", status_code=429,
+                retryable=True, sent=True, outcome_known=False,
+            )
         return ToolResult("completed")
 
     registry = ToolRegistry()
-    for name, target in [("first", "a"), ("alias", "a"), ("independent", "b")]:
+    for server, tool in [("a", "report.write"), ("a", "report.update"), ("b", "report.write")]:
+        name = ToolRegistry.namespaced(server, tool)
         registry.register(ToolDefinition(
-            name, name, {"type": "object"}, ToolEffect.WRITE, handler,
-            write_targets=lambda _arguments, target=target: frozenset({target}),
+            name, name, {"type": "object"}, ToolEffect.EXTERNAL, handler,
+            write_targets=static_write_targets(f"mcp:{server}"),
         ))
+    first, alias, independent = registry.model_tools()
     provider = ScriptedModelProvider([
-        _tool_call("c1", "first", {"timeout_sec": 10}),
-        _tool_call("c2", "alias", {"timeout_sec": 20}),
-        _tool_call("c3", "independent"),
+        _tool_call("c1", first.model_name),
+        _tool_call("c2", alias.model_name),
+        _tool_call("c3", independent.model_name),
         _text("done"),
     ])
 
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
     assert result.status is AgentRunStatus.COMPLETED
-    assert invoked == ["first", "independent"]
+    assert invoked == [("c1", first.name), ("c2", alias.name), ("c3", independent.name)]
+    assert result.termination is not None
+    assert result.termination.failure_state.unknown_write_targets == {"mcp:a"}
+    assert result.termination.failure_state.unknown_target_sources == {"mcp:a": "c1"}
 
 
 async def test_hard_tool_budget_stop_skips_failure_explanation() -> None:
@@ -2309,6 +2318,38 @@ async def test_admin_failure_is_not_completed_by_a_model_explanation(stream: boo
     assert result.termination.failure_state.last_failure.action_owner == "ADMIN"
 
 
+@pytest.mark.parametrize("owner", ["ADMIN", "NONE"])
+async def test_recovered_host_owned_failure_still_blocks_ask_user(owner: str) -> None:
+    from muad_agent_core.agent.continuation import RunnerCheckpoint
+    from muad_agent_core.agent.termination import FailureEvidence, FailureState
+
+    pending = FailureEvidence(tool="write", tool_call_id="c1", action_owner=owner)
+    failure = FailureState(last_failure=pending, pending_ordinary_failure=pending)
+    completed: list[ToolCompleted] = []
+
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        pytest.fail("Host-owned failures must not reach the user interaction handler")
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("ask_user", "ask_user", {"type": "object"}, ToolEffect.READ, handler))
+    provider = ScriptedModelProvider([_tool_call("c2", "ask_user")])
+
+    await AgentRunner(provider=provider, registry=registry).run(
+        _request(), checkpoint=RunnerCheckpoint(failure_state=failure.as_payload()),
+        on_tool_completed=on_completed,
+    )
+
+    blocked, = completed
+    assert blocked.tool_call_id == "c2" and not blocked.handler_entered
+    assert blocked.status == "BLOCKED" and blocked.outcome.error_code == "TOOL_RETRY_UNSAFE"
+    diagnostic = blocked.outcome.evidence.diagnostic or {}
+    assert diagnostic["gate_reason"] == "FAILURE_UNRESOLVED"
+    assert diagnostic["source_tool_call_id"] == "c1"
+
+
 async def test_user_owned_failure_can_ask_in_a_normal_reply() -> None:
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         raise ToolError(
@@ -2620,14 +2661,13 @@ async def test_repeated_read_query_after_confirmed_failure_is_not_blocked() -> N
     assert completed[1].status != "BLOCKED"
 
 
-async def test_unverified_write_blocks_changed_parameters_on_the_same_target() -> None:
-    invoked: list[tuple[str, str]] = []
+async def test_unverified_write_allows_changed_parameters_on_the_same_target() -> None:
+    invoked: list[tuple[str, Mapping[str, object]]] = []
     completed: list[ToolCompleted] = []
 
-    async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        target = str(arguments.get("target"))
-        invoked.append((call.call_id, target))
-        if target == "a":
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        invoked.append((call.call_id, dict(arguments)))
+        if call.call_id == "c1":
             raise ToolError(
                 "REMOTE_TIMEOUT", "write outcome unknown", sent=True, outcome_known=False
             )
@@ -2651,7 +2691,6 @@ async def test_unverified_write_blocks_changed_parameters_on_the_same_target() -
         [
             _tool_call("c1", "write", {"target": "a"}),
             _tool_call("c2", "write", {"target": "a", "n": 2}),
-            _tool_call("c3", "write", {"target": "b"}),
             _text("done"),
         ]
     )
@@ -2661,18 +2700,22 @@ async def test_unverified_write_blocks_changed_parameters_on_the_same_target() -
     )
 
     assert result.status is AgentRunStatus.COMPLETED
-    assert invoked == [("c1", "a"), ("c3", "b")]
-    assert [item.outcome.error_code for item in completed] == ["REMOTE_TIMEOUT", "TOOL_RETRY_UNSAFE", None]
-    assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
+    assert invoked == [("c1", {"target": "a"}), ("c2", {"target": "a", "n": 2})]
+    assert [item.outcome.error_code for item in completed] == ["REMOTE_TIMEOUT", None]
+    assert result.termination is not None
+    assert result.termination.failure_state.unknown_target_sources == {"platform:a": "c1"}
 
 
-async def test_unknown_write_retry_is_blocked_and_stops_on_the_threshold() -> None:
+@pytest.mark.parametrize("outcome_known", [False, True])
+async def test_new_identical_writes_execute_until_the_failure_threshold(outcome_known: bool) -> None:
     completed: list[ToolCompleted] = []
     invoked: list[str] = []
 
-    async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
         invoked.append(call.call_id)
-        raise ToolError("REMOTE_TIMEOUT", "write outcome unknown", sent=True, outcome_known=False)
+        raise ToolError(
+            "REMOTE_TIMEOUT", "write timeout", retryable=False, sent=True, outcome_known=outcome_known,
+        )
 
     async def on_completed(item: ToolCompleted) -> None:
         completed.append(item)
@@ -2685,27 +2728,29 @@ async def test_unknown_write_retry_is_blocked_and_stops_on_the_threshold() -> No
             {"type": "object"},
             ToolEffect.WRITE,
             handler,
-            write_targets=lambda _arguments: frozenset({"platform:a"}),
+            write_targets=static_write_targets("platform:a"),
         )
     )
     provider = ScriptedModelProvider(
         [
             _tool_call("c1", "write"),
             _tool_call("c2", "write"),
-            _text("guarded"),
+            _tool_call("c3", "write"),
         ]
     )
 
     result = await AgentRunner(provider=provider, registry=registry).run(
-        _request(), on_tool_completed=on_completed
+        _request(AgentPolicy(max_identical_failures=2)), on_tool_completed=on_completed
     )
 
     assert result.status is AgentRunStatus.NO_PROGRESS
-    assert [item.outcome.error_code for item in completed] == [
-        "REMOTE_TIMEOUT",
-        "TOOL_RETRY_UNSAFE",
-    ]
-    assert invoked == ["c1"] and not completed[1].handler_entered
+    assert invoked == ["c1", "c2"]
+    assert [item.outcome.error_code for item in completed] == ["REMOTE_TIMEOUT", "REMOTE_TIMEOUT"]
+    assert all(item.handler_entered for item in completed)
+    assert result.termination is not None
+    assert result.termination.failure_state.no_progress_source_call_id == "c2"
+    expected_targets = set() if outcome_known else {"platform:a"}
+    assert result.termination.failure_state.unknown_write_targets == expected_targets
 
 
 async def test_identical_failure_threshold_uses_the_latest_call_as_source() -> None:
@@ -2884,12 +2929,16 @@ async def test_tool_suspension_decision_continue_and_finish_are_honored() -> Non
 
 
 @pytest.mark.parametrize("first,second", [("skill", "workspace"), ("workspace", "skill")])
-async def test_shared_platform_is_checked_after_hook(first: str, second: str) -> None:
+async def test_shared_platform_allows_new_write_after_hook(first: str, second: str) -> None:
     from muad_agent_core.hooks import HookContext
     from muad_agent_tools.shared.execute import execute_definition
 
     calls: list[str] = []
+    prepared: list[PreparedCall] = []
     hooks = HookPipeline()
+
+    async def on_prepared(item: PreparedCall) -> None:
+        prepared.append(item)
 
     def args(target: str, key: str) -> dict[str, object]:
         if target == "skill":
@@ -2918,8 +2967,11 @@ async def test_shared_platform_is_checked_after_hook(first: str, second: str) ->
         _tool_call("c2", "execute", args(second, "b")),
         _tool_call("c3", "execute", args("skill", "b")), _text("done"),
     ])
-    await AgentRunner(provider=provider, registry=registry, hooks=hooks).run(_request())
-    assert calls == ["c1", "c3"]
+    await AgentRunner(provider=provider, registry=registry, hooks=hooks).run(
+        _request(), on_tool_prepared=on_prepared,
+    )
+    assert calls == ["c1", "c2", "c3"]
+    assert prepared[0].write_targets & prepared[1].write_targets == {"platform:a"}
 
 
 @pytest.mark.parametrize("fault", [ModelUnavailableError("lost"), ModelRateLimitedError("unproven")])

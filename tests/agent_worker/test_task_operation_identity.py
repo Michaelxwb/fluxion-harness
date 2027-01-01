@@ -52,8 +52,14 @@ async def test_worker_reexecution_uses_same_logical_call_key_independent_of_atte
                              "execution_timeout_sec": 30,
                              "egress_budget": {"skill_defaults": {"total": {"max_requests": 1}}},
                          }})
-    skill = {"artifact_id": str(uuid.uuid4()), "key": "skill", "storage_key": "skill.zip",
-             "checksum": "sha256:test"}
+    skill = {
+        "artifact_id": str(uuid.uuid4()),
+        "key": "skill",
+        "storage_key": "skill.zip",
+        "checksum": "sha256:test",
+        # This test verifies the logical egress key, not high-risk sandbox admission.
+        "risk_level": "normal",
+    }
     await executor._run_skill(task, skill, "ADMIN", tmp_path)
     task.attempt, task.lease_epoch = 2, 7
     await executor._run_skill(task, skill, "ADMIN", tmp_path)

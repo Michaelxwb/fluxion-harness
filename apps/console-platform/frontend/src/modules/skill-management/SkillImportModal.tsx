@@ -182,10 +182,15 @@ export function SkillImportModal(props: SkillImportModalProps) {
             // 独立的说明块会把相邻字段撑出 50px 的缝。
             extraText={
               source === 'SYSTEM'
-                ? t('skill.import.source.systemHint')
+                ? `${t('skill.import.source.systemHint')} ${t('skill.scope.exportRule')}`
                 : t('skill.import.source.adminHint')
             }
-            onChange={(value) => setSource(value as 'SYSTEM' | 'ADMIN')}
+            // Semi 在下拉动画结束后才触发 onChange，立即提交也要用刚选中的来源和范围。
+            onSelect={value => {
+              if (value !== 'SYSTEM' && value !== 'ADMIN') return;
+              formApi.current?.setValue('source', value);
+              setSource(value);
+            }}
           />
         </>
       )}
@@ -194,7 +199,8 @@ export function SkillImportModal(props: SkillImportModalProps) {
           field="user_scope"
           label={t('skill.columns.userScope')}
           initValue="SELECTED"
-          extraText={t('skill.form.scopeHint')}
+          onSelect={value => formApi.current?.setValue('user_scope', value)}
+          extraText={`${t('skill.form.scopeHint')} ${t('skill.scope.exportRule')}`}
           optionList={[
             { value: 'ALL', label: t('skill.scope.all') },
             { value: 'SELECTED', label: t('skill.scope.selected') }

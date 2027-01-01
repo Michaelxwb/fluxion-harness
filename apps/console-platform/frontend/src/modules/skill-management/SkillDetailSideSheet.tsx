@@ -11,6 +11,7 @@ import { ErrorState } from '../../components/common/ErrorState';
 import { PaginationFooter } from '../../components/common/PaginationFooter';
 import {
   getSkill,
+  isExportSkillKey,
   listArtifacts,
   listSkillAgents,
   type SkillAgentItem,
@@ -206,7 +207,9 @@ function SkillBasic({ state, detail }: { state: SkillView; detail: SkillDetail }
           { label: t('skill.columns.executionMode'), value: detail.execution_mode ?? '-' },
           {
             label: t('skill.columns.userScope'),
-            value: t(`skill.scope.${detail.user_scope.toLowerCase()}`)
+            value: detail.user_scope === 'ALL' && isExportSkillKey(detail.key)
+              ? t('skill.detail.scopeExportAllNotice')
+              : t(`skill.scope.${detail.user_scope.toLowerCase()}`)
           },
           {
             label: t('skill.columns.enabled'),
@@ -307,7 +310,8 @@ function SkillDetails(props: ActiveSkill) {
     <>
       <DetailSideSheet visible activeTab={activeTab} onTabChange={setActiveTab} onCancel={props.onCancel}
         title={<SkillDetailHeading name={detail?.name ?? props.skill.name}
-          userScope={detail?.user_scope ?? props.skill.user_scope} />}
+          userScope={detail?.user_scope ?? props.skill.user_scope}
+          skillKey={detail?.key ?? props.skill.key} />}
         subtitle={currentVersion ? `${props.skill.key} · v${currentVersion}` : props.skill.key}
       >
         <Tabs.TabPane itemKey="basic" tab={t('skill.detail.tabs.basic')}>
@@ -329,7 +333,7 @@ function SkillDetails(props: ActiveSkill) {
         <Tabs.TabPane itemKey="users" tab={t('skill.detail.tabs.users')}>
           <div className="detail-section-title">{t('skill.detail.tabs.users')}</div>
           {error || (detail ? (
-            <SelectedUserTable skillId={skillId} canManage={props.canManage}
+            <SelectedUserTable skillId={skillId} skillKey={detail.key} canManage={props.canManage}
               userScope={detail.user_scope} onChanged={state.changed} />
           ) : <Spin />)}
         </Tabs.TabPane>

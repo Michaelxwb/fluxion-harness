@@ -11,7 +11,9 @@ Console 上传、skill 产出）。渠道层因此不必背内容理解。
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import stat
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -76,7 +78,7 @@ from muad_agent_tools.shared.attachments import (
     text_segment_result,
     validate_text_window,
 )
-from muad_artifact_store import NfsArtifactStore
+from muad_artifact_store import ArtifactContentMismatch, NfsArtifactStore
 from muad_common import process_settings
 from muad_contracts import (
     DeliveryRouteInput,
@@ -87,6 +89,7 @@ from muad_contracts import (
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_logging import get_logger
 from muad_message_delivery import run_artifact_key
+from muad_skill_sdk.path_safety import UnsafePathError, open_dir_no_follow, open_file_at
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.gateway_delivery_client import (
@@ -127,6 +130,7 @@ from .output_service import (
     OutputArtifactWriter,
     OutputScope,
     SkillOutputArtifactRegistrar,
+    open_output_file,
 )
 from .publication import PublicationError, publish_artifact_to_conversation, source_event_id
 from .reference import artifact_kind, attachment_ref
@@ -179,15 +183,22 @@ def _reject_protected_workspace_entry(relative: PurePath) -> None:
         )
 
 
-def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
-    """校验 workspace 相对路径并返回常规文件路径（不计算 checksum）。"""
+def _workspace_relative_path(value: object) -> PurePosixPath:
     if not isinstance(value, str) or not value.strip():
         raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be a non-empty string")
     raw = value.strip()
     relative = PurePosixPath(raw)
     if relative.is_absolute() or ".." in relative.parts or "\\" in raw or "\x00" in raw:
         raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be workspace-relative")
+    if not relative.parts:
+        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must name a file")
     _reject_protected_workspace_entry(relative)
+    return relative
+
+
+def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
+    """校验 workspace 相对路径并返回常规文件路径（不计算 checksum）。"""
+    relative = _workspace_relative_path(value)
     root = workspace_dir.resolve()
     target = (root / relative).resolve()
     if target == root or root not in target.parents:
@@ -200,40 +211,59 @@ def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
     return target
 
 
-def resolve_workspace_write_target(workspace_dir: Path, value: object) -> Path:
-    """校验 workspace 相对写入路径并返回目标（允许目标尚不存在）。
-
-    写侧不跟随既有文件解析：返回 `root / relative` 的常规路径，父目录必须是
-    workspace 内的真实目录，禁止符号链接把写入带出 workspace。
-    """
-    if not isinstance(value, str) or not value.strip():
-        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be a non-empty string")
-    raw = value.strip()
-    relative = PurePosixPath(raw)
-    if relative.is_absolute() or ".." in relative.parts or "\\" in raw or "\x00" in raw:
-        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be workspace-relative")
-    _reject_protected_workspace_entry(relative)
-    root = workspace_dir.resolve()
-    if not relative.parts:
-        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must name a file")
-    parent = root
-    for part in relative.parts[:-1]:
-        parent = parent / part
-        if parent.exists() and parent.is_symlink():
-            raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path escapes the current agent workspace")
-    resolved_parent = parent.resolve() if parent.exists() else parent
-    if root not in resolved_parent.parents and resolved_parent != root:
-        raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path escapes the current agent workspace")
-    return root / relative
-
-
-def _write_workspace_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+def _reuse_workspace_file(parent: int, name: str, size: int, checksum: str) -> bool:
     try:
-        os.write(fd, data)
+        fd = open_file_at(parent, name, flags=os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == size:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == checksum:
+                    return True
     finally:
         os.close(fd)
+    raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "workspace 目标文件已存在且内容不同")
+
+
+def _save_workspace_file(root: Path, relative: PurePosixPath, artifact_root: Path, row: Artifact) -> str:
+    """从受信根逐级打开目录，写入和独占发布都使用同一个目录描述符。"""
+    checksum = row.checksum.removeprefix("sha256:").lower()
+    root.mkdir(parents=True, exist_ok=True)
+    parent = open_dir_no_follow(root, relative.parts[:-1], create=True)
+    try:
+        if _reuse_workspace_file(parent, relative.name, row.size, checksum):
+            return "sha256:" + checksum
+        try:
+            with open_output_file(artifact_root, tuple(row.storage_key.split("/")), row.size) as source:
+                data = source.read(row.size + 1)
+        except (OSError, UnsafePathError, ArtifactContentMismatch) as exc:
+            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容不可读") from exc
+        if len(data) != row.size or hashlib.sha256(data).hexdigest() != checksum:
+            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件内容校验失败")
+        _write_workspace_bytes(parent, relative.name, data, checksum)
+        return "sha256:" + checksum
+    finally:
+        os.close(parent)
+
+
+def _write_workspace_bytes(parent: int, name: str, data: bytes, checksum: str) -> None:
+    temp = f".tmp-{uuid.uuid4().hex}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
+    try:
+        try:
+            if os.write(fd, data) != len(data):
+                raise OSError("workspace write incomplete")
+        finally:
+            os.close(fd)
+        try:
+            os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        except FileExistsError:
+            if not _reuse_workspace_file(parent, name, len(data), checksum):
+                raise
+    finally:
+        os.unlink(temp, dir_fd=parent)
 
 
 def resolve_workspace_file(workspace_dir: Path, value: object) -> OutputFile:
@@ -350,34 +380,23 @@ class AttachmentToolSet:
                 ATTACHMENT_WRITE_UNAVAILABLE, "当前运行没有可写入的 workspace"
             )
         row = await self._load(arguments.get("artifact_id"))
-        # 先校验目标路径再读字节：越界时连读都不读，也不会留下半截文件。
-        target = await asyncio.to_thread(
-            resolve_workspace_write_target, self._workspace_dir, arguments.get("path")
-        )
+        relative = _workspace_relative_path(arguments.get("path"))
         if row.size > MAX_SAVE_BYTES:
             raise AttachmentToolError(
                 ATTACHMENT_TOO_LARGE,
                 f"{_filename(row)}：附件超过可保存上限（{MAX_SAVE_BYTES} 字节）",
             )
-        # 复用既有制品读取（NFS 存储 + 读上限），不重造一套字节通路。
-        data = await load_attachment_bytes(lambda: self._attachment_path(row.storage_key), row.size)
-        if len(data) > MAX_SAVE_BYTES:
-            raise AttachmentToolError(
-                ATTACHMENT_TOO_LARGE,
-                f"{_filename(row)}：附件超过可保存上限（{MAX_SAVE_BYTES} 字节）",
-            )
         try:
-            await asyncio.to_thread(_write_workspace_bytes, target, data)
+            checksum = await asyncio.to_thread(
+                _save_workspace_file, self._workspace_dir, relative, Path(self._artifact_root), row
+            )
+        except UnsafePathError as exc:
+            raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "workspace 路径不安全") from exc
         except OSError as exc:
-            raise AttachmentToolError(
-                ATTACHMENT_WRITE_UNAVAILABLE, f"无法写入 workspace 文件：{exc}"
-            ) from exc
-        # 校验按**落盘后的真实字节**计算，而不是内存里的 `data`：写坏了能被发现。
-        canonical = target.relative_to(self._workspace_dir.resolve()).as_posix()
-        checksum = await asyncio.to_thread(checksum_file, target)
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "无法写入 workspace 文件") from exc
         return ToolResult(
             f"{SAVE_ATTACHMENT_RESULT_PREFIX}{row.id}）：{_filename(row)} -> "
-            f"workspace:{canonical}（{len(data)} 字节，{checksum}）"
+            f"workspace:{relative.as_posix()}（{row.size} 字节，{checksum}）"
         )
 
     async def read_workspace_file(

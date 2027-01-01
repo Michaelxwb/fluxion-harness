@@ -1,6 +1,6 @@
 """`save_attachment_to_workspace`：把 chat 附件字节落成本地 workspace 文件。
 
-覆盖四件事（TASK-005 / FX-03）：
+覆盖附件落盘、同内容复用和安全边界（TASK-005 / FX-03）。
 1. 写入后的文件字节与源 artifact **逐字节一致**（含 `\\x00` 的二进制）；
 2. 非法 / 不存在的 `artifact_id` 报错；
 3. `path` 越界（`..` / 绝对路径）被拒绝且**不落盘**；
@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,11 +28,14 @@ from muad_agent_runtime.application.attachments.tools import (
     ATTACHMENT_NOT_FOUND,
     ATTACHMENT_PATH_INVALID,
     ATTACHMENT_TOO_LARGE,
+    ATTACHMENT_WRITE_UNAVAILABLE,
     AttachmentToolError,
     AttachmentToolSet,
 )
 from muad_agent_tools.runtime.attachments import SAVE_ATTACHMENT_TO_WORKSPACE_TOOL
 from muad_artifact_store import NfsArtifactStore
+
+pytestmark = [pytest.mark.no_datastore, pytest.mark.contract]
 
 TENANT = "tenant-a"
 
@@ -67,16 +72,16 @@ class _SessionFactory:
         return _Session(self._row)
 
 
-def _row(*, storage_key: str, size: int) -> SimpleNamespace:
+def _row(storage_key: str, data: bytes) -> SimpleNamespace:
     return SimpleNamespace(
         id=uuid.uuid4(),
         tenant_id=TENANT,
         is_deleted=False,
         storage_key=storage_key,
         media_type="application/octet-stream",
-        size=size,
+        size=len(data),
         version=1,
-        checksum="sha256:" + "a" * 64,
+        checksum="sha256:" + hashlib.sha256(data).hexdigest(),
         metadata_json={"filename": "material.bin"},
     )
 
@@ -123,7 +128,7 @@ async def test_writes_exact_binary_bytes_matching_source(artifact_root: Path, wo
     storage_key = "inbound/material.bin"
     payload = b"\x00\x01\x02bin\x00ary\xff\xfe\x00tail"
     _seed(artifact_root, storage_key, payload)
-    row = _row(storage_key=storage_key, size=len(payload))
+    row = _row(storage_key, payload)
     toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
 
     result = await toolset.save_attachment_to_workspace(
@@ -138,6 +143,149 @@ async def test_writes_exact_binary_bytes_matching_source(artifact_root: Path, wo
     assert "workspace:outputs/received/material.bin" in result.content
     assert str(len(payload)) in result.content
     assert checksum_file(target) in result.content
+
+
+@pytest.mark.asyncio
+async def test_same_size_corrupt_source_is_not_published(artifact_root: Path, workspace: Path) -> None:
+    row = _row("inbound/material.bin", b"original")
+    _seed(artifact_root, row.storage_key, b"tampered")
+    toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
+
+    with pytest.raises(AttachmentToolError) as caught:
+        await toolset.save_attachment_to_workspace(
+            {"artifact_id": str(row.id), "path": "material.bin"},
+            call=ToolCall(call_id="c1", name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL),
+        )
+
+    assert caught.value.code == ATTACHMENT_NOT_FOUND
+    assert not list(workspace.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_same_file_reused_without_source_io_or_overwrite(artifact_root: Path, workspace: Path) -> None:
+    payload = b"original"
+    row = _row("inbound/example.bin", payload)
+    _seed(artifact_root, row.storage_key, payload)
+    toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
+    arguments = {"artifact_id": str(row.id), "path": "same.bin"}
+    target = workspace / "same.bin"
+
+    async def save(call_id: str) -> str:
+        call = ToolCall(call_id=call_id, name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL)
+        return (await toolset.save_attachment_to_workspace(arguments, call=call)).content
+
+    first = await save("c1")
+    original = target.stat()
+    (artifact_root / row.storage_key).unlink()
+    assert await save("c2") == first
+    assert target.stat().st_ino == original.st_ino
+    assert target.stat().st_mtime_ns == original.st_mtime_ns
+    target.write_bytes(b"changed!")
+    with pytest.raises(AttachmentToolError) as caught:
+        await save("c3")
+    assert caught.value.code == ATTACHMENT_WRITE_UNAVAILABLE
+    assert target.read_bytes() == b"changed!"
+
+
+@pytest.mark.parametrize("winner", [b"original", b"changed!"])
+def test_publish_race_preserves_winner_and_cleans_temp(workspace: Path, winner: bytes) -> None:
+    # 模拟首次检查后、独占发布前，另一个写入者已经成功发布。
+    target = workspace / "raced.bin"
+    target.write_bytes(winner)
+    inode = target.stat().st_ino
+    data = b"original"
+    digest = hashlib.sha256(data).hexdigest()
+    parent = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if winner == data:
+            tools._write_workspace_bytes(parent, target.name, data, digest)
+        else:
+            with pytest.raises(AttachmentToolError) as caught:
+                tools._write_workspace_bytes(parent, target.name, data, digest)
+            assert caught.value.code == ATTACHMENT_WRITE_UNAVAILABLE
+    finally:
+        os.close(parent)
+
+    assert target.stat().st_ino == inode
+    assert target.read_bytes() == winner
+    assert list(workspace.iterdir()) == [target]
+
+
+@pytest.mark.asyncio
+async def test_short_write_fails_without_leaving_a_file(
+    artifact_root: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"short-write-check"
+    row = _row("inbound/short.bin", payload)
+    _seed(artifact_root, row.storage_key, payload)
+    toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
+    real_write = tools.os.write
+
+    def short_write(fd: int, data: bytes) -> int:
+        return real_write(fd, data[:-1] if data == payload else data)
+
+    monkeypatch.setattr(tools.os, "write", short_write)
+    with pytest.raises(AttachmentToolError) as caught:
+        await toolset.save_attachment_to_workspace(
+            {"artifact_id": str(row.id), "path": "short.bin"},
+            call=ToolCall(call_id="c3", name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL),
+        )
+
+    assert caught.value.code == ATTACHMENT_WRITE_UNAVAILABLE
+    assert not list(workspace.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["leaf", "parent", "fifo"])
+@pytest.mark.asyncio
+async def test_workspace_rejects_unsafe_targets(
+    artifact_root: Path, workspace: Path, kind: str
+) -> None:
+    row = _row("inbound/link.bin", b"payload")
+    outside = artifact_root / "outside.bin"
+    outside.write_bytes(b"payload")
+    if kind == "parent":
+        (workspace / "link").symlink_to(artifact_root, target_is_directory=True)
+    elif kind == "leaf":
+        (workspace / "link").symlink_to(outside)
+    else:
+        os.mkfifo(workspace / "link")
+    toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
+
+    with pytest.raises(AttachmentToolError) as caught:
+        await toolset.save_attachment_to_workspace(
+            {"artifact_id": str(row.id), "path": "link/outside.bin" if kind == "parent" else "link"},
+            call=ToolCall(call_id="c4", name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL),
+        )
+    assert caught.value.code == (ATTACHMENT_WRITE_UNAVAILABLE if kind == "fifo" else ATTACHMENT_PATH_INVALID)
+    assert outside.read_bytes() == b"payload"
+
+
+@pytest.mark.asyncio
+async def test_directory_target_is_rejected_and_closed(
+    artifact_root: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = _row("inbound/material.bin", b"payload")
+    (workspace / "directory").mkdir()
+    toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
+    real_open = tools.open_file_at
+    opened: list[int] = []
+
+    def track_open(parent: int, name: str, *, flags: int) -> int:
+        fd = real_open(parent, name, flags=flags)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(tools, "open_file_at", track_open)
+    with pytest.raises(AttachmentToolError) as caught:
+        await toolset.save_attachment_to_workspace(
+            {"artifact_id": str(row.id), "path": "directory"},
+            call=ToolCall(call_id="c1", name=SAVE_ATTACHMENT_TO_WORKSPACE_TOOL),
+        )
+
+    assert caught.value.code == ATTACHMENT_WRITE_UNAVAILABLE
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
 
 
 @pytest.mark.asyncio
@@ -180,7 +328,7 @@ async def test_path_escape_is_rejected_and_nothing_is_written(
     storage_key = "inbound/material.bin"
     payload = b"payload"
     _seed(artifact_root, storage_key, payload)
-    row = _row(storage_key=storage_key, size=len(payload))
+    row = _row(storage_key, payload)
     toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
 
     with pytest.raises(AttachmentToolError) as caught:
@@ -205,7 +353,7 @@ async def test_rejects_artifact_over_size_limit(
     storage_key = "inbound/big.bin"
     payload = b"0123456789abcdef"  # 16 字节 > 8
     _seed(artifact_root, storage_key, payload)
-    row = _row(storage_key=storage_key, size=len(payload))
+    row = _row(storage_key, payload)
     toolset = _toolset(artifact_root=artifact_root, workspace=workspace, row=row)
 
     with pytest.raises(AttachmentToolError) as caught:

@@ -424,6 +424,12 @@ codes:
       zh-CN: Skill 包校验失败
       en-US: Skill package validation failed
 
+  SKILL_EXPORT_SCOPE_INVALID:
+    http_status: 422
+    messages:
+      zh-CN: 执行记录和用量数据导出技能仅支持“管理员”来源。请核对授权名单，并将用户范围设为“指定用户”。
+      en-US: Execution and usage export skills require the Admin source. Review the grants and set the scope to Selected users.
+
   SKILL_INSTRUCTIONS_TOO_LARGE:
     http_status: 413
     messages:
