@@ -8,6 +8,11 @@
       "version": "4.15.0"
     },
     {
+      "distribution": "cassandra-driver",
+      "module": "cassandra",
+      "version": "3.30.1"
+    },
+    {
       "distribution": "clickhouse-driver",
       "module": "clickhouse_driver",
       "version": "0.2.11"

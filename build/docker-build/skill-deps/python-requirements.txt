@@ -3,6 +3,7 @@
 # 只允许精确版本（name==version）；新增/升级必须走镜像重建、记录 image digest
 # 并写入变更记录。应用自身依赖仍在仓库根 requirements.txt（由 uv.lock 导出）。
 beautifulsoup4==4.15.0
+cassandra-driver==3.30.1
 clickhouse-driver==0.2.11
 httpx==0.28.1
 lxml==6.1.3

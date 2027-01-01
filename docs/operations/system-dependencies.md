@@ -50,7 +50,8 @@ build/docker-build/skill-deps/
 | Node | `uuid` | 14.0.3 | JS Skill 生成稳定标识 |
 
 Python 清单包含 `requests`、`openpyxl`、`PyYAML`、`beautifulsoup4`、`xlrd`、`lxml`、
-`python-docx`、`Pillow`、`playwright`、`clickhouse-driver`、`pydantic`、`python-dotenv`、
+`python-docx`、`Pillow`、`playwright`、`cassandra-driver`（导入名 `cassandra`）、
+`clickhouse-driver`、`pydantic`、`python-dotenv`、
 `openai`、`httpx`、`tenacity`、`python-pptx`、`tabulate`；具体精确版本只在
 `python-requirements.txt` / `baseline.json` 维护。
 

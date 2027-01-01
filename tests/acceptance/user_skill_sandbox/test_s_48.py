@@ -54,6 +54,7 @@ def test_s48_baseline_is_declared_and_both_images_install_it() -> None:
     python = baseline["python"]
     node = baseline["node"]
     assert isinstance(python, dict) and python, "基线必须至少登记一个 Python 依赖"
+    assert "cassandra-driver" in python
     assert isinstance(node, dict) and node, "基线必须至少登记一个 Node 依赖"
 
     runtime = RUNTIME_DOCKERFILE.read_text(encoding="utf-8")
@@ -95,6 +96,7 @@ def test_s48_skill_imports_python_and_requires_node_inside_bwrap_without_workspa
     skill = shared_tmp_path / "skill"
     skill.mkdir()
     (skill / "main.py").write_text(
+        "from cassandra.cluster import Cluster\n"
         f"import {python_module}\nprint({python_module}.__version__)\n",
         encoding="utf-8",
     )
