@@ -20,10 +20,14 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
+from itertools import chain
 from typing import Any
+
+from muad_agent_core.adjudication.audit import mask_command_text
 
 from ..infrastructure.models.runtime import (
     Artifact,
@@ -77,34 +81,14 @@ def _event_outline(event: CanonicalEvent, *, include_internal: bool) -> dict[str
     return view
 
 
-#: 连接类/凭证类参数的掩码规则：命令预览与输出摘要都按这些规则脱敏后展示。
-_MASK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(mssb_[A-Za-z0-9_\-]{4,})"), "mssb_****"),
-    (
-        re.compile(
-            r"(?i)((?:--?)(?:ticket|token|password|passwd|secret|key|authorization|admin-token)\s+)(\S+)"
-        ),
-        r"\1****",
-    ),
-    (re.compile(r"(?i)((?:--?)(?:user|username|admin-user|admin-username)\s+)(\S+)"), r"\1****"),
-    (re.compile(r"(?i)((?:--?)(?:host|remote-path|path|file)\s+)(\S+)"), r"\1****"),
-    (re.compile(r"([a-z][a-z0-9+.\-]*://)([^/\s:@]+):([^/\s@]+)@"), r"\1****:****@"),
-)
 #: 命令预览 / 输出摘要的长度上限。
 _PREVIEW_LIMIT = 2048
-
-
-def _mask_command(text: str) -> str:
-    masked = text
-    for pattern, replacement in _MASK_RULES:
-        masked = pattern.sub(replacement, masked)
-    return masked
 
 
 def _mask_deep(value: Any) -> Any:
     """递归脱敏：字符串按掩码规则替换，容器逐元素处理（用于中断提案等嵌套结构）。"""
     if isinstance(value, str):
-        return _mask_command(value)
+        return mask_command_text(value)
     if isinstance(value, list):
         return [_mask_deep(item) for item in value]
     if isinstance(value, dict):
@@ -120,10 +104,14 @@ def _command_from_args(args: dict[str, Any]) -> str | None:
     """从技能参数里取 `command_field` 指向的指令：优先 argv 的 `--command`，其次 input.command。"""
     argv = args.get("argv")
     if isinstance(argv, str):
+        raw = argv
         try:
-            argv = json.loads(argv)
+            argv = json.loads(raw)
         except ValueError:
-            argv = argv.split()
+            try:
+                argv = shlex.split(raw)
+            except ValueError:
+                return raw
     if isinstance(argv, list):
         tokens = [str(item) for item in argv]
         for flag in ("--command", "--cmd", "-c"):
@@ -131,7 +119,8 @@ def _command_from_args(args: dict[str, Any]) -> str | None:
                 index = tokens.index(flag)
                 if index + 1 < len(tokens):
                     return tokens[index + 1]
-        return " ".join(tokens) or None
+        # 保留 argv 值的边界，避免空格后的凭据被当成下一参数。
+        return shlex.join(tokens) or None
     for key in ("command", "cmd"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
@@ -186,15 +175,15 @@ def _adjudication_view(audit: ToolCallAudit) -> dict[str, Any] | None:
 def _tool_audit_view(audit: ToolCallAudit, *, include_internal: bool) -> dict[str, Any]:
     """工具审计投影：`adjudication` 与安全预览始终返回；参数/证据/错误明细随 `include_internal`。"""
     adjudication = _adjudication_view(audit)
-    if adjudication is not None and not include_internal:
-        # 无审计权限：审核命令原文与原因里的连接类参数一并脱敏（规则原因常复述命令）。
-        adjudication = dict(adjudication)
-        for key in ("command_text", "reason"):
-            value = adjudication.get(key)
-            if isinstance(value, str):
-                adjudication[key] = _mask_command(value)
     raw_args = audit.args_preview_json if isinstance(audit.args_preview_json, dict) else {}
-    command = (adjudication.get("command_text") if adjudication else None) or _command_from_args(raw_args)
+    reviewed = adjudication.get("command_text") if adjudication else None
+    command = reviewed or _command_from_args(raw_args)
+    preview = mask_command_text(command) if command else None
+    if adjudication is not None and not include_internal:
+        if reviewed:
+            adjudication["command_text"] = preview
+        if isinstance(reason := adjudication.get("reason"), str):
+            adjudication["reason"] = mask_command_text(reason)
     skill_key = raw_args.get("skill_key") if isinstance(raw_args.get("skill_key"), str) else None
     evidence = audit.evidence_preview
     view: dict[str, Any] = {
@@ -212,14 +201,14 @@ def _tool_audit_view(audit: ToolCallAudit, *, include_internal: bool) -> dict[st
         "risk_level": audit.risk_level,
         "adjudication_decision": audit.adjudication_decision,
         "adjudication": adjudication,
-        "command_preview": _clip_preview(_mask_command(command)) if command else None,
+        "command_preview": _clip_preview(preview) if preview else None,
         "intent": _intent_from_reason(adjudication.get("reason") if adjudication else None),
         "adjudication_reason": adjudication.get("reason") if adjudication else None,
         "adjudicator_ref": adjudication.get("adjudicator_ref") if adjudication else audit.adjudicator_ref,
         "final_command_hash": audit.final_command_hash,
         "skill_key": skill_key,
         "skill_name": skill_key,
-        "output_preview": _clip_preview(_mask_command(evidence)) if evidence else None,
+        "output_preview": _clip_preview(mask_command_text(evidence)) if evidence else None,
         "error_code": audit.error_code,
         "artifact_id": str(audit.artifact_id) if audit.artifact_id is not None else None,
         "start_time": _iso(audit.start_time),
@@ -238,7 +227,7 @@ def _interrupt_view(interrupt: RunInterrupt, *, include_internal: bool) -> dict[
     prompt_text = interrupt.prompt_text
     proposal = interrupt.proposal_json
     if not include_internal:
-        prompt_text = _mask_command(prompt_text) if isinstance(prompt_text, str) else prompt_text
+        prompt_text = mask_command_text(prompt_text) if isinstance(prompt_text, str) else prompt_text
         proposal = _mask_deep(proposal)
     return {
         "interrupt_id": str(interrupt.id),
@@ -262,7 +251,11 @@ def _artifact_view(artifact: Artifact, *, include_internal: bool) -> dict[str, A
         "media_type": artifact.media_type,
         "size": artifact.size,
         "checksum": artifact.checksum,
-        "preview": artifact.preview_text,
+        "preview": (
+            artifact.preview_text
+            if include_internal or not artifact.preview_text
+            else mask_command_text(artifact.preview_text)
+        ),
         "logical_file_id": str(artifact.logical_file_id),
         "version": artifact.version,
         "created_at": _iso(artifact.create_time),
@@ -289,42 +282,26 @@ def build_trajectory(
     事件只保留审计轮廓族（见 `OUTLINE_EVENT_TYPES`），内部流水事件被丢弃；
     `run_ids` 按首次出现顺序汇总本页涉及的执行 id。`adjudication` 始终返回；
     `include_internal=False` 时省略 payload / 参数 / 证据 / 存储键等明细，并对命令文本、
-    审核原因、中断提示做脱敏（`_MASK_RULES`），审核字段本身不随明细关闭。
+    审核原因、中断提示做脱敏（`mask_command_text`），审核字段本身不随明细关闭。
     """
     ordered_events = sorted(
         (event for event in events if event.event_type in OUTLINE_EVENT_TYPES),
         key=lambda e: (e.seq, str(e.id)),
     )
-    ordered_audits = sorted(
-        tool_audits, key=lambda a: (a.start_time, str(a.id))
-    )
-    ordered_interrupts = sorted(
-        interrupts, key=lambda i: (i.create_time, str(i.id))
-    )
-    ordered_artifacts = sorted(
-        artifacts, key=lambda a: (a.create_time, str(a.id))
-    )
-
-    run_ids: list[str] = []
-    seen_runs: set[str] = set()
-    for run_id in [
-        *(event.run_id for event in ordered_events),
-        *(audit.run_id for audit in ordered_audits),
-        *(interrupt.run_id for interrupt in ordered_interrupts),
-        *(artifact.run_id for artifact in ordered_artifacts),
-    ]:
-        if run_id is None:
-            continue
-        text = str(run_id)
-        if text not in seen_runs:
-            seen_runs.add(text)
-            run_ids.append(text)
-
+    ordered_audits = sorted(tool_audits, key=lambda a: (a.start_time, str(a.id)))
+    ordered_interrupts = sorted(interrupts, key=lambda i: (i.create_time, str(i.id)))
+    ordered_artifacts = sorted(artifacts, key=lambda a: (a.create_time, str(a.id)))
+    run_ids = dict.fromkeys(chain(
+        (event.run_id for event in ordered_events),
+        (audit.run_id for audit in ordered_audits),
+        (interrupt.run_id for interrupt in ordered_interrupts),
+        (artifact.run_id for artifact in ordered_artifacts),
+    ))
     return {
         "conversation_id": str(conversation_id),
         "last_seq": last_seq,
         "through_seq": through_seq,
-        "run_ids": run_ids,
+        "run_ids": [str(run_id) for run_id in run_ids if run_id is not None],
         "events": [_event_outline(event, include_internal=include_internal) for event in ordered_events],
         "tool_audits": [
             _tool_audit_view(audit, include_internal=include_internal) for audit in ordered_audits

@@ -44,6 +44,7 @@ from muad_contracts.webchat import (
 from muad_logging import get_logger
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.async_tools import ToolOperation
@@ -69,7 +70,7 @@ from .conversation_deletion import ConversationDeletionService, RunCancelPort
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
 from .public_events import PUBLIC_MESSAGE_EVENT_TYPES, project_public_fact, visible_attachment_ids
-from .trajectory import build_trajectory
+from .trajectory import OUTLINE_EVENT_TYPES, build_trajectory
 
 logger = get_logger(__name__)
 
@@ -89,6 +90,16 @@ ACTIVE_RUN_STATUS_BY_RUN: dict[RunStatus, ActiveRunStatus] = {
 }
 #: 会话状态取值（`conversation.status` 既有词表，仅允许两值）。
 CONVERSATION_STATUSES: tuple[ConversationStatus, ...] = ("ACTIVE", "ARCHIVED")
+
+_TRAJECTORY_EVENTS = sa.select(CanonicalEvent).where(CanonicalEvent.event_type.in_(OUTLINE_EVENT_TYPES))
+_TRAJECTORY_INTERRUPTS = sa.select(RunInterrupt).options(
+    defer(RunInterrupt.options_json, raiseload=True),
+    defer(RunInterrupt.resolution_json, raiseload=True),
+)
+_TRAJECTORY_ARTIFACTS = sa.select(Artifact).where(Artifact.artifact_type != TRANSCRIPT_ARTIFACT_TYPE)
+_PUBLIC_EVENT = defer(CanonicalEvent.payload_json, raiseload=True)
+_PUBLIC_AUDIT = defer(ToolCallAudit.error_message, raiseload=True)
+_PUBLIC_ARTIFACT = defer(Artifact.storage_key, raiseload=True).defer(Artifact.metadata_json, raiseload=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,64 +417,40 @@ class WebchatHistoryService:
         policy: ConversationPolicy | None = None,
         include_internal: bool = True,
     ) -> dict[str, Any]:
-        """API-13 / FX-01：核属后的会话级执行轨迹聚合（四段式只读视图）。
-
-        按会话 id 读取事件 / 工具审计 / 中断 / 工件四类数据，交给纯投影 `build_trajectory`
-        按 seq / 时间升序合并。审核诊断 `adjudication` 始终返回；`include_internal=False`
-        时省略 payload、参数、证据、存储键等明细。软删行与内部 `TRANSCRIPT` 工件一律剔除。
-        """
+        """核属后读取轨迹，审核明细仅在内部视图加载。"""
         conversation = await load_explicit_conversation(
             self._session, _conversation_scope(scope), conversation_id
         )
         await _assert_conversation_live(self._session, conversation, policy)
         cid = conversation.id
 
-        events = await self._session.scalars(
-            sa.select(CanonicalEvent)
-            .where(
-                CanonicalEvent.tenant_id == scope.tenant_id,
-                CanonicalEvent.conversation_id == cid,
-                ((CanonicalEvent.is_deleted) == sa.false()),
-            )
-            .order_by(CanonicalEvent.seq.asc(), CanonicalEvent.id.asc())
+        # 投影层统一排序。查询只读取轮廓事件，避免加载无关流水和大字段。
+        events = _TRAJECTORY_EVENTS.where(
+            CanonicalEvent.tenant_id == scope.tenant_id, CanonicalEvent.conversation_id == cid,
+            CanonicalEvent.is_deleted.is_(False),
         )
-        tool_audits = await self._session.scalars(
-            sa.select(ToolCallAudit)
-            .where(
-                ToolCallAudit.tenant_id == scope.tenant_id,
-                ToolCallAudit.conversation_id == cid,
-                ((ToolCallAudit.is_deleted) == sa.false()),
-            )
-            .order_by(ToolCallAudit.start_time.asc(), ToolCallAudit.id.asc())
+        audits = sa.select(ToolCallAudit).where(
+            ToolCallAudit.tenant_id == scope.tenant_id, ToolCallAudit.conversation_id == cid,
+            ToolCallAudit.is_deleted.is_(False),
         )
-        interrupts = await self._session.scalars(
-            sa.select(RunInterrupt)
-            .where(
-                RunInterrupt.tenant_id == scope.tenant_id,
-                RunInterrupt.conversation_id == cid,
-                ((RunInterrupt.is_deleted) == sa.false()),
-            )
-            .order_by(RunInterrupt.create_time.asc(), RunInterrupt.id.asc())
+        interrupts = _TRAJECTORY_INTERRUPTS.where(
+            RunInterrupt.tenant_id == scope.tenant_id, RunInterrupt.conversation_id == cid,
+            RunInterrupt.is_deleted.is_(False),
         )
-        artifacts = await self._session.scalars(
-            sa.select(Artifact)
-            .where(
-                Artifact.tenant_id == scope.tenant_id,
-                Artifact.conversation_id == cid,
-                Artifact.artifact_type != TRANSCRIPT_ARTIFACT_TYPE,
-                ((Artifact.is_deleted) == sa.false()),
-            )
-            .order_by(Artifact.create_time.asc(), Artifact.id.asc())
+        artifacts = _TRAJECTORY_ARTIFACTS.where(
+            Artifact.tenant_id == scope.tenant_id, Artifact.conversation_id == cid,
+            Artifact.is_deleted.is_(False),
         )
-
+        if not include_internal:
+            events = events.options(_PUBLIC_EVENT)
+            audits = audits.options(_PUBLIC_AUDIT)
+            artifacts = artifacts.options(_PUBLIC_ARTIFACT)
         return build_trajectory(
-            conversation_id=cid,
-            last_seq=conversation.last_seq,
-            through_seq=conversation.last_seq,
-            events=list(events),
-            tool_audits=list(tool_audits),
-            interrupts=list(interrupts),
-            artifacts=list(artifacts),
+            conversation_id=cid, last_seq=conversation.last_seq, through_seq=conversation.last_seq,
+            events=(await self._session.scalars(events)).all(),
+            tool_audits=(await self._session.scalars(audits)).all(),
+            interrupts=(await self._session.scalars(interrupts)).all(),
+            artifacts=(await self._session.scalars(artifacts)).all(),
             include_internal=include_internal,
         )
 

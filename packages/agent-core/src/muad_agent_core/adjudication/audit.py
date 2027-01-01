@@ -28,28 +28,46 @@ _MAX_REASON_CHARS = 512
 #: 事件轮廓展示的送审原文上限（仅存储截断后的文本；完整原文只存在内存与 hash）。
 _MAX_COMMAND_CHARS = 1024
 
-#: 送审文本里可能混入的凭据参数（回收兜底 argv 时），入库前打码。
-_SECRET_FLAG_RE = re.compile(
-    r"(--(?:ticket|password|passwd|token|secret|api[-_]?key|auth)(?:=|\s+))(\S+)",
-    re.IGNORECASE,
-)
-_BEARER_RE = re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-+=/]+)")
+_SECRET_FLAGS = r"ticket|password|passwd|token|secret|api[-_]?key|auth|authorization|admin-token|key"
+_CONNECTION_FLAGS = r"(?:admin-)?user(?:name)?|host|remote-path|path|file"
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+=/-]+")
+_TICKET_RE = re.compile(r"mssb_[A-Za-z0-9_-]{4,}")
+_URI_CREDENTIALS = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
 
 
-def _sanitize_command_text(value: str | None) -> str | None:
+def _flag_value_pattern(names: str) -> re.Pattern[str]:
+    """保留参数名和分隔符，完整匹配一个 shell 参数，包括拼接引号和截断的末尾。"""
+    # --flag value 跳过参数名，--flag=value 则整体匹配（shlex.join 可能把等号两侧一起引用）。
+    flag = rf"--?(?:{names})"
+    return re.compile(
+        rf"""(?=["']?({flag}(?:=|\s++)))(?:{flag}\s++)?"""
+        r"""(?:[^\s"'\\]++|\\.?|'[^']*+'?|"(?:[^"\\]++|\\.?)*+"?)++""",
+        re.IGNORECASE | re.DOTALL,
+    )
+
+
+_SECRET_FLAG_RE = _flag_value_pattern(_SECRET_FLAGS)
+_PREVIEW_FLAG_RE = _flag_value_pattern(f"{_SECRET_FLAGS}|{_CONNECTION_FLAGS}")
+
+
+def mask_command_text(text: str, *, mask_connections: bool = True) -> str:
+    """审计入库时遮蔽凭据，公开展示时额外遮蔽连接参数。"""
+    # URI 密码本身可能含 -token=，先保留 @ 边界完成脱敏。
+    if "://" in text:
+        text = _URI_CREDENTIALS.sub("://****:****@", text)
+    mask = "****" if mask_connections else "***"
+    text = _BEARER_RE.sub(r"\1" + mask, text)
+    if "-" in text:
+        flags = _PREVIEW_FLAG_RE if mask_connections else _SECRET_FLAG_RE
+        text = flags.sub(r"\1" + mask, text)
+    return _TICKET_RE.sub("mssb_****", text)
+
+
+def _sanitize_audit_text(value: str | None, limit: int) -> str | None:
     if value is None:
         return None
-    cleaned = "".join(ch for ch in value if ch.isprintable() or ch in "\t ")
-    masked = _SECRET_FLAG_RE.sub(r"\1***", cleaned)
-    masked = _BEARER_RE.sub(r"\1***", masked)
-    return masked[:_MAX_COMMAND_CHARS]
-
-
-def _sanitize_reason(value: str | None) -> str | None:
-    if value is None:
-        return None
-    cleaned = "".join(ch for ch in value if ch.isprintable() or ch in "\t ")
-    return cleaned[:_MAX_REASON_CHARS]
+    cleaned = "".join(ch if ch.isprintable() or ch == "\t" else " " for ch in value)
+    return mask_command_text(cleaned, mask_connections=False)[:limit]
 
 
 class AuditConsistencyError(RuntimeError):
@@ -92,7 +110,7 @@ class AdjudicationDiagnostic:
     def as_dict(self) -> dict[str, Any]:
         return {
             "decision": self.decision,
-            "reason": _sanitize_reason(self.reason),
+            "reason": _sanitize_audit_text(self.reason, _MAX_REASON_CHARS),
             "latency_ms": self.latency_ms,
             "mode": self.mode,
             "on_unavailable": self.on_unavailable,
@@ -117,7 +135,7 @@ class HumanReviewDiagnostic:
             "outcome": self.outcome,
             "reviewer_id": self.reviewer_id,
             "waited_ms": self.waited_ms,
-            "deny_reason": _sanitize_reason(self.deny_reason),
+            "deny_reason": _sanitize_audit_text(self.deny_reason, _MAX_REASON_CHARS),
         }
 
 
@@ -149,7 +167,7 @@ def build_audit(
 ) -> AdjudicationAudit:
     """组装审计行。`adjudicator_ref` 由后端自填（不含密钥）；不承接附加信息。"""
     adjudication_dict = diagnostic.as_dict()
-    adjudication_dict["command_text"] = _sanitize_command_text(command_text)
+    adjudication_dict["command_text"] = _sanitize_audit_text(command_text, _MAX_COMMAND_CHARS)
     diagnostic_dict: dict[str, Any] = {"adjudication": adjudication_dict}
     if human_review is not None:
         diagnostic_dict["human_review"] = human_review.as_dict()
